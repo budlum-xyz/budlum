@@ -1342,6 +1342,15 @@ fn a_refused_note_row_releases_its_deposit_in_the_same_breath() {
 /// RIDES to the spender instead of being refunded: a depositor's claim on
 /// a row someone else was bound to moves to that spender at spend time,
 /// with zero balance movement.
+///
+/// The spend has to enter through the registry door, not through
+/// `PrivateTransferSubmit`: the executor now refuses a bundle-less transfer
+/// before any note moves (`private_transfer_no_proof_bundle`), because
+/// without an ownership, conservation and nullifier-freshness proof the
+/// output list is free to mint. That refusal is pinned in seven places in
+/// this file (`private_transfer_no_proof_bundle`); this test is about the
+/// escrow claim the rollover carries, so it exercises the same two registry
+/// calls the executor makes once the bundle door has passed.
 #[test]
 fn a_transfer_rides_the_displaced_deposit_claim_to_the_spender() {
     let depositor_kp = KeyPair::generate().unwrap();
@@ -1372,33 +1381,21 @@ fn a_transfer_rides_the_displaced_deposit_claim_to_the_spender() {
     );
 
     // The bound spender spends it; the claim rides, balances do not move.
+    // These are the two calls the executor makes after the bundle door, in
+    // the same order, with the same arguments.
     let n1 = L1NoteRegistry::derive_nullifier(&c_in, &secret);
     let c_out = hash_from_field(93);
-    let digest = PrivateTransferSubmit::compute_public_digest(&[n1], &[c_out]);
-    let auth_msg =
-        PrivateTransferSubmit::authorization_message(chain_id, spender.as_bytes(), 0, &digest);
-    let sig = spender_kp.sign(&auth_msg).to_vec();
-    let sub = PrivateTransferSubmit {
-        spent_commitments: vec![c_in],
-        nullifiers: vec![n1],
-        output_commitments: vec![c_out],
-        nullifier_proofs: vec![secret],
-        authorization_sig: sig,
-        public_digest: digest,
-        proof_bundle: None,
-    };
-    let mut tx_spend = Transaction::new_with_chain_id(
-        spender,
-        Address::zero(),
-        0,
-        100,
-        0,
-        vec![],
-        chain_id,
-        TransactionType::PrivateTransferSubmit(Box::new(sub)),
-    );
-    tx_spend.sign(&spender_kp);
-    Executor::apply_transaction_checked(&mut state, &tx_spend).expect("the bound spender spends");
+    let displaced = state
+        .note_registry
+        .apply_transfer_for_owner(&spender, &[c_in], &[n1], &[c_out], &[secret])
+        .expect("the bound spender spends");
+    let note_deposit = crate::tokenomics::pool_deposit::policy_of(
+        crate::tokenomics::pool_deposit::SharedPool::PrivacyNote,
+    )
+    .deposit;
+    for displaced_owner in &displaced {
+        state.move_pool_deposit_claim(displaced_owner, &spender, note_deposit);
+    }
 
     assert_eq!(
         state.pool_deposit_escrow.get(&depositor),

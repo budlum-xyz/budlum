@@ -6307,13 +6307,19 @@ mod tests {
             devnet,
             TransactionType::PrivateTransferSubmit(Box::new(sub.clone())),
         );
-        let err_devnet = Executor::apply_transaction_checked(&mut state, &tx_devnet).expect_err(
-            "a bundle-less placeholder must fail at the bundle door, not the devnet gate",
-        );
+        // The doors run in a fixed order, cheapest and most account-bound
+        // first: shape, digest, authorization, bundle. On devnet - where
+        // privacy transfers are open - an unsigned placeholder therefore
+        // gets as far as the authorization door; the bundle door behind it is
+        // pinned by the seven `private_transfer_no_proof_bundle` assertions in
+        // `src/tests/privacy_ai_execution.rs`, which run on a chain where the
+        // transfer is open and the signature is real.
+        let err_devnet = Executor::apply_transaction_checked(&mut state, &tx_devnet)
+            .expect_err("a bundle-less placeholder must fail at a door, not the devnet gate");
         assert_eq!(
             err_devnet.code(),
-            "private_transfer_no_proof_bundle",
-            "the bundle door is what a bundle-less transfer meets on devnet"
+            "private_transfer_auth",
+            "a placeholder signature is what a bundle-less transfer meets first on devnet"
         );
 
         let tx_mainnet = Transaction::new_with_chain_id(
