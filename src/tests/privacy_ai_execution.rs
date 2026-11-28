@@ -1396,6 +1396,11 @@ fn a_transfer_rides_the_displaced_deposit_claim_to_the_spender() {
     for displaced_owner in &displaced {
         state.move_pool_deposit_claim(displaced_owner, &spender, note_deposit);
     }
+    // The executor debits the fee as the last step of the arm. It is modelled
+    // here because the assertion below is about the fee being the ONLY thing
+    // that left the spender.
+    let sender = state.get_or_create(&spender);
+    sender.balance = sender.balance.checked_sub(100).expect("the fee leaves");
 
     assert_eq!(
         state.pool_deposit_escrow.get(&depositor),
