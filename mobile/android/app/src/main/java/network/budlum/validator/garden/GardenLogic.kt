@@ -131,5 +131,23 @@ object GardenLogic {
         return String.format(java.util.Locale.US, "%d:%02d", minutes, seconds)
     }
 
+    /** The chain's label for something said in the Room. */
+    const val KIND_MESSAGE = "message"
+
+    /**
+     * True when the chain filed an object as something said, which the Room
+     * shows; everything else (`post`, `image`) is something shared, which the
+     * wall shows. An unknown label is not a message: a kind this app does not
+     * know is shown where a reader can see it as an object, not as speech.
+     */
+    fun isMessageKind(kind: String): Boolean = kind == KIND_MESSAGE
+
+    /**
+     * True when a line belongs to a later block than the one before it, so
+     * the Room draws the block's number between them the way the design file
+     * draws a date between two days. The first line always opens a block.
+     */
+    fun startsNewBlock(previous: Long?, next: Long): Boolean = previous != next
+
     private const val MAX_INVITE_CHARS = 2048
 }

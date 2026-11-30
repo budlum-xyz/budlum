@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -167,6 +168,7 @@ fun WalletStartScreen(
                         trailingIcon = {
                             Box(
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clickable { showPassword = !showPassword }
                                     .padding(8.dp),
                                 contentAlignment = Alignment.Center,
@@ -291,6 +293,7 @@ fun SeedPhraseScreen(model: GardenModel, onWritten: () -> Unit) {
                                 skin.accentOnSurface.copy(alpha = 0.08f),
                                 RoundedCornerShape(CONTROL_RADIUS),
                             )
+                            .heightIn(min = 48.dp)
                             .clickable { revealed = true }
                             .padding(horizontal = 16.dp, vertical = 28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -492,6 +495,7 @@ fun WalletScreen(
                             Box(
                                 modifier = Modifier
                                     .border(1.dp, skin.surfaceRule, RoundedCornerShape(CONTROL_RADIUS))
+                                    .heightIn(min = 48.dp)
                                     .clickable {
                                         if (state.walletAddress.isNotEmpty()) {
                                             clipboard.setText(AnnotatedString(state.walletAddress))
@@ -513,6 +517,7 @@ fun WalletScreen(
                                         if (showQr) skin.accentOnSurface else skin.surfaceRule,
                                         RoundedCornerShape(CONTROL_RADIUS),
                                     )
+                                    .heightIn(min = 48.dp)
                                     .clickable { showQr = !showQr }
                                     .padding(8.dp),
                                 contentAlignment = Alignment.Center,
@@ -593,6 +598,7 @@ fun WalletScreen(
                         trailingIcon = {
                             Box(
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clickable { showPassword = !showPassword }
                                     .padding(8.dp),
                                 contentAlignment = Alignment.Center,

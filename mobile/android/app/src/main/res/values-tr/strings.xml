@@ -227,4 +227,20 @@
     <string name="g_keys_setup">hazirlik izin pil bildirim</string>
     <string name="g_keys_testnet">testnet musluk rpc bakiye</string>
     <string name="g_all_options">tüm seçenekler</string>
+    <string name="g_posts">Gönderiler</string>
+    <string name="g_nothing_shared">henüz bir şey paylaşılmadı</string>
+    <string name="g_share_post">Fotoğraf veya dosya paylaş</string>
+    <string name="g_search_jump_posts">Gönderiler</string>
+    <string name="g_keys_posts">gönderi duvar fotoğraf dosya paylaşım</string>
+    <string name="g_sticker_start">sohbete bir çıkartmayla başla</string>
+    <string name="g_sticker_hello">merhaba</string>
+    <string name="g_sticker_back">çabuk dön</string>
+    <string name="g_sticker_who">kim var?</string>
+    <string name="g_stickers">Çıkartmalar</string>
+    <string name="g_preview_host">host %1$s</string>
+    <string name="g_preview_seats">%2$d koltuğun %1$d tanesi dolu</string>
+    <string name="g_connected">Bağlı</string>
+    <string name="g_host_reachable">host erişilebilir</string>
+    <string name="g_host_unreachable">host erişilemiyor</string>
+    <string name="g_room_head">%1$s odası</string>
 </resources>

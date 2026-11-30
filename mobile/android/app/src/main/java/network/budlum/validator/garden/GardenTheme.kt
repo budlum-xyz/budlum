@@ -28,17 +28,17 @@ import network.budlum.validator.R
 internal val Page = Color(0xFFFBFCFA)
 internal val Ground = Color(0xFF060705)
 internal val Sage = Color(0xFF98AE89)
-internal val SageDeep = Color(0xFF566B49)
+internal val SageDeep = Color(0xFF060705)
 internal val SageRule = Color(0xFF899D7C)
 internal val Ink = Color(0xFF060705)
 internal val Chalk = Color(0xFFFFFFFF)
 internal val Flow = Color(0xFF8C0000)
-internal val FlowLight = Color(0xFFF27272)
-internal val Mute = Color(0xFF666B63)
+internal val FlowLight = Color(0xFFFBFCFA)
+internal val Mute = Color(0xFF333333)
 internal val Faint = Color(0xFFE6E6E6)
-internal val DarkSurface = Color(0xFF0E0F0C)
-internal val DarkRule = Color(0xFF252922)
-internal val DarkMute = Color(0xFF9EA69A)
+internal val DarkSurface = Color(0xFF191919)
+internal val DarkRule = Color(0xFF333333)
+internal val DarkMute = Color(0xFFBDBDBD)
 
 /** Motion tokens measured from Figma (`320ms`, `120ms`, `cubic-bezier(.22,.61,.36,1)`). */
 internal object GardenMotion {
@@ -89,13 +89,13 @@ private val budlumDarkColors = darkColorScheme(
     onError = Ink,
 )
 
-/** Panel and row square, control and chip 8, shell 12 - the token radii. */
+/** The two radii the design file measures: 16 for controls and panels, 32 for the large ones. */
 private val budlumShapes = Shapes(
     extraSmall = RoundedCornerShape(0.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(8.dp),
-    large = RoundedCornerShape(12.dp),
-    extraLarge = RoundedCornerShape(12.dp),
+    small = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(32.dp),
+    extraLarge = RoundedCornerShape(32.dp),
 )
 
 /**

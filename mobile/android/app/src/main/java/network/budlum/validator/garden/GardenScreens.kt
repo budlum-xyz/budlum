@@ -17,16 +17,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -120,12 +117,25 @@ fun GardenApp(
             },
         ),
         SpotlightEntry(
+            title = stringResource(R.string.g_search_jump_posts),
+            detail = stringResource(R.string.g_posts),
+            keywords = stringResource(R.string.g_keys_posts),
+            onSelect = {
+                if (state.seated) {
+                    tab = RailMark.Posts.ordinal
+                    step = Step.Garden
+                } else {
+                    step = Step.Join
+                }
+            },
+        ),
+        SpotlightEntry(
             title = stringResource(R.string.g_search_jump_people),
             detail = stringResource(R.string.g_people),
             keywords = stringResource(R.string.g_keys_people),
             onSelect = {
                 if (state.seated) {
-                    tab = 1
+                    tab = RailMark.People.ordinal
                     step = Step.Garden
                 } else {
                     step = Step.Join
@@ -138,7 +148,7 @@ fun GardenApp(
             keywords = stringResource(R.string.g_keys_status),
             onSelect = {
                 if (state.seated) {
-                    tab = 2
+                    tab = RailMark.Status.ordinal
                     step = Step.Garden
                 } else {
                     step = Step.Setup
@@ -363,14 +373,14 @@ fun GardenApp(
                     CodeJoinScreen(
                         model = model,
                         onJoined = {
-                            tab = 1
+                            tab = RailMark.People.ordinal
                             step = Step.Garden
                         },
                     )
                     val seated = model.state.myKey.isNotEmpty() && model.state.seated
                     LaunchedEffect(seated) {
                         if (seated) {
-                            tab = 1
+                            tab = RailMark.People.ordinal
                             step = Step.Garden
                         }
                     }
@@ -392,59 +402,37 @@ fun GardenApp(
                         }.getOrDefault("")
                     }.ifBlank { stringResource(R.string.g_my_network) }
 
+                    val current = RailMark.entries.getOrElse(tab) { RailMark.Room }
                     TopBar(
                         title = activeTitle,
                         skin = skin,
                         onSkinChange = { model.selectSkin(it) },
                         onBack = { step = Step.Choose },
+                        // The design file heads the room with a portrait and the
+                        // group's name, and keeps the member count beside it.
+                        portrait = true,
+                        subtitle = railSubtitle(current, state),
                     )
-                    val peopleLabel = if (state.waitingCount > 0) {
-                        stringResource(R.string.g_people) + " · " + state.waitingCount
-                    } else {
-                        stringResource(R.string.g_people)
-                    }
-                    val titles = listOf(
-                        stringResource(R.string.g_room),
-                        peopleLabel,
-                        stringResource(R.string.g_status),
-                    )
-                    TabRow(
-                        selectedTabIndex = tab,
-                        containerColor = skin.surface.copy(alpha = 0.88f),
-                        contentColor = skin.surfaceInk,
-                        indicator = { positions ->
-                            if (tab < positions.size) {
-                                TabRowDefaults.SecondaryIndicator(
-                                    modifier = Modifier.tabIndicatorOffset(positions[tab]),
-                                    color = skin.accentOnSurface,
-                                )
+                    // The file's primary way between screens is a rail of line
+                    // marks down the left, not a row of tabs across the top; a
+                    // tab row was what the phone had while the rail was not
+                    // drawn yet.
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        GardenRail(
+                            current = current,
+                            skin = skin,
+                            badges = mapOf(RailMark.People to state.waitingCount),
+                            onChoose = { tab = it.ordinal },
+                        )
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            when (current) {
+                                RailMark.Room -> ChatScreen(model)
+                                RailMark.Posts -> PostsScreen(model)
+                                RailMark.People -> PeopleScreen(model)
+                                RailMark.Status -> WorkScreen(model) {
+                                    tab = RailMark.Room.ordinal
+                                }
                             }
-                        },
-                        divider = { Rule(skin = skin, color = skin.rule) },
-                    ) {
-                        titles.forEachIndexed { index, title ->
-                            Tab(
-                                selected = tab == index,
-                                onClick = { tab = index },
-                                text = {
-                                    Label(
-                                        text = title,
-                                        skin = skin,
-                                        color = if (tab == index) {
-                                            skin.surfaceInk
-                                        } else {
-                                            skin.surfaceMuted
-                                        },
-                                    )
-                                },
-                            )
-                        }
-                    }
-                    when (tab) {
-                        0 -> ChatScreen(model)
-                        1 -> PeopleScreen(model)
-                        else -> WorkScreen(model) {
-                            tab = 0
                         }
                     }
                 }
@@ -463,6 +451,8 @@ private fun TopBar(
     skin: Skin,
     onSkinChange: (Skin) -> Unit,
     onBack: () -> Unit,
+    portrait: Boolean = false,
+    subtitle: String = "",
 ) {
     Column(
         modifier = Modifier
@@ -477,6 +467,7 @@ private fun TopBar(
             Row(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
+                    .heightIn(min = 48.dp)
                     .clickable(role = Role.Button, onClick = onBack)
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -498,14 +489,55 @@ private fun TopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Label(title, skin = skin, color = skin.ink)
+            if (portrait) {
+                // The room's head in the design file: a round portrait, the
+                // name, and a quieter line under it. The portrait is the
+                // group's key colour, not a picture nobody uploaded.
+                Portrait(round = true, fill = skin.accentOnSurface)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = if (portrait) {
+                        MaterialTheme.typography.titleMedium
+                    } else {
+                        MaterialTheme.typography.labelSmall
+                    },
+                    color = skin.ink,
+                    maxLines = 1,
+                )
+                if (subtitle.isNotEmpty()) {
+                    Label(subtitle, skin = skin, color = skin.muted)
+                }
+            }
             GardenBrandMark(skin = skin, height = 11.dp, onSurface = false)
         }
         Rule(skin = skin, color = skin.rule)
+    }
+}
+
+/**
+ * The quieter line under the room's name: what the chosen rail mark is
+ * about, said with the chain's own numbers rather than a slogan.
+ */
+@Composable
+private fun railSubtitle(mark: RailMark, state: GardenState): String {
+    val people = state.people.size
+    return when (mark) {
+        RailMark.Room -> stringResource(R.string.g_room) + " · " + people + " " +
+            stringResource(R.string.g_validators).lowercase()
+        RailMark.Posts -> stringResource(R.string.g_posts) + " · " + state.posts.size
+        RailMark.People -> if (state.waitingCount > 0) {
+            stringResource(R.string.g_people) + " · " + state.waitingCount + " " +
+                stringResource(R.string.g_waiting).lowercase()
+        } else {
+            stringResource(R.string.g_people) + " · " + people
+        }
+        RailMark.Status -> stringResource(R.string.g_status)
     }
 }
 
@@ -611,6 +643,28 @@ private fun WorkScreen(
                     value = (garden?.optInt("active_validators") ?: 0).toString(),
                     skin = skin,
                 )
+                // The three the status card was missing: how far the chain
+                // is, how many phones this one can reach, and whether the
+                // host - the one phone a Garden cannot run without - answers.
+                Rule(skin = skin)
+                Fact(
+                    name = stringResource(R.string.g_block, garden?.optLong("height") ?: 0L),
+                    value = (garden?.optInt("connected_peers") ?: 0).toString() + " " +
+                        stringResource(R.string.g_connected).lowercase(),
+                    skin = skin,
+                )
+                if (garden?.has("host_present") == true) {
+                    Rule(skin = skin)
+                    val hostUp = garden.optBoolean("host_present")
+                    Fact(
+                        name = stringResource(R.string.g_host_badge),
+                        value = stringResource(
+                            if (hostUp) R.string.g_host_reachable else R.string.g_host_unreachable,
+                        ),
+                        skin = skin,
+                        valueColor = if (hostUp) skin.accentOnSurface else skin.danger,
+                    )
+                }
             }
         }
 

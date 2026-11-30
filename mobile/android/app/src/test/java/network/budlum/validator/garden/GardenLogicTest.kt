@@ -136,6 +136,24 @@ class GardenLogicTest {
     }
 
     @Test
+    fun theRoomAndTheWallSplitOnWhatTheChainFiledAndBlocksOpenOnce() {
+        // What the chain filed decides the screen, not the mime: a picture
+        // said in the Room stays a message, a picture shared is a post.
+        assertTrue(GardenLogic.isMessageKind("message"))
+        assertFalse(GardenLogic.isMessageKind("post"))
+        assertFalse(GardenLogic.isMessageKind("image"))
+        // A label this app does not know is not quietly speech.
+        assertFalse(GardenLogic.isMessageKind("sticker"))
+        assertFalse(GardenLogic.isMessageKind(""))
+
+        // The first line opens its block, the next line in the same block
+        // does not, and a later block opens again.
+        assertTrue(GardenLogic.startsNewBlock(null, 4L))
+        assertFalse(GardenLogic.startsNewBlock(4L, 4L))
+        assertTrue(GardenLogic.startsNewBlock(4L, 9L))
+    }
+
+    @Test
     fun englishAndTurkishStringsHaveMatchingKeys() {
         val enPath = resolveProjectFile("mobile/android/app/src/main/res/values/strings.xml")
         val trPath = resolveProjectFile("mobile/android/app/src/main/res/values-tr/strings.xml")

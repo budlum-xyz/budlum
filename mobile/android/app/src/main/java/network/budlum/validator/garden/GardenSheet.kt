@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -194,7 +195,7 @@ fun PillButton(
 ) {
     val haptic = LocalHapticFeedback.current
     val activeEdge = skin.accentOnSurface
-    val disabledColor = if (skin.isDark) Color(0xFF4A5047) else Color(0xFFA7ACA4)
+    val disabledColor = if (skin.isDark) Color(0xFF333333) else Color(0xFFBDBDBD)
     val edge = if (enabled) activeEdge else disabledColor
     val fill = when {
         !primary -> Color.Transparent
@@ -210,6 +211,7 @@ fun PillButton(
         modifier = modifier
             .background(fill, RoundedCornerShape(CONTROL_RADIUS))
             .border(BorderStroke(1.dp, edge), RoundedCornerShape(CONTROL_RADIUS))
+            .heightIn(min = 48.dp)
             .clickable(enabled = enabled, role = Role.Button) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onTap()
@@ -412,7 +414,7 @@ fun SpotlightBar(
                     text = stringResource(R.string.g_close),
                     skin = skin,
                     color = skin.accentOnSurface,
-                    modifier = Modifier.clickable { query = "" },
+                    modifier = Modifier.heightIn(min = 48.dp).clickable { query = "" },
                 )
             }
         }
@@ -437,6 +439,7 @@ fun SpotlightBar(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clickable {
                                     query = ""
                                     item.onSelect()
@@ -494,6 +497,7 @@ fun BudlumPage(
                     Row(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
+                            .heightIn(min = 48.dp)
                             .clickable(role = Role.Button, onClick = onBack)
                             .padding(vertical = 6.dp, horizontal = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,

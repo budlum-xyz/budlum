@@ -13,7 +13,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -86,15 +89,15 @@ enum class Skin(
 ) {
     Page(
         behind = Color(0xFFFBFCFA),
-        surface = Color(0xFFFBFCFA),
+        surface = Color(0xFFFFFFFF),
         ink = Color(0xFF060705),
         surfaceInk = Color(0xFF060705),
-        muted = Color(0xFF5D635A),
-        surfaceMuted = Color(0xFF5D635A),
-        rule = Color(0xFFE0E4DC),
+        muted = Color(0xFF333333),
+        surfaceMuted = Color(0xFF333333),
+        rule = Color(0xFFE6E6E6),
         surfaceRule = Color(0xFFE6E6E6),
-        accent = Color(0xFF566B49),
-        accentOnSurface = Color(0xFF566B49),
+        accent = Color(0xFF060705),
+        accentOnSurface = Color(0xFF060705),
         danger = Color(0xFF8C0000),
         isDark = false,
     ),
@@ -103,27 +106,27 @@ enum class Skin(
         surface = Color(0xFFFBFCFA),
         ink = Color(0xFF060705),
         surfaceInk = Color(0xFF060705),
-        muted = Color(0xFF263022),
-        surfaceMuted = Color(0xFF5D635A),
-        rule = Color(0xFF7B916D),
-        surfaceRule = Color(0xFFD9E0D4),
+        muted = Color(0xFF333333),
+        surfaceMuted = Color(0xFF333333),
+        rule = Color(0xFF899D7C),
+        surfaceRule = Color(0xFFE6E6E6),
         accent = Color(0xFF060705),
-        accentOnSurface = Color(0xFF566B49),
-        danger = Color(0xFF6E0000),
+        accentOnSurface = Color(0xFF060705),
+        danger = Color(0xFF060705),
         isDark = false,
     ),
     Ground(
         behind = Color(0xFF060705),
-        surface = Color(0xFF0E100C),
+        surface = Color(0xFF191919),
         ink = Color(0xFFFBFCFA),
         surfaceInk = Color(0xFFFBFCFA),
-        muted = Color(0xFF9EA69A),
-        surfaceMuted = Color(0xFF9EA69A),
-        rule = Color(0xFF252A22),
-        surfaceRule = Color(0xFF252A22),
+        muted = Color(0xFFBDBDBD),
+        surfaceMuted = Color(0xFFBDBDBD),
+        rule = Color(0xFF333333),
+        surfaceRule = Color(0xFF333333),
         accent = Color(0xFF98AE89),
         accentOnSurface = Color(0xFF98AE89),
-        danger = Color(0xFFF27272),
+        danger = Color(0xFFFBFCFA),
         isDark = true,
     );
 
@@ -240,6 +243,7 @@ fun Glyph(
     Box(
         modifier = modifier
             .size(size + 14.dp)
+            .heightIn(min = 48.dp)
             .clickable(enabled = enabled, role = Role.Button) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onTap()
@@ -281,7 +285,7 @@ fun RuleButton(
     } else {
         ink ?: resolvedAccent
     }
-    val disabledColor = if (skin.isDark) Color(0xFF4A5047) else Color(0xFFA7ACA4)
+    val disabledColor = if (skin.isDark) Color(0xFF333333) else Color(0xFFBDBDBD)
     val bg = when {
         !filled -> Color.Transparent
         enabled -> activeRule
@@ -295,6 +299,7 @@ fun RuleButton(
                 color = if (enabled) activeRule else disabledColor,
                 shape = RoundedCornerShape(CONTROL_RADIUS),
             )
+            .heightIn(min = 48.dp)
             .clickable(enabled = enabled, role = Role.Button) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onTap()
@@ -358,8 +363,8 @@ fun gardenTextFieldColors(skin: Skin): TextFieldColors =
         unfocusedBorderColor = skin.surfaceRule,
         focusedPlaceholderColor = skin.surfaceMuted,
         unfocusedPlaceholderColor = skin.surfaceMuted,
-        focusedContainerColor = if (skin.isDark) Color(0xFF141712) else Color(0xFFF6F8F4),
-        unfocusedContainerColor = if (skin.isDark) Color(0xFF11130F) else Color(0xFFF8FAF6),
+        focusedContainerColor = if (skin.isDark) Color(0xFF191919) else Color(0xFFFFFFFF),
+        unfocusedContainerColor = if (skin.isDark) Color(0xFF191919) else Color(0xFFFFFFFF),
     )
 
 /**
@@ -392,8 +397,8 @@ fun SkinSwitch(
             val borderColor = when {
                 selected && current.isDark -> Page
                 selected -> Ink
-                option == Skin.Ground -> Color(0xFF3A3F38)
-                else -> Color(0xFFC9CFC5)
+                option == Skin.Ground -> Color(0xFF333333)
+                else -> Color(0xFFBDBDBD)
             }
             Box(
                 modifier = Modifier
@@ -401,6 +406,7 @@ fun SkinSwitch(
                     .background(option.behind, RoundedCornerShape(2.dp))
                     .border(if (selected) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(2.dp))
                     .semantics { contentDescription = desc }
+                    .heightIn(min = 48.dp)
                     .clickable(role = Role.RadioButton) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSelect(option)
@@ -557,10 +563,10 @@ fun KeySquare(key: String, size: Dp = 40.dp) {
 private val SQUARES = listOf(
     Color(0xFF98AE89),
     Color(0xFF899D7C),
-    Color(0xFF566B49),
-    Color(0xFF2B3327),
-    Color(0xFF666B63),
-    Color(0xFF8C0000),
+    Color(0xFF8D9D89),
+    Color(0xFFA4BF8F),
+    Color(0xFFAE9A89),
+    Color(0xFFAE89AA),
 )
 
 /** Where the app came from, for the one place that has to say it. */
@@ -577,3 +583,169 @@ fun Stack(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
         content()
     }
 }
+
+/**
+ * The marks in the rail down the left of a Garden, in the order the design
+ * file stacks them: the talk, the wall, the people, and the chain.
+ *
+ * The ordinal is the screen index the navigator keeps, so a jump from the
+ * spotlight bar and a tap on the rail land on the same screen.
+ */
+enum class RailMark {
+    /** A speech bubble: the Room, where the group talks. */
+    Room,
+
+    /** Two stacked cards: Posts, the wall of what the group shared. */
+    Posts,
+
+    /** A cube: the people in the Garden, and who is waiting at the door. */
+    People,
+
+    /** Three blocks: the chain this phone validates and what it holds. */
+    Status,
+}
+
+/**
+ * One mark of the rail, drawn rather than shipped as an image.
+ *
+ * The design file uses single-weight line icons in one colour and no fills,
+ * and draws the chosen one heavier. Drawing them keeps the APK free of an
+ * icon font, and the chosen state is the same geometry in the accent colour
+ * and a thicker stroke instead of a second asset.
+ */
+@Composable
+fun RailIcon(
+    mark: RailMark,
+    selected: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(26.dp)) {
+        val w = size.width
+        val h = size.height
+        val weight = if (selected) 2.2.dp.toPx() else 1.5.dp.toPx()
+        val stroke = Stroke(width = weight, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (mark) {
+            RailMark.Room -> {
+                val bubble = Path().apply {
+                    moveTo(w * 0.14f, h * 0.18f)
+                    lineTo(w * 0.86f, h * 0.18f)
+                    lineTo(w * 0.86f, h * 0.66f)
+                    lineTo(w * 0.46f, h * 0.66f)
+                    lineTo(w * 0.28f, h * 0.86f)
+                    lineTo(w * 0.28f, h * 0.66f)
+                    lineTo(w * 0.14f, h * 0.66f)
+                    close()
+                }
+                drawPath(bubble, tint, style = stroke)
+            }
+            RailMark.Posts -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.22f, h * 0.10f),
+                    size = Size(w * 0.64f, h * 0.46f),
+                    cornerRadius = CornerRadius(2.dp.toPx()),
+                    style = stroke,
+                )
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.12f, h * 0.40f),
+                    size = Size(w * 0.64f, h * 0.46f),
+                    cornerRadius = CornerRadius(2.dp.toPx()),
+                    style = stroke,
+                )
+            }
+            RailMark.People -> {
+                // The cube the floor is tiled with, as a line drawing: a
+                // hexagon with the three inner edges that make it read as a box.
+                val cube = Path().apply {
+                    moveTo(w * 0.50f, h * 0.08f)
+                    lineTo(w * 0.88f, h * 0.29f)
+                    lineTo(w * 0.88f, h * 0.71f)
+                    lineTo(w * 0.50f, h * 0.92f)
+                    lineTo(w * 0.12f, h * 0.71f)
+                    lineTo(w * 0.12f, h * 0.29f)
+                    close()
+                }
+                drawPath(cube, tint, style = stroke)
+                drawLine(tint, Offset(w * 0.12f, h * 0.29f), Offset(w * 0.50f, h * 0.50f), weight, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.88f, h * 0.29f), Offset(w * 0.50f, h * 0.50f), weight, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.50f, h * 0.50f), Offset(w * 0.50f, h * 0.92f), weight, StrokeCap.Round)
+            }
+            RailMark.Status -> {
+                val block = Size(w * 0.34f, h * 0.26f)
+                val corner = CornerRadius(1.5.dp.toPx())
+                drawRoundRect(tint, Offset(w * 0.33f, h * 0.12f), block, corner, style = stroke)
+                drawRoundRect(tint, Offset(w * 0.12f, h * 0.50f), block, corner, style = stroke)
+                drawRoundRect(tint, Offset(w * 0.54f, h * 0.50f), block, corner, style = stroke)
+            }
+        }
+    }
+}
+
+/**
+ * The rail: one column of marks, the current one in the accent colour on a
+ * quiet tile, and a count beside a mark that has something waiting.
+ *
+ * Every mark is a 48 dp target: the icon is small, the tap is not.
+ */
+@Composable
+fun GardenRail(
+    current: RailMark,
+    skin: Skin,
+    onChoose: (RailMark) -> Unit,
+    modifier: Modifier = Modifier,
+    badges: Map<RailMark, Int> = emptyMap(),
+) {
+    val haptic = LocalHapticFeedback.current
+    Column(
+        modifier = modifier
+            .width(RAIL_WIDTH)
+            .fillMaxHeight()
+            .background(skin.surface.copy(alpha = 0.88f))
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        RailMark.entries.forEach { mark ->
+            val chosen = mark == current
+            val badge = badges[mark] ?: 0
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(
+                        if (chosen) skin.surfaceRule.copy(alpha = 0.55f) else Color.Transparent,
+                        RoundedCornerShape(CONTROL_RADIUS),
+                    )
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Tab) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onChoose(mark)
+                    }
+                    .semantics { contentDescription = mark.name },
+                contentAlignment = Alignment.Center,
+            ) {
+                RailIcon(
+                    mark = mark,
+                    selected = chosen,
+                    tint = if (chosen) skin.accentOnSurface else skin.surfaceInk,
+                )
+                if (badge > 0) {
+                    Text(
+                        text = badge.coerceAtMost(99).toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (skin.isDark) Ink else Chalk,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = 4.dp)
+                            .background(skin.accentOnSurface, RoundedCornerShape(CONTROL_RADIUS))
+                            .padding(horizontal = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** The rail's width: a 48 dp target with a hair of air either side. */
+internal val RAIL_WIDTH = 56.dp

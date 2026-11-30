@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -369,6 +370,7 @@ private fun DestinationMenu(
                 style = MaterialTheme.typography.labelSmall,
                 color = skin.ink,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clickable { onGo(goes) }
                     .padding(vertical = 5.dp),
             )
@@ -384,6 +386,7 @@ private fun DestinationMenu(
                 style = MaterialTheme.typography.labelSmall,
                 color = skin.muted,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clickable(onClick = onJoin)
                     .padding(vertical = 4.dp),
             )
@@ -392,6 +395,7 @@ private fun DestinationMenu(
                 style = MaterialTheme.typography.labelSmall,
                 color = skin.muted,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clickable(onClick = onChoose)
                     .padding(vertical = 4.dp),
             )

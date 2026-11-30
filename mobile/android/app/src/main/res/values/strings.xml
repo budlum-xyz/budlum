@@ -227,4 +227,20 @@
     <string name="g_keys_setup">setup permissions battery notifications</string>
     <string name="g_keys_testnet">testnet faucet rpc balance</string>
     <string name="g_all_options">all options</string>
+    <string name="g_posts">Posts</string>
+    <string name="g_nothing_shared">nothing shared yet</string>
+    <string name="g_share_post">Share a photo or a file</string>
+    <string name="g_search_jump_posts">Posts</string>
+    <string name="g_keys_posts">posts wall photos files shared</string>
+    <string name="g_sticker_start">start the talk with a sticker</string>
+    <string name="g_sticker_hello">hello</string>
+    <string name="g_sticker_back">come back soon</string>
+    <string name="g_sticker_who">who is here?</string>
+    <string name="g_stickers">Stickers</string>
+    <string name="g_preview_host">host %1$s</string>
+    <string name="g_preview_seats">%1$d of %2$d seats taken</string>
+    <string name="g_connected">Connected</string>
+    <string name="g_host_reachable">host reachable</string>
+    <string name="g_host_unreachable">host not reachable</string>
+    <string name="g_room_head">the room of %1$s</string>
 </resources>

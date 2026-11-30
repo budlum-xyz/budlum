@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -138,7 +139,7 @@ private fun CodeRow(model: GardenModel) {
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(
-                    modifier = Modifier.clickable(enabled = state.code.isNotBlank()) {
+                    modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = state.code.isNotBlank()) {
                         clipboard.setText(AnnotatedString(state.code))
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         copied = true
@@ -446,6 +447,7 @@ fun CodeJoinScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clickable { showLinkBox = !showLinkBox },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,

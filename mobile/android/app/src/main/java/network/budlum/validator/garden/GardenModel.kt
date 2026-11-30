@@ -47,6 +47,8 @@ data class ChatLine(
     val verified: Boolean = false,
     val picture: androidx.compose.ui.graphics.ImageBitmap? = null,
     val sending: Boolean = false,
+    /** What the chain filed it as: `message`, `post` or `image`. */
+    val kind: String = GardenLogic.KIND_MESSAGE,
 ) {
     val isFile: Boolean get() = !mime.startsWith("text/") || picture != null
 }
@@ -71,6 +73,8 @@ data class GardenState(
         batteryFamily = "",
     ),
     val messages: List<ChatLine> = emptyList(),
+    /** What the group shared rather than said: posts and pictures, newest first. */
+    val posts: List<ChatLine> = emptyList(),
     val myKey: String = "",
     val aloneHere: Boolean = true,
     val people: List<Person> = emptyList(),
@@ -269,7 +273,7 @@ class GardenModel(
             JSONObject(feed).optJSONArray("items") ?: JSONArray()
         }.getOrElse { JSONArray() }
 
-        val known = state.messages.filterNot { it.sending }.associateBy { it.id }
+        val known = (state.messages + state.posts).filterNot { it.sending }.associateBy { it.id }
         val lines = mutableListOf<ChatLine>()
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index) ?: continue
@@ -280,6 +284,7 @@ class GardenModel(
                 continue
             }
             val mime = item.optString("mime")
+            val kind = item.optString("kind").ifBlank { GardenLogic.KIND_MESSAGE }
             var verified = false
             var picture: androidx.compose.ui.graphics.ImageBitmap? = null
             var text: String? = null
@@ -310,14 +315,29 @@ class GardenModel(
                     heldHere = item.optBoolean("held_here"),
                     verified = verified,
                     picture = picture,
+                    kind = kind,
                 ),
             )
+        }
+        // The feed answers newest first; the Room reads oldest first, the way
+        // a conversation is read, and Posts keep the feed's order, the way a
+        // wall is read. The two are split on what the chain filed each object
+        // as, not on its mime: a photo said in the Room is a message with a
+        // picture, a photo shared on the wall is a post.
+        val chronological = lines.asReversed()
+        val said = chronological.filter { GardenLogic.isMessageKind(it.kind) }
+        // A line this phone is still sending stays on screen until the chain
+        // answers with it; before this it vanished on the next refresh and came
+        // back a block later, which read as the message being lost.
+        val stillSending = state.messages.filter { pending ->
+            pending.sending && said.none { it.author == pending.author && it.text == pending.text }
         }
         val activeCode = runCatching { phone.codeNow() }.getOrNull()
         state = state.copy(
             status = status,
             canReturn = GardenLogic.canReturnToGarden(status),
-            messages = lines.asReversed(),
+            messages = said + stillSending,
+            posts = lines.filterNot { GardenLogic.isMessageKind(it.kind) },
             myKey = me,
             aloneHere = alone,
             people = folk,
@@ -511,7 +531,21 @@ class GardenModel(
                     val json = JSONObject(phone.readRecord(trimmed).json)
                     val owner = json.optString("owner").take(16)
                     val until = stamp(json.optLong("expires_at_ms"))
-                    app.getString(R.string.g_preview_invited, owner, until)
+                    // The card names the host and says how full the Garden
+                    // is, when the record carries them: a person agreeing to
+                    // join should know whose network it is and whether there
+                    // is a seat left, before the tap and not after.
+                    val lines = mutableListOf(app.getString(R.string.g_preview_invited, owner, until))
+                    val host = json.optString("host").take(16)
+                    if (host.isNotEmpty() && host != owner) {
+                        lines.add(app.getString(R.string.g_preview_host, host))
+                    }
+                    val seatsTotal = json.optInt("peers_total", 0)
+                    if (seatsTotal > 0) {
+                        val taken = json.optJSONArray("peers")?.length() ?: json.optInt("peers", 0)
+                        lines.add(app.getString(R.string.g_preview_seats, taken, seatsTotal))
+                    }
+                    lines.joinToString("\n")
                 }.getOrElse { "" }
             }
             state = state.copy(
