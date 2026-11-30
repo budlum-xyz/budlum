@@ -673,11 +673,15 @@ impl AdapterSpec {
             // spec still reaches `new`; the door refuses it before admission,
             // and `has_pinned_trust_anchor` refuses it again at the bridge.
             Self::ArweaveSpOra { network, pinned } => box_with_golden(
-                || match pinned {
-                    Some(pin) => pin.build_adapter(network),
-                    None => crate::cross_domain::external::arweave_spora::ArweaveSpOraAdapter::new(
-                        network,
-                    ),
+                || {
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::arweave_spora::ArweaveSpOraAdapter::new(
+                                network,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
                 },
                 golden,
                 crate::cross_domain::external::arweave_spora::ArweaveSpOraAdapter::with_golden,
@@ -713,13 +717,15 @@ impl AdapterSpec {
                 crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::with_golden,
             ),
             Self::OuroborosMithril { network, pinned } => box_with_golden(
-                || match pinned {
-                    Some(pin) => pin.build_adapter(network),
-                    None => {
-                        crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
-                            network, 0,
-                        )
-                    }
+                || {
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
+                                network, 0,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
                 },
                 golden,
                 crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::with_golden,
@@ -755,13 +761,15 @@ impl AdapterSpec {
                 crate::cross_domain::external::stellar_fba::StellarScpAdapter::with_golden,
             ),
             Self::SymbioticVault { network, pinned } => box_with_golden(
-                || match pinned {
-                    Some(pin) => pin.build_adapter(network),
-                    None => {
-                        crate::cross_domain::external::symbiotic_vault::SymbioticVaultAdapter::new(
-                            network,
-                        )
-                    }
+                || {
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::symbiotic_vault::SymbioticVaultAdapter::new(
+                                network,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
                 },
                 golden,
                 crate::cross_domain::external::symbiotic_vault::SymbioticVaultAdapter::with_golden,
