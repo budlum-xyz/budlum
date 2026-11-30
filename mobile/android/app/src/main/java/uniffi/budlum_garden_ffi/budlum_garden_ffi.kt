@@ -679,6 +679,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_budlum_garden_ffi_checksum_method_gardenphone_code_now(
     ): Int
+    external fun uniffi_budlum_garden_ffi_checksum_method_gardenphone_code_was_guessed_at(
+    ): Int
     external fun uniffi_budlum_garden_ffi_checksum_method_gardenphone_create(
     ): Int
     external fun uniffi_budlum_garden_ffi_checksum_method_gardenphone_feed(
@@ -753,6 +755,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_budlum_garden_ffi_fn_method_gardenphone_code_now(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_budlum_garden_ffi_fn_method_gardenphone_code_was_guessed_at(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_budlum_garden_ffi_fn_method_gardenphone_create(`ptr`: Long,`title`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_budlum_garden_ffi_fn_method_gardenphone_feed(`ptr`: Long,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -918,6 +922,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_budlum_garden_ffi_checksum_method_gardenphone_code_now() and 0xFFFF) != 9943) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_budlum_garden_ffi_checksum_method_gardenphone_code_was_guessed_at() and 0xFFFF) != 64272) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_budlum_garden_ffi_checksum_method_gardenphone_create() and 0xFFFF) != 3217) {
@@ -1389,6 +1396,15 @@ public interface GardenPhoneInterface {
     fun `codeNow`(): GardenCode?
     
     /**
+     * True when the last code was shut because somebody guessed at it.
+     *
+     * Sticky until a new code is opened: the screen may ask any time after
+     * the desk went away and still get the reason. A code that was used, or
+     * that simply ran out, answers false.
+     */
+    fun `codeWasGuessedAt`(): kotlin.Boolean
+    
+    /**
      * Start a Garden and become its host.
      *
      * A host is dialled by everyone it invites, so unlike a joiner it
@@ -1716,6 +1732,26 @@ open class GardenPhone: Disposable, AutoCloseable, GardenPhoneInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_budlum_garden_ffi_fn_method_gardenphone_code_now(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * True when the last code was shut because somebody guessed at it.
+     *
+     * Sticky until a new code is opened: the screen may ask any time after
+     * the desk went away and still get the reason. A code that was used, or
+     * that simply ran out, answers false.
+     */override fun `codeWasGuessedAt`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_budlum_garden_ffi_fn_method_gardenphone_code_was_guessed_at(
         it,
         _status)
 }
