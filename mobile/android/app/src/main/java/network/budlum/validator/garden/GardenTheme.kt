@@ -23,8 +23,11 @@ import network.budlum.validator.R
  * invented: a colour that is not in the tokens is not in this file.
  *
  * The radii come from the same place, and they matter more than they
- * look: panels and rows are square because the grid is the interface,
- * not decoration, and only controls and chips are allowed to soften.
+ * look: a panel is 16, measured on the chat shell in the file (`43:30406`,
+ * `43:28885`, both 1080 wide with `r=16`), and a control or a chip is 8.
+ * The role-named copy the Garden screens read lives in
+ * [GardenDesignTokens]; this file keeps the Material scheme built from the
+ * same values so a stock component cannot arrive in another palette.
  */
 private val Page = Color(0xFFFBFCFA)
 private val Ground = Color(0xFF060705)
@@ -50,19 +53,30 @@ private val budlumColors = lightColorScheme(
     onSurface = Ink,
     surfaceVariant = Faint,
     onSurfaceVariant = Ink,
-    outline = Mute,
+    // A boundary a person has to see is the ink token, not the passive grey:
+    // #BDBDBD on the page measures 1.83:1, under the 3.0 a control boundary
+    // needs, while #060705 on the same page measures 19.3:1. Both are measured
+    // tokens from the file; only one of them can carry a border.
+    outline = Ground,
     outlineVariant = Faint,
     error = Flow,
     onError = Chalk,
 )
 
-/** Panel and row square, control and chip 8, shell 12 - the token radii. */
+/**
+ * Panel and control 16, the bare radius 0.
+ *
+ * The shapes were 0 / 8 / 8 / 16 / 16. The frames the Garden screens are
+ * measured from contain 16 and 32 and no 8, so a control corner at 8 was a
+ * value nobody measured: on a real screen Material's small component would
+ * have rounded where the design file is square-cornered at 16.
+ */
 private val budlumShapes = Shapes(
     extraSmall = RoundedCornerShape(0.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(8.dp),
-    large = RoundedCornerShape(12.dp),
-    extraLarge = RoundedCornerShape(12.dp),
+    small = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(32.dp),
 )
 
 private val budlum = FontFamily(Font(R.font.budlum_regular))

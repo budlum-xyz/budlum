@@ -35,10 +35,10 @@ concurrency:
   # `testnet-50` and `consensus-of-consensuses` are exempt for the same reason,
   # measured on the Garden branch on 2026-11-27: of the last 100 runs on it, 59
   # ended `cancelled`, and the last 40 CI runs carried only 4 distinct heads in
-  # 51 minutes (one every 13 minutes). This branch carries a pull request into
-  # `consensus-of-consensuses`, so the same rule applies here: a new head used
-  # to cancel the suite that was measuring the previous one, and the determinism
-  # jobs died that way twice in a row.
+  # 51 minutes (one every 13 minutes). On the head sampled at 22:50 the counters
+  # read 86 queued, 6 in progress, 2 skipped and 1 success, so the suite never
+  # produced a table to read. A queued run costs wall clock; a cancelled one
+  # costs the measurement, and these two branches exist to produce one.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.run_attempt == '1' &&
     github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' &&
     github.base_ref != 'testnet-50' &&
@@ -49,6 +49,17 @@ permissions:
 
 jobs:
   budlum-pq-build:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Budlum Core PQ build
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -83,6 +94,17 @@ jobs:
           cargo check --no-default-features --features "pq-ml-dsa wallet-ml-dsa"
           cargo clippy --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets -- -D warnings
   budlum-pq-crypto:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Budlum Core PQ crypto test
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -132,6 +154,17 @@ jobs:
           done
           grep -E 'test result:' /tmp/mldsa-tests.log
   budlum-pq-aa:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Budlum Core PQ account abstraction test
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -183,6 +216,17 @@ jobs:
           done
           grep -E 'test result:' /tmp/aa-tests.log
   budlum-lib-test:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Budlum Core library test
     runs-on: ubuntu-latest
     # Warm-cache runs take ~69m across 6,739 library tests; cold-cache runs hit
@@ -282,6 +326,17 @@ jobs:
           cargo test --locked --features agg-native-backend --test agg_devnet -- --nocapture 2>&1 | tee /tmp/agg-devnet.log
           grep -Eq 'a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes \.\.\. ok' /tmp/agg-devnet.log
   budlum-bpqs:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Crates/bpqs was a package no workflow tested - the
     # fuzz target and a cargo-hack check were not a test gate. The research
     # line's KAT freeze, its quota counter and its verifier refusals all live
@@ -319,6 +374,17 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored full_size_ceremony_l5
   budlum-quality:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Budlum Core quality
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -1081,6 +1147,17 @@ jobs:
           printf '::error::canary surface: %s reason line(s) above; 0 means the self-tests pass when re-run - the failing step itself is the finding\n' "$(sed -e 's/\x1b\[[0-9;]*m//g' "$tmp" | grep -cE '^(FAIL |error|thread |panicked)')"
           rm -f "$tmp"
   budzero:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: BudZero / BudZKVM
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -1120,6 +1197,17 @@ jobs:
         run: cargo fmt --all -- --check
 
   bud-e2e-invariants:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # 9 module-independence invariants as a named REQUIRED
     # job. Name canary: if an invariant is deleted or renamed the gate
     # FAILs even if `cargo test` stays green (vacuous-gate protection, with canary).
@@ -1148,6 +1236,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-e2e /tmp/bud-e2e.txt
 
   economy-invariants:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # EIP-1559 + reward-pool + committed-supply denominator locks.
     # Name canary prevents a vacuous green if tests are renamed/deleted.
     name: Economy Invariants
@@ -1176,6 +1275,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- economy-invariants /tmp/economy-invariants.txt
 
   fork-choice-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # per-domain fork-choice/lifecycle named tests.
     # Name canary prevents a vacuous green if fork-choice tests are renamed/deleted.
     name: Fork-Choice Invariants
@@ -1204,6 +1314,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- fork-choice /tmp/fork-choice-gate.txt
 
   storage-provider-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # StorageProvider trait + mock implementation named tests.
     name: StorageProvider Gate
     runs-on: ubuntu-latest
@@ -1238,6 +1359,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-provider /tmp/storage-provider-gate.txt
 
   node-classification-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # full/archive node classification + pruning policy named tests.
     # Name canary prevents a vacuous green if classification tests are renamed/deleted.
     name: Node Classification
@@ -1265,6 +1397,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- node-classification /tmp/node-classification-gate.txt
 
   network-hardening-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # network hardening named tests.
     # Name canary prevents a vacuous green if H5/H11.12 tests are renamed/deleted.
     name: Network Hardening
@@ -1306,6 +1449,17 @@ jobs:
 
 
   domain-tag-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # The cryptographic domain-separation inventory must match the source tree.
     name: Domain Tag Inventory
     runs-on: ubuntu-latest
@@ -1320,6 +1474,17 @@ jobs:
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- domain-tags
 
   serialize-map-keys-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # A Serialize struct must not key a map by bytes or a tuple: serde_json
     # refuses such keys at the first entry, and the V2 snapshot is JSON.
     name: Serialize Map Keys Are Strings
@@ -1335,6 +1500,17 @@ jobs:
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- serialize-map-keys-are-strings
 
   poa-compliance-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # MASAK/AML hooks are isolated to PoA domains only.
     name: PoA Compliance Isolation
     runs-on: ubuntu-latest
@@ -1361,6 +1537,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- poa-compliance /tmp/poa-compliance-gate.txt
 
   governance-invariants:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # minimal on-chain governance parameter whitelist + activation timelock.
     name: Governance Invariants
     runs-on: ubuntu-latest
@@ -1387,6 +1574,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- governance-invariants /tmp/governance-invariants-gate.txt
 
   pq-core:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # to and: the scheme registry, the dual-verifier facade (RustCrypto
     # ml-dsa and libcrux-ml-dsa must both accept), the NIST ACVP and Wycheproof vectors,
     # the explicit bug vectors, the composite signature and the seed wiping. The named
@@ -1426,6 +1624,17 @@ jobs:
           cargo test --release --manifest-path crates/wallet-core/Cargo.toml --lib pq_vectors_
 
   wallet-core-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # wallet-core multisig/social recovery primitives.
     name: Wallet Core
     runs-on: ubuntu-latest
@@ -1464,6 +1673,17 @@ jobs:
 
   # ============================ Mobile core ============================
   mobile-core:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # The mobile validator core is its own crate so a phone does not link
     # budlum-core. Root `cargo test --lib` never runs it. Without this job a
     # break in custody proofs, presence, quota or relay switch stays green.
@@ -1495,6 +1715,17 @@ jobs:
         run: cargo test --manifest-path mobile/core/Cargo.toml --locked
 
   mobile-core-targets:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Cross-check five mobile targets and run the host test suite
     # `mobile_core_builds_for_all_targets` is this job. A host-only build hides
     # a target break (a pointer-width assumption on armv7, a dependency with no
@@ -1536,6 +1767,17 @@ jobs:
         run: cargo build --manifest-path mobile/core/Cargo.toml --locked --lib --target "$TARGET"
 
   mobile-ffi:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # The Kotlin and Swift bindings of the mobile core come from
     # mobile/ffi. Besides format, clippy and tests, the job builds the shared
     # library and generates both bindings from it with the pinned generator,
@@ -1544,7 +1786,9 @@ jobs:
     # NDK and Xcode, which belong to the mobile app build jobs.
     name: Mobile FFI bindings
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Raised from 40: the Garden crate's first cold build of the core now
+    # shares this job. Later runs hit the cache above.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1559,7 +1803,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mobile-ffi
-          workspaces: mobile/ffi
+          # The Garden surface keeps its own target directory and its own
+          # dependency graph (its `ml-dsa` pin cannot share one with
+          # mobile/ffi), so its build is cached beside the mobile one rather
+          # than rebuilt cold on every run of this job.
+          workspaces: |
+            mobile/ffi
+            mobile/garden-ffi
+      # `budlum-core` is a path dependency of the Garden crate, so its build
+      # script runs here and needs protoc. `mobile/ffi` does not depend on the
+      # core and never needed it, which is why this job had no installer; the
+      # pinned one is shared with every other job.
+      - name: Install protoc
+        if: always() && steps.rust.outcome == 'success'
+        run: python3 .github/scripts/install_protoc.py
       - name: Format
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path mobile/ffi/Cargo.toml --all -- --check
@@ -1569,6 +1826,15 @@ jobs:
       - name: Tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path mobile/ffi/Cargo.toml --locked
+      # The Garden surface is a crate of its own, so no step above touches it.
+      # Its unit tests are the only place the phone's status door is pinned:
+      # the loopback bind it opens on, the response head it refuses to send a
+      # cross-origin grant in, the 1024-byte request line it will not overrun
+      # and the socket timeout it sets. A test no workflow runs protects
+      # nothing, so they run here, on every pull request.
+      - name: Garden FFI tests (the phone's status door)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path mobile/garden-ffi/Cargo.toml --locked --bin garden-phone
       - name: Generate the Kotlin and Swift bindings
         if: always() && steps.rust.outcome == 'success'
         working-directory: mobile/ffi
@@ -1594,6 +1860,17 @@ jobs:
 
   # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
   budlum-explorer:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Budlum Explorer does not link against `budlum-core` and duplicates two definitions: the name rule
     # and ContentId. Copies can diverge silently and their divergence is a silent
     # results (the explorer accepts a name the chain does not; or
@@ -1645,6 +1922,17 @@ jobs:
 
   # ============================ Standalone crates: bpqs and note-packing ============================
   standalone-crates:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Both crates carry their own lock file and are not members of the root
     # package, so `cargo test --lib` at the root never runs their tests. Without this
     # job a break in the note packing code or in the BPQS research line stays green.
@@ -1853,6 +2141,17 @@ jobs:
 
   # ============================  / Bolum 4 (BNS gate) ============================
   bns-gate:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     #  Section 4 module separation: BNS has its own CI gate (the B.U.D. gate pattern).
     # Name canary: if a test is deleted or renamed the gate FAILs.
     name: BNS Name Registry (8/8 isim-kilitli)
@@ -1893,6 +2192,17 @@ jobs:
   # Canary tests prove on every run that the gates are not vacuous.
 
   poa-isolation:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # CI Extension Item 9: PoA/permissionless isolation test set.
     # 5 distinct leak scenarios + 2 extra invariant tests.
     name: PoA Isolation (7/7 leak-locked) (CI Item 9)
@@ -1964,8 +2274,11 @@ jobs:
 
   cargo-deny:
     # Every committed lockfile graph is checked sequentially inside one job so
-    # all 14 manifests are audited without fanning out 14 separate runner VMs.
-    name: Cargo Deny (all 14 manifests)
+    # the whole set is audited without fanning out one runner VM per manifest.
+    # The count in the name is the length of the loop below: it said 14 while
+    # the loop held 12 manifests and the root ran in an action container of its
+    # own, which is a number nobody measured. 13 is what runs.
+    name: Cargo Deny (13 manifests)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -1979,23 +2292,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cargo-deny-tool
-      - name: cargo deny check root (advisories, bans, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: ./Cargo.toml
-          arguments: --all-features --config .quality/deny.toml
-          command: check
-      - name: Ensure cargo-deny CLI is available
+      # The scan runs on the runner, in the toolchain this repository pins,
+      # rather than inside a prebuilt action container. Measured on run
+      # 46432705635: the container answered the repository's rust-toolchain.toml
+      # with "override toolchain '1.97.1-x86_64-unknown-linux-musl' is not
+      # installed", so the advisory scan of the most important manifest was
+      # performed by whatever toolchain the image happened to carry. A
+      # supply-chain gate that judges the lockfile graph from an unpinned
+      # toolchain cannot report the repository's verdict.
+      - name: Install cargo-deny (pinned)
         run: |
           set -euo pipefail
-          if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install --locked --version 0.20.2 cargo-deny
-          fi
+          cargo install --locked --version 0.20.2 cargo-deny
           cargo deny --version
-      - name: cargo deny check remaining 12 manifests
+      - name: cargo deny check every manifest (advisories, bans, licenses, sources)
         run: |
           set -euo pipefail
           entries=(
+            "root|Cargo.toml|--config .quality/deny.toml"
             "budzero|budzero/Cargo.toml|"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
@@ -2152,6 +2466,17 @@ jobs:
           done
 
   fuzz-quick:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Covers all active fuzz targets including consensus, relayer, and zk.
     # Long runs are handled by fuzz-nightly.yml (schedule, 4h/target, corpus cache).
     # Quick: 60s/target (10 targets x 60s ~ 10min + build; timeout-minutes 60).
@@ -2320,6 +2645,17 @@ jobs:
         run: gitleaks detect --source . --config .gitleaks.toml --redact --verbose
 
   timing-safe:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Static scan for raw equality in RPC/crypto + dudect-style
     # statistical timing regression benchmark (cargo bench).
     name: Timing-Safe Regression
@@ -2369,6 +2705,17 @@ jobs:
         run: cargo bench --bench agg_tick_steps
 
   docker-security:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Dockerfile static lint (hadolint) + repo fs trivy scan.
     # The hadolint binary is version+sha256 pinned (the gitleaks pattern). DL3008 (apt
     # version pinning) is left at warning level against bookworm apt churn.
@@ -2438,6 +2785,17 @@ jobs:
           ignore-unfixed: false
 
   coverage:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # nextest + llvm-cov, ratchet gate (Q-7b1(a)).
     # Baseline evidence 2026-07-17: lines 64.15% (14493/22594), 531/531 PASS.
     # Tools are version+sha256 pinned (nextest verified byte for byte against the official .sha256 asset).
@@ -3244,6 +3602,17 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- genesis-schema
 
   budlum-types:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # The shared wire types carry their own lock file and are not a member of the
     # root package, so `cargo test --lib` at the root never runs their tests. The
     # node re-exports `budlum_types::Address`, which means a break here is a break
@@ -3282,6 +3651,17 @@ jobs:
   # The self-test injects a real violation for every check, then the plain run
   # audits this checkout.
   integration-audit:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Integrated tree consistency audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -3301,6 +3681,17 @@ jobs:
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- concept-names domain-tags protocol-versions genesis-schema tree-pin
 
   rehearsal-ceremony-preflight:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     name: Rehearsal ceremony input and output checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -3316,6 +3707,17 @@ jobs:
         run: python3 -m unittest discover -s ops/rehearsal/tests -p 'test_*.py' -v
 
   garden-scenario:
+    # Not on a dependency-bot pull request. A bot PR changes a version string
+    # and its own diff cannot be reviewed as consensus code; making it pay for
+    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
+    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
+    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
+    # on `slice` waited hours and was then cancelled by the next dispatch.
+    # The step that must run for a dependency bump - `dependency-audit`,
+    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
+    # in this list and is unaffected. The heavy battery still runs on every
+    # push and on every human pull request.
+    if: github.actor != 'dependabot[bot]'
     # Garden acceptance: eleven steps on real budlum-core nodes, each in its
     # own process, driven through the operator JSON-RPC listener. The gate
     # after the run requires every step by name, so a step that is renamed,

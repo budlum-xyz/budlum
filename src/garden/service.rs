@@ -11,7 +11,7 @@ use super::invite::GardenInvite;
 use super::node::{
     now_ms, random_bytes, spawn, GardenEntry, GardenHandle, GardenLeaveOutcome, GardenNodeConfig,
 };
-use super::record::{GardenRecord, RECORD_LINK_PREFIX};
+use super::record::GardenRecord;
 use super::settlement::GardenBudlumLink;
 use super::types::{status_label, GardenAdmission, GardenContentKind, GardenLimits};
 use crate::chain::chain_actor::ChainHandle;
@@ -216,6 +216,39 @@ fn parse_id(label: &str, value: &str) -> Result<Hash32, String> {
     Hash32::try_from(bytes.as_slice()).map_err(|_| format!("{label} must be 64 hex digits"))
 }
 
+/// Extract `host:port` from a validator's own dialable multiaddr so `to_qr`
+/// can build the local `http://<address>/g#<record>` QR shape when available.
+fn qr_local_authority(invite: &GardenInvite) -> Option<String> {
+    use libp2p::multiaddr::Protocol;
+    let first = invite.peers.first()?;
+    let parsed: libp2p::Multiaddr = first.parse().ok()?;
+    let mut parts = parsed.iter();
+    let host_part = match parts.next()? {
+        Protocol::Ip4(ip) if !ip.is_unspecified() => ip.to_string(),
+        Protocol::Ip6(ip) if !ip.is_unspecified() => format!("[{ip}]"),
+        _ => return None,
+    };
+    let Protocol::Tcp(port) = parts.next()? else {
+        return None;
+    };
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host_part}:{port}"))
+}
+
+/// The peers a record names, and how many validators the Garden has.
+///
+/// The record holds a bounded list, so a Garden that outgrew it would
+/// otherwise look smaller than it is. The list is passed through as it is;
+/// the count is the record's own count when it carries one, and never less
+/// than the addresses it names.
+fn peers_the_record_names(record: &GardenRecord) -> (Vec<String>, usize) {
+    let named = record.peers.len();
+    let total = usize::from(record.peers_total).max(named);
+    (record.peers.clone(), total)
+}
+
 impl GardenService {
     /// Build the service of a node.
     ///
@@ -399,7 +432,7 @@ impl GardenService {
         // either the invite line or the signed record, so both are taken
         // here rather than making the reader know which one it was handed.
         // The record is verified before its contents are trusted.
-        let invite = if invite.trim().starts_with(RECORD_LINK_PREFIX) {
+        let invite = if GardenRecord::looks_like_record(&invite) {
             let record = GardenRecord::parse(&invite)?;
             record.check(now_ms())?;
             GardenInvite::parse(&record.to_invite_link())?
@@ -586,6 +619,7 @@ impl GardenService {
             },
         };
         // The validator stopped on its own: the Garden ended without it.
+        self.drop_seat();
         *slot = Slot::Empty;
         let budlum = match self.link() {
             Some(link) => link
@@ -619,11 +653,15 @@ impl GardenService {
         // enough to push the record past its ceiling is a thing an
         // operator has to be able to see.
         let mut answer = json!({ "invite": link, "qr": qr });
+        let local_authority = qr_local_authority(&invite);
         match handle.record().await {
             Ok(record) => {
                 if let Some(fields) = answer.as_object_mut() {
                     fields.insert("record".into(), json!(record.to_link()));
-                    fields.insert("record_qr".into(), json!(record.to_qr(None)?));
+                    fields.insert(
+                        "record_qr".into(),
+                        json!(record.to_qr(local_authority.as_deref())?),
+                    );
                     fields.insert("owner".into(), json!(hex::encode(record.owner)));
                     fields.insert("host".into(), json!(hex::encode(record.host)));
                     fields.insert("expires_at_ms".into(), json!(record.expires_at_ms));
@@ -652,6 +690,7 @@ impl GardenService {
     pub fn read_record(record: &str) -> Result<Value, String> {
         let parsed = GardenRecord::parse(record)?;
         parsed.check(now_ms())?;
+        let (peers, peers_total) = peers_the_record_names(&parsed);
         Ok(json!({
             "version": parsed.version,
             "chain_id": format!("{:016x}", parsed.chain_id),
@@ -660,7 +699,12 @@ impl GardenService {
             "host": hex::encode(parsed.host),
             "expires_at_ms": parsed.expires_at_ms,
             "uses": parsed.uses,
-            "peers": parsed.peers,
+            // A record carries a bounded number of peer lines, so a Garden
+            // larger than that says how many there are instead of implying
+            // the list is the whole Garden. `peers` is what the line holds,
+            // `peers_total` is what is in it.
+            "peers": peers,
+            "peers_total": peers_total,
         }))
     }
 
@@ -762,7 +806,43 @@ impl GardenService {
 
 #[cfg(test)]
 mod tests {
+    use super::super::record::DEFAULT_RECORD_TTL_MS;
     use super::*;
+    /// The record a joining phone reads says how big the Garden is, not only
+    /// how many peer lines fitted in the invite.
+    ///
+    /// The record holds a bounded peer list (a QR a person can carry), so a
+    /// Garden larger than the list would otherwise look smaller than it is,
+    /// and the Join screen would say "3 in" about a Garden of thirty.
+    #[test]
+    fn a_record_says_how_big_the_garden_is_not_only_how_many_peer_lines_fit() {
+        let key = KeyPair::generate().unwrap();
+        let peers: Vec<String> = (1..=3)
+            .map(|n| format!("/ip4/10.0.0.{n}/tcp/4001/p2p/peer{n}"))
+            .collect();
+        let mut record = GardenRecord::issue(
+            0x4741_0000_0000_0007,
+            [0x11; 32],
+            [0x22; 32],
+            key.public_key_bytes(),
+            peers.clone(),
+            now_ms(),
+            DEFAULT_RECORD_TTL_MS,
+            3,
+            &key,
+        )
+        .unwrap();
+        let (named, total) = peers_the_record_names(&record);
+        assert_eq!(named.len(), 3);
+        assert_eq!(total, 3, "a record that holds every peer still counts them");
+        // A Garden larger than the peer list says so, and still hands out the
+        // addresses it can.
+        record.peers_total = 30;
+        let (named, total) = peers_the_record_names(&record);
+        assert_eq!(named.len(), 3);
+        assert_eq!(total, 30, "the count is the record's, not a guess");
+    }
+
     use crate::chain::blockchain::Blockchain;
     use crate::chain::chain_actor::ChainActor;
     use crate::consensus::pow::PoWEngine;
@@ -907,6 +987,17 @@ mod tests {
         let files = files_under(dir.path());
         assert!(!files.is_empty());
         let root = dir.path().join("garden").join(&chain_id);
+        // The seat is enough to make the directory non-empty and would keep
+        // making it non-empty if the publish stored no bytes at all, and the
+        // loop below passes vacuously over an empty set. So the assertion the
+        // wipe at the end of this test rests on is made on the chain's own
+        // tree, where a published post is the only thing that can put a file.
+        let content = files.iter().filter(|file| file.starts_with(&root)).count();
+        assert!(
+            content > 0,
+            "the publish stored nothing under {root:?}, so the wipe below would \
+             pass without removing anything: {files:?}"
+        );
         // The seat is the one thing that sits at the top of the directory on
         // purpose: a process that dies with a seat still has to find it on
         // the way back, and the Garden's own content lives under its chain.

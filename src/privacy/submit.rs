@@ -106,6 +106,30 @@ pub struct PrivateTransferSubmit {
     pub authorization_sig: Vec<u8>,
     /// Echo of wallet `public_digest` for audit / light clients.
     pub public_digest: [u8; 32],
+    /// The zero-knowledge bundle the wallet produced alongside this transfer.
+    ///
+    /// Optional only for wire compatibility with transfers built before the
+    /// bundle was part of the transaction. A transfer that omits it is
+    /// **refused** by the executor on any chain where privacy transfers are
+    /// enabled: without the bundle there is no ownership proof, no value
+    /// conservation proof and no nullifier freshness proof, and `nullifiers`
+    /// plus `output_commitments` alone let a spender mint any amount.
+    ///
+    /// This is the field whose absence made the whole privacy path unverifiable:
+    /// `verify_confidential_bundle` was complete and only reachable from
+    /// `process_confidential_transfer_bundle`, which had no caller.
+    ///
+    /// SIGNING: excluded - the bundle is not signed by the sender, deliberately.
+    /// It is the evidence a relay carries to the executor, and the executor
+    /// refuses a transfer that arrives without it. What the sender signs is the
+    /// digest over the commitments and nullifiers it owns; signing the evidence
+    /// as well would make the sender vouch for data it has no way to verify, and
+    /// it would break callers that build the bundle after signing. What was
+    /// wrong on this path was the executor accepting a transfer with no bundle,
+    /// and that door now refuses on any chain where privacy transfers are
+    /// enabled.
+    #[serde(default)]
+    pub proof_bundle: Option<crate::privacy::ConfidentialTransferProofBundle>,
 }
 
 impl PrivateTransferSubmit {
@@ -645,7 +669,7 @@ impl PrivateTransferSubmit {
 
 /// Complete zero-knowledge witness bundle (`ProofClass::Hiding` + `YK1..YK4`
 /// STARK predicates) bound to a [`PrivateTransferSubmit`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidentialTransferProofBundle {
     pub chain_id: u64,
     pub hiding_program: Vec<u64>,
@@ -675,6 +699,7 @@ mod tests {
             nullifier_proofs: vec![proof],
             authorization_sig: vec![0u8; len],
             public_digest: PrivateTransferSubmit::compute_public_digest(&nullifiers, &outputs),
+            proof_bundle: None,
         }
     }
 
@@ -801,6 +826,7 @@ mod tests {
             nullifier_proofs: vec![p2],
             authorization_sig: vec![0u8; ED25519_AUTH_SIG_LEN],
             public_digest: PrivateTransferSubmit::compute_public_digest(&nf2, &out2),
+            proof_bundle: None,
         };
         assert!(other
             .verify_hiding_transfer(chain_id, &pkg, &pi, &prog)
@@ -875,6 +901,7 @@ mod tests {
             nullifier_proofs: vec![p0, p1],
             authorization_sig: vec![0u8; ED25519_AUTH_SIG_LEN],
             public_digest: PrivateTransferSubmit::compute_public_digest(&nullifiers, &outs),
+            proof_bundle: None,
         };
         let err = multi
             .prove_confidential_bundle(chain_id, &salt, 500, 500)
