@@ -118,13 +118,44 @@ struct StoredSeat {
 /// than guessed at.
 const STORED_SEAT_VERSION: u8 = 1;
 
+/// Maximum byte size accepted when reading a persisted `seat.json`.
+const MAX_STORED_SEAT_BYTES: u64 = 16 * 1024;
+
+/// Scrub a byte buffer holding validator seed material without unsafe code.
+fn scrub_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+}
+
 /// The seat left behind by an earlier run, as a slot to start from.
 ///
 /// Anything unreadable is left where it is and reported, not deleted: a
 /// seat file that cannot be parsed today may be the only copy of a key.
 fn stored_seat(path: &PathBuf, content_dir: Option<PathBuf>) -> Option<Slot> {
-    let raw = std::fs::read(path).ok()?;
-    let stored: StoredSeat = match serde_json::from_slice(&raw) {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        tracing::warn!("the kept seat path is not a regular file");
+        return None;
+    }
+    if meta.len() > MAX_STORED_SEAT_BYTES {
+        tracing::warn!(len = meta.len(), "the kept seat exceeds the size ceiling");
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_STORED_SEAT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_STORED_SEAT_BYTES
+    {
+        scrub_bytes(&mut raw);
+        return None;
+    }
+    let parsed = serde_json::from_slice::<StoredSeat>(&raw);
+    scrub_bytes(&mut raw);
+    let mut stored = match parsed {
         Ok(stored) => stored,
         Err(e) => {
             tracing::warn!(error = %e, "the kept seat could not be read");
@@ -138,7 +169,9 @@ fn stored_seat(path: &PathBuf, content_dir: Option<PathBuf>) -> Option<Slot> {
         );
         return None;
     }
-    let secret = decode_secret(&stored.secret)?;
+    let secret = decode_secret(&stored.secret);
+    stored.secret.clear();
+    let secret = secret?;
     let invite = GardenInvite::parse(&stored.invite)
         .inspect_err(|e| tracing::warn!(error = %e, "the kept seat names no Garden"))
         .ok()?;
@@ -158,33 +191,52 @@ fn stored_seat(path: &PathBuf, content_dir: Option<PathBuf>) -> Option<Slot> {
 
 /// The validator seed as it is written down.
 fn decode_secret(text: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(text).ok()?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    let mut bytes = hex::decode(text).ok()?;
+    let out = <[u8; 32]>::try_from(bytes.as_slice()).ok();
+    scrub_bytes(&mut bytes);
+    out
 }
 
-/// Write a file only this user can read.
-///
-/// The seat holds a validator key. On the phone the directory is already
-/// private to the app, and this says the same thing about the file for
-/// every other place the node runs.
+/// Write a file atomically so only this user can read it and a crash mid-write
+/// never truncates an existing validator seat.
 fn write_private(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "seat path is a symbolic link",
+        ));
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::symlink_metadata(&tmp)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "temporary seat path is a symbolic link",
+        ));
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
+    let mut file = opts.open(&tmp)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+    drop(file);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 enum Slot {
@@ -301,7 +353,11 @@ impl GardenService {
         };
         let written = serde_json::to_vec(&stored)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| write_private(&path, &bytes).map_err(|e| e.to_string()));
+            .and_then(|mut bytes| {
+                let res = write_private(&path, &bytes).map_err(|e| e.to_string());
+                scrub_bytes(&mut bytes);
+                res
+            });
         if let Err(e) = written {
             tracing::warn!(error = %e, "the seat could not be kept");
         }
@@ -973,6 +1029,29 @@ mod tests {
         // A refused create writes no content: nothing was created, so there
         // is nothing to keep.
         assert!(files_under(dir.path()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let probe_dir = tempfile::tempdir().unwrap();
+            let seat_file = probe_dir.path().join(SEAT_FILE);
+            std::fs::write(&seat_file, b"stale").unwrap();
+            std::fs::set_permissions(&seat_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private(&seat_file, br#"{"version":1}"#).unwrap();
+            let mode = std::fs::metadata(&seat_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "write_private must tighten pre-existing 0644 to 0600"
+            );
+
+            let outside = probe_dir.path().join("outside-seat.json");
+            std::fs::write(&outside, b"untouched").unwrap();
+            std::fs::remove_file(&seat_file).unwrap();
+            std::os::unix::fs::symlink(&outside, &seat_file).unwrap();
+            assert!(write_private(&seat_file, b"overwrite").is_err());
+            assert!(stored_seat(&seat_file, None).is_none());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        }
 
         let created = service
             .create("Room".into(), "host".into(), options())
