@@ -302,6 +302,10 @@ impl DomainEconomics {
     /// and collect `ChallengeReward::for_slash(penalty)`. The deterrent is
     /// therefore `penalty - rebate`, saturated at zero: a rebate never turns a
     /// slash into a profit.
+    ///
+    /// WIRING: `honesty_is_cheaper` (the intake admission door, called from
+    /// `IntakeState::register_domain`) and `carrier_reward_for_idle` (the idle
+    /// escalation clip) both read this net loss; it is their shared primitive.
     #[must_use]
     pub fn net_loss_for(&self, value_atoms: u128) -> u128 {
         let penalty = self.penalty_for(value_atoms, self.required_bond_atoms());
