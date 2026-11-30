@@ -62,6 +62,16 @@ const CODE_SPACE: u32 = 1_000_000;
 /// without modulo bias.
 const UNIFORM_BOUND: u32 = (u32::MAX / CODE_SPACE) * CODE_SPACE;
 
+/// How many different wrong codes a desk answers nothing to before it shuts.
+///
+/// The code space is a million. A desk that answers every datagram tells an
+/// attacker on the same Wi-Fi which guess was right at UDP speed, which is a
+/// matter of minutes. Twenty distinct wrong codes is far past what a person
+/// mistypes and far short of what a walk of the space needs, so the desk
+/// closes there: the one phone that reads the code out loses nothing but a
+/// fresh six digits, and the walker gets nothing at all.
+pub const WRONG_CODES_ALLOWED: usize = 20;
+
 /// A code being answered on this network, and the record it stands for.
 pub struct Desk {
     code: String,
@@ -73,6 +83,9 @@ pub struct Desk {
     /// Set by the answering thread the moment it hands the record over.
     /// Read by everything else to know the code is spent.
     burnt: Arc<AtomicBool>,
+    /// Set by the answering thread when it shut the desk because too many
+    /// different wrong codes were tried: the code was guessed at, not used.
+    guessed_at: Arc<AtomicBool>,
     /// Where the code is written down, if it is written down at all.
     note: Option<PathBuf>,
     stop: Arc<AtomicBool>,
@@ -134,10 +147,7 @@ impl Desk {
             let _ = std::fs::remove_file(&path);
             return None;
         }
-        match Self::start(PORT, code, record, born, Some(path.clone())) {
-            Ok(desk) => Some(desk),
-            Err(_) => None,
-        }
+        Self::start(PORT, code, record, born, Some(path.clone())).ok()
     }
 
     /// Start answering `code` with `record` on `port` until the code expires.
@@ -167,14 +177,22 @@ impl Desk {
 
         let stop = Arc::new(AtomicBool::new(false));
         let burnt = Arc::new(AtomicBool::new(false));
+        let guessed_at = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let burnt_flag = Arc::clone(&burnt);
+        let guessed_flag = Arc::clone(&guessed_at);
         let note_for_thread = note.clone();
         let match_code = code.clone();
         let reply_record = record.clone();
 
         let handle = std::thread::spawn(move || {
             let mut buffer = [0u8; MAX_DATAGRAM];
+            // The wrong codes this desk has been asked for, each counted
+            // once. A phone that mistypes once asks the same wrong code
+            // many times over (the ask re-sends until its deadline), and
+            // that is one mistake, not twenty. Twenty different wrong codes
+            // is not a mistake: it is somebody walking the code space.
+            let mut wrong_codes: Vec<String> = Vec::new();
             while !stop_flag.load(Ordering::Acquire) {
                 if now_secs().saturating_sub(born) >= LIFETIME.as_secs() {
                     break;
@@ -198,7 +216,24 @@ impl Desk {
                 let Some(asked) = text.trim().strip_prefix(ASK) else {
                     continue;
                 };
-                if asked.trim() != match_code {
+                let asked = asked.trim();
+                if asked != match_code {
+                    if is_valid_code(asked) && !wrong_codes.iter().any(|seen| seen == asked) {
+                        wrong_codes.push(asked.to_owned());
+                        if wrong_codes.len() >= WRONG_CODES_ALLOWED {
+                            // Six digits are twenty bits; a desk that answers
+                            // every guess hands the record to whoever asks a
+                            // million times. It stops answering instead, and
+                            // the host is told the code was guessed at so a
+                            // fresh one can be read out.
+                            guessed_flag.store(true, Ordering::Release);
+                            burnt_flag.store(true, Ordering::Release);
+                            if let Some(path) = note_for_thread.as_ref() {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            break;
+                        }
+                    }
                     continue;
                 }
                 let reply = format!("{TELL}{reply_record}");
@@ -221,6 +256,7 @@ impl Desk {
             port: bound_port,
             born,
             burnt,
+            guessed_at,
             note,
             stop,
             handle: Some(handle),
@@ -230,6 +266,14 @@ impl Desk {
     /// True once somebody has redeemed the code.
     pub fn burnt(&self) -> bool {
         self.burnt.load(Ordering::Acquire)
+    }
+
+    /// True once the desk shut itself because the code was being guessed.
+    ///
+    /// A burnt desk is a burnt desk either way; this says why, so the host's
+    /// screen can say "somebody guessed at the code" rather than "it was used".
+    pub fn guessed_at(&self) -> bool {
+        self.guessed_at.load(Ordering::Acquire)
     }
 
     /// Put the code out by hand, and rub out what was written down.
@@ -444,6 +488,65 @@ pub fn loopback_desk() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six digits are about twenty bits. A desk that answered every guess
+    /// handed the record to whoever asked often enough; this one stops
+    /// answering after twenty different wrong codes and says why, so even
+    /// the right code gets nothing once the walk has started.
+    #[test]
+    fn twenty_different_wrong_codes_shut_the_desk() {
+        let desk = Desk::open_on(0, "424242".into(), "budlum://garden/join#guarded".into())
+            .expect("desk opens");
+        let addr = SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), desk.port()));
+        let prober = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a prober socket");
+        for guess in 0..WRONG_CODES_ALLOWED {
+            // 000000 .. 000019: none of them is the code.
+            let question = format!("{ASK}{guess:06}");
+            prober
+                .send_to(question.as_bytes(), addr)
+                .expect("a guess is sent");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !desk.burnt() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            desk.guessed_at(),
+            "the desk did not notice it was being guessed at"
+        );
+        assert!(desk.burnt(), "a guessed-at desk is a shut desk");
+        assert!(desk.expired(), "a guessed-at desk counts as over");
+        let right = ask("424242", Duration::from_millis(600), Some(addr));
+        assert!(
+            right.is_err(),
+            "a guessed-at desk must not answer, not even the right code: {right:?}"
+        );
+    }
+
+    /// One wrong code asked many times over is a typo, not a walk of the
+    /// space: the joining phone re-sends its question until its deadline,
+    /// so the same wrong digits arrive dozens of times from one mistake.
+    /// The desk counts the code once and keeps answering the right one.
+    #[test]
+    fn one_wrong_code_asked_many_times_does_not_shut_the_desk() {
+        let desk = Desk::open_on(0, "585858".into(), "budlum://garden/join#typo".into())
+            .expect("desk opens");
+        let addr = SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), desk.port()));
+        let prober = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a prober socket");
+        for _ in 0..(WRONG_CODES_ALLOWED * 3) {
+            prober
+                .send_to(format!("{ASK}585857").as_bytes(), addr)
+                .expect("the typo is sent");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !desk.guessed_at(),
+            "a repeated typo was taken for a walk of the space"
+        );
+        let got = ask("585858", Duration::from_secs(2), Some(addr))
+            .expect("the right code is still answered after a typo");
+        assert_eq!(got, "budlum://garden/join#typo");
+    }
 
     /// A code is a one-time password, not a channel. The second phone to
     /// try the same digits must come away with nothing, or a code read

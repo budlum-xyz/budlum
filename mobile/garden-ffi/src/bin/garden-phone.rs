@@ -1043,7 +1043,7 @@ fn field(json: &str, key: &str) -> Option<String> {
 
 /// Bytes from the hex the core hands back.
 fn bytes_of(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("the hex came back with an odd number of digits".into());
     }
     let mut out = Vec::with_capacity(hex.len() / 2);

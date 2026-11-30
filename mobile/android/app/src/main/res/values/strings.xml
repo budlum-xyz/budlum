@@ -243,4 +243,5 @@
     <string name="g_host_reachable">host reachable</string>
     <string name="g_host_unreachable">host not reachable</string>
     <string name="g_room_head">the room of %1$s</string>
+    <string name="g_code_guessed_at">Somebody on this network kept guessing at the code, so it was shut. Open a new one when you are ready.</string>
 </resources>

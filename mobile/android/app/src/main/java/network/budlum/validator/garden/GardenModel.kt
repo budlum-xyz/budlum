@@ -447,7 +447,16 @@ class GardenModel(
                 record = current.record.ifBlank { state.record },
             )
         } else if (state.code.isNotEmpty()) {
-            state = state.copy(code = "", codeSecondsLeft = 0L)
+            // The code went away between two looks. A code that was used or
+            // ran out goes quietly; a code the desk shut because somebody was
+            // guessing at it is said out loud, because the host read those
+            // digits to someone and should know they stopped working early.
+            val guessedAt = runCatching { phone.codeWasGuessedAt() }.getOrDefault(false)
+            state = state.copy(
+                code = "",
+                codeSecondsLeft = 0L,
+                message = if (guessedAt) app.getString(R.string.g_code_guessed_at) else state.message,
+            )
         }
     }
 

@@ -243,4 +243,5 @@
     <string name="g_host_reachable">host erişilebilir</string>
     <string name="g_host_unreachable">host erişilemiyor</string>
     <string name="g_room_head">%1$s odası</string>
+    <string name="g_code_guessed_at">Bu ağda biri kodu tahmin etmeye çalıştı, kod kapatıldı. Hazır olunca yeni bir kod aç.</string>
 </resources>

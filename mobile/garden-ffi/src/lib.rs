@@ -23,6 +23,7 @@ pub mod rendezvous;
 pub mod wallet;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use budlum_core::garden::{GardenOptions, GardenService};
@@ -114,6 +115,10 @@ pub struct GardenPhone {
     data_dir: PathBuf,
     /// The six digit code this phone is answering, while it lasts.
     desk: Mutex<Option<rendezvous::Desk>>,
+    /// Set when the last desk shut itself because the code was guessed at,
+    /// so the screen can say so after the desk is gone. Cleared when a new
+    /// code is opened.
+    code_guessed_at: AtomicBool,
 }
 
 #[uniffi::export]
@@ -141,6 +146,7 @@ impl GardenPhone {
             service,
             data_dir: dir,
             desk: Mutex::new(None),
+            code_guessed_at: AtomicBool::new(false),
         }))
     }
 
@@ -240,6 +246,9 @@ impl GardenPhone {
         // Drop and join any active desk first so the shared UDP port is freed
         // before opening a fresh code.
         *guard = None;
+        // A fresh code is a fresh start: whatever happened to the last one is
+        // told once and then forgotten.
+        self.code_guessed_at.store(false, Ordering::Release);
         let desk = rendezvous::Desk::open_noted(&self.data_dir, code, record.clone())
             .map_err(|e| GardenError::Refused { reason: e })?;
         let answer = GardenCode {
@@ -259,6 +268,12 @@ impl GardenPhone {
     pub fn code_now(&self) -> Option<GardenCode> {
         let mut desk = self.desk.lock().unwrap_or_else(|e| e.into_inner());
         if desk.as_ref().is_some_and(rendezvous::Desk::expired) {
+            // A desk that shut itself under a walk of the code space is
+            // remembered after it is dropped: the host has to be told why
+            // the digits they read out stopped working.
+            if desk.as_ref().is_some_and(rendezvous::Desk::guessed_at) {
+                self.code_guessed_at.store(true, Ordering::Release);
+            }
             *desk = None;
         }
         if desk.is_none() {
@@ -269,6 +284,20 @@ impl GardenPhone {
             seconds_left: d.seconds_left(),
             record: d.record().to_owned(),
         })
+    }
+
+    /// True when the last code was shut because somebody guessed at it.
+    ///
+    /// Sticky until a new code is opened: the screen may ask any time after
+    /// the desk went away and still get the reason. A code that was used, or
+    /// that simply ran out, answers false.
+    pub fn code_was_guessed_at(&self) -> bool {
+        if let Some(desk) = self.desk.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if desk.guessed_at() {
+                self.code_guessed_at.store(true, Ordering::Release);
+            }
+        }
+        self.code_guessed_at.load(Ordering::Acquire)
     }
 
     /// Ask the local network for the invite behind six digits, then join.
