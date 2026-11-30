@@ -333,17 +333,20 @@ mod tests {
     /// hide a regression if the graph ever slid back.
     #[test]
     fn patched_advisories_are_not_ignored_anywhere() {
-        let configs: [(&str, &str); 5] = [
+        let configs: [(&str, &str); 6] = [
             (
                 ".quality/deny.toml",
                 include_str!("../../.quality/deny.toml"),
             ),
             ("osv-scanner.toml", include_str!("../../osv-scanner.toml")),
-            // BudZero and fuzz are separate workspaces with their own lockfiles
-            // and their own osv config beside them. BudZero's used to carry the
-            // yamux and hickory records, and the fuzz tree had no config at all;
-            // both were outside this test, so the drift was invisible until
-            // 2026-10-25.
+            // BudZero, fuzz and garden-ffi are separate workspaces with their
+            // own lockfiles and their own osv config beside them. BudZero's
+            // used to carry the yamux and hickory records, and the fuzz tree
+            // had no config at all; both were outside this test, so the drift
+            // was invisible until 2026-10-25. garden-ffi had no config either;
+            // its config was added 2026-11-30 for the RUSTSEC-2026-0620
+            // record it actually carries (the AVX-512 PackageOverride, not an
+            // [[IgnoredVulns]] id - those deliberately are not mirrored).
             (
                 "budzero/osv-scanner.toml",
                 include_str!("../../budzero/osv-scanner.toml"),
@@ -351,6 +354,10 @@ mod tests {
             (
                 "fuzz/osv-scanner.toml",
                 include_str!("../../fuzz/osv-scanner.toml"),
+            ),
+            (
+                "mobile/garden-ffi/osv-scanner.toml",
+                include_str!("../../mobile/garden-ffi/osv-scanner.toml"),
             ),
             (
                 ".quality/grype.yaml",
@@ -667,7 +674,7 @@ mod tests {
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
         ];
-        let locks: [(&str, &str); 18] = [
+        let locks: [(&str, &str); 19] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
             (
                 "budzero/Cargo.lock",
@@ -712,6 +719,10 @@ mod tests {
                 include_str!("../../mobile/core/Cargo.lock"),
             ),
             (
+                "mobile/garden-ffi/Cargo.lock",
+                include_str!("../../mobile/garden-ffi/Cargo.lock"),
+            ),
+            (
                 "mobile/ffi/Cargo.lock",
                 include_str!("../../mobile/ffi/Cargo.lock"),
             ),
@@ -750,7 +761,8 @@ mod tests {
     }
 
     /// The other direction of the lock above: every `[[IgnoredVulns]]` id in any
-    /// of the three `osv-scanner.toml` files must appear in the table of
+    /// of the four `osv-scanner.toml` files (root, budzero, fuzz, garden-ffi)
+    /// must appear in the table of
     /// `waiver_must_name_a_crate_that_is_still_locked`. A waiver added to a toml
     /// but forgotten there would otherwise pass unread while OSV still honours it
     /// at scan time. `[[PackageOverrides]]` rows are deliberately not covered:
@@ -758,7 +770,7 @@ mod tests {
     /// `effectiveUntil`.
     #[test]
     fn every_ignored_advisory_in_the_three_tomls_has_a_waiver_row() {
-        const TOMLS: [(&str, &str); 3] = [
+        const TOMLS: [(&str, &str); 4] = [
             ("osv-scanner.toml", include_str!("../../osv-scanner.toml")),
             (
                 "budzero/osv-scanner.toml",
@@ -767,6 +779,10 @@ mod tests {
             (
                 "fuzz/osv-scanner.toml",
                 include_str!("../../fuzz/osv-scanner.toml"),
+            ),
+            (
+                "mobile/garden-ffi/osv-scanner.toml",
+                include_str!("../../mobile/garden-ffi/osv-scanner.toml"),
             ),
         ];
         const KNOWN: [&str; 6] = [

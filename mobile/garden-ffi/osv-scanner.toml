@@ -1,0 +1,30 @@
+# mobile/garden-ffi/osv-scanner.toml - OSV exceptions for the garden-ffi workspace
+#
+# The mobile/garden-ffi tree is a separate Cargo workspace (its own
+# Cargo.lock), so osv-scanner's default per-lockfile config lookup reads this
+# file next to it. The repository's own CI invocation passes --config with the
+# root osv-scanner.toml for every lockfile, so this file exists for the other
+# readers that scan the checkout recursively (the OpenSSF Scorecard
+# Vulnerabilities check is the known one).
+#
+# It deliberately carries ONE record: RUSTSEC-2026-0620 for the
+# curve25519-dalek 4.1.3 that arrives through schnorrkel 0.11.5's `^4.1.3`
+# requirement - sr25519, the substrate-style signature scheme the chain
+# verifies; 0.11.5 is the whole published 0.11 line, so the patched 5.1.0
+# cannot satisfy it. The direct pin everywhere is =5.1.0. The advisory is
+# specific to the AVX-512 backend; no build may select it
+# (--cfg curve25519_dalek_backend="avx512", unstable_avx512, or
+# -C target-cpu=native outside a comment), locked by
+# src/tests/advisory_reachability.rs::curve25519_avx512_backend_is_never_selected.
+# The "unmaintained" maintenance records are intentionally NOT mirrored here:
+# their presence in this graph is not verified, and an ignore that matches
+# nothing makes OSV red for the wrong reason. If a future finding lands here,
+# add the VEX argument and lock it with a test, don't silence it.
+
+[[PackageOverrides]]
+name = "curve25519-dalek"
+version = "4.1.3"
+ecosystem = "crates.io"
+vulnerability.ignore = true
+effectiveUntil = 2026-12-31
+reason = "RUSTSEC-2026-0620 is the AVX-512 backend scalar-multiplication bug; the only 4.1.3 instantiation arrives through schnorrkel 0.11.5 ^4.1.3 (the whole published 0.11 line; 5.1.0 is unsatisfiable). No build may select the AVX-512 backend (test-locked); with the backend unselected the finding cannot manifest. Direct pin =5.1.0."
