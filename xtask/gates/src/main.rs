@@ -99,6 +99,7 @@ mod gates {
     pub mod economy_invariants;
     pub mod ee_workers_build_with_unwind;
     pub mod every_adapter_has_an_intake_class;
+    pub mod every_consensus_family_has_a_door;
     pub mod every_fuzz_target_is_run;
     pub mod every_opcode_forgery;
     pub mod evidence_provenance;
@@ -588,6 +589,14 @@ const GATES: &[Gate] = &[
         run: gates::every_fuzz_target_is_run::run,
         run_args: None,
         self_test: gates::every_fuzz_target_is_run::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "every-consensus-family-has-a-door",
+        replaces: None,
+        run: gates::every_consensus_family_has_a_door::run,
+        run_args: None,
+        self_test: gates::every_consensus_family_has_a_door::self_test,
         run_log: None,
     },
     Gate {
