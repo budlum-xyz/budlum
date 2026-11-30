@@ -26,7 +26,7 @@ libp2p = { version = "0.57.1", features = [
 serde = { version = "1", features = ["derive"] }
 # Bitswap wire codec; pinned to the same major as the chain crate so a node can
 # speak to peers built from either tree.
-bincode = "1"
+bincode = "3"
 
 # Logging
 tracing = "0.1"
