@@ -2479,10 +2479,21 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Covers all active fuzz targets including consensus, relayer, and zk.
     # Long runs are handled by fuzz-nightly.yml (schedule, 4h/target, corpus cache).
-    # Quick: 60s/target (10 targets x 60s ~ 10min + build; timeout-minutes 60).
-    name: Fuzz Quick (60s x 12 targets)
+    # Quick: 60s/target. The count moves as targets are added (15 today), and
+    # every target pays its own cold build first; see the timeout note below.
+    name: Fuzz Quick (60s x 15 targets)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # MEASURED 2026-11-30 (run 46490921506, job 19:06:04 -> 20:05:02): the step
+    # that loops over the targets was killed by the job timeout with the loop
+    # still going, and GitHub reports a timeout kill as `cancelled` - the same
+    # label it gives a superseded push. The step's own comment says "10 targets
+    # x 60s ~ 10min + build"; the list is now 15 targets, and each one needs a
+    # cold `cargo fuzz build` of its own before the 60 seconds of fuzzing even
+    # starts, so the arithmetic in that comment was two assumptions old.
+    # 75 minutes keeps 15 targets x (build + 60s) inside the cap; the target
+    # list itself is not trimmed, because a target that stops running is a
+    # measurement that stops existing.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
