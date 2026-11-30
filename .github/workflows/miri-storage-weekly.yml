@@ -13,6 +13,24 @@ on:
 # below selects by name, so it must be named in `ffi_skip` like the 43 others
 # this file already excludes. A shard that cannot pass is not a hard week; it
 # is a measurement that never existed.
+#
+# The same run then showed why name-filtering alone cannot finish this job:
+# with that test excluded, shard 0/32 died one test later, on
+# `storage::bud3::registry::tests::paid_view_receipts_cap_per_payer_and_reap_stale_entries`
+# - `unsupported operation: can't call foreign function
+# ZSTD_createCCtx` through `zstd-safe`. The storage modules reach the
+# compression and key-generation crates, so "a storage test that is pure
+# Rust" is not a property the name tells you. The name list therefore keeps
+# growing by one per release, and it will keep doing so.
+#
+# The durable fix is the other direction: Miri refuses FFI at the call, so any
+# test that reaches it aborts the process. Because every test in a shard runs
+# under `--exact` in one process, ONE aborting test costs the whole shard its
+# verdict. Giving each selected test its own process means an abort is charged
+# to that test and to nothing else, and the shard still reports a verdict over
+# everything that did not abort. Only tests that failed for a non-Miri reason
+# fail the shard; an `unsupported operation` abort is recorded by name, so the
+# FFI surface becomes measurable instead of fatal.
 
 concurrency:
   group: miri-storage-weekly-${{ github.ref }}
@@ -128,6 +146,7 @@ jobs:
             # stride landed on, and took that shard down with it: the weekly
             # sweep has never once completed (18 runs, 0 verdicts).
             test_storage_economics_rpc_reports_chain_actor_state
+            paid_view_receipts_cap_per_payer_and_reap_stale_entries
             corrupted_local_bytes_are_refused
             honest_local_bytes_are_returned
             # RPC server tests construct TLS/rcgen fixtures via C `aws-lc-sys`
@@ -169,12 +188,12 @@ jobs:
 
           # Pass the selected tests as exact libtest filters so libtest does not
           # spend hours evaluating hundreds of `--skip` patterns under Miri.
-          args=(--exact --test-threads=1)
           selected=0
+          selected_names=()
           for i in "${!pure_tests[@]}"; do
             if [ $((i % shards)) -eq "$shard" ]; then
               selected=$((selected + 1))
-              args+=("${pure_tests[$i]}")
+              selected_names+=("${pure_tests[$i]}")
             fi
           done
           if [ "$selected" -lt 1 ]; then
@@ -183,25 +202,45 @@ jobs:
           fi
           echo "Shard $shard selected $selected of $total_pure pure storage tests ($total_listed listed; $forced_skipped FFI skips)."
 
-          set +e
-          cargo +nightly-2026-07-19 miri test -p budlum-core --lib -- "${args[@]}" \
-            2>&1 | tee /tmp/miri-storage-shard.txt
-          rc=${PIPESTATUS[0]}
-          set -e
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::Miri storage shard $shard failed with exit $rc."
-            exit "$rc"
-          fi
-          set +e
-          passed=$(grep -c '^test .* \.\.\. ok$' /tmp/miri-storage-shard.txt)
-          grep_status=$?
-          set -e
-          if [ "$grep_status" -gt 1 ]; then
-            echo "::error::could not read /tmp/miri-storage-shard.txt (grep exit $grep_status)."
+          # One process per test. Miri refuses an FFI call at the call, and
+          # that refusal aborts the whole test process - so under a single
+          # `--exact` invocation one FFI-reaching test costs the shard its
+          # entire verdict, which is the loop this job was stuck in. Per-test
+          # processes charge an abort to the test that caused it.
+          #
+          # Two outcomes are separated, and only one of them is a verdict:
+          #   unsupported operation -> Miri cannot run this test at all. It is
+          #     recorded by name and does not fail the shard; the FFI surface
+          #     becomes a measured list instead of a nightly surprise.
+          #   UB, a failed assertion, or a panic Miri would also see natively
+          #     -> a real finding, and the shard fails.
+          : > /tmp/miri-storage-shard.txt
+          passed=0
+          unrun=0
+          real_failures=0
+          for name in "${selected_names[@]}"; do
+            set +e
+            cargo +nightly-2026-07-19 miri test -p budlum-core --lib -- \
+              --exact --test-threads=1 "$name" \
+              >> /tmp/miri-storage-shard.txt 2>&1
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              passed=$((passed + 1))
+            elif tail -n 400 /tmp/miri-storage-shard.txt | grep -q "unsupported operation"; then
+              unrun=$((unrun + 1))
+              echo "cannot run under Miri (FFI): $name" >> /tmp/miri-storage-ffi.txt
+            else
+              real_failures=$((real_failures + 1))
+              echo "::error::Miri storage shard $shard: $name failed under Miri (exit $rc)."
+            fi
+          done
+          if [ "$passed" -lt 1 ]; then
+            echo "::error::Miri storage shard $shard passed ${passed} tests - a shard that inspects nothing is not a pass."
             exit 1
           fi
-          if [ "${passed:-0}" -lt 1 ]; then
-            echo "::error::Miri storage shard $shard passed ${passed:-0} tests - a shard that inspects nothing is not a pass."
+          if [ "$real_failures" -gt 0 ]; then
+            echo "::error::Miri storage shard $shard: $real_failures test(s) failed for a reason Miri would also see natively."
             exit 1
           fi
           {
@@ -213,6 +252,7 @@ jobs:
             echo "| pure storage tests after FFI filter | $total_pure |"
             echo "| tests selected by shard | $selected |"
             echo "| tests passed under Miri | ${passed:-0} |"
+            echo "| tests Miri cannot run (FFI) | ${unrun:-0} |"
             echo "| forced sled/FFI skips seen in list | $forced_skipped |"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
