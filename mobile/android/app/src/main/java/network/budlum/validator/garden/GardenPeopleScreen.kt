@@ -76,6 +76,16 @@ fun PeopleScreen(model: GardenModel) {
             .fillMaxSize()
             .navigationBarsPadding(),
     ) {
+        // The design file heads the people column with the person's own
+        // line: a portrait, the handle, and two counts. Here the counts are
+        // the chain's: how many validators the Garden has, and that this
+        // phone sits in one Garden.
+        ProfileRow(
+            me = state.people.firstOrNull { it.isMe },
+            validators = state.people.size,
+            skin = skin,
+        )
+        Rule(skin = skin, color = skin.rule)
         if (state.iAmHost) {
             CodeRow(model)
             Rule(skin = skin, color = skin.rule)
@@ -108,6 +118,43 @@ fun PeopleScreen(model: GardenModel) {
                     Rule(skin = skin, color = skin.rule)
                 }
             }
+        }
+    }
+}
+
+/**
+ * The person's own line over the people, as the design file draws it:
+ * portrait, name, and the counts. The portrait is the key's colour, the
+ * name is what this phone announced, the key is shortened the way every
+ * row shortens it, and nothing here is a number the chain did not answer.
+ */
+@Composable
+private fun ProfileRow(me: Person?, validators: Int, skin: Skin) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(skin.surface.copy(alpha = 0.92f))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Portrait(round = true, fill = skin.accentOnSurface)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = me?.name ?: stringResource(R.string.g_you),
+                style = MaterialTheme.typography.titleSmall,
+                color = skin.surfaceInk,
+            )
+            if (me != null) {
+                Label(me.shortKey, skin = skin)
+            }
+            Label(
+                text = validators.toString() + " " +
+                    stringResource(R.string.g_validators).lowercase() + " · " +
+                    stringResource(R.string.g_in_one_garden),
+                skin = skin,
+                color = skin.accentOnSurface,
+            )
         }
     }
 }
