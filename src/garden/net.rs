@@ -142,7 +142,7 @@ pub fn announced_address(listen: &Multiaddr, key: &GardenKey) -> Result<String, 
 /// Lowest TCP port a Garden address may name. TESTNET-DEFAULT. The ports
 /// below it belong to the services of a machine, and no Garden node listens
 /// there, so no peer has a reason to send this node to one.
-const MIN_DIAL_PORT: u16 = 1024;
+pub(super) const MIN_DIAL_PORT: u16 = 1024;
 
 /// Parse an address that somebody else supplied and that this node would
 /// dial, and return it with the peer id it leads to.

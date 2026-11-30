@@ -15,7 +15,7 @@
 //! * `peer` lists the host address first, then the validators that offered
 //!   to relay. A joiner needs no account and no setup: the line is enough.
 
-use super::net::dial_address;
+use super::net::{dial_address, MIN_DIAL_PORT};
 use super::types::{verify_garden_execution_chain, GardenGenesis};
 use crate::domain::types::Hash32;
 use std::str::FromStr;
@@ -194,21 +194,32 @@ impl GardenInvite {
                 let parsed: libp2p::Multiaddr = whole
                     .parse()
                     .map_err(|e| format!("invite peer {peer} is not a multiaddr: {e}"))?;
-                let host_ok = {
+                {
+                    use libp2p::multiaddr::Protocol;
                     let mut parts = parsed.iter();
-                    matches!(
-                        parts.next(),
-                        Some(
-                            libp2p::multiaddr::Protocol::Ip4(_)
-                                | libp2p::multiaddr::Protocol::Ip6(_)
-                                | libp2p::multiaddr::Protocol::Dns4(_)
-                        )
-                    )
-                };
-                if !host_ok {
-                    return Err(format!(
-                        "invite peer {peer} is refused: a dialable host comes first"
-                    ));
+                    if !matches!(parts.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))) {
+                        return Err(format!(
+                            "invite peer {peer} is refused: a dialable numeric host comes first"
+                        ));
+                    }
+                    match parts.next() {
+                        Some(Protocol::Udp(port)) if port >= MIN_DIAL_PORT => {}
+                        _ => {
+                            return Err(format!(
+                                "invite peer {peer} must name a UDP port from {MIN_DIAL_PORT} up before quic-v1"
+                            ));
+                        }
+                    }
+                    if !matches!(parts.next(), Some(Protocol::QuicV1)) {
+                        return Err(format!(
+                            "invite peer {peer} must follow its UDP port with quic-v1"
+                        ));
+                    }
+                    if !matches!(parts.next(), Some(Protocol::P2p(_))) || parts.next().is_some() {
+                        return Err(format!(
+                            "invite peer {peer} carries more than a host, a UDP port, quic-v1 and a peer id"
+                        ));
+                    }
                 }
                 parsed
             } else {
@@ -575,6 +586,19 @@ mod tests {
         assert!(refusal.contains("transport"), "{refusal}");
         let quic = format!("/ip4/10.0.0.9/udp/4001/quic-v1/p2p/{id}");
         assert!(carries_a_door(&quic), "quic carries a transport and a port");
+        assert!(GardenInvite::new(&g, token, vec![quic]).is_ok());
+        for smuggled in [
+            format!("/ip4/10.0.0.9/udp/0/quic-v1/p2p/{id}"),
+            format!("/ip4/10.0.0.9/udp/53/quic-v1/p2p/{id}"),
+            format!("/ip4/10.0.0.9/tcp/4001/quic-v1/p2p/{id}"),
+            format!("/ip4/10.0.0.9/udp/4001/quic-v1/ws/p2p/{id}"),
+            format!("/ip4/10.0.0.9/udp/4001/quic/p2p/{id}"),
+        ] {
+            assert!(
+                GardenInvite::new(&g, token, vec![smuggled.clone()]).is_err(),
+                "smuggled QUIC multiaddr was accepted: {smuggled}"
+            );
+        }
     }
 
     #[test]
