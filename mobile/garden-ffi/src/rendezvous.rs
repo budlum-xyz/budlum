@@ -27,7 +27,7 @@
 //! record, and the digits stop meaning anything from that moment, so a
 //! code said out loud in a room cannot be used twice.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,8 +217,10 @@ impl Desk {
                     continue;
                 };
                 let asked = asked.trim();
-                if asked != match_code {
-                    if is_valid_code(asked) && !wrong_codes.iter().any(|seen| seen == asked) {
+                if !ct_eq_six_digits(asked, &match_code) {
+                    if is_valid_code(asked)
+                        && !wrong_codes.iter().any(|seen| ct_eq_six_digits(seen, asked))
+                    {
                         wrong_codes.push(asked.to_owned());
                         if wrong_codes.len() >= WRONG_CODES_ALLOWED {
                             // Six digits are twenty bits; a desk that answers
@@ -236,7 +238,7 @@ impl Desk {
                     }
                     continue;
                 }
-                let reply = format!("{TELL}{reply_record}");
+                let reply = format!("{TELL}{match_code} {reply_record}");
                 if socket.send_to(reply.as_bytes(), from).is_ok() {
                     // Spent. One redemption is the whole contract: the
                     // next phone to try these digits finds nothing,
@@ -340,8 +342,43 @@ fn write_note(path: &Path, code: &str, born: u64, record: &str) -> Result<(), St
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("the code could not be written down: {e}"))?;
     }
-    std::fs::write(path, format!("{code}\n{born}\n{record}"))
-        .map_err(|e| format!("the code could not be written down: {e}"))
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("the code note path is a symbolic link".into());
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::symlink_metadata(&tmp)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("the temporary code note path is a symbolic link".into());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("the code could not be written down: {e}"))?;
+    let body = format!("{code}\n{born}\n{record}");
+    if let Err(e) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("the code could not be written down: {e}"));
+    }
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("the code could not be written down: {e}")
+    })
 }
 
 /// Shout `code` on the local network and wait for the record.
@@ -392,9 +429,12 @@ pub fn ask(code: &str, timeout: Duration, extra: Option<SocketAddr>) -> Result<S
             let Ok(text) = std::str::from_utf8(&buffer[..read]) else {
                 continue;
             };
-            if let Some(record) = text.trim().strip_prefix(TELL) {
-                let candidate = record.trim();
-                if is_valid_record(candidate) {
+            if let Some(rest) = text.trim().strip_prefix(TELL) {
+                let Some((told_code, candidate)) = rest.split_once(' ') else {
+                    continue;
+                };
+                let candidate = candidate.trim();
+                if ct_eq_six_digits(told_code.trim(), code) && is_valid_record(candidate) {
                     return Ok(candidate.to_string());
                 }
             }
@@ -408,13 +448,28 @@ fn is_valid_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// True when a local-network reply carries a bounded, printable invite record
-/// with no control characters.
+/// Constant-time equality over two six-digit ASCII codes.
+fn ct_eq_six_digits(a: &str, b: &str) -> bool {
+    if !is_valid_code(a) || !is_valid_code(b) {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// True when a local-network reply carries a bounded Garden invite URI
+/// with no whitespace or control characters.
 fn is_valid_record(record: &str) -> bool {
     let trimmed = record.trim();
-    !trimmed.is_empty()
+    let has_invite_scheme = trimmed.starts_with("budlum://garden/join#")
+        || trimmed.starts_with("budlum-garden:1?")
+        || (trimmed.starts_with("http://") && trimmed.contains("/g#"));
+    has_invite_scheme
         && trimmed.len() <= MAX_RECORD_LEN
-        && trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        && trimmed.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Broadcast addresses worth shouting at besides 255.255.255.255.
@@ -650,5 +705,55 @@ mod tests {
             assert_eq!(code.len(), 6);
             assert!(code.bytes().all(|b| b.is_ascii_digit()));
         }
+    }
+
+    #[test]
+    fn spoofed_tell_with_mismatched_code_or_foreign_scheme_is_ignored() {
+        let spoofer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("spoofer binds");
+        let spoof_addr = spoofer.local_addr().expect("spoofer addr");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((_, client)) = spoofer.recv_from(&mut buf) {
+                let _ = spoofer.send_to(
+                    b"BUDLUM-GARDEN-TELL 999999 budlum://garden/join#wrong",
+                    client,
+                );
+                let _ = spoofer.send_to(b"BUDLUM-GARDEN-TELL 135790 javascript:alert(1)", client);
+                let _ = spoofer.send_to(b"BUDLUM-GARDEN-TELL budlum://garden/join#unbound", client);
+            }
+        });
+        let got = ask("135790", Duration::from_millis(450), Some(spoof_addr));
+        assert!(got.is_err(), "spoofed TELL was accepted: {got:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_code_note_is_owner_only_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("budlum-note-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let desk = Desk::open_noted(&dir, "246810".into(), "budlum://garden/join#sec".into())
+            .expect("desk opens");
+        let mode = std::fs::metadata(note_path(&dir))
+            .expect("note exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "open-code.txt mode {mode:o} != 0600");
+        desk.burn();
+        drop(desk);
+
+        let target = dir.join("outside.txt");
+        std::fs::write(&target, "keep").expect("target");
+        std::os::unix::fs::symlink(&target, note_path(&dir)).expect("symlink");
+        assert!(
+            Desk::open_noted(&dir, "246810".into(), "budlum://garden/join#sec".into()).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target intact"),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
