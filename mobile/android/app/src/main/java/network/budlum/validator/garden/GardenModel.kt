@@ -528,10 +528,18 @@ class GardenModel(
     }
 
     /** Preview who is inviting and when the record expires before joining. */
+    /** Monotonic ticket of the newest preview request; older reads are dropped. */
+    private var previewTicket = 0L
+
     fun preview(record: String) {
         val trimmed = record.trim()
+        // Every change of the input clears the earlier answer and takes a new
+        // ticket; a slower read that comes back after a newer one is dropped,
+        // so a stale card can never stand behind the Join button.
+        previewTicket += 1
+        val ticket = previewTicket
+        state = state.copy(preview = "", previewRecord = "")
         if (trimmed.isEmpty()) {
-            state = state.copy(preview = "", previewRecord = "")
             return
         }
         scope.launch {
@@ -557,6 +565,7 @@ class GardenModel(
                     lines.joinToString("\n")
                 }.getOrElse { "" }
             }
+            if (ticket != previewTicket) return@launch
             state = state.copy(
                 preview = shown,
                 previewRecord = if (shown.isEmpty()) "" else trimmed,
@@ -567,6 +576,7 @@ class GardenModel(
 
     fun join(record: String, onSuccess: () -> Unit = {}) {
         if (!selfTestPassed()) return
+        previewTicket += 1
         background(onSuccess = onSuccess) {
             val answer = phone.join(record.trim(), name)
             state = state.copy(
