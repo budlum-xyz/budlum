@@ -47,7 +47,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # HPKE RFC 9180 with KEM 0x647a (X-Wing), HKDF-SHA256, ChaCha20-Poly1305.
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
 # ISO QR encode for Three optical frames (EC=L, mask pin). MIT/Apache.
-qrcode = { version = "0.14", default-features = false, features = [] }
+qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
 rqrr = "0.11"
 hex = "0.4"
