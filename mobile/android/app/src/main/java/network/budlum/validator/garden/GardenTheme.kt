@@ -101,21 +101,19 @@ private val budlumShapes = Shapes(
 /**
  * Two families, each kept to its own job.
  *
- * `budlum_regular` is the house display face (79 glyphs, display/headline/title).
- * Bricolage Grotesque is the text face (full Turkish coverage across four static weights).
+ * `budlum_regular` is the house display face (79 glyphs, display/headline).
+ * Mako is the reading face: the design file sets it on every Garden screen,
+ * for titles, lines and labels alike. It ships one regular weight with full
+ * Turkish coverage, so heavier title slots fall back to that weight instead
+ * of a synthesised bold, which is how the screens are drawn.
  */
 private val budlum = FontFamily(Font(R.font.budlum_regular))
 
-private val bricolage = FontFamily(
-    Font(R.font.bricolage_grotesque_regular, FontWeight.Normal),
-    Font(R.font.bricolage_grotesque_medium, FontWeight.Medium),
-    Font(R.font.bricolage_grotesque_semibold, FontWeight.SemiBold),
-    Font(R.font.bricolage_grotesque_bold, FontWeight.Bold),
-)
+private val mako = FontFamily(Font(R.font.mako_regular, FontWeight.Normal))
 
 private val budlumType = Typography().run {
     val heading = TextStyle(fontFamily = budlum)
-    val text = TextStyle(fontFamily = bricolage)
+    val text = TextStyle(fontFamily = mako, fontWeight = FontWeight.Normal)
     copy(
         displayLarge = displayLarge.merge(heading),
         displayMedium = displayMedium.merge(heading),
@@ -123,9 +121,9 @@ private val budlumType = Typography().run {
         headlineLarge = headlineLarge.merge(heading),
         headlineMedium = headlineMedium.merge(heading),
         headlineSmall = headlineSmall.merge(heading),
-        titleLarge = titleLarge.merge(heading),
-        titleMedium = titleMedium.merge(heading),
-        titleSmall = titleSmall.merge(heading),
+        titleLarge = titleLarge.merge(text),
+        titleMedium = titleMedium.merge(text),
+        titleSmall = titleSmall.merge(text),
         bodyLarge = bodyLarge.merge(text),
         bodyMedium = bodyMedium.merge(text),
         bodySmall = bodySmall.merge(text),
