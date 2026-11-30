@@ -411,6 +411,19 @@ pub fn check_certificate_value_gate(
 ///
 /// Returns [`ValueGateRefusal::RequiredBindMissing`] naming both bit sets when
 /// the row is present and under-bound.
+///
+/// Two silences are rules, not oversights, and each is refused by a sibling:
+///
+/// - no bindings demanded (`required_binds.is_empty()`): a move that requires
+///   nothing is satisfied by anything;
+/// - the certificate does not name the domain: this helper answers "does the row
+///   carry what the move demands", which a row that does not exist cannot. The
+///   domain's absence belongs to whoever owns the domain verdict -
+///   [`enforce_domain_not_refuted`] and [`check_certificate_value_gate`] - so
+///   that the refusal is the same no matter which check runs first
+///   (witness: `bind_gate_defers_missing_domain_to_prove_domain`, which also
+///   asserts the sibling's `DomainMissing` so the rule is tested, not assumed).
+///
 /// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
 /// RPC value gate call it; this helper is the binds half of that door).
 pub fn enforce_required_binds(
@@ -422,7 +435,10 @@ pub fn enforce_required_binds(
         return Ok(());
     }
     // `prove_domain` returns an inclusion proof, not the row: the fields live
-    // behind `entry`.
+    // behind `entry`. A row that does not exist cannot be under-bound; its
+    // absence is refused by `enforce_domain_not_refuted` and
+    // `check_certificate_value_gate`, which the witness test now pins side by
+    // side so the two silences stay rules and not accidents.
     let Some(proof) = cert.prove_domain(domain_id) else {
         return Ok(());
     };
@@ -520,10 +536,27 @@ pub fn check_certificate_value_gate_with_proof_level(
 /// Refuse any value-moving gate whose `domain_id` is in the certificate's
 /// `Refuted` bucket at `checkpoint_height`.
 ///
+/// Absence is a refusal, not silence. There are two absences, and both used to
+/// read as `Ok(())`:
+///
+/// - no certificate at `checkpoint_height` (no consensus domain is registered),
+/// - a certificate that never names `domain_id` (the id was never registered,
+///   or its row cannot be carried).
+///
+/// The sibling [`check_certificate_value_gate`] already refuses exactly these
+/// with [`ValueGateRefusal::CertificateUnavailable`] and
+/// [`ValueGateRefusal::DomainMissing`]. Two gates reading one state differently
+/// is how a value path finds the permissive one, so this gate now says what
+/// the certificate gate says: a domain nobody described has no finality, and
+/// "no finality" may not move value.
+///
 /// # Errors
 ///
-/// Returns [`ValueGateRefusal::DomainRefuted`] when `domain_id` is refuted in
-/// the derived [`GlobalFinalityCertificate`].
+/// Returns [`ValueGateRefusal::CertificateUnavailable`] when no certificate can
+/// be built at `checkpoint_height`, [`ValueGateRefusal::DomainMissing`] when the
+/// certificate does not name `domain_id`, and [`ValueGateRefusal::DomainRefuted`]
+/// / [`ValueGateRefusal::DomainPending`] when `domain_id`'s row says so in the
+/// derived [`GlobalFinalityCertificate`].
 pub fn enforce_domain_not_refuted(
     registries: &SettlementRegistries,
     checkpoint_height: u64,
@@ -531,9 +564,14 @@ pub fn enforce_domain_not_refuted(
     domain_id: u32,
 ) -> Result<(), ValueGateRefusal> {
     let Some(cert) = registries.universal_finality_certificate(checkpoint_height) else {
-        return Ok(());
+        return Err(ValueGateRefusal::CertificateUnavailable);
     };
-    if let Some(proof) = cert.prove_domain(domain_id) {
+    // The certificate is the only place a domain's verdict is stated. A domain
+    // it does not name has no stated verdict, and the gate cannot invent one.
+    let Some(proof) = cert.prove_domain(domain_id) else {
+        return Err(ValueGateRefusal::DomainMissing { domain_id });
+    };
+    {
         match proof.entry.verdict {
             FinalityVerdict::Refuted { code } => {
                 let _ = gate.as_str();
@@ -913,6 +951,37 @@ mod tests {
     }
 
     #[test]
+    fn enforce_domain_not_refuted_reads_two_absences_as_refusals() {
+        use crate::domain::plugin::default_domain;
+        use crate::domain::types::ConsensusKind;
+        use crate::settlement::registries::SettlementRegistries;
+
+        // No consensus domain registered: the checkpoint certificate cannot be
+        // built, and absence used to return `Ok(())`. The sibling certificate
+        // gate refuses the same evidence with `CertificateUnavailable`.
+        let empty = SettlementRegistries::new();
+        assert_eq!(
+            enforce_domain_not_refuted(&empty, 10, ValueGate::BridgeMint, 0),
+            Err(ValueGateRefusal::CertificateUnavailable)
+        );
+
+        // A certificate that does not name the domain. Absence of a row is not
+        // evidence of finality; the sibling gate calls it `DomainMissing`.
+        let mut regs = SettlementRegistries::new();
+        let dom = default_domain(3, ConsensusKind::PoS, 3, "pos", 0);
+        regs.domains.register(dom).expect("register domain 3");
+        assert!(regs
+            .universal_finality_certificate(10)
+            .expect("one domain composes a certificate")
+            .prove_domain(3)
+            .is_some());
+        assert_eq!(
+            enforce_domain_not_refuted(&regs, 10, ValueGate::BridgeMint, 4),
+            Err(ValueGateRefusal::DomainMissing { domain_id: 4 })
+        );
+    }
+
+    #[test]
     fn enforce_domain_not_refuted_rejects_pending_retired_and_unbound_domains() {
         use crate::domain::plugin::default_domain;
         use crate::domain::types::{ConsensusKind, DomainStatus};
@@ -1165,10 +1234,23 @@ mod tests {
     fn bind_gate_defers_missing_domain_to_prove_domain() {
         // Order and single-reason principle: the missing domain is `prove_domain`'s
         // to report. If two checks raced on the same domain the refusal would depend
-        // on call order.
+        // on call order. The bind gate states that in its doc comment now, so the
+        // silence is a written rule rather than a property encoded only here.
         let cert = single_domain_cert(23);
         enforce_required_binds(&cert, 99, FinalityBinds::ALL)
             .expect("missing domain is prove_domain's call");
+        // The sibling that does own the domain will refuse it.
+        assert_eq!(
+            check_certificate_value_gate(
+                &cert,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                99,
+                None,
+                FinalityBinds::ALL,
+            ),
+            Err(ValueGateRefusal::DomainMissing { domain_id: 99 })
+        );
     }
 
     #[test]
