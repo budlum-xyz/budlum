@@ -101,6 +101,14 @@ jobs:
             ls -la "$DEST"
           done
 
+      # The app's own JVM tests: the seat parser, the clipboard invite rule,
+      # the landing step and the string tables. They need the generated
+      # bindings and nothing else, so they run before the long assemble and
+      # a wrong rule fails the job in seconds rather than after the packaging.
+      - name: Run the app's JVM unit tests
+        working-directory: mobile/android
+        run: gradle testDebugUnitTest --no-daemon
+
       - name: Assemble the APK
         working-directory: mobile/android
         run: |
