@@ -26,7 +26,7 @@ use super::net::{
     GardenGossip, GardenNet, GardenRequest, GardenResponse, NetCommand, NetEvent, MAX_GOSSIP_BATCH,
     MAX_SYNC_COMMITS,
 };
-use super::record::{GardenRecord, DEFAULT_RECORD_TTL_MS};
+use super::record::{GardenRecord, DEFAULT_RECORD_TTL_MS, MAX_RECORD_PEERS_TOTAL};
 use super::settlement::{GardenBudlumLink, GardenDomainView};
 use super::state::{quorum, GardenLedger, GardenObject, GardenState};
 use super::storage::{Bud3PartCounts, GardenContentStore};
@@ -3851,7 +3851,9 @@ impl Node {
         // The peer list is bounded (a QR a person can carry), so the record
         // also says how many validators the Garden has. Without this the
         // card reads "3 in" for a Garden of thirty.
-        record.peers_total = u16::try_from(state.active().len()).unwrap_or(u16::MAX);
+        record.peers_total = u16::try_from(state.active().len())
+            .unwrap_or(MAX_RECORD_PEERS_TOTAL)
+            .min(MAX_RECORD_PEERS_TOTAL);
         Ok(record)
     }
 

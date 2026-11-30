@@ -75,7 +75,11 @@ const MAX_RECORD_PEERS: usize = 8;
 /// Most validators a Garden can hold, and so the largest count a record can
 /// carry. This is the Garden's own limit, not a limit of the link: the count
 /// is outside the signed body and would otherwise be unbounded text.
-const MAX_RECORD_PEERS_TOTAL: u16 = 4096;
+pub(super) const MAX_RECORD_PEERS_TOTAL: u16 = 4096;
+
+/// Room reserved when packing peer lines so appending `&peers_total=4096`
+/// for a growing Garden never pushes `to_link()` past `MAX_RECORD_LINK_BYTES`.
+const MAX_PEERS_TOTAL_SUFFIX_BYTES: usize = "&peers_total=4096".len();
 
 /// Longest single peer address inside a record, in bytes.
 const MAX_RECORD_PEER_BYTES: usize = 255;
@@ -360,6 +364,9 @@ impl GardenRecord {
             }
             rest
         } else if let Some(rest) = local_qr_body(trimmed) {
+            if RECORD_LINK_PREFIX.len().saturating_add(rest.len()) > MAX_RECORD_LINK_BYTES {
+                return Err("invite record is too long".into());
+            }
             rest
         } else {
             return Err(format!(
@@ -368,21 +375,36 @@ impl GardenRecord {
         };
         // The count rides outside the signed body (see `to_link`), so it is
         // read off the link and placed on the record after it is unpacked.
+        // Only canonical positive decimal spellings strictly larger than the
+        // named peer list are accepted, so every accepted record round-trips
+        // to the exact link `to_link` writes.
         let (body, total) = match body.split_once("&peers_total=") {
             Some((body, value)) => {
+                if value.is_empty()
+                    || value.starts_with('0')
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invite record carries an unreadable peer count".into());
+                }
                 let total: u16 = value
                     .parse()
                     .map_err(|_| "invite record carries an unreadable peer count".to_string())?;
-                (body, total)
+                (body, Some(total))
             }
-            None => (body, 0u16),
+            None => (body, None),
         };
         if body.contains('#') {
             return Err("invite record carries a second fragment".into());
         }
         let bytes = base64url_decode(body)?;
         let mut record = Self::from_bytes(&bytes)?;
-        record.peers_total = total;
+        if let Some(total) = total {
+            let named = u16::try_from(record.peers.len()).unwrap_or(u16::MAX);
+            if total <= named {
+                return Err("invite record counts no more validators than it names".into());
+            }
+            record.peers_total = total;
+        }
         record.check_peer_count()?;
         Ok(record)
     }
@@ -510,7 +532,8 @@ fn fit_record_peers(peers: Vec<String>) -> Vec<String> {
             continue;
         }
         let cost = 1 + peer.len();
-        let length = RECORD_LINK_PREFIX.len() + base64url_len(packed + cost);
+        let length =
+            RECORD_LINK_PREFIX.len() + base64url_len(packed + cost) + MAX_PEERS_TOTAL_SUFFIX_BYTES;
         if length > MAX_RECORD_LINK_BYTES {
             break;
         }
@@ -575,6 +598,11 @@ fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
             let value = ALPHABET.iter().position(|a| a == c).ok_or_else(bad)?;
             let value = u32::try_from(value).map_err(|_| bad())?;
             packed |= value << (18 - i * 6);
+        }
+        if (chunk.len() == 2 && packed & 0x0000_ffff != 0)
+            || (chunk.len() == 3 && packed & 0x0000_00ff != 0)
+        {
+            return Err(bad());
         }
         out.push(byte_at(packed, 16));
         if chunk.len() >= 3 {
@@ -914,5 +942,74 @@ mod tests {
         assert!(!GardenRecord::looks_like_record(
             "http://evil.example@192.168.1.5:4800/g#abc"
         ));
+    }
+
+    #[test]
+    fn non_canonical_records_and_oversized_local_qrs_are_refused() {
+        // 1. Growing Garden: setting `peers_total` up to `MAX_RECORD_PEERS_TOTAL`
+        // after `issue` never pushes `to_link()` past `MAX_RECORD_LINK_BYTES`.
+        let p1 = format!("/ip4/10.0.0.1/tcp/30333/p2p/{}", "a".repeat(44));
+        let p2 = format!("/ip4/10.0.0.2/tcp/30333/p2p/{}", "b".repeat(44));
+        let mut growing = issued(vec![p1.clone(), p2.clone()]);
+        growing.peers_total = MAX_RECORD_PEERS_TOTAL;
+        let growing_link = growing.to_link();
+        assert!(growing_link.len() <= MAX_RECORD_LINK_BYTES);
+        assert!(growing.check(NOW).is_ok());
+        assert_eq!(GardenRecord::parse(&growing_link).unwrap(), growing);
+
+        // 2. Oversized local QR (`<= 640` bytes total, `> 512` bytes canonical link)
+        // is refused by `parse` so `to_link()` never exceeds `MAX_RECORD_LINK_BYTES`.
+        let signer = key(7);
+        let mut oversized = GardenRecord {
+            version: RECORD_VERSION,
+            chain_id: CHAIN,
+            genesis_hash: [0xab; 32],
+            token: [0xcd; 32],
+            owner: signer.public_key_bytes(),
+            host: key(9).public_key_bytes(),
+            expires_at_ms: NOW + DEFAULT_RECORD_TTL_MS,
+            uses: 5,
+            peers: vec![p1, p2],
+            peers_total: 30,
+            proof: Vec::new(),
+        };
+        oversized.proof = signer.sign(&oversized.preimage()).to_vec();
+        let qr = oversized.to_qr(Some("10.0.0.1:4800")).unwrap();
+        assert!(qr.len() <= MAX_RECORD_QR_BYTES);
+        assert!(oversized.to_link().len() > MAX_RECORD_LINK_BYTES);
+        assert!(GardenRecord::parse(&qr).is_err());
+
+        // 3. Non-canonical `&peers_total=` spellings (`<= named`, zero, leading zero, `+`)
+        // are refused so every accepted record round-trips to `to_link()`.
+        let one_peer = issued(vec![short_peer(1)]);
+        let canonical = one_peer.to_link();
+        for bad_total in ["0", "1", "02", "+3", "2&peers_total=3"] {
+            let candidate = format!("{canonical}&peers_total={bad_total}");
+            assert!(
+                GardenRecord::parse(&candidate).is_err(),
+                "non-canonical peers_total accepted: {candidate}"
+            );
+        }
+
+        // 4. Non-zero trailing bits in 2-char and 3-char final base64url chunks are refused.
+        for peer_len in [23usize, 24usize] {
+            let addr = format!("/ip4/10.0.0.1/tcp/{}", "3".repeat(peer_len - 18));
+            assert_eq!(addr.len(), peer_len);
+            let rec = issued(vec![addr]);
+            let link = rec.to_link();
+            let rest = link.strip_prefix(RECORD_LINK_PREFIX).unwrap();
+            if rest.len() % 4 == 2 || rest.len() % 4 == 3 {
+                let last = *link.as_bytes().last().unwrap();
+                let pos = ALPHABET.iter().position(|&c| c == last).unwrap();
+                let alt = char::from(ALPHABET[pos ^ 1]);
+                let mut mutated = link[..link.len() - 1].to_string();
+                mutated.push(alt);
+                assert_ne!(mutated, link);
+                assert!(
+                    GardenRecord::parse(&mutated).is_err(),
+                    "non-canonical base64url trailing bit accepted: {mutated}"
+                );
+            }
+        }
     }
 }
