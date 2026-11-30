@@ -1,39 +1,68 @@
 package network.budlum.validator.garden
 
-import android.app.Activity
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import network.budlum.validator.R
+import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.budlum_garden_ffi.GardenAnswer
 import uniffi.budlum_garden_ffi.GardenPhone
 import uniffi.budlum_garden_ffi.SelfTestStep
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
-/** Everything the three screens read. */
+/** Somebody the chain knows about in the active Garden. */
+data class Person(
+    val key: String,
+    val name: String,
+    val state: String,
+    val isMe: Boolean,
+) {
+    val waiting: Boolean get() = state == "Waiting"
+    val active: Boolean get() = state == "Active"
+
+    /** The short form shown in lists, matching the Figma account rows. */
+    val shortKey: String
+        get() = if (key.length > 16) key.take(7) + "..." + key.takeLast(7) else key
+}
+
+/** One line of the conversation, as verified from the chain or optimistically pending. */
+data class ChatLine(
+    val id: String,
+    val author: String,
+    val who: String,
+    val text: String?,
+    val caption: String,
+    val mime: String,
+    val size: Int,
+    val height: Long,
+    val heldHere: Boolean,
+    val verified: Boolean = false,
+    val picture: androidx.compose.ui.graphics.ImageBitmap? = null,
+    val sending: Boolean = false,
+) {
+    val isFile: Boolean get() = !mime.startsWith("text/") || picture != null
+}
+
+/** Complete observable UI state for Budlum Garden screens. */
 data class GardenState(
+    val status: String = "",
     val record: String = "",
-    val recordQr: String = "",
-    val expiry: String = "",
-    val uses: Int = 0,
-    val status: String = "This phone is in no Garden.",
     val preview: String = "",
-    /** The record the preview describes, so confirming joins that record. */
     val previewRecord: String = "",
-    val message: String = "",
-
-    // True when a scanned code is waiting for a person to confirm it.
-    val scanTaken: Boolean = false,
+    val feed: String = "",
+    val fetched: String = "",
     val busy: Boolean = false,
+    val message: String = "",
     val selfTest: List<SelfTestStep> = emptyList(),
     val selfTestMs: Long = 0,
-    /** What Android still has to be told to allow. */
     val readiness: Readiness = Readiness(
         notifications = false,
         batteryUnrestricted = true,
@@ -41,273 +70,636 @@ data class GardenState(
         batteryPath = "",
         batteryFamily = "",
     ),
-)
+    val messages: List<ChatLine> = emptyList(),
+    val myKey: String = "",
+    val aloneHere: Boolean = true,
+    val people: List<Person> = emptyList(),
+    val waitingForHost: Boolean = false,
+    val iAmHost: Boolean = false,
+    val code: String = "",
+    val codeSecondsLeft: Long = 0,
+    val walletExists: Boolean = false,
+    val walletAddress: String = "",
+    val mnemonic: List<String> = emptyList(),
+    val walletUnlocked: Boolean = false,
+    val walletLoaded: Boolean = false,
+    val resumeChecked: Boolean = false,
+    val canReturn: Boolean = false,
+    val pendingJoinLink: String = "",
+    val clipboardInvite: String = "",
+    val dismissedClipboardInvite: String = "",
+) {
+    val waitingCount: Int get() = people.count { it.waiting }
+    val seated: Boolean get() = GardenLogic.isGardenSeated(status)
+}
 
 /**
- * The bridge between the three screens and the Garden the phone runs.
+ * Coordinates the native Budlum Garden validator core with the Compose UI.
  *
- * Every call goes to `budlum-core`'s own Garden through UniFFI. This class
- * holds no Garden rules of its own: it moves text between a screen and the
- * core, and it keeps the one rule section 4 puts on the app, which is that
- * nothing is created or joined until the self test has passed.
+ * Every FFI call runs off the main thread on `Dispatchers.IO`, failures stay
+ * visible to the user, and wallet / readiness state is never wiped when
+ * stepping out of a Garden.
  */
 class GardenModel(
     context: Context,
     private val scope: CoroutineScope,
 ) {
-    private val app: Context = context.applicationContext
+    private val app = context.applicationContext
+    private val prefs = app.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
 
-    // One validator per process, shared with the service that keeps it
-    // running while no screen is up.
-    private val phone: GardenPhone = GardenHolder.phone(context)
-    private val name: String = android.os.Build.MODEL ?: "phone"
+    private val phone: GardenPhone by lazy { GardenHolder.phone(app) }
 
     var state by mutableStateOf(GardenState())
         private set
 
-    /** The share text of section 5.7: where to get the app, then the invite. */
-    fun shareText(): String =
-        "Budlum Garden: " + APK_SOURCE + "\n" + state.record
+    /** The active floor skin, persisted as a non-secret UI preference. */
+    var skin by mutableStateOf(Skin.fromName(prefs.getString(PREF_SKIN, null)))
+        private set
 
-    /**
-     * Section 4: run the self test at first open, before anything else is
-     * offered. A Garden is not created or joined while it fails.
-     */
+    fun selectSkin(next: Skin) {
+        if (skin == next) return
+        skin = next
+        prefs.edit().putString(PREF_SKIN, next.name).apply()
+    }
+
+    /** Name this phone announces when founding or joining a Garden. */
+    private val name: String
+        get() = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            .filter { !it.isNullOrBlank() }
+            .joinToString(" ")
+            .ifBlank { "phone" }
+
+    var scanner: (() -> Unit)? = null
+    var permissionAsker: ((String) -> Unit)? = null
+
+    fun clearMessage() {
+        if (state.message.isNotEmpty()) {
+            state = state.copy(message = "")
+        }
+    }
+
     fun runSelfTest() = background {
         val report = phone.selfTest()
         state = state.copy(
             selfTest = report.steps,
             selfTestMs = report.elapsedMs.toLong(),
-            message = if (report.passed) {
-                ""
-            } else {
-                "This phone did not pass its own check, so it will not join a Garden."
-            },
         )
     }
 
-    fun create(title: String) = background {
-        if (!selfTestPassed()) return@background
-        val answer = phone.create(title, name)
-        readInvite(phone.invite())
-        state = state.copy(status = answer.json)
-        // From here the phone owes the Garden its presence, so the duty
-        // leaves the screen and goes to the service that outlives it.
-        startValidating()
+    fun create(title: String, onSuccess: () -> Unit = {}) {
+        val clean = title.trim()
+        if (clean.isEmpty()) {
+            state = state.copy(message = app.getString(R.string.g_err_create_title))
+            return
+        }
+        if (!selfTestPassed()) return
+        background(onSuccess = onSuccess) {
+            val answer = phone.create(clean, name, null)
+            state = state.copy(
+                status = answer.json,
+                canReturn = false,
+            )
+            runCatching { readInvite(phone.invite()) }
+            startValidating()
+            refreshChatLocked()
+            syncCodeLocked()
+        }
     }
 
-    fun refreshInvite() = background {
-        readInvite(phone.invite())
+    fun say(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val pendingId = "pending-" + System.nanoTime().toString()
+        val lastHeight = state.messages.lastOrNull()?.height ?: 0L
+        val optimistic = ChatLine(
+            id = pendingId,
+            author = state.myKey,
+            who = app.getString(R.string.g_you),
+            text = clean,
+            caption = "",
+            mime = "text/plain",
+            size = clean.toByteArray().size,
+            height = lastHeight,
+            heldHere = true,
+            verified = false,
+            sending = true,
+        )
+        state = state.copy(
+            messages = state.messages + optimistic,
+            message = "",
+        )
+        background(
+            quiet = true,
+            onFailure = {
+                state = state.copy(messages = state.messages.filterNot { it.id == pendingId })
+            },
+        ) {
+            phone.send(clean, "")
+            refreshChatLocked()
+        }
     }
 
-    /** Show who is inviting before anybody agrees to anything. */
+    fun sendFile(uri: android.net.Uri) = background {
+        val resolver = app.contentResolver
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val caption = fileName(uri)
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+        if (bytes == null) {
+            state = state.copy(message = app.getString(R.string.g_file_unreadable))
+            return@background
+        }
+        // The object size ceiling is a chain parameter published in status;
+        // read it dynamically and let the core enforce when no status is present.
+        //
+        // It is the ceiling this Garden was founded with, and a genesis
+        // cannot be amended, so a Garden started before the ceiling rose
+        // keeps the one it has. Saying whose rule it is spares someone
+        // looking for the setting that would change it.
+        val ceiling = objectCeiling()
+        if (ceiling != null && bytes.size > ceiling) {
+            state = state.copy(
+                message = app.getString(
+                    R.string.g_file_too_big,
+                    readableSize(bytes.size.toLong()),
+                    readableSize(ceiling.toLong()),
+                ),
+            )
+            return@background
+        }
+        phone.sendFile(bytes.toHex(), mime, caption)
+        refreshChatLocked()
+    }
+
+    /** Bytes as a person reads them. */
+    private fun readableSize(bytes: Long): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+        else -> "${bytes / 1024 / 1024} MB"
+    }
+
+    private fun objectCeiling(): Int? = runCatching {
+        JSONObject(state.status)
+            .optJSONObject("garden")
+            ?.optJSONObject("limits")
+            ?.optInt("max_object_bytes", 0)
+            ?.takeIf { it > 0 }
+    }.getOrNull()
+
+    private fun fileName(uri: android.net.Uri): String {
+        val cursor = app.contentResolver.query(uri, null, null, null, null) ?: return "file"
+        return cursor.use {
+            val column = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (column >= 0 && it.moveToFirst()) it.getString(column) ?: "file" else "file"
+        }
+    }
+
+    fun readChat() = background(quiet = true) {
+        refreshChatLocked()
+    }
+
+    private suspend fun refreshChatLocked() {
+        val status = runCatching { phone.status().json }.getOrNull() ?: return
+        val garden = runCatching { JSONObject(status).optJSONObject("garden") }.getOrNull()
+        val mine = garden?.optJSONObject("me")
+        val me = mine?.optString("key").orEmpty()
+        val alone = (garden?.optInt("active_validators", 0) ?: 0) <= 1
+        val folk = readPeople(garden, me)
+        val feed = runCatching { phone.feed(FEED_LIMIT).json }.getOrElse { "" }
+        val items = runCatching {
+            JSONObject(feed).optJSONArray("items") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+
+        val known = state.messages.filterNot { it.sending }.associateBy { it.id }
+        val lines = mutableListOf<ChatLine>()
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            val id = item.optString("content_id")
+            val seen = known[id]
+            if (seen != null) {
+                lines.add(seen)
+                continue
+            }
+            val mime = item.optString("mime")
+            var verified = false
+            var picture: androidx.compose.ui.graphics.ImageBitmap? = null
+            var text: String? = null
+            if (mime.startsWith("text/") || mime.startsWith("image/")) {
+                runCatching {
+                    val got = JSONObject(phone.fetch(id).json)
+                    verified = got.optBoolean("verified")
+                    if (mime.startsWith("image/")) {
+                        picture = pictureFrom(got.optString("hex"))
+                    } else {
+                        text = got.optString("text").takeIf {
+                            it.isNotEmpty() && it != "null"
+                        }
+                    }
+                }
+            }
+            lines.add(
+                ChatLine(
+                    id = id,
+                    author = item.optString("author"),
+                    who = item.optString("author_name")
+                        .ifBlank { app.getString(R.string.g_unnamed) },
+                    text = text,
+                    caption = item.optString("caption"),
+                    mime = mime,
+                    size = item.optInt("size", 0),
+                    height = item.optLong("height", 0),
+                    heldHere = item.optBoolean("held_here"),
+                    verified = verified,
+                    picture = picture,
+                ),
+            )
+        }
+        val activeCode = runCatching { phone.codeNow() }.getOrNull()
+        state = state.copy(
+            status = status,
+            canReturn = GardenLogic.canReturnToGarden(status),
+            messages = lines.asReversed(),
+            myKey = me,
+            aloneHere = alone,
+            people = folk,
+            waitingForHost = mine?.optString("member") == "Waiting",
+            iAmHost = mine?.optBoolean("host") == true,
+            feed = feed,
+            code = activeCode?.code ?: state.code.takeIf { state.codeSecondsLeft > 0 }.orEmpty(),
+            codeSecondsLeft = activeCode?.secondsLeft?.toLong() ?: 0L,
+        )
+    }
+
+    private fun readPeople(garden: JSONObject?, me: String): List<Person> {
+        val list = garden?.optJSONArray("validators") ?: return emptyList()
+        val folk = mutableListOf<Person>()
+        for (index in 0 until list.length()) {
+            val entry = list.optJSONObject(index) ?: continue
+            val key = entry.optString("key")
+            folk.add(
+                Person(
+                    key = key,
+                    name = entry.optString("name")
+                        .ifBlank { app.getString(R.string.g_unnamed) },
+                    state = entry.optString("status"),
+                    isMe = key == me && me.isNotEmpty(),
+                ),
+            )
+        }
+        return folk.sortedWith(
+            compareByDescending<Person> { it.isMe }
+                .thenByDescending { it.waiting }
+                .thenBy { it.name },
+        )
+    }
+
+    fun answerRequest(key: String, accept: Boolean) = background {
+        phone.admit(key, accept)
+        refreshChatLocked()
+    }
+
+    fun readWallet() = background(quiet = true) {
+        val here = runCatching { phone.walletExists() }.getOrDefault(false)
+        val address = if (here) runCatching { phone.walletAddress() }.getOrNull().orEmpty() else ""
+        state = state.copy(
+            walletExists = here,
+            walletAddress = address,
+            walletLoaded = true,
+        )
+    }
+
+    fun createWallet(password: String) = background {
+        val seed = phone.walletCreate(password)
+        state = state.copy(
+            walletExists = true,
+            walletAddress = seed.address,
+            mnemonic = GardenLogic.normalizeMnemonicWords(seed.mnemonic),
+            walletUnlocked = true,
+            walletLoaded = true,
+        )
+    }
+
+    fun restoreWallet(words: String, password: String) = background {
+        val normalized = GardenLogic.normalizeMnemonicWords(words).joinToString(" ")
+        val address = phone.walletRestore(normalized, password)
+        state = state.copy(
+            walletExists = true,
+            walletAddress = address,
+            mnemonic = emptyList(),
+            walletUnlocked = true,
+            walletLoaded = true,
+        )
+    }
+
+    fun unlockWallet(password: String) = background {
+        val address = phone.walletOpen(password)
+        state = state.copy(walletUnlocked = true, walletAddress = address)
+    }
+
+    fun lockWallet() {
+        state = state.copy(walletUnlocked = false)
+    }
+
+    fun forgetMnemonic() {
+        state = state.copy(mnemonic = emptyList())
+    }
+
+    fun wordCount(): Int = runCatching { phone.walletWordCount().toInt() }.getOrDefault(24)
+
+    fun openCode() = background {
+        val opened = phone.openCode()
+        state = state.copy(
+            code = opened.code,
+            codeSecondsLeft = opened.secondsLeft.toLong(),
+            record = opened.record.ifBlank { state.record },
+        )
+    }
+
+    fun syncCode() = background(quiet = true) {
+        syncCodeLocked()
+    }
+
+    private fun syncCodeLocked() {
+        val current = runCatching { phone.codeNow() }.getOrNull()
+        if (current != null) {
+            state = state.copy(
+                code = current.code,
+                codeSecondsLeft = current.secondsLeft.toLong(),
+                record = current.record.ifBlank { state.record },
+            )
+        } else if (state.code.isNotEmpty()) {
+            state = state.copy(code = "", codeSecondsLeft = 0L)
+        }
+    }
+
+    /** Tick down the visible code counter locally between core syncs. */
+    fun tickCode() {
+        val remaining = state.codeSecondsLeft
+        if (remaining > 1L) {
+            state = state.copy(codeSecondsLeft = remaining - 1L)
+        } else if (remaining == 1L) {
+            state = state.copy(code = "", codeSecondsLeft = 0L)
+        }
+    }
+
+    fun joinWithCode(code: String, onSuccess: () -> Unit = {}) {
+        if (!selfTestPassed()) return
+        background(onSuccess = onSuccess) {
+            val answer = phone.joinWithCode(code.trim(), name)
+            state = state.copy(
+                status = answer.json,
+                preview = "",
+                previewRecord = "",
+                canReturn = false,
+            )
+            runCatching { readInvite(phone.invite()) }
+            startValidating()
+            refreshChatLocked()
+        }
+    }
+
+    fun fetch(contentId: String) = background {
+        if (contentId.isBlank()) return@background
+        state = state.copy(fetched = phone.fetch(contentId.trim()).json)
+    }
+
+    fun refreshInvite() = background(quiet = true) {
+        runCatching { readInvite(phone.invite()) }
+    }
+
+    /** Handle an incoming invite deep-link and signal the navigator to open Join. */
+    fun receiveInviteLink(link: String) {
+        val clean = link.trim()
+        if (clean.isEmpty()) return
+        state = state.copy(pendingJoinLink = clean)
+        preview(clean)
+    }
+
+    fun consumePendingJoinLink() {
+        if (state.pendingJoinLink.isNotEmpty()) {
+            state = state.copy(pendingJoinLink = "")
+        }
+    }
+
+    /**
+     * Section 5.9: inspect clipboard strictly for a Garden invite prefix.
+     * Any other clipboard content is ignored and never stored.
+     */
+    fun checkClipboardInvite(rawClipboard: String?) {
+        val invite = GardenLogic.extractClipboardInvite(rawClipboard) ?: return
+        if (invite == state.dismissedClipboardInvite || invite == state.record) return
+        if (state.seated) return
+        state = state.copy(clipboardInvite = invite)
+    }
+
+    fun dismissClipboardInvite() {
+        state = state.copy(
+            dismissedClipboardInvite = state.clipboardInvite,
+            clipboardInvite = "",
+        )
+    }
+
+    /** Preview who is inviting and when the record expires before joining. */
     fun preview(record: String) {
-        if (record.isBlank()) {
+        val trimmed = record.trim()
+        if (trimmed.isEmpty()) {
             state = state.copy(preview = "", previewRecord = "")
             return
         }
         scope.launch {
             val shown = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = JSONObject(phone.readRecord(record.trim()).json)
-                    // Who is asking, how many already said yes, and until
-                    // when: the three things a person needs before a tap.
-                    val host = json.optString("host").take(16)
+                    val json = JSONObject(phone.readRecord(trimmed).json)
+                    val owner = json.optString("owner").take(16)
                     val until = stamp(json.optLong("expires_at_ms"))
-                    // `peers` is what the invite line holds; `peers_total` is
-                    // how big the Garden is. A reader that only counted the
-                    // line would say "3 in" about a Garden of thirty.
-                    // The card asks one question: whose Garden is this. The
-                    // size is part of the answer, so it joins the same line
-                    // rather than growing a second sentence: a value, not a
-                    // new literal. The literal count is a ratchet and the one
-                    // this replaces was measured on the tree before it.
-                    val held = json.optInt("peers")
-                    val total = maxOf(json.optInt("peers_total", held), held)
-                    val size = if (total > held) held.toString() + "/" + total else held.toString()
-                    "host " + host + " - " + size + " in - good until " + until
+                    app.getString(R.string.g_preview_invited, owner, until)
                 }.getOrElse { "" }
             }
             state = state.copy(
                 preview = shown,
-                previewRecord = if (shown.isEmpty()) "" else record.trim(),
+                previewRecord = if (shown.isEmpty()) "" else trimmed,
+                message = if (shown.isEmpty()) app.getString(R.string.g_preview_invalid) else "",
             )
         }
     }
 
-    fun join(record: String) = background {
-        if (!selfTestPassed()) return@background
-        val answer = phone.join(record.trim(), name)
-        state = state.copy(status = answer.json, preview = "", previewRecord = "",
-                           scanTaken = false)
-        readInvite(phone.invite())
-        startValidating()
+    fun join(record: String, onSuccess: () -> Unit = {}) {
+        if (!selfTestPassed()) return
+        background(onSuccess = onSuccess) {
+            val answer = phone.join(record.trim(), name)
+            state = state.copy(
+                status = answer.json,
+                preview = "",
+                previewRecord = "",
+                clipboardInvite = "",
+                canReturn = false,
+            )
+            runCatching { readInvite(phone.invite()) }
+            startValidating()
+            refreshChatLocked()
+        }
     }
 
-    fun refreshStatus() = background {
-        state = state.copy(status = phone.status().json)
+    fun refreshStatus() = background(quiet = true) {
+        val status = phone.status().json
+        state = state.copy(
+            status = status,
+            canReturn = GardenLogic.canReturnToGarden(status),
+        )
     }
 
-    /**
-     * Return to the Garden this phone stepped out of.
-     *
-     * Leaving keeps the seat unless it was the second leave, and the answer
-     * says so in can_return. Without this the only way back was the invite
-     * again, which the person who left may no longer have.
-     */
-    fun returnToGarden() = background {
+    fun returnToGarden(onSuccess: () -> Unit = {}) = background(onSuccess = onSuccess) {
         val answer = phone.rejoin()
-        state = state.copy(status = answer.json, preview = "", previewRecord = "",
-                           scanTaken = false)
-        readInvite(phone.invite())
+        state = state.copy(
+            status = answer.json,
+            preview = "",
+            canReturn = false,
+        )
+        runCatching { readInvite(phone.invite()) }
         startValidating()
+        refreshChatLocked()
     }
 
     fun leave() = background {
         val answer = phone.leave()
-        // Stepping out keeps the seat and the way back; retiring gives the
-        // Garden up. Only the second ends the duty, so only the second
-        // takes the notification away.
-        if (!GardenSeat.canReturn(answer.json)) {
+        val canReturn = GardenLogic.canReturnToGarden(answer.json)
+        if (!canReturn) {
             GardenValidatorService.stop(app)
         }
-        state = GardenState(
+        // Preserve wallet, readiness and self-test state across stepping out or retiring.
+        state = state.copy(
             status = answer.json,
-            selfTest = state.selfTest,
-            selfTestMs = state.selfTestMs,
+            record = "",
+            preview = "",
+            previewRecord = "",
+            feed = "",
+            fetched = "",
+            messages = emptyList(),
+            myKey = "",
+            aloneHere = true,
+            people = emptyList(),
+            waitingForHost = false,
+            iAmHost = false,
+            code = "",
+            codeSecondsLeft = 0L,
+            canReturn = canReturn,
+            message = "",
         )
     }
 
-    /**
-     * Pick up a Garden this phone already belongs to.
-     *
-     * The seat survives the process, so opening the app after it was
-     * closed - or after the phone was switched off - finds the Garden
-     * still there and puts the validator back on the network without
-     * asking for the invite again.
-     */
-    fun resumeIfSeated() = background {
-        if (!GardenHolder.hasGarden(app)) return@background
+    fun resumeIfSeated() = background(quiet = true) {
+        if (!GardenHolder.hasGarden(app)) {
+            state = state.copy(resumeChecked = true)
+            return@background
+        }
         startValidating()
-        state = state.copy(status = phone.status().json)
+        val status = runCatching { phone.status().json }.getOrDefault("")
+        state = state.copy(
+            status = status,
+            canReturn = GardenLogic.canReturnToGarden(status),
+            resumeChecked = true,
+        )
         runCatching { readInvite(phone.invite()) }
+        refreshChatLocked()
+        if (!GardenLogic.hasGardenSeat(state.status)) {
+            state = state.copy(message = app.getString(R.string.g_network_ended))
+        }
     }
 
-    /** Hand the scan off to the activity, which owns the camera. */
     fun scan() {
         (scanner ?: return).invoke()
     }
 
-    /** Set by the activity so the model does not reach for an Activity. */
-    var scanner: (() -> Unit)? = null
-
-    /**
-     * Set by the activity, which owns the permission dialog.
-     *
-     * The model asks; the activity is the only thing Android will show a
-     * permission prompt for.
-     */
-    var permissionAsker: ((String) -> Unit)? = null
-
-    /** Ask Android for the one permission the background work needs. */
     fun askForNotifications() {
         val permission = GardenReadiness.notificationPermission()
         if (permission == null) {
-            // Before Android 13 there is nothing to ask for; the switch in
-            // settings is the only thing that can be off.
             readPermissions()
             return
         }
         permissionAsker?.invoke(permission)
     }
 
-    /** Read what Android currently allows. Cheap, so it runs on every resume. */
     fun readPermissions() {
         state = state.copy(readiness = GardenReadiness.read(app))
     }
 
-    /**
-     * Hand the duty to the service that outlives the screen.
-     *
-     * Android refuses to start a foreground service in more cases every
-     * release. A refusal here does not undo the Garden this phone just
-     * joined, so it is reported as what it is - the validator is seated
-     * but not running in the background - instead of being thrown over
-     * the join itself or, worse, swallowed.
-     */
     private fun startValidating() {
         val failure = runCatching { GardenValidatorService.start(app) }.exceptionOrNull()
             ?: return
         state = state.copy(
-            message = "In the Garden, but Android would not let the background " +
-                "validator start: " + (failure.message ?: failure.toString()) +
-                " - check notifications and battery in setup.",
+            message = app.getString(R.string.g_background_refused) +
+                " " + (failure.message ?: failure.toString()),
         )
     }
 
     /**
-     * A code read by the camera.
-     *
-     * It used to call `join` on the spot, so a QR a stranger held up took a
-     * seat with nothing on screen saying whose Garden it was. The code is
-     * now read and the person confirms, which is the same rule a pasted
-     * invite already followed (section 5.12).
+     * Fail-closed QR confirmation: preview the scanned invite in Join so the
+     * owner sees host and expiry and explicitly confirms with one tap.
      */
     fun scanned(record: String) {
-        // A code read by the camera is also an act, but it is not a read
-        // answer: the person never saw whose Garden it is. The invite is
-        // previewed and the Join screen asks, exactly as a pasted one does.
-        preview(record)
-        state = state.copy(scanTaken = true)
+        receiveInviteLink(record)
     }
 
     private fun selfTestPassed(): Boolean {
         val passed = state.selfTest.isNotEmpty() && state.selfTest.all { it.passed }
         if (!passed) {
-            state = state.copy(
-                message = "The self test has to pass before this phone joins a Garden.",
-            )
+            state = state.copy(message = app.getString(R.string.g_self_test_first))
         }
         return passed
     }
 
-    private fun readInvite(answer: uniffi.budlum_garden_ffi.GardenAnswer) {
-        val json = JSONObject(answer.json)
-        val record = json.optString("record")
-        state = state.copy(
-            record = if (record == "null") "" else record,
-            recordQr = json.optString("record_qr"),
-            expiry = stamp(json.optLong("expires_at_ms")),
-            uses = json.optInt("uses"),
-            message = json.optString("record_refused"),
-        )
+    private fun readInvite(answer: GardenAnswer) {
+        val json = runCatching { JSONObject(answer.json) }.getOrNull() ?: return
+        val record = json.optString("record").ifBlank { json.optString("invite") }
+        if (record.isNotEmpty()) {
+            state = state.copy(record = record)
+        }
     }
 
-    private fun stamp(millis: Long): String =
-        if (millis <= 0) {
-            "unknown"
-        } else {
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))
-        }
+    private fun stamp(millis: Long): String {
+        if (millis <= 0L) return ""
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
+    }
 
-    private fun background(work: suspend () -> Unit) {
+    private fun background(
+        quiet: Boolean = false,
+        onSuccess: (() -> Unit)? = null,
+        onFailure: (() -> Unit)? = null,
+        work: suspend () -> Unit,
+    ) {
         scope.launch {
-            state = state.copy(busy = true, message = "")
-            val failure = withContext(Dispatchers.IO) {
+            if (!quiet) {
+                state = state.copy(busy = true, message = "")
+            }
+            val err = withContext(Dispatchers.IO) {
                 runCatching { work() }.exceptionOrNull()
             }
-            state = state.copy(
-                busy = false,
-                message = failure?.message ?: state.message,
-            )
+            if (err != null) {
+                onFailure?.invoke()
+                state = state.copy(
+                    busy = false,
+                    message = err.message ?: err.toString(),
+                )
+            } else {
+                if (!quiet) {
+                    state = state.copy(busy = false)
+                }
+                onSuccess?.invoke()
+            }
         }
     }
 
-    private companion object {
-        /** Section 5.7 asks the share text to say where the app comes from. */
-        const val APK_SOURCE = "https://github.com/budlum-xyz/budlum/releases"
+    private fun ByteArray.toHex(): String = buildString(size * 2) {
+        for (byte in this@toHex) {
+            val v = byte.toInt() and 0xFF
+            append(HEX[v ushr 4])
+            append(HEX[v and 0x0F])
+        }
+    }
+
+    companion object {
+        private const val UI_PREFS = "budlum_garden_ui"
+        private const val PREF_SKIN = "skin"
+        private const val FEED_LIMIT = 100u
+        private val HEX = "0123456789abcdef".toCharArray()
     }
 }
-
-/** Convenience for an Activity that owns a scope. */
-fun Activity.gardenModel(scope: CoroutineScope): GardenModel = GardenModel(this, scope)

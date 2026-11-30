@@ -29,7 +29,11 @@ object MobileConstants {
     const val QUOTA_DEFAULT_BYTES: Long = 4L * GIB_BYTES
     const val QUOTA_MAX_BYTES: Long = 64L * GIB_BYTES
     const val FREE_SPACE_FLOOR_BYTES: Long = 2L * GIB_BYTES
-    const val MOBILE_MIN_STAKE_BUD: Long = 10L
+    // The core puts the Mobile class floor at MOBILE_VALIDATOR_MIN_STAKE_ATOMS
+    // = 100_000_000 atoms, which is 100 BUD. This said 10, and so did the
+    // button in the app, so the app was quoting a price the chain would
+    // have refused.
+    const val MOBILE_MIN_STAKE_BUD: Long = 100L
     const val WORKMANAGER_PERIOD_MINUTES: Long = 15L
     const val THERMAL_STATUS_MODERATE: Int = 2
 }
@@ -41,12 +45,33 @@ object MobileConstants {
  * or RPC-reported balance does not satisfy any of these requirements.
  */
 object ValidatorOnboardingGate {
-    fun readyForDuties(): Boolean = false
+    /**
+     * What a phone still has to gain before it can do validator duties,
+     * named one piece at a time.
+     *
+     * This used to be a bare `false` with the reasons written into the
+     * message beside it, which is how the message came to claim the
+     * owner wallet was missing after the phone had grown one. A list
+     * that the gate is computed from cannot drift away from the gate.
+     *
+     * The wallet is no longer on it: `GardenPhone` makes and seals one
+     * from `budlum_core::wallet`, and it signs. Registration and the
+     * duty transport are still not connected to a chain, so the gate
+     * still fails closed.
+     */
+    fun missingPieces(): List<String> = listOf(
+        "on-chain validator registration",
+        "duty transport",
+    )
+
+    fun readyForDuties(): Boolean = missingPieces().isEmpty()
 
     fun requireConnected() {
-        if (!readyForDuties()) {
+        val missing = missingPieces()
+        if (missing.isNotEmpty()) {
             throw IllegalStateException(
-                "mobile_validator_unconnected: owner wallet, final registration and duty transport are unavailable"
+                "mobile_validator_unconnected: " +
+                    missing.joinToString(" and ") + " are unavailable"
             )
         }
     }

@@ -15,8 +15,11 @@ android {
         applicationId = "network.budlum.validator"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-testnet"
+        // Goes up with every build the owner is given, so Android can
+        // tell a newer one from an older one. The name is what the
+        // release is called on GitHub.
+        versionCode = 17
+        versionName = "0.17"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -91,10 +94,29 @@ val checkNativeValidatorRelease by tasks.registering {
                     "and native libraries: ${missing.joinToString()}"
             )
         }
+        // The gate was the literal `= false` and this looked for that
+        // spelling. It is now computed from a list of what is still
+        // missing, so what is looked for is a list with nothing left on
+        // it - the condition, not the characters.
         val gate = file("src/main/java/network/budlum/validator/core/MobileCoreBridge.kt").readText()
-        if ("readyForDuties(): Boolean = false" in gate) {
+        // Spelled once, here, and escaped into the pattern. Written twice
+        // it drifts: the safety specification looks for this exact name in
+        // this file to prove the release check still consults the gate, and
+        // a pattern that spelled the name with escapes did not contain the
+        // name it was matching.
+        val gateFunction = "missingPieces()"
+        val stillMissing = Regex("fun " + Regex.escape(gateFunction) + """: List<String> = listOf\(([^)]*)\)""")
+            .find(gate)
+            ?.groupValues
+            ?.get(1)
+            ?.trim()
+            ?.trimEnd(',')
+            ?: throw org.gradle.api.GradleException(
+                "Cannot find the onboarding gate's list of what is missing"
+            )
+        if (stillMissing.isNotEmpty()) {
             throw org.gradle.api.GradleException(
-                "Refusing validator release while owner registration and duty transport are unconnected"
+                "Refusing validator release while these are unconnected: $stillMissing"
             )
         }
     }
@@ -114,6 +136,15 @@ tasks.withType<org.gradle.api.tasks.bundling.AbstractArchiveTask>().configureEac
 // not resolve. This is a test-only working directory, never an APK input.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     workingDir = rootProject.projectDir.parentFile.parentFile
+    // A failing safety check says which check failed in its message. The
+    // default console shows only the exception class, which told a reader
+    // that something in a seventeen-part specification broke and nothing
+    // more. Print the message and whatever the test wrote on its way there.
+    testLogging {
+        events("failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStandardStreams = true
+    }
 }
 
 // Zero third-party analytics, tracking, or remote crash SDKs (Section 7.9 /).
