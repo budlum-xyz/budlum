@@ -194,6 +194,23 @@ impl Node {
         self.dir.path().join("node.log")
     }
 
+    /// The process goes away without a leave, the way a phone dies: no
+    /// cleanup, no goodbye, the others find out by its silence.
+    fn die(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// One number from this node's Garden status, or zero when it is absent.
+    fn figure(&self, name: &str) -> u64 {
+        self.garden()
+            .ok()
+            .and_then(|garden| garden.get(name).and_then(Value::as_u64))
+            .unwrap_or(0)
+    }
+
     fn log_tail(&self) -> String {
         std::fs::read_to_string(self.log_path())
             .map(|text| {
@@ -381,8 +398,40 @@ fn ensure(condition: bool, message: impl Into<String>) -> Result<(), String> {
     }
 }
 
+/// Poll `check` on every node until all of them pass or patience runs out.
+/// Answers the names of the nodes that still fail, empty when all pass.
+fn settled(nodes: &[&Node], check: impl Fn(&Node) -> bool) -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        let failing: Vec<String> = nodes
+            .iter()
+            .filter(|node| !check(node))
+            .map(|node| node.name.clone())
+            .collect();
+        if failing.is_empty() || started.elapsed() >= PATIENCE {
+            return failing;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `len` characters of text with no pattern a codec could shorten: a
+/// deterministic xorshift stream spelled in sixty-four printable letters.
+fn noisy_text(len: usize) -> String {
+    const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(LETTERS[usize::try_from(state & 63).unwrap_or(0)])
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
-// The nine checks
+// The ten checks
 // ---------------------------------------------------------------------------
 
 /// Section 11.1 item 5: the invite a host hands out after a join names the
@@ -883,6 +932,128 @@ fn garden_storage_all_parts() -> Result<(), String> {
         format!(
             "these B.U.D. 3.0 parts never ran: {} in {after}",
             silent.join(", ")
+        ),
+    )?;
+    Ok(())
+}
+
+/// Section 11.1 item 8, continued: holders keep shares of an object, not
+/// copies of it.
+///
+/// Three validators hold every object in a Garden this small, and B.U.D. 3.0
+/// cuts an object into symbols so that any two of the three can rebuild it.
+/// A holder that keeps the whole object is a copy with a coding step bolted
+/// on: the disk cost is three times the object and the fountain code buys
+/// nothing. So this test reads the bytes each node charges itself with and
+/// refuses a full copy on any holder once the object is final, then takes
+/// one holder away without a goodbye and reads the object from the two that
+/// are left, and finally seats a newcomer and waits for the repair that
+/// makes it a holder.
+#[test]
+fn garden_storage_holders_keep_shares() -> Result<(), String> {
+    let host = Node::start("host")?;
+    host.create("Room")?;
+    let invite = host.invite()?;
+
+    let mut first = Node::start("first")?;
+    first.join(&invite, true)?;
+    let second = Node::start("second")?;
+    second.join(&invite, true)?;
+    host.wait_validators(3)?;
+
+    // Well past one symbol, and text no codec shortens, so the coded object
+    // is as long as the content and a share is visibly smaller than it.
+    let words = noisy_text(30_000);
+    let size = words.len() as u64;
+    let published = host.rpc("bud_gardenPublish", &json!(["message", words]))?;
+    let content_id = published
+        .get("content_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the publication names no content id: {published}"))?
+        .to_string();
+
+    // The chain names the object on every validator.
+    let unnamed = settled(&[&host, &first, &second], |node| {
+        node.figure("objects") == 1
+    });
+    ensure(
+        unnamed.is_empty(),
+        format!(
+            "the chain never named the object on: {}",
+            unnamed.join(", ")
+        ),
+    )?;
+
+    // Every holder keeps a share: more than nothing, less than the object.
+    // The author may keep the whole object until its shares have landed, so
+    // this waits rather than reads once.
+    let copies = settled(&[&host, &first, &second], |node| {
+        let bytes = node.figure("stored_object_bytes");
+        bytes > 0 && bytes < size
+    });
+    ensure(
+        copies.is_empty(),
+        format!(
+            "a holder must keep a share of the {size}-byte object, not a copy of it, \
+             and these keep a copy or nothing: {}",
+            copies
+                .iter()
+                .map(|name| format!(
+                    "{name} keeps {}",
+                    match name.as_str() {
+                        "host" => host.figure("stored_object_bytes"),
+                        "first" => first.figure("stored_object_bytes"),
+                        _ => second.figure("stored_object_bytes"),
+                    }
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )?;
+
+    // Reading needs enough symbols, from whoever holds them.
+    let seen = second.rpc("bud_gardenResolve", &json!([content_id]))?;
+    ensure(
+        seen.get("verified").and_then(Value::as_bool) == Some(true),
+        format!("a holder could not read the object from the shares: {seen}"),
+    )?;
+    ensure(
+        seen.get("text").and_then(Value::as_str) == Some(words.as_str()),
+        "the shares decoded to different bytes from the ones published",
+    )?;
+
+    // One holder dies without a word; the two that are left still read it.
+    first.die();
+    let deaf = settled(&[&host], |node| node.figure("connected_peers") == 1);
+    ensure(
+        deaf.is_empty(),
+        format!(
+            "the host never noticed the dead holder\n{}",
+            host.log_tail()
+        ),
+    )?;
+    let seen = second.rpc("bud_gardenResolve", &json!([content_id]))?;
+    ensure(
+        seen.get("verified").and_then(Value::as_bool) == Some(true),
+        format!("two holders out of three could not read the object: {seen}"),
+    )?;
+
+    // A newcomer takes the empty seat. Once the dead holder has been set
+    // aside the newcomer is a holder, and the others repair it a share.
+    let third = Node::start("third")?;
+    third.join(&host.invite()?, true)?;
+    let unrepaired = settled(&[&third], |node| {
+        let bytes = node.figure("stored_object_bytes");
+        node.figure("objects") == 1 && bytes > 0 && bytes < size
+    });
+    let bytes = third.figure("stored_object_bytes");
+    ensure(
+        unrepaired.is_empty(),
+        format!(
+            "the newcomer was never repaired into a holder: it keeps {bytes} bytes of a \
+             {size}-byte object, active validators {}\n{}",
+            host.figure("active_validators"),
+            third.log_tail()
         ),
     )?;
     Ok(())

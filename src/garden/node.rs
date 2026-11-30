@@ -29,7 +29,7 @@ use super::net::{
 use super::record::{GardenRecord, DEFAULT_RECORD_TTL_MS, MAX_RECORD_PEERS_TOTAL};
 use super::settlement::{GardenBudlumLink, GardenDomainView};
 use super::state::{quorum, GardenLedger, GardenObject, GardenState};
-use super::storage::{Bud3PartCounts, GardenContentStore};
+use super::storage::{Bud3PartCounts, CutWork, GardenContentStore, SharePack};
 use super::types::{
     garden_domain_id, invite_keypair, join_message, status_label, GardenAdmission,
     GardenAdmissionState, GardenBlock, GardenCommit, GardenContentKind, GardenFounding,
@@ -88,9 +88,9 @@ const MAX_IN_FLIGHT_DEPOSITS_PER_PEER: usize = 2;
 const MAX_UNJOINED_PEERS_PER_SOURCE: usize = 1;
 /// Maximum `(validator, address)` entries retained in `rejected_addresses`.
 const MAX_REJECTED_ADDRESSES: usize = 512;
-/// Sliding window for per-peer `GetObject` rate limiting.
+/// Sliding window for per-peer `GetShares` rate limiting.
 const OBJECT_RATE_WINDOW: Duration = Duration::from_secs(10);
-/// Maximum `GetObject` requests accepted from one peer per window.
+/// Maximum `GetShares` requests accepted from one peer per window.
 const MAX_OBJECT_REQS_PER_WINDOW: usize = 32;
 /// Maximum consecutive failed dials to one announced address before stopping.
 const MAX_DIAL_FAILURES: u8 = 4;
@@ -145,6 +145,16 @@ const TAG_SYNC: u64 = 2;
 const TAG_GOSSIP: u64 = 3;
 const TAG_ADMISSION: u64 = 4;
 const TAG_FIRST_FETCH: u64 = 100;
+/// Own publications whose handover to the holders is still being tracked.
+const MAX_HANDOVERS: usize = 1_024;
+/// Deposits of own publications awaiting a holder's acknowledgement.
+const MAX_DEPOSIT_TAGS: usize = 4_096;
+/// Cuts of whole objects down to a share running off the node's thread.
+const MAX_CUTS_IN_FLIGHT: usize = 4;
+/// An object this large is cut to a share off the node's thread; a smaller
+/// one is cut in place, because the coding of a short message is quicker
+/// than handing it over.
+const CUT_OFFLOAD_BYTES: usize = 256 * 1024;
 
 /// How this node runs its Garden swarm and where it keeps Garden content.
 #[derive(Clone, Debug)]
@@ -334,6 +344,23 @@ struct Fetch {
     outstanding: usize,
     keep: bool,
     started: Instant,
+    /// The packs gathered so far, this node's own share among them, until
+    /// together they rebuild the object.
+    packs: Vec<SharePack>,
+    /// Which class each answering holder keeps, by its position in the
+    /// holder order, so a newcomer can take a class nobody has without
+    /// colliding with another newcomer choosing at the same time.
+    classes: BTreeMap<u32, u32>,
+}
+
+/// A whole object cut down to one class off the node's thread.
+struct CutDone {
+    content_id: Hash32,
+    class: u32,
+    /// True when the node already held the object whole, so adopting the
+    /// share is not new custody.
+    held_before: bool,
+    outcome: Result<CutWork, String>,
 }
 
 struct Relay {
@@ -341,6 +368,8 @@ struct Relay {
     channel: Option<ResponseChannel<BudgetedFrame>>,
     outstanding: usize,
     content_id: Hash32,
+    /// The packs the other peers answered with so far.
+    packs: Vec<SharePack>,
 }
 
 /// The height of the final block a gossip item carries.
@@ -595,7 +624,7 @@ struct Node {
     sync_in_flight: Option<(PeerId, u64, Instant)>,
     /// Node-wide 1-second budget for peer-triggered outbound `GetCommits` requests.
     outbound_sync_budget: (Instant, usize),
-    /// Per-peer sliding window for inbound `GetObject` requests and served bytes.
+    /// Per-peer sliding window for inbound `GetShares` requests and served bytes.
     object_budget: BTreeMap<PeerId, (Instant, usize, u64)>,
     /// Per-peer sliding window for inbound `PutObject` requests and deposited bytes.
     put_object_budget: BTreeMap<PeerId, (Instant, usize, u64)>,
@@ -624,6 +653,17 @@ struct Node {
     fetch_tags: BTreeMap<u64, Hash32>,
     relays: BTreeMap<u64, Relay>,
     relay_tags: BTreeMap<u64, u64>,
+    /// For each object this node published: the holders that acknowledged
+    /// its deposit. The author keeps the whole object until every holder
+    /// has, and only then cuts it down to its own share.
+    handover: BTreeMap<Hash32, BTreeSet<GardenKey>>,
+    /// Deposits of this node's own publications in flight to holders, by
+    /// request tag: which object went to which holder.
+    deposit_tags: BTreeMap<u64, (Hash32, GardenKey)>,
+    /// Completions of cuts running off the node's thread.
+    cut_tx: mpsc::Sender<CutDone>,
+    /// Objects being cut down to a share right now.
+    cutting: BTreeSet<Hash32>,
     next_tag: u64,
     leaving: Option<Leaving>,
     /// True once the host turned this node's request away. The node stops
@@ -798,6 +838,7 @@ pub async fn spawn(
         content_dir.as_deref(),
         limits.max_object_bytes as usize,
         super::storage::MAX_LOCAL_GARDEN_BYTES,
+        ledger.state.genesis.placement.most_holders(),
     )?;
     let published_ids: BTreeSet<Hash32> = ledger
         .state
@@ -825,6 +866,7 @@ pub async fn spawn(
 
     let (commands, command_rx) = mpsc::channel(256);
     let (deposit_tx, deposit_rx) = mpsc::channel(MAX_IN_FLIGHT_DEPOSITS.saturating_mul(2));
+    let (cut_tx, cut_rx) = mpsc::channel(MAX_CUTS_IN_FLIGHT.saturating_mul(2));
     let now = Instant::now();
     let my_next_nonce = ledger.state.next_nonce(&me);
     // What this node starts with came from the validators it synced from.
@@ -894,6 +936,8 @@ pub async fn spawn(
         object_budget: BTreeMap::new(),
         put_object_budget: BTreeMap::new(),
         deposit_tx,
+        cut_tx,
+        cutting: BTreeSet::new(),
         deposits_in_flight: BTreeMap::new(),
         total_deposits_in_flight: 0,
         peer_sources: std::sync::Arc::clone(&garden_net.peer_sources),
@@ -908,12 +952,14 @@ pub async fn spawn(
         fetch_tags: BTreeMap::new(),
         relays: BTreeMap::new(),
         relay_tags: BTreeMap::new(),
+        handover: BTreeMap::new(),
+        deposit_tags: BTreeMap::new(),
         next_tag: TAG_FIRST_FETCH,
         leaving: None,
         turned_away: false,
         stopped: false,
     };
-    tokio::spawn(node.run(garden_net.events, command_rx, deposit_rx));
+    tokio::spawn(node.run(garden_net.events, command_rx, deposit_rx, cut_rx));
     let handle = GardenHandle {
         commands,
         chain_id,
@@ -926,7 +972,7 @@ pub async fn spawn(
 }
 
 /// Longest a joiner waits for the door before it gives up.
-const JOIN_ENTER_TIMEOUT: Duration = Duration::from_secs(60);
+const JOIN_ENTER_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Wait until this key is in the Garden's record.
 ///
@@ -1233,6 +1279,7 @@ impl Node {
         mut events: mpsc::Receiver<NetEvent>,
         mut commands: mpsc::Receiver<GardenCommand>,
         mut deposits: mpsc::Receiver<DepositDone>,
+        mut cuts: mpsc::Receiver<CutDone>,
     ) {
         let limits = self.ledger.state.genesis.limits.clone();
         let step = (limits.presence_interval_ms.min(limits.round_ms) / 4).clamp(10, 250);
@@ -1244,6 +1291,11 @@ impl Node {
                 done = deposits.recv() => {
                     if let Some(done) = done {
                         self.on_deposit_done(done).await;
+                    }
+                },
+                done = cuts.recv() => {
+                    if let Some(done) = done {
+                        self.on_cut_done(done);
                     }
                 },
                 event = events.recv() => match event {
@@ -1285,6 +1337,11 @@ impl Node {
                 GardenResponse::Refused(err)
             }
         };
+        if matches!(response, GardenResponse::Ack) {
+            // A deposit that landed after the publication became final is
+            // cut down to this node's share right away.
+            self.settle(&done.content_id);
+        }
         self.respond(done.channel, response).await;
     }
 
@@ -1993,7 +2050,7 @@ impl Node {
                 self.respond(channel, GardenResponse::AdmissionStatus(verdict))
                     .await;
             }
-            GardenRequest::GetObject { .. } | GardenRequest::PutObject { .. }
+            GardenRequest::GetShares { .. } | GardenRequest::PutObject { .. }
                 if !self.is_seated(&peer) =>
             {
                 self.respond(
@@ -2002,7 +2059,7 @@ impl Node {
                 )
                 .await;
             }
-            GardenRequest::GetObject { content_id, relay } => {
+            GardenRequest::GetShares { content_id, relay } => {
                 let now = Instant::now();
                 let max_bytes = u64::from(self.limits().max_object_bytes)
                     .saturating_mul(4)
@@ -2020,31 +2077,29 @@ impl Node {
                     return;
                 }
                 budget.1 = budget.1.saturating_add(1);
-                // Serve from the object layer first. When this node coded the
-                // object, the bytes a peer receives are the ones B.U.D. 3.0
-                // rebuilt from its own symbols and checked against the content
-                // id, not a loose copy that merely sits in a file.
-                let served = self
-                    .store
-                    .get_coded(&content_id)
-                    .or_else(|| self.store.get(&content_id));
-                if let Some(bytes) = served {
-                    self.parts_served = self.parts_served.saturating_add(1);
-                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    if let Some(entry) = self.object_budget.get_mut(&peer) {
-                        entry.2 = entry.2.saturating_add(len);
-                    }
-                    self.respond(channel, GardenResponse::Object(Some(bytes)))
-                        .await;
-                    return;
-                }
+                // What this node hands out is symbols with their proofs: its
+                // share when it keeps one, or enough of the whole object to
+                // rebuild it. Either way the peer checks every symbol against
+                // the record and the result against the content id. A share
+                // alone does not rebuild the object, so a peer that asked for
+                // a relay gets this node's share joined with what the other
+                // holders answer: a phone behind one door still reads.
+                let own = self.store.share_pack(&content_id);
                 let others: Vec<PeerId> = self
                     .fetch_targets(&content_id)
                     .into_iter()
                     .filter(|other| *other != peer)
                     .collect();
-                if !relay || others.is_empty() || self.relays.len() >= MAX_PROPOSALS {
-                    self.respond(channel, GardenResponse::Object(None)).await;
+                let enough = own.as_ref().is_some_and(SharePack::rebuilds_alone);
+                if enough || !relay || others.is_empty() || self.relays.len() >= MAX_PROPOSALS {
+                    if let Some(pack) = &own {
+                        self.parts_served = self.parts_served.saturating_add(1);
+                        if let Some(entry) = self.object_budget.get_mut(&peer) {
+                            entry.2 = entry.2.saturating_add(pack.symbol_bytes());
+                        }
+                    }
+                    self.respond(channel, GardenResponse::Shares(own.map(Box::new)))
+                        .await;
                     return;
                 }
                 let job = self.fresh_tag();
@@ -2055,6 +2110,7 @@ impl Node {
                         channel: Some(channel),
                         outstanding: others.len(),
                         content_id,
+                        packs: own.into_iter().collect(),
                     },
                 );
                 for other in others {
@@ -2062,7 +2118,7 @@ impl Node {
                     self.relay_tags.insert(tag, job);
                     self.send(
                         other,
-                        GardenRequest::GetObject {
+                        GardenRequest::GetShares {
                             content_id,
                             relay: false,
                         },
@@ -2150,7 +2206,7 @@ impl Node {
                         tokio::spawn(async move {
                             let outcome = tokio::task::spawn_blocking(move || {
                                 let res =
-                                    GardenContentStore::write_object_file_blocking(path, bytes);
+                                    GardenContentStore::write_object_file_blocking(path, &bytes);
                                 drop(frame_budget);
                                 res
                             })
@@ -2214,9 +2270,15 @@ impl Node {
     /// the bytes it holds have the size a publication declares. Bytes of
     /// another size were never charged to anybody, whatever names them.
     fn holds_published(&self, content_id: &Hash32) -> bool {
-        self.store
+        let whole = self
+            .store
             .stored_len(content_id)
-            .is_some_and(|len| self.ledger.state.accounts_for(content_id, len))
+            .is_some_and(|len| self.ledger.state.accounts_for(content_id, len));
+        // A share was cut from bytes this node checked against a finalized
+        // publication at the time, so the share stands for them.
+        whole
+            || (self.store.share_class(content_id).is_some()
+                && self.ledger.state.holds_content(content_id))
     }
 
     /// True when this validator must keep an already-published `content_id`:
@@ -2427,109 +2489,136 @@ impl Node {
                 }
             }
             _ => {
-                let bytes = match response {
-                    Ok(GardenResponse::Object(Some(bytes))) => Some(bytes),
+                if let Some((content_id, holder)) = self.deposit_tags.remove(&tag) {
+                    if matches!(response, Ok(GardenResponse::Ack)) {
+                        self.handover.entry(content_id).or_default().insert(holder);
+                        self.settle(&content_id);
+                    }
+                    return;
+                }
+                let pack = match response {
+                    Ok(GardenResponse::Shares(Some(pack))) => Some(*pack),
                     _ => None,
                 };
                 if let Some(job) = self.relay_tags.remove(&tag) {
-                    self.on_relay_answer(job, bytes).await;
+                    self.on_relay_answer(job, pack).await;
                 } else if let Some(content_id) = self.fetch_tags.remove(&tag) {
-                    self.on_fetch_answer(content_id, bytes);
+                    let from = self.peers.get(&peer).copied();
+                    self.on_fetch_answer(content_id, pack, from);
                 }
             }
         }
     }
 
-    /// True when `bytes` is within the Garden's object size limit, matches an
-    /// accounted publication size for `content_id`, and hashes to `content_id`.
-    fn object_is_valid(&self, content_id: &Hash32, bytes: &[u8]) -> bool {
-        let max_len = self.limits().max_object_bytes as usize;
-        if bytes.is_empty() || bytes.len() > max_len {
-            return false;
+    /// Rebuild `content_id` from `packs`, and accept the result only when a
+    /// finalized publication declares its size. Bytes of another size are
+    /// nobody's: no publication was charged for them.
+    fn rebuild(
+        &mut self,
+        content_id: &Hash32,
+        packs: Vec<SharePack>,
+    ) -> Option<(Vec<u8>, SharePack)> {
+        let (bytes, pack) = self.store.decode(content_id, packs)?;
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if !self.ledger.state.accounts_for(content_id, len) {
+            // These are the bytes of this id, and no publication declares
+            // their size. The size is noted and the object is not asked for
+            // again until a publication accounts for it.
+            self.wanted.remove(content_id);
+            self.measured.insert(*content_id, len);
+            return None;
         }
-        let Ok(len) = u64::try_from(bytes.len()) else {
-            return false;
-        };
-        self.ledger.state.accounts_for(content_id, len)
-            && crate::storage::content_id::ContentId::of(bytes).0 == *content_id
+        self.measured.remove(content_id);
+        Some((bytes, pack))
     }
 
-    async fn on_relay_answer(&mut self, job: u64, bytes: Option<Vec<u8>>) {
+    async fn on_relay_answer(&mut self, job: u64, pack: Option<SharePack>) {
         let Some((requester, content_id)) =
             self.relays.get(&job).map(|r| (r.requester, r.content_id))
         else {
             return;
         };
-        let valid = bytes.filter(|b| self.object_is_valid(&content_id, b));
         let Some(relay) = self.relays.get_mut(&job) else {
             return;
         };
         relay.outstanding = relay.outstanding.saturating_sub(1);
-        let answer = match (valid, relay.outstanding) {
-            (Some(bytes), _) => relay.channel.take().map(|c| (c, Some(bytes))),
-            (None, 0) => relay.channel.take().map(|c| (c, None)),
+        relay.packs.extend(pack);
+        let outstanding = relay.outstanding;
+        let gathered = relay.packs.clone();
+        let rebuilt = self.rebuild(&content_id, gathered).map(|(_, pack)| pack);
+        let Some(relay) = self.relays.get_mut(&job) else {
+            return;
+        };
+        // When nothing rebuilt, the requester still gets one gathered pack,
+        // this node's own share first of all: it may hold another class
+        // itself and finish the rebuild on its side.
+        let one_pack = relay.packs.first().cloned();
+        let answer = match (rebuilt, outstanding) {
+            (Some(pack), _) => relay.channel.take().map(|c| (c, Some(pack))),
+            (None, 0) => relay.channel.take().map(|c| (c, one_pack)),
             (None, _) => None,
         };
-        if relay.outstanding == 0 {
+        if outstanding == 0 || answer.is_some() {
             self.relays.remove(&job);
         }
-        if let Some((channel, bytes)) = answer {
-            if let Some(payload) = &bytes {
-                let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        if let Some((channel, pack)) = answer {
+            if let Some(pack) = &pack {
                 if let Some(entry) = self.object_budget.get_mut(&requester) {
-                    entry.2 = entry.2.saturating_add(len);
+                    entry.2 = entry.2.saturating_add(pack.symbol_bytes());
                 }
             }
-            self.respond(channel, GardenResponse::Object(bytes)).await;
+            self.respond(channel, GardenResponse::Shares(pack.map(Box::new)))
+                .await;
         }
     }
 
-    fn on_fetch_answer(&mut self, content_id: Hash32, bytes: Option<Vec<u8>>) {
-        let max_len = self.limits().max_object_bytes as usize;
+    fn on_fetch_answer(
+        &mut self,
+        content_id: Hash32,
+        pack: Option<SharePack>,
+        from: Option<GardenKey>,
+    ) {
+        let fan = self.store.fan();
+        let holders = self.holders(&content_id);
         let Some(fetch) = self.fetches.get_mut(&content_id) else {
             return;
         };
         fetch.outstanding = fetch.outstanding.saturating_sub(1);
-        let valid = bytes.filter(|b| {
-            !b.is_empty()
-                && b.len() <= max_len
-                && crate::storage::content_id::ContentId::of(b).0 == content_id
-        });
-        match valid {
-            Some(bytes) => {
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                let paid = self.ledger.state.accounts_for(&content_id, len);
+        let outstanding = fetch.outstanding;
+        if let Some(pack) = pack {
+            // A class pack from a holder says which class that holder keeps.
+            let position = from
+                .and_then(|key| holders.iter().position(|holder| *holder == key))
+                .and_then(|position| u32::try_from(position).ok());
+            if let (Some(position), Some(first), false) =
+                (position, pack.symbols.first(), pack.rebuilds_alone())
+            {
+                fetch.classes.insert(position, first.symbol.esi % fan);
+            }
+            fetch.packs.push(pack);
+        }
+        let gathered = fetch.packs.clone();
+        match self.rebuild(&content_id, gathered) {
+            Some((bytes, _)) => {
                 let Some(fetch) = self.fetches.remove(&content_id) else {
                     return;
                 };
-                if !paid {
-                    // These are the bytes of this id, and no publication
-                    // declares their size. No peer has other bytes for it,
-                    // so the size is noted and the object is not asked for
-                    // again until a publication accounts for it.
-                    self.wanted.remove(&content_id);
-                    self.measured.insert(content_id, len);
-                    for waiter in fetch.waiters {
-                        let _ = waiter.send(Err(
-                            "this content does not have the size its publication declares".into(),
-                        ));
-                    }
-                    return;
-                }
-                self.measured.remove(&content_id);
-                if fetch.keep && self.store.put_verified(&content_id, &bytes).is_ok() {
-                    self.parts_held = self.parts_held.saturating_add(1);
-                    self.wanted.remove(&content_id);
+                if fetch.keep {
+                    self.take_place(&content_id, bytes.clone(), &fetch.classes);
                 }
                 for waiter in fetch.waiters {
                     let _ = waiter.send(Ok(bytes.clone()));
                 }
             }
-            None if fetch.outstanding == 0 => {
+            None if outstanding == 0 => {
                 if let Some(fetch) = self.fetches.remove(&content_id) {
+                    let reason = if self.measured.contains_key(&content_id) {
+                        "this content does not have the size its publication declares"
+                    } else {
+                        "no connected validator could serve this content"
+                    };
                     for waiter in fetch.waiters {
-                        let _ = waiter
-                            .send(Err("no connected validator could serve this content".into()));
+                        let _ = waiter.send(Err(reason.into()));
                     }
                 }
             }
@@ -2542,6 +2631,229 @@ impl Node {
     fn holders(&self, content_id: &Hash32) -> Vec<GardenKey> {
         let table: &GardenPlacementTable = &self.ledger.state.genesis.placement;
         table.holders(content_id, &self.ledger.state.active())
+    }
+
+    /// This node's place among the holders of `content_id`: its position in
+    /// the holder order and the holder count, or `None` when it is not one.
+    fn holder_slot(&self, content_id: &Hash32) -> Option<(u32, u32)> {
+        self.ledger.state.genesis.placement.holder_slot(
+            content_id,
+            &self.ledger.state.active(),
+            &self.me,
+        )
+    }
+
+    /// True when this node published `content_id`.
+    fn authored(&self, content_id: &Hash32) -> bool {
+        self.ledger
+            .state
+            .publications(content_id)
+            .any(|object| object.author == self.me)
+    }
+
+    /// True when every other holder of `content_id` has acknowledged this
+    /// node's deposit of it, so the author may let go of the whole object.
+    fn handed_over(&self, content_id: &Hash32) -> bool {
+        let acked = self.handover.get(content_id);
+        self.holders(content_id)
+            .iter()
+            .filter(|key| **key != self.me)
+            .all(|key| acked.is_some_and(|acked| acked.contains(key)))
+    }
+
+    /// True when this node, as a holder of a final publication, is still
+    /// short of what its place asks: the whole object in a Garden too small
+    /// for shares, a share otherwise.
+    fn short_of_place(&self, content_id: &Hash32) -> bool {
+        if self.cutting.contains(content_id) {
+            return false;
+        }
+        let Some((_, count)) = self.holder_slot(content_id) else {
+            return false;
+        };
+        if count < self.store.fan() {
+            !self.store.contains(content_id)
+        } else {
+            !self.store.holds(content_id)
+        }
+    }
+
+    /// Bring what this node keeps of a final publication in line with its
+    /// place among the holders.
+    ///
+    /// A holder with the whole object cuts it down to one class of symbols
+    /// once the Garden places the object on enough validators. The author
+    /// waits until every other holder has acknowledged its deposit, because
+    /// until then its whole copy is the only one that is known to exist. An
+    /// author that is not a holder lets the whole object go at that point:
+    /// the holders have it, and a read brings it back through them. When a
+    /// cut fails the whole object stays, which is the safe side.
+    fn settle(&mut self, content_id: &Hash32) {
+        if !self.ledger.state.holds_content(content_id) || !self.store.contains(content_id) {
+            return;
+        }
+        // A validator outside the active set, reported absent or on its way
+        // out, is nobody's holder and reshapes nothing: it keeps what it has,
+        // readable, until it leaves itself. Without this the author of an
+        // object, once reported absent, would let go of its only copy.
+        if !self.ledger.state.is_active(&self.me) {
+            return;
+        }
+        let authored = self.authored(content_id);
+        if authored && !self.handed_over(content_id) {
+            return;
+        }
+        match self.holder_slot(content_id) {
+            Some((position, count)) if count >= self.store.fan() => {
+                // A node never keeps both forms: the class it already has
+                // wins over a whole copy that arrived later.
+                if self.store.share_class(content_id).is_some() {
+                    self.store.forget_whole(content_id);
+                    self.handover.remove(content_id);
+                } else if let Some(bytes) = self.store.get(content_id) {
+                    self.cut_to_share(*content_id, position, bytes, true);
+                }
+            }
+            Some(_) => {
+                // Whole copies are the rule in a Garden this small, and the
+                // whole copy is here, so a share left from larger days goes.
+                self.store.drop_share(content_id);
+            }
+            None if authored => {
+                self.store.remove(content_id);
+                self.handover.remove(content_id);
+            }
+            None => {}
+        }
+    }
+
+    /// Take this node's place as a holder of `content_id` with `bytes` it
+    /// just rebuilt: the whole object in a Garden too small for shares, or
+    /// the class none of the holders that answered keeps. A holder keeps the
+    /// class it has, so the classes stay apart without anyone shifting.
+    fn take_place(&mut self, content_id: &Hash32, bytes: Vec<u8>, classes: &BTreeMap<u32, u32>) {
+        let Some((position, count)) = self.holder_slot(content_id) else {
+            return;
+        };
+        let fan = self.store.fan();
+        if count < fan {
+            if self.store.put_verified(content_id, &bytes).is_ok() {
+                self.store.drop_share(content_id);
+                self.parts_held = self.parts_held.saturating_add(1);
+                self.wanted.remove(content_id);
+            }
+            return;
+        }
+        if self.store.share_class(content_id).is_some() {
+            self.wanted.remove(content_id);
+            return;
+        }
+        // The class to take is decided from what the holders that answered
+        // keep. A holder's own position is its first choice; when another
+        // holder already keeps that class, the smallest free class that is
+        // not the position of another holder still to choose. Two newcomers
+        // that see the same answers thus take two different classes.
+        let taken: BTreeSet<u32> = classes.values().copied().collect();
+        let choosing: BTreeSet<u32> = (0..count)
+            .filter(|other| *other != position && !classes.contains_key(other))
+            .collect();
+        let class = if taken.contains(&position) {
+            (0..fan)
+                .find(|class| !taken.contains(class) && !choosing.contains(class))
+                .or_else(|| (0..fan).find(|class| !taken.contains(class)))
+                .unwrap_or(position)
+        } else {
+            position
+        };
+        self.cut_to_share(*content_id, class, bytes, false);
+    }
+
+    /// Cut a whole object down to `class` and keep that as this node's
+    /// share. A short object is cut here and now; a large one is coded off
+    /// the node's thread, because a fountain coding and a proof per symbol
+    /// of a four mebibyte image take longer than a round, and the node must
+    /// keep voting while it works. Until the cut lands the whole object
+    /// stays where it was, so nothing is lost if it never does.
+    fn cut_to_share(&mut self, content_id: Hash32, class: u32, bytes: Vec<u8>, held_before: bool) {
+        if self.cutting.contains(&content_id) {
+            return;
+        }
+        let fan = self.store.fan();
+        let max_object_bytes = self.limits().max_object_bytes as usize;
+        if bytes.len() < CUT_OFFLOAD_BYTES {
+            let outcome =
+                GardenContentStore::cut_class(&content_id, &bytes, fan, class, max_object_bytes);
+            self.on_cut_done(CutDone {
+                content_id,
+                class,
+                held_before,
+                outcome,
+            });
+            return;
+        }
+        if self.cutting.len() >= MAX_CUTS_IN_FLIGHT {
+            return;
+        }
+        self.cutting.insert(content_id);
+        let tx = self.cut_tx.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                GardenContentStore::cut_class(&content_id, &bytes, fan, class, max_object_bytes)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("garden share cut panicked: {e}")));
+            let _ = tx
+                .send(CutDone {
+                    content_id,
+                    class,
+                    held_before,
+                    outcome,
+                })
+                .await;
+        });
+    }
+
+    /// A cut came back. It is adopted only when this node still has the
+    /// place it was cut for; otherwise it is dropped and whatever the node
+    /// holds stays as it is.
+    fn on_cut_done(&mut self, done: CutDone) {
+        self.cutting.remove(&done.content_id);
+        let Ok(work) = done.outcome else {
+            return;
+        };
+        let still_mine = self.ledger.state.is_active(&self.me)
+            && self
+                .holder_slot(&done.content_id)
+                .is_some_and(|(_, count)| count >= self.store.fan());
+        if !still_mine || self.store.share_class(&done.content_id).is_some() {
+            return;
+        }
+        if self
+            .store
+            .adopt_share(&done.content_id, done.class, work)
+            .is_ok()
+        {
+            if !done.held_before {
+                self.parts_held = self.parts_held.saturating_add(1);
+            }
+            self.wanted.remove(&done.content_id);
+            self.handover.remove(&done.content_id);
+        }
+    }
+
+    /// Give back room taken by shares of objects this node no longer holds
+    /// a place for, oldest id first, until `needed` bytes fit. A displaced
+    /// holder keeps its share while there is room, because a share kept is
+    /// never a loss; it lets go only when a share it owes needs the room.
+    fn reclaim_shares(&mut self, needed: u64) {
+        for id in self.store.share_ids() {
+            if self.store.can_fit(needed) {
+                return;
+            }
+            if self.holder_slot(&id).is_none() && !self.authored(&id) {
+                self.store.remove(&id);
+            }
+        }
     }
 
     /// Connected peers to ask for an object: holders first, then its author,
@@ -2594,6 +2906,9 @@ impl Node {
             }
             return;
         }
+        // This node's own share counts towards the rebuild: with three
+        // holders, one answer from another holder is then enough.
+        let packs: Vec<SharePack> = self.store.share_pack(&content_id).into_iter().collect();
         self.fetches.insert(
             content_id,
             Fetch {
@@ -2601,6 +2916,8 @@ impl Node {
                 outstanding: targets.len(),
                 keep,
                 started: Instant::now(),
+                packs,
+                classes: BTreeMap::new(),
             },
         );
         for peer in targets {
@@ -2608,7 +2925,7 @@ impl Node {
             self.fetch_tags.insert(tag, content_id);
             self.send(
                 peer,
-                GardenRequest::GetObject {
+                GardenRequest::GetShares {
                     content_id,
                     relay: true,
                 },
@@ -3218,11 +3535,13 @@ impl Node {
             for tx in &commit.block.txs {
                 if let GardenTxKind::Publish { content_id, .. } = &tx.tx.kind {
                     self.want_if_holder(*content_id);
+                    self.settle(content_id);
                 }
             }
         } else {
             for id in self.ledger.state.content_ids() {
                 self.want_if_holder(id);
+                self.settle(&id);
             }
         }
 
@@ -3269,9 +3588,12 @@ impl Node {
             .max()
             .unwrap_or(0);
         if !self.store.can_fit(declared_size) {
+            self.reclaim_shares(declared_size);
+        }
+        if !self.store.can_fit(declared_size) {
             return;
         }
-        if self.holders(&content_id).contains(&self.me) && !self.store.contains(&content_id) {
+        if self.short_of_place(&content_id) {
             self.wanted.insert(content_id);
         }
     }
@@ -3916,24 +4238,36 @@ impl Node {
         self.parts_held = self.parts_held.saturating_add(1);
         // Hand the bytes to the validators that will hold them before the
         // chain names them, so a sudden departure of this node loses nothing.
+        // Each deposit is tagged: the holders that acknowledge it are the
+        // ones this node may later trust with the object when it cuts its
+        // own copy down to a share.
         let holders = self.holders(&content_id);
-        let targets: Vec<PeerId> = self
+        let targets: Vec<(PeerId, GardenKey)> = self
             .peers
             .iter()
             .filter(|(_, key)| holders.contains(key))
-            .map(|(peer, _)| *peer)
+            .map(|(peer, key)| (*peer, *key))
             .collect();
-        for peer in targets {
+        self.handover.entry(content_id).or_default();
+        while self.handover.len() > MAX_HANDOVERS {
+            self.handover.pop_first();
+        }
+        for (peer, key) in targets {
             // Pushing the bytes to a holder is serving them too: the
             // other node ends up with content it did not have, which is
             // the whole point of the counter.
             self.parts_served = self.parts_served.saturating_add(1);
+            let tag = self.fresh_tag();
+            self.deposit_tags.insert(tag, (content_id, key));
+            while self.deposit_tags.len() > MAX_DEPOSIT_TAGS {
+                self.deposit_tags.pop_first();
+            }
             self.send(
                 peer,
                 GardenRequest::PutObject {
                     bytes: bytes.clone(),
                 },
-                TAG_IGNORE,
+                tag,
             )
             .await;
         }
@@ -4133,6 +4467,7 @@ impl Node {
             "objects": state.objects.len(),
             "objects_wanted_here": self.wanted.len(),
             "stored_object_bytes": self.store.total_bytes(),
+            "objects_shared_here": self.store.shares_held(),
             "work": {
                 "parts_held": self.parts_held,
                 "blocks_executed": self.blocks_executed,
@@ -4298,6 +4633,22 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Enough symbols of `bytes`, with their record and proofs, to rebuild
+    /// them: what a node holding the whole object answers a reader.
+    fn pack_of(bytes: &[u8]) -> SharePack {
+        let mut store = GardenContentStore::open(None, 4 << 20).unwrap();
+        let id = store.put(bytes).unwrap();
+        store.share_pack(&id).unwrap()
+    }
+
+    /// The bytes a shares answer rebuilds to, checked against `content_id`.
+    fn unpack(content_id: &Hash32, found: Option<Box<SharePack>>) -> Option<Vec<u8>> {
+        let mut reader = GardenContentStore::open(None, 4 << 20).unwrap();
+        reader
+            .decode(content_id, vec![*found?])
+            .map(|(bytes, _)| bytes)
+    }
 
     /// A publish answer may not be readable as "it is on the chain".
     ///
@@ -4905,7 +5256,7 @@ mod tests {
             ("first", &first),
             ("second", &second),
         ] {
-            tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::time::timeout(Duration::from_mins(1), async {
                 loop {
                     let work = handle.status().await.unwrap()["work"].clone();
                     if work["parts_held"].as_u64().unwrap_or(0) > 0
@@ -5147,7 +5498,7 @@ mod tests {
 
         // And the key that walked up to a Frozen door takes its seat once
         // there is a chain running to record it. Nobody asked again.
-        let newcomer = tokio::time::timeout(Duration::from_secs(60), joining)
+        let newcomer = tokio::time::timeout(Duration::from_mins(1), joining)
             .await
             .expect("the join never finished after the host returned")
             .expect("the joining task panicked")
@@ -5593,9 +5944,9 @@ mod tests {
                 continue;
             };
             let (response, votes) = match request {
-                GardenRequest::GetObject { content_id, .. } => {
-                    let found = (content_id == id_of(&pulled)).then(|| pulled.clone());
-                    (GardenResponse::Object(found), Vec::new())
+                GardenRequest::GetShares { content_id, .. } => {
+                    let found = (content_id == id_of(&pulled)).then(|| Box::new(pack_of(&pulled)));
+                    (GardenResponse::Shares(found), Vec::new())
                 }
                 GardenRequest::Gossip(items) => {
                     let votes: Vec<GardenVote> = items
@@ -5641,13 +5992,13 @@ mod tests {
         }
         let mut held = Vec::new();
         for bytes in [&heavy, &fair, &pulled] {
-            let get = GardenRequest::GetObject {
+            let get = GardenRequest::GetShares {
                 content_id: id_of(bytes),
                 relay: false,
             };
             match ask(&mut swarm, peer, get).await {
-                GardenResponse::Object(found) => held.push(found.is_some()),
-                other => panic!("expected an object answer, got {other:?}"),
+                GardenResponse::Shares(found) => held.push(found.is_some()),
+                other => panic!("expected a shares answer, got {other:?}"),
             }
         }
         assert!(
@@ -5824,7 +6175,7 @@ mod tests {
             ask(&mut first, peer, put).await,
             GardenResponse::Ack
         ));
-        for filler in 0..(MAX_UNREFERENCED_OBJECTS as u32 + 8) {
+        for filler in 0..(u32::try_from(MAX_UNREFERENCED_OBJECTS).unwrap() + 8) {
             let put = GardenRequest::PutObject {
                 bytes: filler.to_be_bytes().to_vec(),
             };
@@ -5833,13 +6184,17 @@ mod tests {
                 GardenResponse::Ack
             ));
         }
-        let get = GardenRequest::GetObject {
+        let get = GardenRequest::GetShares {
             content_id,
             relay: false,
         };
         match ask(&mut first, peer, get).await {
-            GardenResponse::Object(found) => {
-                assert_eq!(found, Some(kept), "another peer evicted the deposit");
+            GardenResponse::Shares(found) => {
+                assert_eq!(
+                    unpack(&content_id, found),
+                    Some(kept),
+                    "another peer evicted the deposit"
+                );
             }
             other => panic!("expected the object, got {other:?}"),
         }
@@ -5978,7 +6333,7 @@ mod tests {
                 from_height: 1,
                 max: 4,
             },
-            GardenRequest::GetObject {
+            GardenRequest::GetShares {
                 content_id: [1u8; 32],
                 relay: true,
             },
@@ -6301,14 +6656,14 @@ mod tests {
             ));
         }
 
-        let get = GardenRequest::GetObject {
+        let get = GardenRequest::GetShares {
             content_id,
             relay: false,
         };
         match ask(&mut swarm, peer, get).await {
-            GardenResponse::Object(found) => {
+            GardenResponse::Shares(found) => {
                 assert_eq!(
-                    found,
+                    unpack(&content_id, found),
                     Some(kept),
                     "peer deposit eviction removed the host's pending local publication"
                 );
@@ -6622,13 +6977,13 @@ mod tests {
         );
         let mut kept = 0;
         for bytes in &parked {
-            let get = GardenRequest::GetObject {
+            let get = GardenRequest::GetShares {
                 content_id: crate::storage::content_id::ContentId::of(bytes).0,
                 relay: false,
             };
             match ask(&mut swarm, peer, get).await {
-                GardenResponse::Object(found) => kept += usize::from(found.is_some()),
-                other => panic!("expected an object answer, got {other:?}"),
+                GardenResponse::Shares(found) => kept += usize::from(found.is_some()),
+                other => panic!("expected a shares answer, got {other:?}"),
             }
         }
         assert!(
@@ -6959,7 +7314,7 @@ mod tests {
         }
         // Nor does the host take its bytes or give it any: content is for
         // the seated.
-        let get = GardenRequest::GetObject {
+        let get = GardenRequest::GetShares {
             content_id: crate::storage::content_id::ContentId::of(&bytes).0,
             relay: true,
         };
@@ -7098,7 +7453,7 @@ mod tests {
             if let GardenResponse::Refused(reason) = ask(
                 &mut swarm,
                 peer,
-                GardenRequest::GetObject {
+                GardenRequest::GetShares {
                     content_id: id,
                     relay: false,
                 },
@@ -7111,7 +7466,7 @@ mod tests {
                 }
             }
         }
-        assert!(refused_obj, "expected GetObject rate limit refusal");
+        assert!(refused_obj, "expected GetShares rate limit refusal");
 
         let vote = GardenVote {
             chain_id: invite.chain_id,
@@ -7594,6 +7949,7 @@ mod tests {
             .to_vec();
         let (net_tx, mut net_rx) = mpsc::channel(64);
         let (deposit_tx, _deposit_rx) = mpsc::channel(16);
+        let (cut_tx, _cut_rx) = mpsc::channel(16);
         let peer_sources = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let now = Instant::now();
         let host_peer = peer_id_of(&host_key.public_key_bytes()).unwrap();
@@ -7662,6 +8018,8 @@ mod tests {
             object_budget: BTreeMap::new(),
             put_object_budget: BTreeMap::new(),
             deposit_tx,
+            cut_tx,
+            cutting: BTreeSet::new(),
             deposits_in_flight: BTreeMap::new(),
             total_deposits_in_flight: 0,
             peer_sources: std::sync::Arc::clone(&peer_sources),
@@ -7676,6 +8034,8 @@ mod tests {
             fetch_tags: BTreeMap::new(),
             relays: BTreeMap::new(),
             relay_tags: BTreeMap::new(),
+            handover: BTreeMap::new(),
+            deposit_tags: BTreeMap::new(),
             next_tag: TAG_FIRST_FETCH,
             leaving: None,
             turned_away: false,
@@ -7850,6 +8210,7 @@ mod tests {
         peers.insert(guest_peer, guest_key.public_key_bytes());
         let (net_tx, _net_rx) = mpsc::channel(64);
         let (deposit_tx, _deposit_rx) = mpsc::channel(16);
+        let (cut_tx, _cut_rx) = mpsc::channel(16);
         let now = Instant::now();
         let mut node = Node {
             key: seat_key,
@@ -7913,6 +8274,8 @@ mod tests {
             object_budget: BTreeMap::new(),
             put_object_budget: BTreeMap::new(),
             deposit_tx,
+            cut_tx,
+            cutting: BTreeSet::new(),
             deposits_in_flight: BTreeMap::new(),
             total_deposits_in_flight: 0,
             peer_sources: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -7927,6 +8290,8 @@ mod tests {
             fetch_tags: BTreeMap::new(),
             relays: BTreeMap::new(),
             relay_tags: BTreeMap::new(),
+            handover: BTreeMap::new(),
+            deposit_tags: BTreeMap::new(),
             next_tag: TAG_FIRST_FETCH,
             leaving: None,
             turned_away: false,
@@ -8093,7 +8458,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let wrote_new =
-            GardenContentStore::write_object_file_blocking(path, non_held_bytes.clone()).unwrap();
+            GardenContentStore::write_object_file_blocking(path, &non_held_bytes).unwrap();
         assert!(wrote_new);
 
         let host_pk = host_key.public_key_bytes();
@@ -8105,6 +8470,7 @@ mod tests {
         peers.insert(waiter_peer, waiter_pk);
         let (net_tx, mut net_rx) = mpsc::channel(64);
         let (deposit_tx, _deposit_rx) = mpsc::channel(16);
+        let (cut_tx, _cut_rx) = mpsc::channel(16);
         let now = Instant::now();
         let mut node = Node {
             key: host_key,
@@ -8168,6 +8534,8 @@ mod tests {
             object_budget: BTreeMap::new(),
             put_object_budget: BTreeMap::new(),
             deposit_tx,
+            cut_tx,
+            cutting: BTreeSet::new(),
             deposits_in_flight: BTreeMap::new(),
             total_deposits_in_flight: 0,
             peer_sources: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -8182,6 +8550,8 @@ mod tests {
             fetch_tags: BTreeMap::new(),
             relays: BTreeMap::new(),
             relay_tags: BTreeMap::new(),
+            handover: BTreeMap::new(),
+            deposit_tags: BTreeMap::new(),
             next_tag: TAG_FIRST_FETCH,
             leaving: None,
             turned_away: false,
@@ -8229,7 +8599,9 @@ mod tests {
         node.note_source_unjoined_admitted(waiter_peer, grace);
         node.peer_admitted_at.insert(
             waiter_peer,
-            Instant::now() - grace - Duration::from_millis(50),
+            Instant::now()
+                .checked_sub(grace + Duration::from_millis(50))
+                .unwrap(),
         );
         node.drop_strangers().await;
         let idle_cycler_blocked = node.source_unjoined_blocked(replacement_peer, grace);

@@ -70,7 +70,7 @@ pub(crate) use types::is_garden_domain_id;
 /// # Errors
 ///
 /// Returns what failed, in words a person can read on a phone screen.
-/// WIRING: wired - the caller is `mobile/garden-ffi`, the phone's UniFFI
+/// WIRING: wired - the caller is `mobile/garden-ffi`, the phone's `UniFFI`
 /// library, which runs this as the B.U.D. 3.0 step of the section 4 self
 /// test before a Garden is created or joined. That crate builds against
 /// this one by path but sits outside the directories this gate reads, so
@@ -83,7 +83,11 @@ pub fn self_test_object_round_trip() -> Result<(), String> {
         .collect();
     // In memory, and with a ceiling a phone can hold: the coded symbols of
     // an 8 KiB object fit many times over inside four mebibytes.
-    let mut store = storage::GardenContentStore::open_with_limit(None, 1 << 20, 4 << 20)
+    let classes = types::GardenPlacementTable::for_small_networks(
+        types::GardenLimits::testnet_default().max_validators,
+    )
+    .most_holders();
+    let mut store = storage::GardenContentStore::open_with_limit(None, 1 << 20, 4 << 20, classes)
         .map_err(|e| format!("the object store did not open: {e}"))?;
     let content_id = store
         .put(&object)

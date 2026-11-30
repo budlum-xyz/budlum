@@ -7,6 +7,7 @@
 //! Every frame is bounded. A peer has to show the invite before anything
 //! but the greeting is answered.
 
+use super::storage::SharePack;
 use super::types::{
     GardenAdmissionState, GardenBlock, GardenCommit, GardenGenesis, GardenKey, GardenPresence,
     GardenVote, SignedGardenTx,
@@ -101,8 +102,10 @@ pub enum GardenRequest {
     Gossip(Vec<GardenGossip>),
     /// Finalized blocks from `from_height` on, at most `max` of them.
     GetCommits { from_height: u64, max: u32 },
-    /// The bytes of an object. With `relay` the peer may ask its own peers.
-    GetObject { content_id: Hash32, relay: bool },
+    /// Symbols of an object with their record and proofs: the peer's share,
+    /// or enough of the whole object to rebuild it. With `relay` the peer
+    /// may gather them from its own peers.
+    GetShares { content_id: Hash32, relay: bool },
     /// Bytes for the peer to hold. The peer keeps them under the id they
     /// hash to and nowhere else.
     PutObject { bytes: Vec<u8> },
@@ -122,7 +125,8 @@ pub enum GardenResponse {
         invite_signature: Vec<u8>,
     },
     Commits(Vec<GardenCommit>),
-    Object(Option<Vec<u8>>),
+    /// What the peer holds of the object asked for, or nothing.
+    Shares(Option<Box<SharePack>>),
     Refused(String),
     AdmissionStatus(GardenAdmissionState),
 }
@@ -451,7 +455,7 @@ impl request_response::Codec for GardenCodec {
         T: AsyncRead + Unpin + Send,
     {
         // Peek the 4-byte bincode enum variant tag of GardenRequest so small
-        // control requests (notably Hello, GetCommits, GetObject,
+        // control requests (notably Hello, GetCommits, GetShares,
         // AdmissionStatus) never allocate up to MAX_REQUEST_BYTES before
         // reaching the swarm.
         let mut tag = [0u8; 4];
@@ -471,7 +475,7 @@ impl request_response::Codec for GardenCodec {
         let limit = match variant {
             0 => MAX_UNADMITTED_REQUEST_BYTES, // Hello
             2 | 5 => 64,                       // GetCommits | AdmissionStatus
-            3 => 128,                          // GetObject
+            3 => 128,                          // GetShares
             1 | 4 => MAX_REQUEST_BYTES,        // Gossip | PutObject
             _ => {
                 return Err(std::io::Error::new(

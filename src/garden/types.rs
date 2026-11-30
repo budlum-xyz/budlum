@@ -325,7 +325,7 @@ pub struct GardenPlacementTable {
 
 impl GardenPlacementTable {
     /// One holder for one validator, two for two, three from then on.
-    fn for_small_networks(max_validators: u32) -> Self {
+    pub(crate) fn for_small_networks(max_validators: u32) -> Self {
         let mut rows = vec![
             GardenPlacementRow {
                 validators_up_to: 1,
@@ -370,6 +370,34 @@ impl GardenPlacementTable {
             .or_else(|| self.rows.last())
             .map_or(1, |row| row.holders);
         (holders as usize).min(active)
+    }
+
+    /// The most holders any row of the table names: the number of classes
+    /// an object's symbols are cut into, so that every node codes an object
+    /// the same way whatever the validator count is on the day.
+    #[must_use]
+    pub fn most_holders(&self) -> u32 {
+        self.rows.iter().map(|row| row.holders).max().unwrap_or(1)
+    }
+
+    /// Where `me` stands among the holders of `content_id`: its position in
+    /// the holder order and how many holders there are, or `None` when it
+    /// is not one of them.
+    ///
+    /// The order is the rendezvous order, so a validator keeps its place
+    /// relative to the others when one of them goes; the newcomer slots in
+    /// where its score puts it.
+    #[must_use]
+    pub fn holder_slot(
+        &self,
+        content_id: &Hash32,
+        active: &[GardenKey],
+        me: &GardenKey,
+    ) -> Option<(u32, u32)> {
+        let holders = self.holders(content_id, active);
+        let count = u32::try_from(holders.len()).ok()?;
+        let position = holders.iter().position(|key| key == me)?;
+        Some((u32::try_from(position).ok()?, count))
     }
 
     /// The validators that hold `content_id`, chosen by rendezvous hashing.

@@ -21,6 +21,7 @@ pub(crate) const TESTS: &[&str] = &[
     "garden_invite_while_frozen",
     "garden_every_validator_works",
     "garden_storage_all_parts",
+    "garden_storage_holders_keep_shares",
     "garden_storage_shrink",
 ];
 
