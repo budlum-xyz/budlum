@@ -738,26 +738,30 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
         for i in 0..degree {
             let pc = i as u64;
             let inst = self.program.get(i).copied().unwrap_or(0);
-            let active = if i < self.program.len() {
-                F::ONE
-            } else {
-                F::ZERO
-            };
+            let in_program = i < self.program.len();
+            let active = if in_program { F::ONE } else { F::ZERO };
             // A word that does not decode contributes zero for the immediate.
             // Such a row can never be matched by a CPU row anyway: the VM
             // refuses to step on it, so no trace row carries that pc.
-            let decoded = bud_isa::Instruction::decode_any(inst).ok();
+            //
+            // `in_program` is also the bound the syscall check below used to
+            // re-test for itself. That re-test was provably dead: `degree` is
+            // `num_steps * 3 + 1` rounded up to a power of two and floored at
+            // 16, while `program.len()` is `num_steps` at most, so an in-range
+            // `i` can never name an out-of-program row and the two spellings
+            // agree on every input. A mutation audit measured it - replacing
+            // `<` with `<=` survived - so the bound is stated once, here.
+            let decoded = in_program
+                .then(|| bud_isa::Instruction::decode_any(inst).ok())
+                .flatten();
             // Extended 256-bit caller-word syscalls (10..=13) are only valid in
             // native UEL execution; ExecutionPublicInputs commits only the 64-bit
             // `sender`, so BudAir must reject any program containing Syscall
             // 10..=13 fail-closed rather than folding them into `unknown_syscall`.
-            if i < self.program.len()
-                && matches!(
-                    decoded,
-                    Some(d)
-                        if d.opcode == bud_isa::Opcode::Syscall && (10..=13).contains(&d.imm)
-                )
-            {
+            if matches!(
+                decoded,
+                Some(d) if d.opcode == bud_isa::Opcode::Syscall && (10..=13).contains(&d.imm)
+            ) {
                 return None;
             }
             let imm = decoded.map(|d| d.imm).unwrap_or(0);

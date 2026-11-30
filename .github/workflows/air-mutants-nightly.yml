@@ -32,19 +32,33 @@ permissions:
 
 jobs:
   air-mutants:
-    # `bud-proof/src/plonky3_air.rs` produces ~2,069 viable mutants. Running all
-    # of them serially in one hosted runner requires ~139 runner-hours and
-    # hit the 350-minute job timeout on every weekly run before reaching 4% of
-    # the file. Splitting across 32 deterministic `cargo-mutants` shards gives
-    # each runner ~65 mutants (~4.3 h worst case, well inside 350 minutes) with
+    # `bud-proof/src/plonky3_air.rs` produced ~2,069 viable mutants when this
+    # file was written. Running them serially in one hosted runner took
+    # ~139 runner-hours and hit the 350-minute job timeout on every weekly run
+    # before reaching 4% of the file. Splitting across deterministic
+    # `cargo-mutants` shards keeps every individual job inside the cap, with
     # zero softening: every shard validates the unmutated baseline first and
     # fails on any surviving mutant, timeout, or unviable baseline.
+    #
+    # MEASURED 2026-11-28 (run 46175296521, shard 0, the first time this
+    # sharded form ever executed): the file now holds fewer mutants than the
+    # comment above assumed - 67 mutants in one shard, "67 mutants tested in
+    # 5h: 1 missed, 55 caught, 11 unviable". That is ~4.5 runner-minutes per
+    # mutant, so 32 shards x ~67 mutants cannot be spread 8 to a wave under
+    # `max-parallel: 4`: eight waves of five hours is ~40 hours of wall clock
+    # per weekly run, and the four-shard wave in flight would each sit within
+    # 20 minutes of the 350-minute cap. `max-parallel` is therefore raised to
+    # 32 - every shard in one wave, ~5 hours total - and the per-job cap stays
+    # at 350, which the measurement says a shard fits inside. This raises no
+    # per-shard cost: it is the same 32 jobs, released at once instead of in
+    # eight waves. (GitHub's concurrent-job limit, not this number, decides
+    # how many actually start together; the queue behind it is the same work.)
     name: cargo mutants AIR shard ${{ matrix.shard_index }}/32
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 32
       matrix:
         shard_index:
           [
