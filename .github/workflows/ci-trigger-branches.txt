@@ -14,6 +14,7 @@ main
 consensus-of-consensuses
 testnet-quantum
 testnet
+testnet-50
 garden
 budlum-stack
 agg/phase-5-pcs-claims
@@ -36,6 +37,5 @@ ortak-teslim
 # (#221, the Garden slice) since 2026-11-25, and the delivery pull request
 # #215's head is the same branch. It was not claimed here, so a pull request
 # into it was covered by contract by nothing - the trigger list and the tree
-# disagreed and only the tree was measured. The stacked-continuation bases above
-# are the same shape; this line makes the claim match.
-testnet-50
+# disagreed and only the tree was measured. The claim lives with the sorted
+# list above; the stacked-continuation bases are the same shape.

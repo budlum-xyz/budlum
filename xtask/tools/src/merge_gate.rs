@@ -160,13 +160,13 @@ pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| format!("{CONTEXT}: `pull_request.head.sha` is missing"))?;
     if !is_sha(&base_sha) {
-        return Err(String::from(
-            "{CONTEXT}: `pull_request.base.sha` is not a forty-character commit id",
+        return Err(format!(
+            "{CONTEXT}: `pull_request.base.sha` is not a forty-character commit id"
         ));
     }
     if !is_sha(&head_sha) {
-        return Err(String::from(
-            "{CONTEXT}: `pull_request.head.sha` is not a forty-character commit id",
+        return Err(format!(
+            "{CONTEXT}: `pull_request.head.sha` is not a forty-character commit id"
         ));
     }
     let base_ref = text(base, "ref")
@@ -219,8 +219,8 @@ pub fn read_list(text: &str, path: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if line.contains(char::is_whitespace) {
-            return Err(String::from(
-                "{CONTEXT}: {path} has an entry with whitespace ({line:?}); one name per line",
+            return Err(format!(
+                "{CONTEXT}: {path} has an entry with whitespace ({line:?}); one name per line"
             ));
         }
         out.push(line.to_owned());

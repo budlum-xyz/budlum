@@ -337,6 +337,18 @@ jobs:
       - name: The shear gate (a second opinion that can say no)
         run: cargo shear
 
+  # -- 3. Binary size -----------------------------------------------------------
+  #
+  # The report used to live here. It now runs in `binary-size-nightly.yml`: on
+  # the pull-request path its 60-minute release build was paid by every push,
+  # and it is a report rather than a gate, so nothing blocked on the number.
+  #
+  # It was moved and its copy here was left behind, and the pull-request
+  # fan-out budget - `.github/ci-fanout-baseline.txt` still read `4` for this
+  # file - then failed on every single pull request with `5 job(s) ... 4 are
+  # pinned`. The budget was right and this file was wrong: a job that runs
+  # nightly cannot stay on the pull-request path by accident.
+
   # -- 4. TOML formatting/lint -------------------------------------------------
   # GATE: taplo lint + format --check = FAIL.
   # Formatting drift in files such as Cargo.toml/deny.toml/config produces diff

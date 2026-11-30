@@ -2274,8 +2274,11 @@ jobs:
 
   cargo-deny:
     # Every committed lockfile graph is checked sequentially inside one job so
-    # all 14 manifests are audited without fanning out 14 separate runner VMs.
-    name: Cargo Deny (all 14 manifests)
+    # the whole set is audited without fanning out one runner VM per manifest.
+    # The count in the name is the length of the loop below: it said 14 while
+    # the loop held 12 manifests and the root ran in an action container of its
+    # own, which is a number nobody measured. 13 is what runs.
+    name: Cargo Deny (13 manifests)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -2289,23 +2292,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cargo-deny-tool
-      - name: cargo deny check root (advisories, bans, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: ./Cargo.toml
-          arguments: --all-features --config .quality/deny.toml
-          command: check
-      - name: Ensure cargo-deny CLI is available
+      # The scan runs on the runner, in the toolchain this repository pins,
+      # rather than inside a prebuilt action container. Measured on run
+      # 46432705635: the container answered the repository's rust-toolchain.toml
+      # with "override toolchain '1.97.1-x86_64-unknown-linux-musl' is not
+      # installed", so the advisory scan of the most important manifest was
+      # performed by whatever toolchain the image happened to carry. A
+      # supply-chain gate that judges the lockfile graph from an unpinned
+      # toolchain cannot report the repository's verdict.
+      - name: Install cargo-deny (pinned)
         run: |
           set -euo pipefail
-          if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install --locked --version 0.20.2 cargo-deny
-          fi
+          cargo install --locked --version 0.20.2 cargo-deny
           cargo deny --version
-      - name: cargo deny check remaining 12 manifests
+      - name: cargo deny check every manifest (advisories, bans, licenses, sources)
         run: |
           set -euo pipefail
           entries=(
+            "root|Cargo.toml|--config .quality/deny.toml"
             "budzero|budzero/Cargo.toml|"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
