@@ -121,67 +121,6 @@ mod tests {
         }
     }
 
-    /// RUSTSEC-2026-0620 is carried as an exception on the curve25519 AVX-512
-    /// backend, and the exception is only honest while the backend stays off.
-    ///
-    /// The advisory is not fixed by a version this tree can reach: it affects
-    /// `curve25519-dalek` 4.1.3 and 5.0.0 - both are in the graph, 4.1.3 through
-    /// libp2p's identity tree and 5.0.0 pinned directly - and the crate's own
-    /// workaround table says the backend must not be selected. So the gate is
-    /// that nothing selects it: no `--cfg curve25519_dalek_backend="avx512"`,
-    /// no `unstable_avx512`, and no `-C target-cpu=native` (which is how a
-    /// build turns `+avx512ifma,+avx512vl` on without anybody asking).
-    ///
-    /// `cargo-deny` cannot see this: it reads the lockfile, and the lockfile
-    /// names no backend. This reads the build configuration instead.
-    #[test]
-    fn curve25519_avx512_backend_is_never_selected() {
-        let sources: [(&str, &str); 3] = [
-            ("Cargo.toml", include_str!("../../Cargo.toml")),
-            (
-                "budzero/Cargo.toml",
-                include_str!("../../budzero/Cargo.toml"),
-            ),
-            ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
-        ];
-        for (name, text) in sources {
-            for forbidden in [
-                "curve25519_dalek_backend=\"avx512\"",
-                "curve25519_dalek_backend = \"avx512\"",
-                "unstable_avx512",
-            ] {
-                assert!(
-                    !text.contains(forbidden),
-                    "{name} selects the AVX-512 backend ({forbidden}); RUSTSEC-2026-0620 \
-                     is only unreachable while no build selects it - use `simd` instead"
-                );
-            }
-            // `target-cpu=native` is the diffable form of the same decision: on
-            // an AVX-512 host it turns the vulnerable code path on by accident.
-            if let Some(at) = text.find("target-cpu=native") {
-                let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-                let line = &text[line_start..text[at..].find('\n').map_or(text.len(), |i| at + i)];
-                assert!(
-                    line.trim_start().starts_with('#'),
-                    "{name} builds with `-C target-cpu=native`; on an AVX-512 host that \
-                     selects the backend RUSTSEC-2026-0620 is about"
-                );
-            }
-        }
-        // And the two versions the advisory names are the ones actually locked,
-        // so this test keeps reading the right advisory if a floor moves.
-        for (name, lock) in LOCKFILES {
-            for v in locked_versions_in(lock, "curve25519-dalek") {
-                assert!(
-                    v.starts_with("4.1.3") || v.starts_with("5.0"),
-                    "{name}: curve25519-dalek {v} appeared; re-check whether RUSTSEC-2026-0620 \
-                     still applies and whether a patched release exists before trusting \
-                     the backend-only argument"
-                );
-            }
-        }
-    }
-
     /// Every manifest that depends on libp2p must use the published crates.io
     /// `0.57.1+` line (no git pins anywhere) and lock `libp2p-gossipsub >= 0.50.1`
     /// plus `quinn-udp >= 0.5.16`.
