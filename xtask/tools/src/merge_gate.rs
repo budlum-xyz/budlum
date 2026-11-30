@@ -133,10 +133,10 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Read the payload. Every absent or malformed field is named in the error,
 /// because "the payload is wrong" without the field is not actionable.
-///
 /// # Errors
 ///
-/// Returns the field that is missing or malformed, named, so the refusal is actionable.
+/// Fails when the payload is not JSON, when the objects this gate needs are
+/// missing, or when a commit id is not forty hexadecimal characters.
 pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
     let root =
         json::parse(payload).map_err(|e| format!("{CONTEXT}: event payload is not JSON: {e}"))?;
@@ -160,13 +160,13 @@ pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| format!("{CONTEXT}: `pull_request.head.sha` is missing"))?;
     if !is_sha(&base_sha) {
-        return Err(format!(
-            "{CONTEXT}: `pull_request.base.sha` is not a forty-character commit id"
+        return Err(String::from(
+            "{CONTEXT}: `pull_request.base.sha` is not a forty-character commit id",
         ));
     }
     if !is_sha(&head_sha) {
-        return Err(format!(
-            "{CONTEXT}: `pull_request.head.sha` is not a forty-character commit id"
+        return Err(String::from(
+            "{CONTEXT}: `pull_request.head.sha` is not a forty-character commit id",
         ));
     }
     let base_ref = text(base, "ref")
@@ -207,10 +207,10 @@ pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
 /// The parser refuses a `#`-only file and an empty name rather than returning
 /// an empty list: an empty allowlist read as "no restriction" is exactly the
 /// absent-as-permission mistake the surrounding gates exist to stop.
-///
 /// # Errors
 ///
-/// Returns the reason a line was refused; an empty list is never returned for an
+/// Fails when an entry carries whitespace or when the file names nothing: an
+/// empty claim reads as full permission.
 pub fn read_list(text: &str, path: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.lines() {
@@ -219,8 +219,8 @@ pub fn read_list(text: &str, path: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if line.contains(char::is_whitespace) {
-            return Err(format!(
-                "{CONTEXT}: {path} has an entry with whitespace ({line:?}); one name per line"
+            return Err(String::from(
+                "{CONTEXT}: {path} has an entry with whitespace ({line:?}); one name per line",
             ));
         }
         out.push(line.to_owned());
@@ -232,6 +232,80 @@ pub fn read_list(text: &str, path: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(out)
+}
+
+/// True when `path` exists at `commit`. `git cat-file -e` answers presence
+/// without reading the contents, so an unreadable file is not mistaken for an
+/// absent one.
+///
+/// # Errors
+///
+/// Fails when git cannot be run at all, which is a merge this gate cannot
+/// evaluate.
+fn exists_at(root: &Path, commit: &str, path: &str) -> Result<bool, String> {
+    let spec = format!("{commit}:{path}");
+    let out = Command::new("git")
+        .args(["cat-file", "-e", &spec])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("{CONTEXT}: cannot run git: {e}"))?;
+    Ok(out.status.success())
+}
+
+/// Read a claim file **at a commit of the merge target**, never from the
+/// working tree.
+///
+/// The working tree of the pull request is the thing being judged, so a list
+/// read from it is a permission the judged party writes for itself: measured
+/// 2026-11-28, appending one line to `.github/merge-gate-branches.txt` in the
+/// head commit made an undeclared branch (`evil/scratch`) pass this gate. The
+/// same file read at `base.sha` cannot be reached by the pull request at all,
+/// and a file that is missing there denies instead of permitting.
+///
+/// # Errors
+///
+/// Fails when git cannot show the file at that commit (an unfetched target is a
+/// merge this gate cannot evaluate) and when `read_list` rejects its contents.
+pub fn read_list_at(root: &Path, commit: &str, path: &str) -> Result<Vec<String>, String> {
+    let spec = format!("{commit}:{path}");
+    let text = git(root, &["show", &spec]).map_err(|e| {
+        format!("{CONTEXT}: {path} is unreadable at the merge target {commit}: {e}")
+    })?;
+    read_list(&text, path)
+}
+
+/// The claim list for a merge into the default branch.
+///
+/// Read at the merge target first, because that copy cannot be reached by the
+/// pull request being judged. The one exception is the pull request that
+/// *introduces* the file: the merge target has no copy yet, and a gate that
+/// refuses to bootstrap itself can never land, which is how the required
+/// context ends up missing for everyone. In that one case - the file is absent
+/// at the target and this pull request adds it - the head's copy is read and
+/// the decision says so. Once the first merge lands, the target always has the
+/// file and the head can no longer speak for itself.
+fn claim_list(
+    root: &Path,
+    req: &MergeRequest,
+    changed: &[String],
+    rel: &str,
+) -> Result<(Vec<String>, bool), String> {
+    // Absent and malformed are different answers. Only an absent file may be
+    // bootstrapped; a file that exists at the target and cannot be read is a
+    // denial, because otherwise a pull request could rewrite a broken rule into
+    // permission for itself.
+    if exists_at(root, &req.base_sha, rel)? {
+        return Ok((read_list_at(root, &req.base_sha, rel)?, false));
+    }
+    if !changed.iter().any(|path| path == rel) {
+        return Err(format!(
+            "{CONTEXT}: {rel} is absent at the merge target {} and this pull request does not \
+             introduce it, so there is nothing to read the rule from",
+            req.base_sha
+        ));
+    }
+    let list = read_list_at(root, &req.head_sha, rel)?;
+    Ok((list, true))
 }
 
 /// True when `path` is unacceptable in the product tree.
@@ -349,10 +423,10 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// Deletions are excluded on purpose: a pull request that *removes* a planning
 /// document is doing the right thing, and failing it would make the rule
 /// impossible to satisfy.
-///
 /// # Errors
 ///
-/// Returns the reason `git diff` could not be read; an unreadable diff is never
+/// Fails when git cannot diff the two commits, which is a merge this gate
+/// cannot evaluate.
 pub fn changed_paths(root: &Path, req: &MergeRequest) -> Result<Vec<String>, String> {
     let out = git(
         root,
@@ -376,10 +450,10 @@ pub fn changed_paths(root: &Path, req: &MergeRequest) -> Result<Vec<String>, Str
 }
 
 /// Run the gate where it is meant to run: from the payload GitHub provides.
-///
 /// # Errors
 ///
-/// Returns the reason the event payload could not be read or the merge was denied.
+/// Fails when the environment does not carry the event payload, when the
+/// payload cannot be read, or when the decision is a denial.
 pub fn run(root: &Path) -> Result<String, String> {
     let path = std::env::var(EVENT_ENV).map_err(|_| {
         format!(
@@ -389,27 +463,48 @@ pub fn run(root: &Path) -> Result<String, String> {
     })?;
     let payload = std::fs::read_to_string(&path)
         .map_err(|e| format!("{CONTEXT}: event payload {path} is unreadable: {e}"))?;
-    let req = read_payload(&payload)?;
-    let branches = read_list(
-        &std::fs::read_to_string(root.join(BRANCHES_REL))
-            .map_err(|e| format!("{CONTEXT}: {BRANCHES_REL} is unreadable: {e}"))?,
-        BRANCHES_REL,
-    )?;
-    let forbidden = read_list(
-        &std::fs::read_to_string(root.join(FORBIDDEN_REL))
-            .map_err(|e| format!("{CONTEXT}: {FORBIDDEN_REL} is unreadable: {e}"))?,
-        FORBIDDEN_REL,
-    )?;
-    // The diff is only read when the merge target is the default branch: the
-    // other inputs are already enough to answer for a stacked pull request, and
-    // running git for a decision that cannot change is work with no witness.
-    let changed = if req.base_ref == req.default_branch {
+    run_payload(root, &payload)
+}
+
+/// The decision for a given event payload, without touching the environment.
+///
+/// Split out of `run` so the payload path can be exercised by a test that owns
+/// a temporary repository: a gate whose only entry point reads `GITHUB_EVENT_PATH`
+/// can only be tested by mutating the process environment, which is a shared
+/// resource and makes the test order-dependent.
+///
+/// # Errors
+///
+/// Fails when the payload is not a pull-request event, when a claim file is
+/// unreadable at the merge target, when the diff cannot be read, or when the
+/// decision is a denial.
+pub fn run_payload(root: &Path, payload: &str) -> Result<String, String> {
+    let req = read_payload(payload)?;
+    // A stacked pull request merges into another delivery branch, not into the
+    // default branch: `decide` answers for it before it reads either list, so
+    // the lists are neither needed nor read.
+    let merging_into_default = req.base_ref == req.default_branch;
+    let changed = if merging_into_default {
         changed_paths(root, &req)?
     } else {
         Vec::new()
     };
+    let (branches, forbidden, bootstrapped) = if merging_into_default {
+        let (branches, branch_bootstrap) = claim_list(root, &req, &changed, BRANCHES_REL)?;
+        let (forbidden, forbidden_bootstrap) = claim_list(root, &req, &changed, FORBIDDEN_REL)?;
+        (branches, forbidden, branch_bootstrap || forbidden_bootstrap)
+    } else {
+        (Vec::new(), Vec::new(), false)
+    };
     let decision = decide(&req, &branches, &forbidden, &changed);
     if decision.allowed {
+        if bootstrapped {
+            return Ok(format!(
+                "{}; the claim list is read from this pull request's own tree because the merge \
+                 target has no copy yet - this allowance ends with the first merge",
+                decision.detail
+            ));
+        }
         Ok(decision.detail)
     } else {
         Err(decision.detail)
@@ -419,10 +514,9 @@ pub fn run(root: &Path) -> Result<String, String> {
 /// Canaries. Each one is a case the gate must get wrong in the direction that
 /// hurts: the first four name a merge that must be denied, the last two a merge
 /// that must not be.
-///
 /// # Errors
 ///
-/// Returns the canary that did not behave as the gate promises.
+/// Fails when any canary does not hold, which means the gate itself is wrong.
 pub fn self_test() -> Result<String, String> {
     let branches = vec![String::from("testnet-50")];
     let forbidden = vec![
@@ -449,8 +543,8 @@ pub fn self_test() -> Result<String, String> {
     let mut undeclared = base.clone();
     undeclared.head_ref = String::from("someone/scratch");
     if decide(&undeclared, &branches, &forbidden, &clean).allowed {
-        return Err(format!(
-            "canary: an undeclared head branch must be denied by {CONTEXT}"
+        return Err(String::from(
+            "canary: an undeclared head branch must be denied by {CONTEXT}",
         ));
     }
 
@@ -458,16 +552,16 @@ pub fn self_test() -> Result<String, String> {
     let mut fork = base.clone();
     fork.head_repo = Some(String::from("attacker/budlum"));
     if decide(&fork, &branches, &forbidden, &clean).allowed {
-        return Err("canary: a fork pull request must be denied".to_string());
+        return Err(String::from("canary: a fork pull request must be denied"));
     }
 
     // 3. A missing head repository is denied, not skipped.
     let mut gone = base.clone();
     gone.head_repo = None;
     if decide(&gone, &branches, &forbidden, &clean).allowed {
-        return Err(
-            "canary: a head repository that is gone must be denied, not skipped".to_string(),
-        );
+        return Err(String::from(
+            "canary: a head repository that is gone must be denied, not skipped",
+        ));
     }
 
     // 4. A forbidden path is denied, by prefix, by basename and by suffix.
@@ -478,7 +572,9 @@ pub fn self_test() -> Result<String, String> {
     ] {
         let changed = vec![String::from(path)];
         if decide(&base, &branches, &forbidden, &changed).allowed {
-            return Err(format!("canary: `{path}` must be denied as a product path"));
+            return Err(String::from(
+                "canary: `{path}` must be denied as a product path",
+            ));
         }
     }
 
@@ -494,28 +590,28 @@ pub fn self_test() -> Result<String, String> {
         &[String::from("review-notes/x.md")],
     );
     if !ok.allowed || !ok.detail.contains("not the default branch") {
-        return Err(format!(
-            "canary: a non-default base must be allowed with its reason stated, got {ok:?}"
+        return Err(String::from(
+            "canary: a non-default base must be allowed with its reason stated, got {ok:?}",
         ));
     }
 
     // 6. The declared, same-repository, clean pull request is allowed.
     if !decide(&base, &branches, &forbidden, &clean).allowed {
-        return Err(
-            "canary: the declarative path must be allowed, or the gate is a wall".to_string(),
-        );
+        return Err(String::from(
+            "canary: the declarative path must be allowed, or the gate is a wall",
+        ));
     }
 
     // 7. An empty claim file is a denial, not a permission.
     if read_list("# nothing here\n\n", BRANCHES_REL).is_ok() {
-        return Err(
-            "canary: an empty claim file must be refused, not read as full permission".to_string(),
-        );
+        return Err(String::from(
+            "canary: an empty claim file must be refused, not read as full permission",
+        ));
     }
 
     // 8. A malformed payload is a denial, not a skip.
     if read_payload("{\"pull_request\":{}}").is_ok() {
-        return Err("canary: an incomplete payload must not parse".to_string());
+        return Err(String::from("canary: an incomplete payload must not parse"));
     }
 
     let mut msg = String::new();
@@ -532,7 +628,7 @@ pub fn self_test() -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// Returns the gate's message, or the reason the merge is denied.
+/// Fails on an unknown argument and on whatever `run` or `self_test` refuses.
 pub fn cli(args: &[&str], root: &Path) -> Result<String, String> {
     match args {
         [] => run(root),
@@ -546,6 +642,212 @@ pub fn cli(args: &[&str], root: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn run_git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git must be available for this test");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repository whose merge target declares `alpha` and whose head commit
+    /// appends `intruder` to the same claim file: the shape of a pull request
+    /// that writes its own permission slip.
+    fn repository_where_the_head_declares_itself(tag: &str) -> (PathBuf, String, String) {
+        // The tag keeps two tests that need this fixture from sharing one
+        // directory: a shared path makes the pair order-dependent, which is the
+        // flakiness the refactor above exists to avoid.
+        let root = std::env::temp_dir().join(format!(
+            "merge-gate-self-declaring-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".github")).expect("temporary repository");
+        run_git(&root, &["init", "-q"]);
+        run_git(&root, &["config", "user.name", "Merge Gate Test"]);
+        run_git(
+            &root,
+            &["config", "user.email", "merge-gate@example.invalid"],
+        );
+        std::fs::write(root.join(BRANCHES_REL), "# claim\nalpha\n").expect("claim file");
+        std::fs::write(root.join(FORBIDDEN_REL), "# forbidden\ndocs/plan/\n")
+            .expect("forbidden file");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "base"]);
+        let base = git(&root, &["rev-parse", "HEAD"])
+            .expect("base sha")
+            .trim()
+            .to_owned();
+        std::fs::write(root.join(BRANCHES_REL), "# claim\nalpha\nintruder\n").expect("claim file");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "head"]);
+        let head = git(&root, &["rev-parse", "HEAD"])
+            .expect("head sha")
+            .trim()
+            .to_owned();
+        (root, base, head)
+    }
+
+    fn payload(base: &str, head: &str, head_ref: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"number":1,"pull_request":{{"number":1,"#,
+                r#""base":{{"sha":"{base}","ref":"main","repo":{{"full_name":"o/r"}}}},"#,
+                r#""head":{{"sha":"{head}","ref":"{head_ref}","repo":{{"full_name":"o/r"}}}}}},"#,
+                r#""repository":{{"full_name":"o/r","default_branch":"main"}}}}"#
+            ),
+            base = base,
+            head = head,
+            head_ref = head_ref
+        )
+    }
+
+    #[test]
+    fn the_claim_list_is_read_at_the_merge_target() {
+        let (root, base, head) = repository_where_the_head_declares_itself("target");
+        let at_base =
+            read_list_at(&root, &base, BRANCHES_REL).expect("the base commit has the list");
+        let at_head =
+            read_list_at(&root, &head, BRANCHES_REL).expect("the head commit has the list");
+        assert_eq!(
+            at_base,
+            vec![String::from("alpha")],
+            "the target declares one branch"
+        );
+        assert!(
+            at_head.contains(&String::from("intruder")),
+            "the fixture must really add the line to the head, or this test proves nothing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repository whose merge target has no claim file at all: the state the
+    /// first pull request that carries the gate lands in.
+    fn repository_without_a_claim_file(tag: &str, head_adds_it: bool) -> (PathBuf, String, String) {
+        let root =
+            std::env::temp_dir().join(format!("merge-gate-bootstrap-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".github")).expect("temporary repository");
+        run_git(&root, &["init", "-q"]);
+        run_git(&root, &["config", "user.name", "Merge Gate Test"]);
+        run_git(
+            &root,
+            &["config", "user.email", "merge-gate@example.invalid"],
+        );
+        std::fs::write(root.join("README.md"), "product\n").expect("readme");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "base"]);
+        let base = git(&root, &["rev-parse", "HEAD"])
+            .expect("base sha")
+            .trim()
+            .to_owned();
+        std::fs::write(root.join("README.md"), "product, changed\n").expect("readme");
+        if head_adds_it {
+            std::fs::write(root.join(BRANCHES_REL), "# claim\nalpha\n").expect("claim file");
+            std::fs::write(root.join(FORBIDDEN_REL), "# forbidden\ndocs/plan/\n")
+                .expect("forbidden file");
+        }
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "head"]);
+        let head = git(&root, &["rev-parse", "HEAD"])
+            .expect("head sha")
+            .trim()
+            .to_owned();
+        (root, base, head)
+    }
+
+    /// A repository whose merge target carries a **malformed** claim file and
+    /// whose head commit rewrites it, declaring itself in the process.
+    fn repository_with_a_malformed_claim_file() -> (PathBuf, String, String) {
+        let root =
+            std::env::temp_dir().join(format!("merge-gate-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".github")).expect("temporary repository");
+        run_git(&root, &["init", "-q"]);
+        run_git(&root, &["config", "user.name", "Merge Gate Test"]);
+        run_git(
+            &root,
+            &["config", "user.email", "merge-gate@example.invalid"],
+        );
+        // Two names on one line: `read_list` refuses this, and it must not be
+        // mistaken for the file being absent.
+        std::fs::write(root.join(BRANCHES_REL), "# claim\nalpha beta\n").expect("claim file");
+        std::fs::write(root.join(FORBIDDEN_REL), "# forbidden\ndocs/plan/\n")
+            .expect("forbidden file");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "base"]);
+        let base = git(&root, &["rev-parse", "HEAD"])
+            .expect("base sha")
+            .trim()
+            .to_owned();
+        std::fs::write(root.join(BRANCHES_REL), "# claim\nintruder\n").expect("claim file");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "head"]);
+        let head = git(&root, &["rev-parse", "HEAD"])
+            .expect("head sha")
+            .trim()
+            .to_owned();
+        (root, base, head)
+    }
+
+    #[test]
+    fn a_malformed_claim_file_is_not_a_bootstrap() {
+        let (root, base, head) = repository_with_a_malformed_claim_file();
+        let err = run_payload(&root, &payload(&base, &head, "intruder"))
+            .expect_err("a broken rule at the target is a denial, not an invitation to rewrite it");
+        assert!(
+            err.contains("whitespace"),
+            "the denial must name the malformed entry: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pull_request_that_introduces_the_claim_file_can_bootstrap() {
+        let (root, base, head) = repository_without_a_claim_file("introduces", true);
+        let detail = run_payload(&root, &payload(&base, &head, "alpha"))
+            .expect("the pull request that introduces the file must be able to land");
+        assert!(
+            detail.contains("own tree"),
+            "the allowance must be stated in the decision: {detail}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_claim_file_is_not_read_from_a_stale_working_tree() {
+        let (root, base, head) = repository_without_a_claim_file("stale", false);
+        // A left-over file in the working tree is exactly what the old read saw.
+        std::fs::write(root.join(BRANCHES_REL), "# claim\nalpha\n").expect("stale claim file");
+        std::fs::write(root.join(FORBIDDEN_REL), "# forbidden\ndocs/plan/\n")
+            .expect("stale forbidden file");
+        let err = run_payload(&root, &payload(&base, &head, "alpha"))
+            .expect_err("a working-tree file must not stand in for the merge target");
+        assert!(
+            err.contains(BRANCHES_REL) && err.contains("absent at the merge target"),
+            "the denial must name the missing file: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pull_request_that_declares_itself_is_denied() {
+        let (root, base, head) = repository_where_the_head_declares_itself("denied");
+        let err = run_payload(&root, &payload(&base, &head, "intruder"))
+            .expect_err("a head branch must not be able to declare itself");
+        assert!(
+            err.contains("intruder") && err.contains("not named by"),
+            "the denial must name the undeclared branch: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn req(base_ref: &str) -> MergeRequest {
         MergeRequest {
