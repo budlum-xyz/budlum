@@ -43,6 +43,13 @@ allow-git = []
 # unsound -> a FAIL in a direct dependency (strict).
 unmaintained = "none"
 unsound = "workspace"
-# Empty on purpose: RUSTSEC-2026-0118 and RUSTSEC-2026-0119 are closed by the
-# hickory-proto 0.26.1 lock. A new entry needs evidence, reason and expiry.
-ignore = []
+# RUSTSEC-2026-0118 and RUSTSEC-2026-0119 stay closed by the hickory-proto
+# 0.26.1 lock. RUSTSEC-2026-0620 is the one exception: curve25519-dalek 4.1.3,
+# reached through schnorrkel 0.11.5's `^4.1.3` requirement, which is the whole
+# published 0.11 line; the 5.1.0 the advisory names as patched cannot satisfy a
+# `^4` requirement and no schnorrkel release accepts it yet. The reachability
+# proof is the same test the root config cites,
+# src/tests/advisory_reachability.rs::curve25519_avx512_backend_is_never_selected:
+# no build may select the AVX-512 backend, which is the advisory's own
+# workaround. Full argument in ../.quality/deny.toml.
+ignore = ["RUSTSEC-2026-0620"]
