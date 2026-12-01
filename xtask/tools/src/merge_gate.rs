@@ -118,6 +118,10 @@ pub struct MergeRequest {
     pub base_repo: String,
     /// `pull_request.number`.
     pub number: u64,
+    /// `pull_request.user.login`, when present.
+    pub author: Option<String>,
+    /// Reviewers/auditors who approved `head_sha`.
+    pub approvers: Vec<String>,
 }
 
 /// True when `s` is exactly forty hexadecimal characters.
@@ -129,6 +133,53 @@ fn is_sha(s: &str) -> bool {
 
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+fn extract_approvers(root: &Value, pr: &Value, head_sha: &str) -> Vec<String> {
+    let mut approvers: Vec<String> = Vec::new();
+    let mut push_unique = |login: &str| {
+        let trimmed = login.trim();
+        if !trimmed.is_empty() && !approvers.iter().any(|existing| existing == trimmed) {
+            approvers.push(trimmed.to_owned());
+        }
+    };
+    if let Some(review) = root.get("review") {
+        let approved = text(review, "state").is_some_and(|s| s.eq_ignore_ascii_case("approved"));
+        let commit_matches =
+            text(review, "commit_id").is_none_or(|c| c.eq_ignore_ascii_case(head_sha));
+        if approved && commit_matches {
+            if let Some(login) = review.get("user").and_then(|u| text(u, "login")) {
+                push_unique(login);
+            }
+        }
+    }
+    for container in [root, pr] {
+        if let Some(items) = container.get("reviews").and_then(Value::as_array) {
+            for item in items {
+                let approved =
+                    text(item, "state").is_some_and(|s| s.eq_ignore_ascii_case("approved"));
+                let commit_matches =
+                    text(item, "commit_id").is_none_or(|c| c.eq_ignore_ascii_case(head_sha));
+                if approved && commit_matches {
+                    if let Some(login) = item
+                        .get("user")
+                        .and_then(|u| text(u, "login"))
+                        .or_else(|| text(item, "reviewer"))
+                    {
+                        push_unique(login);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = pr.get("approved_by").and_then(Value::as_array) {
+        for item in items {
+            if let Some(login) = item.as_str() {
+                push_unique(login);
+            }
+        }
+    }
+    approvers
 }
 
 /// Read the payload. Every absent or malformed field is named in the error,
@@ -189,6 +240,11 @@ pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
         .get("number")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("{CONTEXT}: `pull_request.number` is missing"))?;
+    let author = pr
+        .get("user")
+        .and_then(|u| text(u, "login"))
+        .map(str::to_owned);
+    let approvers = extract_approvers(&root, pr, &head_sha);
 
     Ok(MergeRequest {
         base_sha,
@@ -199,6 +255,8 @@ pub fn read_payload(payload: &str) -> Result<MergeRequest, String> {
         head_repo,
         base_repo,
         number,
+        author,
+        approvers,
     })
 }
 
@@ -392,13 +450,29 @@ pub fn decide(
             offences.join("; ")
         ));
     }
+    let independent_approver = req.approvers.iter().find(|reviewer| {
+        let trimmed = reviewer.trim();
+        !trimmed.is_empty() && req.author.as_deref() != Some(trimmed)
+    });
+    let Some(approver) = independent_approver else {
+        return Decision::deny(format!(
+            "{CONTEXT}: pull request #{} into `{}` has no independent reviewer/auditor approval \
+             for head {} (author: {}); direct merge without reviewer approval is forbidden",
+            req.number,
+            req.default_branch,
+            req.head_sha,
+            req.author.as_deref().unwrap_or("unknown")
+        ));
+    };
     Decision::allow(format!(
         "{CONTEXT}: pull request #{} merges `{}` into `{}` from the same repository, the head \
-         branch is declared, and none of the {} changed path(s) is unacceptable",
+         branch is declared, none of the {} changed path(s) is unacceptable, and independent \
+         reviewer `{approver}` approved head {}",
         req.number,
         req.head_ref,
         req.default_branch,
-        changed.len()
+        changed.len(),
+        req.head_sha
     ))
 }
 
@@ -537,6 +611,8 @@ pub fn self_test() -> Result<String, String> {
         head_repo: Some(String::from("budlum-xyz/budlum")),
         base_repo: String::from("budlum-xyz/budlum"),
         number: 215,
+        author: Some(String::from("author-one")),
+        approvers: vec![String::from("auditor-one")],
     };
 
     // 1. An undeclared head branch is denied.
@@ -595,7 +671,18 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    // 6. The declared, same-repository, clean pull request is allowed.
+    // 5b. Unapproved or self-approved pull requests into the default branch are denied.
+    for bad_approvers in [Vec::new(), vec![String::from("author-one")]] {
+        let mut r = base.clone();
+        r.approvers = bad_approvers;
+        if decide(&r, &branches, &forbidden, &clean).allowed {
+            return Err(String::from(
+                "canary: unapproved or self-approved merge must be denied",
+            ));
+        }
+    }
+
+    // 6. The declared, same-repository, clean, independently approved pull request is allowed.
     if !decide(&base, &branches, &forbidden, &clean).allowed {
         return Err(String::from(
             "canary: the declarative path must be allowed, or the gate is a wall",
@@ -699,6 +786,7 @@ mod tests {
         format!(
             concat!(
                 r#"{{"number":1,"pull_request":{{"number":1,"#,
+                r#""user":{{"login":"author-one"}},"approved_by":["auditor-one"],"#,
                 r#""base":{{"sha":"{base}","ref":"main","repo":{{"full_name":"o/r"}}}},"#,
                 r#""head":{{"sha":"{head}","ref":"{head_ref}","repo":{{"full_name":"o/r"}}}}}},"#,
                 r#""repository":{{"full_name":"o/r","default_branch":"main"}}}}"#
@@ -859,7 +947,27 @@ mod tests {
             head_repo: Some(String::from("budlum-xyz/budlum")),
             base_repo: String::from("budlum-xyz/budlum"),
             number: 215,
+            author: Some(String::from("author-one")),
+            approvers: vec![String::from("auditor-one")],
         }
+    }
+
+    #[test]
+    fn unapproved_or_self_approved_default_branch_merge_is_denied() {
+        let mut r = req("consensus-of-consensuses");
+        r.approvers.clear();
+        let d = decide(&r, &[String::from("testnet-50")], &[], &[]);
+        assert!(
+            !d.allowed,
+            "unapproved merge into default branch must be denied"
+        );
+        assert!(d
+            .detail
+            .contains("no independent reviewer/auditor approval"));
+
+        r.approvers = vec![String::from("author-one")];
+        let d_self = decide(&r, &[String::from("testnet-50")], &[], &[]);
+        assert!(!d_self.allowed, "self-approved merge must be denied");
     }
 
     #[test]
