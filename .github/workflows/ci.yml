@@ -1832,9 +1832,15 @@ jobs:
       # cross-origin grant in, the 1024-byte request line it will not overrun
       # and the socket timeout it sets. A test no workflow runs protects
       # nothing, so they run here, on every pull request.
-      - name: Garden FFI tests (the phone's status door)
+      - name: Garden FFI format
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --manifest-path mobile/garden-ffi/Cargo.toml --locked --bin garden-phone
+        run: cargo fmt --manifest-path mobile/garden-ffi/Cargo.toml --all -- --check
+      - name: Garden FFI clippy
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo clippy --manifest-path mobile/garden-ffi/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Garden FFI tests (library and status door)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path mobile/garden-ffi/Cargo.toml --locked
       - name: Generate the Kotlin and Swift bindings
         if: always() && steps.rust.outcome == 'success'
         working-directory: mobile/ffi
