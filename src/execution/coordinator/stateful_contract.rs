@@ -198,18 +198,7 @@ fn read_u64(cur: &mut &[u8]) -> Result<u64, String> {
 }
 
 fn decode_checked_budzero(code: &[u8]) -> Result<Vec<u64>, String> {
-    if code.is_empty() || !code.len().is_multiple_of(8) {
-        return Err("BudZero bytecode must be non-empty and 8-byte aligned".into());
-    }
-    let mut words = Vec::with_capacity(code.len() / 8);
-    for chunk in code.as_chunks::<8>().0 {
-        let arr: [u8; 8] = *chunk;
-        let raw = u64::from_le_bytes(arr);
-        Instruction::decode_for_mainnet(raw, bud_isa::MainnetActivation::default())
-            .map_err(|e| e.to_string())?;
-        words.push(raw);
-    }
-    Ok(words)
+    crate::execution::budzero_ee::decode_budzero_for_testnet(code)
 }
 
 /// Deterministic contract address derived from `(deployer, nonce, code)`.

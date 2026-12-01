@@ -480,7 +480,25 @@ pub struct UnificationLedger {
     storage: UnifiedStorageFabric,
 }
 
+impl Default for UnificationLedger {
+    fn default() -> Self {
+        Self::new(crate::settlement::universal_finality::FinalityGuarantee::settlement_hub())
+    }
+}
+
 impl UnificationLedger {
+    /// Returns `true` when no domains, solvers, credits, bundles, or reservations are active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+            && self.solvers.is_empty()
+            && self.settled_quote_obligations.is_empty()
+            && self.slash_hashes.is_empty()
+            && self.merchant_credits.is_empty()
+            && self.committed_bundles.is_empty()
+            && self.spend_reservations.is_empty()
+    }
+
     /// Construct a new ledger anchored on Budlum's `hub_guarantee`.
     ///
     /// WIRING: Atomic in-block state transition coordinator across `payment_router`,

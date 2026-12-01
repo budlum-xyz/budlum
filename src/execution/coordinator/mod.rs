@@ -97,9 +97,89 @@ pub struct UelTx {
     pub auth: UelTxAuth,
 }
 
+/// Domain-separated prefix identifying an encoded [`UelTx`] inside `Transaction::data`.
+pub const UEL_TX_WIRE_MAGIC: &[u8; 14] = b"BDLM_UEL_TX_V1";
+
+/// Returns `true` when `data` begins with [`UEL_TX_WIRE_MAGIC`].
+#[must_use]
+pub fn is_uel_tx_payload(data: &[u8]) -> bool {
+    data.starts_with(UEL_TX_WIRE_MAGIC)
+}
+
 impl UelTx {
     /// Deterministic domain-separated digest authenticated by [`Self::auth`].
     #[must_use]
+    /// Decode a [`UelTx`] prefixed by [`UEL_TX_WIRE_MAGIC`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the magic prefix is absent or the payload is truncated.
+    pub fn decode(data: &[u8]) -> Result<Self, String> {
+        let mut cur = data
+            .strip_prefix(UEL_TX_WIRE_MAGIC.as_slice())
+            .ok_or_else(|| String::from("missing BDLM_UEL_TX_V1 prefix"))?;
+        let take = |buf: &mut &[u8], n: usize| -> Result<Vec<u8>, String> {
+            let Some((h, t)) = buf.split_at_checked(n) else {
+                return Err(String::from("truncated UelTx payload"));
+            };
+            *buf = t;
+            Ok(h.to_vec())
+        };
+        let tx_hash: [u8; 32] = take(&mut cur, 32)?.try_into().map_err(|_| "bad hash")?;
+        let sender_raw: [u8; 32] = take(&mut cur, 32)?.try_into().map_err(|_| "bad sender")?;
+        let nonce = u64::from_le_bytes(take(&mut cur, 8)?.try_into().map_err(|_| "bad nonce")?);
+        let ee = EeId(take(&mut cur, 1)?[0]);
+        let kind = take(&mut cur, 1)?[0];
+        let action = match kind {
+            0 => {
+                let len =
+                    u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "len")?) as usize;
+                let code = take(&mut cur, len)?;
+                let salt: [u8; 32] = take(&mut cur, 32)?.try_into().map_err(|_| "salt")?;
+                UelAction::Deploy { code, salt }
+            }
+            1 => {
+                let tlen =
+                    u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "tlen")?) as usize;
+                let target = take(&mut cur, tlen)?;
+                let ilen =
+                    u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "ilen")?) as usize;
+                let input = take(&mut cur, ilen)?;
+                UelAction::Call { target, input }
+            }
+            other => return Err(format!("unknown UelAction tag {other}")),
+        };
+        let value_attos = u128::from_le_bytes(take(&mut cur, 16)?.try_into().map_err(|_| "val")?);
+        let gas_limit_bgu = u64::from_le_bytes(take(&mut cur, 8)?.try_into().map_err(|_| "gas")?);
+        let max_fee_per_bgu_attos =
+            u128::from_le_bytes(take(&mut cur, 16)?.try_into().map_err(|_| "mf")?);
+        let max_priority_fee_per_bgu_attos =
+            u128::from_le_bytes(take(&mut cur, 16)?.try_into().map_err(|_| "mpf")?);
+        let pk_len = u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "pk")?) as usize;
+        let public_key = take(&mut cur, pk_len)?;
+        let sig_len =
+            u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "sig")?) as usize;
+        let signature = take(&mut cur, sig_len)?;
+        if !cur.is_empty() {
+            return Err(String::from("trailing bytes in UelTx payload"));
+        }
+        Ok(Self {
+            tx_hash,
+            sender: Address(sender_raw),
+            nonce,
+            ee,
+            action,
+            value_attos,
+            gas_limit_bgu,
+            max_fee_per_bgu_attos,
+            max_priority_fee_per_bgu_attos,
+            auth: UelTxAuth {
+                public_key,
+                signature,
+            },
+        })
+    }
+
     pub fn signing_message(&self, chain_id: u64) -> [u8; 32] {
         use sha2::{Digest, Sha256};
 

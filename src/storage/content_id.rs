@@ -143,6 +143,18 @@ impl crate::core::map_keys::MapKey for ContentId {
     }
 }
 
+impl From<crate::storage::bud3::content_id::ContentId> for ContentId {
+    fn from(id: crate::storage::bud3::content_id::ContentId) -> Self {
+        Self(*id.as_bytes())
+    }
+}
+
+impl From<ContentId> for crate::storage::bud3::content_id::ContentId {
+    fn from(id: ContentId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
