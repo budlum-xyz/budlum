@@ -15,13 +15,13 @@
 # Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- ci-pull-request-fanout-is-budgeted --print-baseline
 workflows: 24
-jobs: 88
-fanout: 98
+jobs: 75
+fanout: 85
 opaque: 0
 .github/workflows/audit-guard.yml	2	2	0
 .github/workflows/benchmark.yml	1	1	0
 .github/workflows/cargo-vet.yml	1	1	0
-.github/workflows/ci.yml	41	45	0
+.github/workflows/ci.yml	28	32	0
 .github/workflows/code-scanning-sarif.yml	3	3	0
 .github/workflows/contract-lockfiles.yml	1	1	0
 .github/workflows/dependency-review.yml	1	1	0

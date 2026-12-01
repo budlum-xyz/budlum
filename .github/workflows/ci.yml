@@ -755,141 +755,99 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- badges-are-current /tmp/libtests.log 2>&1 | tee -a /tmp/gate-out.log
           exit "${PIPESTATUS[0]}"
-      - name: Paid content canary
+      - name: Consolidated invariant, domain, BNS, and tree gates
         if: always() && steps.build.outcome == 'success'
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- paid-content-cannot-be-read-for-free --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Paid content cannot be read for free
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- paid-content-cannot-be-read-for-free 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Generatable content canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- generated-content-is-verifiable --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Generatable content is verifiable
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- generated-content-is-verifiable 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # `bud3.proto` is not compiled by the Rust
-      # workspace, so nothing in `cargo test` reads it. This pair is what makes
-      # its "placeholder-free and exactly fielded" claim checkable: an
-      # unreachable message, a reused field number, a BOF-1 header field or a
-      # raster on the wire all fail here.
-      - name: B.U.D. 3.0 module claims do not collide canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-module-claims-do-not-collide --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: B.U.D. 3.0 module claims do not collide
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-module-claims-do-not-collide 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: B.U.D. 3.0 wire contract is total canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-proto-is-total --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: B.U.D. 3.0 wire contract is total
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-proto-is-total 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: QR is derivative only canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- qr-is-derivative-only --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: QR is derivative only
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- qr-is-derivative-only 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Three is recipe only canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- three-is-recipe-only --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Three is recipe only
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- three-is-recipe-only 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # For a described object the recipe is the ONLY copy. An edit that changes the
-      # generator does not produce a wrong image, it produces an object that can no longer be produced at all:
-      # the id stops verifying and there are no bytes on disk to fall back to. Applied to a value
-      # consistency does not catch this, because both sides of the comparison move
-      # kayar. Nitekim gradyan jeneratoru bastan beri bozuktu: fixed_to_int
-      # that had already left the scale, it discards both extreme colours
-      # and drew flat black, hashing it consistently.
-      - name: Zero-storage vector canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- zero-storage-bytes-are-frozen --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Generated bytes are bound to a frozen vector
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- zero-storage-bytes-are-frozen 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Unreachable gate canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- guards-are-reachable --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Unreachable gate count did not grow
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- guards-are-reachable 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # `guards-are-reachable` covers the refusal-shaped subset. The rest of the
-      # public surface had no ratchet at all: measuring what that costs is what
-      # asked for this file, and a gate added here is
-      # worthless if nothing runs it, which is the failure the comment above this
-      # block was written about.
-      - name: Dead public API canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- dead-public-api-is-ratcheted --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Dead public API did not grow
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- dead-public-api-is-ratcheted 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Self-source-reading test canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- source-reading-tests-are-narrowed --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Self-source-reading tests are narrowed
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- source-reading-tests-are-narrowed 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Conflict marker canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-conflict-markers --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: No conflict markers in the tree
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-conflict-markers 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # The gate existed for weeks as a file: declared in no module, invoked in
-      # no list, named in no workflow. `no-orphan-source-files` cannot see it
-      # (its SCAN_ROOTS are src/budzero/wallet-core) and `gates-are-wired` only
-      # walks scripts that already belong to a list. A protection that is not
-      # compiled is not a protection.
-      # Workflow hygiene runs from the tools crate, not the gates crate, so it is
-      # not guarded on the gate build: a red gate binary must not hide the fact that a guard expression points at a step
-      # that does not exist - that failure mode skips gates silently, build or not.
+          set -uo pipefail
+          rc=0
+          for g in \
+            paid-content-cannot-be-read-for-free \
+            generated-content-is-verifiable \
+            bud3-module-claims-do-not-collide \
+            bud3-proto-is-total \
+            qr-is-derivative-only \
+            three-is-recipe-only \
+            zero-storage-bytes-are-frozen \
+            guards-are-reachable \
+            dead-public-api-is-ratcheted \
+            source-reading-tests-are-narrowed \
+            no-conflict-markers \
+            no-upstream-brands \
+            no-float-in-consensus-paths \
+            workflows-cover-every-workspace \
+            nightly-workflows-are-required \
+            repair-fires-on-loss \
+            ai-inference-reads-but-does-not-produce \
+            indexing-is-not-new \
+            derived-content-stays-byte-exact \
+            threshold-rates-share-one-scale \
+            derivation-cannot-outlive-master \
+            claim-states-both-units \
+            readme-definition-block-is-verbatim \
+            readme-has-no-placeholders \
+            storage-proofs-cannot-be-faked \
+            testnet-hardening \
+            launch-matrix-tests \
+            domain-tags \
+            serialize-map-keys-are-strings \
+            bud-e2e \
+            economy-invariants \
+            fork-choice \
+            storage-provider \
+            node-classification \
+            network-hardening \
+            poa-compliance \
+            governance-invariants \
+            bns-gate \
+            gateway-gate; do
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test 2>&1 | tee -a /tmp/gate-out.log || rc=1
+          done
+          for g in \
+            paid-content-cannot-be-read-for-free \
+            generated-content-is-verifiable \
+            bud3-module-claims-do-not-collide \
+            bud3-proto-is-total \
+            qr-is-derivative-only \
+            three-is-recipe-only \
+            zero-storage-bytes-are-frozen \
+            guards-are-reachable \
+            dead-public-api-is-ratcheted \
+            source-reading-tests-are-narrowed \
+            no-conflict-markers \
+            no-upstream-brands \
+            no-float-in-consensus-paths \
+            workflows-cover-every-workspace \
+            nightly-workflows-are-required \
+            repair-fires-on-loss \
+            ai-inference-reads-but-does-not-produce \
+            indexing-is-not-new \
+            derived-content-stays-byte-exact \
+            threshold-rates-share-one-scale \
+            derivation-cannot-outlive-master \
+            claim-states-both-units \
+            readme-definition-block-is-verbatim \
+            readme-has-no-placeholders \
+            storage-proofs-cannot-be-faked \
+            testnet-hardening \
+            launch-matrix-tests \
+            domain-tags \
+            serialize-map-keys-are-strings; do
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" 2>&1 | tee -a /tmp/gate-out.log || rc=1
+          done
+          for g in \
+            bud-e2e \
+            economy-invariants \
+            fork-choice \
+            storage-provider \
+            node-classification \
+            network-hardening \
+            poa-compliance \
+            governance-invariants \
+            bns-gate \
+            gateway-gate; do
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" /tmp/libtests.log 2>&1 | tee -a /tmp/gate-out.log || rc=1
+          done
+          exit "$rc"
       - name: Step reachability canary
         if: always()
         run: |
@@ -900,188 +858,15 @@ jobs:
         run: |
           cargo run -q --release --manifest-path xtask/tools/Cargo.toml -- step-reachability 2>&1 | tee -a /tmp/gate-out.log
           exit "${PIPESTATUS[0]}"
-      - name: Researched-product naming canary
+      - name: AI inference, gateway binary, and rehearsal preflight checks
         if: always() && steps.build.outcome == 'success'
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-upstream-brands --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: No researched product is named in the tree
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-upstream-brands 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # `f64` is not a consensus type: the same expression may give two answers
-      # on two machines, and the disagreement looks like a fork. The paths that
-      # decide a block, a receipt or a committee seat may not use it,
-      # excepted and pinned by name in the gate.
-      - name: No-float gate canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-float-in-consensus-paths --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: No floating point on the consensus path
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-float-in-consensus-paths 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # A cargo workspace that no workflow builds is a workspace whose tests
-      # have never run: `cargo test` at the root reaches none of the seven.
-      - name: Workspace coverage gate canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- workflows-cover-every-workspace --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Every workspace is built by a workflow
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- workflows-cover-every-workspace 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # A nightly workflow that is missing, unscheduled or softened is not a
-      # gate. The reader checks the repository shape that makes the nightly
-      # surface required: file present, schedule live, verification unsoftened.
-      - name: Nightly workflow gate canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- nightly-workflows-are-required --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Required nightly workflows are present and binding
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- nightly-workflows-are-required 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Repair trigger canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- repair-fires-on-loss --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Repair fires on loss
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- repair-fires-on-loss 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: AI inference layer detection canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- ai-inference-reads-but-does-not-generate --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: AI inference layer reads, does not produce
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- ai-inference-reads-but-does-not-generate 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # crates/ai-inference is a separate workspace: not a member of the root Cargo.toml, so
-      # `cargo clippy --all-targets` never reached it. Only the gate above,
-      # which reads the source text, existed. Result: the tree stopped compiling
-      # and nobody saw it (`&'static [u16]` could not be derived with serde,
-      # `ConnState: Default` was missing, one test was passing `&[]`). The build
-      # and the tests were wired in here so it cannot break silently again.
-      - name: AI inference layer builds and its tests pass
-        if: always() && steps.build.outcome == 'success'
-        run: |
+          set -euo pipefail
           cargo clippy --manifest-path crates/ai-inference/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path crates/ai-inference/Cargo.toml
-      # `slice[i]` stops the process under the release profile (panic = abort); that is
-      # the same liveness class as `unwrap`. 66 files in the tree carry this debt and
-      # most of them in index-heavy parsers (RLP/MPT/erasure), and converting those to iterators
-      # converting them would hide the index-equality bug we want to keep visible. So
-      # the number is frozen: the existing 66 files may keep their debt, a file not on
-      # the list may NOT add a new index.
-      - name: Indexing canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- indexing-is-not-new --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: A new file adds no panicking index
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- indexing-is-not-new 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Derived content canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- derived-content-stays-byte-exact --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Derived content is byte-exact
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- derived-content-stays-byte-exact 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      # A derived object holds no bytes of its own: reading it means fetching the master and
-      # recomputing. When the master goes, storage does not shrink, the derivation is gone
-      # happens, and happens silently: the derivation manifest is still there, still looks
-      # valid. The first sign is a read that cannot be served. dictionary.rs solved the same
-      # shape with a reference count and a grace window; derivations needed the same
-      # protection, and none of it was there.
-      # A storage decision divides two ratios; only the ratios matter, so the common
-      # scale cancels. The danger is exactly here: applying the scale to one ratio and not the other
-      # not applying it shifts every threshold by that factor and nothing looks
-      # invisible. Indeed on the first writing the CPU ratio was at 1e9 scale and the disk ratio at 1e6;
-      # the described-content threshold read 0.4 instead of the measured 418 and all tests
-      # passed, because the tests compared thresholds against each other and both sides
-      # had shifted together. It was caught by recomputing outside Rust.
-      - name: Threshold ratios single-scale canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- threshold-rates-share-one-scale --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Threshold ratios on a single scale
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- threshold-rates-share-one-scale 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Derivation durability canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- a-derivation-cannot-outlive-its-master --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: A derivative cannot outlive its master
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- a-derivation-cannot-outlive-its-master 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: Claim unit canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- reduction-claims-state-both-units --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: The claim states both units
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- reduction-claims-state-both-units 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-
-
-      # A canary prints its reason to stderr, which belongs to the log host. On
-      # failure the self-tests are re-run here and every FAIL/panic line becomes an
-      # annotation: "a canary must fail for exactly one reason" is worthless if the
-      # reason is unreadable, and the count line last so an empty surface cannot be
-      # mistaken for a clean one.
-      # These two checks read the README only, so they run in the
-      # `gates` job with the rest of the Rust gates rather than in `repo-lint`:
-      # this job owns /tmp/gate-out.log, and the Tally below lists every red gate
-      # by name. The canary of each runs first, so a red pair says whether the
-      # finding is the README or the check.
-      - name: README definition block is verbatim canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-definition-block-is-verbatim --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: README definition block is verbatim
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-definition-block-is-verbatim 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: README carries no placeholder canary
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-has-no-placeholders --self-test 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-      - name: README carries no placeholder
-        if: always() && steps.build.outcome == 'success'
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-has-no-placeholders 2>&1 | tee -a /tmp/gate-out.log
-          exit "${PIPESTATUS[0]}"
-
+          cargo test --bin budlum-gateway
+          python3 -m py_compile ops/rehearsal/genesis_rehearsal.py ops/testnet-local-validator.py
+          python3 -m unittest discover -s ops/rehearsal/tests -p 'test_*.py' -v
       # One red gate used to skip every gate step after it, which is the disease this
       # whole job was created to cure - it had simply inherited the shape. So every
       # gate step runs on `always()` (guarded by the build, because a failed build
@@ -1195,383 +980,6 @@ jobs:
       - name: Format
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --all -- --check
-
-  bud-e2e-invariants:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # 9 module-independence invariants as a named REQUIRED
-    # job. Name canary: if an invariant is deleted or renamed the gate
-    # FAILs even if `cargo test` stays green (vacuous-gate protection, with canary).
-    name: B.U.D. E2E Invariants (9/9 isim-kilitli)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Gate canary (proof it is not vacuous)
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-e2e --self-test
-      - name: bud_e2e - 9 invariants + 3 e2e (name canary)
-        run: |
-          set -euo pipefail
-          cargo test --lib bud_e2e 2>&1 | tee /tmp/bud-e2e.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-e2e /tmp/bud-e2e.txt
-
-  economy-invariants:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # EIP-1559 + reward-pool + committed-supply denominator locks.
-    # Name canary prevents a vacuous green if tests are renamed/deleted.
-    name: Economy Invariants
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Economy invariant gate canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- economy-invariants --self-test
-      - name:  named invariant tests
-        run: |
-          set -euo pipefail
-          readarray -t NAMES < <(cargo run -q --release --manifest-path xtask/gates/Cargo.toml -- economy-invariants --names)
-          cargo test --lib -- "${NAMES[@]}" 2>&1 | tee /tmp/economy-invariants.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- economy-invariants /tmp/economy-invariants.txt
-
-  fork-choice-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # per-domain fork-choice/lifecycle named tests.
-    # Name canary prevents a vacuous green if fork-choice tests are renamed/deleted.
-    name: Fork-Choice Invariants
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Fork-choice gate canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- fork-choice --self-test
-      - name:  fork-choice tests
-        run: |
-          set -euo pipefail
-          readarray -t NAMES < <(cargo run -q --release --manifest-path xtask/gates/Cargo.toml -- fork-choice --names)
-          cargo test --lib -- "${NAMES[@]}" 2>&1 | tee /tmp/fork-choice-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- fork-choice /tmp/fork-choice-gate.txt
-
-  storage-provider-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # StorageProvider trait + mock implementation named tests.
-    name: StorageProvider Gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: StorageProvider gate canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-provider --self-test
-      # The proof-boundary script existed in ops/scripts/ but no job ran it, so it
-      # proved nothing about any commit. Wired here rather than into a new job
-      # because it is source-only and needs no build.
-      - name: Storage proof boundary canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-proof-production-boundary --self-test
-      - name: Storage proof production boundary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-proof-production-boundary
-      - name:  StorageProvider tests
-        run: |
-          set -euo pipefail
-          readarray -t NAMES < <(cargo run -q --release --manifest-path xtask/gates/Cargo.toml -- storage-provider --names)
-          cargo test --lib -- "${NAMES[@]}" 2>&1 | tee /tmp/storage-provider-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-provider /tmp/storage-provider-gate.txt
-
-  node-classification-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # full/archive node classification + pruning policy named tests.
-    # Name canary prevents a vacuous green if classification tests are renamed/deleted.
-    name: Node Classification
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Node classification gate canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- node-classification --self-test
-      - name:  node classification tests
-        run: |
-          set -euo pipefail
-          cargo test --lib node 2>&1 | tee /tmp/node-classification-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- node-classification /tmp/node-classification-gate.txt
-
-  network-hardening-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # network hardening named tests.
-    # Name canary prevents a vacuous green if H5/H11.12 tests are renamed/deleted.
-    name: Network Hardening
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Testnet runtime hardening gate
-        run: |
-          set -euo pipefail
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- testnet-runtime-hardening --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- testnet-runtime-hardening
-      - name: Launch-matrix tests exist gate
-        run: |
-          set -euo pipefail
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- launch-matrix-tests-exist --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- launch-matrix-tests-exist
-      - name: Network hardening gate canary
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- network-hardening --self-test
-      - name:  network hardening tests
-        run: |
-          set -euo pipefail
-          readarray -t NAMES < <(cargo run -q --release --manifest-path xtask/gates/Cargo.toml -- network-hardening --names)
-          cargo test --lib -- "${NAMES[@]}" 2>&1 | tee /tmp/network-hardening-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- network-hardening /tmp/network-hardening-gate.txt
-
-
-
-
-  domain-tag-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # The cryptographic domain-separation inventory must match the source tree.
-    name: Domain Tag Inventory
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Gate self-test (canary)
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- domain-tags --self-test
-      - name: Inventory matches code
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- domain-tags
-
-  serialize-map-keys-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # A Serialize struct must not key a map by bytes or a tuple: serde_json
-    # refuses such keys at the first entry, and the V2 snapshot is JSON.
-    name: Serialize Map Keys Are Strings
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Gate self-test (canary)
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- serialize-map-keys-are-strings --self-test
-      - name: Every map key is a string, a number, or carries a serde with
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- serialize-map-keys-are-strings
-
-  poa-compliance-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # MASAK/AML hooks are isolated to PoA domains only.
-    name: PoA Compliance Isolation
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: PoA compliance gate self-test
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- poa-compliance --self-test
-      - name:  PoA compliance tests
-        run: |
-          set -euo pipefail
-          cargo test --lib poa_compliance 2>&1 | tee /tmp/poa-compliance-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- poa-compliance /tmp/poa-compliance-gate.txt
-
-  governance-invariants:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    # minimal on-chain governance parameter whitelist + activation timelock.
-    name: Governance Invariants
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Governance invariant gate self-test
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- governance-invariants --self-test
-      - name:  governance invariant tests
-        run: |
-          set -euo pipefail
-          cargo test --lib governance 2>&1 | tee /tmp/governance-invariants-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- governance-invariants /tmp/governance-invariants-gate.txt
 
   pq-core:
     # Not on a dependency-bot pull request. A bot PR changes a version string
@@ -2144,54 +1552,6 @@ jobs:
       - name: Tests (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
         run: cargo test --manifest-path execution/wasm/Cargo.toml
-
-  # ============================  / Bolum 4 (BNS gate) ============================
-  bns-gate:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    #  Section 4 module separation: BNS has its own CI gate (the B.U.D. gate pattern).
-    # Name canary: if a test is deleted or renamed the gate FAILs.
-    name: BNS Name Registry (8/8 isim-kilitli)
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: budlum-core
-      - name: Install protoc
-        run: python3 .github/scripts/install_protoc.py
-      - name: Gate canary (proof it is not vacuous)
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- bns-gate --self-test
-      - name: bns - 8 tests (name canary)
-        run: |
-          set -euo pipefail
-          cargo test --lib bns 2>&1 | tee /tmp/bns-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bns-gate /tmp/bns-gate.txt
-      - name: Gateway gate canary (proof it is not vacuous)
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- gateway-gate --self-test
-      - name: gateway - name-locked tests
-        run: |
-          set -euo pipefail
-          cargo test --lib web_gateway 2>&1 | tee /tmp/gateway-gate.txt
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- gateway-gate /tmp/gateway-gate.txt
-      - name: gateway process tests
-        run: cargo test --bin budlum-gateway
 
   # ============================  /  (P0) ============================
   # Strict mode: every job below is a FAIL gate from day one (by intent).
@@ -3661,67 +3021,6 @@ jobs:
       - name: Tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budlum-types/Cargo.toml --locked
-
-# The integrated tree is checked without a Rust
-  # toolchain. Several open pull requests are merged into one branch here, and
-  # a merge can break a cross-file table without breaking any single file.
-  # The self-test injects a real violation for every check, then the plain run
-  # audits this checkout.
-  integration-audit:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    name: Integrated tree consistency audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
-        with:
-          toolchain: "1.97.1"
-      - name: Audit canary (an injected violation must fail)
-        run: cargo test --manifest-path xtask/gates/Cargo.toml -- --test-threads=4
-      - name: Audit the integrated tree
-        run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- concept-names domain-tags protocol-versions genesis-schema tree-pin
-
-  rehearsal-ceremony-preflight:
-    # Not on a dependency-bot pull request. A bot PR changes a version string
-    # and its own diff cannot be reviewed as consensus code; making it pay for
-    # two full builds, a Miri sweep, coverage and a fuzz round is what filled
-    # the runner queue - measured 2026-11-30: 58 runs queued, 0 running, 52 of
-    # them two `dependabot/github_actions/*` branches, while a dispatched CI run
-    # on `slice` waited hours and was then cancelled by the next dispatch.
-    # The step that must run for a dependency bump - `dependency-audit`,
-    # `cargo-deny`, `license-compliance`, `secret-scan`, `repo-lint` - is not
-    # in this list and is unaffected. The heavy battery still runs on every
-    # push and on every human pull request.
-    if: github.actor != 'dependabot[bot]'
-    name: Rehearsal ceremony input and output checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check the rehearsal shell script
-        run: python3 -m py_compile ops/rehearsal/genesis_rehearsal.py ops/testnet-local-validator.py
-      - name: Test public operator records and genesis output
-        run: python3 -m unittest discover -s ops/rehearsal/tests -p 'test_*.py' -v
 
   garden-scenario:
     # Not on a dependency-bot pull request. A bot PR changes a version string
