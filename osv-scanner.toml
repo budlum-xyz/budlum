@@ -59,31 +59,12 @@ reason = "paste unmaintained (a maintenance warning, not a vulnerability); a pro
 # RUSTSEC-2026-0163) were DELETED with the crates they described. The legacy Dilithium5
 # path (PQClean) is gone; ML-DSA comes from RustCrypto `ml-dsa` and `libcrux-ml-dsa`.
 
-# 2026-10-27: GHSA-qwgh-2vcv-g2f7 ("block_buffer: panic corrupts inline buffer
-# position", CVSS 6.3, fixed in block-buffer 0.12.1) was published against the
-# block-buffer 0.10.4 that is still in ten lockfiles through digest 0.10.7 ->
-# sha2 0.10. That line is pinned deliberately: `sha2_010` exists only for
-# bls12_381 0.9's RFC 9380 hash-to-curve API, and block-buffer 0.12 changed the
-# buffer API under digest 0.10, so the patched version is NOT selectable until
-# bls12_381 moves to digest 0.11 (tracked on the dependency roadmap; the
-# application's own hashing is sha2/sha3 0.11, which already resolves to
-# block-buffer 0.12.1 and is outside the affected range).
-#
-# Why it is unreachable here (VEX): the advisory needs a caller-supplied
-# `compress` callback to panic, the panic to be caught, and the same hasher to
-# keep being used afterwards. The only instantiation of the 0.10 line is
-# `ExpandMsgXmd<Sha256>` inside bls12_381's `hash_to_curve`, which passes
-# sha2's own infallible compression function, hashes fixed-size inputs, and has
-# no `catch_unwind` anywhere around it in the tree - so there is no panic to
-# catch and no corrupted cursor to read. Pinned to the package and version the
-# reasoning was written for, and dated so the waiver lapses on its own.
-[[PackageOverrides]]
-name = "block-buffer"
-version = "0.10.4"
-ecosystem = "crates.io"
-vulnerability.ignore = true
-effectiveUntil = 2027-01-31
-reason = "GHSA-qwgh-2vcv-g2f7 requires a panicking caller-supplied compress callback whose caught panic leaves the buffer cursor corrupted; the only 0.10 instantiation is ExpandMsgXmd<Sha256> in bls12_381's hash_to_curve, which uses sha2's infallible compression and never runs under catch_unwind. Not upgradable in place: the fix (block-buffer 0.12.1) is incompatible with digest 0.10, which is pinned for the bls12_381 0.9 API."
+# 2026-12-01: the block-buffer 0.10.4 override was DELETED. GHSA-qwgh-2vcv-g2f7
+# first listed every block_buffer before 0.12.1 and was narrowed on 2026-10-30 to
+# >= 0.11.0, < 0.12.1, so the 0.10 line that bls12_381 0.9 pins through digest
+# 0.10 is outside the affected range. The row silenced nothing from then on, and
+# `vulnerability.ignore` would also have hidden every later record filed
+# against that version.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0173"
