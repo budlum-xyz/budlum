@@ -83,6 +83,7 @@ class GardenActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         val link = intent?.data?.toString() ?: return
+        intent.data = null
         if (link.isNotBlank()) {
             model.receiveInviteLink(link)
         }

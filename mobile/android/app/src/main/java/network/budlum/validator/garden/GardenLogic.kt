@@ -39,13 +39,14 @@ object GardenLogic {
         if (text.any { it.code < 0x20 || it.code == 0x7F }) return null
         val lower = text.lowercase()
         val isBudlumLink = lower.startsWith("budlum://garden/") && text.length > "budlum://garden/".length
+        val isInviteLine = lower.startsWith("budlum-garden:1?") && text.length > "budlum-garden:1?".length
         val isSignedRecord =
             lower.startsWith("budlum-garden-invite:") && text.length > "budlum-garden-invite:".length
         val isHttpGardenQr =
             (lower.startsWith("http://") || lower.startsWith("https://")) &&
                 lower.contains("/g#") &&
                 text.substringAfter("/g#", "").isNotBlank()
-        return if (isBudlumLink || isSignedRecord || isHttpGardenQr) text else null
+        return if (isBudlumLink || isInviteLine || isSignedRecord || isHttpGardenQr) text else null
     }
 
     /**

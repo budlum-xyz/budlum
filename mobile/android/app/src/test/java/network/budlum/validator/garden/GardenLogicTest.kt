@@ -29,9 +29,14 @@ class GardenLogicTest {
             GardenLogic.extractClipboardInvite("https://budlum.xyz/g#payload"),
         )
         assertEquals(
+            "budlum-garden:1?chain=4741000000000007&genesis=aa",
+            GardenLogic.extractClipboardInvite("  budlum-garden:1?chain=4741000000000007&genesis=aa  "),
+        )
+        assertEquals(
             "budlum-garden-invite:v1:deadbeef",
             GardenLogic.extractClipboardInvite("budlum-garden-invite:v1:deadbeef"),
         )
+        assertNull(GardenLogic.extractClipboardInvite("budlum://garden/join#" + "a".repeat(2100)))
         // Privacy check: ordinary clipboard text and URLs must be ignored.
         assertNull(GardenLogic.extractClipboardInvite(null))
         assertNull(GardenLogic.extractClipboardInvite(""))

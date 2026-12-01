@@ -207,29 +207,42 @@ class GardenModel(
         val resolver = app.contentResolver
         val mime = resolver.getType(uri) ?: "application/octet-stream"
         val caption = fileName(uri)
-        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-        if (bytes == null) {
+        // Enforce the Garden object ceiling while streaming rather than after
+        // reading an arbitrarily large video/file into the JVM heap.
+        val ceiling = objectCeiling()
+        val hardCap = ceiling ?: (16 * 1024 * 1024)
+        val buffer = java.io.ByteArrayOutputStream()
+        var exceeded = false
+        var opened = false
+        resolver.openInputStream(uri)?.use { stream ->
+            opened = true
+            val chunk = ByteArray(8192)
+            while (true) {
+                val read = stream.read(chunk)
+                if (read <= 0) break
+                if (buffer.size() + read > hardCap) {
+                    exceeded = true
+                    break
+                }
+                buffer.write(chunk, 0, read)
+            }
+        }
+        if (!opened) {
             state = state.copy(message = app.getString(R.string.g_file_unreadable))
             return@background
         }
-        // The object size ceiling is a chain parameter published in status;
-        // read it dynamically and let the core enforce when no status is present.
-        //
-        // It is the ceiling this Garden was founded with, and a genesis
-        // cannot be amended, so a Garden started before the ceiling rose
-        // keeps the one it has. Saying whose rule it is spares someone
-        // looking for the setting that would change it.
-        val ceiling = objectCeiling()
-        if (ceiling != null && bytes.size > ceiling) {
+        if (exceeded) {
+            val reportedSize = (hardCap + 1).toLong()
             state = state.copy(
                 message = app.getString(
                     R.string.g_file_too_big,
-                    readableSize(bytes.size.toLong()),
-                    readableSize(ceiling.toLong()),
+                    readableSize(reportedSize),
+                    readableSize(hardCap.toLong()),
                 ),
             )
             return@background
         }
+        val bytes = buffer.toByteArray()
         phone.sendFile(bytes.toHex(), mime, caption)
         refreshChatLocked()
     }
@@ -497,8 +510,7 @@ class GardenModel(
 
     /** Handle an incoming invite deep-link and signal the navigator to open Join. */
     fun receiveInviteLink(link: String) {
-        val clean = link.trim()
-        if (clean.isEmpty()) return
+        val clean = GardenLogic.extractClipboardInvite(link) ?: return
         state = state.copy(pendingJoinLink = clean)
         preview(clean)
     }
