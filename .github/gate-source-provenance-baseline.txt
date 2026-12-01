@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: a92f4ffa3eefa66e899d570bb383bfa847c9bdbf66e786f84c321d348a33a3a3
+digest: afbb7ca92a108f1a6f62d255706414655cb545ac7a83110a269bf85a96f19ed4
 files: 207
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -92,7 +92,7 @@ src/gates/generated_content.rs	21d216296c681d1b87b873cd9d82f5c2eda9461336d7c01fd
 src/gates/genesis_schema.rs	ecda1fe3d980444fcbd909058bd339666391d7fd840e0545b24e154631fbe270
 src/gates/git_deps_audited.rs	dc85163556300c9a1f040796143b85540e7b4e4dd96094d80f0b247aa3918489
 src/gates/gov_slash_evidence_is_validator_only.rs	d93e4450d9ed7bddeb5426cecf111671995449315e19b76946e8eb7314cd0155
-src/gates/governance_invariants.rs	f1a143e02ce431a7d5dc565571de5f992ed467972f7c0e1e60a75f1fd63f53a2
+src/gates/governance_invariants.rs	7b9577216b452bc86f80342e52cc7a67172e6304f978f12d2eb7bcc1efad8895
 src/gates/guards_reachable.rs	4bca07eeaada7668e3ee47a4d7c61e98da39f52c6981389f7e93c5385b837606
 src/gates/handover_and_recovery.rs	d4cc8d779cea35ae37bbee39c368c3c8f82ba6a08cd598bb23ba8a42415438f5
 src/gates/hash_inputs_are_length_prefixed.rs	bd45713e0b0c52a131b704d4709d5a27c55c3536621f6ba9c7b00e308f34037a
