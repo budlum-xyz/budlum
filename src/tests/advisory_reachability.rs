@@ -27,14 +27,23 @@ mod tests {
     /// independently, and Dependabot reports each one separately, three
     /// advisories times three lockfiles is where the nine alerts came from.
     /// Fixing only the root would leave six of them open.
-    const LOCKFILES: [(&str, &str); 3] = [
+    const LOCKFILES: [(&str, &str); 4] = [
         ("Cargo.lock", include_str!("../../Cargo.lock")),
         (
             "budzero/Cargo.lock",
             include_str!("../../budzero/Cargo.lock"),
         ),
         ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
+        (
+            "mobile/garden-ffi/Cargo.lock",
+            include_str!("../../mobile/garden-ffi/Cargo.lock"),
+        ),
     ];
+
+    const WALLET_CORE_LOCK: (&str, &str) = (
+        "crates/wallet-core/Cargo.lock",
+        include_str!("../../crates/wallet-core/Cargo.lock"),
+    );
 
     /// Versions of `crate_name` recorded in one lockfile.
     fn locked_versions_in(lock: &str, crate_name: &str) -> Vec<String> {
@@ -140,13 +149,21 @@ mod tests {
     /// names no backend. This reads the build configuration instead.
     #[test]
     fn curve25519_avx512_backend_is_never_selected() {
-        let sources: [(&str, &str); 3] = [
+        let sources: [(&str, &str); 5] = [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
             (
                 "budzero/Cargo.toml",
                 include_str!("../../budzero/Cargo.toml"),
             ),
             ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
+            (
+                "mobile/garden-ffi/Cargo.toml",
+                include_str!("../../mobile/garden-ffi/Cargo.toml"),
+            ),
+            (
+                "crates/wallet-core/Cargo.toml",
+                include_str!("../../crates/wallet-core/Cargo.toml"),
+            ),
         ];
         for (name, text) in sources {
             for forbidden in [
@@ -174,7 +191,10 @@ mod tests {
         }
         // And the two versions the advisory names are the ones actually locked,
         // so this test keeps reading the right advisory if a floor moves.
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in LOCKFILES
+            .into_iter()
+            .chain(std::iter::once(WALLET_CORE_LOCK))
+        {
             for v in locked_versions_in(lock, "curve25519-dalek") {
                 assert!(
                     v.starts_with("4.1.3") || v.starts_with("5.1"),
@@ -256,6 +276,9 @@ mod tests {
             ("fuzz/Cargo.lock", "libp2p"),
             ("fuzz/Cargo.lock", "quinn-udp"),
             ("fuzz/Cargo.lock", "libp2p-gossipsub"),
+            ("mobile/garden-ffi/Cargo.lock", "libp2p"),
+            ("mobile/garden-ffi/Cargo.lock", "quinn-udp"),
+            ("mobile/garden-ffi/Cargo.lock", "libp2p-gossipsub"),
         ] {
             let lock = LOCKFILES
                 .iter()
@@ -294,6 +317,14 @@ mod tests {
                 include_str!("../../budzero/Cargo.toml"),
             ),
             ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
+            (
+                "mobile/garden-ffi/Cargo.toml",
+                include_str!("../../mobile/garden-ffi/Cargo.toml"),
+            ),
+            (
+                "crates/wallet-core/Cargo.toml",
+                include_str!("../../crates/wallet-core/Cargo.toml"),
+            ),
         ] {
             for line in manifest.lines() {
                 let code = line.split('#').next().unwrap_or("").trim();
@@ -738,5 +769,25 @@ mod tests {
                  exists for, or delete the waiver"
             );
         }
+    }
+
+    #[test]
+    fn mobile_garden_ffi_and_wallet_core_lockfiles_are_guarded() {
+        assert!(
+            LOCKFILES
+                .iter()
+                .any(|(name, _)| *name == "mobile/garden-ffi/Cargo.lock"),
+            "mobile/garden-ffi/Cargo.lock carries libp2p and curve25519-dalek and must stay in LOCKFILES"
+        );
+        let wallet_dalek = locked_versions_in(WALLET_CORE_LOCK.1, "curve25519-dalek");
+        assert!(
+            !wallet_dalek.is_empty()
+                && wallet_dalek.iter().all(|v| version_at_least(v, "5.1.0")),
+            "crates/wallet-core/Cargo.lock must lock curve25519-dalek >= 5.1.0, got {wallet_dalek:?}"
+        );
+        assert!(
+            !WALLET_CORE_LOCK.1.contains("source = \"git+"),
+            "crates/wallet-core/Cargo.lock must not carry git dependencies"
+        );
     }
 }

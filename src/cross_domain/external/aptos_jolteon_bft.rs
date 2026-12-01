@@ -860,6 +860,23 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        let policy = VerificationPolicy {
+            min_depth: TWO_CHAIN_DEPTH,
+            max_age: 0,
+            now: 0,
+            require_declared_match: false,
+            require_slashable: false,
+        };
+        self.verify_inner(evidence, &policy).ok()?;
+        let bundle = decode_jolteon_evidence(&evidence.payload).ok()?;
+        let b0 = &bundle.ordered_block;
+        if b0.height == 0 || b0.parent_hash == [0u8; 32] {
+            return None;
+        }
+        Some(b0.parent_hash)
+    }
 }
 
 #[cfg(test)]
@@ -1157,6 +1174,267 @@ mod tests {
                 Err(AdapterError::UnslashableBacking)
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
+        );
+    }
+
+    #[test]
+    fn attested_parent_verifies_ordered_block_parent_and_slashes_dishonest_jolteon_carrier() {
+        use crate::cross_domain::external::intake::{
+            AdapterSpec, IntakeState, RegistrationRequest,
+        };
+        use crate::cross_domain::external::prover::{ChallengeReward, DomainEconomics, ProverFee};
+        use crate::cross_domain::external::versioning::VersionPolicy;
+
+        let (signers, epoch_state, adapter, raw_h9000) = sample_adapter_with_round_skip_tc();
+
+        // 1. Direct adapter contract: verified bundle yields ordered_block.parent_hash (`[0x11; 32]`).
+        assert_eq!(adapter.attested_parent(&raw_h9000), Some([0x11; 32]));
+
+        // Malformed, wrong-network, or tampered-signature evidence must return `None`.
+        let mut wrong_net = raw_h9000.clone();
+        wrong_net.network = "aptos-foreign".into();
+        assert_eq!(adapter.attested_parent(&wrong_net), None);
+
+        let mut corrupted_sig = raw_h9000.clone();
+        let last_idx = corrupted_sig.payload.len() - 1;
+        corrupted_sig.payload[last_idx] ^= 0x55;
+        assert_eq!(adapter.attested_parent(&corrupted_sig), None);
+
+        // Genesis (`height == 0`) or zero `parent_hash` has no predecessor and must return `None`.
+        let (_, genesis_ev) = {
+            let network = "aptos-mainnet";
+            let adapter_id = AdapterId::from_name(APTOS_JOLTEON_ADAPTER_NAME);
+            let mut b0 = JolteonBlock {
+                epoch: 4,
+                round: 1,
+                parent_round: 0,
+                height: 0,
+                timestamp_usecs: 1_770_000_000_000_000,
+                parent_hash: [0x11; 32],
+                state_root: [0x22; 32],
+                tx_accumulator_root: [0x33; 32],
+                event_root: [0x44; 32],
+                next_epoch_state_digest: None,
+                block_hash: [0u8; 32],
+            };
+            b0.block_hash = b0.compute_hash(network);
+            let mut b1 = JolteonBlock {
+                epoch: 4,
+                round: 2,
+                parent_round: 1,
+                height: 1,
+                timestamp_usecs: 1_770_000_000_500_000,
+                parent_hash: b0.block_hash,
+                state_root: [0x55; 32],
+                tx_accumulator_root: [0x66; 32],
+                event_root: [0x77; 32],
+                next_epoch_state_digest: None,
+                block_hash: [0u8; 32],
+            };
+            b1.block_hash = b1.compute_hash(network);
+            let d0 = jolteon_vote_sign_bytes(network, 4, 1, &b0.block_hash, &b0.state_root);
+            let d1 = jolteon_vote_sign_bytes(network, 4, 2, &b1.block_hash, &b1.state_root);
+            let bundle = JolteonTwoChainEvidence {
+                ordered_block: b0.clone(),
+                ordered_qc: JolteonQuorumCert {
+                    epoch: 4,
+                    round: 1,
+                    block_hash: b0.block_hash,
+                    certified_state_root: b0.state_root,
+                    signatures: sign_digest(&signers, &d0),
+                },
+                commit_block: b1.clone(),
+                commit_qc: JolteonQuorumCert {
+                    epoch: 4,
+                    round: 2,
+                    block_hash: b1.block_hash,
+                    certified_state_root: b1.state_root,
+                    signatures: sign_digest(&signers, &d1),
+                },
+                round_skip_tc: None,
+            };
+            (
+                b0.block_hash,
+                RawConsensusEvidence {
+                    adapter: adapter_id,
+                    network: network.to_string(),
+                    declared_height: 0,
+                    declared_root: b0.state_root,
+                    evidence_version: EVIDENCE_VERSION,
+                    payload: encode_jolteon_evidence(&bundle).expect("encode genesis"),
+                    submitter: Address::from([0xAA; 32]),
+                },
+            )
+        };
+        assert_eq!(adapter.attested_parent(&genesis_ev), None);
+
+        // 2. End-to-end `IntakeState::adjudicate_ancestry`:
+        //    Dishonest carrier commits forked block `b0_fork` at height 9000;
+        //    challenger presents canonical Jolteon 2-chain finality at height 9001
+        //    whose verified `ordered_block.parent_hash` points to `b0_honest != b0_fork`.
+        let network = "aptos-mainnet";
+        let adapter_id = AdapterId::from_name(APTOS_JOLTEON_ADAPTER_NAME);
+        let build_signed_evidence = |height: u64,
+                                     round_base: u64,
+                                     parent_hash: Hash32,
+                                     state_byte: u8,
+                                     submitter: Address| {
+            let mut b0 = JolteonBlock {
+                epoch: 4,
+                round: round_base,
+                parent_round: round_base - 1,
+                height,
+                timestamp_usecs: 1_770_000_000_000_000 + height * 1_000,
+                parent_hash,
+                state_root: [state_byte; 32],
+                tx_accumulator_root: [state_byte.wrapping_add(1); 32],
+                event_root: [state_byte.wrapping_add(2); 32],
+                next_epoch_state_digest: None,
+                block_hash: [0u8; 32],
+            };
+            b0.block_hash = b0.compute_hash(network);
+            let mut b1 = JolteonBlock {
+                epoch: 4,
+                round: round_base + 1,
+                parent_round: round_base,
+                height: height + 1,
+                timestamp_usecs: 1_770_000_000_500_000 + height * 1_000,
+                parent_hash: b0.block_hash,
+                state_root: [state_byte.wrapping_add(3); 32],
+                tx_accumulator_root: [state_byte.wrapping_add(4); 32],
+                event_root: [state_byte.wrapping_add(5); 32],
+                next_epoch_state_digest: None,
+                block_hash: [0u8; 32],
+            };
+            b1.block_hash = b1.compute_hash(network);
+            let d0 =
+                jolteon_vote_sign_bytes(network, 4, round_base, &b0.block_hash, &b0.state_root);
+            let d1 =
+                jolteon_vote_sign_bytes(network, 4, round_base + 1, &b1.block_hash, &b1.state_root);
+            let bundle = JolteonTwoChainEvidence {
+                ordered_block: b0.clone(),
+                ordered_qc: JolteonQuorumCert {
+                    epoch: 4,
+                    round: round_base,
+                    block_hash: b0.block_hash,
+                    certified_state_root: b0.state_root,
+                    signatures: sign_digest(&signers, &d0),
+                },
+                commit_block: b1.clone(),
+                commit_qc: JolteonQuorumCert {
+                    epoch: 4,
+                    round: round_base + 1,
+                    block_hash: b1.block_hash,
+                    certified_state_root: b1.state_root,
+                    signatures: sign_digest(&signers, &d1),
+                },
+                round_skip_tc: None,
+            };
+            let raw = RawConsensusEvidence {
+                adapter: adapter_id,
+                network: network.to_string(),
+                declared_height: b0.height,
+                declared_root: b0.state_root,
+                evidence_version: EVIDENCE_VERSION,
+                payload: encode_jolteon_evidence(&bundle).expect("encode"),
+                submitter,
+            };
+            (b0.block_hash, raw)
+        };
+
+        let registrant = Address::from([0xA1; 32]);
+        let dishonest_carrier = Address::from([0xB2; 32]);
+        let challenger = Address::from([0xC3; 32]);
+
+        let (honest_h9000_hash, honest_h9000_ev) =
+            build_signed_evidence(9_000, 20, [0x10; 32], 0x20, registrant);
+        let (_fork_h9000_hash, fork_h9000_ev) =
+            build_signed_evidence(9_000, 20, [0x10; 32], 0x99, dishonest_carrier);
+        let (_next_h9001_hash, canonical_h9001_ev) =
+            build_signed_evidence(9_001, 22, honest_h9000_hash, 0x30, challenger);
+
+        let policy = VerificationPolicy {
+            min_depth: TWO_CHAIN_DEPTH,
+            max_age: 0,
+            now: 0,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        let economics = DomainEconomics {
+            routing_ceiling_atoms: 50_000,
+            fee: ProverFee {
+                base_atoms: 0,
+                value_bps: 0,
+            },
+            challenge: ChallengeReward {
+                bps_of_slash: 5_000,
+                floor_atoms: 1_000,
+            },
+            unbonding_heights: 10,
+        };
+
+        let mut intake = IntakeState::new();
+        let domain_key = intake
+            .register_domain(
+                RegistrationRequest {
+                    spec: AdapterSpec::AptosJolteonBft {
+                        network: network.to_string(),
+                        pinned: Some(epoch_state.clone()),
+                    },
+                    policy: policy.clone(),
+                    economics,
+                    versions: VersionPolicy::single(adapter_id, EVIDENCE_VERSION, 100),
+                    bond_atoms: 10_000,
+                    poster: registrant,
+                    golden: raw_h9000.clone(),
+                },
+                None,
+            )
+            .expect("register AptosJolteonBft domain");
+        intake
+            .bond_prover(&domain_key, dishonest_carrier, 20_000)
+            .expect("post carrier bond");
+
+        // Dishonest carrier records forked block at height 9000.
+        intake
+            .submit_evidence(&fork_h9000_ev, None)
+            .expect("forked h=9000 accepted before successor arrives");
+
+        // Honest successor at height 9001 commits `parent_hash = honest_h9000_hash != fork_h9000_hash`.
+        let outcome = intake
+            .adjudicate_ancestry(&canonical_h9001_ev, challenger, None)
+            .expect("conflicting Jolteon successor must slash dishonest carrier");
+        assert_eq!(outcome.slashed_prover, dishonest_carrier);
+        assert_eq!(outcome.slashed_atoms, 20_000);
+        assert_eq!(outcome.challenger_reward_atoms, 10_000);
+
+        // Control: an honest predecessor followed by its true child must NOT slash.
+        let mut honest_intake = IntakeState::new();
+        honest_intake
+            .register_domain(
+                RegistrationRequest {
+                    spec: AdapterSpec::AptosJolteonBft {
+                        network: network.to_string(),
+                        pinned: Some(epoch_state),
+                    },
+                    policy,
+                    economics,
+                    versions: VersionPolicy::single(adapter_id, EVIDENCE_VERSION, 100),
+                    bond_atoms: 10_000,
+                    poster: registrant,
+                    golden: raw_h9000,
+                },
+                None,
+            )
+            .expect("register control domain");
+        honest_intake
+            .submit_evidence(&honest_h9000_ev, None)
+            .expect("honest h=9000 accepted");
+        assert!(
+            honest_intake
+                .adjudicate_ancestry(&canonical_h9001_ev, challenger, None)
+                .is_err(),
+            "consistent Jolteon parent->child ancestry must be refused as non-contradictory"
         );
     }
 }
