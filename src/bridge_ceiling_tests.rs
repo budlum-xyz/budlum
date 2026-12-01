@@ -797,3 +797,95 @@ fn a_ceiling_cannot_stamp_a_bond_the_escrow_does_not_hold() {
     assert_eq!(installed.ceiling_atoms, 36_000);
     let _ = ProverBond::is_sufficient;
 }
+
+// ---------------------------------------------------------------------------
+// 14. The retarget digest must be a function of the WHOLE ceiling. If a knob
+//     that moves the price is outside the digest, two different ceilings share
+//     a digest and a vote pinned to one lands on the other - which is the exact
+//     thing `expected_previous` exists to prevent.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ceiling_digest_covers_every_priced_field() {
+    let mut state = state_with(&[bonded_pos_domain(88)]);
+    let operator = state
+        .settlement
+        .domains
+        .get(88)
+        .and_then(|d| d.operator)
+        .expect("operator");
+    state.add_balance(&operator, 100_000);
+    state.lock_external_bond(&operator, 40_000).expect("bond");
+
+    let base = policy_from_record(&state, 88);
+    let digest_of = |policy: &DomainCeilingPolicy, st: &AccountState| {
+        let mut probe = st.bridge_state.economic_guard.clone();
+        probe
+            .configure_domain(88, policy.clone(), Some(test_bond(operator, 40_000)))
+            .expect("probe install");
+        probe.ceiling_digest(88).expect("digest")
+    };
+    let base_digest = digest_of(&base, &state);
+
+    // Every field a caller can move. Each one must change the digest: if any of
+    // these does not, a vote bound to `base_digest` would also match the mutated
+    // ceiling and land on it.
+    let mutations: Vec<(&str, DomainCeilingPolicy)> = vec![
+        ("backing", {
+            let mut p = base.clone();
+            p.backing = SecurityBacking::Work {
+                difficulty_bits: 96,
+            };
+            p
+        }),
+        ("shared_consumer_count", {
+            let mut p = base.clone();
+            p.shared_consumer_count = 7;
+            p
+        }),
+        ("stake_haircut_bps", {
+            let mut p = base.clone();
+            p.stake_haircut_bps = 1_234;
+            p
+        }),
+        ("bond_haircut_bps", {
+            let mut p = base.clone();
+            p.bond_haircut_bps = 1_234;
+            p
+        }),
+        ("finder_reward_bps", {
+            let mut p = base.clone();
+            p.finder_reward_bps = 1_111;
+            p
+        }),
+        ("work_window_cap_atoms", {
+            let mut p = base.clone();
+            p.work_window_cap_atoms = 42;
+            p
+        }),
+        ("zk_window_cap_atoms", {
+            let mut p = base.clone();
+            p.zk_window_cap_atoms = 42;
+            p
+        }),
+        ("window_blocks", {
+            let mut p = base.clone();
+            p.window_blocks = 42;
+            p
+        }),
+    ];
+
+    for (field, mutated) in mutations {
+        let got = digest_of(&mutated, &state);
+        assert_ne!(
+            got, base_digest,
+            "changing `{field}` left the ceiling digest unchanged: a vote pinned to \
+             the old digest would land on the new ceiling"
+        );
+    }
+
+    // And determinism: the same policy over the same record yields the same
+    // digest every time, otherwise the anti-retarget check is a lottery.
+    assert_eq!(digest_of(&base, &state), base_digest);
+    assert_eq!(digest_of(&base, &state), base_digest);
+}
