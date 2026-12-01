@@ -1478,6 +1478,32 @@ pub fn apply_configure_bridge_ceiling(
     // `install_governance_ceiling` refuses - which is the point.
     let bond = recorded_prover_bond_for_domain(state, domain_id);
 
+    // The bond a vote installs must ALREADY be escrowed, and the escrow must
+    // be the one this record names. `install_governance_ceiling` writes the
+    // bond into the guard record; the money behind a `ProverBond` lives in
+    // `external_bond_escrow` (state-rooted), and `configure_domain_economic_guard`
+    // is the door that moves balance into it. A governance install that skipped
+    // that step would record a bond nobody has locked: the guard would slash
+    // against an escrow it never took, and `release_external_bond` would later
+    // find nothing to release. Checked here, before the guard is touched, so a
+    // vote can only ever re-stamp a bond that is really there.
+    if let Some(bond) = &bond {
+        let locked = state
+            .external_bond_escrow
+            .get(&bond.prover)
+            .copied()
+            .unwrap_or(0);
+        let recorded = u64::try_from(bond.bond_atoms).map_err(|_| {
+            format!("domain {domain_id}: the recorded bond exceeds the u64 escrow representation")
+        })?;
+        if locked != recorded {
+            return Err(format!(
+                "domain {domain_id}: the record names a bond of {recorded} atoms for {} but the                  escrow holds {locked}; a governance ceiling prices collateral that is escrowed,                  and this vote would price collateral that is not",
+                bond.prover
+            ));
+        }
+    }
+
     let mut guard = state.bridge_state.economic_guard.clone();
     let digest = guard
         .install_governance_ceiling(domain_id, candidate, bond, expected_previous)

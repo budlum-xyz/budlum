@@ -726,3 +726,74 @@ fn recorded_backing_for_domain_record() -> SecurityBacking {
         slashable: false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// 12. A ceiling may only re-stamp a bond that is REALLY escrowed. The guard
+//     record and `external_bond_escrow` are two ledgers; `install` writes the
+//     first, and if it did so without the second already holding the money the
+//     chain would price - and later try to slash - collateral nobody locked.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_ceiling_cannot_stamp_a_bond_the_escrow_does_not_hold() {
+    use crate::cross_domain::external::prover::ProverBond;
+
+    let mut state = state_with(&[bonded_pos_domain(88)]);
+    let operator = state
+        .settlement
+        .domains
+        .get(88)
+        .and_then(|d| d.operator)
+        .expect("operator");
+
+    // The two ledgers disagree on purpose: the guard already carries a
+    // `ProverBond` (as a direct `configure_domain` would leave it) while the
+    // escrow holds nothing. This is the state a ceiling must refuse to price.
+    let mut policy = policy_from_record(&state, 88);
+    policy.bond_haircut_bps = 9_000;
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(88, policy.clone(), Some(test_bond(operator, 40_000)))
+        .expect("the guard record is written directly");
+    assert!(
+        state.external_bond_escrow.is_empty(),
+        "nothing was ever escrowed"
+    );
+
+    // `recorded_prover_bond_for_domain` reads the ESCROW, so it sees nothing and
+    // the install fails on the zero ceiling - both refusals are correct, but the
+    // stronger one is what this test pins: the guard's unbacked bond is not used.
+    assert!(recorded_prover_bond_for_domain(&state, 88).is_none());
+    apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+        .expect_err("a bond the escrow does not hold cannot price a ceiling");
+
+    // Now escrow a DIFFERENT amount than the guard record names (20_000 vs
+    // 40_000). The record and the money disagree, so the ceiling must refuse
+    // rather than pick one of the two numbers.
+    state.add_balance(&operator, 100_000);
+    state
+        .lock_external_bond(&operator, 20_000)
+        .expect("escrow 20_000");
+    let err = apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+        .expect_err("a bond whose size the escrow does not match must be refused");
+    assert!(err.contains("escrow"), "{err}");
+
+    // Align the two ledgers: the escrow now holds exactly what the record names,
+    // so the install lands and the ceiling is priced from the escrowed amount.
+    state
+        .lock_external_bond(&operator, 20_000)
+        .expect("escrow 40_000 total");
+    assert_eq!(state.external_bond_escrow.get(&operator), Some(&40_000));
+    let digest = apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+        .expect("aligned ledgers install");
+    let installed = state
+        .bridge_state
+        .economic_guard
+        .installed_ceiling(88)
+        .expect("installed");
+    assert_eq!(installed.digest, digest);
+    // 40_000 at a 9_000 bps haircut is 36_000, and never more than the escrow.
+    assert_eq!(installed.ceiling_atoms, 36_000);
+    let _ = ProverBond::is_sufficient;
+}
