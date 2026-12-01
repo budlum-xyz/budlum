@@ -130,6 +130,37 @@ fn is_plain_peer(address: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | ':' | '-' | '_'))
 }
 
+/// A `quic-v1` invite line is exactly a numeric host, a UDP port from
+/// `MIN_DIAL_PORT` up, `quic-v1` and a peer id, in that order.
+fn check_quic_shape(peer: &str, parsed: &libp2p::Multiaddr) -> Result<(), String> {
+    use libp2p::multiaddr::Protocol;
+    let mut parts = parsed.iter();
+    if !matches!(parts.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))) {
+        return Err(format!(
+            "invite peer {peer} is refused: a dialable numeric host comes first"
+        ));
+    }
+    match parts.next() {
+        Some(Protocol::Udp(port)) if port >= MIN_DIAL_PORT => {}
+        _ => {
+            return Err(format!(
+                "invite peer {peer} must name a UDP port from {MIN_DIAL_PORT} up before quic-v1"
+            ));
+        }
+    }
+    if !matches!(parts.next(), Some(Protocol::QuicV1)) {
+        return Err(format!(
+            "invite peer {peer} must follow its UDP port with quic-v1"
+        ));
+    }
+    if !matches!(parts.next(), Some(Protocol::P2p(_))) || parts.next().is_some() {
+        return Err(format!(
+            "invite peer {peer} carries more than a host, a UDP port, quic-v1 and a peer id"
+        ));
+    }
+    Ok(())
+}
+
 impl GardenInvite {
     /// Build the invite of `genesis` from the invite token and peer list.
     pub fn new(genesis: &GardenGenesis, token: Hash32, peers: Vec<String>) -> Result<Self, String> {
@@ -194,33 +225,7 @@ impl GardenInvite {
                 let parsed: libp2p::Multiaddr = whole
                     .parse()
                     .map_err(|e| format!("invite peer {peer} is not a multiaddr: {e}"))?;
-                {
-                    use libp2p::multiaddr::Protocol;
-                    let mut parts = parsed.iter();
-                    if !matches!(parts.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))) {
-                        return Err(format!(
-                            "invite peer {peer} is refused: a dialable numeric host comes first"
-                        ));
-                    }
-                    match parts.next() {
-                        Some(Protocol::Udp(port)) if port >= MIN_DIAL_PORT => {}
-                        _ => {
-                            return Err(format!(
-                                "invite peer {peer} must name a UDP port from {MIN_DIAL_PORT} up before quic-v1"
-                            ));
-                        }
-                    }
-                    if !matches!(parts.next(), Some(Protocol::QuicV1)) {
-                        return Err(format!(
-                            "invite peer {peer} must follow its UDP port with quic-v1"
-                        ));
-                    }
-                    if !matches!(parts.next(), Some(Protocol::P2p(_))) || parts.next().is_some() {
-                        return Err(format!(
-                            "invite peer {peer} carries more than a host, a UDP port, quic-v1 and a peer id"
-                        ));
-                    }
-                }
+                check_quic_shape(peer, &parsed)?;
                 parsed
             } else {
                 dial_address(&format!("{reachable}/p2p/{peer_id}"))

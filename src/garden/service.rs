@@ -201,20 +201,14 @@ fn decode_secret(text: &str) -> Option<[u8; 32]> {
 /// never truncates an existing validator seat.
 fn write_private(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "seat path is a symbolic link",
         ));
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::symlink_metadata(&tmp)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "temporary seat path is a symbolic link",
