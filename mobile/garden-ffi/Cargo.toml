@@ -53,3 +53,6 @@ thiserror = "2"
 unsafe_op_in_unsafe_fn = "deny"
 trivial_casts = "deny"
 trivial_numeric_casts = "deny"
+
+[profile.test]
+opt-level = 1

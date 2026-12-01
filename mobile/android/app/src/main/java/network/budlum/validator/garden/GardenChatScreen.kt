@@ -702,7 +702,10 @@ internal val CHAT_CONTROL_RADIUS = 5.3.dp
 
 private const val REFRESH_MS = 3000L
 
-/** Decode verified image bytes handed back from the chain. */
+private const val MAX_DECODED_IMAGE_SIDE = 2048
+private const val MAX_DECLARED_IMAGE_SIDE = 32768
+
+/** Decode verified image bytes with bounds sampling so a compressed bomb cannot exhaust heap or canvas memory. */
 internal fun pictureFrom(hex: String): ImageBitmap? {
     if (hex.length < 2 || hex.length % 2 != 0) return null
     val bytes = ByteArray(hex.length / 2)
@@ -711,5 +714,19 @@ internal fun pictureFrom(hex: String): ImageBitmap? {
         val lo = hex[i * 2 + 1].digitToIntOrNull(16) ?: return null
         bytes[i] = ((hi shl 4) or lo).toByte()
     }
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val width = bounds.outWidth
+    val height = bounds.outHeight
+    if (width <= 0 || height <= 0 || width > MAX_DECLARED_IMAGE_SIDE || height > MAX_DECLARED_IMAGE_SIDE) {
+        return null
+    }
+    var sample = 1
+    while (width / sample > MAX_DECODED_IMAGE_SIDE || height / sample > MAX_DECODED_IMAGE_SIDE) {
+        sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.asImageBitmap()
+    }.getOrNull()
 }
