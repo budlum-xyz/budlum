@@ -5598,6 +5598,41 @@ impl Executor {
                         .set_base_cost(base_cost)
                         .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
                 }
+                crate::core::governance::GovernanceAction::ConfigureBridgeCeiling {
+                    domain_id,
+                    policy,
+                    expected_previous,
+                    justification_hash,
+                } => {
+                    // The ceiling is the number of atoms the chain will let
+                    // leave because a foreign domain promised finality. Two
+                    // properties make this a governance door rather than a
+                    // setter, and both fail closed:
+                    //
+                    // 1. The *pricing* backing is the chain's record, not the
+                    //    vote's claim. `apply_configure_bridge_ceiling` refuses
+                    //    a declared backing the record does not carry and then
+                    //    installs the record's value.
+                    // 2. The vote names the ceiling it replaces. A vote taken
+                    //    against one ceiling cannot activate onto its successor.
+                    //
+                    // On any refusal the previous ceiling and every window
+                    // counter under it stay exactly as they were, so a refused
+                    // vote cannot be used to reset a drain.
+                    let digest = crate::cross_domain::bridge_tx::apply_configure_bridge_ceiling(
+                        state,
+                        domain_id,
+                        &policy,
+                        expected_previous,
+                    )
+                    .map_err(|e| BudlumError::validation("bridge_ceiling_governance", e))?;
+                    tracing::info!(
+                        "Installed bridge ceiling: domain={} digest={} justification={}",
+                        domain_id,
+                        hex::encode(digest),
+                        hex::encode(justification_hash)
+                    );
+                }
                 crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
                 | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
                 | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }

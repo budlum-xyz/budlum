@@ -75,7 +75,8 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
-        | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
+        | ProposalType::BnsSetPrimarySellers { .. }
+        | ProposalType::ConfigureBridgeCeiling { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
         ProposalType::SlashValidator { .. }
@@ -739,6 +740,28 @@ impl GovernanceState {
                 // is the shape of a placeholder that would verify nothing.
                 anchor.validate()?;
             }
+            ProposalType::ConfigureBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+                ..
+            } => {
+                // Domain 0 is the reserved none-domain; a policy for it
+                // configures nothing and would be a vote spent on a slot no
+                // bridge flow can name.
+                if *domain_id == 0 {
+                    return Err("ConfigureBridgeCeiling domain_id 0 is reserved".into());
+                }
+                // A ceiling is a value trusted rather than proved - it decides
+                // what a wrong finality verdict may cost - so it carries the
+                // same mandatory justification a pinned anchor carries.
+                if justification_hash == &[0u8; 32] {
+                    return Err("ConfigureBridgeCeiling justification_hash must be non-zero".into());
+                }
+                // The policy's own bounds are checked here, not at activation:
+                // a vote must not spend itself on a shape that cannot apply.
+                crate::cross_domain::economic_guard::validate_policy_for_governance(policy)?;
+            }
             ProposalType::BnsSetPrimarySellers { sellers } => {
                 let mut reg = crate::bns::BnsRegistry::new();
                 reg.set_primary_sellers(sellers.iter().copied())?;
@@ -1060,6 +1083,48 @@ pub enum GovernanceAction {
     /// Replace the `.bud` renewal base cost. Only the price moves.
     BnsSetBaseCost {
         base_cost: u64,
+    },
+    /// Install or replace the bridge economic guard ceiling of `domain_id`.
+    ///
+    /// # Why this is a vote and not a parameter
+    ///
+    /// The ceiling is the number of atoms the chain is willing to let leave
+    /// because a foreign domain promised finality. `BridgeEconomicGuard` already
+    /// enforces it on every mint and unlock, and the guard is **strict** on
+    /// mainnet and public testnet: a domain with no policy is refused outright.
+    /// Nothing outside the guard's own unit tests ever wrote that policy, so on
+    /// a public network every external bridge flow was refused by the very
+    /// check meant to bound it. This variant is the missing writer.
+    ///
+    /// It is a governance action rather than an operator transaction for the
+    /// same reason a trust anchor is: the party the ceiling constrains is the
+    /// domain operator, and the party that pays when the ceiling is wrong is
+    /// every holder of the bridged asset.
+    ///
+    /// # The policy's `backing` field is an input, not a claim
+    ///
+    /// `DomainCeilingPolicy.backing` prices the ceiling, so a vote that *wrote*
+    /// it would let a proposal assert its own security level. The executor
+    /// therefore overwrites `backing` with the backing the chain itself
+    /// recorded - the accepted attestation's `SecurityBacking` for an external
+    /// domain, the registered consensus kind's for a native one - and refuses
+    /// the vote when the declared backing disagrees. The remaining fields
+    /// (haircuts, window length, consumer count) are risk-appetite knobs the
+    /// vote does own, because they narrow the derived ceiling rather than
+    /// manufacture it.
+    ///
+    /// `expected_previous` is the digest of the ceiling this vote replaces
+    /// (`None` for a slot that must be empty), the same anti-retargeting shape
+    /// as [`Self::PinExternalAnchor`]: a vote taken against one ceiling cannot
+    /// activate onto its successor.
+    ///
+    /// `justification_hash` names the published reason - the risk assessment,
+    /// the audit, the incident that set the number.
+    ConfigureBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        expected_previous: Option<[u8; 32]>,
+        justification_hash: [u8; 32],
     },
 }
 

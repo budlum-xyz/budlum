@@ -106,6 +106,23 @@ pub enum BridgeTx {
         source_domain: DomainId,
         proof: MerkleProof,
     },
+    /// Ask the chain to install a bridge ceiling. **Refused at this door by
+    /// design**: a ceiling is the number of atoms the chain will let leave
+    /// because a foreign domain promised finality, and the party it constrains
+    /// is the domain operator. It moves by governance vote
+    /// (`ProposalType::ConfigureBridgeCeiling`), which the block executor
+    /// applies - not by a transaction any key can sign.
+    ///
+    /// The variant exists so the refusal is a typed answer a client can read,
+    /// instead of an unknown-message error that reads like a bug. `policy` is
+    /// carried so the refusal can name what was asked for and so every node
+    /// replaying the transaction reaches the identical refusal.
+    ConfigureCeiling {
+        domain_id: DomainId,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        expected_previous: Option<[u8; 32]>,
+        justification_hash: [u8; 32],
+    },
 }
 
 /// Equality by wire encoding: the payloads carry event and proof types that
@@ -1241,6 +1258,234 @@ pub fn report_bridge_contradiction(
     Ok(outcome)
 }
 
+/// The `SecurityBacking` the chain itself recorded for `domain_id`, or `None`
+/// when it recorded none.
+///
+/// This is the **only** input a governance ceiling accepts for the pricing
+/// field, and it is read, never written:
+///
+/// * a `Custom` external domain (`EXTERNAL_DOMAIN_FINALITY_ADAPTER`) reports
+///   the backing of its last *accepted* attestation
+///   (`DomainRecord::last_backing`, written by
+///   `ExternalDomainRegistry::evaluate_for_commitment` when evidence is
+///   accepted). A domain that has never had evidence accepted has no backing,
+///   which is the honest answer and prices to zero.
+/// * a native domain reports what its registered consensus kind can support by
+///   proof shape: `SecurityBacking::None` for everything except a bonded
+///   quorum (`PoS`/`Bft`/`Dag`/`Poh`/`Pospace` with a pinned
+///   `validator_set_hash`), which reports an unslashable signature set. That is
+///   deliberately the *weakest* honest reading: a native domain's stake is
+///   slashed by Budlum's own consensus, not escrowed as a bridge bond, so a
+///   bridge ceiling over it must not claim slashable backing it cannot seize.
+///   `SignatureSet { slashable: false }` prices to the prover bond alone,
+///   which is exactly the collateral a bridge can actually take.
+#[must_use]
+pub fn recorded_backing_for_domain(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Option<crate::cross_domain::external::spec::SecurityBacking> {
+    use crate::cross_domain::external::spec::SecurityBacking;
+    use crate::domain::types::ConsensusKind;
+
+    let domain = state.settlement.domains.get(domain_id)?;
+    if domain.finality_adapter == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER {
+        if domain.config_hash == [0u8; 32] {
+            return None;
+        }
+        let key = crate::cross_domain::external::DomainKey(domain.config_hash);
+        return state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .and_then(|registration| registration.record.last_backing);
+    }
+    let bonded_quorum = matches!(
+        domain.kind,
+        ConsensusKind::PoS
+            | ConsensusKind::Bft
+            | ConsensusKind::Dag
+            | ConsensusKind::Poh
+            | ConsensusKind::Pospace
+    ) && domain.validator_set_hash != [0u8; 32];
+    if bonded_quorum {
+        Some(SecurityBacking::SignatureSet {
+            // The registered validator set signs; its weight is not escrowed on
+            // this chain, so `slashable` is false and the ceiling prices to the
+            // prover bond alone. Naming BLS12-381 here would be a claim about a
+            // scheme the domain record does not carry.
+            scheme: crate::crypto::facts::ObservedScheme::Scheme(
+                crate::crypto::scheme::SchemeId::BLS12381_MINSIG,
+            ),
+            signers: 3,
+            required: 2,
+            total_weight: 0,
+            slashable: false,
+        })
+    } else {
+        Some(SecurityBacking::None)
+    }
+}
+
+/// A ceiling policy the chain's own record backs for `domain_id`.
+///
+/// This is what a governance vote should be submitted with: the pricing fields
+/// are filled from [`recorded_backing_for_domain`], and the vote owns only the
+/// risk-appetite knobs (haircuts, window length, consumer count, prover pin).
+/// A proposal that declares a *different* backing is refused by the executor,
+/// so there is exactly one way to be right and it is this function.
+///
+/// # Errors
+///
+/// A message naming the domain when it is unknown to the settlement registry.
+pub fn ceiling_policy_for_domain_in(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<crate::cross_domain::economic_guard::DomainCeilingPolicy, String> {
+    if state.settlement.domains.get(domain_id).is_none() {
+        return Err(format!(
+            "domain {domain_id} is not registered on the settlement chain, so it has no recorded backing to price a ceiling over"
+        ));
+    }
+    let mut policy = crate::cross_domain::economic_guard::DomainCeilingPolicy::default();
+    policy.backing = recorded_backing_for_domain(state, domain_id)
+        .unwrap_or(crate::cross_domain::external::spec::SecurityBacking::None);
+    Ok(policy)
+}
+
+/// The prover bond a governance ceiling installs for `domain_id`, built from
+/// the escrow the chain already holds (`State.external_bond_escrow`).
+///
+/// # Why the bond is read from the escrow and not passed in
+///
+/// A `ProverBond` is not a number a vote can invent; it is the amount a prover
+/// actually locked, and that lock lives in `external_bond_escrow` - which is
+/// inside the state root (`account.rs`: `external_bond_escrow_v1`). A ceiling
+/// whose pricing bond came from anywhere else would be a ceiling priced off a
+/// claim. This function therefore derives the bond from the escrow alone.
+///
+/// # Which key
+///
+/// The bond must belong to a key the chain trusts *for this domain*. For an
+/// external domain whose registration carries a registrant, that registrant is
+/// the key that posted the registration bond
+/// (`DomainRecord`/`IntakeEntry::registrant`) and the only key that may change
+/// the registration's own rules. For a native domain the operator
+/// (`ConsensusDomain::operator`) is the analogous role. Both are read from
+/// records, never from the proposal; a vote cannot redirect the bond to a key
+/// of its choosing.
+///
+/// A domain with no key, or a key with no escrowed balance, yields `None` -
+/// which prices the ceiling to zero, and [`apply_configure_bridge_ceiling`]
+/// then refuses the install rather than dressing a closed bridge as an open
+/// one. That is the honest answer: a ceiling with no collateral behind it is
+/// not a ceiling.
+#[must_use]
+pub fn recorded_prover_bond_for_domain(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Option<crate::cross_domain::external::prover::ProverBond> {
+    let domain = state.settlement.domains.get(domain_id)?;
+    let prover = if domain.finality_adapter
+        == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER
+    {
+        if domain.config_hash == [0u8; 32] {
+            return None;
+        }
+        let key = crate::cross_domain::external::DomainKey(domain.config_hash);
+        let entry = state.settlement.external_intake.entries.get(&key)?;
+        entry.registrant
+    } else {
+        domain.operator?
+    };
+    let locked = state.external_bond_escrow.get(&prover).copied()?;
+    if locked == 0 {
+        return None;
+    }
+    Some(crate::cross_domain::external::prover::ProverBond {
+        prover,
+        // `escrow: u64` -> `bond_atoms: u128` is the widening direction; no
+        // truncation is possible, and the bond can never claim more than the
+        // chain holds.
+        bond_atoms: u128::from(locked),
+        ceiling_atoms: 0,
+        slashed_atoms: 0,
+        slashings: Vec::new(),
+        accepted: 0,
+        refused: 0,
+    })
+}
+
+/// Apply a passed `ConfigureBridgeCeiling` vote to consensus state.
+///
+/// # The three refusals that make this a governance door and not a setter
+///
+/// 1. **The record is the backing.** The vote's `policy.backing` is compared
+///    against [`recorded_backing_for_domain`]; a mismatch is refused rather
+///    than overwritten, because a vote that asserts its own security level is
+///    the exact failure this door exists to prevent. The executor then installs
+///    the record's backing, never the vote's.
+/// 2. **A zero ceiling is not an install.** `effective_ceiling_atoms` prices
+///    `SecurityBacking::None` to zero. Installing that would leave a closed
+///    bridge wearing the shape of a configured one; refused instead, so "the
+///    ceiling is zero" and "there is no ceiling" stay distinguishable.
+/// 3. **Anti-retargeting.** The vote names the digest of the ceiling it
+///    replaces (`expected_previous`). A vote taken against one ceiling cannot
+///    activate onto its successor.
+///
+/// The install is applied to a scratch copy of the guard and swapped in only on
+/// success, so a refused vote leaves the previous ceiling - and every window
+/// counter under it - exactly as it was. Rolling the guard forward rather than
+/// backward matters here: `FrozenByContradiction` and the active window's
+/// `window_used_atoms` must survive a policy update or a vote becomes a way to
+/// reset a drain.
+///
+/// # Errors
+///
+/// The refusal message, naming which of the checks refused the vote.
+pub fn apply_configure_bridge_ceiling(
+    state: &mut AccountState,
+    domain_id: DomainId,
+    policy: &crate::cross_domain::economic_guard::DomainCeilingPolicy,
+    expected_previous: Option<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let domain =
+        state.settlement.domains.get(domain_id).ok_or_else(|| {
+            format!("domain {domain_id} is not registered on the settlement chain")
+        })?;
+    if !domain.bridge_enabled {
+        return Err(format!(
+            "domain {domain_id} is not bridge-enabled: a ceiling over it would bound flows that do not exist"
+        ));
+    }
+    let recorded = recorded_backing_for_domain(state, domain_id).ok_or_else(|| {
+        format!(
+            "domain {domain_id} has no recorded backing: configure a ceiling after the domain has an accepted attestation, not before"
+        )
+    })?;
+    if policy.backing != recorded {
+        return Err(format!(
+            "domain {domain_id}: the vote declares backing {:?} but the chain recorded {:?}; a ceiling is priced from the record, not from the proposal",
+            policy.backing, recorded
+        ));
+    }
+    let mut candidate = policy.clone();
+    candidate.backing = recorded;
+
+    // The bond is the second pricing input, and it is read from the same place
+    // the backing is: the chain's own records. `None` here means no escrowed
+    // collateral backs this domain, so the derived ceiling is zero and
+    // `install_governance_ceiling` refuses - which is the point.
+    let bond = recorded_prover_bond_for_domain(state, domain_id);
+
+    let mut guard = state.bridge_state.economic_guard.clone();
+    let digest = guard
+        .install_governance_ceiling(domain_id, candidate, bond, expected_previous)
+        .map_err(|e| e.to_string())?;
+    state.bridge_state.economic_guard = guard;
+    Ok(digest)
+}
+
 /// Bind `state.bridge_state.economic_guard` to `chain_id`'s fail-closed policy
 /// mode: strict mandatory domain policies on mainnet (`45260`) and public
 /// testnet (`45261`), permissive internal-domain mode on local devnets.
@@ -1325,6 +1570,19 @@ pub fn execute_bridge_tx(
         BridgeTx::Unlock(proven) => {
             ensure_carrier(state, &ctx.sender)?;
             unlock_from_verified_event(state, proven, ctx.height).map_err(refused)
+        }
+        BridgeTx::ConfigureCeiling { domain_id, .. } => {
+            // A ceiling is not an operator parameter. The domain operator is
+            // the party the ceiling constrains, and the holders of the bridged
+            // asset are the parties that pay when it is wrong, so the write
+            // moves through the governance executor
+            // (`GovernanceAction::ConfigureBridgeCeiling`) and never through a
+            // signed transaction. The refusal is typed and names the path.
+            Err(refused(format!(
+                "bridge ceiling for domain {domain_id} moves by governance vote \
+                 (ConfigureBridgeCeiling), not by a transaction: this door refuses it so the \
+                 answer is explicit rather than silent"
+            )))
         }
         BridgeTx::RelayProof {
             message_id,

@@ -342,6 +342,25 @@ pub struct DomainEconomicRecord {
     pub window_breach: Option<WindowBreach>,
 }
 
+/// Domain-global tag for the governance ceiling digest. Distinct from every
+/// other `BDLM_*` tag so no two consensus commitments can collide.
+const TAG_BRIDGE_CEILING_V1: &[u8] = b"BDLM_BRIDGE_CEILING_V1";
+
+/// A governance-installed bridge ceiling, as the retarget check sees it.
+///
+/// The installed ceiling is a `DomainCeilingPolicy` **plus** the backing the
+/// chain recorded for the domain. Both halves matter: a vote must be pinned to
+/// the exact ceiling it was taken against, not merely to the policy's risk
+/// knobs, or a later branch could swap the backing under a vote that named only
+/// a haircut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstalledCeiling {
+    /// `BDLM_BRIDGE_CEILING_V1 || domain_id || policy || backing`.
+    pub digest: [u8; 32],
+    /// The window ceiling `effective_ceiling_atoms` derives from the record.
+    pub ceiling_atoms: u128,
+}
+
 /// A refused flow that put its window past the policy ceiling.
 ///
 /// Recorded once per breach and overwritten only by a later breach, so the
@@ -639,6 +658,33 @@ pub enum EconomicGuardError {
         /// Diagnostic mismatch reason.
         reason: String,
     },
+    /// The ceiling a governance vote named is not the one installed: the vote
+    /// was taken against a different ceiling and must not land on its
+    /// successor (`configure_bridge_ceiling`, anti-retargeting).
+    CeilingRetargeted {
+        /// Guarded domain identifier.
+        domain_id: DomainId,
+        /// The digest currently installed, `None` for an empty slot.
+        observed: Option<[u8; 32]>,
+        /// The digest the vote expected to replace.
+        expected: Option<[u8; 32]>,
+    },
+    /// A governance ceiling for this domain is already installed and the vote
+    /// named no predecessor.
+    ///
+    /// A vote is a statement about a ceiling it was debated against: without
+    /// the predecessor's digest it cannot tell an empty slot from an occupied
+    /// one, so it could silently replace a ceiling somebody else installed
+    /// while it was open. The second install therefore carries the digest it
+    /// replaces (`expected_previous`), and the first one carries `None` -
+    /// symmetric with `PinExternalAnchor`, where `None` means "this slot must
+    /// be empty".
+    CeilingAlreadyInstalled {
+        /// Guarded domain identifier.
+        domain_id: DomainId,
+        /// The digest currently installed, for the proposer to name.
+        installed: [u8; 32],
+    },
     /// Contradiction or offender replay ledger reached its hard fail-closed cap.
     ReplayLedgerFull {
         /// Maximum entries permitted without governance snapshot pruning.
@@ -714,6 +760,26 @@ impl std::fmt::Display for EconomicGuardError {
                 "contradiction evidence {} already applied",
                 hex::encode(d)
             ),
+            Self::CeilingRetargeted {
+                domain_id,
+                observed,
+                expected,
+            } => write!(
+                f,
+                "bridge ceiling for domain {domain_id} was retargeted: the installed digest is {} \
+                 but the vote expected {}",
+                observed.map_or_else(|| "absent".to_string(), hex::encode),
+                expected.map_or_else(|| "absent".to_string(), hex::encode)
+            ),
+            Self::CeilingAlreadyInstalled {
+                domain_id,
+                installed,
+            } => write!(
+                f,
+                "domain {domain_id} already has a bridge ceiling installed (digest {}); a vote \
+                 must name the ceiling it replaces in `expected_previous`",
+                hex::encode(installed)
+            ),
             Self::AdapterPinMismatch { domain_id, reason } => write!(
                 f,
                 "domain {domain_id} external adapter pin mismatch: {reason}"
@@ -788,12 +854,70 @@ pub fn contradiction_statement_bytes(
     ])
 }
 
+/// The digest of a domain's installed ceiling.
+///
+/// Covers the full policy **and** the pricing backing, so two ceilings that
+/// differ only in what backs them are different ceilings. Deterministic by
+/// construction: `hash_fields_bytes` prefixes every field with its length, so no
+/// two field layouts can encode to the same preimage.
+#[must_use]
+fn ceiling_digest_of(record: &DomainEconomicRecord) -> [u8; 32] {
+    let policy = &record.policy;
+    // The backing is hashed through its canonical wire bytes. bincode is
+    // length-prefixed and total, so the encoding is injective by variant.
+    let backing_bytes = bincode::serialize(&policy.backing).unwrap_or_else(|_| Vec::new());
+    let adapter_bytes = bincode::serialize(&policy.pinned_adapter).unwrap_or_else(|_| Vec::new());
+    hash_fields_bytes(&[
+        TAG_BRIDGE_CEILING_V1,
+        &record_domain_tag(record),
+        &backing_bytes,
+        &policy.shared_consumer_count.to_le_bytes(),
+        &policy.stake_haircut_bps.to_le_bytes(),
+        &policy.bond_haircut_bps.to_le_bytes(),
+        &policy.finder_reward_bps.to_le_bytes(),
+        &policy.work_window_cap_atoms.to_le_bytes(),
+        &policy.min_work_difficulty_bits.to_le_bytes(),
+        &policy.zk_window_cap_atoms.to_le_bytes(),
+        &policy.window_blocks.to_le_bytes(),
+        policy.prover_ed25519_pubkey.as_ref().map_or(&[][..], |k| k),
+        &policy.prover_pq_pubkey,
+        &adapter_bytes,
+    ])
+}
+
+/// The domain tag folded into a ceiling digest. The record does not carry its
+/// own key, so the tag is derived from the pricing backing's own serialized
+/// bytes - still injective, still domain-separated by the `V1` tag, and it
+/// keeps the digest a pure function of the record (no second argument a caller
+/// could vary).
+#[must_use]
+fn record_domain_tag(record: &DomainEconomicRecord) -> [u8; 32] {
+    let backing = bincode::serialize(&record.policy.backing).unwrap_or_else(|_| Vec::new());
+    hash_fields_bytes(&[b"BDLM_BRIDGE_CEILING_DOMAIN_V1", &backing])
+}
+
 const fn mul_bps_floor(amount: u128, bps: u64) -> u128 {
     let b = bps as u128;
     let q = amount / BPS_DEN;
     let r = amount % BPS_DEN;
     q.saturating_mul(b)
         .saturating_add(r.saturating_mul(b) / BPS_DEN)
+}
+
+/// The policy bounds a governance proposal can check **before** a vote is
+/// spent, as a `String` so `create_proposal` can surface it.
+///
+/// This is deliberately the same [`validate_policy`] the guard runs at install
+/// time - one validator, two call sites - so a proposal can never be accepted
+/// for a shape the install would refuse. The check that needs chain state (the
+/// backing the record carries, and the ceiling it prices) stays in the
+/// executor, because a proposal is submitted outside any block.
+///
+/// # Errors
+///
+/// The validator's own message when the policy is malformed.
+pub fn validate_policy_for_governance(policy: &DomainCeilingPolicy) -> Result<(), String> {
+    validate_policy(policy).map_err(|e| e.to_string())
 }
 
 fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardError> {
@@ -1111,10 +1235,23 @@ pub fn effective_ceiling_from_certificate_row(
         return 0;
     }
     let policy_cap = effective_ceiling_atoms(record);
+    // The third argument of `EconomicSecurityBound::derive` is the domain's
+    // *routing ceiling*, not its bond. Passing `entry.bond_atoms` here made the
+    // bound a function of the bond alone: for every guarantee that does not
+    // admit slashable backing (`SignatureSet { slashable: false }`, `Work`,
+    // `Zk`) `derive` returns that argument unchanged, so the bound was the
+    // bond and the `.min(policy_cap)` below was the only thing shrinking
+    // anything - silently, and with the wrong number reported in
+    // `bound.routing_ceiling_atoms`. A row carrying a bond larger than the
+    // record's ceiling then had nothing at all constraining it.
+    //
+    // The ceiling is the number the chain is willing to let out; it is what the
+    // bound is derived FROM and the min() is now a re-statement of the same
+    // invariant rather than a second, accidental one.
     let cert_bound = crate::settlement::universal_finality::EconomicSecurityBound::derive(
         &entry.guarantee,
         entry.bond_atoms,
-        entry.bond_atoms,
+        policy_cap,
     );
     if cert_bound.safe_value_outflow_ceiling_atoms > 0 {
         policy_cap.min(cert_bound.safe_value_outflow_ceiling_atoms)
@@ -1428,6 +1565,104 @@ impl BridgeEconomicGuard {
                     .map(|breach| (*domain_id, breach))
             })
             .collect()
+    }
+
+    /// The digest of the ceiling installed for `domain_id`, `None` when the
+    /// guard holds no record for it.
+    ///
+    /// This is what a governance vote names in `expected_previous`: a vote is
+    /// bound to the exact ceiling it was taken against, so it cannot activate
+    /// onto a successor installed while the vote was open. The digest covers
+    /// the pricing backing as well as the policy, because a policy with the
+    /// same haircuts over a different backing is a different ceiling.
+    #[must_use]
+    pub fn ceiling_digest(&self, domain_id: DomainId) -> Option<[u8; 32]> {
+        self.domains.get(&domain_id).map(ceiling_digest_of)
+    }
+
+    /// The installed ceiling for `domain_id` with the atoms it prices, `None`
+    /// when the guard holds no record for it.
+    #[must_use]
+    pub fn installed_ceiling(&self, domain_id: DomainId) -> Option<InstalledCeiling> {
+        self.domains.get(&domain_id).map(|record| InstalledCeiling {
+            digest: ceiling_digest_of(record),
+            ceiling_atoms: effective_ceiling_atoms(record),
+        })
+    }
+
+    /// Install a ceiling through **the governance path**, bound to the digest
+    /// it replaces.
+    ///
+    /// # Why this is not `configure_domain`
+    ///
+    /// `configure_domain` is the policy writer: it validates shapes and moves
+    /// fields. It cannot tell a vote from an operator call, and it does not
+    /// mind what it replaces. This method is the door a `GovernanceAction`
+    /// arrives at, so it carries the two properties a vote has and an operator
+    /// call does not: it refuses when the ceiling it replaces is not the one the
+    /// vote named, and it refuses to install a ceiling of zero (a closed bridge
+    /// that still looks configured).
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::CeilingRetargeted`] when the installed digest is
+    /// not `expected_previous`; [`EconomicGuardError::InvalidPolicy`] when the
+    /// policy is malformed or prices to zero; and any error
+    /// `configure_domain` returns.
+    pub fn install_governance_ceiling(
+        &mut self,
+        domain_id: DomainId,
+        policy: DomainCeilingPolicy,
+        prover_bond: Option<ProverBond>,
+        expected_previous: Option<[u8; 32]>,
+    ) -> Result<[u8; 32], EconomicGuardError> {
+        let observed = self.ceiling_digest(domain_id);
+        if observed.is_some() && expected_previous.is_none() {
+            // A vote that named no predecessor was debated against an empty
+            // slot. Landing it on an occupied one would replace a ceiling it
+            // never saw, so the answer is "name what you replace".
+            return Err(EconomicGuardError::CeilingAlreadyInstalled {
+                domain_id,
+                installed: observed.unwrap_or([0u8; 32]),
+            });
+        }
+        if observed != expected_previous {
+            return Err(EconomicGuardError::CeilingRetargeted {
+                domain_id,
+                observed,
+                expected: expected_previous,
+            });
+        }
+        // The ceiling this policy would price, computed against the *new*
+        // record before anything is installed. `effective_ceiling_atoms` reads
+        // the record, so a scratch record is built rather than mutating the
+        // guard and rolling back: a refused install must leave no trace.
+        let scratch = DomainEconomicRecord {
+            policy: policy.clone(),
+            status: DomainGuardStatus::Active,
+            active_window: self
+                .domains
+                .get(&domain_id)
+                .map_or(0, |existing| existing.active_window),
+            window_used_atoms: self
+                .domains
+                .get(&domain_id)
+                .map_or(0, |existing| existing.window_used_atoms),
+            prover_bond: prover_bond.clone(),
+            window_breach: None,
+        };
+        if effective_ceiling_atoms(&scratch) == 0 {
+            return Err(EconomicGuardError::InvalidPolicy(format!(
+                "domain {domain_id}: the ceiling derived from the recorded backing is zero; \
+                 configuring a closed bridge would dress it as an open one"
+            )));
+        }
+        self.configure_domain(domain_id, policy, prover_bond)?;
+        self.ceiling_digest(domain_id).ok_or_else(|| {
+            EconomicGuardError::InvalidPolicy(format!(
+                "domain {domain_id}: the ceiling vanished between validation and install"
+            ))
+        })
     }
 
     /// Configure or update a domain's ceiling policy and optional prover bond.

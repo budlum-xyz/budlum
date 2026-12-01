@@ -4669,6 +4669,17 @@ impl AccountState {
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
             }
+            ProposalType::ConfigureBridgeCeiling { domain_id, .. } => {
+                // Applied by the executor's `GovernanceAction::ConfigureBridgeCeiling`
+                // arm, inside block execution, where the ceiling's pricing
+                // backing is read from the chain's own record. A second writer
+                // here would install the same vote twice on two paths, and the
+                // cheaper path would be the one minus the backing check.
+                tracing::warn!(
+                    "ConfigureBridgeCeiling for domain {domain_id} reached execute_proposal; \
+                     the ceiling is installed by the GovernanceAction path"
+                );
+            }
         }
     }
 

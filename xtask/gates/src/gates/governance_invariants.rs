@@ -15,6 +15,13 @@ pub(crate) const TESTS: &[&str] = &[
     "governance_records_vote_weight_snapshot",
     "governance_stake_transfer_cannot_double_count_vote_weight",
     "governance_parameter_update_waits_for_activation_epoch",
+    // The bridge ceiling is the number of atoms the chain will let leave
+    // because a foreign domain promised finality. The gate requires the one
+    // test that proves the vote cannot write that promise itself: the backing
+    // is priced from the chain's record, and a proposal that declares its own
+    // is refused. Named here so a regression that deletes the test fails the
+    // Governance Invariants job rather than passing quietly.
+    "governance_bridge_ceiling_installs_only_the_recorded_backing",
 ];
 
 pub fn run(_root: &Path, log: &Path) -> Result<String, String> {

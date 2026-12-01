@@ -18,6 +18,12 @@ pub mod ai;
 pub mod ai_inference;
 pub mod bat3;
 pub mod bns;
+/// The governance door that opens the bridge ceiling guard, and the proof that
+/// the ceiling it installs is priced from the chain's record rather than from
+/// the proposal. Its own module so the tests compile as part of the library
+/// test binary the `governance-invariants` gate reads.
+#[cfg(test)]
+mod bridge_ceiling_tests;
 pub mod budlumxyz;
 pub mod chain;
 pub mod cli;
