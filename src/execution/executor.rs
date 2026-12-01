@@ -1155,6 +1155,31 @@ impl Executor {
                 sender_acc.nonce = Self::checked_next_nonce(sender_acc.nonce)?;
             }
             TransactionType::ContractCall
+                if crate::execution::coordinator::is_uel_tx_payload(&tx.data) =>
+            {
+                let uel_tx = crate::execution::coordinator::UelTx::decode(&tx.data)
+                    .map_err(|e| BudlumError::validation("uel_tx_decode_failed", e))?;
+                if uel_tx.sender != tx.from {
+                    return Err(BudlumError::validation(
+                        "uel_sender_mismatch",
+                        "UEL envelope sender does not match transaction sender",
+                    ));
+                }
+                let mut coordinator = crate::execution::coordinator::ExecutionCoordinator::new();
+                let ctx = budlum_uel_abi::BlockContext {
+                    chain_id: tx.chain_id,
+                    height: state.current_block_height,
+                    timestamp_secs: state.current_block_unix_secs,
+                    base_fee_per_bgu_attos: state.execution_state.base_fee_per_bgu_attos,
+                    randomness_seed: state.current_block_entropy,
+                };
+                state
+                    .execute_uel_block(&mut coordinator, ctx, tx.from, &[uel_tx])
+                    .map_err(|e| {
+                        BudlumError::validation("uel_block_execution_failed", format!("{e:?}"))
+                    })?;
+            }
+            TransactionType::ContractCall
                 if crate::execution::coordinator::stateful_contract::is_stateful_contract_payload(
                     &tx.data,
                 ) =>

@@ -195,6 +195,7 @@ pub struct Blockchain {
     /// `enable_aggregator` is called on a chain with the layer on. Node
     /// local, never part of the state.
     agg_node: Option<crate::aggregation::node::AggNode>,
+    shadow_auditor: crate::aggregation::shadow::ShadowAuditor,
     /// Votes that reached this node before it had a round - or a prevote
     /// quorum - to put them in. A peer votes the moment it holds the
     /// checkpoint, which can be earlier than this node's own aggregator
@@ -1346,6 +1347,10 @@ impl Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
+            shadow_auditor: crate::aggregation::shadow::ShadowAuditor::new(
+                crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+                resolved_genesis_config.aggregation_or_default(),
+            ),
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
             anchor_emission: AnchorEmission::default(),
@@ -5333,6 +5338,11 @@ impl Blockchain {
     /// they were committed: their frames are done and the claimed
     /// transactions they spent leave the store.
     fn aggregation_after_commit(&mut self, from: usize) {
+        if self.aggregation_params().mode == crate::aggregation::params::AggMode::Shadow {
+            for block in self.chain.iter().skip(from) {
+                let _ = self.shadow_auditor.audit_block(block);
+            }
+        }
         let Some(node) = self.agg_node.as_mut() else {
             return;
         };
@@ -6153,10 +6163,9 @@ impl Blockchain {
                                 domain,
                             );
                     }
-                    let agg_params = crate::aggregation::params::AggParams::default();
                     let backend = crate::aggregation::stark::StarkBackend::new(
                         next_state.scheme_registry.clone(),
-                        crate::aggregation::frame::FrameLimits::from(&agg_params),
+                        crate::aggregation::frame::FrameLimits::from(aggregation),
                         crate::aggregation::stark::STARK_PARAMETER_SET,
                     );
                     let snapshot = next_state.clone();
@@ -11127,6 +11136,7 @@ impl Clone for Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
+            shadow_auditor: self.shadow_auditor.clone(),
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: self.metrics.clone(),
             anchor_emission: self.anchor_emission.clone(),
