@@ -119,7 +119,9 @@ pub enum BridgeTx {
     /// replaying the transaction reaches the identical refusal.
     ConfigureCeiling {
         domain_id: DomainId,
-        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        /// Boxed like the proven events: the policy is far larger than every
+        /// other variant's payload.
+        policy: Box<crate::cross_domain::economic_guard::DomainCeilingPolicy>,
         expected_previous: Option<[u8; 32]>,
         justification_hash: [u8; 32],
     },
@@ -1352,10 +1354,11 @@ pub fn ceiling_policy_for_domain_in(
             "domain {domain_id} is not registered on the settlement chain, so it has no recorded backing to price a ceiling over"
         ));
     }
-    let mut policy = crate::cross_domain::economic_guard::DomainCeilingPolicy::default();
-    policy.backing = recorded_backing_for_domain(state, domain_id)
-        .unwrap_or(crate::cross_domain::external::spec::SecurityBacking::None);
-    Ok(policy)
+    Ok(crate::cross_domain::economic_guard::DomainCeilingPolicy {
+        backing: recorded_backing_for_domain(state, domain_id)
+            .unwrap_or(crate::cross_domain::external::spec::SecurityBacking::None),
+        ..crate::cross_domain::economic_guard::DomainCeilingPolicy::default()
+    })
 }
 
 /// The prover bond a governance ceiling installs for `domain_id`, built from

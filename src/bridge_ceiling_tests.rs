@@ -122,10 +122,11 @@ fn test_bond(
 /// A `DomainCeilingPolicy` a prover bond can price: everything else at the
 /// defaults, the backing filled from the record.
 fn policy_from_record(state: &AccountState, domain_id: DomainId) -> DomainCeilingPolicy {
-    let mut policy = DomainCeilingPolicy::default();
-    policy.backing = recorded_backing_for_domain(state, domain_id)
-        .expect("the domain must have a recorded backing for this test");
-    policy
+    DomainCeilingPolicy {
+        backing: recorded_backing_for_domain(state, domain_id)
+            .expect("the domain must have a recorded backing for this test"),
+        ..DomainCeilingPolicy::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,8 +173,10 @@ fn configure_bridge_ceiling_proposal_requires_reason_and_known_domain() {
 
     // The policy's own bounds are checked at submission, not at activation: a
     // vote must not spend itself on a shape the install would refuse anyway.
-    let mut bad = DomainCeilingPolicy::default();
-    bad.window_blocks = 0;
+    let bad = DomainCeilingPolicy {
+        window_blocks: 0,
+        ..DomainCeilingPolicy::default()
+    };
     let err = gov
         .create_proposal(
             addr(0x22),
@@ -253,12 +256,14 @@ fn ceiling_declared_backing_is_refused_when_the_record_says_otherwise() {
     // No accepted attestation -> the chain recorded *nothing*. A vote that
     // declares a ZK backing and a ZK cap is claiming a security level nobody
     // observed. Installing it would price the bridge off a proposal.
-    let mut declared = DomainCeilingPolicy::default();
-    declared.backing = SecurityBacking::Zk {
-        system: crate::cross_domain::external::spec::ProofSystem::BudlumZkVm,
-        public_inputs_digest: [0x01; 32],
+    let declared = DomainCeilingPolicy {
+        backing: SecurityBacking::Zk {
+            system: crate::cross_domain::external::spec::ProofSystem::BudlumZkVm,
+            public_inputs_digest: [0x01; 32],
+        },
+        zk_window_cap_atoms: 1_000_000_000,
+        ..DomainCeilingPolicy::default()
     };
-    declared.zk_window_cap_atoms = 1_000_000_000;
 
     let err = apply_configure_bridge_ceiling(&mut state, 77, &declared, None)
         .expect_err("a declared backing the record does not carry must be refused");
@@ -355,7 +360,7 @@ fn ceiling_is_not_settable_by_the_operator_through_the_bridge_tx_door() {
 
     let tx = BridgeTx::ConfigureCeiling {
         domain_id: 88,
-        policy: policy_from_record(&state, 88),
+        policy: Box::new(policy_from_record(&state, 88)),
         expected_previous: None,
         justification_hash: [0xD3; 32],
     };
@@ -392,11 +397,13 @@ fn governance_bridge_ceiling_installs_only_the_recorded_backing() {
     // A declared backing that is not the record's must be refused by the
     // executor, not warned about and overwritten quietly: a vote that asserts
     // its own security level is the failure this door exists to prevent.
-    let mut declared = DomainCeilingPolicy::default();
-    declared.backing = SecurityBacking::Work {
-        difficulty_bits: 128,
+    let declared = DomainCeilingPolicy {
+        backing: SecurityBacking::Work {
+            difficulty_bits: 128,
+        },
+        work_window_cap_atoms: u128::MAX,
+        ..DomainCeilingPolicy::default()
     };
-    declared.work_window_cap_atoms = u128::MAX;
     let err = apply_configure_bridge_ceiling(&mut state, 88, &declared, None)
         .expect_err("declared work backing over a PoS record must be refused");
     assert!(err.contains("backing"), "{err}");
