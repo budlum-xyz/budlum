@@ -352,6 +352,20 @@ pub enum ProposalType {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Install or replace the bridge economic guard ceiling of `domain_id`.
+    ///
+    /// The vote carries the same four fields as
+    /// [`GovernanceAction::ConfigureBridgeCeiling`], which is what a passed
+    /// proposal turns into; the reasons this is a vote and not a setter, why the
+    /// policy's `backing` is checked against the chain's record instead of being
+    /// taken from the proposal, and what `expected_previous` binds are written
+    /// there.
+    ConfigureBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        expected_previous: Option<[u8; 32]>,
+        justification_hash: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -993,6 +1007,17 @@ impl GovernanceState {
                         base_cost: *base_cost,
                     })
                 }
+                ProposalType::ConfigureBridgeCeiling {
+                    domain_id,
+                    policy,
+                    expected_previous,
+                    justification_hash,
+                } => Some(GovernanceAction::ConfigureBridgeCeiling {
+                    domain_id: *domain_id,
+                    policy: policy.clone(),
+                    expected_previous: *expected_previous,
+                    justification_hash: *justification_hash,
+                }),
                 // Applied (and marked Executed) by the account state at the
                 // epoch boundary, see the doc comment.
                 ProposalType::ChangeBaseFee(_)

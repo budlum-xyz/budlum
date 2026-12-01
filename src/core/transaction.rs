@@ -4409,6 +4409,25 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_u32(out, *source_domain);
             encode_merkle_proof(proof, out);
         }
+        BridgeTx::ConfigureCeiling {
+            domain_id,
+            policy,
+            expected_previous,
+            justification_hash,
+        } => {
+            put_u8(out, 6);
+            put_u32(out, *domain_id);
+            // The policy carries a backing and a pinned adapter: the bincode
+            // encoding of the whole struct is the signed payload, the same
+            // convention as AppBinding. The door refuses this variant, so
+            // nothing here reaches state; the signature only has to bind what
+            // was asked for.
+            let bytes = bincode::serialize(policy)
+                .unwrap_or_else(|_| b"budlum/bridge_ceiling/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+            put_option_fixed32(out, *expected_previous);
+            put_fixed(out, justification_hash);
+        }
     }
 }
 

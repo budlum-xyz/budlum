@@ -38,9 +38,7 @@ use crate::cross_domain::bridge_tx::{
     apply_configure_bridge_ceiling, recorded_backing_for_domain, recorded_prover_bond_for_domain,
     BridgeTx, BridgeTxContext, BridgeTxError,
 };
-use crate::cross_domain::economic_guard::{
-    effective_ceiling_atoms, DomainCeilingPolicy, EconomicGuardError,
-};
+use crate::cross_domain::economic_guard::{effective_ceiling_atoms, DomainCeilingPolicy};
 use crate::cross_domain::external::spec::SecurityBacking;
 use crate::domain::plugin::default_domain;
 use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainId, DomainStatus, RootScheme};
@@ -74,6 +72,8 @@ fn external_domain(id: DomainId, chain_id: u64) -> ConsensusDomain {
         last_committed_hash: [0u8; 32],
         pow_parameters: None,
         zk_program_allowlist: Vec::new(),
+        plugin_code_hash: None,
+        genesis_state_root: [0x01; 32],
     }
 }
 
@@ -461,8 +461,6 @@ fn installed_ceiling_reports_digest_and_atoms() {
 
 #[test]
 fn ceiling_is_priced_from_the_escrowed_bond_not_from_the_proposal() {
-    use crate::cross_domain::external::prover::ProverBond;
-
     let mut state = state_with(&[bonded_pos_domain(88)]);
     let operator = state
         .settlement
