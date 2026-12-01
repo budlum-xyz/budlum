@@ -1492,19 +1492,28 @@ pub fn apply_configure_bridge_ceiling(
     // against an escrow it never took, and `release_external_bond` would later
     // find nothing to release. Checked here, before the guard is touched, so a
     // vote can only ever re-stamp a bond that is really there.
-    if let Some(bond) = &bond {
+    //
+    // The comparison is between the bond the guard ALREADY records for the
+    // domain and the escrow behind it. `bond` above is derived from the escrow,
+    // so comparing it with the escrow could never differ.
+    if let Some(existing) = state
+        .bridge_state
+        .economic_guard
+        .record(domain_id)
+        .and_then(|record| record.prover_bond.as_ref())
+    {
         let locked = state
             .external_bond_escrow
-            .get(&bond.prover)
+            .get(&existing.prover)
             .copied()
             .unwrap_or(0);
-        let recorded = u64::try_from(bond.bond_atoms).map_err(|_| {
+        let recorded = u64::try_from(existing.bond_atoms).map_err(|_| {
             format!("domain {domain_id}: the recorded bond exceeds the u64 escrow representation")
         })?;
         if locked != recorded {
             return Err(format!(
                 "domain {domain_id}: the record names a bond of {recorded} atoms for {} but the                  escrow holds {locked}; a governance ceiling prices collateral that is escrowed,                  and this vote would price collateral that is not",
-                bond.prover
+                existing.prover
             ));
         }
     }
