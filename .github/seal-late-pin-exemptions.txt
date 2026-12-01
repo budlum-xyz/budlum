@@ -18,3 +18,4 @@ e0f622ba0899c4f0afe577feba86c8f35c5a8cc4aa74fba2213b141bedd3519e xtask/gates/pin
 6b32600094d850fcf994ecd58d8a315c20f59002a66f019d470d9c9669c28133 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured two commits after the rustfmt pass changed the gate sources
 6cb6322e7fbcc5e6c18f18fd8d0623dc38a30b2e13aa557f0bdb4e5b0331bdf7 xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the OSV scanner config gained the schnorrkel curve record
 43d415215334e93bfbd67cd9bb59a4850f991738d19428a9340c7769db1a1c08 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured one commit after the budzero re-pin moved the pins file
+7bb2b423d0bab8bc200f3882f063a4aa57cb31fce0f90fbbcad392bf3aa281ee .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured one commit after combining the consensus-family and garden-acceptance gate changes
