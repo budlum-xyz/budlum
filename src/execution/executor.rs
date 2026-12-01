@@ -1169,9 +1169,7 @@ impl Executor {
                 let ctx = budlum_uel_abi::BlockContext {
                     chain_id: tx.chain_id,
                     height: state.current_block_height,
-                    timestamp_secs: state.current_block_unix_secs,
-                    base_fee_per_bgu_attos: state.execution_state.base_fee_per_bgu_attos,
-                    randomness_seed: state.current_block_entropy,
+                    timestamp_ms: state.current_block_unix_secs.saturating_mul(1_000),
                 };
                 state
                     .execute_uel_block(&mut coordinator, ctx, tx.from, &[uel_tx])

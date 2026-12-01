@@ -1310,6 +1310,11 @@ impl Blockchain {
         // disagree about a gate that decides writes inside blocks.
         state.execution_domain = consensus.domain_kind();
 
+        let shadow_auditor = crate::aggregation::shadow::ShadowAuditor::new(
+            crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            aggregation,
+        );
+
         let mut bc = Self {
             chain: chain_vec,
             consensus,
@@ -1347,10 +1352,7 @@ impl Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
-            shadow_auditor: crate::aggregation::shadow::ShadowAuditor::new(
-                crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                resolved_genesis_config.aggregation_or_default(),
-            ),
+            shadow_auditor,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
             anchor_emission: AnchorEmission::default(),

@@ -2088,6 +2088,22 @@ mod all_selection_tests {
                 if all.contains(g) {
                     return false;
                 }
+                let loop_invokes_gate = workflow_text.split("for g in").skip(1).any(|loop_text| {
+                    let Some((members, body)) = loop_text.split_once("; do") else {
+                        return false;
+                    };
+                    let lists_gate = members
+                        .split_whitespace()
+                        .any(|member| member.trim_end_matches('\\') == *g);
+                    let invokes_variable = body
+                        .lines()
+                        .take_while(|line| line.trim() != "done")
+                        .any(|line| line.contains("-- \"$g\""));
+                    lists_gate && invokes_variable
+                });
+                if loop_invokes_gate {
+                    return false;
+                }
                 // A workflow step calls a gate as `-- <name>`; require the
                 // name to end there, so `bns-names` does not satisfy a step
                 // that only mentions `bns-names-are-safe-in-an-address-bar`.
@@ -2114,6 +2130,14 @@ mod all_selection_tests {
             "run: cargo run --release -- gates -- named-by-a-step --self-test",
         );
         assert_eq!(found, vec!["abandoned"]);
+        let looped = orphans(
+            &["listed", "not-listed"],
+            &[],
+            "for g in \\\n  listed \\\n  ; do cargo run -- \"$g\"; done",
+        );
+        assert_eq!(looped, vec!["not-listed"]);
+        let uninvoked = orphans(&["listed"], &[], "for g in listed; do echo \"$g\"; done");
+        assert_eq!(uninvoked, vec!["listed"]);
         // A prefix of a longer gate name does not count as a step.
         let prefix = orphans(
             &["bns-names"],
