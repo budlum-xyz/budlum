@@ -86,7 +86,9 @@ fun PeopleScreen(model: GardenModel) {
             skin = skin,
         )
         Rule(skin = skin, color = skin.rule)
-        if (state.iAmHost) {
+        // Every admitted validator may invite (section 5.1); only a phone
+        // still waiting for host approval has no seat to invite from yet.
+        if (state.seated && !state.waitingForHost) {
             CodeRow(model)
             Rule(skin = skin, color = skin.rule)
         }
@@ -159,7 +161,7 @@ private fun ProfileRow(me: Person?, validators: Int, skin: Skin) {
     }
 }
 
-/** Host invite desk: copyable 6-digit code, live timer, QR sheet and link share. */
+/** Validator invite desk: copyable 6-digit code, live timer, QR sheet and link share. */
 @Composable
 private fun CodeRow(model: GardenModel) {
     val state = model.state
