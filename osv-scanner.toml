@@ -59,27 +59,6 @@ reason = "paste unmaintained (a maintenance warning, not a vulnerability); a pro
 # RUSTSEC-2026-0163) were DELETED with the crates they described. The legacy Dilithium5
 # path (PQClean) is gone; ML-DSA comes from RustCrypto `ml-dsa` and `libcrux-ml-dsa`.
 
-# 2026-08-18: CI red roots (repository-wide transitive findings).
-# 2026-08-28: lru via rqrr (transitive). rqrr 0.9 -> 0.10.1 moved lru to 0.16.4,
-# which clears RUSTSEC-2026-0002 (fixed 0.16.3). RUSTSEC-2026-0253 is fixed only
-# in 0.18.2 and rqrr 0.10.1 requires `lru ^0.16`, so the fix is not selectable
-# until rqrr releases against lru 0.18 (upgrade is tracked; this is not a
-# substitute for it).
-# Scoped to the one package and version the reasoning was written for: the
-# waiver lapses on its own when lru moves (a new version is a new
-# reachability question) and when the date passes (the rqrr upgrade that
-# selects lru 0.18 is due before then). A second lru user in any lockfile is
-# a different instantiation, so it is not covered either: the name+version
-# match is per package entry, and the root lock is the only one carrying lru
-# (checked 2026-09-05 across all ten scanned lockfiles).
-[[PackageOverrides]]
-name = "lru"
-version = "0.18.4"
-ecosystem = "crates.io"
-vulnerability.ignore = true
-effectiveUntil = 2026-12-01
-reason = "RUSTSEC-2026-0253 is PATCHED in lru >= 0.18.2 (lru-rs#238: the node is detached before the key is dropped), so the locked 0.18.4 is upstream of the affected range and carries no finding to silence; this entry is kept version-pinned so the reachability record follows the dependency instead of disappearing with the rqrr 0.10.1 -> 0.11.0 bump. If the advisory's affected range were reinterpreted down, the same VEX argument still holds: the only lru instantiation in the tree is rqrr 0.11.0's LruCache<u8, ColoredRegion> (prepare.rs), whose key type has no Drop implementation and cannot panic during pop(). RUSTSEC-2026-0002 does not apply (fixed in 0.16.3)."
-
 # 2026-10-27: GHSA-qwgh-2vcv-g2f7 ("block_buffer: panic corrupts inline buffer
 # position", CVSS 6.3, fixed in block-buffer 0.12.1) was published against the
 # block-buffer 0.10.4 that is still in ten lockfiles through digest 0.10.7 ->

@@ -13,6 +13,10 @@
 //! to yamux 0.14.0 and hickory 0.26.1, so vulnerabilities are **fixed** rather
 //! than argued away.
 //!
+//! RUSTSEC-2026-0253 (lru `pop()` use-after-free) went the same way. It was
+//! waived while rqrr required a vulnerable lru; rqrr 0.11 selects lru 0.18.4,
+//! past the 0.18.2 fix, so the waiver was retired instead of renewed.
+//!
 //! These tests now guard the fix instead of the excuse. They fail if the graph
 //! slides back to a vulnerable version, and they fail if the scanner ignore
 //! lists grow the old entries back.
@@ -326,7 +330,7 @@ mod tests {
         }
     }
 
-    /// The three advisories must not reappear in any scanner's ignore list.
+    /// The patched advisories must not reappear in any scanner's ignore list.
     ///
     /// This is the canary for the whole change: they are patched, so ignoring
     /// them would silence a vulnerability that is already fixed, and would
@@ -380,142 +384,56 @@ mod tests {
                     "GHSA-q2qq-hmj6-3wpp",
                     "RUSTSEC-2026-0118",
                     "RUSTSEC-2026-0119",
+                    "RUSTSEC-2026-0253",
                 ] {
                     assert!(
                         !code.contains(advisory),
                         "{name} suppresses {advisory}, but it is patched \
-                         (yamux 0.14 / hickory 0.26.1). Remove the entry - an \
-                         ignore rule over a fixed finding hides the regression \
-                         if the graph slides back.\nline: {code}"
+                         (yamux 0.14 / hickory 0.26.1 / lru 0.18.2). Remove the \
+                         entry - an ignore rule over a fixed finding hides the \
+                         regression if the graph slides back.\nline: {code}"
                     );
                 }
+                // A package override silences every advisory for its name and
+                // version, so a row for lru would also hide the next record
+                // filed against a release that is already past its fix.
+                assert!(
+                    code != "name = \"lru\"",
+                    "{name} carries a package override for lru, which is past \
+                     its fix; it would silence every later advisory too"
+                );
             }
         }
     }
 
-    /// Every `.rs` file under `dir`, recursively.
-    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("readable source tree") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-
-    /// RUSTSEC-2026-0253 (lru `pop()` use-after-free) is waived in
-    /// `osv-scanner.toml` on one argument: the only `LruCache` in the
-    /// graph is rqrr's `LruCache<u8, ColoredRegion>`, and a `u8` key has no
-    /// `Drop` that could panic mid-pop. The waiver is scoped to the locked
-    /// version and dated; this test is what invalidates it early. It fails
-    /// when a second crate starts depending on lru, when lru moves to a
-    /// version the waiver does not name, or when first-party code gains an
-    /// `lru` use of its own, each of which is a new reachability question.
+    /// RUSTSEC-2026-0253 (lru `pop()` use-after-free) is fixed in lru 0.18.2.
+    ///
+    /// rqrr 0.11 selects lru 0.18, so the graph is past the fix and the dated
+    /// `[[PackageOverrides]]` waiver that used to cover it is gone. That waiver
+    /// was enforced here against the wall clock, which turned this suite red on
+    /// its expiry date without any change to the code, and a package override
+    /// silences every advisory for its name and version, not only this one. The
+    /// scanner lapses overrides by itself; this guards the fix, and
+    /// `patched_advisories_are_not_ignored_anywhere` keeps the waiver gone.
     #[test]
-    fn lru_advisory_waiver_stays_scoped_to_the_rqrr_instantiation() {
-        let lock = include_str!("../../Cargo.lock");
-        let versions = locked_versions_in(lock, "lru");
-        assert_eq!(
-            versions.len(),
-            1,
-            "exactly one lru in the root lock, found {versions:?}"
-        );
-        let locked = versions.first().expect("one lru version");
-
-        // Every package whose dependency list names lru.
-        let dependents: Vec<&str> = lock
-            .split("[[package]]")
-            .filter(|block| {
-                block
-                    .lines()
-                    .any(|l| l.trim() == "\"lru\"," || l.trim().starts_with("\"lru "))
-            })
-            .filter_map(|block| {
-                block
-                    .lines()
-                    .find_map(|l| l.strip_prefix("name = \"")?.strip_suffix('"'))
-            })
-            .collect();
-        assert_eq!(
-            dependents,
-            ["rqrr"],
-            "the waiver reasons about rqrr's LruCache<u8, _> only; a new lru \
-             dependent is a new instantiation and needs its own reachability \
-             argument (or the rqrr upgrade that drops lru 0.16)"
-        );
-
-        let osv = include_str!("../../osv-scanner.toml");
-        let at = osv
-            .find("name = \"lru\"")
-            .expect("the lru waiver is a PackageOverrides entry, not a bare IgnoredVulns id");
-        let entry = &osv[at..osv.len().min(at + 600)];
-        assert!(
-            entry.contains(&format!("version = \"{locked}\"")),
-            "the lru waiver names a version other than the locked {locked}; \
-             re-read the advisory against the new version before re-scoping it"
-        );
-        let until = entry
-            .split("effectiveUntil = ")
-            .nth(1)
-            .expect("the lru waiver must carry an expiry");
-        let mut parts = until
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|p| !p.is_empty())
-            .take(3)
-            .map(|p| p.parse::<i64>().expect("date part"));
-        let year = parts.next().expect("year");
-        let month = parts.next().expect("month");
-        let day = parts.next().expect("day");
-        // Days since 1970-01-01 for a proleptic Gregorian date.
-        let y = if month <= 2 { year - 1 } else { year };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let expiry_days = era * 146_097 + doe - 719_468;
-        let now_days = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_secs()
-                / 86_400,
-        )
-        .expect("days fit");
-        assert!(
-            now_days < expiry_days,
-            "the lru waiver has expired; re-read the advisory before renewing it"
-        );
-        assert!(
-            !osv.lines().any(|l| {
-                let code = l.split('#').next().unwrap_or("").trim();
-                code == "id = \"RUSTSEC-2026-0253\""
-            }),
-            "RUSTSEC-2026-0253 must not be waived globally by id"
-        );
-
-        // First-party code never instantiates lru itself.
-        let mut files = Vec::new();
-        rust_files(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let this_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/tests/advisory_reachability.rs");
-        for path in files {
-            if path == this_file {
-                continue;
+    fn lru_is_past_the_pop_use_after_free_fix() {
+        let mut seen = 0;
+        for (name, lock) in LOCKFILES {
+            for version in locked_versions_in(lock, "lru") {
+                assert!(
+                    version_at_least(&version, "0.18.2"),
+                    "{name}: lru {version} is below 0.18.2, the first release \
+                     without the use-after-free in LruCache::pop \
+                     (RUSTSEC-2026-0253)"
+                );
+                seen += 1;
             }
-            let body = std::fs::read_to_string(&path).expect("readable source file");
-            assert!(
-                !body.contains("LruCache") && !body.contains("lru::"),
-                "{} uses lru directly; the RUSTSEC-2026-0253 waiver covers \
-                 only rqrr's u8-keyed cache",
-                path.display()
-            );
         }
+        assert!(
+            seen > 0,
+            "lru is in none of the locks any more: delete this test and the \
+             lru lines in patched_advisories_are_not_ignored_anywhere"
+        );
     }
 
     /// The version comparison above is the load-bearing part of these locks,
