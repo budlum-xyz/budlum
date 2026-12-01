@@ -2,11 +2,11 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: afbb7ca92a108f1a6f62d255706414655cb545ac7a83110a269bf85a96f19ed4
+digest: 1edc340390ef5770c8e74f3f502a1283d7b5f03783a33f43cd0c5c526b7992fb
 files: 207
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
-pins/budzero-tree.pins	d59119b7ae953aaacb16a4aedae308fd1606e7f18ee50e3de4615fda038f3b67
+pins/budzero-tree.pins	d8d0831ed198affea5f01bbad33e1c8377936b6ee5b5fa39548d3e8accb5fdc9
 src/gates/accumulators_pinned.rs	039dccfb6f67d93d521d0f4520c36f9ae58c763bc046b7c7cc582fd0ac14601c
 src/gates/actionlint.rs	3181e27ed5ab760f7db1d559288aa969956e60e96111132f42002287677f1975
 src/gates/agg_native_backend.rs	1fb65ca7d7283512767100e2761c982624d001b3aed1a08e1339f47c92bb9276

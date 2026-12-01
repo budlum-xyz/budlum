@@ -1772,30 +1772,37 @@ fn validate_operator_bind_address(
 /// dudect-style statistical test) has to stay green.
 #[doc(hidden)]
 #[must_use]
+#[inline(never)]
 pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
-    // Walk the expected value `b` in full on every call, fold the length
-    // difference into the accumulator, and clamp the candidate index into
-    // range via bitwise masking instead of `core::cmp::min`: `min` lowered to
-    // a branch/cmov that mispredicted on the tail byte of a one-byte-short
-    // candidate (`len - 1`), leaking ~1.5 ns in dudect.
+    // Walk the expected value `b` in full on every call at a single non-inlined
+    // machine-code address so fat LTO cannot specialize or misalign separate
+    // caller copies. `checked_sub(1)` plus `idx.min(last)` lets LLVM prove the
+    // masked index in-bounds and eliminate the inner `slice::get` conditional
+    // jump, while `usize` accumulation avoids adjacent stack-byte store stalls.
     let a_b = a.as_bytes();
     let b_b = b.as_bytes();
-    let mut acc: u8 = 0;
-    for byte in (a_b.len() ^ b_b.len()).to_le_bytes() {
-        acc |= byte;
-    }
+    let mut acc: usize = a_b.len() ^ b_b.len();
     let src: &[u8] = if a_b.is_empty() { b_b } else { a_b };
-    let last = src.len().saturating_sub(1);
+    let Some(last) = src.len().checked_sub(1) else {
+        let mut folded: u8 = 0;
+        for byte in acc.to_le_bytes() {
+            folded |= byte;
+        }
+        return bool::from(folded.ct_eq(&0u8));
+    };
     for (i, &expected) in b_b.iter().enumerate() {
         let in_bounds = usize::from(u8::from(std::hint::black_box(i < last)));
         let mask = usize::MAX.wrapping_mul(in_bounds);
         let idx = last ^ (mask & (last ^ i));
-        let provided = src.get(idx).copied().unwrap_or(0);
-        acc |= provided ^ expected;
-        acc = std::hint::black_box(acc);
+        let provided = src.get(idx.min(last)).copied().unwrap_or(0);
+        acc = std::hint::black_box(acc | usize::from(provided ^ expected));
     }
-    bool::from(acc.ct_eq(&0u8))
+    let mut folded: u8 = 0;
+    for byte in acc.to_le_bytes() {
+        folded |= byte;
+    }
+    bool::from(folded.ct_eq(&0u8))
 }
 
 fn is_authorized<B>(config: &RpcSecurityConfig, req: &HttpRequest<B>) -> bool {
@@ -11487,6 +11494,25 @@ mod tests {
         // A one byte difference at the end is refused, as is the same length
         // with a different byte: neither answer is allowed to be cheaper.
         assert!(!constant_time_eq_str("secret-val00", expected));
+
+        // Exhaustive 64-byte API-key prefix/suffix/single-bit sweep matching
+        // the dudect benchmark geometry (`len == 64` vs `len == 63` and every cut).
+        let key64 = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2";
+        assert_eq!(key64.len(), 64);
+        assert!(constant_time_eq_str(key64, key64));
+        for cut in 0..key64.len() {
+            assert!(
+                !constant_time_eq_str(&key64[..cut], key64),
+                "prefix cut={cut}"
+            );
+            let mut flipped = key64.as_bytes().to_vec();
+            flipped[cut] ^= 0x01;
+            let flipped_str = std::str::from_utf8(&flipped).expect("ascii");
+            assert!(
+                !constant_time_eq_str(flipped_str, key64),
+                "byte flip at {cut}"
+            );
+        }
     }
 
     #[test]

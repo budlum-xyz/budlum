@@ -1738,11 +1738,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .when_first_row()
                 .assert_zero(cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into());
         }
-        for j in 4..8 {
-            builder
-                .when_first_row()
-                .assert_zero(cur[COL_INIT_ROOT_0 + j].into());
-        }
 
         // (1d) Limbs 4..7 of `initial_state_root` (bytes 16..32) carry no commitment:
         // the memory image takes limbs 0 and 1, the register image limbs 2 and 3. They
@@ -3565,5 +3560,353 @@ mod base_air_boundary_tests {
         })
         .expect("empty program trace");
         assert_eq!(empty_trace.values[2], Goldilocks::ZERO);
+    }
+
+    struct ScalarRowChecker<'a> {
+        main: p3_air::RowWindow<'a, Goldilocks>,
+        preprocessed: p3_air::RowWindow<'a, Goldilocks>,
+        public_values: &'a [Goldilocks],
+        is_first_row: Goldilocks,
+        is_last_row: Goldilocks,
+        is_transition: Goldilocks,
+        non_zero_count: usize,
+    }
+
+    impl<'a> p3_air::AirBuilder for ScalarRowChecker<'a> {
+        type F = Goldilocks;
+        type Expr = Goldilocks;
+        type Var = Goldilocks;
+        type PreprocessedWindow = p3_air::RowWindow<'a, Goldilocks>;
+        type MainWindow = p3_air::RowWindow<'a, Goldilocks>;
+        type PublicVar = Goldilocks;
+        type PeriodicVar = Goldilocks;
+
+        fn main(&self) -> Self::MainWindow {
+            self.main
+        }
+
+        fn preprocessed(&self) -> &Self::PreprocessedWindow {
+            &self.preprocessed
+        }
+
+        fn is_first_row(&self) -> Self::Expr {
+            self.is_first_row
+        }
+
+        fn is_last_row(&self) -> Self::Expr {
+            self.is_last_row
+        }
+
+        fn is_transition(&self) -> Self::Expr {
+            self.is_transition
+        }
+
+        fn is_transition_window(&self, size: usize) -> Self::Expr {
+            assert!(size <= 2);
+            self.is_transition
+        }
+
+        fn assert_zero<I: Into<Self::Expr>>(&mut self, x: I) {
+            if x.into() != Goldilocks::ZERO {
+                self.non_zero_count += 1;
+            }
+        }
+
+        fn public_values(&self) -> &[Self::PublicVar] {
+            self.public_values
+        }
+    }
+
+    impl p3_air::ExtensionBuilder for ScalarRowChecker<'_> {
+        type EF = Goldilocks;
+        type ExprEF = Goldilocks;
+        type VarEF = Goldilocks;
+
+        fn assert_zero_ext<I: Into<Self::ExprEF>>(&mut self, x: I) {
+            if x.into() != Goldilocks::ZERO {
+                self.non_zero_count += 1;
+            }
+        }
+    }
+
+    impl p3_air::PermutationAirBuilder for ScalarRowChecker<'_> {
+        type MP = crate::bud_stark::AuxWindow<Goldilocks>;
+        type RandomVar = Goldilocks;
+        type PermutationVar = Goldilocks;
+
+        fn permutation(&self) -> Self::MP {
+            crate::bud_stark::AuxWindow {
+                current: Vec::new(),
+                next: Vec::new(),
+            }
+        }
+
+        fn permutation_randomness(&self) -> &[Self::RandomVar] {
+            &[]
+        }
+
+        fn permutation_values(&self) -> &[Self::PermutationVar] {
+            &[]
+        }
+    }
+
+    fn base_constraints_satisfied(
+        air: &BudAir,
+        matrix: &p3_matrix::dense::RowMajorMatrix<Goldilocks>,
+        public_values: &[Goldilocks],
+    ) -> bool {
+        let prep = BaseAir::<Goldilocks>::preprocessed_trace(air)
+            .expect("valid preprocessed trace for test matrix");
+        let h = matrix.height();
+        assert_eq!(prep.height(), h);
+        for r in 0..h {
+            let r_next = (r + 1) % h;
+            let cur_main = &matrix.values[r * TRACE_WIDTH..(r + 1) * TRACE_WIDTH];
+            let nxt_main = &matrix.values[r_next * TRACE_WIDTH..(r_next + 1) * TRACE_WIDTH];
+            let cur_prep = &prep.values[r * PREPROCESSED_WIDTH..(r + 1) * PREPROCESSED_WIDTH];
+            let nxt_prep =
+                &prep.values[r_next * PREPROCESSED_WIDTH..(r_next + 1) * PREPROCESSED_WIDTH];
+            let mut checker = ScalarRowChecker {
+                main: p3_air::RowWindow::from_two_rows(cur_main, nxt_main),
+                preprocessed: p3_air::RowWindow::from_two_rows(cur_prep, nxt_prep),
+                public_values,
+                is_first_row: if r == 0 {
+                    Goldilocks::ONE
+                } else {
+                    Goldilocks::ZERO
+                },
+                is_last_row: if r + 1 == h {
+                    Goldilocks::ONE
+                } else {
+                    Goldilocks::ZERO
+                },
+                is_transition: if r + 1 < h {
+                    Goldilocks::ONE
+                } else {
+                    Goldilocks::ZERO
+                },
+                non_zero_count: 0,
+            };
+            p3_air::Air::eval(air, &mut checker);
+            if checker.non_zero_count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn inputs_for_vm(
+        vm: &bud_vm::Vm,
+        receipt: &bud_vm::ExecutionReceipt,
+        program: &[u64],
+    ) -> crate::adapter::ExecutionPublicInputs {
+        let initial_state_root = crate::adapter::initial_state_root_of(
+            crate::adapter::memory_image_commitment_of_reads(
+                &crate::plonky3_prover::initial_memory_reads(&vm.trace),
+            ),
+            crate::adapter::register_image_commitment_of_reads(
+                &crate::plonky3_prover::initial_register_reads(&vm.trace),
+            ),
+        );
+        crate::adapter::ExecutionPublicInputs {
+            chain_id: 1,
+            program_hash: crate::canonical_set::program_hash_of(program),
+            initial_state_root,
+            final_state_root: receipt.state_writes_digest,
+            sender: vm.context.sender,
+            nonce: vm.context.nonce,
+            block_height: vm.context.block_height,
+            gas_limit: vm.gas_limit,
+            gas_used: receipt.gas_used,
+            exit_code: receipt.exit_code,
+            trace_len: vm.trace.len() as u64,
+            event_digest: crate::adapter::event_digest_from_events(&receipt.events),
+            state_writes_digest: receipt.state_writes_digest,
+        }
+    }
+
+    #[test]
+    fn gas_transition_synth_halt_and_wide_last_row_binding_are_exact() {
+        use crate::adapter::ProverAdapter as _;
+        use crate::plonky3_prover::{to_public_values, trace_matrix, Plonky3Adapter};
+
+        let program = vec![
+            Instruction {
+                opcode: Opcode::Add,
+                rd: 1,
+                rs1: 2,
+                rs2: 3,
+                imm: 0,
+            }
+            .encode(),
+            Instruction {
+                opcode: Opcode::Halt,
+                rd: 0,
+                rs1: 0,
+                rs2: 0,
+                imm: 0,
+            }
+            .encode(),
+        ];
+
+        // 1. Clean execution: forging gas_used across active->padding transitions must fail.
+        let mut clean_vm = bud_vm::Vm::new(64);
+        clean_vm.registers[2] = 10;
+        clean_vm.registers[3] = 20;
+        let clean_receipt = clean_vm.run_receipt(&program);
+        assert!(clean_receipt.success);
+        let clean_pi = inputs_for_vm(&clean_vm, &clean_receipt, &program);
+        let (clean_matrix, clean_len) =
+            trace_matrix(&clean_vm.trace, &program, &clean_pi).expect("clean trace matrix");
+        let clean_air = BudAir {
+            num_steps: clean_len,
+            program: program.clone(),
+        };
+        assert!(
+            base_constraints_satisfied(&clean_air, &clean_matrix, &to_public_values(&clean_pi)),
+            "honest clean trace must satisfy every base constraint"
+        );
+
+        let mut forged_clean_matrix = clean_matrix.clone();
+        let mut forged_clean_pi = clean_pi.clone();
+        forged_clean_pi.gas_used = 999;
+        for r in clean_len..forged_clean_matrix.height() {
+            forged_clean_matrix.values[r * TRACE_WIDTH + COL_GAS_USED] = Goldilocks::from_u64(999);
+        }
+        assert!(
+            !base_constraints_satisfied(
+                &clean_air,
+                &forged_clean_matrix,
+                &to_public_values(&forged_clean_pi),
+            ),
+            "clean Halt -> padding transition must enforce exact gas step instead of skipping it"
+        );
+
+        // 2. Synthetic fault Halt (OutOfGas) + wide 64-bit gas_used (> 2^32):
+        //    - Active synth-halt transition skips the +1 Halt gas step so `gas_used` lands in padding;
+        //    - Padding->padding transitions (cpu_active=0, COL_EXIT_CODE=1) still enforce gas constancy;
+        //    - Last row reconstructs `public_inputs[34] + public_inputs[35] * 2^32`.
+        let mut fault_vm = bud_vm::Vm::with_gas_limit(64, 0);
+        let fault_receipt = fault_vm.run_receipt(&program);
+        assert!(!fault_receipt.success);
+        assert_eq!(fault_receipt.exit_code, 1);
+
+        let mut wide_fault_pi = inputs_for_vm(&fault_vm, &fault_receipt, &program);
+        let wide_gas = (1u64 << 32) + 7;
+        wide_fault_pi.gas_used = wide_gas;
+        wide_fault_pi.gas_limit = wide_gas + 100;
+
+        let (fault_matrix, fault_len) =
+            trace_matrix(&fault_vm.trace, &program, &wide_fault_pi).expect("fault trace matrix");
+        let fault_air = BudAir {
+            num_steps: fault_len,
+            program: program.clone(),
+        };
+        assert!(
+            base_constraints_satisfied(
+                &fault_air,
+                &fault_matrix,
+                &to_public_values(&wide_fault_pi),
+            ),
+            "honest synthetic fault Halt with wide 64-bit gas_used must satisfy all base constraints"
+        );
+
+        // Corrupt a single padding row on the synthetic-halt matrix (`cpu_active = 0, exit_code = 1`).
+        let mut drifted_padding_matrix = fault_matrix.clone();
+        drifted_padding_matrix.values[fault_len * TRACE_WIDTH + COL_GAS_USED] =
+            Goldilocks::from_u64(wide_gas + 1);
+        assert!(
+            !base_constraints_satisfied(
+                &fault_air,
+                &drifted_padding_matrix,
+                &to_public_values(&wide_fault_pi),
+            ),
+            "inactive padding rows carrying exit_code == 1 must still conserve COL_GAS_USED"
+        );
+
+        let envelope = Plonky3Adapter::prove(&fault_vm.trace, &wide_fault_pi, &program)
+            .expect("synthetic fault Halt with wide gas_used must prove");
+        Plonky3Adapter::verify(&envelope, &wide_fault_pi, &program)
+            .expect("synthetic fault Halt with wide gas_used must verify");
+    }
+
+    #[test]
+    fn wide_64bit_context_syscalls_and_initial_root_upper_limbs_are_bound() {
+        use crate::adapter::ProverAdapter as _;
+        use crate::plonky3_prover::{to_public_values, trace_matrix, Plonky3Adapter};
+
+        let program = vec![
+            Instruction {
+                opcode: Opcode::Syscall,
+                rd: 1,
+                rs1: 0,
+                rs2: 0,
+                imm: 1,
+            }
+            .encode(),
+            Instruction {
+                opcode: Opcode::Syscall,
+                rd: 2,
+                rs1: 0,
+                rs2: 0,
+                imm: 2,
+            }
+            .encode(),
+            Instruction {
+                opcode: Opcode::Syscall,
+                rd: 3,
+                rs1: 0,
+                rs2: 0,
+                imm: 3,
+            }
+            .encode(),
+            Instruction {
+                opcode: Opcode::Halt,
+                rd: 0,
+                rs1: 0,
+                rs2: 0,
+                imm: 0,
+            }
+            .encode(),
+        ];
+
+        let mut vm = bud_vm::Vm::new(64);
+        vm.context.sender = (2u64 << 32) + 11;
+        vm.context.block_height = (3u64 << 32) + 29;
+        vm.context.nonce = (1u64 << 32) + 42;
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        assert_eq!(vm.registers[1], vm.context.sender);
+        assert_eq!(vm.registers[2], vm.context.block_height);
+        assert_eq!(vm.registers[3], vm.context.nonce);
+
+        let pi = inputs_for_vm(&vm, &receipt, &program);
+        let (matrix, trace_len) =
+            trace_matrix(&vm.trace, &program, &pi).expect("wide context trace matrix");
+        let air = BudAir {
+            num_steps: trace_len,
+            program: program.clone(),
+        };
+        assert!(
+            base_constraints_satisfied(&air, &matrix, &to_public_values(&pi)),
+            "honest 64-bit sender, block_height, and nonce syscalls must satisfy base constraints"
+        );
+
+        // Every upper limb j in 4..8 of initial_state_root must be constrained to zero on row 0.
+        for limb in 4..8 {
+            let mut bad_pi = pi.clone();
+            bad_pi.initial_state_root[limb * 4] = 1;
+            let (bad_matrix, _) =
+                trace_matrix(&vm.trace, &program, &bad_pi).expect("forged upper root matrix");
+            assert!(
+                !base_constraints_satisfied(&air, &bad_matrix, &to_public_values(&bad_pi)),
+                "non-zero initial_state_root limb {limb} must violate row-0 zero pin"
+            );
+        }
+
+        let envelope = Plonky3Adapter::prove(&vm.trace, &pi, &program)
+            .expect("wide 64-bit syscall context trace must prove");
+        Plonky3Adapter::verify(&envelope, &pi, &program)
+            .expect("wide 64-bit syscall context proof must verify");
     }
 }
