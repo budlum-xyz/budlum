@@ -353,6 +353,11 @@ const TAG_BRIDGE_CEILING_V1: &[u8] = b"BDLM_BRIDGE_CEILING_V1";
 /// the exact ceiling it was taken against, not merely to the policy's risk
 /// knobs, or a later branch could swap the backing under a vote that named only
 /// a haircut.
+///
+/// WIRING: unwired - no caller outside this file yet: the read side of an
+/// installed ceiling, which a proposer needs to fill `expected_previous` and a
+/// client needs to show the priced atoms. The guard's own tests are its only
+/// readers until an RPC or CLI query is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstalledCeiling {
     /// `BDLM_BRIDGE_CEILING_V1 || domain_id || policy || backing`.
@@ -879,7 +884,10 @@ fn ceiling_digest_of(record: &DomainEconomicRecord) -> [u8; 32] {
         &policy.min_work_difficulty_bits.to_le_bytes(),
         &policy.zk_window_cap_atoms.to_le_bytes(),
         &policy.window_blocks.to_le_bytes(),
-        policy.prover_ed25519_pubkey.as_ref().map_or(&[][..], |k| k),
+        policy
+            .prover_ed25519_pubkey
+            .as_ref()
+            .map_or(<&[u8]>::default(), |k| k.as_slice()),
         &policy.prover_pq_pubkey,
         &adapter_bytes,
     ])
@@ -1575,6 +1583,10 @@ impl BridgeEconomicGuard {
     /// onto a successor installed while the vote was open. The digest covers
     /// the pricing backing as well as the policy, because a policy with the
     /// same haircuts over a different backing is a different ceiling.
+    ///
+    /// WIRING: read inside this file by the retarget check of
+    /// `install_governance_ceiling`; a proposer reads it to fill
+    /// `expected_previous`, and no CLI or RPC exposes it yet.
     #[must_use]
     pub fn ceiling_digest(&self, domain_id: DomainId) -> Option<[u8; 32]> {
         self.domains.get(&domain_id).map(ceiling_digest_of)
@@ -1582,6 +1594,10 @@ impl BridgeEconomicGuard {
 
     /// The installed ceiling for `domain_id` with the atoms it prices, `None`
     /// when the guard holds no record for it.
+    ///
+    /// WIRING: unwired - no caller outside this file yet; see
+    /// [`InstalledCeiling`]. Kept as a declared surface, and nothing depends on
+    /// it until a query door arrives.
     #[must_use]
     pub fn installed_ceiling(&self, domain_id: DomainId) -> Option<InstalledCeiling> {
         self.domains.get(&domain_id).map(|record| InstalledCeiling {

@@ -1335,6 +1335,11 @@ pub fn recorded_backing_for_domain(
 /// A proposal that declares a *different* backing is refused by the executor,
 /// so there is exactly one way to be right and it is this function.
 ///
+/// WIRING: unwired - no caller in this tree yet: the proposer's tooling
+/// (a CLI that submits `ProposalType::ConfigureBridgeCeiling`) is the door
+/// that will call it. Kept as a declared surface, and nothing depends on it
+/// until one arrives.
+///
 /// # Errors
 ///
 /// A message naming the domain when it is unknown to the settlement registry.

@@ -58,7 +58,7 @@ fn external_domain(id: DomainId, chain_id: u64) -> ConsensusDomain {
         status: DomainStatus::Active,
         domain_chain_id: chain_id,
         operator: Some(addr(0x11)),
-        operator_bond: 0,
+        operator_bond: crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
         config_hash: [0xE1; 32],
         validator_set_hash: [0u8; 32],
         finality_adapter: crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER
@@ -295,24 +295,28 @@ fn ceiling_the_record_cannot_back_is_refused_not_installed() {
 #[test]
 fn ceiling_vote_cannot_retarget_onto_a_successor_policy() {
     let mut state = state_with(&[bonded_pos_domain(88)]);
+    let operator = state
+        .settlement
+        .domains
+        .get(88)
+        .and_then(|d| d.operator)
+        .expect("the default domain names an operator");
     // The record's backing is an unslashable signature set, so the ceiling only
-    // becomes positive once a prover bond prices it. The install API takes the
-    // bond from state, so a bond is attached through `configure_domain` first -
-    // that is the state a bond-posting flow leaves behind, and it is what a
-    // retarget check must see.
+    // becomes positive once a prover bond prices it, and the governance door
+    // reads that bond from the escrow the chain holds. Lock one, then install
+    // the first ceiling through the door into an empty slot.
+    state.add_balance(&operator, 1_000_000);
+    state
+        .lock_external_bond(&operator, 100_000)
+        .expect("the operator locks a bond");
     let mut policy = policy_from_record(&state, 88);
     policy.bond_haircut_bps = 5_000;
-    let bond = test_bond(addr(0x55), 100_000);
-    state
-        .bridge_state
-        .economic_guard
-        .configure_domain(88, policy.clone(), Some(bond.clone()))
-        .expect("configure the ceiling record directly");
-    let installed = state
-        .bridge_state
-        .economic_guard
-        .ceiling_digest(88)
-        .expect("the installed ceiling digest");
+    let installed = apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+        .expect("the first ceiling installs into an empty slot");
+    assert_eq!(
+        state.bridge_state.economic_guard.ceiling_digest(88),
+        Some(installed)
+    );
 
     // ...and the *governance* door refuses a second install that names no
     // predecessor, because that vote was debated against an empty slot.
@@ -624,8 +628,8 @@ fn a_refused_ceiling_vote_preserves_window_counters_and_frozen_status() {
 
 // ---------------------------------------------------------------------------
 // 11. The certificate route must price the ceiling from the ceiling, not from
-//     the bond. This is the `RASAT-09` lock for the Strix finding in
-//     `denetim/bulgular/2026-12-01-rasat-strix-kopru-tavan.md` §2.3.
+//     the bond: a row whose bond is large but whose guarantee is weak must not
+//     read as a large ceiling.
 // ---------------------------------------------------------------------------
 
 fn certificate_row_over(
@@ -663,6 +667,8 @@ fn certificate_route_prices_the_ceiling_from_the_ceiling_not_the_bond() {
     // as the third argument *is* the bound.
     let mut guarantee = FinalityGuarantee::settlement_hub();
     guarantee.slashable_backing = false;
+    guarantee.reversibility =
+        crate::settlement::universal_finality::FinalityReversibility::CryptographicValidity;
     assert!(guarantee.admits_cross_domain_value());
 
     // The record: a 1_000-atom bond, a 9_000 bps haircut -> ceiling 900.
@@ -746,7 +752,7 @@ fn a_ceiling_cannot_stamp_a_bond_the_escrow_does_not_hold() {
 
     // The two ledgers disagree on purpose: the guard already carries a
     // `ProverBond` (as a direct `configure_domain` would leave it) while the
-    // escrow holds nothing. This is the state a ceiling must refuse to price.
+    // escrow is empty. This is the state a ceiling must refuse to price.
     let mut policy = policy_from_record(&state, 88);
     policy.bond_haircut_bps = 9_000;
     state
@@ -773,7 +779,14 @@ fn a_ceiling_cannot_stamp_a_bond_the_escrow_does_not_hold() {
     state
         .lock_external_bond(&operator, 20_000)
         .expect("escrow 20_000");
-    let err = apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+    // The record exists (written directly above), so a vote names the ceiling
+    // it replaces; the refusal under test is the escrow's, not the retarget's.
+    let replaces = state
+        .bridge_state
+        .economic_guard
+        .ceiling_digest(88)
+        .expect("the directly written record has a digest");
+    let err = apply_configure_bridge_ceiling(&mut state, 88, &policy, Some(replaces))
         .expect_err("a bond whose size the escrow does not match must be refused");
     assert!(err.contains("escrow"), "{err}");
 
@@ -783,7 +796,7 @@ fn a_ceiling_cannot_stamp_a_bond_the_escrow_does_not_hold() {
         .lock_external_bond(&operator, 20_000)
         .expect("escrow 40_000 total");
     assert_eq!(state.external_bond_escrow.get(&operator), Some(&40_000));
-    let digest = apply_configure_bridge_ceiling(&mut state, 88, &policy, None)
+    let digest = apply_configure_bridge_ceiling(&mut state, 88, &policy, Some(replaces))
         .expect("aligned ledgers install");
     let installed = state
         .bridge_state

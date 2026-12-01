@@ -4360,6 +4360,39 @@ fn encode_proven_bridge_event(
     encode_merkle_proof(&proven.proof, out);
 }
 
+/// Canonical preimage of a bridge ceiling policy: every pub field, in
+/// declaration order. The two enum-shaped fields (the pricing backing and the
+/// pinned adapter) are committed through their bincode bytes, which are
+/// length-prefixed so the encoding is injective by variant; the optional prover
+/// key carries a presence byte so an absent key and an empty one differ.
+fn encode_ceiling_policy(
+    policy: &crate::cross_domain::economic_guard::DomainCeilingPolicy,
+    out: &mut Vec<u8>,
+) {
+    let backing = bincode::serialize(&policy.backing)
+        .unwrap_or_else(|_| b"budlum/bridge_ceiling/backing-serialize-failed".to_vec());
+    put_bytes(out, &backing);
+    put_u32(out, policy.shared_consumer_count);
+    put_u64(out, policy.stake_haircut_bps);
+    put_u64(out, policy.bond_haircut_bps);
+    put_u64(out, policy.finder_reward_bps);
+    put_u128(out, policy.work_window_cap_atoms);
+    put_u32(out, policy.min_work_difficulty_bits);
+    put_u128(out, policy.zk_window_cap_atoms);
+    put_u64(out, policy.window_blocks);
+    match &policy.prover_ed25519_pubkey {
+        Some(key) => {
+            put_u8(out, 1);
+            put_fixed(out, key);
+        }
+        None => put_u8(out, 0),
+    }
+    put_bytes(out, &policy.prover_pq_pubkey);
+    let adapter = bincode::serialize(&policy.pinned_adapter)
+        .unwrap_or_else(|_| b"budlum/bridge_ceiling/adapter-serialize-failed".to_vec());
+    put_bytes(out, &adapter);
+}
+
 /// Canonical preimage of a bridge transaction. Every pub field of every
 /// carried struct is written explicitly (the `wire-fields-are-signed` gate
 /// enforces the coverage).
@@ -4417,14 +4450,7 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
         } => {
             put_u8(out, 6);
             put_u32(out, *domain_id);
-            // The policy carries a backing and a pinned adapter: the bincode
-            // encoding of the whole struct is the signed payload, the same
-            // convention as AppBinding. The door refuses this variant, so
-            // nothing here reaches state; the signature only has to bind what
-            // was asked for.
-            let bytes = bincode::serialize(policy)
-                .unwrap_or_else(|_| b"budlum/bridge_ceiling/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            encode_ceiling_policy(policy, out);
             put_option_fixed32(out, *expected_previous);
             put_fixed(out, justification_hash);
         }
