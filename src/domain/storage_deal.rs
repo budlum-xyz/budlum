@@ -6732,7 +6732,11 @@ mod tests {
             require_merkle_proof: true,
             ..params()
         };
-        let cases: [(&str, Option<Vec<u8>>, Option<Hash32>); 3] = [
+        // A named case type rather than the bare tuple: the tuple's three
+        // nested generics are what `clippy::type_complexity` reads, and the
+        // alias says what the three positions mean without changing them.
+        type OpenGateCase = (&'static str, Option<Vec<u8>>, Option<Hash32>);
+        let cases: [OpenGateCase; 3] = [
             ("no proof and no root", None, None),
             ("a proof without a root", Some(valid_merkle_proof()), None),
             ("a root without a proof", None, Some([0x42u8; 32])),
