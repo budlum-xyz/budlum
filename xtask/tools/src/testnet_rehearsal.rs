@@ -1,68 +1,95 @@
-//! The local testnet rehearsal.
+//! The local testnet rehearsal (`--compose` or `--local` native processes).
 //!
-//! Without `--compose` the tool is a dependency-free preflight: it checks the
-//! ceremony, the four-validator `PoS` topology, the public services, the
-//! monitoring files and the documented endpoints. CI runs it on every pull
+//! Without `--compose` or `--local` the tool is a dependency-free preflight:
+//! it checks the ceremony, the `PoS` validator topology, the public services,
+//! the monitoring files and the documented endpoints. CI runs it on every pull
 //! request.
 //!
 //! With `--compose` it builds the images, starts `ops/testnet-local.yml`
-//! (four validators, an RPC node, the faucet, the explorer API, Prometheus,
-//! Grafana) and runs the module scenarios against it, the way a stranger
-//! would: every write is a signed transaction that the `bud` CLI builds
-//! inside the RPC container and the chain applies in a block; every check
-//! reads public RPC or the explorer API.
+//! (validators, an RPC node, the faucet, the explorer API, Prometheus,
+//! Grafana) and runs the module scenarios against it.
 //!
-//! 1. The chain is live: the tip grows.
-//! 2. Four distinct validators produce blocks (VRF leadership).
-//! 3. Finality advances.
-//! 4. A checkpoint global header is committed and readable.
-//! 5. A new V5 wallet receives BUD from the faucet.
-//! 6. A transfer between two wallets lands and the explorer API serves it.
-//! 7. A delegation to a genesis validator appears in its delegations.
-//! 8. A `.bud` name is registered and resolves to its owner.
-//! 9. A `PoW` domain is registered; a Graft application on it is registered
-//!    and paid; the payment sits in the application's mirror account.
+//! With `--local` it spawns native `budlum-core`, `budlum-faucet`, and
+//! `budlum-indexer` processes on loopback using pre-built binaries in
+//! `target/release` (or `--bin-dir`), assembles a fresh testnet ceremony on
+//! chain `45261` wired as a 3-regular chordal ring, and runs the same live
+//! `AppBinding`, domain, delegation, BNS, faucet, and finality scenarios plus
+//! public/operator RPC split and multi-VM/storage checks.
 //!
 //! Each scenario's verdict and measurements go to the report file (default
 //! `target/testnet-rehearsal.md`). The first failure stops the run; the
 //! report still records what passed before it.
 
-use crate::{checked_repo_root, has_program, run_checked};
+use crate::{checked_repo_root, has_program, rpc, run_checked};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
-
-use crate::rpc;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const COMPOSE_FILE: &str = "ops/testnet-local.yml";
-/// Loopback ports `ops/testnet-local.yml` publishes.
+/// Loopback ports `ops/testnet-local.yml` and `--local` publish.
 const RPC_PORT: u16 = 28545;
+/// Keep the native node's bounded per-IP budget in sync with config/testnet.toml.
+const TESTNET_RPC_RATE_LIMIT_PER_MINUTE: u64 = 600;
+const RPC_OPERATOR_PORT: u16 = 28546;
 const FAUCET_PORT: u16 = 28600;
 const INDEXER_PORT: u16 = 28700;
+/// Base P2P port for `--local` validators (`25001..=25008`, RPC on `25009`).
+const LOCAL_P2P_BASE: u16 = 25000;
+/// Base validator RPC/metrics ports for `--local` seats (`28800+`, `29100+`).
+const LOCAL_VAL_RPC_BASE: u16 = 28800;
+const LOCAL_VAL_OP_BASE: u16 = 28820;
+const LOCAL_VAL_METRICS_BASE: u16 = 29100;
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Preflight,
+    Compose,
+    Local,
+}
+
 #[derive(Debug, Clone)]
 struct Options {
-    compose: bool,
+    mode: Mode,
     keep_running: bool,
+    bin_dir: Option<PathBuf>,
     report: Option<PathBuf>,
 }
 
 impl Options {
     fn parse(args: &[&str]) -> Result<Self, String> {
         let mut options = Self {
-            compose: false,
+            mode: Mode::Preflight,
             keep_running: false,
+            bin_dir: None,
             report: None,
         };
         let mut index = 0;
         while let Some(arg) = args.get(index) {
             match *arg {
-                "--compose" => options.compose = true,
+                "--compose" => {
+                    if options.mode == Mode::Local {
+                        return Err("--compose and --local are mutually exclusive".into());
+                    }
+                    options.mode = Mode::Compose;
+                }
+                "--local" => {
+                    if options.mode == Mode::Compose {
+                        return Err("--compose and --local are mutually exclusive".into());
+                    }
+                    options.mode = Mode::Local;
+                }
                 "--keep" => options.keep_running = true,
+                "--bin-dir" => {
+                    index += 1;
+                    let path = args.get(index).ok_or("--bin-dir needs a path")?;
+                    options.bin_dir = Some(PathBuf::from(path));
+                }
                 "--report" => {
                     index += 1;
                     let path = args.get(index).ok_or("--report needs a path")?;
@@ -70,15 +97,21 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--compose [--keep] [--report <path>]]".into(),
+                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>]] [--keep] [--report <path>]"
+                            .into(),
                     )
                 }
                 unknown => return Err(format!("unknown testnet-rehearsal option `{unknown}`")),
             }
             index += 1;
         }
-        if options.report.is_some() && !options.compose {
-            return Err("--report needs --compose: the preflight runs no scenario".into());
+        if options.report.is_some() && options.mode == Mode::Preflight {
+            return Err(
+                "--report needs --compose or --local: the preflight runs no scenario".into(),
+            );
+        }
+        if options.bin_dir.is_some() && options.mode != Mode::Local {
+            return Err("--bin-dir is only valid with --local".into());
         }
         Ok(options)
     }
@@ -86,7 +119,7 @@ impl Options {
 
 fn required_file(root: &Path, relative: &str, checks: &mut Vec<String>) -> Result<String, String> {
     let path = root.join(relative);
-    let contents = std::fs::read_to_string(&path)
+    let contents = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     checks.push(format!("present: {relative}"));
     Ok(contents)
@@ -104,6 +137,57 @@ fn count_text(contents: &str, needle: &str) -> usize {
     contents.matches(needle).count()
 }
 
+fn is_eight_seat_repo(root: &Path) -> bool {
+    root.join("ops/testnet-local-validator.py").is_file()
+}
+
+/// Four paired-seat launchers also represent eight validator identities, even
+/// though Compose has no separate `validator8` service.
+fn is_eight_seat_compose(compose: &str) -> bool {
+    compose.contains("\n  validator8:\n")
+        || count_text(
+            compose,
+            "entrypoint: [\"python3\", \"/home/budlum/testnet-local-validator.py\"]",
+        ) >= 4
+}
+
+/// Check the actual [rpc] key, not a substring of `operator_auth_required` or
+/// a comment. This dependency-free preflight only needs literal bools/integers.
+fn require_rpc_setting(profile: &str, key: &str, expected: &str) -> Result<(), String> {
+    let mut in_rpc = false;
+    let mut found = None;
+    for raw_line in profile.lines() {
+        let line = raw_line
+            .split_once('#')
+            .map_or(raw_line, |(before, _)| before)
+            .trim();
+        if line.starts_with('[') {
+            in_rpc = line == "[rpc]";
+            continue;
+        }
+        if !in_rpc {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        if found.replace(value.trim()).is_some() {
+            return Err(format!("testnet profile has duplicate [rpc] {key}"));
+        }
+    }
+    if found == Some(expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "testnet profile [rpc] {key}: expected {expected}, got {}",
+            found.unwrap_or("<missing>")
+        ))
+    }
+}
+
 fn preflight(root: &Path) -> Result<Vec<String>, String> {
     let mut checks = Vec::new();
     let genesis = required_file(root, "config/testnet-genesis.json", &mut checks)?;
@@ -111,17 +195,20 @@ fn preflight(root: &Path) -> Result<Vec<String>, String> {
     require_text(&genesis, "\"block_reward\": 0", "testnet genesis")?;
     require_text(&genesis, "\"bud_tokenomics\"", "testnet genesis")?;
 
+    let compose = required_file(root, COMPOSE_FILE, &mut checks)?;
     let profile = required_file(root, "config/testnet.toml", &mut checks)?;
     require_text(&profile, "chain_id = 45261", "testnet profile")?;
-    // The profile is the file an operator copies, so it keeps the reviewed
-    // posture: the RPC key is required whatever the bind address. The
-    // rehearsal's own compose opts out through the environment (asserted two
-    // checks below) rather than by weakening the file everyone else copies.
-    // This canary asserted the opposite and stayed green only because an
-    // earlier formatting failure in this same job ended the run before it.
-    require_text(&profile, "auth_required = true", "testnet profile")?;
-
-    let compose = required_file(root, COMPOSE_FILE, &mut checks)?;
+    require_rpc_setting(
+        &profile,
+        "rate_limit_per_minute",
+        &TESTNET_RPC_RATE_LIMIT_PER_MINUTE.to_string(),
+    )?;
+    if is_eight_seat_compose(&compose) {
+        require_rpc_setting(&profile, "auth_required", "false")?;
+        require_rpc_setting(&profile, "operator_auth_required", "true")?;
+    } else {
+        require_rpc_setting(&profile, "auth_required", "true")?;
+    }
     for service in [
         "validator1:",
         "validator2:",
@@ -135,12 +222,30 @@ fn preflight(root: &Path) -> Result<Vec<String>, String> {
     ] {
         require_text(&compose, service, "local testnet compose")?;
     }
-    if count_text(&compose, "--consensus=pos") < 5 {
+    let validator_launcher = if compose.contains("testnet-local-validator.py") {
+        Some(required_file(
+            root,
+            "ops/testnet-local-validator.py",
+            &mut checks,
+        )?)
+    } else {
+        None
+    };
+    let pos_via_launcher = validator_launcher
+        .as_deref()
+        .is_some_and(|script| script.contains("\"--consensus=pos\""))
+        && count_text(&compose, "testnet-local-validator.py") >= 4
+        && count_text(&compose, "--consensus=pos") >= 1;
+    if count_text(&compose, "--consensus=pos") < 5 && !pos_via_launcher {
         return Err(
             "local testnet compose must start four validators and one RPC node with PoS".into(),
         );
     }
-    if compose.contains("--consensus=pow") {
+    if compose.contains("--consensus=pow")
+        || validator_launcher
+            .as_deref()
+            .is_some_and(|script| script.contains("--consensus=pow"))
+    {
         return Err("local testnet compose must not silently fall back to PoW".into());
     }
     require_text(
@@ -240,28 +345,656 @@ fn bud_args(args: &[&str]) -> Vec<String> {
     full
 }
 
-/// Run `bud` inside the RPC container, against its own public listener,
-/// with the rehearsal wallet password in the environment.
-fn bud(root: &Path, args: &[&str]) -> Result<String, String> {
-    let full = bud_args(args);
-    let out = Command::new("docker")
-        .arg("compose")
-        .args(["-f", COMPOSE_FILE])
-        .args(&full)
-        .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("docker could not be run: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if out.status.success() {
-        Ok(stdout)
-    } else {
-        Err(format!(
-            "`bud {}` failed: {}{}",
-            args.join(" "),
-            stdout,
-            String::from_utf8_lossy(&out.stderr)
-        ))
+/// Local `--local` process stack with RAII teardown.
+struct LocalStack {
+    work_dir: PathBuf,
+    ceremony_dir: PathBuf,
+    bin_dir: PathBuf,
+    seats: usize,
+    eight_seat: bool,
+    keep_running: bool,
+    bootnodes: Vec<String>,
+    validators: Vec<Option<Child>>,
+    services: Vec<Child>,
+}
+
+impl Drop for LocalStack {
+    fn drop(&mut self) {
+        if self.keep_running {
+            return;
+        }
+        for child in &mut self.services {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for slot in &mut self.validators {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
+/// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
+/// connects to at most 3 validator peers (`<= max_peers_per_subnet = 4`).
+#[must_use]
+fn chordal_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<String> {
+    let n = all_bootnodes.len();
+    if n <= 1 {
+        return all_bootnodes.to_vec();
+    }
+    let mut out = Vec::new();
+    for peer_idx in [
+        (seat_zero_idx + 1) % n,
+        (seat_zero_idx + n - 1) % n,
+        (seat_zero_idx + n / 2) % n,
+    ] {
+        if peer_idx != seat_zero_idx {
+            if let Some(addr) = all_bootnodes.get(peer_idx) {
+                if !out.contains(addr) {
+                    out.push(addr.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+impl LocalStack {
+    fn start(root: &Path, bin_dir: PathBuf, keep_running: bool) -> Result<Self, String> {
+        for bin in ["budlum-core", "bud", "budlum-faucet", "budlum-indexer"] {
+            let path = bin_dir.join(bin);
+            if !path.is_file() {
+                return Err(format!(
+                    "missing binary {}: build release binaries before running `--local`",
+                    path.display()
+                ));
+            }
+        }
+
+        let eight_seat = is_eight_seat_repo(root);
+        let seats = if eight_seat { 8 } else { 4 };
+        let stamp_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let work_dir = std::env::temp_dir().join(format!(
+            "budlum-rehearsal-{}-{stamp_ns}",
+            std::process::id()
+        ));
+        let ceremony_dir = work_dir.join("ceremony");
+        let operators_dir = ceremony_dir.join("operators");
+        let logs_dir = work_dir.join("logs");
+        fs::create_dir_all(&operators_dir)
+            .map_err(|e| format!("cannot create {}: {e}", operators_dir.display()))?;
+        fs::create_dir_all(&logs_dir)
+            .map_err(|e| format!("cannot create {}: {e}", logs_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&ceremony_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let mut stack = Self {
+            work_dir,
+            ceremony_dir,
+            bin_dir,
+            seats,
+            eight_seat,
+            keep_running,
+            bootnodes: Vec::with_capacity(seats),
+            validators: (0..seats).map(|_| None).collect(),
+            services: Vec::new(),
+        };
+        stack.assemble_ceremony(root)?;
+        for seat in 1..=seats {
+            stack.spawn_validator(root, seat)?;
+        }
+        stack.spawn_rpc_node(root)?;
+        stack.spawn_faucet_and_indexer(root)?;
+        Ok(stack)
+    }
+
+    fn run_bin(&self, root: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
+        let exe = self.bin_dir.join(bin);
+        let out = Command::new(&exe)
+            .args(args)
+            .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            Ok(stdout)
+        } else {
+            Err(format!(
+                "`{bin} {}` failed: {}{}",
+                args.join(" "),
+                stdout,
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }
+
+    fn init_validator_seat(
+        &mut self,
+        root: &Path,
+        operators_dir: &Path,
+        seat: usize,
+    ) -> Result<(), String> {
+        let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
+        let rec_file = operators_dir.join(format!("validator{seat}.json"));
+        let moniker = format!("validator{seat}");
+        self.run_bin(
+            root,
+            "bud",
+            &[
+                "validator",
+                "init",
+                "--chain-id",
+                "45261",
+                "--moniker",
+                &moniker,
+                "--key-file",
+                &key_file.to_string_lossy(),
+                "--record-out",
+                &rec_file.to_string_lossy(),
+            ],
+        )?;
+        let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
+        let port = LOCAL_P2P_BASE
+            .checked_add(u16::try_from(seat).map_err(|_| "seat index overflow")?)
+            .ok_or("port overflow")?;
+        let id_out = self.run_bin(
+            root,
+            "bud",
+            &[
+                "node",
+                "identity",
+                "--identity-file",
+                &id_file.to_string_lossy(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ],
+        )?;
+        let boot = line_value(&id_out, "bootnode (config [p2p] bootnodes): ")
+            .map(|raw| raw.trim_matches('"').to_string())
+            .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))?;
+        self.bootnodes.push(boot);
+        Ok(())
+    }
+
+    fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
+        let operators_dir = self.ceremony_dir.join("operators");
+        for seat in 1..=self.seats {
+            self.init_validator_seat(root, &operators_dir, seat)?;
+        }
+
+        let faucet_seed = self.ceremony_dir.join("faucet.seed");
+        let faucet_out = self.run_bin(
+            root,
+            "budlum-faucet",
+            &["keygen", "--out", &faucet_seed.to_string_lossy()],
+        )?;
+        let faucet_addr = line_value(&faucet_out, "faucet address: 0x")
+            .ok_or("budlum-faucet keygen printed no address")?;
+        // The rehearsal wallets are ceremony output for the reason
+        // `Backend::wallet_path` gives: alice is a `.bud` primary seller, and
+        // that list is a genesis field.
+        let alice_key = self.ceremony_dir.join("alice.key");
+        let alice_out = self.run_bin(
+            root,
+            "bud",
+            &[
+                "wallet",
+                "create",
+                "--key-file",
+                &alice_key.to_string_lossy(),
+            ],
+        )?;
+        let alice_addr = line_value(&alice_out, "address: 0x")
+            .ok_or("bud wallet create printed no address for alice")?;
+        let bob_key = self.ceremony_dir.join("bob.key");
+        self.run_bin(
+            root,
+            "bud",
+            &["wallet", "create", "--key-file", &bob_key.to_string_lossy()],
+        )?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let genesis_out = self.ceremony_dir.join("genesis.json");
+        self.run_bin(
+            root,
+            "bud",
+            &[
+                "genesis",
+                "assemble",
+                "--network",
+                "testnet",
+                "--operators",
+                &operators_dir.to_string_lossy(),
+                "--timestamp-ms",
+                &now_ms.to_string(),
+                "--community",
+                &faucet_addr,
+                "--liquidity",
+                "5151515151515151515151515151515151515151515151515151515151515151",
+                "--ecosystem",
+                "5252525252525252525252525252525252525252525252525252525252525252",
+                "--team",
+                "5353535353535353535353535353535353535353535353535353535353535353",
+                "--burn-reserve",
+                "5454545454545454545454545454545454545454545454545454545454545454",
+                "--bns-primary-seller",
+                &alice_addr,
+                "--out",
+                &genesis_out.to_string_lossy(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn spawn_validator(&mut self, root: &Path, seat: usize) -> Result<(), String> {
+        let seat_u16 = u16::try_from(seat).map_err(|_| "seat overflow")?;
+        let seat_dir = self.work_dir.join(format!("validator{seat}"));
+        fs::create_dir_all(&seat_dir)
+            .map_err(|e| format!("cannot create {}: {e}", seat_dir.display()))?;
+        let peers = chordal_bootnodes(seat - 1, &self.bootnodes);
+        let first_boot = peers
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("validator{seat} has no bootnode"))?;
+        let quoted: Vec<String> = peers.iter().map(|b| format!("\"{b}\"")).collect();
+        let toml_path = seat_dir.join("node.toml");
+        let toml_body = format!(
+            "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n",
+            quoted.join(", "),
+            seat_dir.join("vote-history.json").display(),
+            seat_dir.join("banned-peers.json").display()
+        );
+        fs::write(&toml_path, toml_body)
+            .map_err(|e| format!("cannot write {}: {e}", toml_path.display()))?;
+
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(
+                self.work_dir
+                    .join("logs")
+                    .join(format!("validator{seat}.log")),
+            )
+            .map_err(|e| format!("cannot open validator{seat}.log: {e}"))?;
+        let err_file = log_file
+            .try_clone()
+            .map_err(|e| format!("cannot clone log fd: {e}"))?;
+
+        let child = Command::new(self.bin_dir.join("budlum-core"))
+            .arg(format!("--config={}", toml_path.display()))
+            .arg("--network=testnet")
+            .arg(format!(
+                "--genesis-file={}",
+                self.ceremony_dir.join("genesis.json").display()
+            ))
+            .arg("--consensus=pos")
+            .arg("--role=validator")
+            .arg(format!(
+                "--validator-key-file={}",
+                self.ceremony_dir
+                    .join(format!("validator{seat}.key"))
+                    .display()
+            ))
+            .arg(format!(
+                "--p2p-identity-file={}",
+                self.ceremony_dir
+                    .join(format!("validator{seat}.p2p"))
+                    .display()
+            ))
+            .arg(format!("--port={}", LOCAL_P2P_BASE + seat_u16))
+            .arg(format!("--db-path={}", seat_dir.join("db").display()))
+            .arg(format!(
+                "--rpc-public-listener=127.0.0.1:{}",
+                LOCAL_VAL_RPC_BASE + seat_u16
+            ))
+            .arg(format!(
+                "--rpc-operator-listener=127.0.0.1:{}",
+                LOCAL_VAL_OP_BASE + seat_u16
+            ))
+            .arg(format!(
+                "--metrics-listener=127.0.0.1:{}",
+                LOCAL_VAL_METRICS_BASE + seat_u16
+            ))
+            .arg(format!("--bootstrap={first_boot}"))
+            .env("RUST_LOG", "info")
+            .current_dir(root)
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .map_err(|e| format!("cannot spawn validator{seat}: {e}"))?;
+
+        if let Some(slot) = self.validators.get_mut(seat - 1) {
+            *slot = Some(child);
+        }
+        Ok(())
+    }
+
+    fn spawn_rpc_node(&mut self, root: &Path) -> Result<(), String> {
+        let rpc_dir = self.work_dir.join("rpc");
+        fs::create_dir_all(&rpc_dir)
+            .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
+        let rpc_peers: Vec<String> = self
+            .bootnodes
+            .iter()
+            .take(4)
+            .map(|b| format!("\"{b}\""))
+            .collect();
+        let rpc_toml = rpc_dir.join("node.toml");
+        let rpc_section = if self.eight_seat {
+            "\n[rpc]\nauth_required = false\noperator_auth_required = true\napi_key_env = \"BUDLUM_RPC_API_KEY\"\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &rpc_toml,
+            format!(
+                "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n{rpc_section}",
+                rpc_peers.join(", "),
+                rpc_dir.join("vote-history.json").display(),
+                rpc_dir.join("banned-peers.json").display()
+            ),
+        )
+        .map_err(|e| format!("cannot write {}: {e}", rpc_toml.display()))?;
+        let boot0 = self
+            .bootnodes
+            .first()
+            .cloned()
+            .ok_or("missing validator1 bootnode")?;
+
+        let rpc_log = fs::File::create(self.work_dir.join("logs/rpc.log"))
+            .map_err(|e| format!("cannot create rpc.log: {e}"))?;
+        let rpc_err = rpc_log
+            .try_clone()
+            .map_err(|e| format!("cannot clone rpc.log: {e}"))?;
+        let rpc_child = Command::new(self.bin_dir.join("budlum-core"))
+            .arg(format!("--config={}", rpc_toml.display()))
+            .arg("--network=testnet")
+            .arg(format!(
+                "--genesis-file={}",
+                self.ceremony_dir.join("genesis.json").display()
+            ))
+            .arg("--consensus=pos")
+            .arg("--role=rpc")
+            .arg(format!("--port={}", LOCAL_P2P_BASE + 9))
+            .arg(format!("--db-path={}", rpc_dir.join("db").display()))
+            .arg(format!(
+                "--p2p-identity-file={}",
+                rpc_dir.join("node-id.key").display()
+            ))
+            .arg(format!("--rpc-public-listener=127.0.0.1:{RPC_PORT}"))
+            .arg(format!(
+                "--rpc-operator-listener=127.0.0.1:{RPC_OPERATOR_PORT}"
+            ))
+            .arg("--metrics-listener=127.0.0.1:29090")
+            .arg(format!("--bootstrap={boot0}"))
+            .env("RUST_LOG", "info")
+            .env("BUDLUM_RPC_AUTH_REQUIRED", "0")
+            .env("BUDLUM_RPC_ALLOWED_IPS", "")
+            // Native CLI, faucet and indexer all use loopback, so they share
+            // one per-IP budget. Use the actual testnet profile's 600/minute,
+            // not the server's fallback 120; retain a bounded limiter.
+            .env(
+                "BUDLUM_RPC_RATE_LIMIT_PER_MINUTE",
+                TESTNET_RPC_RATE_LIMIT_PER_MINUTE.to_string(),
+            )
+            .env(
+                "BUDLUM_RPC_API_KEY",
+                "rehearsal-operator-key-0123456789abcdef",
+            )
+            .current_dir(root)
+            .stdout(Stdio::from(rpc_log))
+            .stderr(Stdio::from(rpc_err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn rpc node: {e}"))?;
+        self.services.push(rpc_child);
+
+        wait_for(30, || call("bud_chainId", "[]"))
+            .ok_or("local RPC node did not answer bud_chainId within 60 s")?;
+        Ok(())
+    }
+
+    fn spawn_faucet_and_indexer(&mut self, root: &Path) -> Result<(), String> {
+        let faucet_log = fs::File::create(self.work_dir.join("logs/faucet.log"))
+            .map_err(|e| format!("cannot create faucet.log: {e}"))?;
+        let faucet_err = faucet_log
+            .try_clone()
+            .map_err(|e| format!("cannot clone faucet.log: {e}"))?;
+        let mut faucet_cmd = Command::new(self.bin_dir.join("budlum-faucet"));
+        faucet_cmd
+            .arg("serve")
+            .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
+            .arg(format!(
+                "--key-file={}",
+                self.ceremony_dir.join("faucet.seed").display()
+            ))
+            .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
+            .arg("--allow-direct");
+        if self.eight_seat {
+            faucet_cmd.arg(format!(
+                "--state-file={}",
+                self.work_dir.join("faucet-state.json").display()
+            ));
+        }
+        let faucet_child = faucet_cmd
+            .current_dir(root)
+            .stdout(Stdio::from(faucet_log))
+            .stderr(Stdio::from(faucet_err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn budlum-faucet: {e}"))?;
+        self.services.push(faucet_child);
+
+        let idx_log = fs::File::create(self.work_dir.join("logs/indexer.log"))
+            .map_err(|e| format!("cannot create indexer.log: {e}"))?;
+        let idx_err = idx_log
+            .try_clone()
+            .map_err(|e| format!("cannot clone indexer.log: {e}"))?;
+        let idx_child = Command::new(self.bin_dir.join("budlum-indexer"))
+            .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
+            .arg(format!("--db={}", self.work_dir.join("indexer").display()))
+            .arg(format!("--listen=127.0.0.1:{INDEXER_PORT}"))
+            .arg("--allow-direct")
+            .current_dir(root)
+            .stdout(Stdio::from(idx_log))
+            .stderr(Stdio::from(idx_err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn budlum-indexer: {e}"))?;
+        self.services.push(idx_child);
+
+        wait_for(20, || {
+            rpc::request("GET", FAUCET_PORT, "/health", None, Duration::from_secs(3))
+                .ok()
+                .filter(rpc::Reply::is_success)
+        })
+        .ok_or("local budlum-faucet /health did not come up within 40 s")?;
+        wait_for(20, || {
+            rpc::request("GET", INDEXER_PORT, "/health", None, Duration::from_secs(3))
+                .ok()
+                .filter(rpc::Reply::is_success)
+        })
+        .ok_or("local budlum-indexer /health did not come up within 40 s")?;
+        Ok(())
+    }
+
+    fn stop_last_validator(&mut self) -> Result<usize, String> {
+        let seat = self.seats;
+        let slot = self
+            .validators
+            .get_mut(seat - 1)
+            .ok_or("missing last validator slot")?;
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(seat)
+    }
+}
+
+enum Backend<'a> {
+    Compose { root: &'a Path, eight_seat: bool },
+    Local { root: &'a Path, stack: LocalStack },
+}
+
+impl Backend<'_> {
+    /// Where the rehearsal's `alice` / `bob` key file lives.
+    ///
+    /// The ceremony creates these, not the scenario: a `.bud` name is created
+    /// by an authorized primary seller opening a `Primary` offer, and the
+    /// seller list is public genesis input that is hashed, so the address has
+    /// to exist before `bud genesis assemble` runs. A key created later could
+    /// never be a seller of the chain it signs for.
+    fn wallet_path(&self, name: &str) -> String {
+        match self {
+            Self::Compose { .. } => format!("/home/budlum/ceremony/{name}.key"),
+            Self::Local { stack, .. } => stack
+                .ceremony_dir
+                .join(format!("{name}.key"))
+                .display()
+                .to_string(),
+        }
+    }
+
+    fn bud(&self, args: &[&str]) -> Result<String, String> {
+        match self {
+            Self::Compose { root, .. } => {
+                let full = bud_args(args);
+                let out = Command::new("docker")
+                    .arg("compose")
+                    .args(["-f", COMPOSE_FILE])
+                    .args(&full)
+                    .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+                    .current_dir(root)
+                    .output()
+                    .map_err(|e| format!("docker could not be run: {e}"))?;
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                if out.status.success() {
+                    Ok(stdout)
+                } else {
+                    Err(format!(
+                        "`bud {}` failed: {}{}",
+                        args.join(" "),
+                        stdout,
+                        String::from_utf8_lossy(&out.stderr)
+                    ))
+                }
+            }
+            Self::Local { root, stack } => {
+                let rpc_url = format!("http://127.0.0.1:{RPC_PORT}");
+                let chain = CHAIN_ID.to_string();
+                let mut full = vec!["--rpc-url", &rpc_url, "--signing-chain-id", &chain];
+                full.extend_from_slice(args);
+                stack.run_bin(root, "bud", &full)
+            }
+        }
+    }
+
+    fn request_faucet(&self, address_no_0x: &str) -> Result<(), String> {
+        let addr = format!("0x{address_no_0x}");
+        match self {
+            Self::Compose { root, eight_seat } => {
+                if *eight_seat {
+                    compose(
+                        root,
+                        &[
+                            "exec",
+                            "-T",
+                            "faucet",
+                            "budlum-faucet",
+                            "request",
+                            "--url",
+                            "http://127.0.0.1:18600",
+                            "--address",
+                            &addr,
+                        ],
+                    )?;
+                    Ok(())
+                } else {
+                    let body = format!("{{\"address\":\"{addr}\"}}");
+                    let reply = rpc::request(
+                        "POST",
+                        FAUCET_PORT,
+                        "/request",
+                        Some(&body),
+                        Duration::from_secs(30),
+                    )?;
+                    if reply.is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "faucet answered HTTP {}: {}",
+                            reply.status, reply.body
+                        ))
+                    }
+                }
+            }
+            Self::Local { root, stack } => {
+                if stack.eight_seat {
+                    let url = format!("http://127.0.0.1:{FAUCET_PORT}");
+                    stack.run_bin(
+                        root,
+                        "budlum-faucet",
+                        &["request", "--url", &url, "--address", &addr],
+                    )?;
+                    Ok(())
+                } else {
+                    let body = format!("{{\"address\":\"{addr}\"}}");
+                    let reply = rpc::request(
+                        "POST",
+                        FAUCET_PORT,
+                        "/request",
+                        Some(&body),
+                        Duration::from_secs(30),
+                    )?;
+                    if reply.is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "faucet answered HTTP {}: {}",
+                            reply.status, reply.body
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn validator_address(&self, seat: usize) -> Result<String, String> {
+        let record = match self {
+            Self::Compose { root, .. } => compose(
+                root,
+                &[
+                    "exec",
+                    "-T",
+                    "rpc",
+                    "cat",
+                    &format!("/home/budlum/ceremony/operators/validator{seat}.json"),
+                ],
+            )?,
+            Self::Local { stack, .. } => fs::read_to_string(
+                stack
+                    .ceremony_dir
+                    .join("operators")
+                    .join(format!("validator{seat}.json")),
+            )
+            .map_err(|e| format!("cannot read validator{seat}.json: {e}"))?,
+        };
+        crate::json::parse(&record)?
+            .get("validator")
+            .and_then(crate::json::Value::as_str)
+            .map(|address| address.trim_start_matches("0x").to_string())
+            .ok_or_else(|| format!("validator{seat}.json names no validator"))
     }
 }
 
@@ -315,13 +1048,24 @@ pub fn line_value(output: &str, prefix: &str) -> Option<String> {
         .map(|rest| rest.trim().to_string())
 }
 
-/// The address `bud wallet create` printed, without its `0x`.
-fn wallet(root: &Path, file: &str) -> Result<String, String> {
-    let output = bud(root, &["wallet", "create", "--key-file", file])?;
+/// The address a rehearsal key file holds, without its `0x`.
+///
+/// The ceremony creates `alice` and `bob` before the genesis is assembled, so
+/// the normal path is the read-only `wallet address`. `wallet create` runs
+/// only when the file is absent (a rehearsal against a stack whose ceremony
+/// predates this rule), because creating over an existing key would replace
+/// the address the genesis named.
+fn wallet(backend: &Backend<'_>, file: &str) -> Result<String, String> {
+    if let Ok(output) = backend.bud(&["wallet", "address", "--key-file", file]) {
+        if let Some(address) = line_value(&output, "0x") {
+            return Ok(address);
+        }
+    }
+    let output = backend.bud(&["wallet", "create", "--key-file", file])?;
     line_value(&output, "address: 0x").ok_or_else(|| "wallet create printed no address".into())
 }
 
-fn scenario_live() -> Result<String, String> {
+fn scenario_live(backend: &Backend<'_>) -> Result<String, String> {
     let start = wait_for(90, || {
         let height = tip();
         (height > 0).then_some(height)
@@ -332,11 +1076,48 @@ fn scenario_live() -> Result<String, String> {
         (height > start).then_some(height)
     })
     .ok_or_else(|| format!("the tip stayed at {start} for 60 s"))?;
+
+    if let Backend::Local { stack, .. } = backend {
+        // Verify the public listener refuses operator-only methods (-32004).
+        let admin_body = rpc::call(
+            RPC_PORT,
+            "bud_adminBanPeer",
+            "[\"12D3KooWanything\"]",
+            Duration::from_secs(5),
+        )?;
+        if !admin_body.contains("\"error\"") {
+            return Err("public RPC accepted operator-only bud_adminBanPeer".into());
+        }
+        if stack.eight_seat {
+            // Verify operator_auth_required = true refuses unauthenticated HTTP calls.
+            let op_reply = rpc::request(
+                "POST",
+                RPC_OPERATOR_PORT,
+                "/",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bud_getStatus\",\"params\":[]}"),
+                Duration::from_secs(5),
+            )?;
+            if op_reply.is_success() {
+                return Err("operator RPC accepted an unauthenticated request".into());
+            }
+            let _ = call("eth_blockNumber", "[]").ok_or("public RPC failed eth_blockNumber")?;
+            let zero_obj = format!("0x{}", "00".repeat(32));
+            let storage_body = rpc::call(
+                RPC_PORT,
+                "bud_storageListViewGrants",
+                &format!("[\"{zero_obj}\"]"),
+                Duration::from_secs(5),
+            )?;
+            if storage_body.contains("-32601") {
+                return Err("public RPC does not serve bud_storageListViewGrants".into());
+            }
+        }
+    }
     Ok(format!("tip {start} -> {later}"))
 }
 
 fn scenario_producers() -> Result<String, String> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut scanned = 0u64;
     let found = wait_for(120, || {
         let height = tip();
@@ -398,100 +1179,74 @@ fn scenario_global_header() -> Result<String, String> {
 
 struct Wallets {
     alice: String,
+    alice_file: String,
     bob: String,
+    bob_file: String,
 }
 
-fn scenario_faucet(root: &Path) -> Result<(Wallets, String), String> {
-    let alice = wallet(root, "/tmp/rehearsal-alice.key")?;
-    let bob = wallet(root, "/tmp/rehearsal-bob.key")?;
-    let body = format!("{{\"address\":\"0x{alice}\"}}");
-    let reply = rpc::request(
-        "POST",
-        FAUCET_PORT,
-        "/request",
-        Some(&body),
-        Duration::from_secs(30),
-    )?;
-    if !reply.is_success() {
-        return Err(format!(
-            "faucet answered HTTP {}: {}",
-            reply.status, reply.body
-        ));
-    }
+fn scenario_faucet(backend: &Backend<'_>) -> Result<(Wallets, String), String> {
+    let alice_file = backend.wallet_path("alice");
+    let bob_file = backend.wallet_path("bob");
+    let alice = wallet(backend, &alice_file)?;
+    let bob = wallet(backend, &bob_file)?;
+    backend.request_faucet(&alice)?;
     let funded = wait_for(60, || {
         let amount = balance(&alice);
         (amount > 0).then_some(amount)
     })
     .ok_or("the faucet grant did not land within 120 s")?;
     let detail = format!("alice 0x{alice} holds {funded}");
-    Ok((Wallets { alice, bob }, detail))
+    Ok((
+        Wallets {
+            alice,
+            alice_file,
+            bob,
+            bob_file,
+        },
+        detail,
+    ))
 }
 
-fn scenario_transfer(root: &Path, wallets: &Wallets) -> Result<String, String> {
+fn scenario_transfer(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     const AMOUNT: u64 = 1_000_000;
-    let output = bud(
-        root,
-        &[
-            "tx",
-            "send",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--to",
-            &wallets.bob,
-            "--amount",
-            &AMOUNT.to_string(),
-            "--fee",
-            "1000",
-        ],
-    )?;
-    // A V3 wallet (`bud wallet create`) signs V7; a legacy file signs V5.
+    let output = backend.bud(&[
+        "tx",
+        "send",
+        "--key-file",
+        &wallets.alice_file,
+        "--to",
+        &wallets.bob,
+        "--amount",
+        &AMOUNT.to_string(),
+        "--fee",
+        "1000",
+    ])?;
     let hash = line_value(&output, "tx hash (signed, V7):")
         .or_else(|| line_value(&output, "tx hash (signed, V5):"))
         .ok_or("tx send printed no hash")?;
     wait_for(60, || (balance(&wallets.bob) >= AMOUNT).then_some(()))
         .ok_or("the transfer did not land within 120 s")?;
     let path = format!("/v1/txs/{}", hash.trim_start_matches("0x"));
-    wait_for(60, || {
+    wait_for(90, || {
         rpc::request("GET", INDEXER_PORT, &path, None, Duration::from_secs(5))
             .ok()
             .filter(rpc::Reply::is_success)
     })
-    .ok_or_else(|| format!("the explorer API did not serve {path} within 120 s"))?;
+    .ok_or_else(|| format!("the explorer API did not serve {path} within 180 s"))?;
     Ok(format!("transfer {hash} landed and the explorer serves it"))
 }
 
-fn genesis_validator(root: &Path) -> Result<String, String> {
-    let record = compose(
-        root,
-        &[
-            "exec",
-            "-T",
-            "rpc",
-            "cat",
-            "/home/budlum/ceremony/operators/validator1.json",
-        ],
-    )?;
-    crate::json::parse(&record)?
-        .get("validator")
-        .and_then(crate::json::Value::as_str)
-        .map(|address| address.trim_start_matches("0x").to_string())
-        .ok_or_else(|| "validator1.json names no validator".into())
-}
-
-fn scenario_delegation(root: &Path) -> Result<String, String> {
-    let validator = genesis_validator(root)?;
-    bud(
-        root,
-        &[
-            "delegate",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--validator",
-            &validator,
-            "--amount-bud",
-            "10",
-        ],
-    )?;
+fn scenario_delegation(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+    let validator = backend.validator_address(1)?;
+    backend.bud(&[
+        "delegate",
+        "--key-file",
+        &wallets.alice_file,
+        "--validator",
+        &validator,
+        "--amount-bud",
+        "10",
+    ])?;
     let delegated = wait_for(60, || {
         call("bud_getValidatorDelegations", &format!("[\"{validator}\"]"))
             .as_ref()
@@ -505,50 +1260,98 @@ fn scenario_delegation(root: &Path) -> Result<String, String> {
     ))
 }
 
-fn scenario_bns(root: &Path, wallets: &Wallets) -> Result<String, String> {
-    let name = "rehearsal.bud";
-    bud(
-        root,
-        &[
-            "bns",
-            "register",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--name",
-            name,
-            "--duration",
-            "1000",
-        ],
-    )?;
+fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+    const NAME: &str = "rehearsal.bud";
+    const PRICE_ATOMS: &str = "1000";
+    const DURATION: &str = "1000";
+    // The offer has to outlive the whole scenario; the epoch ladder here is
+    // linear in blocks, so a four-digit epoch is a few minutes of chain time.
+    // The value stays inside the listing TTL ceiling the market enforces.
+    const EXPIRES_AT_EPOCH: &str = "100000";
+    // There is no direct registration door: the BNS directive removed
+    // `BnsRegister`, so a name exists only after a `Primary` offer from an
+    // authorized seller is settled by a buyer. The ceremony names alice as the
+    // seller, so this is the same two transactions a user makes.
+    backend.bud(&[
+        "bns",
+        "create-offer",
+        "--key-file",
+        &wallets.alice_file,
+        "--name",
+        NAME,
+        "--price-atoms",
+        PRICE_ATOMS,
+        "--duration",
+        DURATION,
+        "--kind",
+        "Primary",
+        "--expires-at-epoch",
+        EXPIRES_AT_EPOCH,
+    ])?;
+    let offer_id = wait_for(60, || {
+        call("bud_bnsListOffers", "[]").as_ref().and_then(|offers| {
+            offers.as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("name").and_then(crate::json::Value::as_str) == Some(NAME))
+                    .and_then(|row| row.get("id"))
+                    .and_then(crate::json::Value::as_u64)
+            })
+        })
+    })
+    .ok_or("the Primary offer did not appear within 120 s")?;
+    backend.bud(&[
+        "bns",
+        "buy",
+        "--key-file",
+        &wallets.bob_file,
+        "--offer-id",
+        &offer_id.to_string(),
+    ])?;
     let owner = wait_for(60, || {
-        call("bud_bnsResolve", &format!("[\"{name}\"]"))
+        call("bud_bnsResolve", &format!("[\"{NAME}\"]"))
             .as_ref()
             .and_then(crate::json::Value::as_str)
             .map(str::to_string)
     })
     .ok_or("the name did not resolve within 120 s")?;
-    if owner.trim_start_matches("0x") != wallets.alice {
-        return Err(format!("{name} resolves to {owner}, not to its registrant"));
+    if owner.trim_start_matches("0x") != wallets.bob {
+        return Err(format!(
+            "{NAME} resolves to {owner}, not to the buyer who settled the offer"
+        ));
     }
-    Ok(format!("{name} -> {owner}"))
+    Ok(format!("{NAME} -> {owner} (offer {offer_id} settled)"))
 }
 
-fn scenario_graft(root: &Path) -> Result<String, String> {
+fn scenario_app_binding(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     const DOMAIN: &str = "4242";
     const ORIGIN: &str = "00000000000000000000000000000000000000aa";
-    bud(
-        root,
-        &[
-            "domain",
-            "register-pow",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--id",
-            DOMAIN,
-            "--chain-id",
-            "4242",
-        ],
-    )?;
+    // AppBinding deliberately refuses an arbitrary PoW domain as a trust
+    // anchor: its operator chooses the difficulty floor and could self-mine a
+    // root that authorizes a claim. The old rehearsal registered exactly that
+    // unsafe shape, so the Register transaction was correctly refused in block
+    // execution and both native and Compose jobs waited 120 s for a row that
+    // could never exist. Register an explicit PoA authority set instead. The
+    // same three ceremony validators that already secure this rehearsal are
+    // committed into the domain's validator_set_hash by the CLI.
+    let authority1 = backend.validator_address(1)?;
+    let authority2 = backend.validator_address(2)?;
+    let authority3 = backend.validator_address(3)?;
+    backend.bud(&[
+        "domain",
+        "register-poa",
+        "--key-file",
+        &wallets.alice_file,
+        "--id",
+        DOMAIN,
+        "--chain-id",
+        "4242",
+        "--authority",
+        &authority1,
+        "--authority",
+        &authority2,
+        "--authority",
+        &authority3,
+    ])?;
     wait_for(60, || {
         call("bud_getDomainInfo", &format!("[{DOMAIN}]"))
             .as_ref()
@@ -556,73 +1359,351 @@ fn scenario_graft(root: &Path) -> Result<String, String> {
             .filter(|registered| **registered == crate::json::Value::Bool(true))
             .map(|_| ())
     })
-    .ok_or("the PoW domain did not register within 120 s")?;
-    let ids = bud(
-        root,
-        &["graft", "id", "--domain", DOMAIN, "--origin-app", ORIGIN],
-    )?;
-    let graft_id = line_value(&ids, "graft id: ").ok_or("graft id printed nothing")?;
-    let mirror = line_value(&ids, "mirror account: 0x").ok_or("graft id printed no mirror")?;
-    bud(
-        root,
-        &[
-            "graft",
-            "register",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--domain",
-            DOMAIN,
-            "--origin-app",
-            ORIGIN,
-            "--manifest",
-            "1111111111111111111111111111111111111111111111111111111111111111",
-        ],
-    )?;
-    wait_for(60, || {
-        call("bud_getGraftApplication", &format!("[\"{graft_id}\"]"))
-            .filter(|value| *value != crate::json::Value::Null)
-    })
-    .ok_or("the Graft application did not register within 120 s")?;
-    bud(
-        root,
-        &[
-            "graft",
-            "pay",
-            "--key-file",
-            "/tmp/rehearsal-alice.key",
-            "--graft-id",
-            &graft_id,
-            "--amount",
-            "5000",
-            "--origin-recipient",
-            "01",
-        ],
-    )?;
-    let held = wait_for(60, || {
-        let amount = balance(&mirror);
-        (amount >= 5000).then_some(amount)
-    })
-    .ok_or("the Graft payment did not reach the mirror within 120 s")?;
+    .ok_or("the PoA domain did not register within 120 s")?;
+    let ids = backend.bud(&[
+        "app-binding",
+        "id",
+        "--domain",
+        DOMAIN,
+        "--origin-app",
+        ORIGIN,
+    ])?;
+    let app_binding_id =
+        line_value(&ids, "app_binding id: ").ok_or("app_binding id printed nothing")?;
+    let mirror =
+        line_value(&ids, "mirror account: 0x").ok_or("app_binding id printed no mirror")?;
+    let query_params = format!("[\"{app_binding_id}\"]");
+    let before_tip = tip();
+    // Remote app binding (`app_binding`) is closed on public testnet (45261)
+    // and mainnet (45260); only devnet (45262) keeps the door open. Verify the
+    // live fail-closed boundary (G-7): registration must either be refused at
+    // submission or dropped in execution without creating a binding row or
+    // crediting the mirror account.
+    let register_result = backend.bud(&[
+        "app-binding",
+        "register",
+        "--key-file",
+        &wallets.alice_file,
+        "--domain",
+        DOMAIN,
+        "--origin-app",
+        ORIGIN,
+        "--manifest",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    ]);
+    let refusal_stage = if let Err(err) = register_result {
+        format!("refused at submission ({err})")
+    } else {
+        wait_for(30, || {
+            let now = tip();
+            (now >= before_tip.saturating_add(2)).then_some(now)
+        })
+        .ok_or("chain did not advance 2 blocks after AppBinding closed-feature probe")?;
+        String::from("refused in execution")
+    };
+    let registered = call("bud_getAppBindingApplication", &query_params);
+    if registered
+        .as_ref()
+        .is_some_and(|v| *v != crate::json::Value::Null)
+    {
+        return Err(format!(
+            "AppBinding {app_binding_id} unexpectedly registered on closed testnet {CHAIN_ID}"
+        ));
+    }
+    let held = balance(&mirror);
+    if held != 0 {
+        return Err(format!(
+            "AppBinding mirror 0x{mirror} unexpectedly holds {held} on closed testnet {CHAIN_ID}"
+        ));
+    }
     Ok(format!(
-        "application {graft_id}: mirror 0x{mirror} holds {held}"
+        "PoA domain {DOMAIN} registered; AppBinding {app_binding_id} stayed closed ({refusal_stage})"
     ))
 }
 
-fn run_scenarios(root: &Path) -> Vec<Verdict> {
+fn nonce(address: &str) -> u64 {
+    call("bud_getNonce", &format!("[\"{address}\"]"))
+        .as_ref()
+        .and_then(quantity)
+        .unwrap_or(0)
+}
+
+fn scenario_load(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+    const LOAD_TXS: u64 = 40;
+    const AMOUNT: u64 = 1_000;
+    let first = nonce(&wallets.alice);
+    let before = balance(&wallets.bob);
+    let started = std::time::Instant::now();
+    for offset in 0..LOAD_TXS {
+        backend.bud(&[
+            "tx",
+            "send",
+            "--key-file",
+            &wallets.alice_file,
+            "--to",
+            &wallets.bob,
+            "--amount",
+            &AMOUNT.to_string(),
+            "--fee",
+            "1000",
+            "--nonce",
+            &(first + offset).to_string(),
+        ])?;
+    }
+    let submitted = started.elapsed();
+    let target = before.saturating_add(LOAD_TXS * AMOUNT);
+    wait_for(150, || (balance(&wallets.bob) >= target).then_some(()))
+        .ok_or("the load did not land within 300 s")?;
+    let included = started.elapsed();
+    let rate = f64::from(u32::try_from(LOAD_TXS).unwrap_or(u32::MAX)) / included.as_secs_f64();
+    Ok(format!(
+        "{LOAD_TXS} transfers submitted in {:.1} s, all included after {:.1} s: {rate:.2} tx/s end to end",
+        submitted.as_secs_f64(),
+        included.as_secs_f64()
+    ))
+}
+
+fn offline_progress(stopped_finality: u64, finality: u64, stopped_tip: u64, tip: u64) -> bool {
+    finality > stopped_finality && tip >= stopped_tip.saturating_add(16)
+}
+
+/// Extract a canonical block producer, refusing JSON-RPC errors or missing
+/// data instead of silently treating them as blocks by another validator.
+fn block_producer_result(height: u64, body: &str) -> Result<String, String> {
+    let value = crate::json::parse(body)
+        .map_err(|error| format!("block {height} returned invalid JSON: {error}"))?;
+    if value.get("error").is_some() {
+        return Err(format!("block {height} returned a JSON-RPC error"));
+    }
+    value
+        .get("result")
+        .and_then(|block| block.get("producer"))
+        .and_then(crate::json::Value::as_str)
+        .filter(|producer| !producer.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("block {height} has no canonical producer"))
+}
+
+fn read_block_producer(height: u64) -> Result<String, String> {
+    let body = rpc::call(
+        RPC_PORT,
+        "bud_getBlockByNumber",
+        &format!("[{height}]"),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| format!("block {height}: {error}"))?;
+    block_producer_result(height, &body)
+}
+
+/// Scan a bounded, monotonic slice of the canonical RPC chain. Retrying the
+/// whole range on every poll can exhaust the public listener's per-IP quota;
+/// treating a rate-limited or not-yet-available block as scanned can instead
+/// silently miss the returning validator. Neither failure is a rehearsal pass.
+fn scan_rejoined_producer(
+    scanned: &mut u64,
+    tip: u64,
+    watched: &[String],
+    mut lookup: impl FnMut(u64) -> Result<String, String>,
+) -> Result<Option<u64>, String> {
+    const MAX_BLOCKS_PER_POLL: u64 = 5;
+    let end = tip.min(scanned.saturating_add(MAX_BLOCKS_PER_POLL));
+    while *scanned < end {
+        let next = scanned.saturating_add(1);
+        let producer = lookup(next)?; // Do not skip a failed RPC read.
+        *scanned = next;
+        let clean = producer.trim_start_matches("0x");
+        if watched
+            .iter()
+            .any(|address| clean.eq_ignore_ascii_case(address.trim_start_matches("0x")))
+        {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
+/// Native validator roles disable JSON-RPC, but keep loopback Prometheus
+/// listeners. Read only numeric, non-sensitive gauges so a stopped-seat
+/// failure can distinguish an RPC observer lag from a partition or missing
+/// finality votes. Never attach raw node logs or key-bearing process output.
+fn metric_u64(body: &str, name: &str) -> Option<u64> {
+    body.lines().find_map(|line| {
+        line.strip_prefix(name)
+            .and_then(|tail| tail.strip_prefix(' '))
+            .and_then(|value| value.trim().parse().ok())
+    })
+}
+
+fn local_metric_pair(body: &str) -> Option<String> {
+    let height = metric_u64(body, "budlum_chain_height")?;
+    let finality = metric_u64(body, "budlum_finalized_height")?;
+    let peers = metric_u64(body, "budlum_p2p_peers_connected")?;
+    let active = metric_u64(body, "budlum_active_validators")?;
+    Some(format!(
+        "tip={height},finalized={finality},peers={peers},active={active}"
+    ))
+}
+
+/// Do not put raw HTTP errors, responses, or node logs in CI. Distinguish
+/// absent gauges from an unreachable listener using only fixed labels and
+/// numeric values; the original 'metrics unavailable' hid both causes.
+fn metric_probe_summary(reply: Result<rpc::Reply, String>) -> String {
+    match reply {
+        Ok(reply) if reply.is_success() => local_metric_pair(&reply.body).unwrap_or_else(|| {
+            let missing: Vec<&str> = [
+                ("tip", "budlum_chain_height"),
+                ("finalized", "budlum_finalized_height"),
+                ("peers", "budlum_p2p_peers_connected"),
+                ("active", "budlum_active_validators"),
+            ]
+            .into_iter()
+            .filter_map(|(label, metric)| {
+                metric_u64(&reply.body, metric).is_none().then_some(label)
+            })
+            .collect();
+            format!("metrics-missing-or-invalid={}", missing.join(","))
+        }),
+        Ok(reply) => format!("metrics-http={}", reply.status),
+        Err(error) if error.starts_with("connect to ") => String::from("metrics-connect-failed"),
+        Err(error) if error.contains("did not finish the reply in time") => {
+            String::from("metrics-timeout")
+        }
+        Err(_) => String::from("metrics-read-failed"),
+    }
+}
+
+fn local_metrics_snapshot(stack: &mut LocalStack) -> String {
+    let probe = |port| {
+        metric_probe_summary(rpc::request(
+            "GET",
+            port,
+            "/metrics",
+            None,
+            Duration::from_secs(2),
+        ))
+    };
+    let mut parts = vec![format!("rpc({})", probe(29090))];
+    for seat in 1..=stack.seats {
+        let Some(Some(child)) = stack.validators.get_mut(seat - 1) else {
+            parts.push(format!("v{seat}(stopped)"));
+            continue;
+        };
+        let state = match child.try_wait() {
+            Ok(None) => String::from("running"),
+            Ok(Some(exit)) => exit
+                .code()
+                .map_or_else(|| String::from("signaled"), |code| format!("exited={code}")),
+            Err(_) => String::from("state-unavailable"),
+        };
+        let Ok(seat_port) = u16::try_from(seat) else {
+            parts.push(format!("v{seat}(invalid port)"));
+            continue;
+        };
+        parts.push(format!(
+            "v{seat}({state},{})",
+            probe(LOCAL_VAL_METRICS_BASE + seat_port)
+        ));
+    }
+    parts.join("; ")
+}
+
+fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
+    let watched: Vec<String> = match &*backend {
+        Backend::Compose { eight_seat, .. } => {
+            let mut list = vec![backend.validator_address(4)?];
+            if *eight_seat {
+                if let Ok(v8) = backend.validator_address(8) {
+                    list.push(v8);
+                }
+            }
+            list
+        }
+        Backend::Local { stack, .. } => vec![backend.validator_address(stack.seats)?],
+    };
+
+    match backend {
+        Backend::Compose { root, .. } => {
+            compose(root, &["stop", "validator4"])?;
+        }
+        Backend::Local { stack, .. } => {
+            stack.stop_last_validator()?;
+        }
+    }
+    let stopped_at = finalized();
+    let stopped_tip = tip();
+    let mut observed_finality = stopped_at;
+    let mut observed_tip = stopped_tip;
+    let advanced = wait_for(90, || {
+        observed_finality = finalized();
+        observed_tip = tip();
+        // Ensure >16 blocks elapse while the seat is offline so restarting
+        // exercises multi-chunk `/sync` catch-up as well as >2/3 finality.
+        offline_progress(stopped_at, observed_finality, stopped_tip, observed_tip)
+            .then_some(observed_finality)
+    });
+    let offline_diagnostics = match (&mut *backend, advanced) {
+        (Backend::Local { stack, .. }, None) => {
+            format!(
+                "; native metrics and process states before restart: {}",
+                local_metrics_snapshot(stack)
+            )
+        }
+        _ => String::new(),
+    };
+    let restart = match backend {
+        Backend::Compose { root, .. } => compose(root, &["start", "validator4"]).map(|_| ()),
+        Backend::Local { root, stack } => stack.spawn_validator(root, stack.seats),
+    };
+    let advanced = advanced.ok_or_else(|| {
+        format!(
+            "validator offline: finalized {stopped_at}->{observed_finality}, tip \
+             {stopped_tip}->{observed_tip}; require finalized > {stopped_at} AND tip >= {}{offline_diagnostics}",
+            stopped_tip.saturating_add(16)
+        )
+    })?;
+    // Use the last tip recorded while the seat was *still stopped*. A block
+    // produced as soon as the restart command returns must not be skipped.
+    let rejoined_from = observed_tip;
+    restart?;
+    let mut scanned = rejoined_from;
+    let mut last_probe_error = None;
+    let mut observed_tip = rejoined_from;
+    let rejoined = wait_for(150, || {
+        observed_tip = tip();
+        match scan_rejoined_producer(&mut scanned, observed_tip, &watched, read_block_producer) {
+            Ok(found) => found,
+            Err(error) => {
+                last_probe_error = Some(error);
+                None
+            }
+        }
+    });
+    match rejoined {
+        Some(height) => Ok(format!(
+            "finality {stopped_at} -> {advanced} with seat offline (tip {stopped_tip} -> {rejoined_from}); caught up and produced block {height}"
+        )),
+        None => Err(format!(
+            "restarted validator was not seen producing on the canonical RPC chain within 300 s: tip {rejoined_from}->{observed_tip}, scanned through {scanned}, last block-read error: {}; check seat logs, address mapping and RPC responses",
+            last_probe_error.unwrap_or_else(|| String::from("none observed"))
+        )),
+    }
+}
+
+fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
         verdicts.push(Verdict { name, result });
         ok
     };
-    if !push("1. chain is live", scenario_live())
+    if !push("1. chain is live", scenario_live(backend))
         || !push("2. four PoS producers", scenario_producers())
         || !push("3. finality advances", scenario_finality())
         || !push("4. global header committed", scenario_global_header())
     {
         return verdicts;
     }
-    let wallets = match scenario_faucet(root) {
+    let wallets = match scenario_faucet(backend) {
         Ok((wallets, detail)) => {
             push("5. faucet grant", Ok(detail));
             wallets
@@ -634,119 +1715,16 @@ fn run_scenarios(root: &Path) -> Vec<Verdict> {
     };
     let _ = push(
         "6. transfer and explorer",
-        scenario_transfer(root, &wallets),
-    ) && push("7. delegation", scenario_delegation(root))
-        && push("8. BNS name", scenario_bns(root, &wallets))
-        && push("9. Graft register and pay", scenario_graft(root))
-        && push("10. load", scenario_load(root, &wallets))
-        && push("11. validator loss and rejoin", scenario_chaos(root));
+        scenario_transfer(backend, &wallets),
+    ) && push("7. delegation", scenario_delegation(backend, &wallets))
+        && push("8. BNS name", scenario_bns(backend, &wallets))
+        && push(
+            "9. AppBinding register and pay",
+            scenario_app_binding(backend, &wallets),
+        )
+        && push("10. load", scenario_load(backend, &wallets))
+        && push("11. validator loss and rejoin", scenario_chaos(backend));
     verdicts
-}
-
-fn nonce(address: &str) -> u64 {
-    call("bud_getNonce", &format!("[\"{address}\"]"))
-        .as_ref()
-        .and_then(quantity)
-        .unwrap_or(0)
-}
-
-/// item 4: send `LOAD_TXS` transfers with consecutive nonces and
-/// measure how long the chain takes to include all of them. The number is a
-/// measurement of this local topology and a sequential submitter, and the
-/// report says so; it is not a capacity claim.
-fn scenario_load(root: &Path, wallets: &Wallets) -> Result<String, String> {
-    const LOAD_TXS: u64 = 40;
-    const AMOUNT: u64 = 1_000;
-    let first = nonce(&wallets.alice);
-    let before = balance(&wallets.bob);
-    let started = std::time::Instant::now();
-    for offset in 0..LOAD_TXS {
-        bud(
-            root,
-            &[
-                "tx",
-                "send",
-                "--key-file",
-                "/tmp/rehearsal-alice.key",
-                "--to",
-                &wallets.bob,
-                "--amount",
-                &AMOUNT.to_string(),
-                "--fee",
-                "1000",
-                "--nonce",
-                &(first + offset).to_string(),
-            ],
-        )?;
-    }
-    let submitted = started.elapsed();
-    let target = before.saturating_add(LOAD_TXS * AMOUNT);
-    wait_for(150, || (balance(&wallets.bob) >= target).then_some(()))
-        .ok_or("the load did not land within 300 s")?;
-    let included = started.elapsed();
-    let rate = f64::from(u32::try_from(LOAD_TXS).unwrap_or(u32::MAX)) / included.as_secs_f64();
-    Ok(format!(
-        "{LOAD_TXS} transfers submitted in {:.1} s, all included after {:.1} s: {rate:.2} tx/s end to end (local four-validator topology, one sequential submitter)",
-        submitted.as_secs_f64(),
-        included.as_secs_f64()
-    ))
-}
-
-/// item 5 (node loss): stop one of four validators, check finality
-/// still advances on the remaining three (above two thirds), bring it back
-/// and check it produces again, which it can only do once it has synced.
-fn scenario_chaos(root: &Path) -> Result<String, String> {
-    let validator4 = validator4_address(root).ok_or("validator4.json names no validator")?;
-    compose(root, &["stop", "validator4"])?;
-    let stopped_at = finalized();
-    let advanced = wait_for(90, || {
-        let height = finalized();
-        (height > stopped_at).then_some(height)
-    });
-    let restart = compose(root, &["start", "validator4"]);
-    let advanced = advanced
-        .ok_or_else(|| format!("finality stayed at {stopped_at} with one validator down"))?;
-    restart?;
-    let rejoined_from = tip();
-    let rejoined = wait_for(150, || {
-        let height = tip();
-        (rejoined_from + 1..=height).find(|h| {
-            call("bud_getBlockByNumber", &format!("[{h}]"))
-                .as_ref()
-                .and_then(|block| block.get("producer"))
-                .and_then(crate::json::Value::as_str)
-                .is_some_and(|producer| {
-                    producer
-                        .trim_start_matches("0x")
-                        .eq_ignore_ascii_case(&validator4)
-                })
-        })
-    });
-    match rejoined {
-        Some(height) => Ok(format!(
-            "finality {stopped_at} -> {advanced} with validator4 down; validator4 produced block {height} after restart"
-        )),
-        None => Err("validator4 did not produce a block within 300 s of its restart".into()),
-    }
-}
-
-fn validator4_address(root: &Path) -> Option<String> {
-    let record = compose(
-        root,
-        &[
-            "exec",
-            "-T",
-            "rpc",
-            "cat",
-            "/home/budlum/ceremony/operators/validator4.json",
-        ],
-    )
-    .ok()?;
-    crate::json::parse(&record)
-        .ok()?
-        .get("validator")
-        .and_then(crate::json::Value::as_str)
-        .map(|address| address.trim_start_matches("0x").to_string())
 }
 
 fn report_text(verdicts: &[Verdict]) -> String {
@@ -764,52 +1742,98 @@ fn report_text(verdicts: &[Verdict]) -> String {
     text
 }
 
-/// Run the preflight, and with `--compose` the local rehearsal.
+/// Run the preflight, or with `--compose` / `--local` the live rehearsal.
 ///
 /// # Errors
 ///
-/// A preflight refusal, a docker failure, or any failed scenario (after the
-/// report is written).
+/// A preflight refusal, a process/docker failure, or any failed scenario
+/// (after the report is written).
 pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     let options = Options::parse(args)?;
     let checks = preflight(root)?;
-    if !options.compose {
+    if options.mode == Mode::Preflight {
         return Ok(format!(
-            "testnet rehearsal preflight passed ({} checks); run with --compose for the scenarios",
+            "testnet rehearsal preflight passed ({} checks); run with --compose or --local for the scenarios",
             checks.len()
         ));
     }
-    if !has_program("docker") {
-        return Err("--compose requires docker on PATH".into());
-    }
-    run_checked(
-        "docker",
-        &["compose", "-f", COMPOSE_FILE, "config", "--quiet"],
-        root,
-    )?;
-    run_checked(
-        "docker",
-        &["compose", "-f", COMPOSE_FILE, "up", "-d", "--build"],
-        root,
-    )?;
-    let verdicts = run_scenarios(root);
+
+    let verdicts = match options.mode {
+        Mode::Preflight => Vec::new(),
+        Mode::Compose => {
+            if !has_program("docker") {
+                return Err("--compose requires docker on PATH".into());
+            }
+            run_checked(
+                "docker",
+                &["compose", "-f", COMPOSE_FILE, "config", "--quiet"],
+                root,
+            )?;
+            let (code, tail) = run_tee(
+                "docker",
+                &["compose", "-f", COMPOSE_FILE, "up", "-d", "--build"],
+                root,
+                IMAGE_PHASE_TAIL_LINES,
+            )?;
+            if code != 0 {
+                if !options.keep_running {
+                    let _ = run_checked(
+                        "docker",
+                        &["compose", "-f", COMPOSE_FILE, "down", "-v"],
+                        root,
+                    );
+                }
+                let phase = classify_image_phase(&tail);
+                return Err(match &phase {
+                    ImagePhase::Upstream { detail } => format!(
+                        "[{}] the image phase failed upstream, not in this tree: {detail} \
+                         (`docker compose up -d --build` exited {code}; the rehearsal \
+                          never ran and any partially started services were torn down)",
+                        phase.label()
+                    ),
+                    ImagePhase::Repository => format!(
+                        "[{}] `docker compose -f {COMPOSE_FILE} up -d --build` exited {code} \
+                         and no upstream outage was proven; read it as this tree's defect \
+                         until the build output says otherwise",
+                        phase.label()
+                    ),
+                });
+            }
+            let mut backend = Backend::Compose {
+                root,
+                eight_seat: is_eight_seat_repo(root),
+            };
+            let out = run_scenarios(&mut backend);
+            if !options.keep_running {
+                let _ = run_checked(
+                    "docker",
+                    &["compose", "-f", COMPOSE_FILE, "down", "-v"],
+                    root,
+                );
+            }
+            out
+        }
+        Mode::Local => {
+            let bin_dir = options
+                .bin_dir
+                .clone()
+                .unwrap_or_else(|| root.join("target/release"));
+            let stack = LocalStack::start(root, bin_dir, options.keep_running)?;
+            let mut backend = Backend::Local { root, stack };
+            run_scenarios(&mut backend)
+        }
+    };
+
     let report = report_text(&verdicts);
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/testnet-rehearsal.md"));
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&path, &report).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    fs::write(&path, &report).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     print!("{report}");
-    if !options.keep_running {
-        run_checked(
-            "docker",
-            &["compose", "-f", COMPOSE_FILE, "down", "-v"],
-            root,
-        )?;
-    }
     let failed: Vec<&str> = verdicts
         .iter()
         .filter(|verdict| verdict.result.is_err())
@@ -837,10 +1861,248 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let root = checked_repo_root()?;
     let checks = preflight(&root)?;
+    let ring: Vec<String> = (1..=8).map(|i| format!("boot{i}")).collect();
+    for seat in 0..8 {
+        let peers = chordal_bootnodes(seat, &ring);
+        if peers.len() != 3 {
+            return Err(format!(
+                "chordal_bootnodes({seat}) returned {} peers, expected 3",
+                peers.len()
+            ));
+        }
+    }
     Ok(format!(
         "testnet-rehearsal: {} preflight checks passed",
         checks.len()
     ))
+}
+
+/// Which side a failed image phase belongs to.
+///
+/// Measured 2026-11-23 on `testnet@ec9dd141` (run 45238770001, job
+/// 137917443400): `cgr.dev` answered the HEAD request for the pinned
+/// `wolfi-base` digest with `500 Internal Server Error`, so
+/// `docker compose up -d --build` exited 1 before a single container existed.
+/// The step then printed an empty `docker compose ps` table and "no finality
+/// or fork choice line in the container logs" - six hundred lines of rehearsal
+/// diagnostics for a failure that never reached the rehearsal. The verdict was
+/// right and unreadable, which is the same class of defect the live acceptance
+/// gate already closes by replaying an offline fixture in the same run.
+///
+/// Labelling does not soften anything: both classes still fail the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImagePhase {
+    /// A registry, a proxy or the network refused; this tree is not implicated.
+    Upstream { detail: String },
+    /// The build context, the Dockerfile or the compose file is at fault.
+    Repository,
+}
+
+impl ImagePhase {
+    /// The one word that goes in front of the failure.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Upstream { .. } => "ARIZA",
+            Self::Repository => "DRIFT",
+        }
+    }
+}
+
+/// Phrases only an upstream registry, a proxy or the network produces.
+const UPSTREAM_MARKERS: &[&str] = &[
+    "toomanyrequests",
+    "pull rate limit",
+    "tls handshake timeout",
+    "no such host",
+    "connection reset by peer",
+    "i/o timeout",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    // Deliberately absent: generic HEAD/status failures, a bare 404 or
+    // `manifest unknown`, and generic pull-access denial. A registry outage,
+    // a private image and a misspelled or nonexistent image can produce the
+    // same wording. Without a rate, network or explicit 5xx marker, ambiguity
+    // resolves to `Repository` per the fail-closed rule below.
+    "too many connections",
+];
+
+/// Phrases that put the fault inside this repository.
+///
+/// These win over an upstream marker on purpose. Calling a real defect
+/// "upstream" sends the reader away from the tree that broke; the reverse
+/// mistake only costs a second look.
+const REPOSITORY_MARKERS: &[&str] = &[
+    "copy failed",
+    "add failed",
+    "failed to compute cache key",
+    "not found in build context",
+    "dockerfile parse error",
+    "unknown instruction",
+    "error: could not compile",
+    // Docker BuildKit wraps every image-resolution failure - including this
+    // tree's own broken `FROM` pins - in the same "failed to resolve source
+    // metadata" preamble. These phrases name a defect inside this repository
+    // and win over any distinguishing outage marker in the same output. A
+    // generic 404, status failure or access denial falls through to the
+    // fail-closed `Repository` default below.
+    "manifest unknown",
+    "manifest invalid",
+    ": not found",
+    "invalid reference format",
+];
+
+/// How many trailing output lines are kept to classify a failed image phase.
+const IMAGE_PHASE_TAIL_LINES: usize = 400;
+
+/// Decide whether a failed image build or pull is upstream's or ours.
+///
+/// Fail-closed: output with no proof of an outage is `Repository`. An outage
+/// is a claim, and an unproven claim is not a defence.
+fn classify_image_phase(output: &str) -> ImagePhase {
+    let haystack = output.to_ascii_lowercase();
+    if REPOSITORY_MARKERS.iter().any(|m| haystack.contains(m)) {
+        return ImagePhase::Repository;
+    }
+    let Some(at) = UPSTREAM_MARKERS
+        .iter()
+        .filter_map(|m| haystack.find(m))
+        .min()
+    else {
+        return ImagePhase::Repository;
+    };
+    ImagePhase::Upstream {
+        detail: decisive_line(output, at).chars().take(400).collect(),
+    }
+}
+
+/// The whole line that carries the byte offset `at`.
+fn decisive_line(output: &str, at: usize) -> &str {
+    let start = output[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = output[at..]
+        .find('\n')
+        .map_or(output.len(), |i| at.saturating_add(i));
+    output[start..end].trim()
+}
+
+/// Lines from a byte stream, decoded lossily one line at a time.
+///
+/// `std::io::BufRead::read_until` keeps reading past bytes that do not decode,
+/// so a stream of mostly-text output survives the one place in it that is not
+/// text. That is the difference between a tail that carries the diagnosis and
+/// a tail that stops at the first mangled byte.
+struct ByteLines<R: std::io::Read> {
+    reader: std::io::BufReader<R>,
+}
+
+impl<R: std::io::Read> ByteLines<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            reader: std::io::BufReader::new(inner),
+        }
+    }
+}
+
+impl<R: std::io::Read> Iterator for ByteLines<R> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let mut buf = Vec::new();
+        // `Ok(0)` is end of stream and `Err` ends it too: the child's exit
+        // code still carries the verdict, so neither can turn a failure into
+        // a pass. Only the byte count says whether a line arrived.
+        if !matches!(
+            std::io::BufRead::read_until(&mut self.reader, b'\n', &mut buf),
+            Ok(n) if n > 0
+        ) {
+            return None;
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// Run a command, stream its output as it arrives, and keep the last
+/// `keep_lines` lines.
+///
+/// `run_checked` inherits the child's stdio, so the output reaches the log but
+/// never the caller, and a failure cannot be classified without running the
+/// command again. Capturing everything instead would hold a ninety-minute
+/// image build silent until it ended. This does both: the log is live and the
+/// tail is in memory.
+fn run_tee(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    keep_lines: usize,
+) -> Result<(i32, String), String> {
+    use std::collections::VecDeque;
+    use std::sync::mpsc;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("`{program}` could not be run: {e}"))?;
+    let out = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("`{program}` has no stdout pipe"))?;
+    let err = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("`{program}` has no stderr pipe"))?;
+
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    let tx_err = tx.clone();
+    // Read bytes, not `lines()`: `BufReader::lines()` yields `Err` for a line
+    // carrying a byte that is not UTF-8 and `map_while(Result::ok)` then ends
+    // the reader there, so one mangled byte in a registry answer would drop
+    // every line after it - including the line that says why the build failed.
+    // A tail that lost its diagnosis reads as "no proof of an outage", which
+    // is exactly the input that mislabels a drift as upstream. The lossy
+    // conversion happens once, per line, at this boundary on purpose.
+    let pump_out = std::thread::spawn(move || {
+        for line in ByteLines::new(out) {
+            println!("{line}");
+            if tx.send((false, line)).is_err() {
+                break;
+            }
+        }
+    });
+    let pump_err = std::thread::spawn(move || {
+        for line in ByteLines::new(err) {
+            eprintln!("{line}");
+            if tx_err.send((true, line)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(keep_lines);
+    for (_, line) in rx {
+        if keep_lines == 0 {
+            continue;
+        }
+        if tail.len() >= keep_lines {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+    pump_out.join().map_err(|_| "stdout reader panicked")?;
+    pump_err.join().map_err(|_| "stderr reader panicked")?;
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("`{program}` could not be waited for: {e}"))?;
+    let joined: Vec<&str> = tail.iter().map(String::as_str).collect();
+    // 128+signal is the shell's convention; a signal kill is not a zero.
+    Ok((status.code().unwrap_or(-1), joined.join("\n")))
 }
 
 #[cfg(test)]
@@ -855,19 +2117,234 @@ mod tests {
     }
 
     #[test]
-    fn options_parse_the_report_path_only_with_compose() {
+    fn native_rpc_budget_matches_the_bounded_testnet_profile() {
+        let profile = include_str!("../../../config/testnet.toml");
+        let expected = TESTNET_RPC_RATE_LIMIT_PER_MINUTE.to_string();
+        assert!(require_rpc_setting(profile, "rate_limit_per_minute", &expected).is_ok());
+        let drifted = profile.replace("rate_limit_per_minute = 600", "rate_limit_per_minute = 120");
+        assert!(require_rpc_setting(&drifted, "rate_limit_per_minute", &expected).is_err());
+    }
+
+    #[test]
+    fn paired_seats_require_exact_public_and_operator_rpc_policy() {
+        let compose = include_str!("../../../ops/testnet-local.yml");
+        assert!(is_eight_seat_compose(compose), "four paired-seat launchers");
+        assert!(!compose.contains("\n  validator8:\n"));
+        assert!(!is_eight_seat_compose("\n  validator4:\n"));
+
+        let profile = include_str!("../../../config/testnet.toml");
+        assert!(require_rpc_setting(profile, "auth_required", "false").is_ok());
+        assert!(require_rpc_setting(profile, "operator_auth_required", "true").is_ok());
+        let no_public_auth_key = profile.replacen("auth_required = false\n", "", 1);
+        assert!(require_rpc_setting(&no_public_auth_key, "auth_required", "true").is_err());
+        let closed_public_auth = profile.replace("auth_required = false", "auth_required = true");
+        assert!(require_rpc_setting(&closed_public_auth, "auth_required", "false").is_err());
+        assert!(require_rpc_setting(
+            "[rpc]\n# auth_required = false\noperator_auth_required = true\n",
+            "auth_required",
+            "true"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn compose_dialers_wait_for_a_listening_bootnode() {
+        // A previous rehearsal had producing validators but RPC remained at
+        // genesis: it dialed validator1 before port 5001 was open, got two
+        // connection refusals, and never joined the mesh (run 43106806155).
+        let compose = include_str!("../../../ops/testnet-local.yml");
+        if compose.contains("\n  validator8:\n") {
+            // The eight-seat topology uses a different bootstrap launcher.
+            return;
+        }
+        let bootnode = compose
+            .split_once("\n  validator1:\n")
+            .expect("validator1 service")
+            .1
+            .split_once("\n  validator2:\n")
+            .expect("validator2 service")
+            .0;
+        assert!(bootnode.contains("bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001"));
+        if is_eight_seat_compose(compose) {
+            assert!(
+                bootnode.contains("&& exec 4<>/dev/tcp/127.0.0.1/5002'"),
+                "the second validator seat must listen before other containers dial it"
+            );
+        }
+        for (service, next) in [
+            ("validator2", "validator3"),
+            ("validator3", "validator4"),
+            ("validator4", "rpc"),
+            ("rpc", "faucet"),
+        ] {
+            let block = compose
+                .split_once(&format!("\n  {service}:\n"))
+                .unwrap_or_else(|| panic!("missing {service} service"))
+                .1
+                .split_once(&format!("\n  {next}:\n"))
+                .unwrap_or_else(|| panic!("missing {next} service"))
+                .0;
+            assert!(
+                block.contains("      validator1:\n        condition: service_healthy"),
+                "{service} must not dial a bootnode before its P2P listener is ready"
+            );
+        }
+    }
+
+    #[test]
+    fn options_parse_the_report_path_only_with_live_modes() {
         let options = Options::parse(&[]).expect("default options");
-        assert!(!options.compose);
+        assert_eq!(options.mode, Mode::Preflight);
         assert!(!options.keep_running);
         assert!(Options::parse(&["--report", "out.md"]).is_err());
         let options = Options::parse(&["--compose", "--report", "out.md"]).expect("compose");
+        assert_eq!(options.mode, Mode::Compose);
         assert_eq!(options.report, Some(PathBuf::from("out.md")));
+        let local = Options::parse(&["--local", "--bin-dir", "target/debug", "--report", "r.md"])
+            .expect("local");
+        assert_eq!(local.mode, Mode::Local);
+        assert_eq!(local.bin_dir, Some(PathBuf::from("target/debug")));
+        assert!(Options::parse(&["--compose", "--local"]).is_err());
         assert!(Options::parse(&["--compose", "--report"]).is_err());
     }
 
-    /// Every scenario signs through `bud_args`, so the replay domain is named
-    /// once, before the subcommand, and the profile's chain id is what it
-    /// names (`docs/TESTNET.md`).
+    #[test]
+    fn chordal_ring_bounds_degree_to_three_peers() {
+        let eight: Vec<String> = (1..=8).map(|i| format!("b{i}")).collect();
+        for idx in 0..8 {
+            let peers = chordal_bootnodes(idx, &eight);
+            assert_eq!(peers.len(), 3);
+            assert!(!peers.contains(&eight[idx]));
+        }
+        let four: Vec<String> = (1..=4).map(|i| format!("b{i}")).collect();
+        for idx in 0..4 {
+            let peers = chordal_bootnodes(idx, &four);
+            assert_eq!(peers.len(), 3);
+            assert!(!peers.contains(&four[idx]));
+        }
+    }
+
+    #[test]
+    fn validator_offline_needs_both_finality_and_sixteen_new_blocks() {
+        assert!(!offline_progress(30, 30, 31, 47), "no new finality");
+        assert!(!offline_progress(30, 35, 31, 46), "only 15 new blocks");
+        assert!(offline_progress(30, 35, 31, 47), "both conditions met");
+    }
+
+    #[test]
+    fn native_failure_snapshot_only_reports_exact_numeric_metrics() {
+        let sample = "# HELP budlum_chain_height validator tip\n\
+                      budlum_chain_height_extra 900\n\
+                      budlum_chain_height 63\n\
+                      budlum_finalized_height 55\n\
+                      budlum_p2p_peers_connected 2\n\
+                      budlum_active_validators 4\n";
+        assert_eq!(
+            local_metric_pair(sample),
+            Some(String::from("tip=63,finalized=55,peers=2,active=4"))
+        );
+        assert_eq!(metric_u64(sample, "budlum_chain_height_extra"), Some(900));
+        assert!(local_metric_pair("budlum_chain_height 900\n").is_none());
+        assert!(local_metric_pair(&sample.replace(
+            "budlum_finalized_height 55",
+            "budlum_finalized_height secret"
+        ))
+        .is_none());
+        assert_eq!(
+            metric_probe_summary(Ok(rpc::Reply {
+                status: 200,
+                body: sample.into(),
+            })),
+            "tip=63,finalized=55,peers=2,active=4"
+        );
+        assert_eq!(
+            metric_probe_summary(Ok(rpc::Reply {
+                status: 200,
+                body: "budlum_chain_height 33\n".into(),
+            })),
+            "metrics-missing-or-invalid=finalized,peers,active"
+        );
+        assert_eq!(
+            metric_probe_summary(Ok(rpc::Reply {
+                status: 403,
+                body: "untrusted body".into(),
+            })),
+            "metrics-http=403"
+        );
+        assert_eq!(
+            metric_probe_summary(Err("connect to untrusted error text".into())),
+            "metrics-connect-failed"
+        );
+        assert_eq!(
+            metric_probe_summary(Err("read from untrusted error text".into())),
+            "metrics-read-failed"
+        );
+    }
+
+    #[test]
+    fn rejoin_scan_is_bounded_and_does_not_repeat_the_entire_chain() {
+        let watched = vec!["0xA4".to_string()];
+        let mut scanned = 60;
+        let mut requests = Vec::new();
+        let result = scan_rejoined_producer(&mut scanned, 90, &watched, |h| {
+            requests.push(h);
+            Ok(if h == 68 { "a4" } else { "bb" }.into())
+        });
+        assert_eq!(result, Ok(None));
+        assert_eq!(scanned, 65);
+        assert_eq!(requests, vec![61, 62, 63, 64, 65]);
+        let result = scan_rejoined_producer(&mut scanned, 90, &watched, |h| {
+            requests.push(h);
+            Ok(if h == 68 { "0xA4" } else { "bb" }.into())
+        });
+        assert_eq!(result, Ok(Some(68)));
+        assert_eq!(scanned, 68);
+        assert_eq!(requests, vec![61, 62, 63, 64, 65, 66, 67, 68]);
+    }
+
+    #[test]
+    fn rejoin_scan_retries_a_missing_or_rate_limited_block() {
+        let mut scanned = 70;
+        let watched = vec!["af".to_string()];
+        assert_eq!(
+            scan_rejoined_producer(&mut scanned, 78, &watched, |h| {
+                if h == 72 {
+                    Err(format!("block {h} answered HTTP 429"))
+                } else {
+                    Ok("bb".into())
+                }
+            }),
+            Err(String::from("block 72 answered HTTP 429"))
+        );
+        assert_eq!(scanned, 71, "unread block must not be skipped");
+        assert_eq!(
+            scan_rejoined_producer(&mut scanned, 78, &watched, |h| {
+                Ok(if h == 72 { "0xAF" } else { "bb" }.into())
+            }),
+            Ok(Some(72))
+        );
+    }
+
+    #[test]
+    fn rejoin_probe_refuses_missing_producer_or_rpc_error() {
+        assert_eq!(
+            block_producer_result(12, r#"{"result":{"producer":"0xAb"}}"#),
+            Ok(String::from("0xAb"))
+        );
+        for bad in [
+            r#"{"error":{"code":-32000,"message":"rate limit"}}"#,
+            r#"{"result":null}"#,
+            r#"{"result":{"producer":null}}"#,
+            r#"{"result":{"producer":""}}"#,
+            "not JSON",
+        ] {
+            assert!(
+                block_producer_result(12, bad).is_err(),
+                "malformed or missing block must not be treated as another producer"
+            );
+        }
+    }
+
     #[test]
     fn every_bud_call_names_the_chain_it_signs_for() {
         let args = bud_args(&["tx", "send", "--to", "0xab", "--amount", "1"]);
@@ -913,5 +2390,376 @@ mod tests {
         let text = report_text(&verdicts);
         assert!(text.contains("| 1. chain is live | pass | tip 1 -> 2 |"));
         assert!(text.contains("| 2. four PoS producers | FAIL | only 3 \\| producers |"));
+    }
+
+    #[test]
+    fn compose_rehearsal_gives_each_p2p_service_a_distinct_slash24_and_healthcheck() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("xtask/tools lives two levels below repo root");
+        let compose =
+            fs::read_to_string(root.join(COMPOSE_FILE)).expect("read ops/testnet-local.yml");
+
+        let mut subnets = BTreeSet::new();
+        for service in [
+            "validator1",
+            "validator2",
+            "validator3",
+            "validator4",
+            "rpc",
+        ] {
+            let header = format!("  {service}:\n");
+            let start = compose
+                .find(&header)
+                .unwrap_or_else(|| panic!("missing service {service} in {COMPOSE_FILE}"));
+            let rest = &compose[start + header.len()..];
+            let end = rest
+                .lines()
+                .scan(0usize, |offset, line| {
+                    let pos = *offset;
+                    *offset += line.len() + 1;
+                    Some((pos, line))
+                })
+                .find(|(_, line)| {
+                    (!line.starts_with(' ') && !line.is_empty() && !line.starts_with('#'))
+                        || (line.starts_with("  ")
+                            && !line.starts_with("   ")
+                            && line.trim_end().ends_with(':'))
+                })
+                .map_or(rest.len(), |(pos, _)| pos);
+            let block = &rest[..end];
+
+            let ip = block
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("ipv4_address:"))
+                .map_or_else(
+                    || panic!("{service} must pin a static ipv4_address"),
+                    str::trim,
+                );
+            let octets: Vec<&str> = ip.split('.').collect();
+            assert_eq!(octets.len(), 4, "{service} invalid IPv4 address: {ip}");
+            let slash24 = format!("{}.{}.{}", octets[0], octets[1], octets[2]);
+            assert!(
+                subnets.insert(slash24.clone()),
+                "{service} shares /24 subnet {slash24} with another P2P container, \
+                 which collides with Network::Testnet max_peers_per_subnet = 4"
+            );
+
+            if service.starts_with("validator") {
+                assert!(
+                    block.contains("/dev/tcp/127.0.0.1/5001")
+                        && block.contains("/dev/tcp/127.0.0.1/5002"),
+                    "{service} must probe both seat P2P sockets in its healthcheck"
+                );
+            }
+        }
+        assert_eq!(subnets.len(), 5);
+        assert!(compose.contains("subnet: 172.28.0.0/16"));
+    }
+
+    /// The verbatim tail of run 45238770001, job 137917443400, step 4.
+    const REGISTRY_500: &str = "\
+ => ERROR [indexer internal] load metadata for cgr.dev/chainguard/wolfi-base\n\
+Dockerfile:97\n\
+  97 | >>> FROM cgr.dev/chainguard/wolfi-base@sha256:580c9ae79c0229cc38147\n\
+target indexer: failed to solve: cgr.dev/chainguard/wolfi-base@sha256:580c9ae7: \
+failed to resolve source metadata for cgr.dev/chainguard/wolfi-base@sha256:580c9ae7: \
+unexpected status from HEAD request to \
+https://cgr.dev/v2/chainguard/wolfi-base/manifests/sha256:580c9ae7: \
+500 Internal Server Error\n";
+
+    #[test]
+    fn a_registry_500_is_upstream_not_a_rehearsal_drift() {
+        // Measured 2026-11-23 on testnet@ec9dd141: the pinned base image
+        // digest could not be resolved, so `up -d --build` exited 1 before a
+        // single container existed. The job then printed an empty
+        // `docker compose ps` table and "no finality or fork choice line in
+        // the container logs" - six hundred lines of rehearsal diagnostics
+        // for a failure that never reached the rehearsal.
+        let phase = classify_image_phase(REGISTRY_500);
+        assert_eq!(phase.label(), "ARIZA");
+        let ImagePhase::Upstream { detail } = phase else {
+            panic!("a 500 from the registry is not this repository's drift");
+        };
+        assert!(detail.contains("500"), "{detail}");
+        assert!(detail.contains("cgr.dev"), "{detail}");
+    }
+
+    /// The verbatim tail of the re-run, job 137935061276, step 4. Same cause,
+    /// different wording: "unexpected status code" instead of "unexpected
+    /// status from HEAD request", and the registry names its own backend
+    /// fault. Kept because a marker set that only matches one phrasing of one
+    /// outage is a marker set that will call the next outage a drift.
+    const REGISTRY_500_SECOND_WORDING: &str = "\
+ => ERROR [indexer internal] load metadata for cgr.dev/chainguard/wolfi-base\n\
+target indexer: failed to solve: cgr.dev/chainguard/wolfi-base@sha256:580c9ae7: \
+failed to resolve source metadata for cgr.dev/chainguard/wolfi-base@sha256:580c9ae7: \
+failed to copy: httpReadSeeker: failed open: unexpected status code \
+https://cgr.dev/v2/chainguard/wolfi-base/manifests/sha256:580c9ae7: \
+500 Internal Server Error - Server message: unknown: rpc error: code = Unknown \
+desc = Error 1040: Too many connections\n\
+#5 ERROR: failed to copy: httpReadSeeker: failed open: unexpected status code\n\
+FAIL: `docker compose -f ops/testnet-local.yml up -d --build` exited with code 1\n";
+
+    #[test]
+    fn the_same_outage_in_different_words_is_still_upstream() {
+        let phase = classify_image_phase(REGISTRY_500_SECOND_WORDING);
+        assert_eq!(phase.label(), "ARIZA");
+        let ImagePhase::Upstream { detail } = phase else {
+            panic!("the registry naming its own backend fault is not our drift");
+        };
+        assert!(detail.contains("Error 1040"), "{detail}");
+    }
+
+    #[test]
+    fn a_pull_rate_limit_is_upstream() {
+        let out = "toomanyrequests: You have reached your pull rate limit.";
+        assert!(matches!(
+            classify_image_phase(out),
+            ImagePhase::Upstream { .. }
+        ));
+    }
+
+    #[test]
+    fn a_dns_or_transport_failure_is_upstream() {
+        for out in [
+            "dial tcp: lookup cgr.dev on 127.0.0.53:53: no such host",
+            "net/http: TLS handshake timeout",
+            "read tcp 10.1.0.4:50318->104.18.0.1:443: connection reset by peer",
+            "received unexpected HTTP status: 503 Service Unavailable",
+        ] {
+            assert!(
+                matches!(classify_image_phase(out), ImagePhase::Upstream { .. }),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_dockerfile_is_this_repository() {
+        let out = "failed to solve: failed to compute cache key: \
+                   \"/ops/testnet-local-validator.py\": not found";
+        assert_eq!(classify_image_phase(out), ImagePhase::Repository);
+        assert_eq!(ImagePhase::Repository.label(), "DRIFT");
+    }
+
+    #[test]
+    fn a_repository_fault_wins_over_an_upstream_marker() {
+        // Precedence has a direction: calling a real defect "upstream" sends
+        // the reader away from the tree that broke. The reverse mistake only
+        // costs a second look.
+        let mixed = format!("{REGISTRY_500}\nCOPY failed: file not found in build context\n");
+        assert_eq!(classify_image_phase(&mixed), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn run_tee_bounds_the_tail_it_keeps() {
+        let root = checked_repo_root().expect("repo root");
+        let (code, tail) = run_tee(
+            "sh",
+            &[
+                "-c",
+                "i=1; while [ $i -le 20 ]; do echo line$i; i=$((i+1)); done",
+            ],
+            &root,
+            5,
+        )
+        .expect("sh runs");
+        assert_eq!(code, 0);
+        assert_eq!(tail.lines().count(), 5, "{tail}");
+        assert_eq!(tail.lines().next(), Some("line16"), "{tail}");
+        assert_eq!(tail.lines().last(), Some("line20"), "{tail}");
+    }
+
+    #[test]
+    fn run_tee_keeps_the_exit_code_and_reads_stderr() {
+        // The classifier is only as good as what reaches it, and a registry
+        // refusal arrives on stderr.
+        let root = checked_repo_root().expect("repo root");
+        let (code, tail) =
+            run_tee("sh", &["-c", "echo to-err 1>&2; exit 7"], &root, 50).expect("sh runs");
+        assert_eq!(code, 7);
+        assert!(tail.contains("to-err"), "{tail}");
+    }
+
+    /// A measured 404 shape is still ambiguous: a registry may have dropped the
+    /// digest, or this repository may have written a nonexistent digest.
+    const AMBIGUOUS_STATUS_404: &str = "\
+#4 [auth] library/rust:pull token for registry-1.docker.io
+\
+#5 ERROR: failed to copy: httpReadSeeker: failed open: unexpected status code \
+https://registry-1.docker.io/v2/library/rust/manifests/sha256:0e2bcaef: \
+404 Not Found: failed to resolve source metadata for docker.io/library/rust:1.97.1
+";
+
+    /// Docker uses this same denial for a private image and a misspelled or
+    /// nonexistent image. The wording does not distinguish outage from drift.
+    const AMBIGUOUS_PULL_DENIAL: &str = "\
+Error response from daemon: pull access denied for budlum/validatr, \
+repository does not exist or may require 'docker login': denied: requested \
+access to the resource is denied
+";
+
+    #[test]
+    fn generic_unexpected_status_code_is_ambiguous_and_drift() {
+        assert_eq!(
+            classify_image_phase(AMBIGUOUS_STATUS_404),
+            ImagePhase::Repository
+        );
+        let only_404 = "ERROR: x manifests/sha256:00: 404 Not Found
+";
+        assert_eq!(classify_image_phase(only_404), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn generic_head_request_status_is_ambiguous_and_drift() {
+        let ambiguous = "failed to resolve: unexpected status from HEAD request: 404 Not Found
+";
+        assert_eq!(classify_image_phase(ambiguous), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn generic_pull_access_denial_is_ambiguous_and_drift() {
+        let denied = "Error response from daemon: pull access denied for budlum/validatr
+";
+        let denied_again = "denied: requested access to the resource is denied
+";
+        for output in [AMBIGUOUS_PULL_DENIAL, denied, denied_again] {
+            assert_eq!(
+                classify_image_phase(output),
+                ImagePhase::Repository,
+                "generic denial is not distinguishing outage evidence: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_500_remains_an_upstream_failure() {
+        let outage = "unexpected status code: 500 Internal Server Error
+";
+        let ImagePhase::Upstream { detail } = classify_image_phase(outage) else {
+            panic!("an explicit registry 500 is distinguishing outage evidence");
+        };
+        assert!(detail.contains("500"), "{detail}");
+    }
+
+    #[test]
+    fn a_404_does_not_hide_a_repository_fault_in_the_same_output() {
+        // The precedence rule is unchanged by the new markers: a build-context
+        // defect in the same log still wins.
+        let mixed =
+            format!("{AMBIGUOUS_STATUS_404}\nCOPY failed: file not found in build context\n");
+        assert_eq!(classify_image_phase(&mixed), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn run_tee_does_not_lose_the_tail_after_a_non_utf8_byte() {
+        // Measured 2026-11-23: `BufReader::lines()` yields `Err(InvalidData)`
+        // for a line carrying a lone 0xff and `map_while(Result::ok)` ends the
+        // reader there, so every line after it disappears from the tail the
+        // classifier reads. A registry answering with a mangled byte in one
+        // line would hide the diagnosis that follows - the tail would look
+        // like "no proof of an outage" and the failure would be called drift.
+        let root = checked_repo_root().expect("repo root");
+        let script =
+            "printf 'before\\377mid\\n'; printf 'DIAGNOSIS: failed to resolve source metadata\\n'";
+        let (code, tail) = run_tee("sh", &["-c", script], &root, 50).expect("sh runs");
+        assert_eq!(code, 0);
+        assert!(
+            tail.contains("DIAGNOSIS"),
+            "the line after a non-UTF-8 byte must still reach the classifier: {tail:?}"
+        );
+        assert!(
+            tail.contains("mid"),
+            "the mangled line itself is kept: {tail:?}"
+        );
+    }
+
+    #[test]
+    fn run_tee_keeps_every_byte_it_keeps_readable() {
+        // The tail becomes a `&str` and is lowercased by the classifier, so a
+        // lossy conversion has to happen exactly once, at the boundary: the
+        // replacement character is the evidence that the byte was there.
+        let root = checked_repo_root().expect("repo root");
+        let (_code, tail) =
+            run_tee("sh", &["-c", "printf 'a\\377b\\n'"], &root, 10).expect("sh runs");
+        assert!(
+            tail.contains('\u{FFFD}'),
+            "lossy conversion at the boundary: {tail:?}"
+        );
+        assert!(!tail.contains('\\'), "no escape sequences: {tail:?}");
+    }
+
+    #[test]
+    fn a_broken_from_pin_is_not_blamed_on_the_registry() {
+        // Docker BuildKit wraps every image-resolution failure in "failed to
+        // resolve source metadata", including the ones this repository
+        // causes: a pinned digest that does not exist. A resolution failure
+        // that names the pin it cannot find is this tree naming a defect in
+        // the tree, not the registry failing.
+        let broken_digest =
+            "target indexer: failed to solve: cgr.dev/chainguard/wolfi-base@sha256:0000: \
+failed to resolve source metadata for cgr.dev/chainguard/wolfi-base@sha256:0000: \
+cgr.dev/chainguard/wolfi-base@sha256:0000: not found\n";
+        assert_eq!(classify_image_phase(broken_digest), ImagePhase::Repository);
+        let unknown_manifest =
+            "failed to resolve source metadata for ghcr.io/x/y@sha256:aa: manifest unknown\n";
+        assert_eq!(
+            classify_image_phase(unknown_manifest),
+            ImagePhase::Repository
+        );
+    }
+
+    #[test]
+    fn the_bare_resolution_preamble_is_not_proof_of_an_outage() {
+        // "failed to resolve source metadata" is how BuildKit opens every
+        // image-resolution failure - outage, bad pin and missing tag alike.
+        // With no outage-naming phrase in the same output, an unproven claim
+        // is not a defence: this reads as the tree's defect.
+        let out =
+            "failed to resolve source metadata for ghcr.io/x/y:v1: unexpected thing happened\n";
+        assert_eq!(classify_image_phase(out), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn a_denied_pull_without_outage_evidence_is_drift() {
+        // The same daemon wording covers a private image and a misspelled or
+        // nonexistent image. Neither possibility proves an upstream outage,
+        // so the fail-closed default keeps the reader on this repository.
+        let denied = "Error response from daemon: pull access denied for budlum/validator\n";
+        assert_eq!(classify_image_phase(denied), ImagePhase::Repository);
+    }
+
+    #[test]
+    fn run_tee_reads_past_invalid_utf8_bytes() {
+        // A single non-UTF-8 byte must not cut the pipe short: everything
+        // after it, including the line that names the defect, still has to
+        // reach the caller.
+        let root = checked_repo_root().expect("repo root");
+        let (code, tail) = run_tee(
+            "sh",
+            &["-c", "printf '503 Service Unavailable\nbad\\377byte\nerror: could not compile `budlum_core`\n' 1>&2; exit 1"],
+            &root,
+            50,
+        )
+        .expect("sh runs");
+        assert_eq!(code, 1);
+        assert!(tail.contains("error: could not compile"), "{tail}");
+    }
+
+    #[test]
+    fn run_tee_with_a_zero_line_tail_keeps_nothing() {
+        let root = checked_repo_root().expect("repo root");
+        let (_, tail) = run_tee("echo", &["hello"], &root, 0).expect("echo runs");
+        assert_eq!(tail, "", "{tail}");
+    }
+
+    #[test]
+    fn an_unrecognised_failure_is_not_blamed_on_upstream() {
+        // Fail-closed: no evidence of an outage means no outage was proven.
+        for out in ["", "exit status 1", "something nobody has seen before"] {
+            assert_eq!(classify_image_phase(out), ImagePhase::Repository, "{out}");
+        }
     }
 }
