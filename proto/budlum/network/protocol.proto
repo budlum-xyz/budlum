@@ -8,6 +8,8 @@ enum ProtoTransactionType {
     UNSTAKE = 2;
     VOTE = 3;
     CONTRACT_CALL = 4;
+    // Retired. The number and name stay so an old client's payload is
+    // refused by the decoder, not misread as another type.
     BNS_REGISTER = 5;
     BNS_SET_CONTENT = 6;
     BNS_REGISTER_SUBDOMAIN = 7;
@@ -132,6 +134,26 @@ enum ProtoTransactionType {
     VALIDATOR = 69;
     // The B.U.D. 3.0 storage door (StorageTx v3).
     STORAGE_V3 = 70;
+    // Open a Primary or Resale .bud domain listing on the marketplace.
+    BNS_CREATE_OFFER = 71;
+    // Seller-only cancellation of an active .bud domain listing.
+    BNS_CANCEL_OFFER = 72;
+    // Atomic purchase and settlement of an active .bud domain listing.
+    BNS_BUY_NAME = 73;
+    // Owner-only update of the forwarding/payment target address of a live .bud name.
+    BNS_SET_ADDRESS = 74;
+    // Set or clear the signer's reverse primary .bud name.
+    BNS_SET_PRIMARY = 75;
+    // Atomically set or delete bounded text/profile/multi-chain records on a live .bud name.
+    BNS_SET_RECORDS = 76;
+    // Remove an existing subdomain under a live .bud parent name owned by the signer.
+    BNS_REMOVE_SUBDOMAIN = 77;
+    // Bind or clear a verified B.U.D. 3.0 ContentRef on a live .bud name.
+    BNS_SET_BUD3_CONTENT = 78;
+    // Set or clear the content a subdomain serves. Signed by the subdomain owner.
+    BNS_SET_SUBDOMAIN_CONTENT = 79;
+    // Phase 5 split-STARK verification transaction (`verify_algebra` against `AirRegistry`).
+    VERIFY_STARK = 80;
 }
 
 message ProtoTransaction {
@@ -188,8 +210,8 @@ message ProtoTransaction {
         ProtoStorageTx storage = 54;
         ProtoPoaOnboardingTx poa_onboarding = 55;
         ProtoRoleBond role_bond = 56;
-        ProtoCrossDomainMessagePayload relay_cross_domain_message = 57;
-        ProtoRoleBond role_unbond = 58;
+        ProtoBridgeBurn bridge_burn = 57;
+        ProtoCrossDomainMessageTx cross_domain_message = 58;
         ProtoRoleBond role_withdraw = 59;
         ProtoExternalDomainTx external_domain = 60;
         ProtoSettlementTx settlement = 61;
@@ -200,10 +222,11 @@ message ProtoTransaction {
         ProtoCanaryReveal canary_reveal = 66;
         ProtoFilizRegistration register_filiz = 67;
         ProtoRedelegate redelegate = 68;
-        ProtoBridgeBurn bridge_burn = 69;
-        ProtoCrossDomainMessageTx cross_domain_message = 70;
+        ProtoCrossDomainMessagePayload relay_cross_domain_message = 69;
+        ProtoRoleBond role_unbond = 70;
         ProtoValidatorTx validator = 71;
         ProtoStorageV3Tx storage_v3 = 72;
+        ProtoVerifyStarkTx verify_stark = 73;
     }
     // ML-DSA-87 (FIPS 204) public key for V5 user transactions.
     // For V4 transactions this is empty.
@@ -211,6 +234,16 @@ message ProtoTransaction {
     // V6 multisig authorization. Absent for V4 and V5; a transaction that
     // carries it on any other version is refused at admission.
     ProtoMultisigAuthorization authorization = 50;
+    // Aggregation layer. The digest of the claim that stands for the
+    // signature of a claimed transaction: empty, or 32 bytes.
+    //
+    // Both fields sit below 20 on purpose: the wire scan of a transaction
+    // reads 20..=48 and 51..=95 as the `type_payload` oneof, of which a
+    // transaction may carry one, and lets every field appear once.
+    bytes auth_claim = 16;
+    // The digests of the other claims the transaction uses: 32 bytes each,
+    // one after the other, in the order the transaction lists them.
+    bytes claim_refs = 17;
 }
 
 // A t-of-n owner set and the signatures authorizing one transaction.
@@ -503,6 +536,9 @@ message ProtoBlockHeader {
     // Seat participation record (directive section 7.5.1). Absent on a block
     // that is not a checkpoint.
     ProtoSeatParticipation seat_participation = 21;
+    // Hash of the claim frame of the block. Empty when the block carries no
+    // frame.
+    bytes frame_hash = 22;
 }
 
 // The seats whose precommits for `checkpoint` the proposer collected. The
@@ -545,6 +581,12 @@ message ProtoBlock {
     // Seat participation record (directive section 7.5.1). Absent on a block
     // that is not a checkpoint.
     ProtoSeatParticipation seat_participation = 24;
+    // Hash of the claim frame of the block. Empty when the block carries no
+    // frame.
+    bytes frame_hash = 25;
+    // The claim frame in its canonical encoding. Empty when the block
+    // carries none.
+    bytes claim_frame = 26;
 }
 
 
@@ -633,6 +675,12 @@ message ProtoStorageV3Tx {
     bytes data = 1;
 }
 
+// A Phase 5 split-STARK verification transaction: the bincode encoding of
+// `VerifyStarkTx` (commitments, public values, opened values; zero FRI proof).
+message ProtoVerifyStarkTx {
+    bytes data = 1;
+}
+
 // A relayed cross-domain message: bincode-encoded
 // `cross_domain::message::CrossDomainMessage`, sender signature included.
 message ProtoCrossDomainMessageTx {
@@ -694,7 +742,24 @@ message ProtoNetworkMessage {
         ProtoCrossDomainMessage cross_domain_message = 23;
         ProtoVerifiedDomainCommitment verified_domain_commitment = 24;
         ProtoSlashingEvidence slashing_evidence = 25;
+        ProtoGetFinalityCert get_finality_cert = 26;
+        ProtoFinalityCertResponse finality_cert_response = 27;
+        ProtoAggObject agg_object = 28;
+        ProtoAggFrame agg_frame = 29;
     }
+}
+
+// agg/object: a heavy object on its way to the aggregators with the
+// transaction it authorizes. `envelope` is the canonical encoding of the
+// envelope; the transaction carries no witness of its own.
+message ProtoAggObject {
+    bytes envelope = 1;
+    ProtoTransaction transaction = 2;
+}
+
+// agg/frame: a claim frame in its canonical encoding.
+message ProtoAggFrame {
+    bytes frame = 1;
 }
 
 message ProtoHandshake {
@@ -798,6 +863,15 @@ message ProtoFinalityCert {
     // The seat table version the signers' seats were counted under (directive
     // section 7.4.4). Zero means the epoch's base table.
     uint64 seat_table_version = 8;
+}
+
+message ProtoGetFinalityCert {
+    uint64 checkpoint_height = 1;
+}
+
+message ProtoFinalityCertResponse {
+    bool found = 1;
+    ProtoFinalityCert cert = 2;
 }
 
 message ProtoGetQcBlob {

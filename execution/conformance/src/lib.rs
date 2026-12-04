@@ -3,40 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
-
 use bud_isa::{Instruction, Opcode};
 use budlum_ee_budzero::BudZeroWorker;
-use budlum_ee_cairo::{
-    encode_sierra_class, CairoAction, CairoEntrypoint, CairoSyscallOp, CairoWorker,
-    SierraContractClass, AUDITED_CAIRO_ENGINE_SPDX, PROPOSED_CAIRO_ACTIVATION_HEIGHT,
-};
-use budlum_ee_evm::db::NS_EVM_STORAGE;
 use budlum_ee_evm::EvmWorker;
-use budlum_ee_move::framework::{
-    encode_move_module, is_scheme_byte_unused_in_pinned_aptos, CompiledMoveModule, MoveFunctionDef,
-    MoveOp, BUDLUM_MOVE_ALIAS_SCHEME_BYTE, FRAMEWORK_ADDRESS,
-};
-use budlum_ee_move::{MovePayload, MoveQuery, MoveWorker, APTOS_GAS_TO_BGU, NS_MOVE_STATE};
-use budlum_ee_move_sui::{
-    MoveSuiWorker, SuiCompiledModule, SuiPtb, SuiPtbCommand, ATTO_PER_MIST,
-    PROPOSED_SUI_ACTIVATION_HEIGHT,
-};
-use budlum_ee_polkavm::{
-    encode_polkavm_blob, PolkaVmDispatch, PolkaVmInsn, PolkaVmProgram, PolkaVmWorker,
-    PROPOSED_POLKAVM_ACTIVATION_HEIGHT,
-};
+use budlum_ee_move::framework::{encode_move_module, CompiledMoveModule, MoveFunctionDef, MoveOp};
+use budlum_ee_move::{MovePayload, MoveWorker, APTOS_GAS_TO_BGU};
 use budlum_ee_svm::programs::{
-    SvmAccountMeta, SvmInstructionEnvelope, ATTOS_PER_LAMPORT, NS_SVM_ACCOUNT, STAKE_PROGRAM_ID,
-    SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID,
+    SvmAccountMeta, SvmInstructionEnvelope, ATTOS_PER_LAMPORT, SYSTEM_PROGRAM_ID,
 };
 use budlum_ee_svm::SvmWorker;
 use budlum_ee_wasm::abi::WasmTxAction;
 use budlum_ee_wasm::budlum_msg::{b64_encode, bud_addr_humanize};
-use budlum_ee_wasm::{WasmWorker, NS_WASM_STORE};
+use budlum_ee_wasm::WasmWorker;
 use budlum_uel_abi::mock::MemoryHost;
 use budlum_uel_abi::{
-    BlockContext, BudAmount, EeCall, EeCallKind, EeId, EeIdentity, EeQuery, ExecutionEnvironment,
+    BlockContext, BudAmount, EeCall, EeCallKind, EeId, EeIdentity, ExecutionEnvironment,
     OutcomeStatus,
 };
 use sha2::{Digest as _, Sha256};
@@ -84,12 +65,12 @@ pub fn compute_conformance_execution_root(host: &MemoryHost) -> [u8; 32] {
 /// Minimal EVM runtime contract storing `0x2A` at slot `0` and returning `0x2A` (`32` bytes).
 #[must_use]
 pub fn evm_sstore_initcode() -> Vec<u8> {
-    // Runtime (13 bytes):
+    // Runtime (15 bytes = 14-byte body + 0xf3 RETURN):
     // PUSH1 0x2a PUSH1 0x00 SSTORE PUSH1 0x2a PUSH1 0x00 MSTORE PUSH1 0x20 PUSH1 0x00 RETURN
-    let runtime: [u8; 13] = [
+    let runtime: [u8; 14] = [
         0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
     ];
-    let mut full_rt = Vec::with_capacity(14);
+    let mut full_rt = Vec::with_capacity(15);
     full_rt.extend_from_slice(&runtime);
     full_rt.push(0xf3);
     // Initcode: PUSH1 14 DUP1 PUSH1 12 PUSH1 0 CODECOPY PUSH1 0 RETURN || runtime
@@ -368,7 +349,8 @@ pub fn run_canonical_multi_ee_block_with_wasm(
     let svm_prog_id = EeIdentity::new(EeId::SVM, svm_prog.to_vec()).map_err(|e| e.to_string())?;
     let svm_sys_id =
         EeIdentity::new(EeId::SVM, SYSTEM_PROGRAM_ID.to_vec()).map_err(|e| e.to_string())?;
-    host.balances.insert(svm_payer_id.clone(), 1_000_000 * ATTOS_PER_LAMPORT);
+    host.balances
+        .insert(svm_payer_id.clone(), 1_000_000 * ATTOS_PER_LAMPORT);
     let svm_dep = svm
         .execute(
             &ctx,
@@ -503,6 +485,44 @@ pub fn run_canonical_multi_ee_block_with_wasm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    use budlum_ee_cairo::{
+        encode_sierra_class, CairoAction, CairoEntrypoint, CairoSyscallOp, CairoWorker,
+        SierraContractClass, AUDITED_CAIRO_ENGINE_SPDX, PROPOSED_CAIRO_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_evm::db::NS_EVM_STORAGE;
+    use budlum_ee_move::framework::{
+        is_scheme_byte_unused_in_pinned_aptos, BUDLUM_MOVE_ALIAS_SCHEME_BYTE, FRAMEWORK_ADDRESS,
+    };
+    use budlum_ee_move::{MoveQuery, NS_MOVE_STATE};
+    use budlum_ee_move_sui::{
+        MoveSuiWorker, SuiCompiledModule, SuiPtb, SuiPtbCommand, ATTO_PER_MIST,
+        PROPOSED_SUI_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_near::{
+        encode_near_blob, NearContractProgram, NearFunctionCall, NearMethod, NearOp,
+        NearWasmWorker, AUDITED_NEAR_SPDX, PROPOSED_NEAR_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_plutus::{
+        encode_plutus_blob, PlutusSpendInput, PlutusValidatorProgram, PlutusWorker, UplcTerm,
+        AUDITED_PLUTUS_SPDX, PROPOSED_PLUTUS_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_polkavm::{
+        encode_polkavm_blob, PolkaVmDispatch, PolkaVmInsn, PolkaVmProgram, PolkaVmWorker,
+        PROPOSED_POLKAVM_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_svm::programs::{NS_SVM_ACCOUNT, STAKE_PROGRAM_ID, VOTE_PROGRAM_ID};
+    use budlum_ee_tvm::{
+        encode_tvm_blob, TvmContract, TvmInsn, TvmInternalMsg, TvmMethod, TvmWorker,
+        AUDITED_TVM_SPDX, PROPOSED_TVM_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_utxo::{
+        encode_utxo_script, ScriptOp, UtxoLockScript, UtxoScriptWorker, UtxoSpendWitness,
+        AUDITED_UTXO_SPDX, PROPOSED_UTXO_ACTIVATION_HEIGHT,
+    };
+    use budlum_ee_wasm::NS_WASM_STORE;
+    use budlum_uel_abi::EeQuery;
 
     fn test_ctx() -> BlockContext {
         BlockContext {
@@ -512,7 +532,7 @@ mod tests {
         }
     }
 
-    /// Directive IP-35 suite gate for EVM (`0x01`).
+    /// Conformance suite gate for EVM (`0x01`).
     #[test]
     fn uel_conformance_evm() {
         let mut worker = EvmWorker;
@@ -568,7 +588,7 @@ mod tests {
         assert!(host.state.keys().any(|(ns, _)| ns == NS_EVM_STORAGE));
     }
 
-    /// Directive IP-35 suite gate for WASM (`0x02`).
+    /// Conformance suite gate for WASM (`0x02`).
     #[test]
     fn uel_conformance_wasm() {
         let worker = WasmWorker;
@@ -609,7 +629,7 @@ mod tests {
         assert!(host.state.keys().any(|(ns, _)| ns == NS_WASM_STORE));
     }
 
-    /// Directive IP-35 suite gate for SVM (`0x03`).
+    /// Conformance suite gate for SVM (`0x03`).
     #[test]
     fn uel_conformance_svm() {
         let mut worker = SvmWorker;
@@ -655,10 +675,12 @@ mod tests {
         assert!(full_host.state.keys().any(|(ns, _)| ns == NS_SVM_ACCOUNT));
     }
 
-    /// Directive IP-35 suite gate for Move (`0x04`).
+    /// Conformance suite gate for Move (`0x04`).
     #[test]
     fn uel_conformance_move() {
-        assert!(is_scheme_byte_unused_in_pinned_aptos(BUDLUM_MOVE_ALIAS_SCHEME_BYTE));
+        assert!(is_scheme_byte_unused_in_pinned_aptos(
+            BUDLUM_MOVE_ALIAS_SCHEME_BYTE
+        ));
         let mut worker = MoveWorker::new();
         let mut host = MemoryHost::new(2_000_000);
         let Ok(caller) = EeIdentity::new(EeId::MOVE, vec![0x31; 32]) else {
@@ -720,26 +742,33 @@ mod tests {
         assert_eq!(val, b"uel-ready");
     }
 
-    /// Directive IP-35 suite gate for BudZero (`0x00`).
+    /// Conformance suite gate for BudZero (`0x00`).
     #[test]
     fn uel_conformance_budzero() {
         let mut worker = BudZeroWorker;
         let code = minimal_budzero_program();
         assert!(worker.validate_deploy(&code).is_ok());
 
-        // Testnet-closed opcodes must be refused at deploy validation (Section 10.1).
-        for closed in [Opcode::VerifyMerkle, Opcode::VerifyInference] {
-            let raw = Instruction {
-                opcode: closed,
+        // The default schedule keeps both opcodes closed, so a deploy that
+        // carries one is refused. Invalid words fail as well.
+        for gated in [Opcode::VerifyMerkle, Opcode::VerifyInference] {
+            let raw_u64 = Instruction {
+                opcode: gated,
                 rd: 1,
                 rs1: 0,
                 rs2: 0,
                 imm: 0,
             }
-            .encode()
-            .to_le_bytes();
+            .encode();
+            let raw = raw_u64.to_le_bytes();
             assert!(worker.validate_deploy(&raw).is_err());
+            assert!(bud_isa::Instruction::decode_for_mainnet(
+                raw_u64,
+                bud_isa::MainnetActivation::closed(),
+            )
+            .is_err());
         }
+        assert!(worker.validate_deploy(&[0xFF; 8]).is_err());
 
         let mut host = MemoryHost::new(2_000_000);
         let Ok(caller) = EeIdentity::new(EeId::BUDZERO, vec![0x5A; 32]) else {
@@ -785,7 +814,7 @@ mod tests {
         assert_eq!(run.output, vec![0x5A; 8]);
     }
 
-    /// Directive IP-35 item 2 gate: `uel_gas_calibration_bound` (`1 BGU <= 16 ns` p95).
+    /// Gas calibration gate: `uel_gas_calibration_bound` (`1 BGU <= 16 ns` p95).
     #[test]
     fn uel_gas_calibration_bound() {
         assert_eq!(BLOCK_GAS_LIMIT_BGU, 60_000_000);
@@ -839,7 +868,7 @@ mod tests {
         );
     }
 
-    /// Directive IP-35 item 3 & Section 8.16 gate: `uel_cross_arch_roots_equal`.
+    /// Cross-architecture determinism gate: `uel_cross_arch_roots_equal`.
     #[test]
     fn uel_cross_arch_roots_equal() {
         let Ok((_, root_a)) = run_canonical_multi_ee_block_sequence() else {
@@ -854,10 +883,10 @@ mod tests {
         println!("UEL_EXECUTION_ROOT={hex_root}");
     }
 
-    /// Directive IP-50 conformance gate: `uel_conformance_move_sui`.
+    /// Sui Move conformance gate: `uel_conformance_move_sui`.
     #[test]
     fn uel_conformance_move_sui() {
-        let mut worker = MoveSuiWorker::new();
+        let mut worker = MoveSuiWorker::with_activation_height(Some(0));
         let mut host = MemoryHost::new(5_000_000);
         let Ok(caller) = EeIdentity::new(EeId::MOVE_SUI, vec![0x31; 32]) else {
             panic!("caller");
@@ -902,11 +931,11 @@ mod tests {
         assert_eq!(out.status, OutcomeStatus::Success);
     }
 
-    /// Directive IP-51 conformance gate: `uel_conformance_cairo`.
+    /// Cairo conformance gate: `uel_conformance_cairo`.
     #[test]
     fn uel_conformance_cairo() {
         assert_eq!(AUDITED_CAIRO_ENGINE_SPDX, "Apache-2.0");
-        let mut worker = CairoWorker::new();
+        let mut worker = CairoWorker::with_activation_height(Some(0));
         let mut host = MemoryHost::new(5_000_000);
         let Ok(caller) = EeIdentity::new(EeId::CAIRO, vec![0x41; 32]) else {
             panic!("caller");
@@ -954,10 +983,10 @@ mod tests {
         assert_eq!(out.status, OutcomeStatus::Success);
     }
 
-    /// Directive IP-53 (1/5) conformance gate: `uel_conformance_polkavm`.
+    /// PolkaVM conformance gate: `uel_conformance_polkavm`.
     #[test]
     fn uel_conformance_polkavm() {
-        let mut worker = PolkaVmWorker::new();
+        let mut worker = PolkaVmWorker::with_activation_height(Some(0));
         let prog = PolkaVmProgram {
             constructor: vec![PolkaVmInsn::LoadImm { rd: 0, imm: 5 }],
             dispatches: vec![PolkaVmDispatch {
@@ -997,5 +1026,315 @@ mod tests {
             panic!("polkavm deploy");
         };
         assert_eq!(dep.status, OutcomeStatus::Success);
+    }
+
+    /// NEAR conformance gate: `uel_conformance_near`.
+    #[test]
+    fn uel_conformance_near() {
+        assert_eq!(AUDITED_NEAR_SPDX, "MIT OR Apache-2.0");
+        let mut worker = NearWasmWorker::with_activation_height(Some(0));
+        let prog = NearContractProgram {
+            abi_version: String::from("near-sdk-5.0"),
+            init_ops: vec![NearOp::StorageWrite {
+                key: String::from("val"),
+                value: 3u64.to_le_bytes().to_vec(),
+            }],
+            methods: vec![NearMethod {
+                name: String::from("inc"),
+                is_view: false,
+                ops: vec![NearOp::StorageAddU64 {
+                    key: String::from("val"),
+                    delta: 4,
+                }],
+            }],
+        };
+        let Ok(blob) = encode_near_blob(&prog) else {
+            panic!("near blob");
+        };
+        let mut host = MemoryHost::new(5_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::NEAR_WASM, b"alice.budlum".to_vec()) else {
+            panic!("caller");
+        };
+        let ctx = BlockContext {
+            chain_id: 45_261,
+            height: PROPOSED_NEAR_ACTIVATION_HEIGHT,
+            timestamp_ms: 1_793_923_200_000,
+        };
+        let Ok(dep) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x70; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("near deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::NEAR_WASM, dep.output) else {
+            panic!("target");
+        };
+        let Ok(call_in) = serde_json::to_vec(&NearFunctionCall {
+            method_name: String::from("inc"),
+            args: std::collections::BTreeMap::new(),
+        }) else {
+            panic!("call_in");
+        };
+        let Ok(call_out) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: BudAmount(0),
+                input: call_in,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x71; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("near call");
+        };
+        assert_eq!(call_out.status, OutcomeStatus::Success);
+        assert_eq!(call_out.output, 7u64.to_le_bytes());
+    }
+
+    /// TVM conformance gate: `uel_conformance_tvm`.
+    #[test]
+    fn uel_conformance_tvm() {
+        assert_eq!(AUDITED_TVM_SPDX, "MIT OR Apache-2.0");
+        let mut worker = TvmWorker::with_activation_height(Some(0));
+        let contract = TvmContract {
+            init: vec![
+                TvmInsn::PushInt(10),
+                TvmInsn::StoreC4Word {
+                    key: String::from("x"),
+                },
+            ],
+            handlers: vec![TvmMethod {
+                op: 1,
+                body: vec![
+                    TvmInsn::LoadC4Word {
+                        key: String::from("x"),
+                    },
+                    TvmInsn::PushMsgWord(0),
+                    TvmInsn::Add,
+                    TvmInsn::AcceptRetTop,
+                ],
+            }],
+        };
+        let Ok(blob) = encode_tvm_blob(&contract) else {
+            panic!("tvm blob");
+        };
+        let mut host = MemoryHost::new(5_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::TVM, vec![0x91; 32]) else {
+            panic!("caller");
+        };
+        let ctx = BlockContext {
+            chain_id: 45_261,
+            height: PROPOSED_TVM_ACTIVATION_HEIGHT,
+            timestamp_ms: 1_793_923_200_000,
+        };
+        let Ok(dep) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x90; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("tvm deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::TVM, dep.output) else {
+            panic!("target");
+        };
+        let Ok(msg) = serde_json::to_vec(&TvmInternalMsg {
+            op: 1,
+            args: vec![32],
+        }) else {
+            panic!("tvm msg");
+        };
+        let Ok(res) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: BudAmount(0),
+                input: msg,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x91; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("tvm call");
+        };
+        assert_eq!(res.status, OutcomeStatus::Success);
+        assert_eq!(res.output, 42i128.to_le_bytes());
+    }
+
+    /// UTXO conformance gate: `uel_conformance_utxo`.
+    #[test]
+    fn uel_conformance_utxo() {
+        assert_eq!(AUDITED_UTXO_SPDX, "MIT");
+        let mut worker = UtxoScriptWorker::with_activation_height(Some(0));
+        let preimage = b"conformance-preimage".to_vec();
+        let digest: [u8; 32] = Sha256::digest(&preimage).into();
+        let lock = UtxoLockScript {
+            witness_ops: Vec::new(),
+            lock_ops: vec![
+                ScriptOp::OpSha256,
+                ScriptOp::PushBytes(digest.to_vec()),
+                ScriptOp::OpEqual,
+            ],
+            value_atoms: 1_000,
+        };
+        let Ok(blob) = encode_utxo_script(&lock) else {
+            panic!("utxo blob");
+        };
+        let mut host = MemoryHost::new(5_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::UTXO, vec![0xA1; 32]) else {
+            panic!("caller");
+        };
+        let ctx = BlockContext {
+            chain_id: 45_261,
+            height: PROPOSED_UTXO_ACTIVATION_HEIGHT,
+            timestamp_ms: 1_793_923_200_000,
+        };
+        let Ok(dep) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA0; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("utxo deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::UTXO, dep.output) else {
+            panic!("target");
+        };
+        let Ok(witness) = serde_json::to_vec(&UtxoSpendWitness {
+            unlock_ops: vec![ScriptOp::PushBytes(preimage)],
+            recipient: [0xCC; 32],
+        }) else {
+            panic!("utxo witness");
+        };
+        let Ok(res) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: BudAmount(0),
+                input: witness,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("utxo spend");
+        };
+        assert_eq!(res.status, OutcomeStatus::Success);
+        assert_eq!(res.output, [0xCC; 32]);
+    }
+
+    /// Plutus conformance gate: `uel_conformance_plutus`.
+    #[test]
+    fn uel_conformance_plutus() {
+        assert_eq!(AUDITED_PLUTUS_SPDX, "Apache-2.0");
+        let mut worker = PlutusWorker::with_activation_height(Some(0));
+        let prog = PlutusValidatorProgram {
+            uplc_version: String::from("1.1.0"),
+            initial_datum_int: 5,
+            validator: UplcTerm::IfThenElse {
+                cond: Box::new(UplcTerm::EqualsInt(
+                    Box::new(UplcTerm::DatumInt),
+                    Box::new(UplcTerm::RedeemerInt),
+                )),
+                then_branch: Box::new(UplcTerm::TraceUnit(Box::new(UplcTerm::ConstInt(1)))),
+                else_branch: Box::new(UplcTerm::Error),
+            },
+        };
+        let Ok(blob) = encode_plutus_blob(&prog) else {
+            panic!("plutus blob");
+        };
+        let mut host = MemoryHost::new(5_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::PLUTUS, vec![0xB1; 32]) else {
+            panic!("caller");
+        };
+        let ctx = BlockContext {
+            chain_id: 45_261,
+            height: PROPOSED_PLUTUS_ACTIVATION_HEIGHT,
+            timestamp_ms: 1_793_923_200_000,
+        };
+        let Ok(dep) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xB0; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("plutus deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::PLUTUS, dep.output) else {
+            panic!("target");
+        };
+        let Ok(spend) = serde_json::to_vec(&PlutusSpendInput {
+            new_datum_int: Some(6),
+            redeemer_int: 5,
+            redeemer_bytes: Vec::new(),
+        }) else {
+            panic!("spend");
+        };
+        let Ok(res) = worker.execute(
+            &ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: BudAmount(0),
+                input: spend,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xB1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("plutus call");
+        };
+        assert_eq!(res.status, OutcomeStatus::Success);
+        assert_eq!(res.output, 5i64.to_le_bytes());
     }
 }

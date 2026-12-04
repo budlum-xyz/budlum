@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
-pragma solidity ^0.8.24;
+// EIP-2537/Cancun+ target chains support EIP-3855 PUSH0 natively.
+// aderyn-fp-next-line(push-zero-opcode)
+pragma solidity 0.8.26;
 
 import {BudlumBls} from "../lib/BudlumBls.sol";
 import {BudlumHash} from "../lib/BudlumHash.sol";
@@ -8,49 +10,27 @@ import {BudlumSlasher} from "./BudlumSlasher.sol";
 import {IAllocationManager, OperatorSet, SlashingParams} from "./IAllocationManager.sol";
 
 /// @title BudlumRegistrar
-/// @notice The Mikoriza AVS on Ethereum: an
-///         EigenLayer operator in the Budlum operator set binds a Budlum
-///         validator address and its BLS key, and reports its allocation to
-///         Budlum as an outbound message the `SharedSecurityTx::Observe` door
-///         checks (src/settlement/shared_security.rs):
-///
-///         kind           budlum/mikoriza/allocation/v1
-///         sender         this contract (the registrar the domain named)
-///         recipient      the Budlum validator
-///         correlation    H("BDLM_MIKORIZA_OPERATOR_V1", operator)
-///         payload hash   H("BDLM_MIKORIZA_ALLOCATION_V1", source, validator,
-///                        operator, units, observed_epoch, bls_key)
-///
-///         Both keys sign the binding: the operator by sending it, the BLS
-///         key by a signature over the binding message. An Ethereum validator
-///         key is never a Budlum key.
-///
-///         A binding is the operator's own claim, keyed by
-///         (budlumValidator, operator), so it is neither a single slot one
-///         member of the operator set can occupy for a validator it does not
-///         run nor a permanent one: the operator may rebind, and a second
-///         operator may bind the same validator. Which claim is true is decided
-///         on Budlum, where the `SharedSecurityTx::Observe` door compares the
-///         key with the validator's registered BLS key.
-///
-///         The registrar deploys its slasher and is the AVS EigenLayer
-///         slashes for; the slasher is the only caller of
-///         `slashForDoubleVote`. There is no owner, no pause and no upgrade.
+/// @notice The Mikoriza AVS on Ethereum (10.2).
 contract BudlumRegistrar is BudlumOutboundEmitter {
     bytes internal constant ALLOCATION_KIND = "budlum/mikoriza/allocation/v1";
-    /// `RestakeSource::EigenLayer` tag.
     uint8 internal constant SOURCE_EIGENLAYER = 1;
-    /// Allocated magnitude is reported in gwei.
     uint256 internal constant UNIT = 1e9;
+    uint256 internal constant MAX_WAD = 1e18;
+    uint256 internal constant MAX_STRATEGIES = 64;
+    uint256 private constant OPERATOR_CORR_FIELDS = 2;
+    uint256 private constant ALLOCATION_PAYLOAD_FIELDS = 7;
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
 
     IAllocationManager public immutable allocationManager;
     uint32 public immutable operatorSetId;
     uint64 public immutable budlumChainId;
     bytes32 public immutable g2GeneratorHash;
     BudlumSlasher public immutable slasher;
-    /// wad slashed per strategy for a double vote (1e18 = all).
     uint256 public immutable doubleVoteWad;
 
+    // Reference-typed arrays cannot be declared `immutable` in Solidity 0.8.26.
+    // aderyn-fp-next-line(state-variable-could-be-immutable)
     address[] internal strategies;
 
     struct Binding {
@@ -60,22 +40,17 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
     }
 
     mapping(bytes32 => Binding) internal bindings;
-    /// Every key the operator ever bound for a validator, keyed
-    /// `bindingKey(validator, operator) → keccak256(uncompressedKey) → true`.
-    ///
-    /// A rebind replaces the current claim but not the accountability: the
-    /// slasher accepts evidence signed by any key the operator bound, so a
-    /// key rotation cannot make an offence unverifiable. Entries are never
-    /// removed, which is what "ever bound" has to mean.
     mapping(bytes32 => mapping(bytes32 => bool)) internal boundKeys;
     mapping(address => bytes32) public validatorOf;
     mapping(address => uint64) public lastReportedBlock;
+    uint256 private _reentrancyLock;
 
     event Bound(address indexed operator, bytes32 indexed budlumValidator, bytes compressedKey);
     event Unbound(address indexed operator, bytes32 indexed budlumValidator);
     event AllocationReported(
         address indexed operator, bytes32 indexed budlumValidator, uint64 units, uint64 observedEpoch
     );
+    event OperatorSlashed(address indexed operator, uint256 indexed slashId, uint256 strategyCount);
 
     error NotInOperatorSet(address operator);
     error KeyMismatch();
@@ -85,6 +60,10 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
     error AlreadyReported(uint64 blockNumber);
     error OnlySlasher();
     error NoStrategies();
+    error InvalidRegistrarConfig();
+    error InvalidValidator();
+    error InvalidStakeMatrix();
+    error ReentrantCall();
 
     constructor(
         IAllocationManager allocationManager_,
@@ -94,8 +73,25 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         bytes32 g2GeneratorHash_,
         uint256 doubleVoteWad_
     ) {
-        if (strategies_.length == 0) {
+        if (strategies_.length == 0 || strategies_.length > MAX_STRATEGIES) {
             revert NoStrategies();
+        }
+        if (
+            address(allocationManager_) == address(0) || address(allocationManager_).code.length == 0
+                || budlumChainId_ == 0 || g2GeneratorHash_ == bytes32(0) || doubleVoteWad_ == 0 || doubleVoteWad_ > MAX_WAD
+        ) {
+            revert InvalidRegistrarConfig();
+        }
+        for (uint256 i = 0; i < strategies_.length; i++) {
+            address s = strategies_[i];
+            if (s == address(0)) {
+                revert InvalidRegistrarConfig();
+            }
+            for (uint256 j = i + 1; j < strategies_.length; j++) {
+                if (strategies_[j] == s) {
+                    revert InvalidRegistrarConfig();
+                }
+            }
         }
         allocationManager = allocationManager_;
         operatorSetId = operatorSetId_;
@@ -103,41 +99,39 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         budlumChainId = budlumChainId_;
         g2GeneratorHash = g2GeneratorHash_;
         doubleVoteWad = doubleVoteWad_;
+        _reentrancyLock = _NOT_ENTERED;
         slasher = new BudlumSlasher(address(this), budlumChainId_, g2GeneratorHash_);
     }
 
-    /// @notice The message the Budlum BLS key signs to bind itself to the
-    ///         sender on this registrar.
-    function bindingMessage(address operator, bytes32 budlumValidator)
-        public
-        view
-        returns (bytes memory)
-    {
-        return abi.encodePacked(
-            "BDLM_MIKORIZA_BIND_V1",
+    modifier nonReentrant() {
+        if (_reentrancyLock == _ENTERED) {
+            revert ReentrantCall();
+        }
+        _reentrancyLock = _ENTERED;
+        _;
+        _reentrancyLock = _NOT_ENTERED;
+    }
+
+    function bindingMessage(address operator, bytes32 budlumValidator) public view returns (bytes memory) {
+        return bytes.concat(
+            bytes("BDLM_MIKORIZA_BIND_V1"),
             BudlumHash.le64(uint64(block.chainid)),
-            address(this),
-            operator,
+            bytes20(address(this)),
+            bytes20(operator),
             budlumValidator,
             BudlumHash.le64(budlumChainId)
         );
     }
 
-    /// @notice Bind the sender's operator to a Budlum validator.
-    /// @param compressedKey The BLS key as Budlum registers it (96 bytes).
-    /// @param uncompressedKey The same key in EIP-2537 form (256 bytes).
-    /// @param negBindingSignature The key's signature over
-    ///        `bindingMessage`, negated, uncompressed G1.
     function bind(
         bytes32 budlumValidator,
         bytes calldata compressedKey,
         bytes calldata uncompressedKey,
         bytes calldata negBindingSignature,
         bytes calldata g2Generator
-    ) external {
-        OperatorSet memory set = OperatorSet({avs: address(this), id: operatorSetId});
-        if (!allocationManager.isMemberOfOperatorSet(msg.sender, set)) {
-            revert NotInOperatorSet(msg.sender);
+    ) external nonReentrant {
+        if (budlumValidator == bytes32(0)) {
+            revert InvalidValidator();
         }
         if (keccak256(g2Generator) != g2GeneratorHash) {
             revert UntrustedGenerator();
@@ -145,43 +139,26 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         if (!BudlumBls.g2Matches(compressedKey, uncompressedKey)) {
             revert KeyMismatch();
         }
-        if (!BudlumBls.verify(
-            uncompressedKey, bindingMessage(msg.sender, budlumValidator), negBindingSignature, g2Generator
-        )) {
+        if (
+            !BudlumBls.verify(
+                uncompressedKey, bindingMessage(msg.sender, budlumValidator), negBindingSignature, g2Generator
+            )
+        ) {
             revert BindingSignatureInvalid();
         }
-        // The row is this operator's own claim about this validator, so
-        // re-binding replaces it instead of locking the validator address for
-        // good: a key rotation or a move to another validator is the
-        // operator's to make, and a claim that turns out false is refused on
-        // Budlum by the Observe door, not made permanent here.
+        OperatorSet memory set = OperatorSet({avs: address(this), id: operatorSetId});
+        if (!allocationManager.isMemberOfOperatorSet(msg.sender, set)) {
+            revert NotInOperatorSet(msg.sender);
+        }
         _retireMovedRow(msg.sender, budlumValidator, compressedKey);
         bytes32 row = bindingKey(budlumValidator, msg.sender);
-        // History, not just the live claim: `wasBound` is what the slasher
-        // checks, so rotating the key does not retire the old key's
-        // liability.
         boundKeys[row][keccak256(uncompressedKey)] = true;
-        bindings[row] = Binding({
-            operator: msg.sender,
-            compressedKey: compressedKey,
-            uncompressedKey: uncompressedKey
-        });
+        bindings[row] = Binding({operator: msg.sender, compressedKey: compressedKey, uncompressedKey: uncompressedKey});
         validatorOf[msg.sender] = budlumValidator;
         emit Bound(msg.sender, budlumValidator, compressedKey);
     }
 
-    /// Retire the row a move to another validator leaves behind, when the
-    /// key is the same one.
-    ///
-    /// `validatorOf` models one live validator per operator, so an unchanged
-    /// key cannot legitimately stand behind two validator addresses at once:
-    /// the earlier row is retired here instead of staying live for good. The
-    /// slasher charges an offence on the signing key, so the retire keeps the
-    /// claim set honest rather than closing a slashing gap. A rotated key is a
-    /// different key and leaves the earlier claim as its own.
-    function _retireMovedRow(address operator, bytes32 budlumValidator, bytes memory compressedKey)
-        internal
-    {
+    function _retireMovedRow(address operator, bytes32 budlumValidator, bytes memory compressedKey) internal {
         bytes32 previous = validatorOf[operator];
         if (previous == bytes32(0) || previous == budlumValidator) {
             return;
@@ -196,10 +173,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         }
     }
 
-    /// @notice Report `operator`'s current allocation to Budlum. Anyone may
-    ///         call it; the numbers come from the AllocationManager. A
-    ///         report of zero units tells Budlum the operator exited.
-    function reportAllocation(address operator) external returns (uint64 units) {
+    function reportAllocation(address operator) external nonReentrant returns (uint64 units) {
         bytes32 validator = validatorOf[operator];
         if (validator == bytes32(0) || bindings[bindingKey(validator, operator)].operator == address(0)) {
             revert NotBound(operator);
@@ -220,8 +194,6 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         );
     }
 
-    /// @notice The operator's slashable allocation to this operator set, in
-    ///         gwei, saturated at u64.
     function allocatedUnits(address operator) public view returns (uint64) {
         OperatorSet memory set = OperatorSet({avs: address(this), id: operatorSetId});
         if (!allocationManager.isMemberOfOperatorSet(operator, set)) {
@@ -229,9 +201,11 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         }
         address[] memory operators = new address[](1);
         operators[0] = operator;
-        uint256[][] memory stake = allocationManager.getMinimumSlashableStake(
-            set, operators, strategies, uint32(block.number)
-        );
+        uint256[][] memory stake =
+            allocationManager.getMinimumSlashableStake(set, operators, strategies, uint32(block.number));
+        if (stake.length != 1 || stake[0].length != strategies.length) {
+            revert InvalidStakeMatrix();
+        }
         uint256 total;
         for (uint256 i = 0; i < stake[0].length; i++) {
             total += stake[0][i];
@@ -240,15 +214,13 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         return gwei_ > type(uint64).max ? type(uint64).max : uint64(gwei_);
     }
 
-    /// @notice `operator_correlation` of src/settlement/shared_security.rs.
     function operatorCorrelation(address operator) public pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](2);
+        bytes[] memory fields = new bytes[](OPERATOR_CORR_FIELDS);
         fields[0] = "BDLM_MIKORIZA_OPERATOR_V1";
-        fields[1] = abi.encodePacked(operator);
+        fields[1] = bytes.concat(bytes20(operator));
         return BudlumHash.hashFields(fields);
     }
 
-    /// @notice `allocation_payload_hash` of src/settlement/shared_security.rs.
     function allocationPayloadHash(
         bytes32 validator,
         address operator,
@@ -256,33 +228,21 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         uint64 observedEpoch,
         bytes memory compressedKey
     ) public pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](7);
+        bytes[] memory fields = new bytes[](ALLOCATION_PAYLOAD_FIELDS);
         fields[0] = "BDLM_MIKORIZA_ALLOCATION_V1";
-        fields[1] = abi.encodePacked(SOURCE_EIGENLAYER);
-        fields[2] = abi.encodePacked(validator);
-        fields[3] = abi.encodePacked(operator);
+        fields[1] = bytes.concat(bytes1(SOURCE_EIGENLAYER));
+        fields[2] = bytes.concat(validator);
+        fields[3] = bytes.concat(bytes20(operator));
         fields[4] = BudlumHash.le64(units);
         fields[5] = BudlumHash.le64(observedEpoch);
         fields[6] = compressedKey;
         return BudlumHash.hashFields(fields);
     }
 
-    /// @notice The key `operator` bound for `budlumValidator`, as its own
-    ///         claim. Empty when that operator has not bound the validator.
-    function uncompressedKeyOf(bytes32 budlumValidator, address operator)
-        external
-        view
-        returns (bytes memory)
-    {
+    function uncompressedKeyOf(bytes32 budlumValidator, address operator) external view returns (bytes memory) {
         return bindings[bindingKey(budlumValidator, operator)].uncompressedKey;
     }
 
-    /// @notice Whether `operator` ever bound this exact key for
-    ///         `budlumValidator`: the set `BudlumSlasher` accepts evidence
-    ///         from.
-    ///
-    /// A rebind replaces the row, never the history, so the key that signed an
-    /// offence stays answerable after a rotation.
     function wasBound(bytes32 budlumValidator, address operator, bytes calldata uncompressedKey)
         external
         view
@@ -291,22 +251,15 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         return boundKeys[bindingKey(budlumValidator, operator)][keccak256(uncompressedKey)];
     }
 
-    /// @notice The compressed key `operator` bound for `budlumValidator`.
-    function compressedKeyOf(bytes32 budlumValidator, address operator)
-        external
-        view
-        returns (bytes memory)
-    {
+    function compressedKeyOf(bytes32 budlumValidator, address operator) external view returns (bytes memory) {
         return bindings[bindingKey(budlumValidator, operator)].compressedKey;
     }
 
-    /// @notice The storage key of one operator's claim about one validator.
     function bindingKey(bytes32 budlumValidator, address operator) public pure returns (bytes32) {
         return keccak256(abi.encode(budlumValidator, operator));
     }
 
-    /// @notice Called by the slasher once it verified a double vote.
-    function slashForDoubleVote(address operator, string calldata description) external {
+    function slashForDoubleVote(address operator, string calldata description) external nonReentrant {
         if (msg.sender != address(slasher)) {
             revert OnlySlasher();
         }
@@ -314,7 +267,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         for (uint256 i = 0; i < wads.length; i++) {
             wads[i] = doubleVoteWad;
         }
-        allocationManager.slashOperator(
+        (uint256 slashId, uint256[] memory shares) = allocationManager.slashOperator(
             address(this),
             SlashingParams({
                 operator: operator,
@@ -324,10 +277,9 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
                 description: description
             })
         );
+        emit OperatorSlashed(operator, slashId, shares.length);
     }
 
-    /// @notice EigenLayer's AVS registrar hook: membership is decided by the
-    ///         AllocationManager; the registrar keeps no list of its own.
     function supportsAVS(address avs) external view returns (bool) {
         return avs == address(this);
     }
