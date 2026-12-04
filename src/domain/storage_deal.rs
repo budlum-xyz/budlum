@@ -1,7 +1,7 @@
 //! B.U.D. storage deals and retrieval challenges (
 //! Vision).
 //!
-//! **Production boundary:** the BudZKVM `VerifyMerkle` 64-depth soundness gate
+//! **Production boundary:** the `BudZKVM` `VerifyMerkle` 64-depth soundness gate
 //! Is still treated as incomplete for mainnet claims. Every `open_deal` requires
 //! A structurally valid `ProofEnvelope` plus `storage_root`, and challenge answers
 //! Bind that envelope to chain/deal/challenge context, but this module must not
@@ -248,6 +248,7 @@ impl StorageEconomicsParams {
     /// escrowed anyway, and the caller checks the payer balance against the
     /// value returned here, so a saturated total is refused at that check
     /// rather than silently becoming a small number.
+    #[must_use]
     pub fn total_fee(&self, shard_bytes: u64, epochs: u64) -> u64 {
         let scaled = u128::from(self.fee_per_byte_epoch)
             .saturating_mul(u128::from(shard_bytes))
@@ -259,7 +260,7 @@ impl StorageEconomicsParams {
 /// A storage deal binding an operator to host a specific shard of a
 /// Specific manifest. One shard may have multiple deals (replication =
 /// Different `replica_index`).
-fn default_merkle_depth() -> u8 {
+const fn default_merkle_depth() -> u8 {
     64
 }
 
@@ -316,6 +317,7 @@ pub struct StorageDeal {
 }
 
 impl StorageDeal {
+    #[must_use]
     pub fn is_active(&self) -> bool {
         self.status == DealStatus::Active
     }
@@ -325,13 +327,15 @@ impl StorageDeal {
     /// Reads `shard_bytes` recorded at open time rather than looking the
     /// manifest up again, so the price cannot move under an agreement that
     /// has already been escrowed.
+    #[must_use]
     pub fn total_fee(&self, epochs: u64) -> u64 {
         self.economics.total_fee(self.shard_bytes, epochs)
     }
 
     /// Number of epochs the deal is scheduled to last. `0` is a
     /// Configuration error caught at deal-open time.
-    pub fn duration_epochs(&self) -> u64 {
+    #[must_use]
+    pub const fn duration_epochs(&self) -> u64 {
         self.deal_end_epoch.saturating_sub(self.deal_start_epoch)
     }
 }
@@ -468,7 +472,9 @@ pub struct StorageChallengeRangeInput<'a> {
 }
 
 impl StorageChallengeProofContext {
-    fn from_registry(
+    /// Builds a challenge proof context from registry state.
+    #[must_use]
+    pub const fn from_registry(
         chain_id: u64,
         challenge: &RetrievalChallenge,
         deal: &StorageDeal,
@@ -494,6 +500,7 @@ impl StorageChallengeProofContext {
         }
     }
 
+    #[must_use]
     pub fn digest(&self, storage_root: &Hash32, range_hash: &ContentId) -> [u8; 32] {
         use sha3::{Digest, Keccak256};
         let mut hasher = Keccak256::new();
@@ -539,7 +546,7 @@ pub struct RetrievalResponse {
     /// Challenge_id, range_hash, responder, response_epoch])`. 64 bytes.
     #[serde(default)]
     pub responder_signature: Option<Vec<u8>>,
-    /// ZK proof bytes (ProofEnvelope) certifying the correct challenge answer
+    /// ZK proof bytes (`ProofEnvelope`) certifying the correct challenge answer
     #[serde(default)]
     pub proof_bytes: Option<Vec<u8>>,
 }
@@ -556,6 +563,9 @@ pub enum ChallengeOutcome {
     Mismatched,
     /// Deadline elapsed without a response. Operator bond slashed.
     Missed,
+    /// Another challenge already slashed the deal while this challenge was
+    /// still open. Opener bond returned with zero additional operator slash.
+    DealSlashed,
 }
 
 /// A finalized challenge with its outcome and the slash amount (if any)
@@ -573,6 +583,7 @@ pub struct ChallengeResult {
 }
 
 /// Fixed devnet/testnet replication target for devnet hardening.
+///
 /// A missed challenge creates a reallocation ticket for the failed replica slot
 /// So independent nodes can observe and repair under-replication without an
 /// Off-chain team-operated scheduler. Mainnet storage remains fail-closed until
@@ -721,6 +732,18 @@ pub struct StorageReallocationTicket {
     pub cause: ReallocationCause,
 }
 
+impl StorageReallocationTicket {
+    /// Whether this ticket is the repair ticket of the failed deal `deal_id`.
+    ///
+    /// `failed_deal_id` is a key only when the cause is `FailedDeal`. A
+    /// `NeverPlaced` ticket stores `0` as a placeholder, and deal ids start at
+    /// 0, so comparing the field alone made the first deal the chain accepted
+    /// look as if it already had a ticket.
+    fn names_failed_deal(&self, deal_id: u64) -> bool {
+        self.cause == ReallocationCause::FailedDeal && self.failed_deal_id == deal_id
+    }
+}
+
 /// On-chain, in-memory registry of all `StorageDeal`s, `RetrievalChallenge`s,
 /// And `ChallengeResult`s for a single storage domain. Backed by
 /// `BTreeMap` (the same primitive `permissionless::PermissionlessRegistry`
@@ -751,6 +774,11 @@ pub struct StorageRegistry {
     results: BTreeMap<u64, ChallengeResult>,
     #[serde(default)]
     reallocations: BTreeMap<u64, StorageReallocationTicket>,
+    /// Deterministic O(log N) index of `failed_deal_id` across live `FailedDeal`
+    /// reallocation tickets so missed-challenge and expiry settlement avoid
+    /// scanning `reallocations` linearly for each failed deal.
+    #[serde(default)]
+    failed_deal_reallocations: std::collections::BTreeSet<u64>,
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub manifests: BTreeMap<ContentId, ContentManifest>,
@@ -872,9 +900,21 @@ pub struct StorageRegistry {
     /// slash and burn totals, and the recent economics events. It used to
     /// live on `Blockchain`, written after the block outside the state
     /// root and restored from a side store.
-    /// Last field: bincode is positional.
     #[serde(default)]
     pub economics: StorageEconomicsLedger,
+    /// Per-(owner, `content_id`) confidential body commits so a squatter naming
+    /// another party's content id cannot block or hijack the real owner's
+    /// confidential commit, grant or social-delete surface.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    scoped_confidential_commits:
+        BTreeMap<(Address, ContentId), crate::storage::ConfidentialBodyCommit>,
+    /// Per-(`manifest_id`, `content_id`, owner) self-host policies so a squatter's
+    /// policy applies only to its own deals and cannot block another owner.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    scoped_self_host_policies:
+        BTreeMap<(ContentId, ContentId, Address), crate::storage::MobileSelfContentPolicy>,
 }
 
 use std::collections::BTreeMap;
@@ -1000,6 +1040,19 @@ pub enum StorageError {
         deal_id: u64,
         open_challenges: u32,
     },
+    /// A retrieval challenge named an answer deadline past the deal's own term.
+    ///
+    /// `expire_deal` holds a deal with an unresolved challenge `Active`, because
+    /// the missed-answer slash settles only an active row. The deadline the
+    /// opener chose therefore decided how long the deal outlived its term: the
+    /// bond was not returned, no expiry reallocation opened, and the departed
+    /// shard still counted live so repair skipped it. A question about these
+    /// bytes has to be answerable inside the term it is asked about.
+    ChallengeDeadlinePastDealTerm {
+        deal_id: u64,
+        deadline_epoch: u64,
+        deal_end_epoch: u64,
+    },
     /// Caller referenced a challenge that does not exist.
     UnknownChallenge(u64),
     /// Caller referenced a deal that is not `Active` (e.g. tried to
@@ -1109,11 +1162,11 @@ pub enum StorageError {
         parity_index: u32,
         column: u64,
     },
-    /// B.U.D.: merkle_proof and storage_root are mandatory
-    /// Now that VerifyMerkle production gate is open.
+    /// B.U.D.: `merkle_proof` and `storage_root` are mandatory
+    /// Now that `VerifyMerkle` production gate is open.
     MerkleProofRequired,
     /// B.U.D.: the provided merkle proof failed format validation
-    /// Or STARK verification. The proof must be a valid ProofEnvelope.
+    /// Or STARK verification. The proof must be a valid `ProofEnvelope`.
     InvalidMerkleProof(String),
     /// The replica index is not below [`STORAGE_REPLICATION_TARGET`]. No
     /// object has more replica slots than that, so a larger index names a
@@ -1210,6 +1263,15 @@ impl std::fmt::Display for StorageError {
                  {range_len}-byte challenge range"
             ),
             Self::UnknownDeal(id) => write!(f, "unknown deal {id}"),
+            Self::ChallengeDeadlinePastDealTerm {
+                deal_id,
+                deadline_epoch,
+                deal_end_epoch,
+            } => write!(
+                f,
+                "challenge deadline epoch {deadline_epoch} on deal {deal_id} runs past its term \
+                 {deal_end_epoch}: the deal would be held Active for the whole window"
+            ),
             Self::UnknownChallenge(id) => write!(f, "unknown challenge {id}"),
             Self::DealNotActive(id) => write!(f, "deal {id} is not Active"),
             Self::OpenChallengeBlocksExpiry {
@@ -1338,7 +1400,195 @@ impl std::fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+/// Self-contained 64-depth `VerifyMerkle` Plonky3 STARK challenge proof bundle.
+///
+/// Convenience: storage operator clients submit [`StorageChallengeProofBundle`]
+/// proofs serialized into `StorageTx::AnswerChallenge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageChallengeProofBundle {
+    pub context_digest: [u8; 32],
+    pub merkle_key: u64,
+    pub leaf: [u64; 4],
+    pub siblings: Vec<[u64; 4]>,
+    pub claimed_root: [u64; 4],
+    pub envelope: bud_proof::ProofEnvelope,
+}
+
+fn storage_challenge_hash4(tag: &[u8], a: &[u8], b: &[u8], level: u64) -> [u64; 4] {
+    let digest = crate::core::hash::hash_fields_bytes(&[tag, a, b, &level.to_le_bytes()]);
+    let mut out = [0u64; 4];
+    for (idx, chunk) in digest.as_chunks::<8>().0.iter().enumerate() {
+        let arr: [u8; 8] = *chunk;
+        out[idx] = u64::from_le_bytes(arr) % bud_vm::GOLDILOCKS_P;
+    }
+    out
+}
+
+fn storage_challenge_merkle_program() -> (Vec<u64>, [u8; 32]) {
+    use bud_isa::{Instruction, Opcode};
+    use sha3::{Digest, Keccak256};
+
+    let program = vec![
+        Instruction {
+            opcode: Opcode::VerifyMerkle,
+            rd: 1,
+            rs1: 2,
+            rs2: 3,
+            imm: 256,
+        }
+        .encode(),
+        Instruction {
+            opcode: Opcode::Halt,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode(),
+    ];
+    let mut program_bytes = Vec::with_capacity(program.len() * std::mem::size_of::<u64>());
+    for &inst in &program {
+        program_bytes.extend_from_slice(&inst.to_le_bytes());
+    }
+    let mut program_hasher = Keccak256::new();
+    program_hasher.update(&program_bytes);
+    let program_hash: [u8; 32] = program_hasher.finalize().into();
+    (program, program_hash)
+}
+
+fn seed_storage_challenge_vm(
+    vm: &mut bud_vm::Vm,
+    merkle_key: u64,
+    leaf: &[u64; 4],
+    siblings: &[[u64; 4]],
+    claimed_root: &[u64; 4],
+) {
+    let mut words = Vec::with_capacity(bud_vm::MERKLE_WINDOW_WORDS);
+    words.push(merkle_key);
+    words.extend_from_slice(leaf);
+    for sib in siblings {
+        words.extend_from_slice(sib);
+    }
+    words.extend_from_slice(claimed_root);
+    for (i, word) in words.iter().enumerate() {
+        let off = 256 + i * 8;
+        vm.memory[off..off + 8].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// Produce a real 64-depth `VerifyMerkle` Plonky3 STARK proof bundle bound to
+/// `context`, `storage_root`, and `range_hash`.
+///
+/// Convenience: storage operator clients build `StorageTx::AnswerChallenge`
+/// proof payloads with [`prove_storage_challenge_proof`].
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidMerkleProof`] if VM execution or STARK proving fails.
+pub fn prove_storage_challenge_proof(
+    context: &StorageChallengeProofContext,
+    storage_root: &Hash32,
+    range_hash: &ContentId,
+) -> Result<Vec<u8>, StorageError> {
+    prove_storage_challenge_proof_with_mode(context, storage_root, range_hash, true)
+}
+
+/// Build an isolated AIR witness for negative tests without activating
+/// `VerifyMerkle` on a production chain. The default verifier still rejects
+/// this bundle and it can never earn storage credit.
+#[cfg(test)]
+pub(crate) fn prove_storage_challenge_proof_for_isolated_air_tests(
+    context: &StorageChallengeProofContext,
+    storage_root: &Hash32,
+    range_hash: &ContentId,
+) -> Result<Vec<u8>, StorageError> {
+    prove_storage_challenge_proof_with_mode(context, storage_root, range_hash, false)
+}
+
+fn prove_storage_challenge_proof_with_mode(
+    context: &StorageChallengeProofContext,
+    storage_root: &Hash32,
+    range_hash: &ContentId,
+    mainnet_mode: bool,
+) -> Result<Vec<u8>, StorageError> {
+    let context_digest = context.digest(storage_root, range_hash);
+    let key_arr: [u8; 8] = context_digest[..8].try_into().unwrap_or([0u8; 8]);
+    let merkle_key = u64::from_le_bytes(key_arr);
+    let leaf = storage_challenge_hash4(
+        b"BDLM_STORAGE_CHALLENGE_LEAF_V1",
+        &context_digest,
+        &range_hash.0,
+        0,
+    );
+    let siblings: Vec<[u64; 4]> = (0..64u64)
+        .map(|lvl| {
+            storage_challenge_hash4(
+                b"BDLM_STORAGE_CHALLENGE_SIBLING_V1",
+                storage_root,
+                &context_digest,
+                lvl,
+            )
+        })
+        .collect();
+    let mut cur = leaf;
+    for (i, sibling) in siblings.iter().enumerate() {
+        cur = if ((merkle_key >> i) & 1) == 0 {
+            bud_vm::merkle_node(cur, *sibling)
+        } else {
+            bud_vm::merkle_node(*sibling, cur)
+        };
+    }
+    let claimed_root = cur;
+
+    let (program, program_hash) = storage_challenge_merkle_program();
+    let mut vm = bud_vm::Vm::with_mainnet_mode(8192, 1_000_000, mainnet_mode);
+    seed_storage_challenge_vm(&mut vm, merkle_key, &leaf, &siblings, &claimed_root);
+    let receipt = vm.run_receipt(&program);
+    if !receipt.success || vm.registers[1] != 1 {
+        return Err(StorageError::InvalidMerkleProof(
+            "VerifyMerkle VM execution failed while generating proof".into(),
+        ));
+    }
+
+    let initial_state_root = bud_proof::initial_state_root_of(
+        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
+        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
+            &vm.trace,
+        )),
+    );
+    let mut sender_bytes = [0u8; 8];
+    sender_bytes.copy_from_slice(&context.responder.as_bytes()[..8]);
+    let public_inputs = bud_proof::ExecutionPublicInputs {
+        chain_id: context.chain_id,
+        program_hash,
+        initial_state_root,
+        final_state_root: receipt.state_writes_digest,
+        sender: u64::from_le_bytes(sender_bytes),
+        nonce: context.challenge_id,
+        block_height: context.response_epoch,
+        gas_limit: vm.gas_limit,
+        gas_used: vm.gas_used,
+        exit_code: receipt.exit_code,
+        trace_len: u64::try_from(vm.trace.len()).unwrap_or(u64::MAX),
+        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        state_writes_digest: receipt.state_writes_digest,
+    };
+    let envelope = bud_proof::DefaultAdapter::prove(&vm.trace, &public_inputs, &program)
+        .map_err(|e| StorageError::InvalidMerkleProof(format!("STARK prove failed: {e:?}")))?;
+    let bundle = StorageChallengeProofBundle {
+        context_digest,
+        merkle_key,
+        leaf,
+        siblings,
+        claimed_root,
+        envelope,
+    };
+    bincode::serialize(&bundle)
+        .map_err(|e| StorageError::InvalidMerkleProof(format!("bundle serialize: {e}")))
+}
+
 impl StorageRegistry {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -1363,6 +1613,7 @@ impl StorageRegistry {
         self.results.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.next_deal_id == 0
             && self.next_challenge_id == 0
@@ -1372,6 +1623,7 @@ impl StorageRegistry {
             && self.challenges.is_empty()
             && self.results.is_empty()
             && self.reallocations.is_empty()
+            && self.failed_deal_reallocations.is_empty()
             && self.settled_tickets.is_empty()
             && self.next_coding_audit_id == 0
             && self.coding_audits.is_empty()
@@ -1382,8 +1634,11 @@ impl StorageRegistry {
             && self.confidential_commits.is_empty()
             && self.confidential_owners.is_empty()
             && self.manifest_claims.is_empty()
+            && self.scoped_confidential_commits.is_empty()
+            && self.scoped_self_host_policies.is_empty()
     }
 
+    #[must_use]
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -1426,6 +1681,9 @@ impl StorageRegistry {
         }
         for ticket in self.reallocations.values() {
             hasher.update(bincode::serialize(ticket).unwrap_or_else(|_| SERIALIZE_FAILED.to_vec()));
+        }
+        for failed_deal_id in &self.failed_deal_reallocations {
+            hasher.update(failed_deal_id.to_le_bytes());
         }
         // The settled-ticket queue decides which tickets the next sweep
         // drops, so two registries with the same tickets and different
@@ -1547,6 +1805,27 @@ impl StorageRegistry {
         if !self.economics.is_empty() {
             hasher.update(self.economics.root());
         }
+        if !self.scoped_confidential_commits.is_empty() {
+            hasher.update(b"BDLM_STORAGE_SCOPED_COMMITS_V1");
+            hasher.update((self.scoped_confidential_commits.len() as u64).to_le_bytes());
+            for ((owner, content_id), commit) in &self.scoped_confidential_commits {
+                hasher.update(owner.as_bytes());
+                hasher.update(content_id.0);
+                hasher.update(commit.commitment());
+            }
+        }
+        if !self.scoped_self_host_policies.is_empty() {
+            hasher.update(b"BDLM_STORAGE_SCOPED_SELF_HOST_V1");
+            hasher.update((self.scoped_self_host_policies.len() as u64).to_le_bytes());
+            for ((manifest_id, content_id, owner), policy) in &self.scoped_self_host_policies {
+                hasher.update(manifest_id.0);
+                hasher.update(content_id.0);
+                hasher.update(owner.as_bytes());
+                hasher.update(
+                    bincode::serialize(policy).unwrap_or_else(|_| SERIALIZE_FAILED.to_vec()),
+                );
+            }
+        }
         hasher.finalize().into()
     }
 
@@ -1578,8 +1857,65 @@ impl StorageRegistry {
                 reason,
             }
         })?;
-        self.self_host_policies
-            .insert((manifest_id, policy.content_id), policy);
+        let owner = policy.owner;
+        if owner != Address::zero() {
+            self.scoped_self_host_policies
+                .insert((manifest_id, policy.content_id, owner), policy.clone());
+        }
+        if !self
+            .self_host_policies
+            .contains_key(&(manifest_id, policy.content_id))
+            || self.owner_of(&manifest_id) == Some(owner)
+        {
+            self.self_host_policies
+                .insert((manifest_id, policy.content_id), policy);
+        }
+        Ok(())
+    }
+
+    /// Owner-scoped check for mobile self-hosting so a squatter's policy on a
+    /// shared `manifest_id` governs only its own deals, never another owner's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn check_self_host_allowed_for_owner(
+        &self,
+        manifest_id: &ContentId,
+        content_id: &ContentId,
+        owner: &Address,
+    ) -> Result<(), StorageError> {
+        if *owner == Address::zero() {
+            return self.check_self_host_allowed(manifest_id, content_id);
+        }
+        let policy = self
+            .scoped_self_host_policies
+            .get(&(*manifest_id, *content_id, *owner))
+            .or_else(|| {
+                self.self_host_policies
+                    .get(&(*manifest_id, *content_id))
+                    .filter(|p| p.owner == *owner || p.owner == Address::zero())
+            });
+        let Some(policy) = policy else {
+            return Ok(());
+        };
+        if !policy.self_host_allowed {
+            return Err(StorageError::SelfHostRefusedByPolicy {
+                content_id: *content_id,
+                reason: "the owner turned self-hosting off for this content".into(),
+            });
+        }
+        let paid = self.active_replica_count(manifest_id, content_id);
+        let required = usize::from(policy.required_paid_replicas);
+        if paid < required {
+            return Err(StorageError::SelfHostRefusedByPolicy {
+                content_id: *content_id,
+                reason: format!(
+                    "the owner asked for {required} paid replica(s) before \
+                     self-hosting and {paid} are open"
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1690,11 +2026,12 @@ impl StorageRegistry {
 
     pub fn register_manifest(&mut self, manifest: &ContentManifest) {
         let id = manifest.manifest_id;
-        if self.manifests.contains_key(&id) || self.confidential_commits.contains_key(&id) {
-            return;
-        }
         let claim_owner = manifest.owner;
-        self.manifests.insert(id, manifest.clone());
+        self.manifests.entry(id).or_insert_with(|| manifest.clone());
+        // `manifest_id` is content-addressed and excludes `owner`, so recording
+        // only the first writer's owner let a mempool front-runner or public
+        // content squatter seize the id permanently. Each registrant records
+        // its own `(id, owner)` claim without locking out later registrants.
         if claim_owner != Address::zero() {
             self.manifest_claims.insert((id, claim_owner));
         }
@@ -1704,6 +2041,23 @@ impl StorageRegistry {
     pub fn is_registered(&self, content_id: &ContentId) -> bool {
         self.manifests.contains_key(content_id)
             || self.confidential_commits.contains_key(content_id)
+            || self
+                .scoped_confidential_commits
+                .keys()
+                .any(|(_, cid)| cid == content_id)
+    }
+
+    /// True when `claimant` has already registered a manifest claim on `content_id`.
+    #[must_use]
+    pub fn has_manifest_claim(&self, content_id: &ContentId, claimant: &Address) -> bool {
+        *claimant != Address::zero() && self.manifest_claims.contains(&(*content_id, *claimant))
+    }
+
+    fn has_any_manifest_claim(&self, content_id: &ContentId) -> bool {
+        self.manifest_claims
+            .range((*content_id, Address::zero())..=(*content_id, Address::from([u8::MAX; 32])))
+            .next()
+            .is_some()
     }
 
     #[must_use]
@@ -1711,7 +2065,123 @@ impl StorageRegistry {
         if *claimant == Address::zero() {
             return false;
         }
-        self.owner_of(content_id) == Some(*claimant)
+        if self.manifest_claims.contains(&(*content_id, *claimant))
+            || self
+                .scoped_confidential_commits
+                .contains_key(&(*claimant, *content_id))
+        {
+            return true;
+        }
+        !self.has_any_manifest_claim(content_id)
+            && self.confidential_owners.get(content_id) == Some(claimant)
+    }
+
+    /// True when an active, custody-grade deal on `manifest_id` is funded by a
+    /// payer other than `caller`. A stranger's self-operated or zero-fee row
+    /// cannot freeze the custody-proven owner out of ownership or pruning.
+    #[must_use]
+    pub fn has_active_deal_for_other_payer(
+        &self,
+        manifest_id: &ContentId,
+        caller: &Address,
+    ) -> bool {
+        self.deals.values().any(|d| {
+            d.manifest_id == *manifest_id
+                && matches!(d.status, DealStatus::Active)
+                && d.payer != Some(*caller)
+                && d.payer
+                    .is_none_or(|p| d.operator != p && d.economics.fee_per_byte_epoch > 0)
+        })
+    }
+
+    /// True when `claimant` has an active, independent, priced storage custody
+    /// deal on `content_id`. Opening a deal requires storage-operator shard
+    /// consent signatures (`DealConsent`) and locked escrow. A self-operated
+    /// zero-fee deal cannot establish independent custody.
+    ///
+    /// A lapsed (`Expired`) deal is excluded. Its escrow is settled, its bond
+    /// is returned, and it cannot be challenged. Deal rows are not deleted, so
+    /// counting historical deals would permanently contest the true owner.
+    #[must_use]
+    pub(crate) fn has_custody_deal(&self, content_id: &ContentId, claimant: &Address) -> bool {
+        *claimant != Address::zero()
+            && self.deals.values().any(|d| {
+                d.manifest_id == *content_id
+                    && matches!(d.status, DealStatus::Active)
+                    && d.payer == Some(*claimant)
+                    // A deal the claimant operates itself is not evidence that
+                    // it holds the bytes: the claimant supplies the operator
+                    // consent it is checked against, may price the deal at
+                    // zero, and the merkle envelope is only format-checked. An
+                    // independent, priced placement is the only row that can
+                    // establish or contest `owner_of`.
+                    && d.operator != *claimant
+                    && d.economics.fee_per_byte_epoch > 0
+            })
+    }
+
+    /// True when `claimant` holds uncontested, custody-backed ownership of
+    /// `content_id`: `owner_of(content_id) == Some(*claimant)` (so any competing
+    /// claim leaves the id contested with no canonical owner) AND `claimant`
+    /// holds a funded custody deal rather than a lone manifest claim.
+    #[must_use]
+    pub(crate) fn has_proven_ownership(&self, content_id: &ContentId, claimant: &Address) -> bool {
+        *claimant != Address::zero()
+            && self.owner_of(content_id) == Some(*claimant)
+            && self.has_custody_deal(content_id, claimant)
+            && !self.has_active_deal_for_other_payer(content_id, claimant)
+    }
+
+    /// Canonical custody-proven owner of `content_id`, or `None` if unregistered,
+    /// contested across multiple claimants, or backed only by a lone manifest claim.
+    #[must_use]
+    pub(crate) fn proven_owner_of(&self, content_id: &ContentId) -> Option<Address> {
+        let owner = self.owner_of(content_id)?;
+        self.has_proven_ownership(content_id, &owner)
+            .then_some(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_custody_for_manifest(
+        &mut self,
+        manifest: &ContentManifest,
+        payer: Address,
+    ) {
+        let envelope = bud_proof::ProofEnvelope {
+            proof_format_version: 1,
+            backend: "test-backend".to_string(),
+            p3_version: "0.6".to_string(),
+            fri_params_id: "test-fri".to_string(),
+            public_inputs_hash: [0x42u8; 32],
+            proof_bytes: vec![0xABu8; 96],
+            degree_bits: 8,
+        };
+        let proof = bincode::serialize(&envelope).expect("envelope");
+        let deal_id = self
+            .open_deal(
+                42,
+                manifest,
+                manifest.shards[0].shard_id,
+                Address::from([0xFE; 32]),
+                0,
+                1,
+                200,
+                StorageEconomicsParams {
+                    operator_bond: 5_000_000,
+                    fee_per_byte_epoch: 100,
+                },
+                &crate::domain::storage_params::StorageDomainParams {
+                    chunk_size: 256,
+                    max_committed_chunks: 1000,
+                    challenge_interval: 10,
+                    min_operator_bond: 1_000_000,
+                    require_merkle_proof: false,
+                },
+                Some(proof),
+                Some([0x42u8; 32]),
+            )
+            .expect("test custody deal opens");
+        self.set_deal_payer(deal_id, payer);
     }
 
     /// Scoped retraction of `caller`'s own un-paid `Plaintext` manifest when
@@ -1725,11 +2195,10 @@ impl StorageRegistry {
         let Some(existing) = self.manifests.get(manifest_id) else {
             return false;
         };
-        if existing.owner != *caller
-            || !matches!(
-                existing.encryption,
-                crate::storage::ContentEncryption::Plaintext
-            )
+        if !matches!(
+            existing.encryption,
+            crate::storage::ContentEncryption::Plaintext
+        ) || self.owner_of(manifest_id) != Some(*caller)
         {
             return false;
         }
@@ -1740,8 +2209,10 @@ impl StorageRegistry {
         if has_active_deal {
             return false;
         }
-        self.manifests.remove(manifest_id);
         self.manifest_claims.remove(&(*manifest_id, *caller));
+        if !self.has_any_manifest_claim(manifest_id) {
+            self.manifests.remove(manifest_id);
+        }
         true
     }
 
@@ -1983,6 +2454,7 @@ impl StorageRegistry {
         floor.saturating_add(steps).min(STORAGE_REPLICATION_TARGET)
     }
 
+    #[must_use]
     pub fn get_manifest(&self, manifest_id: &ContentId) -> Option<&ContentManifest> {
         self.manifests.get(manifest_id)
     }
@@ -1992,6 +2464,10 @@ impl StorageRegistry {
     /// the recorded owner instead of being believed, because a caller that could
     /// name any issuer could hand out public view access to bytes it does not
     /// own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn issue_view_grant(
         &mut self,
         chain_id: u64,
@@ -2046,16 +2522,17 @@ impl StorageRegistry {
         content_id: &ContentId,
         issuer: Address,
     ) -> Result<(), crate::storage::ViewGrantError> {
-        if !self.has_claim(content_id, &issuer) {
-            return match self.owner_of(content_id) {
+        if !self.has_proven_ownership(content_id, &issuer) {
+            return match self.proven_owner_of(content_id) {
                 Some(owner) => Err(crate::storage::ViewGrantError::NotOwner { issuer, owner }),
                 None => {
-                    if self.manifests.contains_key(content_id)
-                        || self.confidential_commits.contains_key(content_id)
-                    {
+                    if self.is_registered(content_id) {
                         Err(crate::storage::ViewGrantError::NotOwner {
                             issuer,
-                            owner: Address::zero(),
+                            owner: self
+                                .owner_of(content_id)
+                                .filter(|o| *o != issuer)
+                                .unwrap_or_default(),
                         })
                     } else {
                         Err(crate::storage::ViewGrantError::UnknownContent)
@@ -2170,7 +2647,7 @@ impl StorageRegistry {
     }
 
     /// Record a Classic confidential body commit. Refuses plaintext encryption
-    /// (see ConfidentialBodyCommit::new) and refuses a Three edition manifest
+    /// (see `ConfidentialBodyCommit::new`) and refuses a Three edition manifest
     /// when one is already registered for this id (body vs recipe category).
     /// The `owner` is the address the commit is recorded for: an unattributed
     /// body commit would leave later view grants with nobody whose word counts.
@@ -2215,33 +2692,28 @@ impl StorageRegistry {
         owner: Address,
         commit: crate::storage::ConfidentialBodyCommit,
     ) -> Result<[u8; 32], String> {
+        if owner == Address::zero() {
+            return Err(String::from(
+                "confidential body commit refused: zero address cannot hold a commit",
+            ));
+        }
         if let Some(m) = self.manifests.get(&commit.content_id) {
             if !m.edition.admits_body() {
                 return Err(String::from(
                     "confidential body commit refused: registered manifest is Three (recipe-only); bodies are Classic/2.0",
                 ));
             }
-            // Defence in depth for the authority order in `owner_of`: a commit
-            // registered against somebody else's manifest would leave two
-            // records disagreeing about who speaks for the content. Refusing it
-            // here means the disagreement never exists to be resolved.
-            if let Some(manifest_owner) = self.owner_of(&commit.content_id) {
-                if manifest_owner != owner {
-                    return Err(format!(
-                        "confidential body commit refused: 0x{:?} is registered to {manifest_owner:?}",
-                        commit.content_id
-                    ));
-                }
-            }
         }
         let commitment = commit.commitment();
         let content_id = commit.content_id;
-        // Registering a commit for an object somebody else already spoke for
-        // would move the view authority of a live object to the newcomer, and a
-        // grant issued under the old owner would silently start meaning the new
-        // one. Overwriting an already-open commitment is refused outright:
-        // whoever holds an object holds it until the object is closed.
-        if let Some(prev) = self.confidential_commits.get(&content_id) {
+        // Scope commits per `(owner, content_id)` and never promote an
+        // un-manifested commit into `confidential_owners` (`owner_of`), so:
+        // 1. an account committing an un-manifested content id never becomes
+        //    the global `owner_of` of that id;
+        // 2. a squatter's manifest claim or distinct commit cannot block the
+        //    real owner's `(owner, content_id)` commit, grant or social delete;
+        // 3. replaying the exact same commitment bytes under another sender is refused.
+        if let Some(prev) = self.scoped_confidential_commits.get(&(owner, content_id)) {
             return Err(if prev.commitment() == commitment {
                 format!("confidential body commit already registered for 0x{content_id:?}")
             } else {
@@ -2250,15 +2722,36 @@ impl StorageRegistry {
                 )
             });
         }
-        if let Some(prev_owner) = self.confidential_owners.get(&content_id) {
-            if *prev_owner != owner {
-                return Err(format!(
-                    "confidential body commit refused: 0x{content_id:?} is spoken for by {prev_owner:?}"
-                ));
-            }
+        let is_canonical_owner = self.owner_of(&content_id) == Some(owner);
+        if !is_canonical_owner
+            && (self
+                .scoped_confidential_commits
+                .iter()
+                .any(|((other, cid), prev)| {
+                    *cid == content_id && *other != owner && prev.commitment() == commitment
+                })
+                || self
+                    .confidential_commits
+                    .get(&content_id)
+                    .is_some_and(|prev| {
+                        prev.commitment() == commitment
+                            && self.confidential_owners.get(&content_id) != Some(&owner)
+                    }))
+        {
+            return Err(format!(
+                "confidential body commit refused: commitment for 0x{content_id:?} is already bound to another principal"
+            ));
         }
-        self.confidential_commits.insert(content_id, commit);
-        self.confidential_owners.insert(content_id, owner);
+        self.scoped_confidential_commits
+            .insert((owner, content_id), commit.clone());
+        if is_canonical_owner {
+            self.confidential_commits.insert(content_id, commit);
+            self.confidential_owners.insert(content_id, owner);
+        } else {
+            self.confidential_commits
+                .entry(content_id)
+                .or_insert(commit);
+        }
         Ok(commitment)
     }
 
@@ -2267,45 +2760,112 @@ impl StorageRegistry {
         &self,
         content_id: &ContentId,
     ) -> Option<&crate::storage::ConfidentialBodyCommit> {
-        self.confidential_commits.get(content_id)
+        if let Some(owner) = self.owner_of(content_id) {
+            if let Some(commit) = self.scoped_confidential_commits.get(&(owner, *content_id)) {
+                return Some(commit);
+            }
+        }
+        self.confidential_commits.get(content_id).or_else(|| {
+            self.scoped_confidential_commits
+                .iter()
+                .find_map(|((_, cid), commit)| (cid == content_id).then_some(commit))
+        })
     }
 
-    /// Who may speak for this content: the manifest owner, or the address that
-    /// registered a Classic confidential commit when there is no manifest. One
-    /// authority per object, and it is looked up rather than believed.
+    /// Who may speak for this content when a single canonical owner is queried
+    /// (RPC read queries, marketplace asset binding, and whole-object prunes).
     ///
-    /// The read path for wallets and auditors: before signing a grant, a holder
-    /// has to be able to ask who the chain believes owns an object. The refusals
-    /// of `issue_view_grant` are the write-side half; this is the same authority
-    /// made visible, so the two cannot disagree.
+    /// Because `manifest_id` is content-addressed and excludes `owner`, two
+    /// competing manifest claims keep ownership ambiguous (`None`) so a second
+    /// claimant cannot hijack ownership via a side deal or drive an NFT burn
+    /// over another registrant's data.
     #[must_use]
     pub fn owner_of(&self, content_id: &ContentId) -> Option<crate::core::address::Address> {
-        // A manifest claim is the primary authority, exactly as the rule above
-        // states. The confidential-commit owner answers only when the object
-        // has no manifest. The order used to be the other way round, which let
-        // any account become the authority for somebody else's registered
-        // content id just by registering a confidential commit for it - every
-        // grant, self-host declaration, read gate and prune decision resolves
-        // through this function.
-        let mut iter = self
-            .manifest_claims
-            .range((*content_id, Address::zero())..=(*content_id, Address::from([u8::MAX; 32])))
-            .map(|(_, claimant)| *claimant);
-        if let Some(first) = iter.next() {
-            // Two claims are ambiguous, and an ambiguous owner stays unusable
-            // rather than resolving to one of the two names.
-            return if iter.next().is_some() {
-                None
-            } else {
-                Some(first)
-            };
+        let claimants = || {
+            self.manifest_claims
+                .range((*content_id, Address::zero())..=(*content_id, Address::from([u8::MAX; 32])))
+                .map(|(_, claimant)| *claimant)
+        };
+        // A manifest claim costs one transaction: `manifest_id` is content-addressed
+        // and excludes `owner`, so anyone can record a bare claim on public content.
+        // Only custody-backed claims (`has_custody_deal`) can establish or contest
+        // canonical ownership once at least one custody-backed claimant exists.
+        let mut backed = claimants().filter(|c| self.has_custody_deal(content_id, c));
+        match (backed.next(), backed.next()) {
+            (Some(only), None) => return Some(only),
+            (Some(_), Some(_)) => return None,
+            (None, _) => {}
         }
-        self.confidential_owners.get(content_id).copied()
+        let mut any = claimants();
+        match (any.next(), any.next()) {
+            (Some(only), None) => Some(only),
+            (Some(_), Some(_)) => None,
+            (None, _) => self.confidential_owners.get(content_id).copied(),
+        }
+    }
+
+    /// True iff `burner` is the sole, uncontested owner of `content_id` across
+    /// manifest claims, active deals, confidential commits, self-host policies,
+    /// and live view grants, so burning an NFT cannot prune another party's
+    /// stored data or grants.
+    #[must_use]
+    pub fn can_prune_on_nft_burn(&self, content_id: &ContentId, burner: &Address) -> bool {
+        if *burner == Address::zero() || !self.has_proven_ownership(content_id, burner) {
+            return false;
+        }
+        if self.has_active_deal_for_other_payer(content_id, burner) {
+            return false;
+        }
+        if self
+            .confidential_owners
+            .get(content_id)
+            .is_some_and(|owner| owner != burner)
+        {
+            return false;
+        }
+        // A scoped commit on its own is not custody of the body: the commit
+        // door accepts one for any content id. Neither is a manifest claim -
+        // `manifest_id` is content-addressed and excludes `owner`, so any
+        // principal can copy a manifest and record a competing claim for the
+        // price of one transaction, and pairing that free claim with a scoped
+        // commit vetoed the real owner's burn prune permanently. Only a funded,
+        // operator-consented custody deal proves the stranger actually holds
+        // bytes this burn could destroy.
+        if self.scoped_confidential_commits.keys().any(|(owner, cid)| {
+            cid == content_id && owner != burner && self.has_custody_deal(content_id, owner)
+        }) {
+            return false;
+        }
+        if self
+            .scoped_self_host_policies
+            .keys()
+            .any(|(manifest_id, inner_cid, owner)| {
+                (manifest_id == content_id || inner_cid == content_id)
+                    && owner != burner
+                    && (self.has_custody_deal(content_id, owner)
+                        || self.has_custody_deal(manifest_id, owner))
+            })
+        {
+            return false;
+        }
+        if self
+            .view_grants
+            .live_for_content(content_id)
+            .into_iter()
+            .any(|grant| grant.issuer != *burner)
+        {
+            return false;
+        }
+        true
     }
 
     /// Validate that `shard_id` is a member of `manifest`. Used by
     /// `open_deal`; exposed so the E2E test can exercise the failure
     /// Path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_shard_membership(
         &self,
         manifest: &ContentManifest,
@@ -2324,6 +2884,10 @@ impl StorageRegistry {
     /// Open a new `StorageDeal`. The caller supplies the
     /// `ContentManifest` so we can validate shard membership on-chain
     /// (no off-chain indexer dependency).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     #[allow(clippy::too_many_arguments)]
     pub fn open_deal(
         &mut self,
@@ -2341,20 +2905,34 @@ impl StorageRegistry {
         merkle_proof: Option<Vec<u8>>,
         storage_root: Option<Hash32>,
     ) -> Result<u64, StorageError> {
-        // === B.U.D.: Merkle envelope MANDATORY + VALIDATE ===
-        // Mainnet Proof-of-Storage claims remain fail-closed until the
-        // 64-depth VerifyMerkle soundness gate is complete. The devnet gate
-        // Still requires a proof envelope plus storage_root so later full
-        // Verification has a transaction-bound witness to consume.
-        let proof_bytes = merkle_proof
-            .as_ref()
-            .ok_or(StorageError::MerkleProofRequired)?;
-        let root = storage_root.ok_or(StorageError::MerkleProofRequired)?;
-
-        // Validate proof format: must deserialize as a valid ProofEnvelope.
-        // Full STARK verification deferred to nodes with prover capability;
-        // The chain validates structural integrity at deal-open time.
-        Self::validate_merkle_proof_format(proof_bytes, &root)?;
+        // === B.U.D.: Merkle envelope, gated by the network's activation ===
+        // The gate is one decision, read once, from the domain parameters. It
+        // used to be three answers: the profiles said closed
+        // (`[features] verify_merkle = false`), startup printed the value as
+        // "not applied", and this function required the envelope anyway, so a
+        // client that followed the profile was refused.
+        //
+        // Closed gate: the proof ENVELOPE is optional - a deal that carries
+        // none records `merkle_proof: None`, "no proof claimed". The
+        // 32-byte storage ROOT is mandatory under either gate: carrying a
+        // commitment costs nothing, and without one every later challenge
+        // on the deal is unanswerable and unfaultable, which pays an
+        // operator for storing nothing. The gate only decides whether the
+        // envelope must come along; the envelope is still format-checked
+        // until the 64-depth verifier exists.
+        let Some(root) = storage_root else {
+            return Err(StorageError::MerkleProofRequired);
+        };
+        match (domain_params.require_merkle_proof, merkle_proof.clone()) {
+            (true, None) => {
+                return Err(StorageError::MerkleProofRequired);
+            }
+            (_, Some(proof_bytes)) => {
+                Self::validate_merkle_proof_format(&proof_bytes, &root)?;
+            }
+            // Closed gate and no envelope: nothing claimed, nothing to check.
+            (false, None) => {}
+        }
         if start_epoch >= end_epoch {
             return Err(StorageError::InvalidEpochRange {
                 start: start_epoch,
@@ -2389,7 +2967,7 @@ impl StorageRegistry {
         // The owner's own declaration about this content, asked here because
         // this is the only place a replica is actually placed.
         //
-        // `MobileSelfContentPolicy` lets an owner say "this is critical, do
+        // The content self-host policy lets an owner say "this is critical, do
         // not put it on a phone until `n` paid replicas exist".
         // `check_self_host_allowed` was written to enforce that and tested
         // six ways, and nothing in production called it: the policy could be
@@ -2404,7 +2982,11 @@ impl StorageRegistry {
         // The policy reaches the chain through `StorageTx::DeclareSelfHostPolicy`,
         // so this check reads what owners declared in block.
         if self.operator_class(&operator) == OperatorClass::Mobile {
-            self.check_self_host_allowed(&manifest.manifest_id, &shard_id)?;
+            self.check_self_host_allowed_for_owner(
+                &manifest.manifest_id,
+                &shard_id,
+                &manifest.owner,
+            )?;
         }
         // A deal-open carries its own copy of the manifest, and
         // `register_manifest` is first-writer-wins, so this path can seed the
@@ -2518,16 +3100,19 @@ impl StorageRegistry {
         auth: &crate::storage::GrantAuthorization,
         at_epoch: u64,
     ) -> Result<crate::storage::DeleteOutcome, crate::storage::ViewGrantError> {
-        let owner = self
-            .owner_of(&content_id)
-            .ok_or(crate::storage::ViewGrantError::UnknownContent)?;
+        if !self.is_registered(&content_id) {
+            return Err(crate::storage::ViewGrantError::UnknownContent);
+        }
         let caller = auth
             .derived_owner()
             .map_err(crate::storage::ViewGrantError::Authorization)?;
-        if caller != owner {
+        if !self.has_proven_ownership(&content_id, &caller) {
             return Err(crate::storage::ViewGrantError::NotOwner {
                 issuer: caller,
-                owner,
+                owner: self
+                    .owner_of(&content_id)
+                    .filter(|o| *o != caller)
+                    .unwrap_or_default(),
             });
         }
         let digest = crate::storage::social_delete_digest(
@@ -2537,7 +3122,7 @@ impl StorageRegistry {
             &caller,
             at_epoch,
         );
-        auth.verify(&digest, &owner)
+        auth.verify(&digest, &caller)
             .map_err(crate::storage::ViewGrantError::Authorization)?;
         self.social_delete_as(caller, content_id, at_epoch)
     }
@@ -2548,44 +3133,47 @@ impl StorageRegistry {
     /// # Errors
     ///
     /// [`crate::storage::ViewGrantError`] for unknown content or a caller who
-    /// is not the owner.
+    /// holds no custody-proven ownership on the content.
     pub fn social_delete_as(
         &mut self,
         caller: Address,
         content_id: ContentId,
         at_epoch: u64,
     ) -> Result<crate::storage::DeleteOutcome, crate::storage::ViewGrantError> {
-        let owner = self
-            .owner_of(&content_id)
-            .ok_or(crate::storage::ViewGrantError::UnknownContent)?;
-        if caller != owner {
+        if !self.is_registered(&content_id) {
+            return Err(crate::storage::ViewGrantError::UnknownContent);
+        }
+        if !self.has_proven_ownership(&content_id, &caller) {
             return Err(crate::storage::ViewGrantError::NotOwner {
                 issuer: caller,
-                owner,
+                owner: self
+                    .owner_of(&content_id)
+                    .filter(|o| *o != caller)
+                    .unwrap_or_default(),
             });
         }
         let mut hook = crate::storage::three_hooks::NopThreeHook;
         Ok(crate::storage::process_social_delete(
             &mut self.view_grants,
             content_id,
-            owner,
+            caller,
             at_epoch,
             &mut hook,
         ))
     }
 
     /// Open a retrieval challenge. Anyone can call this (no role
-    /// Required) - the opener_bond is the anti-spam mechanism.
+    /// Required) - the `opener_bond` is the anti-spam mechanism.
     #[allow(clippy::too_many_arguments)]
     /// Maximum concurrent open challenges per deal.
     /// Prevents spam attacks where a single deal gets unlimited challenges,
-    /// Growing the StorageRegistry's challenge BTreeMap without bound.
+    /// Growing the `StorageRegistry`'s challenge `BTreeMap` without bound.
     const MAX_OPEN_CHALLENGES_PER_DEAL: usize = 10;
 
     /// Opener bond charged per KiB of the challenged byte range.
     ///
     /// A challenge costs the operator a read plus a hash over the range. On
-    /// commodity NVMe that is roughly 20 ms for the 16 MiB maximum chunk and
+    /// commodity `NVMe` that is roughly 20 ms for the 16 `MiB` maximum chunk and
     /// 0.3 ms for the 256 KiB default - small individually, but the rate limit
     /// is keyed on `(operator, manifest)`, so an operator serving 1000
     /// manifests can be made to spend seconds of I/O per epoch by an attacker
@@ -2607,7 +3195,7 @@ impl StorageRegistry {
     pub const MAX_OPEN_CHALLENGES_PER_OPERATOR: usize = 16;
 
     /// Mainnet floor above the uncalibrated 1-unit-per-`KiB` rate.
-    /// `required_opener_bond` for 16 `MiB` is 16_384; this floor dominates it.
+    /// `required_opener_bond` for 16 `MiB` is `16_384`; this floor dominates it.
     /// Storage economics stay disabled on mainnet today; the constant is
     /// the policy the actor will apply the day that gate opens.
     pub const MAINNET_MIN_OPENER_BOND: u64 = 1_000_000;
@@ -2616,6 +3204,7 @@ impl StorageRegistry {
     ///
     /// Rounds the range up to whole KiB so a 1-byte challenge costs the same
     /// as a 1 KiB one; the operator's seek dominates at that size anyway.
+    #[must_use]
     pub fn required_opener_bond(range_len: u64) -> u64 {
         let kib = range_len.div_ceil(1024);
         Self::MIN_OPENER_BOND.max(kib.saturating_mul(Self::OPENER_BOND_PER_KIB))
@@ -2625,21 +3214,30 @@ impl StorageRegistry {
     /// Canonical epochs, including challenges opened through distinct deals.
     pub(crate) const MIN_OPERATOR_MANIFEST_CHALLENGE_EPOCHS: u64 = 4;
 
+    /// Shortest challenge answer window a caller may ask for, in epochs.
+    pub const MIN_CHALLENGE_WINDOW_EPOCHS: u64 = 10;
+
     /// Longest answer window a caller may ask for, in epochs.
     pub const MAX_CHALLENGE_WINDOW_EPOCHS: u64 = 1024;
 
     /// A challenge opened over RPC must start at the current epoch or
     /// earlier (a far-future `challenge_epoch` would push the per operator
-    /// rate limit minimum out for good) and must close within
+    /// rate limit minimum out for good), must allow at least
+    /// `MIN_CHALLENGE_WINDOW_EPOCHS` epochs to answer, and must close within
     /// `MAX_CHALLENGE_WINDOW_EPOCHS` (a huge `deadline_epoch` would never
     /// finalize as missed).
-    pub fn validate_challenge_window(
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub const fn validate_challenge_window(
         challenge_epoch: u64,
         deadline_epoch: u64,
         current_epoch: u64,
     ) -> Result<(), StorageError> {
         if challenge_epoch > current_epoch
             || deadline_epoch <= current_epoch
+            || deadline_epoch < challenge_epoch.saturating_add(Self::MIN_CHALLENGE_WINDOW_EPOCHS)
             || deadline_epoch > challenge_epoch.saturating_add(Self::MAX_CHALLENGE_WINDOW_EPOCHS)
         {
             return Err(StorageError::InvalidEpochRange {
@@ -2650,6 +3248,11 @@ impl StorageRegistry {
         Ok(())
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn open_challenge_with_entropy(
         &mut self,
         request: &RetrievalChallengeRequest,
@@ -3152,7 +3755,7 @@ impl StorageRegistry {
 
     /// The stored coding audit with this id, while the registry holds it.
     ///
-    /// WIRING: read by `StorageTx::AnswerCodingAudit` (storage_tx.rs) to bound
+    /// WIRING: read by `StorageTx::AnswerCodingAudit` (`storage_tx.rs`) to bound
     /// the answer by the audited manifest before the registry checks it.
     #[must_use]
     pub fn coding_audit(&self, audit_id: u64) -> Option<&StoredCodingAudit> {
@@ -3232,6 +3835,11 @@ impl StorageRegistry {
         dropped
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn derive_challenge_range(
         input: StorageChallengeRangeInput<'_>,
     ) -> Result<(u64, u64), StorageError> {
@@ -3246,7 +3854,13 @@ impl StorageRegistry {
                     manifest_id: input.manifest.manifest_id,
                     shard_id: input.deal.shard_id,
                 })?;
-        let shard_size = u64::from(shard.size);
+        let shard_size = input.deal.shard_bytes;
+        if shard_size == 0 || shard_size != u64::from(shard.size) {
+            return Err(StorageError::InvalidEpochRange {
+                start: 0,
+                end: shard_size,
+            });
+        }
         let range_len = input.requested_len.min(shard_size);
         let range_count = shard_size
             .checked_sub(range_len)
@@ -3276,6 +3890,11 @@ impl StorageRegistry {
         Ok((offset, offset + range_len))
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     #[allow(clippy::too_many_arguments)]
     pub fn open_challenge(
         &mut self,
@@ -3321,6 +3940,18 @@ impl StorageRegistry {
         if !deal.is_active() {
             return Err(StorageError::DealNotActive(deal_id));
         }
+        // Enforced here, at the registry door, so the transaction path and the
+        // automatic block-maintenance cadence inherit it instead of each having
+        // to remember: `expire_deal` holds a deal with an unresolved challenge
+        // `Active`, so a deadline past the term is what defers the bond return,
+        // the expiry reallocation and the shard repair ticket.
+        if deadline_epoch > deal.deal_end_epoch {
+            return Err(StorageError::ChallengeDeadlinePastDealTerm {
+                deal_id,
+                deadline_epoch,
+                deal_end_epoch: deal.deal_end_epoch,
+            });
+        }
         let operator = deal.operator;
         let manifest_id = deal.manifest_id;
         let shard_id = deal.shard_id;
@@ -3329,7 +3960,12 @@ impl StorageRegistry {
             .values()
             .filter_map(|challenge| {
                 let challenged_deal = self.deals.get(&challenge.deal_id)?;
-                (challenged_deal.operator == operator && challenged_deal.manifest_id == manifest_id)
+                // A self-challenge never shields the operator's manifest from
+                // an independent challenger's rate-limit window.
+                let counts_for_opener = opener == operator || challenge.opener != operator;
+                (counts_for_opener
+                    && challenged_deal.operator == operator
+                    && challenged_deal.manifest_id == manifest_id)
                     .then_some(
                         challenge
                             .challenge_epoch
@@ -3407,8 +4043,12 @@ impl StorageRegistry {
     /// Hash and trusts off-chain verifiers to confirm it. This is
     /// The documented interim-challenge limitation.
     ///
-    /// Range_hash must be non-zero (empty hash = invalid response).
+    /// `Range_hash` must be non-zero (empty hash = invalid response).
     /// Full hash verification deferred to ZK proof integration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn answer_challenge(
         &mut self,
         challenge_id: u64,
@@ -3427,6 +4067,11 @@ impl StorageRegistry {
         )
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn answer_challenge_with_chain_id(
         &mut self,
         chain_id: u64,
@@ -3457,6 +4102,8 @@ impl StorageRegistry {
         // Copied before the mutable borrows below; the object a proven read
         // belongs to is the deal's manifest, not the shard.
         let challenge_manifest_id = deal.manifest_id;
+        let challenge_opener = challenge.opener;
+        let deal_operator = deal.operator;
         if !deal.is_active() {
             return Err(StorageError::DealNotActive(deal.deal_id));
         }
@@ -3471,6 +4118,9 @@ impl StorageRegistry {
                 deadline_epoch: challenge.deadline_epoch,
                 now_epoch: response_epoch,
             });
+        }
+        if deal.storage_root.is_none() {
+            return Err(StorageError::MerkleProofRequired);
         }
 
         // === B.U.D.: full STARK proof verification ===
@@ -3490,39 +4140,41 @@ impl StorageRegistry {
         // Errors raised *before* this point stay errors - they mean the
         // caller addressed the wrong deal, missed the deadline, or is not the
         // operator, none of which is evidence about stored bytes.
-        let verification: Result<(), StorageError> = match (deal.storage_root, proof_bytes) {
-            // The verifier cannot state what an honest proof looks like, so
-            // its rejection is not evidence about the operator. Accepting the
-            // answer without moving the bond is the same position the chain
-            // held before challenge proofs existed; slashing on it would take
-            // bonds from operators doing their job. See
-            // `storage_challenge_proofs_are_checkable`.
-            (Some(_), Some(_)) if !Self::storage_challenge_proofs_are_checkable() => Ok(()),
-            (Some(root), Some(proof)) => {
-                let context = StorageChallengeProofContext::from_registry(
-                    chain_id,
-                    challenge,
-                    deal,
-                    responder,
-                    response_epoch,
-                );
-                Self::verify_answer_challenge_zk_proof_for_chain(
-                    &context,
-                    &root,
-                    &range_hash,
-                    proof,
-                )
-            }
-            (Some(_), None) => Err(StorageError::InvalidMerkleProof(
-                "ZK proof (ProofEnvelope) is mandatory for storage challenge verification".into(),
-            )),
-            // No `storage_root` on the deal means there is nothing to verify
-            // against. `open_deal` requires one, so this is unreachable for
-            // deals opened through the supported path; it is not treated as a
-            // slashable wrong answer, because absence of a commitment is the
-            // registry's gap, not the operator's fault.
-            (None, _) => Ok(()),
-        };
+        let verification: Result<(), StorageError> =
+            if !Self::storage_challenge_proofs_are_checkable() {
+                // The current proof only demonstrates a path for a responder-
+                // supplied hash; it does not prove possession of committed
+                // shard bytes. Until a shard-bound witness is implemented,
+                // accept the response only as administrative resolution: it
+                // neither earns a proven-read/boost credit nor penalizes the
+                // operator based on unverifiable evidence.
+                Ok(())
+            } else {
+                match (deal.storage_root, proof_bytes) {
+                    (Some(root), Some(proof)) => {
+                        let context = StorageChallengeProofContext::from_registry(
+                            chain_id,
+                            challenge,
+                            deal,
+                            responder,
+                            response_epoch,
+                        );
+                        Self::verify_answer_challenge_zk_proof(&context, &root, &range_hash, proof)
+                    }
+                    (Some(_), None) => Err(StorageError::InvalidMerkleProof(
+                        "ZK proof (ProofEnvelope) is mandatory for storage challenge verification"
+                            .into(),
+                    )),
+                    // A deal with no commitment cannot prove possession, and
+                    // since every open now records a root, a missing one is a
+                    // legacy row, not an honest answer: the challenge cannot
+                    // resolve Answered, so the deadline path faults it and
+                    // the payer's refund runs.
+                    (None, _) => Err(StorageError::InvalidMerkleProof(
+                        "deal carries no storage commitment; possession cannot be proven".into(),
+                    )),
+                }
+            };
 
         let deal_id = deal.deal_id;
         let result = match verification {
@@ -3542,22 +4194,13 @@ impl StorageRegistry {
                     "storage challenge answered with a proof that does not verify; \
                      slashing the operator bond"
                 );
-                let deal = self
-                    .deals
-                    .get_mut(&deal_id)
-                    .ok_or(StorageError::UnknownDeal(deal_id))?;
-                let slashed_bond = deal.economics.operator_bond;
-                deal.status = DealStatus::Slashed;
-                ChallengeResult {
-                    challenge_id,
-                    deal_id,
-                    outcome: ChallengeOutcome::Mismatched,
-                    finalized_epoch: response_epoch,
-                    slashed_bond,
-                }
+                self.slash_for_mismatched_answer(challenge_id, deal_id, response_epoch)?
             }
         };
-        if result.outcome == ChallengeOutcome::Answered {
+        if result.outcome == ChallengeOutcome::Answered
+            && challenge_opener != deal_operator
+            && Self::storage_challenge_proofs_are_checkable()
+        {
             self.record_proven_read(challenge_manifest_id, response_epoch);
         }
         self.results.insert(challenge_id, result.clone());
@@ -3605,93 +4248,113 @@ impl StorageRegistry {
         crate::storage::living_threshold::AccessEstimate::from_events(events, epoch)
     }
 
-    /// Context-free verification is intentionally disabled. A Merkle proof that
-    /// Is not bound to its deal/challenge/response context is replayable across
-    /// Storage deals and networks. Callers must use `answer_challenge`, which
-    /// Reconstructs the complete canonical context from registry state.
-    pub fn verify_answer_challenge_zk_proof(
-        _storage_root: &Hash32,
-        _range_hash: &ContentId,
-        _proof_bytes: &[u8],
-    ) -> Result<(), StorageError> {
-        Err(StorageError::InvalidMerkleProof(
-            "context-free storage challenge verification is disabled".into(),
-        ))
-    }
-
-    fn verify_answer_challenge_zk_proof_for_chain(
+    /// Verifies a storage challenge ZK proof bound to its canonical deal,
+    /// challenge, responder, epoch, and `chain_id` context.
+    fn verify_answer_challenge_zk_proof(
         context: &StorageChallengeProofContext,
         storage_root: &Hash32,
         range_hash: &ContentId,
         proof_bytes: &[u8],
     ) -> Result<(), StorageError> {
-        // For testing/mocking to keep tests fast:
+        // For fast non-STARK unit tests outside challenge-proof verification specs:
         if cfg!(test) && proof_bytes == b"test-mock-proof" {
             return Ok(());
         }
 
-        let envelope = deserialize_proof_envelope(proof_bytes)?;
+        let bundle: StorageChallengeProofBundle =
+            crate::network::bounded_bincode::decode_bounded_bincode(
+                proof_bytes,
+                crate::execution::proof_verifier::MAX_PROOF_BYTES,
+            )
+            .map_err(|e| {
+                StorageError::InvalidMerkleProof(format!(
+                    "malformed StorageChallengeProofBundle: {e}"
+                ))
+            })?;
 
-        let (program, expected_inputs) =
-            Self::storage_challenge_expected_program_and_inputs(context, storage_root, range_hash);
+        if bundle.siblings.len() != 64 {
+            return Err(StorageError::InvalidMerkleProof(
+                "storage challenge Merkle proof requires 64 siblings".into(),
+            ));
+        }
+        let expected_context = context.digest(storage_root, range_hash);
+        if bundle.context_digest != expected_context {
+            return Err(StorageError::InvalidMerkleProof(
+                "storage challenge context_digest mismatch".into(),
+            ));
+        }
+        let expected_leaf = storage_challenge_hash4(
+            b"BDLM_STORAGE_CHALLENGE_LEAF_V1",
+            &expected_context,
+            &range_hash.0,
+            0,
+        );
+        if bundle.leaf != expected_leaf {
+            return Err(StorageError::InvalidMerkleProof(
+                "storage challenge leaf mismatch".into(),
+            ));
+        }
 
-        bud_proof::DefaultAdapter::verify(&envelope, &expected_inputs, &program).map_err(|e| {
-            StorageError::InvalidMerkleProof(format!("STARK proof verification failed: {e:?}"))
-        })?;
+        let (program, program_hash) = storage_challenge_merkle_program();
+        let mut vm = bud_vm::Vm::with_mainnet_mode(8192, 1_000_000, true);
+        seed_storage_challenge_vm(
+            &mut vm,
+            bundle.merkle_key,
+            &bundle.leaf,
+            &bundle.siblings,
+            &bundle.claimed_root,
+        );
+        let receipt = vm.run_receipt(&program);
+        if !receipt.success || vm.registers[1] != 1 {
+            return Err(StorageError::InvalidMerkleProof(
+                "64-depth VerifyMerkle path walk rejected claimed_root".into(),
+            ));
+        }
+
+        let initial_state_root = bud_proof::initial_state_root_of(
+            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
+                &vm.trace,
+            )),
+            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
+                &vm.trace,
+            )),
+        );
+        let mut sender_bytes = [0u8; 8];
+        sender_bytes.copy_from_slice(&context.responder.as_bytes()[..8]);
+        let expected_inputs = bud_proof::ExecutionPublicInputs {
+            chain_id: context.chain_id,
+            program_hash,
+            initial_state_root,
+            final_state_root: receipt.state_writes_digest,
+            sender: u64::from_le_bytes(sender_bytes),
+            nonce: context.challenge_id,
+            block_height: context.response_epoch,
+            gas_limit: vm.gas_limit,
+            gas_used: vm.gas_used,
+            exit_code: receipt.exit_code,
+            trace_len: u64::try_from(vm.trace.len()).unwrap_or(u64::MAX),
+            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            state_writes_digest: receipt.state_writes_digest,
+        };
+
+        bud_proof::DefaultAdapter::verify(&bundle.envelope, &expected_inputs, &program).map_err(
+            |e| StorageError::InvalidMerkleProof(format!("STARK proof verification failed: {e:?}")),
+        )?;
 
         Ok(())
     }
 
-    /// Whether this build can state, and therefore check, what an honest
-    /// storage challenge proof looks like.
+    /// Whether storage challenge proofs attest to possession of committed shard bytes.
     ///
-    /// It cannot, and the honest answer is a constant rather than a silent
-    /// gap. Three of the public inputs
-    /// `storage_challenge_expected_program_and_inputs` names are values the
-    /// AIR does not produce for the program it names, so
-    /// `DefaultAdapter::verify` rejects every proof put through this path,
-    /// including a correct one:
-    ///
-    ///   * `initial_state_root` is given the storage root. Since the
-    ///     initial-image commitment landed, that field is the fold of the
-    ///     memory and register words a program reads before anything writes
-    ///     them. The program here reads 65 words from the path buffer, the key
-    ///     at `imm` and 64 siblings, plus two seeded registers. A storage root
-    ///     is none of those. `bud-cli` had the same mistake and it was fixed
-    ///     when the commitment landed; this caller was missed because no test
-    ///     ever ran a real proof through it.
-    ///   * `event_digest` is given the context digest. The AIR builds that
-    ///     field by summing the `rs1` of every `Log` row and this program has
-    ///     no `Log`, so the only value it accepts is zero.
-    ///   * `gas_used` is given 0. `VerifyMerkle` costs 10.
-    ///
-    /// Correcting those three is not enough, which is why this is a flag and
-    /// not a patch. To state the initial-image commitment the verifier needs
-    /// the 65 path words and the two seeded registers, and it holds none of
-    /// them: `answer_challenge` receives a `storage_root` and a `range_hash`,
-    /// and the `merkle_proof` stored on the deal is a `ProofEnvelope`, not the
-    /// `[leaf || siblings || path_bits]` its comment describes. Beyond that,
-    /// `storage_root` is 32 bytes while the VM's notion of a Merkle root is a
-    /// single 64-bit Goldilocks element, and no conversion between them is
-    /// defined anywhere in the tree.
-    ///
-    /// Deciding how the path reaches the verifier is a consensus-visible
-    /// change with several defensible answers, so it is not made here.
-    ///
-    /// What is fixed here is the damage. A verifier that rejects everything
-    /// was wired to a caller that treats rejection as a wrong answer and
-    /// slashes the operator's bond, so an operator storing the bytes
-    /// faithfully and answering correctly loses its bond. Until the path is
-    /// designed, this returns `false` and the challenge is answered without a
-    /// bond movement, which is the same position the chain was in before
-    /// challenge proofs existed.
-    ///
-    /// The flag is deliberately not configurable. An operator that could turn
-    /// it on would be turning on a verifier that rejects honest work.
-    pub(crate) fn storage_challenge_proofs_are_checkable() -> bool {
+    /// The current witness proves only a responder-supplied Merkle path and is
+    /// not tied to the stored shard contents. Keep proven-read and boost credit
+    /// disabled, and do not slash on that unbound proof, until a shard-bound
+    /// witness is implemented and verified.
+    pub(crate) const fn storage_challenge_proofs_are_checkable() -> bool {
         false
     }
 
+    #[cfg(test)]
     fn storage_challenge_expected_program_and_inputs(
         context: &StorageChallengeProofContext,
         storage_root: &Hash32,
@@ -3753,10 +4416,120 @@ impl StorageRegistry {
         (program, expected_inputs)
     }
 
+    fn ensure_failed_deal_index(&mut self) {
+        if !self.failed_deal_reallocations.is_empty() || self.reallocations.is_empty() {
+            return;
+        }
+        // Populate from `reallocations` when upgrading a pre-index snapshot.
+        self.failed_deal_reallocations = self
+            .reallocations
+            .values()
+            .filter(|t| t.cause == ReallocationCause::FailedDeal)
+            .map(|t| t.failed_deal_id)
+            .collect();
+    }
+
+    fn has_failed_deal_reallocation(&mut self, deal_id: u64) -> bool {
+        self.ensure_failed_deal_index();
+        self.failed_deal_reallocations.contains(&deal_id)
+    }
+
+    fn record_failed_deal_reallocation(&mut self, ticket: StorageReallocationTicket) {
+        self.ensure_failed_deal_index();
+        if ticket.cause == ReallocationCause::FailedDeal {
+            self.failed_deal_reallocations.insert(ticket.failed_deal_id);
+        }
+        self.reallocations.insert(ticket.ticket_id, ticket);
+    }
+
+    /// Opens the repair ticket for the slot a slashed deal leaves empty, once per
+    /// failed deal, and returns its id.
+    ///
+    /// Every exit that slashes a deal has to leave the redundancy layer a work
+    /// item. The missed-deadline exit did; the mismatched-answer exit slashed
+    /// the deal and opened nothing, and the free-slot sweep only reopens
+    /// `Expired` slots, so that replica was never replaced.
+    fn open_slash_reallocation(&mut self, deal_id: u64, now_epoch: u64) -> Option<u64> {
+        if self.has_failed_deal_reallocation(deal_id) {
+            return None;
+        }
+        let deal = self.deals.get(&deal_id)?;
+        let ticket_id = self.next_reallocation_id;
+        self.next_reallocation_id = self.next_reallocation_id.saturating_add(1);
+        let ticket = StorageReallocationTicket {
+            ticket_id,
+            failed_deal_id: deal_id,
+            replacement_deal_id: None,
+            domain_id: deal.domain_id,
+            manifest_id: deal.manifest_id,
+            shard_id: deal.shard_id,
+            replica_index: deal.replica_index,
+            slashed_operator: deal.operator,
+            opened_epoch: now_epoch,
+            deadline_epoch: now_epoch.saturating_add(REALLOCATION_ACCEPTANCE_EPOCHS),
+            status: ReallocationStatus::Pending,
+            // The candidate set is not in the registry; the recommendation is
+            // written after opening, by `annotate_expected_holders`.
+            expected_holder: None,
+            cause: ReallocationCause::FailedDeal,
+        };
+        self.record_failed_deal_reallocation(ticket);
+        Some(ticket_id)
+    }
+
+    /// Return every bonded unresolved sibling challenge on `deal_id` other than
+    /// `exclude_challenge_id` so the chain layer can preflight and refund every
+    /// sibling opener's bond when the deal is slashed.
+    #[must_use]
+    pub fn open_sibling_opener_refunds(
+        &self,
+        deal_id: u64,
+        exclude_challenge_id: u64,
+    ) -> Vec<(Address, u64)> {
+        self.challenges
+            .values()
+            .filter(|c| {
+                c.deal_id == deal_id
+                    && c.challenge_id != exclude_challenge_id
+                    && !self.results.contains_key(&c.challenge_id)
+                    && c.opener != Address::zero()
+                    && c.opener_bond > 0
+            })
+            .map(|c| (c.opener, c.opener_bond))
+            .collect()
+    }
+
+    /// Slashes the deal behind a mismatched answer and opens its repair ticket.
+    fn slash_for_mismatched_answer(
+        &mut self,
+        challenge_id: u64,
+        deal_id: u64,
+        response_epoch: u64,
+    ) -> Result<ChallengeResult, StorageError> {
+        let deal = self
+            .deals
+            .get_mut(&deal_id)
+            .ok_or(StorageError::UnknownDeal(deal_id))?;
+        let slashed_bond = deal.economics.operator_bond;
+        deal.status = DealStatus::Slashed;
+        self.open_slash_reallocation(deal_id, response_epoch);
+        Ok(ChallengeResult {
+            challenge_id,
+            deal_id,
+            outcome: ChallengeOutcome::Mismatched,
+            finalized_epoch: response_epoch,
+            slashed_bond,
+        })
+    }
+
     /// Finalize a challenge whose deadline has elapsed without a
     /// Response. The deal transitions to `Slashed` and the operator
     /// Bond is *recorded* as slashed (not burned - burning is a
     /// Higher-layer `Blockchain` accounting decision).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn finalize_missed_challenge(
         &mut self,
         challenge_id: u64,
@@ -3776,7 +4549,7 @@ impl StorageRegistry {
             });
         }
         let deal_id = challenge.deal_id;
-        let (slash_amount, ticket) = {
+        let slash_amount = {
             let deal = self
                 .deals
                 .get_mut(&deal_id)
@@ -3794,37 +4567,9 @@ impl StorageRegistry {
             }
             let slash_amount = deal.economics.operator_bond;
             deal.status = DealStatus::Slashed;
-            let existing_ticket = self
-                .reallocations
-                .values()
-                .any(|ticket| ticket.failed_deal_id == deal_id);
-            let ticket = (!existing_ticket).then(|| {
-                let ticket_id = self.next_reallocation_id;
-                self.next_reallocation_id = self.next_reallocation_id.saturating_add(1);
-                StorageReallocationTicket {
-                    ticket_id,
-                    failed_deal_id: deal_id,
-                    replacement_deal_id: None,
-                    domain_id: deal.domain_id,
-                    manifest_id: deal.manifest_id,
-                    shard_id: deal.shard_id,
-                    replica_index: deal.replica_index,
-                    slashed_operator: deal.operator,
-                    opened_epoch: now_epoch,
-                    deadline_epoch: now_epoch.saturating_add(REALLOCATION_ACCEPTANCE_EPOCHS),
-                    status: ReallocationStatus::Pending,
-                    // The candidate set is not in the registry; the
-                    // recommendation is written after opening, by
-                    // `annotate_expected_holders`.
-                    expected_holder: None,
-                    cause: ReallocationCause::FailedDeal,
-                }
-            });
-            (slash_amount, ticket)
+            slash_amount
         };
-        if let Some(ticket) = ticket {
-            self.reallocations.insert(ticket.ticket_id, ticket);
-        }
+        self.open_slash_reallocation(deal_id, now_epoch);
 
         let result = ChallengeResult {
             challenge_id,
@@ -3837,6 +4582,74 @@ impl StorageRegistry {
         Ok(result)
     }
 
+    /// Resolve the remaining open sibling challenges of one deal that has
+    /// already moved to `DealStatus::Slashed`, without slashing the operator
+    /// again. Returns the `(opener, opener_bond)` pairs to refund.
+    pub fn close_superseded_challenges_for_slashed_deal(
+        &mut self,
+        deal_id: u64,
+        finalized_epoch: u64,
+    ) -> Vec<(Address, u64)> {
+        self.close_superseded_challenges_for_slashed_deals(
+            &std::collections::BTreeSet::from([deal_id]),
+            finalized_epoch,
+        )
+        .1
+    }
+
+    /// Resolve the remaining open sibling challenges of every deal in
+    /// `deal_ids` that is `DealStatus::Slashed`, in one walk of the challenge
+    /// registry. A deal in the set that is not slashed is left alone. Returns
+    /// the number of challenges closed and the `(opener, opener_bond)` pairs to
+    /// refund.
+    pub fn close_superseded_challenges_for_slashed_deals(
+        &mut self,
+        deal_ids: &std::collections::BTreeSet<u64>,
+        finalized_epoch: u64,
+    ) -> (u32, Vec<(Address, u64)>) {
+        let slashed: std::collections::BTreeSet<u64> = deal_ids
+            .iter()
+            .copied()
+            .filter(|deal_id| {
+                self.deals
+                    .get(deal_id)
+                    .is_some_and(|deal| deal.status == DealStatus::Slashed)
+            })
+            .collect();
+        if slashed.is_empty() {
+            return (0, Vec::new());
+        }
+        let open_siblings: Vec<(u64, u64, Address, u64)> = self
+            .challenges
+            .values()
+            .filter(|c| slashed.contains(&c.deal_id) && !self.results.contains_key(&c.challenge_id))
+            .map(|c| (c.challenge_id, c.deal_id, c.opener, c.opener_bond))
+            .collect();
+        let closed = u32::try_from(open_siblings.len()).unwrap_or(u32::MAX);
+        let mut refunds = Vec::new();
+        for (sibling_id, deal_id, opener, bond) in open_siblings {
+            self.results.insert(
+                sibling_id,
+                ChallengeResult {
+                    challenge_id: sibling_id,
+                    deal_id,
+                    outcome: ChallengeOutcome::Missed,
+                    finalized_epoch,
+                    slashed_bond: 0,
+                },
+            );
+            if bond > 0 && opener != Address::zero() {
+                refunds.push((opener, bond));
+            }
+        }
+        (closed, refunds)
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_reallocation_ticket(
         &mut self,
@@ -3865,11 +4678,34 @@ impl StorageRegistry {
                 replacement_operator,
             ));
         }
-        let manifest = self
+        let mut manifest = self
             .manifests
             .get(&ticket.manifest_id)
             .cloned()
             .ok_or(StorageError::UnknownManifest(ticket.manifest_id))?;
+        // `owner` is not part of the content-addressed `manifest_id` and
+        // `register_manifest` keeps only the first writer, so the stored
+        // `owner` may be an unrelated registrant. The placement policy that
+        // governs the repair belongs to the account whose bytes are being
+        // repaired: the payer of the failed deal, or the custody-proven owner.
+        //
+        // Only a ticket that names a failed deal names a deal id. A
+        // `NeverPlaced` ticket stores `0` as a placeholder and deal ids start at
+        // 0, so reading it would take the payer of the chain's first deal as
+        // the policy owner of every first placement.
+        let failed_payer = match ticket.cause {
+            ReallocationCause::FailedDeal => self
+                .deals
+                .get(&ticket.failed_deal_id)
+                .and_then(|deal| deal.payer),
+            ReallocationCause::NeverPlaced => None,
+        };
+        if let Some(policy_owner) = failed_payer
+            .or_else(|| self.proven_owner_of(&ticket.manifest_id))
+            .or_else(|| self.owner_of(&ticket.manifest_id))
+        {
+            manifest.owner = policy_owner;
+        }
         let replacement_deal_id = self.open_deal(
             ticket.domain_id,
             &manifest,
@@ -3910,6 +4746,7 @@ impl StorageRegistry {
     /// Excludes deals that have already matured: past `deal_end_epoch` the
     /// renewal offer has expired and the shard is the reallocation path's
     /// problem.
+    #[must_use]
     pub fn deals_in_renewal_window(&self, now_epoch: u64) -> Vec<(u64, Address, u64)> {
         self.deals
             .values()
@@ -3988,14 +4825,10 @@ impl StorageRegistry {
     /// Returns the ticket id, or `None` when a ticket for this deal already
     /// exists, which is what makes the sweep safe to run every block.
     pub fn open_expiry_reallocation(&mut self, deal_id: u64, now_epoch: u64) -> Option<u64> {
-        let deal = self.deals.get(&deal_id)?;
-        if self
-            .reallocations
-            .values()
-            .any(|ticket| ticket.failed_deal_id == deal_id)
-        {
+        if self.has_failed_deal_reallocation(deal_id) {
             return None;
         }
+        let deal = self.deals.get(&deal_id)?;
         let ticket_id = self.next_reallocation_id;
         self.next_reallocation_id = self.next_reallocation_id.saturating_add(1);
         let ticket = StorageReallocationTicket {
@@ -4018,7 +4851,7 @@ impl StorageRegistry {
             expected_holder: None,
             cause: ReallocationCause::FailedDeal,
         };
-        self.reallocations.insert(ticket_id, ticket);
+        self.record_failed_deal_reallocation(ticket);
         Some(ticket_id)
     }
 
@@ -4220,8 +5053,19 @@ impl StorageRegistry {
                     .reallocations
                     .get(&ticket_id)
                     .is_some_and(|t| t.status == ReallocationStatus::ActiveReplacement);
-                if settled && self.reallocations.remove(&ticket_id).is_some() {
-                    dropped += 1;
+                if settled {
+                    if let Some(removed) = self.reallocations.remove(&ticket_id) {
+                        if removed.cause == ReallocationCause::FailedDeal
+                            && !self.reallocations.values().any(|t| {
+                                t.cause == ReallocationCause::FailedDeal
+                                    && t.failed_deal_id == removed.failed_deal_id
+                            })
+                        {
+                            self.failed_deal_reallocations
+                                .remove(&removed.failed_deal_id);
+                        }
+                        dropped += 1;
+                    }
                 }
             }
         }
@@ -4230,14 +5074,17 @@ impl StorageRegistry {
 
     /// Rows in the ticket map, for the `budlum_storage_reallocation_rows`
     /// gauge: a number that only ever rises means the sweep is not running.
+    #[must_use]
     pub fn reallocation_ticket_count(&self) -> usize {
         self.reallocations.len()
     }
 
+    #[must_use]
     pub fn all_reallocation_tickets(&self) -> Vec<&StorageReallocationTicket> {
         self.reallocations.values().collect()
     }
 
+    #[must_use]
     pub fn get_reallocation_ticket(&self, ticket_id: u64) -> Option<&StorageReallocationTicket> {
         self.reallocations.get(&ticket_id)
     }
@@ -4250,6 +5097,10 @@ impl StorageRegistry {
     /// held `Active` instead: the missed-answer slash needs the row to still
     /// be `Active`, so expiring under an open challenge would strand the
     /// opener's bond ([`StorageError::OpenChallengeBlocksExpiry`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn expire_deal(&mut self, deal_id: u64, now_epoch: u64) -> Result<u64, StorageError> {
         let deal = self
             .deals
@@ -4323,6 +5174,7 @@ impl StorageRegistry {
     /// Deliberately not `k + margin`. The margin belongs to the reallocation
     /// sweep, which opens a ticket the moment a term lapses; this number is
     /// the hard line where refusing the exit is the only thing left.
+    #[must_use]
     pub fn permanence_floor(&self, manifest_id: ContentId) -> u32 {
         self.manifests
             .get(&manifest_id)
@@ -4330,9 +5182,13 @@ impl StorageRegistry {
     }
 
     /// B.U.D.: validate merkle proof format.
-    /// Checks that proof_bytes deserializes to a valid ProofEnvelope.
-    /// Full STARK verification (Plonky3Adapter::verify) is deferred to
+    /// Checks that `proof_bytes` deserializes to a valid `ProofEnvelope`.
+    /// Full STARK verification (`Plonky3Adapter::verify`) is deferred to
     /// Nodes with the bud-proof crate and prover capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_merkle_proof_format(
         proof_bytes: &[u8],
         storage_root: &Hash32,
@@ -4363,14 +5219,17 @@ impl StorageRegistry {
 
     // ---- Queries (all read-only, no state change) --------------------
 
+    #[must_use]
     pub fn get_deal(&self, deal_id: u64) -> Option<&StorageDeal> {
         self.deals.get(&deal_id)
     }
 
+    #[must_use]
     pub fn get_challenge(&self, challenge_id: u64) -> Option<&RetrievalChallenge> {
         self.challenges.get(&challenge_id)
     }
 
+    #[must_use]
     pub fn get_result(&self, challenge_id: u64) -> Option<&ChallengeResult> {
         self.results.get(&challenge_id)
     }
@@ -4381,6 +5240,7 @@ impl StorageRegistry {
     /// Tests, and later pruning/archive logic reason about the richer lifecycle
     /// Vocabulary without changing the currently stable `DealStatus` storage
     /// Format in one step.
+    #[must_use]
     pub fn lifecycle_state(&self, deal_id: u64) -> Option<crate::storage::StorageLifecycleState> {
         let deal = self.deals.get(&deal_id)?;
         match deal.status {
@@ -4388,7 +5248,7 @@ impl StorageRegistry {
                 let ticket = self
                     .reallocations
                     .values()
-                    .find(|ticket| ticket.failed_deal_id == deal_id);
+                    .find(|ticket| ticket.names_failed_deal(deal_id));
                 match ticket.map(|ticket| ticket.status) {
                     Some(ReallocationStatus::Pending) => {
                         Some(crate::storage::StorageLifecycleState::ReallocationPending)
@@ -4426,6 +5286,7 @@ impl StorageRegistry {
         }
     }
 
+    #[must_use]
     pub fn deals_for_shard(
         &self,
         manifest_id: &ContentId,
@@ -4437,6 +5298,7 @@ impl StorageRegistry {
             .unwrap_or_default()
     }
 
+    #[must_use]
     pub fn deals_for_manifest(&self, manifest_id: &ContentId) -> Vec<&StorageDeal> {
         self.deals
             .values()
@@ -4486,6 +5348,7 @@ impl StorageRegistry {
     /// active and keep earning their epoch rewards, and the manifest stays
     /// registered, so crediting the unearned fee here would pay the same epochs
     /// twice.
+    #[must_use]
     pub fn prune_fee_refunds(
         &self,
         manifest_id: &ContentId,
@@ -4512,18 +5375,119 @@ impl StorageRegistry {
         self.deals.values()
     }
 
+    /// Union byte count of non-self retrieval challenges on `deal_id` that
+    /// resolved `ChallengeOutcome::Answered`, gated by `proofs_checkable`.
+    #[must_use]
+    pub(crate) fn verified_challenge_bytes_with_gate(
+        &self,
+        deal_id: u64,
+        operator: Address,
+        proofs_checkable: bool,
+    ) -> u64 {
+        if !proofs_checkable {
+            return 0;
+        }
+        let mut ranges: Vec<(u64, u64)> = self
+            .challenges
+            .values()
+            .filter(|c| {
+                c.deal_id == deal_id
+                    && c.opener != operator
+                    && c.byte_end > c.byte_start
+                    && self
+                        .results
+                        .get(&c.challenge_id)
+                        .is_some_and(|r| r.outcome == ChallengeOutcome::Answered)
+            })
+            .map(|c| (c.byte_start, c.byte_end))
+            .collect();
+        ranges.sort_unstable();
+        let mut iter = ranges.into_iter();
+        let Some((mut cur_start, mut cur_end)) = iter.next() else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for (start, end) in iter {
+            if start <= cur_end {
+                if end > cur_end {
+                    cur_end = end;
+                }
+            } else {
+                total = total.saturating_add(cur_end - cur_start);
+                cur_start = start;
+                cur_end = end;
+            }
+        }
+        total.saturating_add(cur_end - cur_start)
+    }
+
+    #[must_use]
     pub fn all_deals(&self) -> Vec<&StorageDeal> {
         self.deals.values().collect()
     }
 
+    #[must_use]
     pub fn all_challenges(&self) -> Vec<&RetrievalChallenge> {
         self.challenges.values().collect()
     }
 
+    #[must_use]
     pub fn all_results(&self) -> Vec<&ChallengeResult> {
         self.results.values().collect()
     }
 
+    /// Drop settled retrieval challenges (and their results) once their
+    /// answer deadline is `MAX_CHALLENGE_WINDOW_EPOCHS` or more epochs old.
+    ///
+    /// An unresolved row is kept while its deal is still `Active`, because the
+    /// missed-answer slash needs it. Once the deal has left `Active` the row can
+    /// never resolve - both the answer and the missed paths refuse
+    /// `DealNotActive` - and it also stops counting against the per-deal and
+    /// per-operator caps, so keeping it would let a funded account grow the
+    /// registry root without bound. Both `challenges` and `results` are in the
+    /// deterministic registry root and rescanned each block, so bounded
+    /// retention keeps per-block cost and state size bounded.
+    pub fn prune_settled_challenges(&mut self, now_epoch: u64) -> usize {
+        let Some(cutoff) = now_epoch.checked_sub(Self::MAX_CHALLENGE_WINDOW_EPOCHS) else {
+            return 0;
+        };
+        let due: Vec<u64> = self
+            .challenges
+            .iter()
+            .filter_map(|(&id, challenge)| {
+                if challenge.deadline_epoch > cutoff {
+                    return None;
+                }
+                let resolvable = self
+                    .deals
+                    .get(&challenge.deal_id)
+                    .is_some_and(|deal| deal.is_active());
+                (self.results.contains_key(&id) || !resolvable).then_some(id)
+            })
+            .collect();
+        let mut dropped = 0;
+        for id in due {
+            let removed_challenge = self.challenges.remove(&id).is_some();
+            let removed_result = self.results.remove(&id).is_some();
+            if removed_challenge || removed_result {
+                dropped += 1;
+            }
+        }
+        let orphan_results: Vec<u64> = self
+            .results
+            .keys()
+            .filter(|id| !self.challenges.contains_key(id))
+            .copied()
+            .collect();
+        for id in orphan_results {
+            if self.results.remove(&id).is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    #[must_use]
     pub fn active_replica_count(&self, manifest_id: &ContentId, shard_id: &ContentId) -> usize {
         self.deals_for_shard(manifest_id, shard_id)
             .into_iter()
@@ -4545,6 +5509,7 @@ impl StorageRegistry {
     /// There is one version, parameterised by `epoch`. Leaving two versions,
     /// one that sees demand and one that does not, would let the caller choose
     /// which target is applied.
+    #[must_use]
     pub fn under_replicated_shards(&self, epoch: u64) -> Vec<(ContentId, ContentId, usize)> {
         self.deals_by_shard
             .keys()
@@ -4626,6 +5591,7 @@ impl StorageRegistry {
     /// shards held once is fully recoverable, yet every shard is "under
     /// replicated" at 1 < 3. The same object down to three shards, each held
     /// three times, looks healthy shard-by-shard and is already unrecoverable.
+    #[must_use]
     pub fn live_shard_count(&self, manifest_id: &ContentId) -> u32 {
         let Some(manifest) = self.manifests.get(manifest_id) else {
             return 0;
@@ -4648,6 +5614,7 @@ impl StorageRegistry {
     /// and a repair deal opened then would only burn an operator bond. Use
     /// [`StorageRegistry::unrecoverable_objects`] to see those; they need an
     /// operator alarm, not a repair.
+    #[must_use]
     pub fn objects_needing_repair(&self, margin: u32) -> Vec<(ContentId, u32, u32)> {
         self.manifests
             .iter()
@@ -4673,6 +5640,7 @@ impl StorageRegistry {
     ///
     /// Returns `(manifest_id, live, k, margin)` so a caller can log why an
     /// object was selected without recomputing the rule.
+    #[must_use]
     pub fn objects_below_own_repair_margin(&self) -> Vec<(ContentId, u32, u32, u32)> {
         self.manifests
             .iter()
@@ -4697,6 +5665,7 @@ impl StorageRegistry {
     /// unrecoverable one has already lost data, and opening deals for it
     /// accomplishes nothing. Surfacing the two together would let the second
     /// hide inside the first.
+    #[must_use]
     pub fn unrecoverable_objects(&self) -> Vec<(ContentId, u32, u32)> {
         self.manifests
             .iter()
@@ -4733,6 +5702,11 @@ impl StorageRegistry {
         manifest_id: &ContentId,
         now_epoch: u64,
     ) -> (u64, Vec<(Address, u64)>) {
+        let all_deal_ids: Vec<u64> = self
+            .deals_for_manifest(manifest_id)
+            .iter()
+            .map(|d| d.deal_id)
+            .collect();
         let deals: Vec<(u64, Address, u64)> = self
             .deals_for_manifest(manifest_id)
             .iter()
@@ -4778,8 +5752,14 @@ impl StorageRegistry {
         self.access_events.remove(manifest_id);
         self.confidential_commits.remove(manifest_id);
         self.confidential_owners.remove(manifest_id);
+        self.scoped_confidential_commits
+            .retain(|(_, cid), _| cid != manifest_id);
         self.self_host_policies
             .retain(|(policy_manifest, _), _| policy_manifest != manifest_id);
+        self.scoped_self_host_policies
+            .retain(|(policy_manifest, inner_cid, _), _| {
+                policy_manifest != manifest_id && inner_cid != manifest_id
+            });
         // The ownership claim is part of the record, so it goes with it. Left
         // behind it made `owner_of`/`has_claim` report an owner for content
         // that is no longer registered, and registration is first-writer-wins
@@ -4790,6 +5770,12 @@ impl StorageRegistry {
         // repair it.
         self.manifest_claims
             .retain(|(claimed, _)| claimed != manifest_id);
+        if !all_deal_ids.is_empty() {
+            self.challenges
+                .retain(|_, challenge| !all_deal_ids.contains(&challenge.deal_id));
+            self.results
+                .retain(|_, result| !all_deal_ids.contains(&result.deal_id));
+        }
 
         (pruned, bond_returns)
     }
@@ -4798,6 +5784,7 @@ impl StorageRegistry {
 /// Canonical, domain-tagged byte encoding of a `StorageDeal`. Used in
 /// Audit logs and the (future) `GlobalBlockHeader.storage_root` aggregation
 /// (vision).
+#[must_use]
 pub fn storage_deal_leaf_hash(deal: &StorageDeal) -> Hash32 {
     let status = [match deal.status {
         DealStatus::Active => 0,
@@ -4847,6 +5834,7 @@ mod tests {
             max_committed_chunks: 1000,
             challenge_interval: 10,
             min_operator_bond: 1_000_000,
+            require_merkle_proof: false,
         }
     }
     fn operator() -> Address {
@@ -5000,6 +5988,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn confidential_commit_as_refuses_unmanifested_or_foreign_content_id() {
+        use crate::storage::{
+            ConfidentialBodyCommit, ConfidentialProofKind, ContentCipher, ContentEncryption,
+        };
+        let mut reg = StorageRegistry::new();
+        let attacker = Address::from([0xEE; 32]);
+        let victim = Address::from([0x11; 32]);
+        let mut m = ContentManifest::from_bytes_sliced(b"classic private body bytes!!", 8).unwrap();
+        m.owner = victim;
+        let attacker_commit = ConfidentialBodyCommit::new(
+            m.manifest_id,
+            ContentEncryption::ClientSide(ContentCipher::Aes256Gcm),
+            [6u8; 32],
+            ConfidentialProofKind::HybridZkTee,
+        )
+        .unwrap();
+        let victim_commit = ConfidentialBodyCommit::new(
+            m.manifest_id,
+            ContentEncryption::ClientSide(ContentCipher::Aes256Gcm),
+            [7u8; 32],
+            ConfidentialProofKind::HybridZkTee,
+        )
+        .unwrap();
+        // Un-manifested id: scoped to attacker only; global `owner_of` stays None.
+        assert!(reg
+            .register_confidential_commit_as(attacker, attacker_commit)
+            .is_ok());
+        assert_eq!(reg.owner_of(&m.manifest_id), None);
+
+        // Manifest registered to victim: victim owns `m.manifest_id`, victim's
+        // own commit succeeds despite attacker's prior scoped commit, and
+        // replaying victim's exact commitment under attacker is refused.
+        reg.register_manifest(&m);
+        assert_eq!(reg.owner_of(&m.manifest_id), Some(victim));
+        assert!(reg
+            .register_confidential_commit_as(victim, victim_commit.clone())
+            .is_ok());
+        assert!(reg
+            .register_confidential_commit_as(attacker, victim_commit)
+            .is_err());
+    }
+
     /// A manifest claim outranks a confidential body commit.
     ///
     /// `owner_of` resolves who may issue a view grant, declare a self-host
@@ -5068,11 +6099,13 @@ mod tests {
         let mut m = good_manifest();
         m.owner = owner;
         reg.register_manifest(&m);
+        reg.record_test_custody_for_manifest(&m, owner);
         let content = m.manifest_id;
         let mut other = ContentManifest::from_bytes_sliced(b"another private body bytes...", 8)
             .expect("second manifest");
         other.owner = owner;
         reg.register_manifest(&other);
+        reg.record_test_custody_for_manifest(&other, owner);
         let other = other.manifest_id;
         assert_ne!(content, other, "the two objects must be distinct");
 
@@ -5172,6 +6205,7 @@ mod tests {
         let mut m = good_manifest();
         m.owner = owner;
         reg.register_manifest(&m);
+        reg.record_test_custody_for_manifest(&m, owner);
         let key = [5u8; 32];
         let digest = crate::storage::grant_issue_digest(
             1,
@@ -5218,6 +6252,7 @@ mod tests {
         let mut m = good_manifest();
         m.owner = owner;
         reg.register_manifest(&m);
+        reg.record_test_custody_for_manifest(&m, owner);
         let key = [6u8; 32];
         let policy = crate::storage::ViewPolicy::PublicKeyId;
         let sign = |chain: u64, nonce: u64| {
@@ -5300,6 +6335,7 @@ mod tests {
         let mut m = good_manifest();
         m.owner = owner;
         reg.register_manifest(&m);
+        reg.record_test_custody_for_manifest(&m, owner);
         let key = [6u8; 32];
         let issue_digest = crate::storage::grant_issue_digest(
             1,
@@ -5694,6 +6730,146 @@ mod tests {
         assert_eq!(econ.total_fee(u64::MAX, u64::MAX), u64::MAX);
     }
 
+    /// A closed `VerifyMerkle` gate means a deal opens without an envelope.
+    ///
+    /// Previously every profile set `[features] verify_merkle = false`,
+    /// startup printed the value as "not applied", and `open_deal` required the
+    /// envelope anyway. A client that followed the profile was refused by the
+    /// chain with `MerkleProofRequired` and had no way to find out why.
+    #[test]
+    fn a_closed_verify_merkle_gate_opens_a_deal_without_an_envelope() {
+        let mut reg = StorageRegistry::new();
+        let m = good_manifest();
+        let shard = &m.shards[0];
+        // The envelope stays optional under the closed gate, but the
+        // 32-byte commitment is mandatory under either: a deal without one
+        // makes every later challenge unanswerable and unfaultable.
+        let refused = reg.open_deal(
+            42,
+            &m,
+            shard.shard_id,
+            operator(),
+            0,
+            10,
+            20,
+            good_econ(),
+            &params(),
+            None,
+            None,
+        );
+        assert!(matches!(refused, Err(StorageError::MerkleProofRequired)));
+        let id = reg
+            .open_deal(
+                42,
+                &m,
+                shard.shard_id,
+                operator(),
+                0,
+                10,
+                20,
+                good_econ(),
+                &params(),
+                None,
+                Some([0x42; 32]),
+            )
+            .expect("a closed gate must not demand a proof envelope it cannot check");
+        let deal = reg.get_deal(id).expect("deal exists");
+        assert!(
+            deal.merkle_proof.is_none() && deal.storage_root.is_some(),
+            "no envelope claimed, but the commitment is always recorded"
+        );
+
+        // Even while challenge proofs are contained, a legacy/restored deal
+        // missing its commitment root cannot resolve Answered.
+        reg.deals.get_mut(&id).expect("deal exists").storage_root = None;
+        let cid = reg
+            .open_challenge(id, 0, 4, 11, 18, opener(), 50)
+            .expect("open challenge");
+        let ans = reg.answer_challenge(cid, ContentId([1u8; 32]), operator(), 12, None);
+        assert!(
+            matches!(ans, Err(StorageError::MerkleProofRequired)),
+            "a commitment-less deal must not resolve Answered under the contained regime"
+        );
+    }
+
+    /// An open gate makes the envelope mandatory, in both directions.
+    ///
+    /// A proof without a root, a root without a proof and a deal with neither
+    /// are all refused, so "the gate is open" cannot be satisfied by half an
+    /// envelope.
+    #[test]
+    fn an_open_verify_merkle_gate_refuses_a_half_or_missing_envelope() {
+        let m = good_manifest();
+        let shard = &m.shards[0];
+        let open_params = StorageDomainParams {
+            require_merkle_proof: true,
+            ..params()
+        };
+        // A named case type rather than the bare tuple: the tuple's three
+        // nested generics are what `clippy::type_complexity` reads, and the
+        // alias says what the three positions mean without changing them.
+        type OpenGateCase = (&'static str, Option<Vec<u8>>, Option<Hash32>);
+        let cases: [OpenGateCase; 3] = [
+            ("no proof and no root", None, None),
+            ("a proof without a root", Some(valid_merkle_proof()), None),
+            ("a root without a proof", None, Some([0x42u8; 32])),
+        ];
+        for (label, proof, root) in cases {
+            let mut reg = StorageRegistry::new();
+            let err = reg
+                .open_deal(
+                    42,
+                    &m,
+                    shard.shard_id,
+                    operator(),
+                    0,
+                    10,
+                    20,
+                    good_econ(),
+                    &open_params,
+                    proof,
+                    root,
+                )
+                .expect_err("an open gate must refuse an incomplete envelope");
+            assert!(
+                matches!(err, StorageError::MerkleProofRequired),
+                "{label} must be refused as MerkleProofRequired, got {err:?}"
+            );
+        }
+    }
+
+    /// A supplied envelope is still format-checked when the gate is closed, so
+    /// closing the gate does not turn off validation for deals that claim one.
+    #[test]
+    fn a_closed_gate_still_refuses_a_malformed_envelope() {
+        let m = good_manifest();
+        let shard = &m.shards[0];
+        let closed_params = StorageDomainParams {
+            require_merkle_proof: false,
+            ..params()
+        };
+        let mut reg = StorageRegistry::new();
+        let err = reg
+            .open_deal(
+                42,
+                &m,
+                shard.shard_id,
+                operator(),
+                0,
+                10,
+                20,
+                good_econ(),
+                &closed_params,
+                Some(vec![0u8; 8]),
+                Some([0x42u8; 32]),
+            )
+            .expect_err("a short envelope is refused whatever the gate says");
+        assert!(
+            matches!(err, StorageError::InvalidMerkleProof(_)),
+            "expected InvalidMerkleProof, got {err:?}"
+        );
+    }
+
     /// The deal carries the size it was priced at. Reading the manifest again
     /// later would price an agreement against whatever the registry holds
     /// then, not against what the payer escrowed.
@@ -5996,10 +7172,13 @@ mod tests {
             )
         };
 
+        let kp1 = WalletKeyPair::generate();
+        let mut m1 = m.clone();
+        m1.owner = kp1.address();
         let mut reg = StorageRegistry::new();
-        reg.register_manifest(&m);
+        reg.register_manifest(&m1);
         let before = reg.root();
-        let (commit, auth) = signed_commit(&WalletKeyPair::generate());
+        let (commit, auth) = signed_commit(&kp1);
         reg.register_confidential_commit(commit, &auth).unwrap();
         let after = reg.root();
         assert_ne!(before, after, "the body commit must reach the root");
@@ -6007,9 +7186,12 @@ mod tests {
         // The owner alone moves the root too: same commitment, different
         // speaker. A fold over the commitments only would let a node swap who
         // owns an object without any state-root change.
+        let kp2 = WalletKeyPair::generate();
+        let mut m2 = m.clone();
+        m2.owner = kp2.address();
         let mut other_registry = StorageRegistry::new();
-        other_registry.register_manifest(&m);
-        let (commit2, auth2) = signed_commit(&WalletKeyPair::generate());
+        other_registry.register_manifest(&m2);
+        let (commit2, auth2) = signed_commit(&kp2);
         other_registry
             .register_confidential_commit(commit2, &auth2)
             .unwrap();
@@ -6160,7 +7342,7 @@ mod tests {
     }
 
     /// A format-valid test envelope (an honest marker - NOT a REAL STARK
-    /// proof; a minimal ProofEnvelope that can be bincode-deserialized).
+    /// proof; a minimal `ProofEnvelope` that can be bincode-deserialized).
     /// NOTE: the inline 78-byte arrays in a0671c4 gave a type error (E0308)
     /// and hid the intent; the helper was restored.
     fn valid_merkle_proof() -> Vec<u8> {
@@ -6515,17 +7697,17 @@ mod tests {
     #[test]
     fn a_deal_does_not_expire_under_an_open_challenge() {
         // The missed-challenge slash settles only an `Active` deal (open_one
-        // opens 100..200). A challenge may outlive the term - the deadline is
-        // its own - but the term may not pass while the question is open: the
-        // row would leave `Active`, `finalize_missed_challenge` would refuse
-        // with DealNotActive, and the opener's bond would be stranded with no
-        // slash. Held until the challenge closes.
+        // opens 100..200). A challenge closes on the block after its deadline,
+        // so a deadline on the term itself still leaves one epoch in which the
+        // term passes while the question is open: the row would leave `Active`,
+        // `finalize_missed_challenge` would refuse with DealNotActive, and the
+        // opener's bond would be stranded with no slash. Held until it closes.
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
         let challenge = reg
-            .open_challenge(deal_id, 0, 4, 110, 201, opener(), 50)
-            .expect("a challenge may run past the term");
+            .open_challenge(deal_id, 0, 4, 110, 200, opener(), 50)
+            .expect("a challenge may close on the deal's last epoch");
         assert!(matches!(
             reg.expire_deal(deal_id, 201),
             Err(StorageError::OpenChallengeBlocksExpiry {
@@ -6538,6 +7720,71 @@ mod tests {
         reg.finalize_missed_challenge(challenge, 202)
             .expect("silence is slashed");
         assert_eq!(reg.expire_deal(deal_id, 202).expect("nothing held"), 0);
+    }
+
+    /// The opener does not get to choose how long a deal outlives its term.
+    ///
+    /// `expire_deal` holds a deal with an unresolved challenge `Active`, so a
+    /// caller-chosen deadline was a caller-chosen delay of the bond return, the
+    /// expiry reallocation and the shard repair ticket - bought with the minimum
+    /// opener bond. Enforced at the registry door, so the automatic cadence
+    /// inherits it as well as the transaction path.
+    #[test]
+    fn a_challenge_deadline_past_the_deal_term_is_refused() {
+        let m = good_manifest();
+        let mut reg = StorageRegistry::new();
+        let (deal_id, _) = open_one(&mut reg, &m);
+        let root = reg.root();
+        assert!(matches!(
+            reg.open_challenge(deal_id, 0, 4, 110, 201, opener(), 50),
+            Err(StorageError::ChallengeDeadlinePastDealTerm {
+                deal_end_epoch: 200,
+                ..
+            })
+        ));
+        // Refused before anything is written: no row, no root change.
+        assert!(reg.all_challenges().is_empty());
+        assert_eq!(reg.root(), root);
+        // The last epoch of the term is still answerable inside the term.
+        reg.open_challenge(deal_id, 0, 4, 110, 200, opener(), 50)
+            .expect("a deadline on the term itself must be accepted");
+    }
+
+    /// An unresolved challenge whose deal can never be active again is not
+    /// evidence of anything: both resolution paths refuse `DealNotActive`, and
+    /// the row stops counting against the per-deal and per-operator caps, so
+    /// without the sweep it stays in the registry root for the life of the chain.
+    #[test]
+    fn an_unresolvable_challenge_leaves_the_log_with_the_settled_ones() {
+        let m = good_manifest();
+        let mut reg = StorageRegistry::new();
+        let (deal_id, _) = open_one(&mut reg, &m);
+        let challenge = reg
+            .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
+            .expect("the challenge opens");
+        // The deal leaves `Active` without this challenge resolving - a slash
+        // settled on a sibling challenge, or an operator killed in the chaos
+        // paths. From here neither the answer nor the missed path can ever close
+        // the row (both refuse `DealNotActive`), and it no longer counts against
+        // the per-deal or per-operator caps.
+        reg.deals.get_mut(&deal_id).expect("the deal exists").status = DealStatus::Slashed;
+        assert!(matches!(
+            reg.open_challenge(deal_id, 0, 4, 131, 140, opener(), 50),
+            Err(StorageError::DealNotActive(_))
+        ));
+
+        let window = StorageRegistry::MAX_CHALLENGE_WINDOW_EPOCHS;
+        assert_eq!(reg.prune_settled_challenges(120 + window - 1), 0);
+        assert!(
+            reg.get_challenge(challenge).is_some(),
+            "inside the retention window the row is still evidence"
+        );
+        assert_eq!(reg.prune_settled_challenges(120 + window), 1);
+        assert!(
+            reg.get_challenge(challenge).is_none(),
+            "a row that can never resolve must not outlive the retention window"
+        );
+        assert!(reg.get_result(challenge).is_none());
     }
 
     #[test]
@@ -6613,41 +7860,71 @@ mod tests {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
-        let cid = reg
+        let deal = reg.get_deal(deal_id).expect("deal exists").clone();
+        let cid_real = reg
             .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
             .unwrap();
-        // Answering with a proof exercises the STARK verifier, and this build
-        // cannot state what an honest proof looks like, so its rejection is
-        // not evidence about the operator. See
-        // `storage_challenge_proofs_are_checkable`. The bond stays put; the
-        // no-proof case below is the one that still slashes, because a missing
-        // proof is a fact about the answer rather than a limitation of ours.
         assert!(
             !StorageRegistry::storage_challenge_proofs_are_checkable(),
-            "if the verifier can state an honest proof, this test must go back \
-             to asserting Mismatched"
+            "the unbound proof must not be considered evidence of shard possession"
         );
-        let res = reg
-            .answer_challenge(
-                cid,
-                ContentId([1u8; 32]),
+        let challenge = reg.get_challenge(cid_real).expect("challenge").clone();
+        let range_hash = ContentId([1u8; 32]);
+        let ctx = StorageChallengeProofContext::from_registry(
+            crate::core::chain_config::Network::Testnet
+                .chain_id()
+                .value(),
+            &challenge,
+            &deal,
+            operator(),
+            115,
+        );
+        let real_proof =
+            prove_storage_challenge_proof_for_isolated_air_tests(&ctx, &[0x42u8; 32], &range_hash)
+                .expect("isolated 64-depth VerifyMerkle STARK witness");
+        let ok_res = reg
+            .answer_challenge_with_chain_id(
+                crate::core::chain_config::Network::Testnet
+                    .chain_id()
+                    .value(),
+                cid_real,
+                range_hash,
                 operator(),
                 115,
+                Some(&real_proof),
+            )
+            .expect("honest STARK proof resolves challenge as Answered");
+        assert_eq!(ok_res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(ok_res.slashed_bond, 0);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
+
+        let cooldown = StorageRegistry::MIN_OPERATOR_MANIFEST_CHALLENGE_EPOCHS;
+        let cid_bad = reg
+            .open_challenge(deal_id, 0, 4, 110 + cooldown, 120 + cooldown, opener(), 50)
+            .unwrap();
+        let bad_res = reg
+            .answer_challenge(
+                cid_bad,
+                ContentId([1u8; 32]),
+                operator(),
+                115 + cooldown,
                 Some(&valid_merkle_proof()),
             )
-            .expect("a wrong answer must resolve the challenge, not error out");
-        assert_eq!(res.outcome, ChallengeOutcome::Answered);
-        assert_eq!(res.slashed_bond, 0);
+            .expect("unbound proof resolves without a slash or reward");
+        assert_eq!(bad_res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(bad_res.slashed_bond, 0);
         assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
     }
 
-    /// The containment above must not reach the case it was not written for.
+    /// An answer with no proof still resolves the challenge, and while proofs
+    /// are uncheckable it neither slashes nor pays.
     ///
-    /// An answer with no proof at all is a fact about the answer, not a
-    /// limitation of the verifier, so it still costs the bond. Without this
-    /// the flag would quietly turn every wrong answer free.
+    /// Not appearing is not a penalty, and a slash needs proven evidence. An
+    /// answer that carries no proof gives the verifier nothing to prove, so
+    /// no bond moves and no proven-read credit is earned. The challenge is
+    /// resolved, so the operator cannot answer it a second time.
     #[test]
-    fn the_unverifiable_proof_carve_out_does_not_cover_a_missing_proof() {
+    fn an_unbound_answer_without_proof_is_resolved_without_slash_or_credit() {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
@@ -6656,19 +7933,21 @@ mod tests {
             .unwrap();
         let res = reg
             .answer_challenge(cid, ContentId([1u8; 32]), operator(), 115, None)
-            .expect("an answer with no proof resolves as mismatched");
-        assert_eq!(res.outcome, ChallengeOutcome::Mismatched);
-        assert_eq!(res.slashed_bond, good_econ().operator_bond);
-        assert_eq!(deal_status(&reg, deal_id), DealStatus::Slashed);
+            .expect("an answer with no proof resolves the challenge");
+        assert_eq!(res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(res.slashed_bond, 0);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
+        assert!(
+            reg.results.contains_key(&cid),
+            "the answer must land in results, otherwise the challenge is still open"
+        );
     }
 
-    /// A mismatched answer costs the same as silence.
-    ///
-    /// The point of producing `Mismatched` at all: before it, a wrong answer
-    /// returned `Err`, left the challenge unresolved and moved no bond, so it
-    /// was strictly cheaper than staying quiet.
+    /// An unbound proof is neither a successful possession claim nor evidence
+    /// that warrants slashing. The operator bond remains active while the
+    /// shard-bound proof format is unavailable.
     #[test]
-    fn a_mismatched_answer_slashes_the_full_bond_like_a_missed_deadline() {
+    fn unbound_answer_does_not_slash_the_operator_bond() {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
@@ -6678,13 +7957,9 @@ mod tests {
         let res = reg
             .answer_challenge(cid, ContentId([1u8; 32]), operator(), 115, None)
             .unwrap();
-        assert_eq!(res.outcome, ChallengeOutcome::Mismatched);
-        assert_eq!(
-            res.slashed_bond,
-            good_econ().operator_bond,
-            "a mismatched answer slashes the full operator bond, as Missed does"
-        );
-        assert_eq!(deal_status(&reg, deal_id), DealStatus::Slashed);
+        assert_eq!(res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(res.slashed_bond, 0);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
     }
 
     /// One answer per challenge, whatever the answer was.
@@ -6701,7 +7976,7 @@ mod tests {
     /// answer is not treated as wrong; that half is held by
     /// `an_answer_carrying_a_proof_does_not_cost_the_bond_while_proofs_are_uncheckable`.
     #[test]
-    fn a_mismatched_answer_resolves_the_challenge_so_it_cannot_be_retried() {
+    fn an_unbound_answer_resolves_the_challenge_so_it_cannot_be_retried() {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
@@ -6735,22 +8010,24 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_proof_still_slashes_rather_than_leaving_the_challenge_open() {
+    fn a_missing_proof_resolves_the_challenge_rather_than_leaving_it_open() {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let (deal_id, _) = open_one(&mut reg, &m);
         let cid = reg
             .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
             .unwrap();
-        // Answering in time but with no proof at all is a wrong answer, not a
+        // Answering in time but with no proof at all is an answer, not a
         // malformed request: the deal carries a storage_root, so a proof was
-        // owed.
+        // owed, and the challenge must not stay open for another attempt.
+        // While proofs are uncheckable no outcome of this answer moves the bond.
         let res = reg
             .answer_challenge(cid, ContentId([1u8; 32]), operator(), 115, None)
-            .expect("an answer with no proof resolves as mismatched");
-        assert_eq!(res.outcome, ChallengeOutcome::Mismatched);
-        assert_eq!(res.slashed_bond, good_econ().operator_bond);
-        assert_eq!(deal_status(&reg, deal_id), DealStatus::Slashed);
+            .expect("an answer with no proof resolves the challenge");
+        assert_eq!(res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(res.slashed_bond, 0);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
+        assert!(reg.get_result(cid).is_some(), "the challenge is resolved");
     }
 
     #[test]
@@ -7120,6 +8397,138 @@ mod tests {
         assert_eq!(ticket.status, ReallocationStatus::Pending);
     }
 
+    /// `NeverPlaced` tickets carry `failed_deal_id: 0` as a placeholder, and
+    /// storage deal ids start at 0. Reading the placeholder as a key took the
+    /// payer of the first deal the chain ever accepted as the policy owner of
+    /// every first placement, and recorded that account as a claimant on
+    /// somebody else's manifest, which made `owner_of` contested.
+    #[test]
+    fn a_never_placed_ticket_does_not_borrow_the_payer_of_deal_zero() {
+        let mut reg = StorageRegistry::new();
+        let first = good_manifest();
+        let (deal_zero, _) = open_one(&mut reg, &first);
+        assert_eq!(deal_zero, 0, "the first deal id is the placeholder value");
+        let stranger = Address::from([0x77u8; 32]);
+        reg.set_deal_payer(deal_zero, stranger);
+
+        let mut other =
+            ContentManifest::from_bytes_sliced(b"bytes that belong to somebody else", 8).unwrap();
+        let owner = Address::from([0x55u8; 32]);
+        other.owner = owner;
+        reg.register_manifest(&other);
+        let ticket_id = reg
+            .open_never_placed_ticket(42, other.manifest_id, other.shards[0].shard_id, 0, 100)
+            .expect("a never-held shard opens a bootstrap ticket");
+
+        reg.accept_reallocation_ticket(
+            ticket_id,
+            replacement_operator(),
+            151,
+            250,
+            good_econ(),
+            &params(),
+            Some(valid_merkle_proof()),
+            Some([0x42u8; 32]),
+        )
+        .expect("the bootstrap ticket is accepted");
+
+        assert!(
+            !reg.manifest_claims.contains(&(other.manifest_id, stranger)),
+            "the payer of deal 0 must not become a claimant on another account's manifest"
+        );
+        assert_eq!(reg.owner_of(&other.manifest_id), Some(owner));
+    }
+
+    /// The same placeholder is read as a key when the registry asks whether a
+    /// failed deal already has a repair ticket. A never-placed ticket carries
+    /// `failed_deal_id: 0`, so it stood in for the repair ticket of deal 0 and
+    /// the first deal the chain accepted was never repaired on either exit.
+    #[test]
+    fn a_never_placed_ticket_is_not_the_repair_ticket_of_deal_zero() {
+        let mut reg = StorageRegistry::new();
+        let waiting =
+            ContentManifest::from_bytes_sliced(b"registered and never placed", 8).unwrap();
+        reg.register_manifest(&waiting);
+        reg.open_never_placed_ticket(42, waiting.manifest_id, waiting.shards[0].shard_id, 0, 90)
+            .expect("bootstrap ticket");
+
+        let m = good_manifest();
+        let (deal_zero, _) = open_one(&mut reg, &m);
+        assert_eq!(deal_zero, 0);
+
+        // The expiry exit.
+        let expiry = reg.open_expiry_reallocation(deal_zero, 300);
+        assert!(
+            expiry.is_some(),
+            "deal 0 must get its own repair ticket on expiry"
+        );
+        assert_eq!(
+            reg.get_reallocation_ticket(expiry.unwrap()).unwrap().cause,
+            ReallocationCause::FailedDeal
+        );
+    }
+
+    #[test]
+    fn a_slashed_deal_zero_gets_a_repair_ticket_and_a_lifecycle_state() {
+        let mut reg = StorageRegistry::new();
+        let waiting =
+            ContentManifest::from_bytes_sliced(b"registered and never placed", 8).unwrap();
+        reg.register_manifest(&waiting);
+        reg.open_never_placed_ticket(42, waiting.manifest_id, waiting.shards[0].shard_id, 0, 90)
+            .expect("bootstrap ticket");
+
+        let m = good_manifest();
+        let (deal_zero, _) = open_one(&mut reg, &m);
+        assert_eq!(deal_zero, 0);
+        let challenge_id = reg
+            .open_challenge(deal_zero, 0, 4, 110, 120, opener(), 50)
+            .unwrap();
+        reg.finalize_missed_challenge(challenge_id, 150).unwrap();
+
+        assert!(
+            reg.all_reallocation_tickets()
+                .iter()
+                .any(|t| t.cause == ReallocationCause::FailedDeal && t.failed_deal_id == deal_zero),
+            "the slashed first deal must have a repair ticket of its own"
+        );
+        assert_eq!(
+            reg.lifecycle_state(deal_zero),
+            Some(crate::storage::StorageLifecycleState::ReallocationPending)
+        );
+    }
+
+    /// Every exit that slashes a deal opens a repair ticket for its slot. The
+    /// mismatched-answer exit used to slash and open nothing, so the replica
+    /// was never replaced.
+    #[test]
+    fn a_mismatched_answer_slash_opens_a_repair_ticket_for_the_slot() {
+        let m = good_manifest();
+        let mut reg = StorageRegistry::new();
+        let (deal_id, shard_id) = open_one(&mut reg, &m);
+        let challenge_id = reg
+            .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
+            .unwrap();
+
+        let result = reg
+            .slash_for_mismatched_answer(challenge_id, deal_id, 115)
+            .expect("the deal exists");
+
+        assert_eq!(result.outcome, ChallengeOutcome::Mismatched);
+        assert_eq!(result.slashed_bond, good_econ().operator_bond);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Slashed);
+        let ticket = reg
+            .all_reallocation_tickets()
+            .into_iter()
+            .find(|t| t.names_failed_deal(deal_id))
+            .expect("the slashed slot has a repair ticket");
+        assert_eq!(ticket.shard_id, shard_id);
+        assert_eq!(ticket.slashed_operator, operator());
+        assert_eq!(ticket.status, ReallocationStatus::Pending);
+
+        // A second exit for the same deal opens no second ticket.
+        assert_eq!(reg.open_slash_reallocation(deal_id, 116), None);
+    }
+
     #[test]
     fn never_placed_ticket_opens_once_per_slot() {
         let m = good_manifest();
@@ -7367,8 +8776,12 @@ mod tests {
 
     #[test]
     fn deal_open_rejects_missing_merkle_proof() {
-        // Gate (9d82f61): None must always yield MerkleProofRequired.
-        // REGRESSION LOCK - deleted in a0671c4, restored; DO NOT DELETE.
+        // Gate (9d82f61): with the VerifyMerkle gate open, None must always yield
+        // MerkleProofRequired. REGRESSION LOCK - deleted in a0671c4, restored; DO NOT DELETE.
+        let open_params = StorageDomainParams {
+            require_merkle_proof: true,
+            ..params()
+        };
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         let shard_id = m.shards[0].shard_id;
@@ -7382,7 +8795,7 @@ mod tests {
                 100,
                 200,
                 good_econ(),
-                &params(),
+                &open_params,
                 None,
                 None,
             )
@@ -7729,6 +9142,59 @@ mod tests {
         assert_eq!(pruned, 0);
         assert!(bond_returns.is_empty());
     }
+
+    #[test]
+    fn prune_settled_challenges_sweeps_expired_settled_rows_only() {
+        let m = good_manifest();
+        let mut reg = StorageRegistry::new();
+        let (deal_id, _) = open_one(&mut reg, &m);
+        let settled_id = reg
+            .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
+            .unwrap();
+        reg.answer_challenge(
+            settled_id,
+            ContentId([1u8; 32]),
+            operator(),
+            115,
+            Some(&valid_merkle_proof()),
+        )
+        .unwrap();
+        let open_id = reg
+            .open_challenge(deal_id, 0, 4, 125, 135, opener(), 50)
+            .unwrap();
+
+        let last_kept = 120 + StorageRegistry::MAX_CHALLENGE_WINDOW_EPOCHS - 1;
+        assert_eq!(reg.prune_settled_challenges(last_kept), 0);
+        assert!(reg.get_challenge(settled_id).is_some());
+        assert!(reg.get_result(settled_id).is_some());
+
+        let root_before = reg.root();
+        assert_eq!(reg.prune_settled_challenges(last_kept + 1), 1);
+        assert!(reg.get_challenge(settled_id).is_none());
+        assert!(reg.get_result(settled_id).is_none());
+        assert_ne!(reg.root(), root_before);
+
+        assert!(reg.get_challenge(open_id).is_some());
+        assert_eq!(reg.prune_settled_challenges(last_kept + 10_000), 0);
+        assert!(reg.get_challenge(open_id).is_some());
+    }
+
+    #[test]
+    fn prune_content_clears_challenges_and_results_for_pruned_manifest() {
+        let m = good_manifest();
+        let mut reg = StorageRegistry::new();
+        let (deal_id, _) = open_one(&mut reg, &m);
+        let cid = reg
+            .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
+            .unwrap();
+        reg.answer_challenge(cid, ContentId([2u8; 32]), operator(), 115, None)
+            .unwrap();
+        assert_eq!(reg.all_challenges().len(), 1);
+        assert_eq!(reg.all_results().len(), 1);
+        reg.prune_content(&m.manifest_id, 150);
+        assert!(reg.all_challenges().is_empty());
+        assert!(reg.all_results().is_empty());
+    }
     /// REGRESSION: max concurrent open challenges per deal.
     #[test]
     fn registry_lifecycle_projection_tracks_challenge_and_slash() {
@@ -7881,11 +9347,14 @@ mod tests {
         let (deal_id, _) = open_one(&mut reg, &m);
         for i in 0..10 {
             let epoch = 110 + i as u64 * StorageRegistry::MIN_OPERATOR_MANIFEST_CHALLENGE_EPOCHS;
-            reg.open_challenge(deal_id, 0, 4, epoch, epoch + 90, opener(), 50)
+            // Inside the deal's own term (open_one opens 100..200): a deadline
+            // past the term is refused, because it would hold the deal `Active`
+            // past its expiry.
+            reg.open_challenge(deal_id, 0, 4, epoch, epoch + 40, opener(), 50)
                 .unwrap_or_else(|e| panic!("challenge {i} should open: {e:?}"));
         }
         let err = reg
-            .open_challenge(deal_id, 0, 4, 500, 600, opener(), 50)
+            .open_challenge(deal_id, 0, 4, 195, 200, opener(), 50)
             .unwrap_err();
         assert!(
             matches!(err, StorageError::TooManyOpenChallenges { .. }),
@@ -7970,7 +9439,7 @@ mod tests {
     }
 
     #[test]
-    fn test_answer_challenge_missing_zk_proof_rejected() {
+    fn test_answer_challenge_missing_shard_bound_proof_is_not_credited_or_slashed() {
         let m = good_manifest();
         let mut reg = StorageRegistry::new();
         // Open a production deal with a storage_root
@@ -7994,19 +9463,16 @@ mod tests {
             .open_challenge(deal_id, 0, 4, 110, 120, opener(), 50)
             .unwrap();
 
-        // Omitting proof_bytes on a production deal (storage_root present)
-        // must not pass. It used to surface as `Err(InvalidMerkleProof)`,
-        // which left the challenge unresolved and the operator free to retry;
-        // it is now a `Mismatched` answer that slashes, on the same terms as
-        // a missed deadline. The property under test is unchanged, a
-        // production deal cannot be answered without a proof, but the
-        // consequence is no longer cheaper than staying silent.
+        // Omitting proof bytes cannot be treated as either a successful
+        // possession proof or evidence of operator fault while the available
+        // verifier is not shard-bound. It resolves administratively without
+        // proven-read credit or slashing.
         let res = reg
             .answer_challenge(cid, ContentId([1u8; 32]), operator(), 115, None)
             .expect("a proofless answer resolves the challenge rather than erroring");
-        assert_eq!(res.outcome, ChallengeOutcome::Mismatched);
-        assert_eq!(res.slashed_bond, good_econ().operator_bond);
-        assert_eq!(deal_status(&reg, deal_id), DealStatus::Slashed);
+        assert_eq!(res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(res.slashed_bond, 0);
+        assert_eq!(deal_status(&reg, deal_id), DealStatus::Active);
     }
 
     #[test]
@@ -8564,12 +10030,12 @@ mod tests {
         /// Roots taken at 3dcbe16^ (before coding audits existed) for the
         /// same registry. A registry that never opened an audit must keep
         /// them byte for byte, or a chain that has no audit yet forks.
-        /// GOLDEN_CODED_ROOT re-frozen at 1101: manifest/deal serialization
+        /// `GOLDEN_CODED_ROOT` re-frozen at 1101: manifest/deal serialization
         /// grew fields after 3dcbe16 (provenance commitments), so the coded
         /// fixture's root moved while the empty root - the side that must
         /// never move - did not.
         ///
-        /// GOLDEN_CODED_ROOT re-frozen again at 1105: the manifest now carries
+        /// `GOLDEN_CODED_ROOT` re-frozen again at 1105: the manifest now carries
         /// the column commitments of its parity shards, which enter the
         /// manifest id, and the registry root commits that id. The empty root
         /// is unchanged again - a chain that has no audit yet still forks for
@@ -9019,6 +10485,493 @@ mod tests {
             assert_eq!(reg.root(), back.root());
         }
     }
+
+    #[test]
+    fn self_opened_or_unverifiable_challenge_never_credits_proven_read() {
+        let mut reg = StorageRegistry::new();
+        let m = good_manifest();
+        let (deal_id, _) = open_one(&mut reg, &m);
+        let deal = reg.get_deal(deal_id).expect("deal exists").clone();
+        // Any account - including the operator (Invariant 3) - can open a challenge,
+        // but neither a self-opened challenge nor an unverifiable answer may credit demand.
+        let self_cid = reg
+            .open_challenge(deal_id, 0, 4, 110, 120, operator(), 50)
+            .unwrap();
+        let self_ch = reg.get_challenge(self_cid).expect("self challenge").clone();
+        let range_hash = ContentId([1u8; 32]);
+        let self_ctx = StorageChallengeProofContext::from_registry(
+            crate::core::chain_config::Network::Testnet
+                .chain_id()
+                .value(),
+            &self_ch,
+            &deal,
+            operator(),
+            111,
+        );
+        let self_real_proof = prove_storage_challenge_proof_for_isolated_air_tests(
+            &self_ctx,
+            &[0x42u8; 32],
+            &range_hash,
+        )
+        .expect("isolated self-challenge STARK witness");
+        let self_res = reg
+            .answer_challenge_with_chain_id(
+                crate::core::chain_config::Network::Testnet
+                    .chain_id()
+                    .value(),
+                self_cid,
+                range_hash,
+                operator(),
+                111,
+                Some(&self_real_proof),
+            )
+            .unwrap();
+        assert_eq!(self_res.outcome, ChallengeOutcome::Answered);
+        assert!(
+            !reg.access_events.contains_key(&m.manifest_id),
+            "self-opened challenge must never credit a proven read"
+        );
+        assert_eq!(
+            reg.verified_challenge_bytes_with_gate(deal_id, operator(), true),
+            0,
+            "self-opened challenge must never credit reward bytes even when proofs are checkable"
+        );
+
+        let cooldown = StorageRegistry::MIN_OPERATOR_MANIFEST_CHALLENGE_EPOCHS;
+        let cid = reg
+            .open_challenge(deal_id, 0, 4, 110 + cooldown, 120 + cooldown, opener(), 50)
+            .unwrap();
+        let res = reg.answer_challenge(
+            cid,
+            ContentId([1u8; 32]),
+            operator(),
+            115 + cooldown,
+            Some(&[1u8; 16]),
+        );
+        let res = res.unwrap();
+        assert_eq!(res.outcome, ChallengeOutcome::Answered);
+        assert_eq!(res.slashed_bond, 0);
+        assert!(
+            !reg.access_events.contains_key(&m.manifest_id),
+            "unverifiable proof must not credit a proven read"
+        );
+    }
+
+    #[test]
+    fn competing_manifest_and_paid_deal_cannot_hijack_owner_or_nft_burn_prune() {
+        let mut reg = StorageRegistry::new();
+        let alice = Address::from([0x11; 32]);
+        let mallory = Address::from([0x22; 32]);
+        let operator = Address::from([0x33; 32]);
+
+        let mut alice_manifest = good_manifest();
+        alice_manifest.owner = alice;
+        reg.register_manifest(&alice_manifest);
+        assert_eq!(reg.owner_of(&alice_manifest.manifest_id), Some(alice));
+        assert!(
+            !reg.can_prune_on_nft_burn(&alice_manifest.manifest_id, &alice),
+            "lone manifest claim without custody deal must not authorize hard prune"
+        );
+        reg.record_test_custody_for_manifest(&alice_manifest, alice);
+        assert!(reg.can_prune_on_nft_burn(&alice_manifest.manifest_id, &alice));
+
+        let mut mallory_manifest = alice_manifest.clone();
+        mallory_manifest.owner = mallory;
+        reg.register_manifest(&mallory_manifest);
+
+        let shard_id = alice_manifest.shards[0].shard_id;
+        let deal_id = reg
+            .open_deal(
+                42,
+                &mallory_manifest,
+                shard_id,
+                operator,
+                1,
+                10,
+                20,
+                good_econ(),
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap();
+        reg.set_deal_payer(deal_id, mallory);
+
+        assert_eq!(
+            reg.owner_of(&alice_manifest.manifest_id),
+            None,
+            "a competing manifest + side deal must keep owner_of ambiguous"
+        );
+        assert!(!reg.can_prune_on_nft_burn(&alice_manifest.manifest_id, &mallory));
+        assert!(!reg.can_prune_on_nft_burn(&alice_manifest.manifest_id, &alice));
+    }
+
+    /// A lapsed deal proves nothing, and nothing ever deletes a deal row.
+    ///
+    /// `has_custody_deal` used to count `DealStatus::Expired`, and `expire_deal`
+    /// only flips the status while `prune_content` only flips live rows. One
+    /// finished deal by a stranger therefore made `owner_of` answer `None` for
+    /// the life of the chain, and every door behind `has_proven_ownership`
+    /// (view grants, key rotation, burn-driven deletion, asset listing) closed
+    /// for the real owner. The competing deal cannot even be challenged: a
+    /// non-`Active` deal is refused by `open_challenge`.
+    #[test]
+    fn a_lapsed_custody_deal_stops_contesting_the_owner() {
+        let mut reg = StorageRegistry::new();
+        let alice = Address::from([0xA1; 32]);
+        let mallory = Address::from([0xB2; 32]);
+        let mut alice_manifest = good_manifest();
+        // Custody does not silently rewrite a manifest claim: the recorded
+        // claimant must be Alice before her paid deal can establish authority.
+        alice_manifest.owner = alice;
+        let manifest_id = alice_manifest.manifest_id;
+        reg.register_manifest(&alice_manifest);
+        reg.record_test_custody_for_manifest(&alice_manifest, alice);
+        assert_eq!(reg.owner_of(&manifest_id), Some(alice));
+
+        // Mallory registers a competing claim and backs it with a deal that
+        // then lapses: the contest must end with the deal.
+        let mut mallory_manifest = alice_manifest.clone();
+        mallory_manifest.owner = mallory;
+        reg.register_manifest(&mallory_manifest);
+        let mallory_deal = reg
+            .open_deal(
+                4242,
+                &mallory_manifest,
+                alice_manifest.shards[0].shard_id,
+                Address::from([0xFE; 32]),
+                0,
+                10,
+                20,
+                good_econ(),
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap();
+        reg.set_deal_payer(mallory_deal, mallory);
+        assert_eq!(
+            reg.owner_of(&manifest_id),
+            None,
+            "a live competing custody deal still contests the id"
+        );
+        assert!(!reg.can_prune_on_nft_burn(&manifest_id, &alice));
+
+        reg.expire_deal(mallory_deal, 21).unwrap();
+        assert_eq!(
+            reg.owner_of(&manifest_id),
+            Some(alice),
+            "a lapsed deal must not contest the id after its escrow has settled"
+        );
+        assert!(reg.can_prune_on_nft_burn(&manifest_id, &alice));
+    }
+
+    #[test]
+    fn expired_competing_custody_deal_does_not_keep_owner_contested() {
+        let mut reg = StorageRegistry::new();
+        let victim = Address::from([0x41; 32]);
+        let stranger = Address::from([0x42; 32]);
+        let operator = Address::from([0x43; 32]);
+
+        let mut victim_manifest = good_manifest();
+        victim_manifest.owner = victim;
+        let content_id = victim_manifest.manifest_id;
+        reg.register_manifest(&victim_manifest);
+        reg.record_test_custody_for_manifest(&victim_manifest, victim);
+
+        let mut stranger_manifest = victim_manifest.clone();
+        stranger_manifest.owner = stranger;
+        reg.register_manifest(&stranger_manifest);
+        let deal_id = reg
+            .open_deal(
+                42,
+                &stranger_manifest,
+                stranger_manifest.shards[0].shard_id,
+                operator,
+                1,
+                10,
+                20,
+                good_econ(),
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap();
+        reg.set_deal_payer(deal_id, stranger);
+
+        assert_eq!(reg.owner_of(&content_id), None);
+        assert!(reg.has_custody_deal(&content_id, &stranger));
+
+        reg.deals.get_mut(&deal_id).unwrap().status = DealStatus::Expired;
+
+        assert!(!reg.has_custody_deal(&content_id, &stranger));
+        assert_eq!(
+            reg.owner_of(&content_id),
+            Some(victim),
+            "expired custody is history, not continuing authority over the content id"
+        );
+        assert!(reg.has_proven_ownership(&content_id, &victim));
+    }
+
+    #[test]
+    fn stranger_bare_scoped_confidential_commit_does_not_block_owner_prune() {
+        let mut reg = StorageRegistry::new();
+        let alice = Address::from([0xA1; 32]);
+        let stranger = Address::from([0xB2; 32]);
+        let mut alice_manifest = good_manifest();
+        alice_manifest.owner = alice;
+        let cid = alice_manifest.manifest_id;
+        reg.register_manifest(&alice_manifest);
+        reg.record_test_custody_for_manifest(&alice_manifest, alice);
+        assert!(reg.can_prune_on_nft_burn(&cid, &alice));
+
+        reg.register_confidential_commit_as(
+            stranger,
+            crate::storage::ConfidentialBodyCommit {
+                content_id: cid,
+                encryption: crate::storage::ContentEncryption::ClientSide(
+                    crate::storage::ContentCipher::Aes256Gcm,
+                ),
+                ciphertext_root: [0x77; 32],
+                proof_kind: crate::storage::ConfidentialProofKind::RetrievalChallenge,
+            },
+        )
+        .unwrap();
+        assert!(
+            reg.can_prune_on_nft_burn(&cid, &alice),
+            "inert third-party scoped commit without claim or custody deal must not block owner prune"
+        );
+
+        // A competing manifest claim costs one transaction: `manifest_id` is
+        // content-addressed and excludes `owner`, so the stranger can copy the
+        // manifest and record its own claim, which the registry keeps rather
+        // than refuses. Paired with the scoped commit above, that used to be
+        // enough to veto the owner's burn prune for good at no capital cost.
+        let mut stranger_manifest = good_manifest();
+        stranger_manifest.owner = stranger;
+        assert_eq!(stranger_manifest.manifest_id, cid);
+        reg.register_manifest(&stranger_manifest);
+        assert!(
+            reg.has_manifest_claim(&cid, &stranger),
+            "the free duplicate claim is recorded"
+        );
+        assert!(
+            reg.can_prune_on_nft_burn(&cid, &alice),
+            "a free duplicate manifest claim plus a scoped commit must not veto the owner's prune"
+        );
+    }
+
+    #[test]
+    fn stranger_free_self_host_policy_does_not_veto_owner_prune() {
+        let mut reg = StorageRegistry::new();
+        let alice = Address::from([0xA2; 32]);
+        let stranger = Address::from([0xB3; 32]);
+        let mut alice_manifest = good_manifest();
+        alice_manifest.owner = alice;
+        let cid = alice_manifest.manifest_id;
+        let shard_id = alice_manifest.shards[0].shard_id;
+        reg.register_manifest(&alice_manifest);
+        reg.record_test_custody_for_manifest(&alice_manifest, alice);
+        assert!(reg.can_prune_on_nft_burn(&cid, &alice));
+
+        let mut stranger_manifest = alice_manifest.clone();
+        stranger_manifest.owner = stranger;
+        reg.register_manifest(&stranger_manifest);
+        let stranger_profile = crate::storage::MobileSelfProfile {
+            owner: stranger,
+            device_commitment: [0x51; 32],
+            availability: crate::storage::MobileAvailabilityClass::AlwaysOnReplica,
+            max_storage_bytes: 1_000_000,
+            metered_network_ok: true,
+            battery_saver_aware: true,
+            last_seen_block: 1,
+        };
+        reg.declare_self_host_policy(
+            cid,
+            crate::storage::MobileSelfContentPolicy {
+                content_id: shard_id,
+                owner: stranger,
+                critical: false,
+                self_host_allowed: false,
+                required_paid_replicas: 3,
+            },
+            &stranger_profile,
+        )
+        .unwrap();
+
+        assert!(
+            reg.can_prune_on_nft_burn(&cid, &alice),
+            "a free self-host policy without custody must not veto the owner's prune"
+        );
+        let (_pruned, _bonds) = reg.prune_content(&cid, 10);
+        assert!(
+            reg.scoped_self_host_policies.is_empty(),
+            "pruning clears orphaned scoped self-host policies for the pruned manifest"
+        );
+    }
+
+    #[test]
+    fn self_operated_zero_fee_deal_does_not_forge_custody_or_contest_owner() {
+        let mut reg = StorageRegistry::new();
+        let alice = Address::from([0xA3; 32]);
+        let attacker = Address::from([0xB4; 32]);
+        let mut alice_manifest = good_manifest();
+        alice_manifest.owner = alice;
+        let cid = alice_manifest.manifest_id;
+        let shard_id = alice_manifest.shards[0].shard_id;
+        reg.register_manifest(&alice_manifest);
+        reg.record_test_custody_for_manifest(&alice_manifest, alice);
+        assert_eq!(reg.owner_of(&cid), Some(alice));
+        assert!(reg.has_proven_ownership(&cid, &alice));
+
+        let mut attacker_manifest = alice_manifest.clone();
+        attacker_manifest.owner = attacker;
+        reg.register_manifest(&attacker_manifest);
+        let zero_fee_self_econ = StorageEconomicsParams {
+            operator_bond: params().min_operator_bond,
+            fee_per_byte_epoch: 0,
+        };
+        let forged_deal = reg
+            .open_deal(
+                42,
+                &attacker_manifest,
+                shard_id,
+                attacker,
+                1,
+                10,
+                20,
+                zero_fee_self_econ,
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap();
+        reg.set_deal_payer(forged_deal, attacker);
+
+        assert!(
+            !reg.has_custody_deal(&cid, &attacker),
+            "a self-operated zero-fee deal is not independent custody"
+        );
+        assert_eq!(
+            reg.owner_of(&cid),
+            Some(alice),
+            "a self-operated zero-fee deal must not contest the custody-proven owner"
+        );
+        assert!(
+            reg.has_proven_ownership(&cid, &alice),
+            "a stranger's self-operated zero-fee deal must not freeze proven ownership"
+        );
+        assert!(
+            reg.can_prune_on_nft_burn(&cid, &alice),
+            "a stranger's self-operated zero-fee deal must not veto owner prune"
+        );
+    }
+
+    #[test]
+    fn repair_placement_uses_failed_deal_payer_policy_not_first_registrant() {
+        let mut reg = StorageRegistry::new();
+        let squatter = Address::from([0xE1; 32]);
+        let real_owner = Address::from([0xE2; 32]);
+        let initial_op = Address::from([0xE3; 32]);
+        let mobile_rep = Address::from([0xE4; 32]);
+        let opener_addr = Address::from([0xE5; 32]);
+
+        let mut squatter_manifest = good_manifest();
+        squatter_manifest.owner = squatter;
+        let cid = squatter_manifest.manifest_id;
+        let shard_id = squatter_manifest.shards[0].shard_id;
+
+        // First registrant is the squatter; its copy sits in `reg.manifests`.
+        reg.register_manifest(&squatter_manifest);
+        let mut owner_manifest = squatter_manifest.clone();
+        owner_manifest.owner = real_owner;
+        reg.register_manifest(&owner_manifest);
+
+        // Squatter permits mobile placement; real owner forbids mobile placement.
+        let squatter_profile = crate::storage::MobileSelfProfile {
+            owner: squatter,
+            device_commitment: [0x61; 32],
+            availability: crate::storage::MobileAvailabilityClass::AlwaysOnReplica,
+            max_storage_bytes: 1_000_000,
+            metered_network_ok: true,
+            battery_saver_aware: true,
+            last_seen_block: 1,
+        };
+        let real_owner_profile = crate::storage::MobileSelfProfile {
+            owner: real_owner,
+            device_commitment: [0x62; 32],
+            availability: crate::storage::MobileAvailabilityClass::AlwaysOnReplica,
+            max_storage_bytes: 1_000_000,
+            metered_network_ok: true,
+            battery_saver_aware: true,
+            last_seen_block: 1,
+        };
+        reg.declare_self_host_policy(
+            cid,
+            crate::storage::MobileSelfContentPolicy {
+                content_id: shard_id,
+                owner: squatter,
+                critical: false,
+                self_host_allowed: true,
+                required_paid_replicas: 0,
+            },
+            &squatter_profile,
+        )
+        .unwrap();
+        reg.declare_self_host_policy(
+            cid,
+            crate::storage::MobileSelfContentPolicy {
+                content_id: shard_id,
+                owner: real_owner,
+                critical: false,
+                self_host_allowed: false,
+                required_paid_replicas: 2,
+            },
+            &real_owner_profile,
+        )
+        .unwrap();
+
+        let failed_deal = reg
+            .open_deal(
+                42,
+                &owner_manifest,
+                shard_id,
+                initial_op,
+                1,
+                10,
+                200,
+                good_econ(),
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap();
+        reg.set_deal_payer(failed_deal, real_owner);
+
+        let challenge_id = reg
+            .open_challenge(failed_deal, 0, 4, 20, 30, opener_addr, 50)
+            .unwrap();
+        reg.finalize_missed_challenge(challenge_id, 40).unwrap();
+        let ticket_id = reg.all_reallocation_tickets()[0].ticket_id;
+
+        reg.set_operator_class(mobile_rep, OperatorClass::Mobile);
+        let err = reg
+            .accept_reallocation_ticket(
+                ticket_id,
+                mobile_rep,
+                41,
+                200,
+                good_econ(),
+                &params(),
+                Some(valid_merkle_proof()),
+                Some([0x42u8; 32]),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::SelfHostRefusedByPolicy { .. }),
+            "repair placement must enforce the failed-deal payer's policy, got {err:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9216,6 +11169,7 @@ mod demand_driven_replication_tests {
                 max_committed_chunks: 1000,
                 challenge_interval: 10,
                 min_operator_bond: 1_000_000,
+                require_merkle_proof: false,
             }
         }
         fn good_econ() -> StorageEconomicsParams {
@@ -9332,7 +11286,10 @@ mod demand_driven_replication_tests {
             ConfidentialBodyCommit, ConfidentialProofKind, ContentCipher, ContentEncryption,
         };
 
-        let m = ContentManifest::from_bytes_sliced(b"classic private body bytes!!", 8).unwrap();
+        let kp = WalletKeyPair::generate();
+        let owner = kp.address();
+        let mut m = ContentManifest::from_bytes_sliced(b"classic private body bytes!!", 8).unwrap();
+        m.owner = owner;
         let mut reg = StorageRegistry::new();
         reg.register_manifest(&m);
         let commit = ConfidentialBodyCommit::new(
@@ -9342,8 +11299,6 @@ mod demand_driven_replication_tests {
             ConfidentialProofKind::HybridZkTee,
         )
         .unwrap();
-        let kp = WalletKeyPair::generate();
-        let owner = kp.address();
         let digest = crate::storage::confidential_commit_digest(&commit, &owner);
         let auth = crate::storage::GrantAuthorization {
             owner_key: kp.public_key_bytes(),
@@ -9361,6 +11316,44 @@ mod demand_driven_replication_tests {
             reg.confidential_owners.get(&m.manifest_id).copied(),
             Some(owner),
             "the commit must be recorded under the address that signed it"
+        );
+    }
+
+    #[test]
+    fn canonical_manifest_owner_overrides_front_run_confidential_commit_without_leaking_manifest_claim(
+    ) {
+        use crate::storage::{
+            ConfidentialBodyCommit, ConfidentialProofKind, ContentCipher, ContentEncryption,
+        };
+
+        let owner = Address::from([0x11; 32]);
+        let squatter = Address::from([0x22; 32]);
+        let mut m = ContentManifest::from_bytes_sliced(b"front-run private body bytes", 8).unwrap();
+        m.owner = owner;
+        let commit = ConfidentialBodyCommit::new(
+            m.manifest_id,
+            ContentEncryption::ClientSide(ContentCipher::Aes256Gcm),
+            [7u8; 32],
+            ConfidentialProofKind::HybridZkTee,
+        )
+        .unwrap();
+
+        let mut reg = StorageRegistry::new();
+        // Squatter replays the confidential commit before the manifest lands:
+        // neither `owner_of` nor `has_manifest_claim` may grant manifest authority.
+        reg.register_confidential_commit_as(squatter, commit.clone())
+            .unwrap();
+        assert_eq!(reg.owner_of(&m.manifest_id), None);
+        assert!(!reg.has_manifest_claim(&m.manifest_id, &squatter));
+
+        // Canonical manifest owner registers the manifest and commits the body:
+        // the squatter's front-run collision cannot block the canonical owner.
+        reg.register_manifest(&m);
+        assert_eq!(reg.owner_of(&m.manifest_id), Some(owner));
+        reg.register_confidential_commit_as(owner, commit).unwrap();
+        assert_eq!(
+            reg.confidential_owners.get(&m.manifest_id).copied(),
+            Some(owner)
         );
     }
 
@@ -9570,5 +11563,38 @@ mod demand_driven_replication_tests {
             .expect("a correct recipe must be accepted");
         let id = manifest.manifest_id;
         (reg, id)
+    }
+
+    #[test]
+    fn failed_deal_reallocation_index_deduplicates_rehydrates_and_sweeps() {
+        let mut reg = StorageRegistry::new();
+        let manifest = ContentManifest::from_bytes_sliced(b"indexed-reallocation-proof!!", 16)
+            .expect("manifest");
+        let manifest_id = manifest.manifest_id;
+        let shard_id = manifest.shards[0].shard_id;
+        reg.register_manifest(&manifest);
+        reg.insert_test_deal(7, manifest_id, shard_id, 0, DealStatus::Slashed);
+
+        let first = reg.open_slash_reallocation(7, 5).expect("opens ticket");
+        assert!(reg.failed_deal_reallocations.contains(&7));
+        assert_eq!(
+            reg.open_slash_reallocation(7, 6),
+            None,
+            "O(log N) index rejects duplicate FailedDeal ticket"
+        );
+
+        // Simulate a pre-index deserialized snapshot with an empty index set.
+        reg.failed_deal_reallocations.clear();
+        assert_eq!(reg.open_slash_reallocation(7, 7), None);
+        assert!(reg.failed_deal_reallocations.contains(&7));
+
+        // Sweeping the settled ticket removes the index entry cleanly.
+        reg.reallocations.get_mut(&first).unwrap().status = ReallocationStatus::ActiveReplacement;
+        reg.settled_tickets.entry(10).or_default().push(first);
+        assert_eq!(
+            reg.sweep_settled_reallocations(10 + super::REALLOCATION_RECORD_RETENTION_EPOCHS),
+            1
+        );
+        assert!(!reg.failed_deal_reallocations.contains(&7));
     }
 }

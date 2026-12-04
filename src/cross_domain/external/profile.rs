@@ -49,7 +49,7 @@ pub enum DomainState {
 
 impl DomainState {
     #[must_use]
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Registered => "registered",
             Self::Admitted => "admitted",
@@ -62,7 +62,7 @@ impl DomainState {
 
     /// Whether attestations from this domain are currently consumed.
     #[must_use]
-    pub fn serves(&self) -> bool {
+    pub const fn serves(&self) -> bool {
         matches!(self, Self::Admitted | Self::Active)
     }
 }
@@ -159,7 +159,7 @@ impl DomainProfile {
     /// a percentage invites a threshold, and any threshold we chose would be
     /// a score with extra steps.
     #[must_use]
-    pub fn refusal_ratio(&self) -> (u64, u64) {
+    pub const fn refusal_ratio(&self) -> (u64, u64) {
         (
             self.attestations_refused,
             self.attestations_accepted
@@ -290,11 +290,16 @@ mod tests {
             crypto_facts: CryptoFacts::new(),
             quantum_class: None,
         };
-        let owned_json = serde_json::to_string(&profile).unwrap();
-        let decoded: DomainProfile = serde_json::from_str(&owned_json).unwrap();
+        let owned_json: &'static str =
+            Box::leak(serde_json::to_string(&profile).unwrap().into_boxed_str());
+        let decoded: DomainProfile = serde_json::from_str(owned_json).unwrap();
         assert_eq!(decoded, profile);
 
-        let wrong_unit = owned_json.replace("\"atoms\"", "\"tokens\"");
-        assert!(serde_json::from_str::<DomainProfile>(&wrong_unit).is_err());
+        let wrong_unit: &'static str = Box::leak(
+            owned_json
+                .replace("\"atoms\"", "\"tokens\"")
+                .into_boxed_str(),
+        );
+        assert!(serde_json::from_str::<DomainProfile>(wrong_unit).is_err());
     }
 }

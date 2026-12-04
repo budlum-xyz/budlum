@@ -162,6 +162,13 @@ impl ExternalDomainRegistry {
         self.domains.get(key)
     }
 
+    /// Mutable registration handle for intake policy transitions (such as
+    /// withdrawing pre-policy single-prover attestations when a quorum policy
+    /// is installed).
+    pub fn domain_mut(&mut self, key: &DomainKey) -> Option<&mut DomainRegistration> {
+        self.domains.get_mut(key)
+    }
+
     pub fn domains(&self) -> impl Iterator<Item = &DomainRegistration> {
         self.domains.values()
     }
@@ -490,6 +497,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
+            false,
         );
 
         match refusal {
@@ -573,6 +581,45 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
+            false,
+        )
+        .map(|(attestation, _observed)| attestation)
+    }
+
+    /// Evaluates evidence for domain commitment verification without writing
+    /// the intake book. Because `SubmitCommitment` does not insert into
+    /// `reg.attestations`, an already-recorded intake attestation at
+    /// `(height, version)` must not block commitment verification (otherwise a
+    /// single bonded prover on a quorum-less domain could fill the next slot
+    /// and freeze settlement), while tombstoned/slashed claims remain refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if the domain is unknown, not serving, fails
+    /// version/bond/adapter checks, or names a slashed claim.
+    pub fn evaluate_for_commitment(
+        &self,
+        adapter: &dyn ExternalFinalityAdapter,
+        evidence: &RawConsensusEvidence,
+        policy: &VerificationPolicy,
+    ) -> Result<FinalityAttestation, RegistryError> {
+        let domain = DomainKey::from_parts(&adapter.descriptor().id, &evidence.network);
+        let Some(reg) = self.domains.get(&domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let descriptor = reg.record.descriptor.clone();
+        let versions = reg.versions.clone();
+        let economics = reg.economics;
+        let prover_bond = reg.provers.get(&evidence.submitter).cloned();
+        self.check(
+            adapter,
+            &descriptor,
+            &versions,
+            &economics,
+            prover_bond.as_ref(),
+            evidence,
+            policy,
+            true,
         )
         .map(|(attestation, _observed)| attestation)
     }
@@ -623,6 +670,14 @@ impl ExternalDomainRegistry {
         reg.attestations.insert(slot, attestation.clone());
         reg.attestation_provers
             .insert(attestation.evidence_digest, submitter);
+        reg.attestation_provers.insert(
+            quorum_decided_marker(
+                attestation.height,
+                attestation.evidence_version,
+                &attestation.state_root,
+            ),
+            submitter,
+        );
         reg.record.attestations_accepted = reg.record.attestations_accepted.saturating_add(1);
         let prev_h = reg.record.last_accepted_height.unwrap_or(0);
         reg.record.last_accepted_height = Some(prev_h.max(attestation.height));
@@ -692,6 +747,7 @@ impl ExternalDomainRegistry {
                 refused: 0,
             },
         );
+        reg.sync_record_bond_facts();
         Ok(())
     }
 
@@ -735,6 +791,7 @@ impl ExternalDomainRegistry {
         prover: Option<&ProverBond>,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
+        allow_decided_slot: bool,
     ) -> Result<(FinalityAttestation, CryptoFacts), RegistryError> {
         // 1. The adapter must be the one this domain is bound to. Without this
         //    an adapter could be swapped under a domain that already has a
@@ -775,10 +832,12 @@ impl ExternalDomainRegistry {
             &evidence.declared_root,
         );
         if self.domains.get(&domain).is_some_and(|reg| {
-            reg.attestations
-                .contains_key(&(evidence.declared_height, evidence.evidence_version))
-                || reg.attestation_provers.contains_key(&evidence.digest())
-                || reg.attestation_provers.contains_key(&claim_tombstone)
+            reg.attestation_provers.contains_key(&claim_tombstone)
+                || (!allow_decided_slot
+                    && (reg
+                        .attestations
+                        .contains_key(&(evidence.declared_height, evidence.evidence_version))
+                        || reg.attestation_provers.contains_key(&evidence.digest())))
         }) {
             return Err(RegistryError::DuplicateAttestation {
                 height: evidence.declared_height,
@@ -857,6 +916,17 @@ impl ExternalDomainRegistry {
                 field: "state_root",
             }));
         }
+
+        // 7. The caller's policy, against the backing the adapter attested.
+        //    Every adapter refuses an unslashable backing itself when the
+        //    policy demands one, and the registry repeats the rule here for
+        //    the reason it repeats the adapter binding in step 2: the
+        //    boundary stays fail-closed for an adapter that forgets. The rule
+        //    itself lives on the policy (`VerificationPolicy::admits_backing`)
+        //    so the adapters, the bridge and this door all read one text.
+        policy
+            .admits_backing(&attestation.security)
+            .map_err(RegistryError::Adapter)?;
 
         Ok((attestation, observed))
     }
@@ -953,8 +1023,160 @@ impl ExternalDomainRegistry {
         }
         reg.attestations
             .retain(|_, a| a.evidence_digest != evidence_digest);
+        reg.sync_record_bond_facts();
         Ok((taken, reward))
     }
+
+    /// Invoked exclusively by [`crate::cross_domain::external::intake::IntakeState::slash_on_contradiction`]
+    /// after full cryptographic adapter verification of a conflicting finality proof.
+    pub(crate) fn slash_verified_contradiction(
+        &mut self,
+        domain: &DomainKey,
+        prover: Address,
+        evidence_digest: [u8; 32],
+        value_atoms: u128,
+        challenger: Address,
+    ) -> Result<(u128, u128), RegistryError> {
+        self.slash(domain, prover, evidence_digest, value_atoms, challenger)
+    }
+
+    /// Slash a Symbiotic vault operator for equivocation: two valid
+    /// attestations at the same epoch with different collateral roots.
+    /// The epoch+root pair is recorded so replayed contradictions are refused.
+    ///
+    /// # Errors
+    /// Slash a Symbiotic vault operator for equivocation: two conflicting
+    /// collateral roots attested at the same `epoch`.
+    ///
+    /// Identical root pairs are refused fail-closed, and the root pair is
+    /// sorted into canonical order before hashing so swapping `(a, b)` to
+    /// `(b, a)` cannot replay-drain the operator's bond. Any accepted
+    /// attestation at `epoch` matching either root is withdrawn and tombstoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::Adapter`] if both roots are equal,
+    /// [`RegistryError::AlreadySlashed`] if this equivocation pair was already
+    /// slashed, or [`RegistryError::UnknownDomain`] /
+    /// [`RegistryError::UnknownProver`] if the domain or prover is not found.
+    ///
+    /// WIRING: external Symbiotic vault equivocation slash entry point.
+    /// Convenience: exposed for the governance-gated Symbiotic slashing intake door.
+    pub fn slash_symbiotic_equivocation(
+        &mut self,
+        domain: &DomainKey,
+        prover: Address,
+        epoch: u64,
+        conflicting_roots: ([u8; 32], [u8; 32]),
+        value_atoms: u128,
+        challenger: Address,
+    ) -> Result<(u128, u128), RegistryError> {
+        let (collateral_root_a, collateral_root_b) = conflicting_roots;
+        if bool::from(subtle::ConstantTimeEq::ct_eq(
+            collateral_root_a.as_slice(),
+            collateral_root_b.as_slice(),
+        )) {
+            return Err(RegistryError::Adapter(AdapterError::ConsensusRule {
+                rule: "symbiotic equivocation slash requires two distinct collateral roots"
+                    .to_string(),
+            }));
+        }
+        let (root_lo, root_hi) = if collateral_root_a < collateral_root_b {
+            (collateral_root_a, collateral_root_b)
+        } else {
+            (collateral_root_b, collateral_root_a)
+        };
+        let evidence_digest = crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_SYMBIOTIC_EQUIVOCATION_V1",
+            domain.as_bytes(),
+            prover.as_bytes(),
+            &epoch.to_le_bytes(),
+            &root_lo,
+            &root_hi,
+        ]);
+        let height = self.height;
+        let Some(reg) = self.domains.get_mut(domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let Some(bond) = reg.provers.get_mut(&prover) else {
+            return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
+        };
+        if bond
+            .slashings
+            .iter()
+            .any(|slashing| slashing.evidence_digest == evidence_digest)
+        {
+            return Err(RegistryError::AlreadySlashed {
+                evidence: hex(&evidence_digest),
+            });
+        }
+        let penalty = reg.economics.penalty_for(value_atoms, bond.live_atoms());
+        let reward = reg.economics.challenge.for_slash(penalty);
+        let taken = bond.slash(height, evidence_digest, penalty, challenger, reward);
+        let reward = reward.min(taken);
+        let tombstones: Vec<[u8; 32]> = reg
+            .attestations
+            .values()
+            .filter(|a| {
+                a.height == epoch
+                    && (bool::from(subtle::ConstantTimeEq::ct_eq(
+                        a.state_root.as_slice(),
+                        root_lo.as_slice(),
+                    )) || bool::from(subtle::ConstantTimeEq::ct_eq(
+                        a.state_root.as_slice(),
+                        root_hi.as_slice(),
+                    )))
+            })
+            .map(|a| slashed_claim_tombstone(a.height, a.evidence_version, &a.state_root))
+            .collect();
+        for ts in tombstones {
+            reg.attestation_provers.insert(ts, Address::zero());
+        }
+        reg.attestations.retain(|_, a| {
+            !(a.height == epoch
+                && (bool::from(subtle::ConstantTimeEq::ct_eq(
+                    a.state_root.as_slice(),
+                    root_lo.as_slice(),
+                )) || bool::from(subtle::ConstantTimeEq::ct_eq(
+                    a.state_root.as_slice(),
+                    root_hi.as_slice(),
+                ))))
+        });
+        reg.sync_record_bond_facts();
+        Ok((taken, reward))
+    }
+}
+
+impl DomainRegistration {
+    fn sync_record_bond_facts(&mut self) {
+        self.record.bond_atoms = self
+            .provers
+            .values()
+            .fold(0u128, |acc, b| acc.saturating_add(b.live_atoms()));
+        self.record.bond_posters =
+            self.provers.values().filter(|b| b.live_atoms() > 0).count() as u64;
+    }
+
+    /// Returns `true` iff `(height, version, state_root)` is currently in the
+    /// attestation book AND was committed by a quorum round (`commit_attestation`).
+    #[must_use]
+    pub fn is_quorum_decided(&self, height: u64, version: u32, state_root: &[u8; 32]) -> bool {
+        self.attestations
+            .get(&(height, version))
+            .is_some_and(|att| &att.state_root == state_root)
+            && self
+                .attestation_provers
+                .contains_key(&quorum_decided_marker(height, version, state_root))
+    }
+}
+
+fn quorum_decided_marker(height: u64, version: u32, state_root: &[u8; 32]) -> [u8; 32] {
+    crate::core::hash::hash_fields_bytes(&[
+        b"BDLM_EXTERNAL_QUORUM_DECIDED_V1".as_slice(),
+        &height.to_le_bytes(),
+        &version.to_le_bytes(),
+        state_root.as_slice(),
+    ])
 }
 
 fn slashed_claim_tombstone(height: u64, version: u32, state_root: &[u8; 32]) -> [u8; 32] {
@@ -988,7 +1210,7 @@ pub fn no_backing() -> SecurityBacking {
 #[cfg(test)]
 mod tests {
     // The R3 registry had no direct tests at all - the
-    // defects of F03, F05 and F11 would have been found by any of these.
+    // prior header, quorum and encoding defects are all caught by these probes.
     use super::*;
     use crate::cross_domain::external::selftest::{admit, FaultProbe};
     use crate::cross_domain::external::spec::{
@@ -1122,6 +1344,7 @@ mod tests {
     #[test]
     fn slash_charges_the_carrier_and_withdraws_the_attestation() {
         let (mut registry, key, att) = registered();
+        let initial_bond = registry.domain(&key).expect("domain").record.bond_atoms;
         let (taken, reward) = registry
             .slash(
                 &key,
@@ -1140,6 +1363,43 @@ mod tests {
             reg.latest_attestation().is_none(),
             "a slashed attestation must not be served"
         );
+        let live_after_slash = initial_bond.saturating_sub(taken);
+        assert_eq!(
+            reg.record.bond_atoms, live_after_slash,
+            "DomainRecord.bond_atoms must reflect live unslashed bond after slash"
+        );
+        assert_eq!(
+            crate::cross_domain::external::profile::profile_of(&reg.record).bond_atoms,
+            live_after_slash
+        );
+
+        // Bonding a second prover updates both live bond total and poster count.
+        registry
+            .bond_prover(&key, Address::from([8u8; 32]), initial_bond)
+            .expect("second prover bonds");
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(
+            reg.record.bond_atoms,
+            live_after_slash.saturating_add(initial_bond)
+        );
+        assert_eq!(reg.record.bond_posters, 2);
+
+        // Slashing the second prover's full bond via Symbiotic equivocation drops
+        // its live contribution and active poster count back to 1.
+        let (sym_taken, _) = registry
+            .slash_symbiotic_equivocation(
+                &key,
+                Address::from([8u8; 32]),
+                1,
+                ([0xAA; 32], [0xBB; 32]),
+                u128::MAX,
+                Address::from([9u8; 32]),
+            )
+            .expect("symbiotic equivocation slashes second prover");
+        assert_eq!(sym_taken, initial_bond);
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.record.bond_atoms, live_after_slash);
+        assert_eq!(reg.record.bond_posters, 1);
     }
 
     #[test]
@@ -1434,5 +1694,272 @@ mod tests {
         let mut wrong_av = admit(&Fix, &VerificationPolicy::strict(10));
         wrong_av.adapter_version = 2;
         assert!(registry.readmit(&key, &wrong_av, "wrong-av").is_err());
+    }
+
+    #[test]
+    fn quorum_decided_slot_evaluates_for_commitment_until_slashed() {
+        let (mut registry, key, att) = registered();
+        let prover = Address::from([7u8; 32]);
+        let challenger = Address::from([8u8; 32]);
+        let evidence = Fix.golden_evidence().expect("golden");
+        let policy = VerificationPolicy::strict(10);
+
+        // Intake evaluation still refuses a slot already occupied.
+        let dup_err = registry.evaluate(&Fix, &evidence, &policy).unwrap_err();
+        assert!(matches!(
+            dup_err,
+            RegistryError::DuplicateAttestation { .. }
+        ));
+
+        // Commitment evaluation allows an already-occupied intake slot (whether
+        // quorum-decided or single-prover) while still checking adapter, version
+        // window, and prover bond.
+        let evaluated = registry
+            .evaluate_for_commitment(&Fix, &evidence, &policy)
+            .expect("existing slot must evaluate cleanly for commitment");
+        assert_eq!(evaluated.state_root, att.state_root);
+
+        // Once fraud-slashed, commitment evaluation must still refuse the claim.
+        registry
+            .slash(&key, prover, att.evidence_digest, 50, challenger)
+            .expect("slash succeeds");
+        let slashed_err = registry
+            .evaluate_for_commitment(&Fix, &evidence, &policy)
+            .unwrap_err();
+        assert!(matches!(
+            slashed_err,
+            RegistryError::DuplicateAttestation { .. }
+        ));
+    }
+
+    #[test]
+    fn slash_symbiotic_equivocation_refuses_replay() {
+        let (mut registry, key, _att) = registered();
+        let prover = Address::from([7u8; 32]);
+        let challenger = Address::from([8u8; 32]);
+
+        let root_a = [0xAA; 32];
+        let root_b = [0xBB; 32];
+
+        // Identical roots are not equivocation and must be refused fail-closed.
+        let same = registry.slash_symbiotic_equivocation(
+            &key,
+            prover,
+            100,
+            (root_a, root_a),
+            50,
+            challenger,
+        );
+        assert!(
+            matches!(
+                same,
+                Err(RegistryError::Adapter(AdapterError::ConsensusRule { .. }))
+            ),
+            "identical root pair must be refused: {same:?}"
+        );
+
+        // First slash succeeds.
+        let result = registry.slash_symbiotic_equivocation(
+            &key,
+            prover,
+            100,
+            (root_a, root_b),
+            50,
+            challenger,
+        );
+        assert!(result.is_ok(), "first equivocation slash must succeed");
+
+        // Replay of the same equivocation (in either order) is refused.
+        let replay = registry.slash_symbiotic_equivocation(
+            &key,
+            prover,
+            100,
+            (root_a, root_b),
+            50,
+            challenger,
+        );
+        assert!(
+            matches!(replay, Err(RegistryError::AlreadySlashed { .. })),
+            "replayed equivocation slash must be refused: {replay:?}"
+        );
+        let swapped = registry.slash_symbiotic_equivocation(
+            &key,
+            prover,
+            100,
+            (root_b, root_a),
+            50,
+            challenger,
+        );
+        assert!(
+            matches!(swapped, Err(RegistryError::AlreadySlashed { .. })),
+            "swapped-order equivocation replay must be refused: {swapped:?}"
+        );
+    }
+
+    /// The fixture adapter with the backing of the caller's choosing. It
+    /// ignores the policy exactly as [`Fix`] does, which is the point: it
+    /// stands in for an adapter that forgot the rule, so the test measures
+    /// what the registry does on its own.
+    struct FixBacked(crate::cross_domain::external::spec::SecurityBacking);
+
+    impl crate::cross_domain::external::spec::ExternalFinalityAdapter for FixBacked {
+        fn descriptor(&self) -> AdapterDescriptor {
+            Fix.descriptor()
+        }
+
+        fn verify(
+            &self,
+            evidence: &RawConsensusEvidence,
+            policy: &VerificationPolicy,
+        ) -> Result<FinalityAttestation, AdapterError> {
+            let mut attestation = Fix.verify(evidence, policy)?;
+            attestation.security = self.0;
+            Ok(attestation)
+        }
+
+        fn fault_probes(&self) -> Vec<FaultProbe> {
+            Fix.fault_probes()
+        }
+
+        fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
+            Fix.golden_evidence()
+        }
+    }
+
+    /// A registered domain with one bonded prover and no attestation yet, so
+    /// the golden evidence is still free to submit.
+    fn registered_empty() -> (ExternalDomainRegistry, DomainKey) {
+        let mut registry = ExternalDomainRegistry::new();
+        let admission = admit(&Fix, &VerificationPolicy::strict(10));
+        assert!(admission.admitted, "the fixture adapter must admit");
+        let econ = economics();
+        let bond = econ.required_bond_atoms();
+        let key = registry
+            .register(
+                "testnet",
+                Fix.descriptor(),
+                econ,
+                VersionPolicy::single(AdapterId::from_name("fix"), 1, 100),
+                &admission,
+                bond,
+                Address::from([7u8; 32]),
+            )
+            .expect("a fresh domain registers");
+        (registry, key)
+    }
+
+    fn slashable_policy() -> VerificationPolicy {
+        VerificationPolicy {
+            require_slashable: true,
+            ..VerificationPolicy::strict(10)
+        }
+    }
+
+    /// The caller demanded slashable backing; the adapter ignored the demand
+    /// and attested none. The registry must refuse on its own, record the
+    /// refusal, and store nothing - on both the commit path and the
+    /// verification-only path the quorum uses.
+    #[test]
+    fn the_registry_refuses_an_unslashable_backing_the_policy_forbids() {
+        use crate::cross_domain::external::spec::{ProofSystem, SecurityBacking};
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+
+        let unslashable = [
+            SecurityBacking::None,
+            SecurityBacking::Authority { count: 4 },
+            SecurityBacking::Work {
+                difficulty_bits: 80,
+            },
+            SecurityBacking::Zk {
+                system: ProofSystem::Stark,
+                public_inputs_digest: [3; 32],
+            },
+            SecurityBacking::SignatureSet {
+                scheme: ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG),
+                signers: 512,
+                required: 342,
+                total_weight: 512,
+                slashable: false,
+            },
+        ];
+        for backing in unslashable {
+            let (mut registry, key) = registered_empty();
+            let adapter = FixBacked(backing);
+            let golden = adapter.golden_evidence().expect("golden");
+            assert!(
+                adapter.verify(&golden, &slashable_policy()).is_ok(),
+                "the fixture must ignore the policy, or the test measures the adapter"
+            );
+
+            let err = registry
+                .evaluate(&adapter, &golden, &slashable_policy())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RegistryError::Adapter(AdapterError::UnslashableBacking)
+                ),
+                "evaluate must refuse {backing:?} under require_slashable, got: {err:?}"
+            );
+
+            let err = registry
+                .submit(&adapter, &golden, &slashable_policy())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RegistryError::Adapter(AdapterError::UnslashableBacking)
+                ),
+                "submit must refuse {backing:?} under require_slashable, got: {err:?}"
+            );
+            let reg = registry.domain(&key).expect("domain");
+            assert_eq!(reg.record.attestations_accepted, 0, "{backing:?}");
+            assert_eq!(reg.record.attestations_refused, 1, "{backing:?}");
+            assert!(reg.latest_attestation().is_none(), "{backing:?}");
+            assert_eq!(
+                reg.record.state,
+                DomainState::Admitted,
+                "a refusal is not a first acceptance ({backing:?})"
+            );
+        }
+    }
+
+    /// The same evidence under the same demand, with a backing that satisfies
+    /// it, and under no demand with a backing that would not: both accepted,
+    /// so the rule refuses exactly what the policy names and nothing else.
+    #[test]
+    fn the_registry_takes_the_backing_the_policy_admits() {
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+
+        let bonded = SecurityBacking::SignatureSet {
+            scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+            signers: 100,
+            required: 67,
+            total_weight: 100,
+            slashable: true,
+        };
+        let (mut registry, key) = registered_empty();
+        let adapter = FixBacked(bonded);
+        let golden = adapter.golden_evidence().expect("golden");
+        let att = registry
+            .submit(&adapter, &golden, &slashable_policy())
+            .expect("a slashable signature set satisfies require_slashable");
+        assert_eq!(att.security, bonded);
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.record.attestations_accepted, 1);
+        assert_eq!(reg.record.attestations_refused, 0);
+        assert_eq!(reg.record.last_backing, Some(bonded));
+
+        let (mut registry, key) = registered_empty();
+        let golden = Fix.golden_evidence().expect("golden");
+        registry
+            .submit(&Fix, &golden, &VerificationPolicy::strict(10))
+            .expect("without the demand an empty backing is the adapter's business");
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.record.attestations_accepted, 1);
+        assert_eq!(reg.record.last_backing, Some(SecurityBacking::None));
     }
 }

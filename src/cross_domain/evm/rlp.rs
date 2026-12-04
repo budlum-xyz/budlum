@@ -36,7 +36,7 @@ pub enum Item {
     /// it.
     String(Vec<u8>),
     /// Ordered item list.
-    List(Vec<Item>),
+    List(Vec<Self>),
 }
 
 /// An RLP encoding or decoding error, including a canonical-form violation.
@@ -56,7 +56,7 @@ pub enum RlpError {
     /// The item budget was exceeded: one input byte can become
     /// one heap-allocated item, so the total is bounded.
     TooManyItems,
-    /// The list nesting depth was exceeded, a DoS guard; RLP can technically nest
+    /// The list nesting depth was exceeded, a `DoS` guard; RLP can technically nest
     /// arbitrarily deep.
     NestingTooDeep,
 }
@@ -64,19 +64,19 @@ pub enum RlpError {
 impl std::fmt::Display for RlpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RlpError::UnexpectedEof => write!(f, "rlp: unexpected end of input"),
-            RlpError::InvalidLengthPrefix => write!(f, "rlp: invalid length prefix"),
-            RlpError::NonCanonical => write!(f, "rlp: non-canonical encoding"),
-            RlpError::TrailingBytes => write!(f, "rlp: trailing bytes after item"),
-            RlpError::TooManyItems => write!(f, "rlp: too many items"),
-            RlpError::NestingTooDeep => write!(f, "rlp: nesting too deep"),
+            Self::UnexpectedEof => write!(f, "rlp: unexpected end of input"),
+            Self::InvalidLengthPrefix => write!(f, "rlp: invalid length prefix"),
+            Self::NonCanonical => write!(f, "rlp: non-canonical encoding"),
+            Self::TrailingBytes => write!(f, "rlp: trailing bytes after item"),
+            Self::TooManyItems => write!(f, "rlp: too many items"),
+            Self::NestingTooDeep => write!(f, "rlp: nesting too deep"),
         }
     }
 }
 
 impl std::error::Error for RlpError {}
 
-/// The maximum list depth for RLP encoding, a DoS guard against decoding
+/// The maximum list depth for RLP encoding, a `DoS` guard against decoding
 /// endlessly nested lists.
 const MAX_DEPTH: usize = 32;
 
@@ -91,6 +91,7 @@ const MAX_ITEMS: usize = 100_000;
 /// encoded every list into a scratch buffer and copied it into its parent,
 /// so a byte at depth `D` was copied `D` times: `O(D * N)` work and
 /// allocation for an input of `N` bytes.
+#[must_use]
 pub fn encode(item: &Item) -> Vec<u8> {
     let mut list_payloads = Vec::new();
     let total = measure(item, &mut list_payloads);
@@ -162,13 +163,17 @@ fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
 /// A length of 0 to 55 gives `[offset + len]`; above 55 it gives
 /// `[offset + 55 + len_of_len, ...len_be]`.
 fn encode_length(len: usize, offset: u8, out: &mut Vec<u8>) {
-    if len < 56 {
-        out.push(offset + (len as u8));
-    } else {
-        let len_be = trim_leading_zeros(len);
-        out.push(offset + 55 + (len_be.len() as u8));
-        out.extend_from_slice(&len_be);
+    if let Ok(short) = u8::try_from(len) {
+        if short < 56 {
+            out.push(offset + short);
+            return;
+        }
     }
+    let len_be = trim_leading_zeros(len);
+    // `usize` is at most 8 bytes on supported targets, so `len_be.len() <= 8`.
+    let len_of_len = u8::try_from(len_be.len()).unwrap_or(8);
+    out.push(offset + 55 + len_of_len);
+    out.extend_from_slice(&len_be);
 }
 
 /// Returns a `usize` big-endian in the minimal number of bytes, with NO leading
@@ -185,6 +190,11 @@ fn trim_leading_zeros(n: usize) -> Vec<u8> {
 
 /// Decodes an RLP byte stream. The whole input must be consumed; trailing
 /// bytes are FORBIDDEN.
+///
+/// # Errors
+///
+/// Returns [`RlpError`] if the encoding is truncated, non-canonical, exceeds depth/item
+/// budgets, or leaves trailing bytes.
 pub fn decode(input: &[u8]) -> Result<Item, RlpError> {
     let mut budget = MAX_ITEMS;
     let (item, rest) = decode_at(input, 0, &mut budget)?;
@@ -312,8 +322,20 @@ fn decode_list_items(
 // leading zero.
 // ---------------------------------------------------------------------------
 
+/// Encodes a `u64` as minimal big-endian bytes (empty for `0`, no RLP string prefix).
+///
+/// Use this inside [`Item::String`] when constructing RLP lists (e.g. legacy
+/// transaction fields or `CREATE` nonces) so values `>= 128` are encoded once by
+/// [`encode`] rather than double-RLP-prefixed.
+#[must_use]
+pub fn encode_uint_bytes(n: u64) -> Vec<u8> {
+    trim_leading_zeros_u64(n)
+}
+
 /// Encodes a `u64` as an RLP integer; zero becomes the empty string, 0x80.
-pub fn encode_uint(n: u64) -> Vec<u8> {
+#[cfg(test)]
+#[must_use]
+fn encode_uint(n: u64) -> Vec<u8> {
     let bytes = trim_leading_zeros_u64(n);
     encode(&Item::String(bytes))
 }
@@ -329,10 +351,14 @@ fn trim_leading_zeros_u64(n: u64) -> Vec<u8> {
 
 /// Parses an RLP item as a big-endian integer; a leading zero is FORBIDDEN and
 /// gives `NonCanonical`.
+///
+/// # Errors
+///
+/// Returns [`RlpError::NonCanonical`] for lists, leading-zero encodings, or byte strings
+/// wider than 8 bytes.
 pub fn decode_uint(item: &Item) -> Result<u64, RlpError> {
-    let bytes = match item {
-        Item::String(b) => b,
-        _ => return Err(RlpError::NonCanonical),
+    let Item::String(bytes) = item else {
+        return Err(RlpError::NonCanonical);
     };
     if !bytes.is_empty() && bytes[0] == 0 {
         return Err(RlpError::NonCanonical); // leading-zero integer encoding,
@@ -357,10 +383,14 @@ pub fn decode_uint(item: &Item) -> Result<u64, RlpError> {
 
 /// Returns the raw bytes of a byte-string item, a helper for extracting struct
 /// fields.
+///
+/// # Errors
+///
+/// Returns [`RlpError::NonCanonical`] if `item` is an [`Item::List`].
 pub fn as_bytes(item: &Item) -> Result<&[u8], RlpError> {
     match item {
         Item::String(b) => Ok(b),
-        _ => Err(RlpError::NonCanonical),
+        Item::List(_) => Err(RlpError::NonCanonical),
     }
 }
 
@@ -371,9 +401,15 @@ pub fn as_bytes(item: &Item) -> Result<&[u8], RlpError> {
 pub struct RlpBytes(pub Vec<u8>);
 
 impl RlpBytes {
+    #[must_use]
     pub fn from_item(item: &Item) -> Self {
-        RlpBytes(encode(item))
+        Self(encode(item))
     }
+    /// Decodes the wrapped RLP bytes back into an [`Item`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`RlpError`] from [`decode`].
     pub fn decode(&self) -> Result<Item, RlpError> {
         decode(&self.0)
     }
@@ -628,7 +664,7 @@ mod tests {
         assert!(matches!(decode(&enc), Err(RlpError::TooManyItems)));
     }
 
-    /// A nested list past MAX_DEPTH is refused, not
+    /// A nested list past `MAX_DEPTH` is refused, not
     /// recursed into.
     #[test]
     fn neg_nesting_too_deep_rejected() {
@@ -653,5 +689,18 @@ mod tests {
         let mut leading_zero = vec![0xb9, 0x00, 56];
         leading_zero.extend_from_slice(&[0xaa; 56]);
         assert_eq!(decode(&leading_zero), Err(RlpError::NonCanonical));
+    }
+
+    #[test]
+    fn encode_uint_bytes_avoids_double_prefix_for_large_integers() {
+        assert_eq!(encode_uint_bytes(0), Vec::<u8>::new());
+        assert_eq!(encode_uint_bytes(1), vec![0x01]);
+        assert_eq!(encode_uint_bytes(127), vec![0x7f]);
+        assert_eq!(encode_uint_bytes(128), vec![0x80]);
+        assert_eq!(encode_uint_bytes(45_261), vec![0xb0, 0xcd]);
+        // Wrapping encode_uint_bytes in Item::String matches standalone encode_uint.
+        for n in [0u64, 1, 127, 128, 255, 45_261, u64::MAX] {
+            assert_eq!(encode(&Item::String(encode_uint_bytes(n))), encode_uint(n));
+        }
     }
 }
