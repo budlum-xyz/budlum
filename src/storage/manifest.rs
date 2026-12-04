@@ -11,6 +11,7 @@
 //! Per the data-sovereignty rule: the manifest is
 //! Fully reconstructable from public on-chain state by any independent
 //! Node. No "Budlum Inc. indexer" service is required.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::storage::content_id::ContentId;
@@ -49,6 +50,7 @@ impl ShardRef {
     /// Construct a `ShardRef` from a chunk's bytes. The `ContentId` is
     /// Computed deterministically; `index` is assigned by the caller
     /// (e.g. the off-chain chunker).
+    #[must_use]
     pub fn from_bytes(index: u32, chunk: &[u8]) -> Self {
         Self {
             kind: ShardKind::Data,
@@ -211,6 +213,7 @@ pub struct ErasureScheme {
 
 impl ErasureScheme {
     /// Plain replication: every shard is data, nothing reconstructs anything.
+    #[must_use]
     pub const fn replication(shard_count: u32) -> Self {
         Self {
             k: shard_count,
@@ -218,11 +221,13 @@ impl ErasureScheme {
         }
     }
 
+    #[must_use]
     pub const fn parity_count(&self) -> u32 {
         self.n.saturating_sub(self.k)
     }
 
     /// How many shards may be lost before the object is unrecoverable.
+    #[must_use]
     pub fn loss_tolerance(&self) -> u32 {
         self.parity_count()
     }
@@ -267,6 +272,7 @@ impl ErasureScheme {
     /// Replication (`n == k`) has no parity to spend and returns 0; for those
     /// `needs_repair` still fires at `live == k`, which is every copy but one
     /// being gone, and there is nothing better available.
+    #[must_use]
     pub fn repair_margin(&self) -> u32 {
         let parity = self.parity_count();
         if parity == 0 {
@@ -279,6 +285,7 @@ impl ErasureScheme {
 
     /// Bytes stored per byte of content, as a ratio scaled by 1000 to stay in
     /// integer arithmetic. Replication of 3 is 3000; a (4,6) code is 1500.
+    #[must_use]
     pub const fn overhead_per_mille(&self) -> u32 {
         if self.k == 0 {
             return u32::MAX;
@@ -328,7 +335,7 @@ impl Default for ErasureScheme {
 /// `owner` among them. What each remaining field is or is not inside the
 /// commitment is recorded on the field itself.
 ///
-/// The `owner` field arrived with F01, so that data ownership is provable on
+/// The `owner` field was introduced for on-chain ownership proofs, so that data ownership is provable on
 /// chain, as a data owner identity. `#[serde(default)]` keeps older snapshots
 /// and JSON backward compatible, where a zero owner means "unspecified".
 ///
@@ -339,8 +346,8 @@ impl Default for ErasureScheme {
 #[serde(from = "ContentManifestWire")]
 pub struct ContentManifest {
     pub manifest_id: ContentId,
-    /// F01: the address of the content owner. A zero address marks an older,
-    /// pre-F01 manifest, kept for backward compatibility; new manifests carry a
+    /// Address of the content owner. A zero address marks a legacy
+    /// ownerless manifest, kept for backward compatibility; new manifests carry a
     /// real owner.
     ///
     /// IDENTITY: excluded - the id is content-addressed on purpose. Two
@@ -563,7 +570,7 @@ impl ContentManifest {
     ///
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
     ///
-    /// `owner` defaults to the zero address, for F01 backward compatibility; a
+    /// `owner` defaults to the zero address, for legacy manifest backward compatibility; a
     /// caller can set the real owner with `with_owner`.
     pub fn from_shards(shards: Vec<ShardRef>) -> Result<Self, String> {
         if shards.is_empty() {
@@ -704,6 +711,7 @@ impl ContentManifest {
     /// `content_size` existed. Those were replication-only, where the two are
     /// the same number, so the fallback is their actual meaning rather than a
     /// guess.
+    #[must_use]
     pub const fn content_size(&self) -> u64 {
         if self.content_size == 0 {
             self.total_size
@@ -792,6 +800,45 @@ impl ContentManifest {
                 self.shards.len()
             ));
         }
+        self.erasure.validate()?;
+        if self.erasure.n != self.shard_count {
+            return Err(format!(
+                "erasure n {} does not match shard_count {}",
+                self.erasure.n, self.shard_count
+            ));
+        }
+        let data = self
+            .shards
+            .iter()
+            .filter(|s| s.kind == ShardKind::Data)
+            .count() as u32;
+        if data != self.erasure.k {
+            return Err(format!(
+                "erasure k {} does not match the {data} data shards present",
+                self.erasure.k
+            ));
+        }
+        self.validate_with_options(true)
+    }
+
+    /// Structural validation used during local erasure reconstruction, where
+    /// legitimate periodic data can repeat a stripe digest across shards even
+    /// under `n > k` parity coding. Untrusted admission still calls
+    /// [`Self::validate_untrusted`].
+    pub(crate) fn validate_structural_for_reconstruct(&self) -> Result<(), String> {
+        self.validate_with_options(false)
+    }
+
+    fn validate_with_options(&self, reject_duplicate_parity_ids: bool) -> Result<(), String> {
+        if self.shards.is_empty() {
+            return Err("ContentManifest must have at least one shard".into());
+        }
+        if self.shards.len() > MAX_MANIFEST_SHARDS {
+            return Err(format!(
+                "ContentManifest lists {} shards, above the {MAX_MANIFEST_SHARDS} allowed",
+                self.shards.len()
+            ));
+        }
         if self.shards.len() as u32 != self.shard_count {
             return Err(format!(
                 "shard_count {} does not match the {} shards present",
@@ -816,7 +863,16 @@ impl ContentManifest {
             if !seen.insert(s.index) {
                 return Err(format!("Duplicate shard index {}", s.index));
             }
-            if self.erasure.n > self.erasure.k && !seen_ids.insert(s.shard_id) {
+            if s.index >= self.shard_count {
+                return Err(format!(
+                    "Shard index {} is outside shard_count {}",
+                    s.index, self.shard_count
+                ));
+            }
+            if reject_duplicate_parity_ids
+                && self.erasure.n > self.erasure.k
+                && !seen_ids.insert(s.shard_id)
+            {
                 return Err(format!(
                     "Shard {} repeats the content id of another shard in the same code word",
                     s.index
@@ -855,6 +911,67 @@ impl ContentManifest {
                 "erasure k {} does not match the {data} data shards present",
                 self.erasure.k
             ));
+        }
+
+        // Sizes are economic and challenge inputs, not display metadata. Bind
+        // them to the only byte layout the declared scheme can emit before a
+        // manifest can be priced. Reed-Solomon emits one equal, padded stripe
+        // for every data and parity shard. Pure slicing emits equal chunks
+        // followed by at most one shorter tail chunk.
+        if self.erasure.n > self.erasure.k {
+            let stripe = u64::from(self.shards[0].size);
+            for shard in &self.shards {
+                if u64::from(shard.size) != stripe {
+                    return Err(format!(
+                        "Shard {} lists {} bytes; erasure code ({},{}) emits equal {stripe}-byte stripes",
+                        shard.index, shard.size, self.erasure.k, self.erasure.n
+                    ));
+                }
+                let expected_kind = if shard.index < self.erasure.k {
+                    ShardKind::Data
+                } else {
+                    ShardKind::Parity
+                };
+                if shard.kind != expected_kind {
+                    return Err(format!(
+                        "Shard {} is {:?}; erasure code ({},{}) requires {:?} at that index",
+                        shard.index, shard.kind, self.erasure.k, self.erasure.n, expected_kind
+                    ));
+                }
+            }
+            let content_size = self.content_size();
+            let first_byte_in_last_data_stripe =
+                u64::from(self.erasure.k.saturating_sub(1)).saturating_mul(stripe);
+            let data_capacity = u64::from(self.erasure.k).saturating_mul(stripe);
+            if content_size <= first_byte_in_last_data_stripe || content_size > data_capacity {
+                return Err(format!(
+                    "content_size {content_size} does not fit {} data stripes of {stripe} bytes",
+                    self.erasure.k
+                ));
+            }
+        } else {
+            if self.content_size() != self.total_size {
+                return Err(format!(
+                    "replicated/sliced content_size {} must equal stored total_size {}",
+                    self.content_size(),
+                    self.total_size
+                ));
+            }
+            let chunk = self
+                .shards
+                .iter()
+                .map(|shard| shard.size)
+                .max()
+                .unwrap_or(0);
+            let final_index = self.shard_count.saturating_sub(1);
+            for shard in &self.shards {
+                if shard.index != final_index && shard.size != chunk {
+                    return Err(format!(
+                        "Shard {} lists {} bytes; only final shard {final_index} may be shorter than the {chunk}-byte slice size",
+                        shard.index, shard.size
+                    ));
+                }
+            }
         }
         // An encryption claim is mostly unverifiable from a manifest: the
         // chain holds no bytes, so it cannot tell ciphertext from anything
@@ -962,6 +1079,7 @@ impl ContentManifest {
     }
 
     /// Whether an object is still reconstructible with `live` shards left.
+    #[must_use]
     pub const fn is_recoverable(&self, live: u32) -> bool {
         live >= self.erasure.k
     }
@@ -976,6 +1094,7 @@ impl ContentManifest {
     /// Returns false once the object is already unrecoverable: there is
     /// nothing to reconstruct from, and a repair deal opened then would just
     /// burn an operator bond.
+    #[must_use]
     pub const fn needs_repair(&self, live: u32, margin: u32) -> bool {
         if live < self.erasure.k {
             return false;
@@ -990,6 +1109,7 @@ impl ContentManifest {
     /// `erasure` at every call site would let one of them quietly substitute
     /// a different number. Named here so a caller cannot ask the question
     /// any way but the right one.
+    #[must_use]
     pub fn repair_margin(&self) -> u32 {
         self.erasure.repair_margin()
     }
@@ -1020,9 +1140,10 @@ impl ContentManifest {
         self.encryption.is_encrypted()
     }
 
-    /// F01: set the real owner, after `from_shards`. If `manifest_id` were bound
+    /// Set the content owner, after `from_shards`. If `manifest_id` were bound
     /// to the owner it would have to be recomputed; for now `manifest_id` is
-    /// shards-only, which is F01 task 2.
+    /// shards-only, preserving shard-only content addressing.
+    #[must_use]
     pub const fn with_owner(mut self, owner: crate::core::address::Address) -> Self {
         self.owner = owner;
         self
@@ -1059,6 +1180,7 @@ impl ContentManifest {
     /// Look up a shard by `ContentId`. Returns `None` if the shard is not
     /// In this manifest - used by the removed legacy per-shard deal query
     /// Path and the E2E test (`src/tests/bud_e2e.rs`).
+    #[must_use]
     pub fn shard(&self, shard_id: &ContentId) -> Option<&ShardRef> {
         self.shards.iter().find(|s| &s.shard_id == shard_id)
     }
@@ -1071,6 +1193,7 @@ impl ContentManifest {
 /// Kept for manifests that predate erasure coding, where every shard was
 /// data and the scheme was replication. New code should call
 /// [`manifest_id_from_parts_stored`], which also binds the redundancy claim.
+#[must_use]
 pub fn manifest_id_from_shards(shards: &[ShardRef]) -> ContentId {
     let mut buf = Vec::with_capacity(8 + shards.len() * (4 + 32 + 4));
     buf.extend_from_slice(b"BDLM_MANIFEST_V1");
@@ -1315,6 +1438,40 @@ mod tests {
         assert_eq!(replicated.shards.len(), 2);
         assert_eq!(replicated.shards[0].shard_id, replicated.shards[1].shard_id);
         assert!(replicated.validate_untrusted().is_ok());
+    }
+
+    #[test]
+    fn declared_shard_sizes_must_match_the_coders_layout() {
+        let scheme = ErasureScheme { k: 4, n: 6 };
+        let body: Vec<u8> = (0..33u8).collect();
+        let mut coded = crate::storage::erasure::encode_object(&body, scheme)
+            .unwrap()
+            .to_manifest()
+            .unwrap();
+        coded.shards[0].size -= 1;
+        coded.total_size -= 1;
+        coded.recompute_id();
+        let error = coded
+            .validate_untrusted()
+            .expect_err("one short code-word stripe must be refused");
+        assert!(error.contains("equal"), "{error}");
+
+        let mut sliced = ContentManifest::from_bytes_sliced(b"abcdefghijklmnopqrst", 8).unwrap();
+        assert_eq!(
+            sliced
+                .shards
+                .iter()
+                .map(|shard| shard.size)
+                .collect::<Vec<_>>(),
+            vec![8, 8, 4]
+        );
+        sliced.shards[0].size = 4;
+        sliced.shards[2].size = 8;
+        sliced.recompute_id();
+        let error = sliced
+            .validate_untrusted()
+            .expect_err("a short non-tail slice must be refused");
+        assert!(error.contains("only final shard"), "{error}");
     }
 
     #[test]

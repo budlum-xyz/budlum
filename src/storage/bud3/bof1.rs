@@ -25,6 +25,7 @@
 //!
 //! The parser never panics, never allocates from an untrusted length before
 //! it has checked the bytes are there, and charges a [`Meter`] for the copy.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::content_id::{ContentId, ContentIdKind};
 use super::limits::{Profile, ProfileId};
@@ -53,11 +54,10 @@ pub const fn codec_is_registered(id: CodecId) -> bool {
     bud_codec::registry::is_registered(id)
 }
 
-/// Codecs open at testnet launch. The format-specific codecs 14 to 22 open
-/// only after their own acceptance gate, and the rest stay closed.
+/// Whether new public-testnet objects may select this codec at launch.
 #[must_use]
 pub const fn codec_is_open_on_testnet(id: CodecId) -> bool {
-    matches!(id, 0 | 1 | 2 | 3 | 4 | 10 | 11)
+    bud_codec::is_open_on_testnet(id)
 }
 
 /// The header flags.
@@ -352,9 +352,6 @@ impl Object {
             return Err(Bof1Error::BadVersion(version));
         }
         let flags = Flags::from_byte(r.byte("flags")?)?;
-        if flags.has(Flags::HAS_CONTEXT) {
-            return Err(Bof1Error::ContextNotOpen);
-        }
         let profile_raw = r.varint(MAX_PROFILE_BYTES, "profile")?;
         let profile = ProfileId::try_from(profile_raw)
             .ok()
@@ -386,6 +383,11 @@ impl Object {
         } else {
             None
         };
+        let context_manifest = if flags.has(Flags::HAS_CONTEXT) {
+            Some(r.array32("context_manifest")?)
+        } else {
+            None
+        };
         let rest = r.rest();
         let rest_len = rest.len() as u64;
         if rest_len < payload_len {
@@ -406,7 +408,7 @@ impl Object {
                 content_digest,
                 payload_len,
                 prev_object,
-                context_manifest: None,
+                context_manifest,
             },
             payload: rest.to_vec(),
         })
@@ -465,14 +467,18 @@ impl Object {
         Ok(content)
     }
 
-    /// Enforce testnet admission rules on a parsed object: live-stream bit1,
-    /// shared-context bit3, and closed codecs are refused.
+    /// Enforce public-testnet launch admission on a parsed object.
     ///
     /// # Errors
     ///
-    /// Returns [`Bof1Error`] when a closed flag or codec is carried.
+    /// Returns [`Bof1Error::LiveNotOpen`] or [`Bof1Error::ContextNotOpen`]
+    /// for post-launch flags and [`Bof1Error::UnknownCodec`] for a codec that
+    /// is not admitted at launch.
     pub const fn validate_testnet(&self) -> Result<(), Bof1Error> {
         if self.header.flags.has(Flags::LIVE) {
+            if self.header.prev_object.is_none() {
+                return Err(Bof1Error::Truncated("prev_object"));
+            }
             return Err(Bof1Error::LiveNotOpen);
         }
         if self.header.flags.has(Flags::HAS_CONTEXT) {
@@ -500,8 +506,15 @@ impl Object {
         let bin = self.encode();
         let seg = super::segment::Segmentation::new(bin.len() as u64, &profile)
             .ok_or(Bof1Error::TextFormat("segmentation"))?;
-        let commitment = super::segment::object_commitment(&bin, &profile)
-            .ok_or(Bof1Error::TextFormat("commitment"))?;
+        let digests: Vec<[u8; 32]> = (0..seg.count())
+            .filter_map(|i| {
+                let r = seg.byte_range(i)?;
+                let s = usize::try_from(r.start).ok()?;
+                let e = usize::try_from(r.end).ok()?;
+                bin.get(s..e).map(|b| super::segment::segment_digest(i, b))
+            })
+            .collect();
+        let commitment = super::segment::object_commitment(&digests);
 
         let mut out = String::from("BUD3-OBJECT 1\n");
         if self.header.flags.bits() == 0 {
@@ -576,7 +589,7 @@ impl Object {
             }
         }
 
-        let _ = writeln!(out, "end commitment={}", hex::encode(commitment.0));
+        let _ = writeln!(out, "end commitment={}", hex::encode(commitment));
         Ok(out)
     }
 
@@ -597,7 +610,9 @@ impl Object {
             .ok_or(Bof1Error::TextFormat("newline"))?;
         let mut lines = body.split('\n');
 
-        let magic_line = lines.next().ok_or(Bof1Error::TextFormat("missing header"))?;
+        let magic_line = lines
+            .next()
+            .ok_or(Bof1Error::TextFormat("missing header"))?;
         if magic_line != "BUD3-OBJECT 1" {
             return Err(Bof1Error::TextFormat("bad magic line"));
         }
@@ -621,8 +636,8 @@ impl Object {
                 .copied()
                 .ok_or(Bof1Error::TextFormat("profile"))?,
         )?;
-        let profile = Profile::by_id(profile_id)
-            .ok_or(Bof1Error::UnknownProfile(u64::from(profile_id)))?;
+        let profile =
+            Profile::by_id(profile_id).ok_or(Bof1Error::UnknownProfile(u64::from(profile_id)))?;
         let codec_id = parse_strict_u16(
             prof_tokens
                 .get(3)
@@ -806,11 +821,21 @@ impl Object {
             }
         }
 
-        let expected_commitment =
-            saw_end.ok_or(Bof1Error::TextFormat("missing end commitment"))?;
-        let actual_commitment = super::segment::object_commitment(&raw_object, &profile)
+        let expected_commitment = saw_end.ok_or(Bof1Error::TextFormat("missing end commitment"))?;
+        let raw_seg = super::segment::Segmentation::new(raw_object.len() as u64, &profile)
             .ok_or(Bof1Error::CommitmentMismatch)?;
-        if actual_commitment.0 != expected_commitment {
+        let digests: Vec<[u8; 32]> = (0..raw_seg.count())
+            .filter_map(|i| {
+                let r = raw_seg.byte_range(i)?;
+                let s = usize::try_from(r.start).ok()?;
+                let e = usize::try_from(r.end).ok()?;
+                raw_object
+                    .get(s..e)
+                    .map(|b| super::segment::segment_digest(i, b))
+            })
+            .collect();
+        let actual_commitment = super::segment::object_commitment(&digests);
+        if actual_commitment != expected_commitment {
             return Err(Bof1Error::CommitmentMismatch);
         }
 
@@ -995,7 +1020,21 @@ mod tests {
 
         let mut b = good.clone();
         b[3] = Flags::HAS_CONTEXT;
-        assert_eq!(Object::decode(&b, &mut m), Err(Bof1Error::ContextNotOpen));
+        assert_eq!(
+            Object::decode(&b, &mut m),
+            Err(Bof1Error::Truncated("context_manifest"))
+        );
+
+        let mut ctx_obj = Object::raw_public(b"abc");
+        ctx_obj.header.flags = Flags::from_byte(Flags::HAS_CONTEXT).unwrap();
+        ctx_obj.header.context_manifest = Some([0x55u8; 32]);
+        let decoded_ctx = Object::decode(&ctx_obj.encode(), &mut m).unwrap();
+        assert_eq!(decoded_ctx, ctx_obj);
+        assert!(decoded_ctx.header.flags.has(Flags::HAS_CONTEXT));
+        assert_eq!(
+            decoded_ctx.validate_testnet(),
+            Err(Bof1Error::ContextNotOpen)
+        );
 
         let mut b = good.clone();
         b[4] = 1;
@@ -1089,14 +1128,18 @@ mod tests {
         obj.header.prev_object = Some([2u8; 32]);
         let back = Object::decode(&obj.encode(), &mut meter()).unwrap();
         assert_eq!(back, obj);
+        assert_eq!(back.validate_testnet(), Err(Bof1Error::LiveNotOpen));
     }
 
     #[test]
     fn testnet_codec_set() {
         assert!(codec_is_open_on_testnet(CODEC_RAW));
         assert!(!codec_is_registered(9));
-        assert!(!codec_is_open_on_testnet(8));
-        assert!(codec_is_registered(26));
+        assert!(!codec_is_open_on_testnet(9));
+        for id in [6, 7, 8, 12, 13, 23, 24, 25, 26] {
+            assert!(codec_is_registered(id));
+            assert!(!codec_is_open_on_testnet(id));
+        }
         assert!(!codec_is_registered(27));
     }
 
@@ -1134,6 +1177,10 @@ mod tests {
     fn live_flag_refused_on_testnet() {
         let mut obj = Object::raw_public(b"segment");
         obj.header.flags = Flags::from_byte(Flags::LIVE).unwrap();
+        assert_eq!(
+            obj.validate_testnet(),
+            Err(Bof1Error::Truncated("prev_object"))
+        );
         obj.header.prev_object = Some([4u8; 32]);
         assert_eq!(obj.validate_testnet(), Err(Bof1Error::LiveNotOpen));
     }

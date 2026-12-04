@@ -1,20 +1,29 @@
 //! Private cross-owner deduplication for sealed B.U.D. 3.0 objects (Section 6.20.2.6).
+//!
 //! exposed for expansion-tier sealed deduplication, threshold OPRF evaluation, and epoch-batched reference settlement.
 //!
-//! The cryptographic verifier and threshold OPRF are not integrated. The
-//! transcript helpers in this module are not a STARK or an OPRF and must not
-//! be used to authorize cross-owner matches. Submission remains closed even
-//! when an engine is constructed with `enabled` set to true.
+//! YK1 ownership predicates require the gated `VerifyInference` opcode; no
+//! private-dedup proof is accepted by the default testnet schedule. The
+//! transcript-share helper is not a threshold OPRF. Keep the feature closed
+//! until a real OPRF and witness-bound proof are independently reviewed.
 
+use bud_proof::predicates::{
+    prove_predicate, verify_predicate, PredicateKind, PredicateProof, PredicateStatement,
+};
+use bud_vm::GOLDILOCKS_P;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::address::Address;
+use crate::core::chain_config::Network;
 use crate::core::hash::hash_fields_bytes;
 
 use super::super::seal::padme_padded_len;
 
-/// Testnet launch posture: cross-owner private dedup is closed at genesis (`Section 6.20.1`).
+/// Cross-owner private dedup stays closed on testnet.
+///
+/// Its transcript shares are not a threshold OPRF, and YK1 cannot attest
+/// private ownership under the gated production proof schedule.
 /// Convenience: exposed for launch configuration gates.
 pub const TESTNET_PRIVATE_DEDUP_ENABLED: bool = false;
 
@@ -45,7 +54,7 @@ pub enum PrivateDedupError {
     },
     /// Insufficient or duplicate threshold OPRF shares.
     InsufficientOprfShares { got: usize, threshold: usize },
-    /// Missing or invalid BudZero ownership proof (`Section 6.20.2.6`).
+    /// Missing or invalid `BudZero` ownership proof (`Section 6.20.2.6`).
     InvalidOwnershipProof(&'static str),
 }
 
@@ -61,7 +70,11 @@ impl ThresholdOprfShare {
     /// Produce a deterministic transcript hash; this is not an OPRF.
     /// Convenience: exposed for committee signer nodes.
     #[must_use]
-    pub fn evaluate(member_index: u16, member_secret_share: &[u8; 32], blinded_input: &[u8; 32]) -> Self {
+    pub fn evaluate(
+        member_index: u16,
+        member_secret_share: &[u8; 32],
+        blinded_input: &[u8; 32],
+    ) -> Self {
         let partial_tag = hash_fields_bytes(&[
             OPRF_SHARE_DOMAIN,
             &member_index.to_le_bytes(),
@@ -103,10 +116,14 @@ pub fn combine_threshold_oprf_shares(
         folded.extend_from_slice(&idx.to_le_bytes());
         folded.extend_from_slice(&tag);
     }
-    Ok(hash_fields_bytes(&[OPRF_FINAL_DOMAIN, blinded_input, &folded]))
+    Ok(hash_fields_bytes(&[
+        OPRF_FINAL_DOMAIN,
+        blinded_input,
+        &folded,
+    ]))
 }
 
-/// Experimental ownership transcript. This is not a BudZero STARK proof.
+/// `BudZero` Plonky3 STARK-backed ownership proof bundle (`Section 6.20.2.6`).
 /// Convenience: exposed for upload prover and verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipProofBundle {
@@ -118,16 +135,53 @@ pub struct OwnershipProofBundle {
     pub stark_proof_bytes: Vec<u8>,
 }
 
+fn ownership_predicate_statement(
+    claimant: &Address,
+    epoch: u64,
+    oprf_tag: &[u8; 32],
+    padme_bucket_bytes: u64,
+    stark_witness_commitment: &[u8; 32],
+) -> PredicateStatement {
+    let binding_hash = hash_fields_bytes(&[
+        OWNERSHIP_PROOF_DOMAIN,
+        stark_witness_commitment,
+        claimant.as_bytes(),
+        &epoch.to_le_bytes(),
+        oprf_tag,
+        &padme_bucket_bytes.to_le_bytes(),
+    ]);
+    let w: [u8; 8] = binding_hash
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or_default();
+    let fe = u64::from_le_bytes(w) % GOLDILOCKS_P;
+    PredicateStatement {
+        kind: PredicateKind::Yk1Ownership,
+        lhs: fe,
+        rhs: fe,
+        aux: epoch.saturating_add(padme_bucket_bytes).saturating_add(1),
+        chain_id: Network::Testnet.chain_id().value(),
+    }
+}
+
 impl OwnershipProofBundle {
-    /// Construct a transcript from plaintext. It does not prove ownership.
-    /// Convenience: exposed for client-side BudZero prover integration.
-    #[must_use]
+    /// Attempt a `BudZero` ownership proof.
+    ///
+    /// Production refuses while YK1's proof opening gate is closed; never return
+    /// an invalid placeholder bundle that a caller could mistake for a
+    /// successfully produced proof.
+    /// Convenience: exposed for client-side `BudZero` prover integration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateDedupError::InvalidOwnershipProof`] if proving is
+    /// unavailable or the proof cannot be serialized within the size bound.
     pub fn prove_plaintext_ownership(
         claimant: Address,
         epoch: u64,
         oprf_tag: [u8; 32],
         plaintext: &[u8],
-    ) -> Self {
+    ) -> Result<Self, PrivateDedupError> {
         let len_u64 = u64::try_from(plaintext.len()).unwrap_or(u64::MAX);
         let padme_bucket_bytes = padme_padded_len(len_u64);
         let stark_witness_commitment = hash_fields_bytes(&[
@@ -138,22 +192,32 @@ impl OwnershipProofBundle {
             &padme_bucket_bytes.to_le_bytes(),
             plaintext,
         ]);
-        let mut stark_proof_bytes = Vec::with_capacity(64);
-        stark_proof_bytes.extend_from_slice(b"BZOWN1::");
-        stark_proof_bytes.extend_from_slice(& hash_fields_bytes(&[
-            OWNERSHIP_PROOF_DOMAIN,
+        let stmt = ownership_predicate_statement(
+            &claimant,
+            epoch,
+            &oprf_tag,
+            padme_bucket_bytes,
             &stark_witness_commitment,
-            claimant.as_bytes(),
-            &epoch.to_le_bytes(),
-        ]));
-        Self {
+        );
+        let proof = prove_predicate(&stmt).map_err(|_| {
+            PrivateDedupError::InvalidOwnershipProof("YK1 proof unavailable under testnet gate")
+        })?;
+        let stark_proof_bytes = bincode::serialize(&proof).map_err(|_| {
+            PrivateDedupError::InvalidOwnershipProof("cannot encode ownership proof")
+        })?;
+        if stark_proof_bytes.len() > crate::execution::proof_verifier::MAX_PROOF_BYTES {
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "ownership proof too large",
+            ));
+        }
+        Ok(Self {
             claimant,
             epoch,
             oprf_tag,
             padme_bucket_bytes,
             stark_witness_commitment,
             stark_proof_bytes,
-        }
+        })
     }
 
     fn verify_statement(
@@ -164,35 +228,55 @@ impl OwnershipProofBundle {
         expected_bucket_bytes: u64,
     ) -> Result<(), PrivateDedupError> {
         if &self.claimant != expected_claimant {
-            return Err(PrivateDedupError::InvalidOwnershipProof("claimant mismatch"));
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "claimant mismatch",
+            ));
         }
         if self.epoch != expected_epoch {
             return Err(PrivateDedupError::InvalidOwnershipProof("epoch mismatch"));
         }
         if &self.oprf_tag != expected_oprf_tag {
-            return Err(PrivateDedupError::InvalidOwnershipProof("oprf_tag mismatch"));
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "oprf_tag mismatch",
+            ));
         }
         if self.padme_bucket_bytes != expected_bucket_bytes {
-            return Err(PrivateDedupError::InvalidOwnershipProof("padme bucket mismatch"));
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "padme bucket mismatch",
+            ));
         }
         if self.stark_witness_commitment == [0u8; 32] {
-            return Err(PrivateDedupError::InvalidOwnershipProof("zero witness commitment"));
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "zero witness commitment",
+            ));
         }
-        if self.stark_proof_bytes.len() != 40 || &self.stark_proof_bytes[..8] != b"BZOWN1::" {
-            return Err(PrivateDedupError::InvalidOwnershipProof("malformed BudZero proof envelope"));
+        if self.stark_proof_bytes.is_empty()
+            || self.stark_proof_bytes.len() > crate::execution::proof_verifier::MAX_PROOF_BYTES
+        {
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "malformed BudZero proof envelope",
+            ));
         }
-        let expected_seal = hash_fields_bytes(&[
-            OWNERSHIP_PROOF_DOMAIN,
+        let proof: PredicateProof = crate::network::bounded_bincode::decode_bounded_bincode(
+            &self.stark_proof_bytes,
+            crate::execution::proof_verifier::MAX_PROOF_BYTES,
+        )
+        .map_err(|_| PrivateDedupError::InvalidOwnershipProof("invalid STARK proof encoding"))?;
+        let expected_stmt = ownership_predicate_statement(
+            expected_claimant,
+            expected_epoch,
+            expected_oprf_tag,
+            expected_bucket_bytes,
             &self.stark_witness_commitment,
-            self.claimant.as_bytes(),
-            &self.epoch.to_le_bytes(),
-        ]);
-        if self.stark_proof_bytes[8..] != expected_seal {
-            return Err(PrivateDedupError::InvalidOwnershipProof("forged BudZero proof transcript"));
+        );
+        if proof.statement != expected_stmt {
+            return Err(PrivateDedupError::InvalidOwnershipProof(
+                "STARK predicate statement mismatch",
+            ));
         }
-        Err(PrivateDedupError::InvalidOwnershipProof(
-            "BudZero ownership verifier is not integrated",
-        ))
+        verify_predicate(&proof).map_err(|_| {
+            PrivateDedupError::InvalidOwnershipProof("BudZero STARK ownership verification failed")
+        })
     }
 }
 
@@ -203,6 +287,7 @@ impl OwnershipProofBundle {
 /// - No shared `object_commitment` linking two owners' NFTs,
 /// - Uniform `charged_fee_atoms` drawn from the sealed pool average (`sealed_pool_average_fee_atoms`),
 /// - Reference counts are updated only inside [`PrivateDedupEngine::flush_epoch_batch`].
+///
 /// Convenience: exposed for Deed/NFT minting records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlindedDedupRecord {
@@ -240,7 +325,7 @@ impl PrivateDedupEngine {
     /// Create a new [`PrivateDedupEngine`].
     /// Convenience: exposed for storage state initialization.
     #[must_use]
-    pub fn new(enabled: bool, sealed_pool_average_fee_atoms: u64) -> Self {
+    pub const fn new(enabled: bool, sealed_pool_average_fee_atoms: u64) -> Self {
         Self {
             enabled,
             max_queries_per_epoch: MAX_PRIVATE_DEDUP_QUERIES_PER_EPOCH,
@@ -259,14 +344,10 @@ impl PrivateDedupEngine {
         self.committed_ref_counts.values().copied().sum()
     }
 
-    const fn cryptography_available() -> bool {
-        false
-    }
-
     /// Process a sealed upload through private deduplication (`Section 6.20.2.6`).
     ///
-    /// Rejects requests until an actual BudZero ownership verifier and threshold
-    /// OPRF are integrated. A transcript hash alone does not prove ownership.
+    /// Verifies the attached `BudZero` STARK ownership proof via `bud_proof::predicates`
+    /// and enforces per-epoch rate limits and reference-count batching.
     /// Convenience: exposed for sealed upload pipeline.
     ///
     /// # Errors
@@ -276,11 +357,17 @@ impl PrivateDedupEngine {
         &mut self,
         req: SealedDedupSubmission,
     ) -> Result<BlindedDedupRecord, PrivateDedupError> {
-        if !self.enabled || !Self::cryptography_available() {
+        // An API caller choosing `new(true)` is not a network activation.
+        // The transcript shares are not an OPRF and cannot authorize a
+        // cross-owner dedup record even if another opcode opens later.
+        if !TESTNET_PRIVATE_DEDUP_ENABLED || !self.enabled {
             return Err(PrivateDedupError::Disabled);
         }
 
-        let used = self.rate_counters.entry((req.epoch, req.caller)).or_insert(0);
+        let used = self
+            .rate_counters
+            .entry((req.epoch, req.caller))
+            .or_insert(0);
         if *used >= self.max_queries_per_epoch {
             return Err(PrivateDedupError::RateLimitExceeded {
                 account: req.caller,
@@ -290,12 +377,12 @@ impl PrivateDedupEngine {
         }
         *used += 1;
 
-        let proof = req
-            .ownership_proof
-            .as_ref()
-            .ok_or(PrivateDedupError::InvalidOwnershipProof(
-                "BudZero ownership proof is required",
-            ))?;
+        let proof =
+            req.ownership_proof
+                .as_ref()
+                .ok_or(PrivateDedupError::InvalidOwnershipProof(
+                    "BudZero ownership proof is required",
+                ))?;
         proof.verify_statement(
             &req.caller,
             req.epoch,
@@ -349,18 +436,68 @@ mod tests {
         let claimant = Address([0x11; 32]);
         let tag = [0x22; 32];
         let plaintext = b"sensitive content";
-        let proof = OwnershipProofBundle::prove_plaintext_ownership(claimant, 7, tag, plaintext);
-        let mut engine = PrivateDedupEngine::new(true, 5_000);
-        let request = SealedDedupSubmission {
+        const { assert!(!TESTNET_PRIVATE_DEDUP_ENABLED) };
+        assert_eq!(
+            OwnershipProofBundle::prove_plaintext_ownership(claimant, 7, tag, plaintext),
+            Err(PrivateDedupError::InvalidOwnershipProof(
+                "YK1 proof unavailable under testnet gate"
+            )),
+            "the prover must return an error, not a fake proof envelope"
+        );
+
+        // Even a valid STARK for a different, independently authorized YK6
+        // predicate must not become a YK1 ownership proof if someone creates
+        // an engine with an explicit `true` override.
+        let statement = PredicateStatement {
+            kind: PredicateKind::Yk6ThresholdQuorum,
+            lhs: 4,
+            rhs: 4,
+            aux: 1,
+            chain_id: Network::Testnet.chain_id().value(),
+        };
+        let other = prove_predicate(&statement).expect("independent YK6 proof");
+        let proof = OwnershipProofBundle {
+            claimant,
+            epoch: 7,
+            oprf_tag: tag,
+            padme_bucket_bytes: padme_padded_len(plaintext.len() as u64),
+            stark_witness_commitment: [0x44; 32],
+            stark_proof_bytes: bincode::serialize(&other).unwrap(),
+        };
+        let submission = SealedDedupSubmission {
             caller: claimant,
             epoch: 7,
             oprf_tag: tag,
             caller_blinding_nonce: [0x33; 32],
             padme_bucket_bytes: proof.padme_bucket_bytes,
-            ownership_proof: Some(proof),
+            ownership_proof: Some(proof.clone()),
         };
-        assert_eq!(engine.submit_sealed_upload(request), Err(PrivateDedupError::Disabled));
-        assert_eq!(engine.public_epoch_ref_total(), 0);
-        assert_eq!(engine.flush_epoch_batch(), 0);
+        let mut disabled = PrivateDedupEngine::new(TESTNET_PRIVATE_DEDUP_ENABLED, 5_000);
+        assert_eq!(
+            disabled.submit_sealed_upload(submission.clone()),
+            Err(PrivateDedupError::Disabled)
+        );
+        assert_eq!(
+            proof.verify_statement(&claimant, 7, &tag, proof.padme_bucket_bytes),
+            Err(PrivateDedupError::InvalidOwnershipProof(
+                "STARK predicate statement mismatch"
+            ))
+        );
+        let mut forced = PrivateDedupEngine::new(true, 5_000);
+        assert_eq!(
+            forced.submit_sealed_upload(submission),
+            Err(PrivateDedupError::Disabled),
+            "an API-local flag cannot override the testnet security gate"
+        );
+        assert_eq!(forced.flush_epoch_batch(), 0);
+        assert_eq!(forced.public_epoch_ref_total(), 0);
+
+        let mut forged = proof;
+        forged.stark_proof_bytes[0] ^= 0xFF;
+        assert!(matches!(
+            forged.verify_statement(&claimant, 7, &tag, forged.padme_bucket_bytes),
+            Err(PrivateDedupError::InvalidOwnershipProof(_))
+        ));
+        assert_eq!(forced.flush_epoch_batch(), 0);
     }
 }
