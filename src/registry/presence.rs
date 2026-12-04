@@ -16,6 +16,9 @@ use crate::core::address::Address;
 /// Gossip topic for validator presence signals (Section 7.8 item 3).
 pub const PRESENCE_GOSSIP_TOPIC: &str = "/budlum/presence/1";
 
+/// Domain separation tag for validator presence digests (`BDLM_PRESENCE_V1`).
+pub(crate) const PRESENCE_DOMAIN_TAG: &[u8] = b"BDLM_PRESENCE_V1";
+
 /// Full-class presence window length in epochs (Section 7.8 item 1).
 pub const FULL_PRESENCE_WINDOW_EPOCHS: u64 = 1;
 
@@ -43,12 +46,20 @@ pub const RESUME_ACTIVATION_DELAY_EPOCHS: u64 = 1;
 /// The one validator-class definition shared by the node and phone (K-4).
 /// The alias keeps existing node call sites source-compatible.
 pub use budlum_types::ValidatorClass as PresenceClass;
+const _: &[u8] = PRESENCE_DOMAIN_TAG;
 
 /// Convert an offline duration in hours to a ceiling epoch count (Section 6.21.3):
 /// `ceil(hours * 3600 / (slot_secs * epoch_len_blocks))`.
 /// Convenience: exposed for validator class and governance parameter checks.
-#[must_use]
-pub fn hours_to_epochs(hours: u64, slot_secs: u64, epoch_len_blocks: u64) -> Result<u64, PresenceError> {
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+pub fn hours_to_epochs(
+    hours: u64,
+    slot_secs: u64,
+    epoch_len_blocks: u64,
+) -> Result<u64, PresenceError> {
     let denom = u128::from(slot_secs).saturating_mul(u128::from(epoch_len_blocks));
     if denom == 0 {
         return Err(PresenceError::ZeroEpochDuration);
@@ -62,6 +73,7 @@ pub fn hours_to_epochs(hours: u64, slot_secs: u64, epoch_len_blocks: u64) -> Res
 }
 
 /// Canonical 32-byte signing digest for a presence window (Section 7.8 item 2).
+///
 /// All four fields, including the domain tag, are length-prefixed under G-5.
 /// The shared definition is the same function the mobile core signs.
 #[must_use]
@@ -111,7 +123,9 @@ pub struct PresenceDoubleSignEvidence {
 pub enum GossipIngestOutcome {
     Accepted,
     /// Duplicate signal in the same `(validator, window)` dropped with peer penalty.
-    DroppedDuplicate { peer_score_delta: i32 },
+    DroppedDuplicate {
+        peer_score_delta: i32,
+    },
     /// Conflicting class signed in the same `(validator, window)`: slashable double-sign.
     DoubleSignDetected(Box<PresenceDoubleSignEvidence>),
 }
@@ -125,6 +139,10 @@ pub struct PresenceGossipInbox {
 impl PresenceGossipInbox {
     /// Validate and ingest a `PresenceSignal` against `bls_public_key`.
     /// Convenience: exposed for `/budlum/presence/1` gossip handler.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn ingest(
         &mut self,
         signal: PresenceSignal,
@@ -176,6 +194,10 @@ pub struct PresenceAggregate {
 impl PresenceAggregate {
     /// Aggregate verified signals for `(window, class)` over an ordered `roster` of `(Address, bls_pk)`.
     /// Convenience: exposed for block proposer aggregate builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn build(
         window: u64,
         class: PresenceClass,
@@ -228,6 +250,10 @@ impl PresenceAggregate {
     /// Verify the aggregate in ONE BLS pairing check by summing the G2 public keys
     /// selected by `bitmap` and checking `verify_bls_sig(agg_pk, digest, aggregate_sig)`.
     /// Returns the verified present validator addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn verify_single_pairing(
         &self,
         roster: &[(Address, Vec<u8>)],
@@ -256,8 +282,7 @@ impl PresenceAggregate {
             let is_set = self
                 .bitmap
                 .get(byte_idx)
-                .map(|b| (*b >> bit_idx) & 1 == 1)
-                .unwrap_or(false);
+                .is_some_and(|b| (*b >> bit_idx) & 1 == 1);
             if !is_set {
                 continue;
             }
@@ -282,6 +307,8 @@ impl PresenceAggregate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorPresenceState {
     pub class: PresenceClass,
+    #[serde(default)]
+    pub bls_public_key: Vec<u8>,
     pub stake_atoms: u64,
     pub last_seen_epoch: u64,
     pub last_seen_window: Option<u64>,
@@ -322,6 +349,7 @@ impl PresenceTracker {
             validator,
             ValidatorPresenceState {
                 class,
+                bls_public_key: Vec::new(),
                 stake_atoms,
                 last_seen_epoch: registered_epoch,
                 last_seen_window: None,
@@ -333,6 +361,16 @@ impl PresenceTracker {
         );
     }
 
+    /// Bind the registered BLS public key a validator signs presence signals with,
+    /// so equivocation slashing checks against local consensus key material and
+    /// never against a caller-supplied key travelling with the evidence.
+    /// Convenience: exposed for validator key registration and consensus hooks.
+    pub fn register_validator_bls_key(&mut self, validator: &Address, bls_public_key: &[u8]) {
+        if let Some(st) = self.validators.get_mut(validator) {
+            st.bls_public_key = bls_public_key.to_vec();
+        }
+    }
+
     /// Convenience: exposed for RPC and consensus eligibility queries.
     #[must_use]
     pub fn state_of(&self, validator: &Address) -> Option<&ValidatorPresenceState> {
@@ -341,6 +379,10 @@ impl PresenceTracker {
 
     /// Record verified block [`PresenceAggregate`] signers at `current_epoch`.
     /// Convenience: exposed for block execution presence aggregate hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn apply_aggregate(
         &mut self,
         aggregate: &PresenceAggregate,
@@ -348,10 +390,19 @@ impl PresenceTracker {
         chain_id: u64,
         current_epoch: u64,
     ) -> Result<Vec<Address>, PresenceError> {
+        let expected_window =
+            budlum_types::presence::window_of_epoch(current_epoch, aggregate.class);
+        if aggregate.window != expected_window {
+            return Err(PresenceError::StaleAggregate);
+        }
         let present = aggregate.verify_single_pairing(roster, chain_id)?;
         for addr in &present {
             if let Some(st) = self.validators.get_mut(addr) {
-                if st.class == aggregate.class && st.last_seen_window != Some(aggregate.window) {
+                if st.class == aggregate.class
+                    && st
+                        .last_seen_window
+                        .is_none_or(|prev| prev < aggregate.window)
+                {
                     st.last_seen_window = Some(aggregate.window);
                     st.last_seen_epoch = current_epoch;
                     st.seen_windows_in_period = st.seen_windows_in_period.saturating_add(1);
@@ -402,7 +453,14 @@ impl PresenceTracker {
     /// 1-epoch delay has elapsed, and suspend validators exceeding their offline threshold.
     /// Stake is NEVER reduced by suspension (invariant V-4).
     /// Convenience: exposed for epoch boundary transition.
-    pub fn advance_epoch(&mut self, current_epoch: u64) -> Result<BTreeSet<Address>, PresenceError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn advance_epoch(
+        &mut self,
+        current_epoch: u64,
+    ) -> Result<BTreeSet<Address>, PresenceError> {
         let mut newly_suspended = BTreeSet::new();
         let slot_secs = self.slot_secs;
         let epoch_len = self.epoch_len_blocks;
@@ -431,6 +489,10 @@ impl PresenceTracker {
 
     /// Submit `ResumeValidator` (Section 7.8 item 7): reactivates after 1 full epoch.
     /// Convenience: exposed for `ResumeValidator` transaction execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn apply_resume_validator(
         &mut self,
         validator: &Address,
@@ -451,6 +513,10 @@ impl PresenceTracker {
     /// Verify and apply a 1% stake slash for signing two different [`PresenceClass`]
     /// tags in the same presence window (Section 7.8 item 8, Section 11.7).
     /// Convenience: exposed for equivocation evidence processing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn slash_double_sign(
         &mut self,
         evidence: &PresenceDoubleSignEvidence,
@@ -463,8 +529,22 @@ impl PresenceTracker {
         {
             return Err(PresenceError::InvalidDoubleSignEvidence);
         }
-        verify_presence_signal(&evidence.first, bls_public_key, chain_id)?;
-        verify_presence_signal(&evidence.second, bls_public_key, chain_id)?;
+        // Always authenticate double-sign evidence against the accused
+        // validator's registered BLS key, never a caller-chosen key.
+        let registered_key = {
+            let st = self
+                .validators
+                .get(&evidence.first.validator)
+                .ok_or(PresenceError::UnknownValidator)?;
+            if st.bls_public_key.is_empty() || st.bls_public_key.as_slice() != bls_public_key {
+                return Err(PresenceError::InvalidSignature(
+                    "evidence BLS key does not match registered validator key".to_string(),
+                ));
+            }
+            st.bls_public_key.clone()
+        };
+        verify_presence_signal(&evidence.first, &registered_key, chain_id)?;
+        verify_presence_signal(&evidence.second, &registered_key, chain_id)?;
 
         let st = self
             .validators
@@ -474,8 +554,7 @@ impl PresenceTracker {
             return Ok(0);
         }
         let slash_atoms = u64::try_from(
-            u128::from(st.stake_atoms)
-                .saturating_mul(u128::from(PRESENCE_DOUBLE_SIGN_SLASH_PPM))
+            u128::from(st.stake_atoms).saturating_mul(u128::from(PRESENCE_DOUBLE_SIGN_SLASH_PPM))
                 / 1_000_000,
         )
         .unwrap_or(u64::MAX);
@@ -548,6 +627,7 @@ pub enum PresenceError {
     ZeroEpochDuration,
     EpochOverflow,
     EmptyAggregate,
+    StaleAggregate,
     InvalidBitmapLength,
     InvalidBitmapTrailingBits,
     InvalidSignature(String),
@@ -675,33 +755,42 @@ mod tests {
     fn presence_double_sign_is_slashed_one_percent() {
         let mut tracker = PresenceTracker::new(3, 50);
         let (val, sk, pk) = keypair_for(3);
+        let (_attacker, attacker_sk, attacker_pk) = keypair_for(4);
         tracker.register_validator(val, PresenceClass::Mobile, 100_000, 0);
+        tracker.register_validator_bls_key(&val, &pk);
+
+        // An attacker signing equivocating signals under their own BLS key
+        // naming `val` MUST NOT slash `val`.
+        let forged_ev = PresenceDoubleSignEvidence {
+            first: sign_presence_signal(
+                val,
+                CHAIN_ID,
+                42,
+                PresenceClass::Mobile,
+                [1; 32],
+                &attacker_sk,
+            ),
+            second: sign_presence_signal(
+                val,
+                CHAIN_ID,
+                42,
+                PresenceClass::Full,
+                [1; 32],
+                &attacker_sk,
+            ),
+        };
+        assert!(matches!(
+            tracker.slash_double_sign(&forged_ev, &attacker_pk, CHAIN_ID),
+            Err(PresenceError::InvalidSignature(_))
+        ));
+        assert_eq!(tracker.state_of(&val).unwrap().stake_atoms, 100_000);
+        assert!(!tracker.state_of(&val).unwrap().slashed_double_sign);
 
         let mut inbox = PresenceGossipInbox::default();
-        let sig_mobile = sign_presence_signal(
-            val,
-            CHAIN_ID,
-            42,
-            PresenceClass::Mobile,
-            [1; 32],
-            &sk,
-        );
-        let sig_dup = sign_presence_signal(
-            val,
-            CHAIN_ID,
-            42,
-            PresenceClass::Mobile,
-            [2; 32],
-            &sk,
-        );
-        let sig_full = sign_presence_signal(
-            val,
-            CHAIN_ID,
-            42,
-            PresenceClass::Full,
-            [1; 32],
-            &sk,
-        );
+        let sig_mobile =
+            sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Mobile, [1; 32], &sk);
+        let sig_dup = sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Mobile, [2; 32], &sk);
+        let sig_full = sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Full, [1; 32], &sk);
 
         assert_eq!(
             inbox.ingest(sig_mobile, &pk, CHAIN_ID).unwrap(),
@@ -728,8 +817,12 @@ mod tests {
     fn liveness_report_no_longer_slashes() {
         let mut liveness = LivenessTracker::new();
         let v = Address::from([7u8; 32]);
-        assert!(liveness.record_suspension_epoch(1, &[v], |_| false, 3).is_empty());
-        assert!(liveness.record_suspension_epoch(2, &[v], |_| false, 3).is_empty());
+        assert!(liveness
+            .record_suspension_epoch(1, &[v], |_| false, 3)
+            .is_empty());
+        assert!(liveness
+            .record_suspension_epoch(2, &[v], |_| false, 3)
+            .is_empty());
         let notices = liveness.record_suspension_epoch(3, &[v], |_| false, 3);
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].validator, v);

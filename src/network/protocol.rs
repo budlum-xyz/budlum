@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 /// Transport block-size ceiling, measured over the **protobuf** encoding.
 ///
-/// Not the same bound as `consensus::MAX_BLOCK_SIZE` (1_000_000 over JSON),
+/// Not the same bound as `consensus::MAX_BLOCK_SIZE` (`1_000_000` over JSON),
 /// which is stricter in both value and encoding. See that constant for the
 /// comparison and for why this one must stay the looser of the two.
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
@@ -130,6 +130,22 @@ pub enum NetworkMessage {
         seat_table_version: u64,
     },
 
+    GetFinalityCert {
+        checkpoint_height: u64,
+    },
+
+    FinalityCertResponse {
+        found: bool,
+        epoch: u64,
+        checkpoint_height: u64,
+        checkpoint_hash: String,
+        agg_sig_bls: Vec<u8>,
+        bitmap: Vec<u8>,
+        set_hash: String,
+        scheme_id: String,
+        seat_table_version: u64,
+    },
+
     GetQcBlob {
         epoch: u64,
         checkpoint_height: u64,
@@ -158,14 +174,39 @@ pub enum NetworkMessage {
     SlashingEvidence(crate::consensus::pos::SlashingEvidence),
     GlobalHeader(crate::settlement::GlobalBlockHeader),
     CrossDomainMessage(crate::cross_domain::CrossDomainMessage),
+    /// `agg/object`: an object on its way to the aggregators (the encoded
+    /// envelope) with the transaction it authorizes, which carries no
+    /// witness of its own.
+    AggObject {
+        envelope: Vec<u8>,
+        transaction: Transaction,
+    },
+    /// `agg/frame`: a claim frame in its canonical encoding.
+    AggFrame(Vec<u8>),
 }
+
+/// Topic of the heavy objects on their way to the aggregators.
+pub const TOPIC_AGG_OBJECT: &str = "agg/object";
+/// Topic of the claim frames the aggregators publish.
+pub const TOPIC_AGG_FRAME: &str = "agg/frame";
+/// Most bytes of the envelope in an `agg/object` message: the header and
+/// the largest payload the wire decodes.
+pub const MAX_AGG_OBJECT_BYTES: usize = 64 + crate::aggregation::chain::WIRE_OBJECT_BYTES;
+
 impl NetworkMessage {
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         use prost::Message;
         let proto_msg = crate::network::proto_conversions::pb::ProtoNetworkMessage::from(self);
         proto_msg.encode_to_vec()
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    #[cfg(test)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         use prost::Message;
         let proto_msg = crate::network::proto_conversions::pb::ProtoNetworkMessage::decode(bytes)
@@ -173,10 +214,77 @@ impl NetworkMessage {
         Self::try_from(proto_msg)
     }
 
+    /// Maximum wire length accepted by [`Self::wire_is_handshake`]. A genuine
+    /// handshake carries two varint versions, chain id, best height, a 64-byte
+    /// hex validator-set hash, and a short list of signature scheme names.
+    const MAX_HANDSHAKE_WIRE_BYTES: usize = 16 * 1024;
+
+    /// Cheap pre-decode wire check: returns `true` iff `bytes` fits within
+    /// `MAX_HANDSHAKE_WIRE_BYTES` and carries a single top-level `Handshake`
+    /// (tag 1) or `HandshakeAck` (tag 2) field with no other top-level fields
+    /// top-level fields (including unknown tags). Used before
+    /// `from_bytes_validated` so unhandshaked peers cannot force full protobuf
+    /// decode, canonical re-encode, or allocation of large payloads.
+    #[must_use]
+    pub fn wire_is_handshake(mut bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > Self::MAX_HANDSHAKE_WIRE_BYTES {
+            return false;
+        }
+        let mut saw_handshake = false;
+        while !bytes.is_empty() {
+            let Ok((tag, wire_type)) = prost::encoding::decode_key(&mut bytes) else {
+                return false;
+            };
+            if matches!(tag, 1 | 2) {
+                if saw_handshake {
+                    return false;
+                }
+                saw_handshake = true;
+            } else {
+                return false;
+            }
+            if skip_wire_field(&mut bytes, wire_type).is_err() {
+                return false;
+            }
+        }
+        saw_handshake
+    }
+
+    /// Count the pre-dispatch native verification units inside a raw
+    /// `AggFrame` header: `claim_count + segment_count`. Each claim and each
+    /// segment attestation triggers signature verification on the aggregation
+    /// actor. Returns `None` when the 16-byte frame header is truncated or
+    /// violates wire bounds (`segment_count > claim_count` or exceeds
+    /// `WIRE_FRAME_LIMITS`).
+    #[must_use]
+    pub fn agg_frame_verification_units(frame: &[u8]) -> Option<usize> {
+        use crate::aggregation::chain::WIRE_FRAME_LIMITS;
+        if frame.len() < 16 {
+            return None;
+        }
+        let claims_raw = <[u8; 4]>::try_from(frame.get(..4)?).ok()?;
+        let segments_raw = <[u8; 4]>::try_from(frame.get(4..8)?).ok()?;
+        let claims = usize::try_from(u32::from_be_bytes(claims_raw)).ok()?;
+        let segments = usize::try_from(u32::from_be_bytes(segments_raw)).ok()?;
+        if claims > WIRE_FRAME_LIMITS.max_claims
+            || segments > WIRE_FRAME_LIMITS.max_claims
+            || segments > claims
+        {
+            return None;
+        }
+        Some(claims.saturating_add(segments))
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn from_bytes_validated(bytes: &[u8]) -> Result<Self, MessageError> {
         if bytes.len() > MAX_MESSAGE_SIZE {
             return Err(MessageError::TooLarge(bytes.len()));
         }
+        validate_wire_frame_caps(bytes)?;
         // Only the canonical encoding is accepted. Dedup keys and
         // gossipsub ids hash the raw bytes, but prost skips unknown fields and
         // accepts any field order and overlong varints, so one signed object
@@ -210,6 +318,11 @@ impl NetworkMessage {
         Ok(message)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_block_size(block: &Block) -> Result<(), MessageError> {
         use prost::Message;
         let proto_block = crate::network::proto_conversions::pb::ProtoBlock::from(block);
@@ -220,6 +333,11 @@ impl NetworkMessage {
         Ok(())
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_tx_size(tx: &Transaction) -> Result<(), MessageError> {
         use prost::Message;
         let proto_tx = crate::network::proto_conversions::pb::ProtoTransaction::from(tx);
@@ -230,6 +348,11 @@ impl NetworkMessage {
         Ok(())
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_header_request(locator: &[String], limit: u32) -> Result<(), MessageError> {
         if limit == 0 || limit > MAX_HEADERS_PER_REQUEST {
             return Err(MessageError::ParseError(format!(
@@ -249,6 +372,11 @@ impl NetworkMessage {
         Ok(())
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_header_batch(
         headers: &[BlockHeader],
         expected_chain_id: u64,
@@ -305,6 +433,635 @@ pub fn is_canonical_hash(hash: &str) -> bool {
         && bytes
             .iter()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+const MAX_SLASHING_ITEMS_PER_CONTAINER: usize = 64;
+const MAX_SLASHING_REPORT_BYTES: usize = 65_536;
+const MAX_FRAME_SLASHING_EVIDENCE: usize = 256;
+const MAX_SLASHING_EVIDENCE_NESTING: usize = 2;
+const MAX_HANDSHAKE_SCHEMES: usize = 64;
+const MAX_MULTISIG_ITEMS_WIRE: usize = 64;
+const MAX_PRIVATE_TRANSFER_ITEMS_WIRE: usize = 256;
+const MAX_EXECUTION_DIMS_WIRE: usize = 64;
+const MAX_FRAME_REPEATED_ITEMS: usize = 131_072;
+
+fn mark_unique_tag(
+    seen_tags: &mut u128,
+    tag: u32,
+    err_msg: &'static str,
+) -> Result<(), MessageError> {
+    if let Some(bit) = 1u128.checked_shl(tag) {
+        if (*seen_tags & bit) != 0 {
+            return Err(MessageError::ParseError(err_msg.into()));
+        }
+        *seen_tags |= bit;
+    }
+    Ok(())
+}
+
+fn bump_frame_items(frame_item_budget: &mut usize) -> Result<(), MessageError> {
+    *frame_item_budget = frame_item_budget.saturating_add(1);
+    if *frame_item_budget > MAX_FRAME_REPEATED_ITEMS {
+        return Err(MessageError::ParseError(
+            "Frame repeated item count exceeds limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn skip_wire_field(
+    buf: &mut &[u8],
+    wire_type: prost::encoding::WireType,
+) -> Result<(), MessageError> {
+    use prost::encoding::{decode_varint, WireType};
+    match wire_type {
+        WireType::Varint => {
+            decode_varint(buf)
+                .map_err(|e| MessageError::ParseError(format!("Protobuf varint error: {e}")))?;
+            Ok(())
+        }
+        WireType::SixtyFourBit => {
+            *buf = buf.get(8..).ok_or_else(|| {
+                MessageError::ParseError("Truncated 64-bit protobuf field".into())
+            })?;
+            Ok(())
+        }
+        WireType::ThirtyTwoBit => {
+            *buf = buf.get(4..).ok_or_else(|| {
+                MessageError::ParseError("Truncated 32-bit protobuf field".into())
+            })?;
+            Ok(())
+        }
+        WireType::LengthDelimited => {
+            let _ = take_len_delimited(buf, wire_type)?;
+            Ok(())
+        }
+        WireType::StartGroup | WireType::EndGroup => Err(MessageError::ParseError(
+            "Deprecated protobuf group wire type refused".into(),
+        )),
+    }
+}
+
+fn take_len_delimited<'a>(
+    buf: &mut &'a [u8],
+    wire_type: prost::encoding::WireType,
+) -> Result<&'a [u8], MessageError> {
+    use prost::encoding::{decode_varint, WireType};
+    if wire_type != WireType::LengthDelimited {
+        return Err(MessageError::ParseError(
+            "Expected length-delimited protobuf field".into(),
+        ));
+    }
+    let raw_len = decode_varint(buf)
+        .map_err(|e| MessageError::ParseError(format!("Protobuf length varint error: {e}")))?;
+    let len = usize::try_from(raw_len)
+        .map_err(|_| MessageError::ParseError("Protobuf field length overflow".into()))?;
+    if buf.len() < len {
+        return Err(MessageError::ParseError(
+            "Truncated length-delimited protobuf field".into(),
+        ));
+    }
+    let (head, tail) = buf.split_at(len);
+    *buf = tail;
+    Ok(head)
+}
+
+fn scan_proto_slashing_evidence(
+    mut slice: &[u8],
+    depth: usize,
+    frame_evidence_total: &mut usize,
+) -> Result<(), MessageError> {
+    if depth > MAX_SLASHING_EVIDENCE_NESTING {
+        return Err(MessageError::ParseError(
+            "Nested slashing evidence exceeds depth limit".into(),
+        ));
+    }
+    *frame_evidence_total = frame_evidence_total.saturating_add(1);
+    if *frame_evidence_total > MAX_FRAME_SLASHING_EVIDENCE {
+        return Err(MessageError::ParseError(
+            "Frame slashing evidence count exceeds limit".into(),
+        ));
+    }
+    let mut seen_tags = 0u128;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if (1..=4).contains(&tag) {
+            mark_unique_tag(&mut seen_tags, tag, "Duplicate slashing evidence field")?;
+        }
+        match tag {
+            1 | 2 => {
+                let header_bytes = take_len_delimited(&mut slice, wire_type)?;
+                if header_bytes.len() > MAX_BLOCK_SIZE {
+                    return Err(MessageError::TooLarge(header_bytes.len()));
+                }
+                scan_proto_block_header(header_bytes, depth, frame_evidence_total)?;
+            }
+            _ => skip_wire_field(&mut slice, wire_type)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_proto_block_header(
+    mut slice: &[u8],
+    depth: usize,
+    frame_evidence_total: &mut usize,
+) -> Result<(), MessageError> {
+    let mut evidence_count = 0usize;
+    let mut report_count = 0usize;
+    let mut seen_singular = 0u128;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if (1..=32).contains(&tag) && !matches!(tag, 9 | 18) {
+            mark_unique_tag(
+                &mut seen_singular,
+                tag,
+                "Duplicate singular block header field",
+            )?;
+        }
+        match tag {
+            9 => {
+                evidence_count = evidence_count.saturating_add(1);
+                if evidence_count > MAX_SLASHING_ITEMS_PER_CONTAINER {
+                    return Err(MessageError::ParseError(
+                        "Too many slashing evidence entries in block header".into(),
+                    ));
+                }
+                let evidence_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_proto_slashing_evidence(
+                    evidence_bytes,
+                    depth.saturating_add(1),
+                    frame_evidence_total,
+                )?;
+            }
+            18 => {
+                report_count = report_count.saturating_add(1);
+                if report_count > MAX_SLASHING_ITEMS_PER_CONTAINER {
+                    return Err(MessageError::ParseError(
+                        "Too many slashing reports in block header".into(),
+                    ));
+                }
+                let report_bytes = take_len_delimited(&mut slice, wire_type)?;
+                if report_bytes.len() > MAX_SLASHING_REPORT_BYTES {
+                    return Err(MessageError::ParseError(
+                        "Slashing report entry exceeds size limit".into(),
+                    ));
+                }
+            }
+            _ => skip_wire_field(&mut slice, wire_type)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_bounded_repeated_fields(
+    mut slice: &[u8],
+    watched_tag: u32,
+    cap: usize,
+    frame_item_budget: &mut usize,
+    err_msg: &'static str,
+) -> Result<(), MessageError> {
+    let mut count = 0usize;
+    let mut seen_singular = 0u128;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if tag == watched_tag {
+            if watched_tag == 13 && wire_type == prost::encoding::WireType::LengthDelimited {
+                let mut packed = take_len_delimited(&mut slice, wire_type)?;
+                while !packed.is_empty() {
+                    prost::encoding::decode_varint(&mut packed).map_err(|e| {
+                        MessageError::ParseError(format!("Protobuf varint error: {e}"))
+                    })?;
+                    count = count.saturating_add(1);
+                    if count > cap {
+                        return Err(MessageError::ParseError(err_msg.into()));
+                    }
+                    bump_frame_items(frame_item_budget)?;
+                }
+                continue;
+            }
+            count = count.saturating_add(1);
+            if count > cap {
+                return Err(MessageError::ParseError(err_msg.into()));
+            }
+            bump_frame_items(frame_item_budget)?;
+        } else if (1..=32).contains(&tag) {
+            mark_unique_tag(&mut seen_singular, tag, "Duplicate singular payload field")?;
+        }
+        skip_wire_field(&mut slice, wire_type)?;
+    }
+    Ok(())
+}
+
+fn scan_private_transfer_payload(
+    mut sub: &[u8],
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    let mut spent_count = 0usize;
+    let mut nullifier_count = 0usize;
+    let mut output_count = 0usize;
+    let mut proof_count = 0usize;
+    let mut seen_inner = 0u128;
+    while !sub.is_empty() {
+        let (inner_tag, inner_wire) = prost::encoding::decode_key(&mut sub)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        let bucket = match inner_tag {
+            1 => Some(&mut spent_count),
+            2 => Some(&mut nullifier_count),
+            3 => Some(&mut output_count),
+            6 => Some(&mut proof_count),
+            _ => None,
+        };
+        if let Some(counter) = bucket {
+            *counter = counter.saturating_add(1);
+            if *counter > MAX_PRIVATE_TRANSFER_ITEMS_WIRE {
+                return Err(MessageError::ParseError(
+                    "Too many entries in private transfer payload".into(),
+                ));
+            }
+            bump_frame_items(frame_item_budget)?;
+        } else if (1..=16).contains(&inner_tag) {
+            mark_unique_tag(
+                &mut seen_inner,
+                inner_tag,
+                "Duplicate singular private transfer field",
+            )?;
+        }
+        skip_wire_field(&mut sub, inner_wire)?;
+    }
+    Ok(())
+}
+
+fn scan_multisig_authorization(
+    mut sub: &[u8],
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    let mut owner_count = 0usize;
+    let mut sig_count = 0usize;
+    let mut seen_inner = 0u128;
+    while !sub.is_empty() {
+        let (inner_tag, inner_wire) = prost::encoding::decode_key(&mut sub)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        match inner_tag {
+            1 => {
+                owner_count = owner_count.saturating_add(1);
+                if owner_count > MAX_MULTISIG_ITEMS_WIRE {
+                    return Err(MessageError::ParseError(
+                        "Too many multisig owners in authorization".into(),
+                    ));
+                }
+                bump_frame_items(frame_item_budget)?;
+            }
+            3 => {
+                sig_count = sig_count.saturating_add(1);
+                if sig_count > MAX_MULTISIG_ITEMS_WIRE {
+                    return Err(MessageError::ParseError(
+                        "Too many multisig signatures in authorization".into(),
+                    ));
+                }
+                bump_frame_items(frame_item_budget)?;
+            }
+            2 | 4 => {
+                mark_unique_tag(
+                    &mut seen_inner,
+                    inner_tag,
+                    "Duplicate singular multisig field",
+                )?;
+            }
+            _ => {}
+        }
+        skip_wire_field(&mut sub, inner_wire)?;
+    }
+    Ok(())
+}
+
+fn scan_proto_transaction(
+    mut slice: &[u8],
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    if slice.len() > MAX_TX_SIZE {
+        return Err(MessageError::TooLarge(slice.len()));
+    }
+    // prost merges duplicate occurrences of singular message or oneof fields
+    // into one value, which would otherwise multiply per-submessage caps across
+    // repeated tags. Canonical encoders emit each transaction field at most
+    // once and at most one `type_payload` oneof variant.
+    let mut seen_tags = 0u128;
+    let mut seen_oneof = false;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if (1..=95).contains(&tag) {
+            mark_unique_tag(&mut seen_tags, tag, "Duplicate transaction field")?;
+        }
+        if matches!(tag, 20..=48 | 51..=95) {
+            if seen_oneof {
+                return Err(MessageError::ParseError(
+                    "Multiple transaction type_payload fields".into(),
+                ));
+            }
+            seen_oneof = true;
+        }
+        match tag {
+            28 => {
+                let sub = take_len_delimited(&mut slice, wire_type)?;
+                scan_bounded_repeated_fields(
+                    sub,
+                    13,
+                    MAX_EXECUTION_DIMS_WIRE,
+                    frame_item_budget,
+                    "Too many execution_dims in model registration",
+                )?;
+            }
+            44 => {
+                let sub = take_len_delimited(&mut slice, wire_type)?;
+                scan_private_transfer_payload(sub, frame_item_budget)?;
+            }
+            50 => {
+                let sub = take_len_delimited(&mut slice, wire_type)?;
+                scan_multisig_authorization(sub, frame_item_budget)?;
+            }
+            51 => {
+                let sub = take_len_delimited(&mut slice, wire_type)?;
+                scan_bounded_repeated_fields(
+                    sub,
+                    3,
+                    crate::consensus::MAX_TRANSACTIONS_PER_BLOCK,
+                    frame_item_budget,
+                    "Too many state_updates in settlement transaction",
+                )?;
+            }
+            _ => skip_wire_field(&mut slice, wire_type)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_proto_block(
+    mut slice: &[u8],
+    frame_evidence_total: &mut usize,
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    if slice.len() > MAX_BLOCK_SIZE {
+        return Err(MessageError::TooLarge(slice.len()));
+    }
+    let mut evidence_count = 0usize;
+    let mut report_count = 0usize;
+    let mut tx_count = 0usize;
+    let mut seen_singular = 0u128;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if (1..=32).contains(&tag) && !matches!(tag, 5 | 11 | 22) {
+            mark_unique_tag(&mut seen_singular, tag, "Duplicate singular block field")?;
+        }
+        match tag {
+            5 => {
+                tx_count = tx_count.saturating_add(1);
+                if tx_count > crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+                    return Err(MessageError::ParseError(
+                        "Too many transactions in block".into(),
+                    ));
+                }
+                bump_frame_items(frame_item_budget)?;
+                let tx_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_proto_transaction(tx_bytes, frame_item_budget)?;
+            }
+            11 => {
+                evidence_count = evidence_count.saturating_add(1);
+                if evidence_count > MAX_SLASHING_ITEMS_PER_CONTAINER {
+                    return Err(MessageError::ParseError(
+                        "Too many slashing evidence entries in block".into(),
+                    ));
+                }
+                let evidence_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_proto_slashing_evidence(evidence_bytes, 1, frame_evidence_total)?;
+            }
+            22 => {
+                report_count = report_count.saturating_add(1);
+                if report_count > MAX_SLASHING_ITEMS_PER_CONTAINER {
+                    return Err(MessageError::ParseError(
+                        "Too many slashing reports in block".into(),
+                    ));
+                }
+                let report_bytes = take_len_delimited(&mut slice, wire_type)?;
+                if report_bytes.len() > MAX_SLASHING_REPORT_BYTES {
+                    return Err(MessageError::ParseError(
+                        "Slashing report entry exceeds size limit".into(),
+                    ));
+                }
+            }
+            _ => skip_wire_field(&mut slice, wire_type)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_header_batch(
+    mut batch_payload: &[u8],
+    frame_evidence_total: &mut usize,
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    let mut header_count = 0usize;
+    while !batch_payload.is_empty() {
+        let (inner_tag, inner_wire) = prost::encoding::decode_key(&mut batch_payload)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if inner_tag == 1 {
+            header_count = header_count.saturating_add(1);
+            if header_count > MAX_HEADERS_PER_REQUEST as usize {
+                return Err(MessageError::ParseError(format!(
+                    "header batch exceeds {MAX_HEADERS_PER_REQUEST}"
+                )));
+            }
+            bump_frame_items(frame_item_budget)?;
+            let header_bytes = take_len_delimited(&mut batch_payload, inner_wire)?;
+            if header_bytes.len() > MAX_BLOCK_SIZE {
+                return Err(MessageError::TooLarge(header_bytes.len()));
+            }
+            scan_proto_block_header(header_bytes, 0, frame_evidence_total)?;
+        } else {
+            skip_wire_field(&mut batch_payload, inner_wire)?;
+        }
+    }
+    Ok(())
+}
+
+fn scan_block_batch(
+    mut batch_payload: &[u8],
+    frame_evidence_total: &mut usize,
+    frame_item_budget: &mut usize,
+) -> Result<(), MessageError> {
+    let mut block_count = 0usize;
+    while !batch_payload.is_empty() {
+        let (inner_tag, inner_wire) = prost::encoding::decode_key(&mut batch_payload)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if inner_tag == 1 {
+            block_count = block_count.saturating_add(1);
+            if block_count > MAX_CHAIN_SYNC_BLOCKS {
+                return Err(MessageError::ParseError(format!(
+                    "block batch exceeds {MAX_CHAIN_SYNC_BLOCKS}"
+                )));
+            }
+            bump_frame_items(frame_item_budget)?;
+            let block_bytes = take_len_delimited(&mut batch_payload, inner_wire)?;
+            scan_proto_block(block_bytes, frame_evidence_total, frame_item_budget)?;
+        } else {
+            skip_wire_field(&mut batch_payload, inner_wire)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_wire_frame_caps(mut slice: &[u8]) -> Result<(), MessageError> {
+    let mut frame_evidence_total = 0usize;
+    let mut frame_item_budget = 0usize;
+    let mut seen_payload = false;
+    while !slice.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
+            .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
+        if (1..=63).contains(&tag) {
+            if seen_payload {
+                return Err(MessageError::ParseError(
+                    "Duplicate network message payload field".into(),
+                ));
+            }
+            seen_payload = true;
+        }
+        match tag {
+            1 | 2 => {
+                let hs_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_bounded_repeated_fields(
+                    hs_bytes,
+                    6,
+                    MAX_HANDSHAKE_SCHEMES,
+                    &mut frame_item_budget,
+                    "Handshake supported_schemes exceeds limit",
+                )?;
+            }
+            3 => {
+                let block_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_proto_block(
+                    block_bytes,
+                    &mut frame_evidence_total,
+                    &mut frame_item_budget,
+                )?;
+            }
+            4 => {
+                let tx_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_proto_transaction(tx_bytes, &mut frame_item_budget)?;
+            }
+            5 => {
+                let req_bytes = take_len_delimited(&mut slice, wire_type)?;
+                scan_bounded_repeated_fields(
+                    req_bytes,
+                    1,
+                    MAX_HEADER_LOCATOR_HASHES,
+                    &mut frame_item_budget,
+                    "GetHeaders locator exceeds the limit",
+                )?;
+            }
+            6 => {
+                let batch_payload = take_len_delimited(&mut slice, wire_type)?;
+                scan_header_batch(
+                    batch_payload,
+                    &mut frame_evidence_total,
+                    &mut frame_item_budget,
+                )?;
+            }
+            8 | 10 => {
+                let batch_payload = take_len_delimited(&mut slice, wire_type)?;
+                scan_block_batch(
+                    batch_payload,
+                    &mut frame_evidence_total,
+                    &mut frame_item_budget,
+                )?;
+            }
+            25 => {
+                let evidence_bytes = take_len_delimited(&mut slice, wire_type)?;
+                if evidence_bytes.len() > MAX_BLOCK_SIZE {
+                    return Err(MessageError::TooLarge(evidence_bytes.len()));
+                }
+                scan_proto_slashing_evidence(evidence_bytes, 1, &mut frame_evidence_total)?;
+            }
+            28 => {
+                // `agg/object`: the envelope is bounded by the conversion;
+                // the transaction it carries gets the scan of any other.
+                let mut object = take_len_delimited(&mut slice, wire_type)?;
+                let mut seen_fields = 0u128;
+                while !object.is_empty() {
+                    let (field, field_wire) =
+                        prost::encoding::decode_key(&mut object).map_err(|e| {
+                            MessageError::ParseError(format!("Protobuf key error: {e}"))
+                        })?;
+                    mark_unique_tag(&mut seen_fields, field, "Duplicate object field")?;
+                    if field == 2 {
+                        let tx_bytes = take_len_delimited(&mut object, field_wire)?;
+                        scan_proto_transaction(tx_bytes, &mut frame_item_budget)?;
+                    } else {
+                        skip_wire_field(&mut object, field_wire)?;
+                    }
+                }
+            }
+            29 => {
+                // `agg/frame`: bound the inner frame length and peek the 16-byte
+                // claim-frame header before `ProtoNetworkMessage::decode`
+                // allocates `Vec<u8>`.
+                let mut agg_frame = take_len_delimited(&mut slice, wire_type)?;
+                let mut seen_fields = 0u128;
+                let mut frame_payload: Option<&[u8]> = None;
+                while !agg_frame.is_empty() {
+                    let (field, field_wire) =
+                        prost::encoding::decode_key(&mut agg_frame).map_err(|e| {
+                            MessageError::ParseError(format!("Protobuf key error: {e}"))
+                        })?;
+                    mark_unique_tag(&mut seen_fields, field, "Duplicate agg_frame field")?;
+                    if field == 1 {
+                        let payload = take_len_delimited(&mut agg_frame, field_wire)?;
+                        if payload.is_empty() || payload.len() > MAX_MESSAGE_SIZE {
+                            return Err(MessageError::ParseError(
+                                "agg/frame payload is empty or over MAX_MESSAGE_SIZE".into(),
+                            ));
+                        }
+                        frame_payload = Some(payload);
+                    } else {
+                        skip_wire_field(&mut agg_frame, field_wire)?;
+                    }
+                }
+                let payload = frame_payload
+                    .ok_or_else(|| MessageError::ParseError("agg/frame carries no frame".into()))?;
+                if payload.len() < 16 {
+                    return Err(MessageError::ParseError(
+                        "agg/frame header is truncated".into(),
+                    ));
+                }
+                let claim_count =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let segment_count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let shape_len =
+                    u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
+                let proof_len =
+                    u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]])
+                        as usize;
+                if claim_count == 0
+                    || claim_count > crate::aggregation::chain::WIRE_FRAME_LIMITS.max_claims
+                    || segment_count > claim_count
+                    || shape_len > segment_count.saturating_mul(2)
+                    || proof_len > crate::aggregation::chain::WIRE_FRAME_LIMITS.max_proof_bytes
+                {
+                    return Err(MessageError::ParseError(
+                        "agg/frame header exceeds wire limits".into(),
+                    ));
+                }
+                bump_frame_items(&mut frame_item_budget)?;
+            }
+            _ => skip_wire_field(&mut slice, wire_type)?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -395,7 +1152,7 @@ mod tests {
     /// applied. It holds because of the current numbers, not because of
     /// anything in the design, so it is asserted here.
     ///
-    /// Canary: lower this constant below 1_000_000 and the assertion fails.
+    /// Canary: lower this constant below `1_000_000` and the assertion fails.
     #[test]
     fn transport_block_ceiling_is_not_stricter_than_consensus() {
         // Both sides are `const`, so this is decidable at compile time. In a
@@ -445,7 +1202,9 @@ mod tests {
         assert!(is_canonical_hash(&canonical));
         assert!(!is_canonical_hash(&canonical.to_uppercase()));
         assert!(!is_canonical_hash(&canonical[1..]));
-        assert!(NetworkMessage::validate_header_request(&[canonical.clone()], 1).is_ok());
+        assert!(
+            NetworkMessage::validate_header_request(std::slice::from_ref(&canonical), 1).is_ok()
+        );
         assert!(
             NetworkMessage::validate_header_request(&[canonical.to_uppercase()], 1).is_err(),
             "an upper-case locator entry names no block and must be refused, not answered with an empty batch"
@@ -470,5 +1229,272 @@ mod tests {
         disconnected[1].previous_hash = "11".repeat(32);
         disconnected[1].hash = disconnected[1].calculate_hash();
         assert!(NetworkMessage::validate_header_batch(&disconnected, 45262).is_err());
+    }
+
+    #[test]
+    fn unbounded_slashing_evidence_wire_frame_is_refused() {
+        // Build a raw ProtoNetworkMessage (field 3 = ProtoBlock, wire type 2)
+        // carrying 65 minimal ProtoSlashingEvidence entries (field 11, 2 wire bytes each).
+        let mut proto_block = Vec::with_capacity(65 * 2);
+        for _ in 0..65 {
+            // tag 11 (11 << 3 | 2 = 0x5a), length 0
+            proto_block.extend_from_slice(&[0x5a, 0x00]);
+        }
+        let mut frame = Vec::new();
+        // outer tag 3 (3 << 3 | 2 = 0x1a)
+        frame.push(0x1a);
+        prost::encoding::encode_varint(proto_block.len() as u64, &mut frame);
+        frame.extend_from_slice(&proto_block);
+
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("Too many slashing evidence")
+        ));
+
+        // Nested recursive ProtoSlashingEvidence exceeding MAX_SLASHING_EVIDENCE_NESTING is also refused.
+        // Inner ProtoSlashingEvidence: empty (0 bytes) -> wrapped in header1 (field 9 = 0x4a, len 0) -> ...
+        let mut inner_payload = Vec::new();
+        for _ in 0..4 {
+            // Wrap current evidence inside a ProtoBlockHeader's field 9 (0x4a)
+            let mut wrapped_header = Vec::new();
+            wrapped_header.push(0x4a);
+            prost::encoding::encode_varint(inner_payload.len() as u64, &mut wrapped_header);
+            wrapped_header.extend_from_slice(&inner_payload);
+            // Wrap header inside a ProtoSlashingEvidence's field 1 (0x0a)
+            let mut wrapped_evidence = Vec::new();
+            wrapped_evidence.push(0x0a);
+            prost::encoding::encode_varint(wrapped_header.len() as u64, &mut wrapped_evidence);
+            wrapped_evidence.extend_from_slice(&wrapped_header);
+            inner_payload = wrapped_evidence;
+        }
+        let mut nested_frame = Vec::new();
+        // outer tag 25 (25 << 3 | 2 = 0xca, 0x01)
+        prost::encoding::encode_key(
+            25,
+            prost::encoding::WireType::LengthDelimited,
+            &mut nested_frame,
+        );
+        prost::encoding::encode_varint(inner_payload.len() as u64, &mut nested_frame);
+        nested_frame.extend_from_slice(&inner_payload);
+
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&nested_frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("depth limit")
+        ));
+    }
+
+    #[test]
+    fn unbounded_block_transactions_and_batch_wire_frames_are_refused() {
+        let cap = crate::consensus::MAX_TRANSACTIONS_PER_BLOCK;
+
+        // A block at the exact MAX_TRANSACTIONS_PER_BLOCK wire budget passes pre-decode scanning.
+        let mut at_budget_block = Vec::with_capacity(cap * 2);
+        for _ in 0..cap {
+            // ProtoBlock field 5 (transactions): 5 << 3 | 2 = 0x2a, len 0
+            at_budget_block.extend_from_slice(&[0x2a, 0x00]);
+        }
+        let mut at_budget_frame = Vec::new();
+        at_budget_frame.push(0x1a);
+        prost::encoding::encode_varint(at_budget_block.len() as u64, &mut at_budget_frame);
+        at_budget_frame.extend_from_slice(&at_budget_block);
+        assert!(validate_wire_frame_caps(&at_budget_frame).is_ok());
+
+        // One extra empty transaction entry (cap + 1) is refused before prost allocates.
+        let mut over_budget_block = at_budget_block;
+        over_budget_block.extend_from_slice(&[0x2a, 0x00]);
+        let mut over_budget_frame = Vec::new();
+        over_budget_frame.push(0x1a);
+        prost::encoding::encode_varint(over_budget_block.len() as u64, &mut over_budget_frame);
+        over_budget_frame.extend_from_slice(&over_budget_block);
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&over_budget_frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("Too many transactions in block")
+        ));
+
+        // A ProtoBlocks batch (outer tag 8 = 0x42) exceeding MAX_CHAIN_SYNC_BLOCKS is also refused.
+        let mut batch_payload = Vec::new();
+        for _ in 0..=MAX_CHAIN_SYNC_BLOCKS {
+            // ProtoBlocks field 1 (blocks): 1 << 3 | 2 = 0x0a, len 0
+            batch_payload.extend_from_slice(&[0x0a, 0x00]);
+        }
+        let mut batch_frame = Vec::new();
+        batch_frame.push(0x42);
+        prost::encoding::encode_varint(batch_payload.len() as u64, &mut batch_frame);
+        batch_frame.extend_from_slice(&batch_payload);
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&batch_frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("block batch exceeds")
+        ));
+    }
+
+    #[test]
+    fn duplicate_merged_wire_fields_are_refused_before_decode() {
+        // Two copies of tag 51 (state_update) inside one ProtoTransaction (outer tag 4)
+        // would merge into a single ProtoStateUpdate in prost; pre-decode scanning refuses it.
+        let mut tx_payload = Vec::new();
+        for _ in 0..2 {
+            // tag 51 (51 << 3 | 2): one empty ProtoStateUpdateEntry (tag 3 = 0x1a, len 0)
+            prost::encoding::encode_key(
+                51,
+                prost::encoding::WireType::LengthDelimited,
+                &mut tx_payload,
+            );
+            prost::encoding::encode_varint(2, &mut tx_payload);
+            tx_payload.extend_from_slice(&[0x1a, 0x00]);
+        }
+        let mut tx_frame = Vec::new();
+        prost::encoding::encode_key(4, prost::encoding::WireType::LengthDelimited, &mut tx_frame);
+        prost::encoding::encode_varint(tx_payload.len() as u64, &mut tx_frame);
+        tx_frame.extend_from_slice(&tx_payload);
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&tx_frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("Duplicate transaction field")
+        ));
+
+        // Two distinct type_payload oneof tags (tag 28 + tag 51) in one ProtoTransaction are refused.
+        let mut mixed_tx = Vec::new();
+        for tag in [28u32, 51u32] {
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut mixed_tx,
+            );
+            prost::encoding::encode_varint(0, &mut mixed_tx);
+        }
+        let mut mixed_frame = Vec::new();
+        prost::encoding::encode_key(
+            4,
+            prost::encoding::WireType::LengthDelimited,
+            &mut mixed_frame,
+        );
+        prost::encoding::encode_varint(mixed_tx.len() as u64, &mut mixed_frame);
+        mixed_frame.extend_from_slice(&mixed_tx);
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&mixed_frame),
+            Err(MessageError::ParseError(msg)) if msg.contains("Multiple transaction type_payload")
+        ));
+
+        // Duplicate envelope payload tags (two ProtoBlocks entries at outer tag 8) are refused.
+        let mut dup_envelope = Vec::new();
+        for _ in 0..2 {
+            dup_envelope.extend_from_slice(&[0x42, 0x00]);
+        }
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&dup_envelope),
+            Err(MessageError::ParseError(msg)) if msg.contains("Duplicate network message payload")
+        ));
+    }
+
+    #[test]
+    fn wire_is_handshake_identifies_handshake_tags_without_full_decode() {
+        let hs = NetworkMessage::Handshake {
+            version_major: 1,
+            version_minor: 0,
+            chain_id: 45261,
+            best_height: 0,
+            validator_set_hash: String::new(),
+            supported_schemes: vec![],
+        }
+        .to_bytes();
+        let ack = NetworkMessage::HandshakeAck {
+            version_major: 1,
+            version_minor: 0,
+            chain_id: 45261,
+            best_height: 0,
+            validator_set_hash: String::new(),
+            supported_schemes: vec![],
+        }
+        .to_bytes();
+        let frame = NetworkMessage::AggFrame(vec![0u8; 32]).to_bytes();
+        assert!(NetworkMessage::wire_is_handshake(&hs));
+        assert!(NetworkMessage::wire_is_handshake(&ack));
+        assert!(!NetworkMessage::wire_is_handshake(&frame));
+        assert!(!NetworkMessage::wire_is_handshake(&[]));
+        assert!(!NetworkMessage::wire_is_handshake(&[0xff, 0xff]));
+    }
+
+    #[test]
+    fn wire_is_handshake_rejects_unknown_high_tag_padding_and_oversized_frames() {
+        let mut smuggled = NetworkMessage::Handshake {
+            version_major: 1,
+            version_minor: 0,
+            chain_id: 45261,
+            best_height: 0,
+            validator_set_hash: String::new(),
+            supported_schemes: vec![],
+        }
+        .to_bytes();
+        // Append an unknown length-delimited field with tag 64 (> 63) carrying 20 KiB.
+        prost::encoding::encode_key(
+            64,
+            prost::encoding::WireType::LengthDelimited,
+            &mut smuggled,
+        );
+        let padding = vec![0xAB_u8; 20 * 1024];
+        prost::encoding::encode_varint(padding.len() as u64, &mut smuggled);
+        smuggled.extend_from_slice(&padding);
+        assert!(
+            !NetworkMessage::wire_is_handshake(&smuggled),
+            "unknown trailing tag must not pass pre-handshake gate"
+        );
+
+        let oversized_hs = NetworkMessage::Handshake {
+            version_major: 1,
+            version_minor: 0,
+            chain_id: 45261,
+            best_height: 0,
+            validator_set_hash: "a".repeat(20 * 1024),
+            supported_schemes: vec![],
+        }
+        .to_bytes();
+        assert!(
+            !NetworkMessage::wire_is_handshake(&oversized_hs),
+            "oversized handshake must not pass pre-handshake gate"
+        );
+    }
+
+    #[test]
+    fn agg_frame_verification_units_counts_claims_and_segments_and_rejects_malformed() {
+        assert_eq!(NetworkMessage::agg_frame_verification_units(&[]), None);
+        assert_eq!(
+            NetworkMessage::agg_frame_verification_units(&[0u8; 15]),
+            None
+        );
+
+        let mut valid = Vec::with_capacity(16);
+        valid.extend_from_slice(&120u32.to_be_bytes());
+        valid.extend_from_slice(&80u32.to_be_bytes());
+        valid.extend_from_slice(&1u32.to_be_bytes());
+        valid.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            NetworkMessage::agg_frame_verification_units(&valid),
+            Some(200)
+        );
+
+        let mut inverted = Vec::with_capacity(16);
+        inverted.extend_from_slice(&4u32.to_be_bytes());
+        inverted.extend_from_slice(&5u32.to_be_bytes());
+        inverted.extend_from_slice(&1u32.to_be_bytes());
+        inverted.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            NetworkMessage::agg_frame_verification_units(&inverted),
+            None
+        );
+    }
+
+    #[test]
+    fn wire_frame_caps_rejects_oversized_agg_frame_header() {
+        // Header claims 65_537 claims (> WIRE_FRAME_LIMITS.max_claims).
+        let mut bogus = Vec::with_capacity(20);
+        bogus.extend_from_slice(&65_537u32.to_be_bytes());
+        bogus.extend_from_slice(&1u32.to_be_bytes());
+        bogus.extend_from_slice(&1u32.to_be_bytes());
+        bogus.extend_from_slice(&4u32.to_be_bytes());
+        bogus.extend_from_slice(&[0u8; 4]);
+        let bytes = NetworkMessage::AggFrame(bogus).to_bytes();
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&bytes),
+            Err(MessageError::ParseError(msg)) if msg.contains("agg/frame header exceeds wire limits")
+        ));
     }
 }

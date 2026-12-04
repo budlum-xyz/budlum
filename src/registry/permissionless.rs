@@ -12,7 +12,7 @@
 //! - It never exposes an `approve` / `admit` gate for PoW/PoS/BFT roles.
 //! - It knows nothing about KYC. KYC-gated membership lives in a *separate*
 //!   Module ([`crate::registry::poa_membership`]) with a separate data
-//!   Structure, so PoA's permissioned rules cannot leak in here.
+//!   Structure, so `PoA`'s permissioned rules cannot leak in here.
 
 use crate::core::address::Address;
 use crate::core::chain_config::slash_penalty;
@@ -90,11 +90,11 @@ pub enum SlashingCondition {
 const REGISTRY_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/permissionless-registry";
 
 impl SlashingCondition {
-    pub fn as_bytes(&self) -> &'static [u8] {
+    pub const fn as_bytes(&self) -> &'static [u8] {
         match self {
-            SlashingCondition::DoubleSign => b"double_sign",
-            SlashingCondition::LivenessFault => b"liveness_fault",
-            SlashingCondition::MaliciousBehaviour => b"malicious_behaviour",
+            Self::DoubleSign => b"double_sign",
+            Self::LivenessFault => b"liveness_fault",
+            Self::MaliciousBehaviour => b"malicious_behaviour",
         }
     }
 }
@@ -108,6 +108,10 @@ pub enum MemberStatus {
     Unbonding { release_epoch: u64 },
     /// Slashed and jailed.
     Slashed,
+    /// Exited from `Slashed` into an unbonding lock: stake stays locked and
+    /// slashable until `release_epoch`, after which `withdraw` honours exit,
+    /// but the entry never regains role/quorum authority.
+    SlashedUnbonding { release_epoch: u64 },
 }
 
 /// A single (account, role) registration.
@@ -125,7 +129,7 @@ impl Registration {
     /// Eligible to actively perform the role right now. This is purely a
     /// Function of bonded stake + status (never any allow-list): the member
     /// Must be `Active` and still hold a positive bond.
-    pub fn is_active(&self) -> bool {
+    pub const fn is_active(&self) -> bool {
         matches!(self.status, MemberStatus::Active) && self.stake > 0
     }
 
@@ -146,7 +150,19 @@ impl Registration {
     /// bond is still locked and still slashable. Otherwise a relayer would
     /// submit its transaction and then immediately call `begin_unbonding` to
     /// step out of responsibility.
-    pub fn is_slashable(&self) -> bool {
+    pub const fn is_slashable(&self) -> bool {
+        matches!(
+            self.status,
+            MemberStatus::Active
+                | MemberStatus::Unbonding { .. }
+                | MemberStatus::SlashedUnbonding { .. }
+        ) && self.stake > 0
+    }
+
+    /// Whether this registration currently holds operational authority to
+    /// act in its role (`Active`, or clean `Unbonding` whose bond is still
+    /// locked; never `Slashed` or `SlashedUnbonding`).
+    const fn has_role_authority(&self) -> bool {
         matches!(
             self.status,
             MemberStatus::Active | MemberStatus::Unbonding { .. }
@@ -197,7 +213,7 @@ pub enum RegistryError {
         role: RoleId,
     },
     /// The role-bond door registers the verifier family
-    /// and nothing else; any other RoleId is refused by name.
+    /// and nothing else; any other `RoleId` is refused by name.
     UnsupportedRole {
         role: RoleId,
     },
@@ -206,43 +222,48 @@ pub enum RegistryError {
         account: Address,
         role: RoleId,
     },
+    /// The zero address cannot register a role bond.
+    ZeroAddress,
 }
 
 impl std::fmt::Display for RegistryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RegistryError::InsufficientStake { required, provided } => write!(
+            Self::InsufficientStake { required, provided } => write!(
                 f,
                 "insufficient stake: required {required}, provided {provided}"
             ),
-            RegistryError::AlreadyRegistered { account, role } => {
+            Self::AlreadyRegistered { account, role } => {
                 write!(f, "{account} already registered as {role}")
             }
-            RegistryError::NotRegistered { account, role } => {
+            Self::NotRegistered { account, role } => {
                 write!(f, "{account} is not registered as {role}")
             }
-            RegistryError::NotActive { account, role } => {
+            Self::NotActive { account, role } => {
                 write!(f, "{account} is not active as {role}")
             }
-            RegistryError::StillUnbonding {
+            Self::StillUnbonding {
                 release_epoch,
                 current_epoch,
             } => write!(
                 f,
                 "stake still unbonding until epoch {release_epoch} (now {current_epoch})"
             ),
-            RegistryError::UnsupportedRole { role } => {
+            Self::UnsupportedRole { role } => {
                 write!(f, "role {role} has no bond registration path")
             }
-            RegistryError::RelayerNotActive { account } => write!(
+            Self::RelayerNotActive { account } => write!(
                 f,
                 "{account} is not an active relayer (register with stake first)"
             ),
-            RegistryError::AlreadySlashed { account, role } => {
+            Self::AlreadySlashed { account, role } => {
                 write!(f, "{account} is already slashed as {role}")
             }
-            RegistryError::StakeOverflow { account, role } => {
+            Self::StakeOverflow { account, role } => {
                 write!(f, "stake of {account} as {role} would overflow")
+            }
+            Self::ZeroAddress => {
+                write!(f, "zero address cannot register a role bond")
             }
         }
     }
@@ -375,6 +396,7 @@ fn permissionless_offence_window(
     proof: &crate::registry::evidence::SlashingProof,
 ) -> Option<(u8, u64, u64)> {
     use crate::registry::evidence::SlashingProof;
+    use sha2::{Digest, Sha256};
     match proof {
         SlashingProof::Liveness {
             window_start_epoch,
@@ -383,7 +405,20 @@ fn permissionless_offence_window(
         } => Some((1, *window_start_epoch, *window_end_epoch)),
         SlashingProof::DoubleSign { height, .. } => Some((2, *height, *height)),
         SlashingProof::InvalidSignatureSpam { epoch, .. } => Some((3, *epoch, *epoch)),
-        SlashingProof::Other { .. } => None,
+        SlashingProof::Other { tag, data } => {
+            let mut hasher = Sha256::new();
+            hasher.update(b"BDLM_SLASH_OTHER_V1");
+            hasher.update((tag.len() as u64).to_le_bytes());
+            hasher.update(tag.as_bytes());
+            hasher.update((data.len() as u64).to_le_bytes());
+            hasher.update(data);
+            let digest = hasher.finalize();
+            let mut hi = [0u8; 8];
+            let mut lo = [0u8; 8];
+            hi.copy_from_slice(&digest[0..8]);
+            lo.copy_from_slice(&digest[8..16]);
+            Some((4, u64::from_le_bytes(hi), u64::from_le_bytes(lo)))
+        }
     }
 }
 
@@ -393,12 +428,16 @@ pub struct SlashingRecord {
     pub report: SlashingReport,
     pub penalty: u64,
     pub remaining_stake: u64,
+    #[serde(default)]
+    pub slashed_epoch: u64,
 }
 
 mod registrations_as_seq {
     use super::{Address, Registration, RoleId};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
+
+    const MAX_DESER_REGISTRATIONS: usize = 1_000_000;
 
     pub fn serialize<S>(
         map: &BTreeMap<(RoleId, Address), Registration>,
@@ -418,10 +457,21 @@ mod registrations_as_seq {
         D: Deserializer<'de>,
     {
         let entries = Vec::<Registration>::deserialize(deserializer)?;
-        Ok(entries
-            .into_iter()
-            .map(|r| ((r.role, r.account), r))
-            .collect())
+        if entries.len() > MAX_DESER_REGISTRATIONS {
+            return Err(de::Error::custom(
+                "registration table exceeds deserialization safety cap",
+            ));
+        }
+        let mut map = BTreeMap::new();
+        for r in entries {
+            let key = (r.role, r.account);
+            if map.insert(key, r).is_some() {
+                return Err(de::Error::custom(
+                    "duplicate registration entry for (role, account)",
+                ));
+            }
+        }
+        Ok(map)
     }
 }
 
@@ -439,7 +489,8 @@ impl PermissionlessRegistry {
         }
     }
 
-    pub fn with_params(params: RegistryParams) -> Self {
+    #[cfg(test)]
+    pub(crate) const fn with_params(params: RegistryParams) -> Self {
         Self {
             registrations: BTreeMap::new(),
             params,
@@ -452,14 +503,19 @@ impl PermissionlessRegistry {
         }
     }
 
-    pub fn params(&self) -> &RegistryParams {
+    pub const fn params(&self) -> &RegistryParams {
         &self.params
     }
 
-    pub fn set_params(&mut self, params: RegistryParams) {
+    pub const fn set_params(&mut self, params: RegistryParams) {
         self.params = params;
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register(
         &mut self,
         account: Address,
@@ -467,6 +523,9 @@ impl PermissionlessRegistry {
         stake: u64,
         current_epoch: u64,
     ) -> Result<(), RegistryError> {
+        if account == Address::zero() {
+            return Err(RegistryError::ZeroAddress);
+        }
         if stake < self.params.min_stake {
             return Err(RegistryError::InsufficientStake {
                 required: self.params.min_stake,
@@ -492,6 +551,11 @@ impl PermissionlessRegistry {
 
     // Convenience wrappers for well-known roles (unified)
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_validator(
         &mut self,
         account: Address,
@@ -506,6 +570,11 @@ impl PermissionlessRegistry {
         )
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_verifier(
         &mut self,
         account: Address,
@@ -520,7 +589,11 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// DeEd master verifier - alias to VERIFIER (RoleId 2)
+    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_master_verifier(
         &mut self,
         account: Address,
@@ -535,6 +608,11 @@ impl PermissionlessRegistry {
         )
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_relayer(
         &mut self,
         account: Address,
@@ -549,6 +627,11 @@ impl PermissionlessRegistry {
         )
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_storage_operator(
         &mut self,
         account: Address,
@@ -563,6 +646,11 @@ impl PermissionlessRegistry {
         )
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_ai_verifier(
         &mut self,
         account: Address,
@@ -578,6 +666,10 @@ impl PermissionlessRegistry {
     }
 
     /// Supply-chain attester (ATTESTER=7) - unified registry
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_attester(
         &mut self,
         account: Address,
@@ -592,7 +684,11 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// AI inference layer operator (RoleId 8) - must be preserved
+    /// AI inference layer operator (`RoleId` 8) - must be preserved
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_ai_operator(
         &mut self,
         account: Address,
@@ -607,7 +703,11 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// SocialFi content validator (RoleId 9)
+    /// `SocialFi` content validator (`RoleId` 9)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_content_validator(
         &mut self,
         account: Address,
@@ -629,11 +729,17 @@ impl PermissionlessRegistry {
         total_stake: u64,
         current_epoch: u64,
     ) {
+        if account == Address::zero() {
+            return;
+        }
         let key = (role, account);
         let unbonding_epochs = self.params.unbonding_epochs;
         match self.registrations.get_mut(&key) {
             Some(reg) => {
-                if matches!(reg.status, MemberStatus::Slashed) {
+                if matches!(
+                    reg.status,
+                    MemberStatus::Slashed | MemberStatus::SlashedUnbonding { .. }
+                ) {
                     // A slashed entry may only shrink. Writing the caller's
                     // uncut total back would undo the slash on the next
                     // Stake or Unstake of the mirrored validator bond.
@@ -673,6 +779,11 @@ impl PermissionlessRegistry {
         }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn add_stake(
         &mut self,
         account: Address,
@@ -693,6 +804,11 @@ impl PermissionlessRegistry {
         Ok(reg.stake)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn begin_unbonding(
         &mut self,
         account: Address,
@@ -703,6 +819,11 @@ impl PermissionlessRegistry {
         self.begin_unbonding_with_delay(account, role, current_epoch, unbonding_epochs)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn begin_unbonding_with_delay(
         &mut self,
         account: Address,
@@ -714,19 +835,27 @@ impl PermissionlessRegistry {
             .registrations
             .get_mut(&(role, account))
             .ok_or(RegistryError::NotRegistered { account, role })?;
-        // A Slashed member may exit. The
-        // alternative - only Active can unbond, only Unbonding can withdraw,
-        // and re-register says AlreadyRegistered - left the remaining bond
-        // locked for good. Unbonding is not an escape from a later slash: the
-        // unbonding queue is cut on any further report.
-        if !matches!(reg.status, MemberStatus::Active | MemberStatus::Slashed) {
-            return Err(RegistryError::NotActive { account, role });
-        }
+        // A Slashed member may exit via SlashedUnbonding, keeping the stake
+        // locked and slashable without restoring active/role authority.
+        let next_status = match reg.status {
+            MemberStatus::Active => MemberStatus::Unbonding {
+                release_epoch: current_epoch.saturating_add(unbonding_epochs),
+            },
+            MemberStatus::Slashed => MemberStatus::SlashedUnbonding {
+                release_epoch: current_epoch.saturating_add(unbonding_epochs),
+            },
+            _ => return Err(RegistryError::NotActive { account, role }),
+        };
         let release_epoch = current_epoch.saturating_add(unbonding_epochs);
-        reg.status = MemberStatus::Unbonding { release_epoch };
+        reg.status = next_status;
         Ok(release_epoch)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn withdraw(
         &mut self,
         account: Address,
@@ -738,7 +867,8 @@ impl PermissionlessRegistry {
             .get(&(role, account))
             .ok_or(RegistryError::NotRegistered { account, role })?;
         match reg.status {
-            MemberStatus::Unbonding { release_epoch } => {
+            MemberStatus::Unbonding { release_epoch }
+            | MemberStatus::SlashedUnbonding { release_epoch } => {
                 if current_epoch < release_epoch {
                     return Err(RegistryError::StillUnbonding {
                         release_epoch,
@@ -773,6 +903,10 @@ impl PermissionlessRegistry {
     /// layer has not marked `ConsensusVerified`. An externally submitted
     /// report passes structural validation, so a path that only checks shape
     /// would cut real stake on an unverified claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn slash(
         &mut self,
         account: Address,
@@ -793,6 +927,10 @@ impl PermissionlessRegistry {
     /// Consensus/storage/relayer bonds. AI inference layer equivocation uses this path because
     /// The approved penalty is the RoleId(8) bond, not an implicit validator
     /// Slash unsupported by consensus evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn slash_role_only(
         &mut self,
         account: Address,
@@ -811,7 +949,10 @@ impl PermissionlessRegistry {
         // indistinguishable from a slash that legitimately cost nothing, so a
         // caller that logs `penalty` or counts successful slashes records a
         // second punishment that never occurred.
-        if matches!(reg.status, MemberStatus::Slashed) {
+        if matches!(
+            reg.status,
+            MemberStatus::Slashed | MemberStatus::SlashedUnbonding { .. }
+        ) {
             return Err(RegistryError::AlreadySlashed { account, role });
         }
 
@@ -854,7 +995,10 @@ impl PermissionlessRegistry {
 
         for role in other_keys {
             if let Some(reg) = self.registrations.get_mut(&(role, account)) {
-                if matches!(reg.status, MemberStatus::Slashed) {
+                if matches!(
+                    reg.status,
+                    MemberStatus::Slashed | MemberStatus::SlashedUnbonding { .. }
+                ) {
                     continue;
                 }
                 let penalty = slash_penalty(reg.stake, slash_ratio_fixed);
@@ -869,9 +1013,28 @@ impl PermissionlessRegistry {
         }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn slash_from_report(
         &mut self,
         report: &SlashingReport,
+    ) -> Result<Option<SlashOutcome>, EvidenceError> {
+        report.is_actionable()?;
+        self.slash_from_report_at_epoch(report, 0)
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn slash_from_report_at_epoch(
+        &mut self,
+        report: &SlashingReport,
+        current_epoch: u64,
     ) -> Result<Option<SlashOutcome>, EvidenceError> {
         report.is_actionable()?;
         // V-4: a downtime/absence claim is never slashable evidence. It is
@@ -925,6 +1088,7 @@ impl PermissionlessRegistry {
                     report: report.clone(),
                     penalty: outcome.penalty,
                     remaining_stake: outcome.remaining_stake,
+                    slashed_epoch: current_epoch,
                 });
                 Ok(Some(outcome))
             }
@@ -1011,9 +1175,14 @@ impl PermissionlessRegistry {
     // test, so the consensus behaviour fell into contradiction.
     pub fn is_active_relayer(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::RELAYER)
-            .is_some_and(Registration::is_slashable)
+            .is_some_and(Registration::has_role_authority)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn ensure_active_relayer(&self, account: &Address) -> Result<(), RegistryError> {
         if self.is_active_relayer(account) {
             Ok(())
@@ -1024,9 +1193,14 @@ impl PermissionlessRegistry {
 
     pub fn is_active_attester(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::ATTESTER)
-            .is_some_and(Registration::is_slashable)
+            .is_some_and(Registration::has_role_authority)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn ensure_active_attester(&self, account: &Address) -> Result<(), RegistryError> {
         if self.is_active_attester(account) {
             Ok(())
@@ -1044,36 +1218,22 @@ impl PermissionlessRegistry {
 
     pub fn is_active_ai_operator(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::AI_OPERATOR)
-            .is_some_and(Registration::is_slashable)
+            .is_some_and(Registration::has_role_authority)
     }
 
     pub fn is_active_content_validator(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
-            .is_some_and(Registration::is_slashable)
+            .is_some_and(Registration::has_role_authority)
     }
 
     pub fn is_active_ai_verifier(&self, account: &Address) -> bool {
-        match self.get(account, crate::registry::role::roles::AI_VERIFIER) {
-            Some(reg) => {
-                matches!(
-                    reg.status,
-                    MemberStatus::Active | MemberStatus::Unbonding { .. }
-                ) && reg.stake > 0
-            }
-            None => false,
-        }
+        self.get(account, crate::registry::role::roles::AI_VERIFIER)
+            .is_some_and(Registration::has_role_authority)
     }
 
     pub fn is_active_prover(&self, account: &Address) -> bool {
-        match self.get(account, crate::registry::role::roles::PROVER) {
-            Some(reg) => {
-                matches!(
-                    reg.status,
-                    MemberStatus::Active | MemberStatus::Unbonding { .. }
-                ) && reg.stake > 0
-            }
-            None => false,
-        }
+        self.get(account, crate::registry::role::roles::PROVER)
+            .is_some_and(Registration::has_role_authority)
     }
 
     pub fn total_stake(&self, role: RoleId) -> u64 {
@@ -1156,6 +1316,10 @@ impl PermissionlessRegistry {
     /// of the chain. One validator also carries at most
     /// `max_delegations_per_validator` positions, which is what bounds the
     /// slice its own stake operations walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn delegate(
         &mut self,
         delegator: Address,
@@ -1221,6 +1385,10 @@ impl PermissionlessRegistry {
     /// destination either grows an existing position or takes a new one, under
     /// the same [`MAX_DELEGATIONS`] ceiling and the same entry-side bounds as
     /// [`Self::delegate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn move_delegation(
         &mut self,
         delegator: Address,
@@ -1285,6 +1453,10 @@ impl PermissionlessRegistry {
     /// The table is sorted by `(validator, delegator)` and addressed by binary
     /// search, so the epoch close - which credits one debt per position it
     /// walked - no longer pays a scan of the whole table for each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn credit_claimable_reward(
         &mut self,
         delegator: Address,
@@ -1332,6 +1504,10 @@ impl PermissionlessRegistry {
     /// to; a pair that appears twice in `credits` is merged as well. All or
     /// nothing: an amount that would overflow leaves the table unchanged, which
     /// is the same choice the single-credit door makes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn credit_claimable_rewards(
         &mut self,
         validator: Address,
@@ -1427,6 +1603,10 @@ impl PermissionlessRegistry {
     /// Take the claimable reward of one `(delegator, validator)` pair. The
     /// entry is removed before the caller credits anything, so a claim can
     /// never pay twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn claim_delegator_rewards(
         &mut self,
         delegator: Address,
@@ -1469,6 +1649,10 @@ impl PermissionlessRegistry {
     /// Move an active position into the canonical unbonding queue. The
     /// validator's consensus stake is adjusted by the account layer only
     /// after this operation succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn begin_delegation_unbonding(
         &mut self,
         delegator: Address,
@@ -1538,6 +1722,11 @@ impl PermissionlessRegistry {
             .fold(0u64, |total, entry| total.saturating_add(entry.amount))
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn withdraw_delegation(
         &mut self,
         delegator: Address,
@@ -1573,11 +1762,11 @@ impl PermissionlessRegistry {
             })
     }
 
-    pub fn delegation_count(&self) -> usize {
+    pub const fn delegation_count(&self) -> usize {
         self.delegations.len()
     }
 
-    pub fn delegation_unbonding_count(&self) -> usize {
+    pub const fn delegation_unbonding_count(&self) -> usize {
         self.delegation_unbonding.len()
     }
 
@@ -1589,12 +1778,12 @@ impl PermissionlessRegistry {
             .collect()
     }
 
-    pub fn validator_commission_count(&self) -> usize {
+    pub const fn validator_commission_count(&self) -> usize {
         self.validator_commissions.len()
     }
 
     #[must_use]
-    pub fn slashing_history_count(&self) -> usize {
+    pub const fn slashing_history_count(&self) -> usize {
         self.slashing_history.len()
     }
 
@@ -1640,6 +1829,11 @@ impl PermissionlessRegistry {
             .map(|rate| rate.effective_epoch)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn set_validator_commission(
         &mut self,
         validator: Address,
@@ -2449,7 +2643,10 @@ mod tests {
         );
         assert_eq!(reg.slash_from_report(&report).unwrap(), None);
         assert!(reg.slashing_history().is_empty());
-        assert_eq!(reg.get(&a, roles::RELAYER).unwrap().stake, MIN_REGISTRATION_STAKE);
+        assert_eq!(
+            reg.get(&a, roles::RELAYER).unwrap().stake,
+            MIN_REGISTRATION_STAKE
+        );
     }
 
     /// A slashed member must answer `true` to no question.
@@ -2492,7 +2689,7 @@ mod tests {
         reg.register_attester(addr(30), 5_000, 0).unwrap();
         // Bond on bond is refused - a second
         // registration of the same role must not stack stake or reset
-        // cooldowns (F04's seam).
+        // cooldowns (bypassing cooldown accounting).
         assert!(
             reg.register_attester(addr(30), 6_000, 0).is_err(),
             "bonding an attester role twice must refuse"
@@ -2732,6 +2929,7 @@ mod tests {
             ),
             penalty: n,
             remaining_stake: 0,
+            slashed_epoch: 0,
         }
     }
 
@@ -2925,5 +3123,42 @@ mod tests {
         reg.set_validator_commission(validator, 110_000, 1).unwrap();
         assert_eq!(reg.validator_commission_ppm(&validator), 110_000);
         assert!(reg.set_validator_commission(validator, 200_001, 2).is_err());
+    }
+
+    #[test]
+    fn slashed_member_enters_slashed_unbonding_and_stays_ineligible() {
+        let mut reg = PermissionlessRegistry::new();
+        let attester = addr(0x55);
+        reg.register(attester, roles::ATTESTER, MIN_REGISTRATION_STAKE, 0)
+            .unwrap();
+        assert!(reg.is_active_attester(&attester));
+
+        let outcome = reg
+            .slash_role_only(
+                attester,
+                roles::ATTESTER,
+                SlashingCondition::DoubleSign,
+                500,
+            )
+            .unwrap();
+        assert!(outcome.remaining_stake > 0);
+        assert!(!reg.is_active_attester(&attester));
+
+        let release = reg.begin_unbonding(attester, roles::ATTESTER, 3).unwrap();
+        assert!(matches!(
+            reg.get(&attester, roles::ATTESTER).unwrap().status,
+            MemberStatus::SlashedUnbonding { release_epoch } if release_epoch == release
+        ));
+        assert!(
+            !reg.is_active_attester(&attester),
+            "a slashed attester must stay ineligible after entering unbonding"
+        );
+        assert!(reg
+            .withdraw(attester, roles::ATTESTER, release - 1)
+            .is_err());
+        assert_eq!(
+            reg.withdraw(attester, roles::ATTESTER, release).unwrap(),
+            outcome.remaining_stake
+        );
     }
 }
