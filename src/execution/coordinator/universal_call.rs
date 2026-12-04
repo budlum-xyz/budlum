@@ -4,8 +4,10 @@
 //! - EVM `0x000000000000000000000000000000000000B001` Solidity ABI `call(...)` and
 //!   `staticCall(...)` plus `UniversalCallExecuted(uint8 ee, bytes target, bool ok)` log.
 //! - WASM `BudlumMsg::UniversalCall` and `BudlumQuery::UniversalView`.
-//! - BudZero syscall `UNIVERSAL_CALL` (`0x40`).
+//! - `BudZero` syscall `UNIVERSAL_CALL` (`0x40`).
 //! - Static-call envelope tagging enforced as read-only by `TxOverlay`.
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use budlum_uel_abi::{EeId, EeLog};
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,139 @@ pub const EVM_UNIVERSAL_PRECOMPILE: [u8; 20] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB0, 0x01,
 ];
 
-/// BudZero `UNIVERSAL_CALL` syscall code (section 8.7.2).
+/// Canonical 20-byte EVM Universal Object Layer (UOL) precompile address (`0x...B002`).
+pub const EVM_UOL_PRECOMPILE: [u8; 20] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB0, 0x02,
+];
+
+/// Decoded ABI selector for `0x...B002` UOL calls (`Section 9.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedUolPrecompileCall {
+    BalanceOf {
+        class_id: [u8; 32],
+        holder: Vec<u8>,
+    },
+    HolderOf {
+        asset_id: [u8; 32],
+    },
+    Transfer {
+        class_id: [u8; 32],
+        asset_id: [u8; 32],
+        to: Vec<u8>,
+        amount: u128,
+    },
+    Offer {
+        class_id: [u8; 32],
+        asset_id: [u8; 32],
+        taker: Vec<u8>,
+        payment: Vec<u8>,
+        amount: u128,
+        expiry: u64,
+    },
+    Accept {
+        offer_id: [u8; 32],
+    },
+}
+
+/// Derive a canonical 4-byte ABI selector for a UOL precompile signature.
+///
+/// Convenience: exposed for external ABI encoders calling `0x...B002`.
+#[must_use]
+pub fn uol_selector(sig: &str) -> [u8; 4] {
+    let digest: [u8; 32] = Keccak256::digest(sig.as_bytes()).into();
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// Decodes `0x...B002` Universal Object Layer precompile calldata (`balanceOf`,
+/// `holderOf`, `transfer`, `offer`, `accept`).
+///
+/// Convenience: exposed for EVM UOL precompile dispatch and inspection callers.
+///
+/// # Errors
+///
+/// Returns an error string if the selector is unknown or ABI words are malformed.
+pub fn decode_uol_precompile_calldata(calldata: &[u8]) -> Result<DecodedUolPrecompileCall, String> {
+    let sel: [u8; 4] = calldata
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| String::from("UOL calldata shorter than 4-byte selector"))?;
+    let args = calldata.get(4..).unwrap_or_default();
+    if sel == uol_selector("balanceOf(bytes32,bytes)") {
+        let w = read_word(args, 0)?;
+        let mut class_id = [0u8; 32];
+        class_id.copy_from_slice(w);
+        let holder = read_dyn_bytes(args, 32)?;
+        return Ok(DecodedUolPrecompileCall::BalanceOf { class_id, holder });
+    }
+    if sel == uol_selector("holderOf(bytes32)") {
+        let w = read_word(args, 0)?;
+        let mut asset_id = [0u8; 32];
+        asset_id.copy_from_slice(w);
+        return Ok(DecodedUolPrecompileCall::HolderOf { asset_id });
+    }
+    if sel == uol_selector("transfer(bytes32,bytes32,bytes,uint128)") {
+        let mut class_id = [0u8; 32];
+        class_id.copy_from_slice(read_word(args, 0)?);
+        let mut asset_id = [0u8; 32];
+        asset_id.copy_from_slice(read_word(args, 32)?);
+        let to = read_dyn_bytes(args, 64)?;
+        let amt_word = read_word(args, 96)?;
+        if amt_word
+            .get(..16)
+            .is_some_and(|hi| hi.iter().any(|b| *b != 0))
+        {
+            return Err(String::from("ABI uint128 overflows 128 bits"));
+        }
+        let lo: [u8; 16] = amt_word
+            .get(16..32)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| String::from("ABI uint128 truncated"))?;
+        let amount = u128::from_be_bytes(lo);
+        return Ok(DecodedUolPrecompileCall::Transfer {
+            class_id,
+            asset_id,
+            to,
+            amount,
+        });
+    }
+    if sel == uol_selector("offer(bytes32,bytes32,bytes,bytes,uint128,uint64)") {
+        let mut class_id = [0u8; 32];
+        class_id.copy_from_slice(read_word(args, 0)?);
+        let mut asset_id = [0u8; 32];
+        asset_id.copy_from_slice(read_word(args, 32)?);
+        let taker = read_dyn_bytes(args, 64)?;
+        let payment = read_dyn_bytes(args, 96)?;
+        let amt_word = read_word(args, 128)?;
+        if amt_word
+            .get(..16)
+            .is_some_and(|hi| hi.iter().any(|b| *b != 0))
+        {
+            return Err(String::from("ABI uint128 overflows 128 bits"));
+        }
+        let lo: [u8; 16] = amt_word
+            .get(16..32)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| String::from("ABI uint128 truncated"))?;
+        let amount = u128::from_be_bytes(lo);
+        let expiry = read_u64_word(args, 160)?;
+        return Ok(DecodedUolPrecompileCall::Offer {
+            class_id,
+            asset_id,
+            taker,
+            payment,
+            amount,
+            expiry,
+        });
+    }
+    if sel == uol_selector("accept(bytes32)") {
+        let mut offer_id = [0u8; 32];
+        offer_id.copy_from_slice(read_word(args, 0)?);
+        return Ok(DecodedUolPrecompileCall::Accept { offer_id });
+    }
+    Err(String::from("unknown 0x...B002 UOL precompile selector"))
+}
+
+/// `BudZero` `UNIVERSAL_CALL` syscall code (section 8.7.2).
 pub const BUDZERO_SYSCALL_UNIVERSAL_CALL: u8 = 0x40;
 
 /// Envelope prefix marking a read-only (`static = true`) Universal Call over `HostApi`.
@@ -85,7 +219,7 @@ fn pad_to_32(len: usize) -> usize {
     if rem == 0 {
         len
     } else {
-        len + (32 - rem)
+        len.saturating_add(32 - rem)
     }
 }
 
@@ -104,12 +238,15 @@ fn write_dyn_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
     let pad = pad_to_32(bytes.len()).saturating_sub(bytes.len());
     if pad > 0 {
-        out.resize(out.len() + pad, 0);
+        out.resize(out.len().saturating_add(pad), 0);
     }
 }
 
 fn read_word(buf: &[u8], offset: usize) -> Result<&[u8], String> {
-    buf.get(offset..offset + 32)
+    let end = offset
+        .checked_add(32)
+        .ok_or_else(|| String::from("ABI calldata word offset overflow"))?;
+    buf.get(offset..end)
         .ok_or_else(|| String::from("ABI calldata truncated reading 32-byte word"))
 }
 
@@ -205,6 +342,10 @@ pub fn encode_precompile_static_call(
 }
 
 /// Decodes calldata sent to `0x...B001`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn decode_precompile_calldata(calldata: &[u8]) -> Result<DecodedPrecompileCall, String> {
     let sel = calldata
         .get(..4)
@@ -212,8 +353,7 @@ pub fn decode_precompile_calldata(calldata: &[u8]) -> Result<DecodedPrecompileCa
     let args = calldata.get(4..).unwrap_or(&[]);
     if sel == evm_universal_call_selector() {
         let ee_u64 = read_u64_word(args, 0)?;
-        let ee_u8 =
-            u8::try_from(ee_u64).map_err(|_| String::from("target_ee exceeds uint8"))?;
+        let ee_u8 = u8::try_from(ee_u64).map_err(|_| String::from("target_ee exceeds uint8"))?;
         let target = read_dyn_bytes(args, 32)?;
         let input = read_dyn_bytes(args, 64)?;
         if has_reserved_static_prefix(&input) {
@@ -233,10 +373,14 @@ pub fn decode_precompile_calldata(calldata: &[u8]) -> Result<DecodedPrecompileCa
         })
     } else if sel == evm_universal_static_call_selector() {
         let ee_u64 = read_u64_word(args, 0)?;
-        let ee_u8 =
-            u8::try_from(ee_u64).map_err(|_| String::from("target_ee exceeds uint8"))?;
+        let ee_u8 = u8::try_from(ee_u64).map_err(|_| String::from("target_ee exceeds uint8"))?;
         let target = read_dyn_bytes(args, 32)?;
         let input = read_dyn_bytes(args, 64)?;
+        if has_reserved_static_prefix(&input) {
+            return Err(String::from(
+                "staticCall input cannot carry reserved static-call envelope prefix",
+            ));
+        }
         let gas_bgu = read_u64_word(args, 96)?;
         Ok(DecodedPrecompileCall {
             target_ee: EeId(ee_u8),
@@ -264,10 +408,18 @@ pub fn encode_precompile_return(ok: bool, ret: &[u8]) -> Vec<u8> {
 /// Decodes `(bool ok, bytes ret)` returned by `0x...B001`.
 ///
 /// exposed for: Solidity `BudlumUniversal` return-data SDK callers.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn decode_precompile_return(raw: &[u8]) -> Result<(bool, Vec<u8>), String> {
-    let ok_u64 = read_u64_word(raw, 0)?;
+    let ok = match read_u64_word(raw, 0)? {
+        0 => false,
+        1 => true,
+        _ => return Err(String::from("ABI boolean return word must be 0 or 1")),
+    };
     let ret = read_dyn_bytes(raw, 32)?;
-    Ok((ok_u64 != 0, ret))
+    Ok((ok, ret))
 }
 
 /// Builds the canonical `UniversalCallExecuted(uint8 ee, bytes target, bool ok)` EVM log
@@ -280,13 +432,16 @@ pub fn encode_evm_universal_call_log(target_ee: EeId, target: &[u8], ok: bool) -
     write_u64_word(u64::from(ok), &mut data);
     write_dyn_bytes(target, &mut data);
     EeLog {
-        address: EVM_UNIVERSAL_PRECOMPILE.to_vec(),
-        topics: vec![universal_call_executed_topic0()],
+        emitter: budlum_uel_abi::EeIdentity {
+            ee: EeId::EVM,
+            id: EVM_UNIVERSAL_PRECOMPILE.to_vec(),
+        },
+        topics: vec![universal_call_executed_topic0().to_vec()],
         data,
     }
 }
 
-/// Custom CosmWasm `CosmosMsg::Custom(BudlumMsg)` message (section 8.7.2 WASM row).
+/// Custom `CosmWasm` `CosmosMsg::Custom(BudlumMsg)` message (section 8.7.2 WASM row).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumMsg {
@@ -299,7 +454,7 @@ pub enum BudlumMsg {
     },
 }
 
-/// Custom CosmWasm `QueryRequest::Custom(BudlumQuery)` read-only request (section 8.7.2).
+/// Custom `CosmWasm` `QueryRequest::Custom(BudlumQuery)` read-only request (section 8.7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumQuery {
@@ -309,4 +464,51 @@ pub enum BudlumQuery {
         input_hex: String,
         gas_limit_bgu: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_decoders_reject_max_dynamic_offset_without_overflow_panic() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&evm_universal_call_selector());
+        write_u64_word(u64::from(EeId::WASM.0), &mut raw);
+        write_u64_word(u64::MAX - 10, &mut raw);
+        write_u64_word(160, &mut raw);
+        write_u128_word(0, &mut raw);
+        write_u64_word(10_000, &mut raw);
+        assert!(decode_precompile_calldata(&raw).is_err());
+
+        let mut uol_raw = Vec::new();
+        uol_raw.extend_from_slice(&uol_selector("balanceOf(bytes32,bytes)"));
+        uol_raw.extend_from_slice(&[0x11; 32]);
+        write_u64_word(u64::MAX - 5, &mut uol_raw);
+        assert!(decode_uol_precompile_calldata(&uol_raw).is_err());
+    }
+
+    #[test]
+    fn static_call_rejects_reserved_prefix_and_return_requires_canonical_bool() {
+        let smuggled = wrap_static_universal_input(b"inner-payload");
+        let calldata = encode_precompile_static_call(EeId::WASM, b"contract", &smuggled, 50_000);
+        assert!(
+            decode_precompile_calldata(&calldata).is_err(),
+            "staticCall must reject caller-supplied reserved static envelope prefix"
+        );
+
+        let mut bad_bool = Vec::new();
+        write_u64_word(2, &mut bad_bool);
+        write_u64_word(64, &mut bad_bool);
+        write_dyn_bytes(b"ok", &mut bad_bool);
+        assert!(
+            decode_precompile_return(&bad_bool).is_err(),
+            "non-canonical ABI boolean 2 must be refused"
+        );
+        let ok_ret = encode_precompile_return(true, b"ok");
+        assert_eq!(
+            decode_precompile_return(&ok_ret).unwrap(),
+            (true, b"ok".to_vec())
+        );
+    }
 }

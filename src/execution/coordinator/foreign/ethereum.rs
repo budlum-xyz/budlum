@@ -5,6 +5,8 @@
 //! - EIP-155 chain ID `45261` strictly required across types `0`, `1`, `2`, `4`.
 //! - Type `3` (EIP-4844 blob transactions) explicitly refused (section 8.15).
 //! - Low-`s` (EIP-2) secp256k1 sender recovery (`crypto::secp256k1_recover`).
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::cross_domain::evm::rlp::{self, Item};
 use crate::crypto::secp256k1_recover::recover_address;
@@ -100,8 +102,8 @@ impl std::fmt::Display for EthereumEnvelopeError {
 }
 
 fn decode_u128_be(item: &Item) -> Result<u128, EthereumEnvelopeError> {
-    let bytes = rlp::as_bytes(item)
-        .map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
+    let bytes =
+        rlp::as_bytes(item).map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
     if bytes.len() > 16 {
         return Err(EthereumEnvelopeError::MalformedRlp(String::from(
             "integer exceeds 128 bits",
@@ -131,8 +133,8 @@ pub(crate) fn encode_u128_item(val: u128) -> Item {
 }
 
 fn decode_scalar32(item: &Item) -> Result<[u8; 32], EthereumEnvelopeError> {
-    let bytes = rlp::as_bytes(item)
-        .map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
+    let bytes =
+        rlp::as_bytes(item).map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
     if bytes.len() > 32 {
         return Err(EthereumEnvelopeError::MalformedRlp(String::from(
             "signature scalar exceeds 32 bytes",
@@ -152,8 +154,8 @@ fn decode_scalar32(item: &Item) -> Result<[u8; 32], EthereumEnvelopeError> {
 }
 
 fn decode_to(item: &Item) -> Result<Option<[u8; 20]>, EthereumEnvelopeError> {
-    let bytes = rlp::as_bytes(item)
-        .map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
+    let bytes =
+        rlp::as_bytes(item).map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -176,15 +178,14 @@ fn decode_access_list(item: &Item) -> Result<Vec<EvmAccessListEntry>, EthereumEn
                 "access_list item must be a 2-element list",
             )));
         };
-        let (Some(addr_it), Some(keys_it), None) =
-            (fields.first(), fields.get(1), fields.get(2))
+        let (Some(addr_it), Some(keys_it), None) = (fields.first(), fields.get(1), fields.get(2))
         else {
             return Err(EthereumEnvelopeError::MalformedRlp(String::from(
                 "access_list item arity mismatch",
             )));
         };
-        let addr_bytes =
-            rlp::as_bytes(addr_it).map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
+        let addr_bytes = rlp::as_bytes(addr_it)
+            .map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?;
         let address: [u8; 20] = addr_bytes.try_into().map_err(|_| {
             EthereumEnvelopeError::MalformedRlp(String::from("access_list address is not 20 bytes"))
         })?;
@@ -328,11 +329,19 @@ fn recover_from_sig_parts(
         .map_err(|e| EthereumEnvelopeError::InvalidSignature(e.to_string()))
 }
 
+/// Maximum raw Ethereum RLP transaction byte length (`256 KiB`, geth/EIP-2718 ceiling).
+pub const MAX_ETHEREUM_TRANSACTION_BYTES: usize = 256 * 1024;
+
 /// Decodes a raw Ethereum signed transaction and recovers its sender on `expected_chain_id`.
 pub fn decode_ethereum_tx(
     raw: &[u8],
     expected_chain_id: u64,
 ) -> Result<DecodedEthereumTx, EthereumEnvelopeError> {
+    if raw.len() > MAX_ETHEREUM_TRANSACTION_BYTES {
+        return Err(EthereumEnvelopeError::MalformedRlp(String::from(
+            "Ethereum raw transaction exceeds 256 KiB limit",
+        )));
+    }
     let Some(&first) = raw.first() else {
         return Err(EthereumEnvelopeError::Empty);
     };
@@ -394,7 +403,7 @@ fn decode_legacy_eip155(
     let s = decode_scalar32(fields.get(8).ok_or(EthereumEnvelopeError::Empty)?)?;
 
     let mut unsigned_fields: Vec<Item> = fields.iter().take(6).cloned().collect();
-    unsigned_fields.push(Item::String(rlp::encode_uint(chain_id)));
+    unsigned_fields.push(Item::String(rlp::encode_uint_bytes(chain_id)));
     unsigned_fields.push(Item::String(Vec::new()));
     unsigned_fields.push(Item::String(Vec::new()));
     let sig_preimage = rlp::encode(&Item::List(unsigned_fields));
@@ -600,8 +609,7 @@ fn decode_eip7702(
         .map_err(|e| EthereumEnvelopeError::MalformedRlp(e.to_string()))?
         .to_vec();
     let access_list = decode_access_list(fields.get(8).ok_or(EthereumEnvelopeError::Empty)?)?;
-    let authorization_list =
-        decode_auth_list(fields.get(9).ok_or(EthereumEnvelopeError::Empty)?)?;
+    let authorization_list = decode_auth_list(fields.get(9).ok_or(EthereumEnvelopeError::Empty)?)?;
     if authorization_list.is_empty() {
         return Err(EthereumEnvelopeError::Type4EmptyAuthorizationList);
     }
@@ -641,14 +649,12 @@ pub fn sign_eip1559_tx(
     secret_key: &[u8; 32],
     chain_id: u64,
     nonce: u64,
-    max_priority_fee_per_gas_wei: u128,
-    max_fee_per_gas_wei: u128,
-    gas_limit: u64,
+    fees: (u128, u128, u64),
     to: Option<[u8; 20]>,
     value_wei: u128,
-    data: &[u8],
-    access_list: &[EvmAccessListEntry],
+    (data, access_list): (&[u8], &[EvmAccessListEntry]),
 ) -> Result<Vec<u8>, String> {
+    let (max_priority_fee_per_gas_wei, max_fee_per_gas_wei, gas_limit) = fees;
     use k256::ecdsa::SigningKey;
 
     let signing_key =
@@ -658,11 +664,11 @@ pub fn sign_eip1559_tx(
         None => Item::String(Vec::new()),
     };
     let mut fields = vec![
-        Item::String(rlp::encode_uint(chain_id)),
-        Item::String(rlp::encode_uint(nonce)),
+        encode_u128_item(u128::from(chain_id)),
+        encode_u128_item(u128::from(nonce)),
         encode_u128_item(max_priority_fee_per_gas_wei),
         encode_u128_item(max_fee_per_gas_wei),
-        Item::String(rlp::encode_uint(gas_limit)),
+        encode_u128_item(u128::from(gas_limit)),
         to_item,
         encode_u128_item(value_wei),
         Item::String(data.to_vec()),
@@ -671,15 +677,13 @@ pub fn sign_eip1559_tx(
     let mut preimage = vec![0x02];
     preimage.extend_from_slice(&rlp::encode(&Item::List(fields.clone())));
     let digest: [u8; 32] = Keccak256::digest(&preimage).into();
-    let (sig, rec_id) = signing_key
-        .sign_prehash_recoverable(&digest)
-        .map_err(|e| format!("secp256k1 sign failed: {e}"))?;
+    let (sig, rec_id) = signing_key.sign_prehash_recoverable(&digest);
     let sig_bytes = sig.to_bytes();
     let r_slice = sig_bytes.get(..32).unwrap_or(&[]);
     let s_slice = sig_bytes.get(32..64).unwrap_or(&[]);
     let r_skip = r_slice.iter().take_while(|b| **b == 0).count();
     let s_skip = s_slice.iter().take_while(|b| **b == 0).count();
-    fields.push(Item::String(rlp::encode_uint(u64::from(rec_id.to_byte()))));
+    fields.push(encode_u128_item(u128::from(rec_id.to_byte())));
     fields.push(Item::String(r_slice.get(r_skip..).unwrap_or(&[]).to_vec()));
     fields.push(Item::String(s_slice.get(s_skip..).unwrap_or(&[]).to_vec()));
     let mut raw = vec![0x02];
@@ -693,7 +697,7 @@ pub fn evm_address_from_secret_key(secret_key: &[u8; 32]) -> Result<[u8; 20], St
 
     let signing_key =
         SigningKey::from_bytes(secret_key.into()).map_err(|e| format!("bad secp256k1 key: {e}"))?;
-    let uncompressed = signing_key.verifying_key().to_encoded_point(false);
+    let uncompressed = signing_key.verifying_key().to_sec1_point(false);
     let pub_bytes = uncompressed.as_bytes();
     let xy = pub_bytes
         .get(1..)
@@ -701,4 +705,31 @@ pub fn evm_address_from_secret_key(secret_key: &[u8; 32]) -> Result<[u8; 20], St
     let digest: [u8; 32] = Keccak256::digest(xy).into();
     let [_, _, _, _, _, _, _, _, _, _, _, _, addr @ ..] = digest;
     Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budlum_evm_eip1559_accepts_testnet_chain_id_45261() {
+        let sk = [0x33u8; 32];
+        let expected_sender = evm_address_from_secret_key(&sk).unwrap();
+        let raw = sign_eip1559_tx(
+            &sk,
+            BUDLUM_EVM_CHAIN_ID,
+            7,
+            (1_000, 2_000, 50_000),
+            Some([0x44; 20]),
+            12_345,
+            (b"hello", &[]),
+        )
+        .unwrap();
+        let decoded = decode_ethereum_tx(&raw, 45_261).unwrap();
+        assert_eq!(decoded.chain_id, 45_261);
+        assert_eq!(decoded.sender, expected_sender);
+        assert_eq!(decoded.nonce, 7);
+        assert_eq!(decoded.value_wei, 12_345);
+        assert!(decode_ethereum_tx(&raw, 1).is_err());
+    }
 }

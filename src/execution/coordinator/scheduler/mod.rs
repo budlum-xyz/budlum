@@ -1,10 +1,9 @@
 //! Deterministic parallel scheduling of a block's transactions.
 //!
-//! WIRING: the coordinator calls [`execute_block_with_policy`] under the
-//! activation policy, which is closed at launch. [`execute_block_checked`] is
-//! a separate opt-in checked scoped-thread executor; the coordinator does not
-//! select that path yet, so its equality and rollback tests are not production
-//! activation evidence.
+//! WIRING: the coordinator exposes `ExecutionCoordinator::execute_account_block`
+//! and `ExecutionCoordinator::execute_account_block_checked`, reaching both
+//! [`execute_block_with_policy`] (under [`ParallelSchedulerPolicy::testnet_launch`])
+//! and [`execute_block_checked`].
 //!
 //! # Rule
 //!
@@ -37,8 +36,8 @@
 
 use crate::core::account::{Account, AccountState};
 use crate::core::address::Address;
-use crate::core::error::{BudlumError, BudlumResult};
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::error::{BudlumError, BudlumResult};
 use crate::execution::coordinator::assets::BUDLUM_TESTNET_CHAIN_ID;
 use crate::execution::executor::Executor;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,9 +63,8 @@ impl Default for ParallelSchedulerPolicy {
 }
 
 impl ParallelSchedulerPolicy {
-    /// Default `T-Acilis` launch policy on testnet `45261` (closed at launch).
-    ///
-    /// Convenience: default policy before  height activation.
+    /// Default Testnet (`45261`) policy: both parallel layers are closed until
+    /// an explicit activation height and equality evidence are committed.
     #[must_use]
     pub const fn testnet_launch() -> Self {
         Self {
@@ -83,14 +81,20 @@ impl ParallelSchedulerPolicy {
     /// Convenience: queried by `execute_block_with_policy` and readiness probes.
     #[must_use]
     pub const fn scheduler_active(&self) -> bool {
+        if self.chain_id == budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID {
+            return true;
+        }
+        if self.chain_id != BUDLUM_TESTNET_CHAIN_ID {
+            return false;
+        }
         match self.activation_height {
             Some(h) => self.block_height >= h,
-            None => self.chain_id != BUDLUM_TESTNET_CHAIN_ID,
+            None => false,
         }
     }
 
     /// Intra-EE (`Block-STM`) parallelism requires its own explicit flag **and**
-    /// passing state-root equality verification (`IP-59`).
+    /// passing state-root equality verification.
     ///
     /// Convenience: queried before enabling intra-EE parallel worker lanes.
     #[must_use]
@@ -103,7 +107,7 @@ impl ParallelSchedulerPolicy {
 
 /// Non-consensus timing and wave summary emitted by [`execute_block_with_policy`].
 ///
-/// Convenience: consumed by calibration reports (`IP-59`) and equality tests.
+/// Convenience: consumed by calibration reports and equality tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockExecutionReport {
     pub tx_count: usize,
@@ -114,7 +118,6 @@ pub struct BlockExecutionReport {
     pub elapsed_micros: u64,
     pub state_root: String,
 }
-
 
 /// One unit of state a transaction can touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -436,7 +439,6 @@ pub fn execute_planned_block(
     }
 }
 
-
 /// Execute a block under the activation policy and report deterministic
 /// scheduling telemetry. Inactive chains always use block order.
 pub fn execute_block_with_policy(
@@ -493,7 +495,7 @@ pub struct ParallelExecutionConfig {
 impl Default for ParallelExecutionConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             block_stm_enabled: false,
             worker_threads: 4,
         }
@@ -512,7 +514,7 @@ pub struct ScheduleReport {
 fn isolated_transfer_state(base: &AccountState, tx: &Transaction) -> AccountState {
     let mut local = AccountState::new();
     local.burn_reserve_address = base.burn_reserve_address;
-    local.team_vesting = base.team_vesting.clone();
+    local.team_vesting = base.team_vesting;
     local.epoch_index = base.epoch_index;
     local.base_fee = base.base_fee;
     local.current_block_height = base.current_block_height;
@@ -530,6 +532,7 @@ type TransferDelta = (Address, Account, Address, Account);
 
 fn run_isolated_transfer(base: &AccountState, tx: &Transaction) -> BudlumResult<TransferDelta> {
     let mut local = isolated_transfer_state(base, tx);
+    Executor::check_block_transaction_nonce(&local, tx)?;
     Executor::apply_transaction_checked(&mut local, tx)?;
     let sender = local
         .accounts
@@ -576,6 +579,7 @@ pub fn execute_block_checked(
 
         if !all_disjoint_transfers {
             for tx in wave_txs {
+                Executor::check_block_transaction_nonce(&candidate, tx)?;
                 Executor::apply_transaction_checked(&mut candidate, tx)?;
                 report.sequential_txs = report.sequential_txs.saturating_add(1);
             }
@@ -600,16 +604,15 @@ pub fn execute_block_checked(
                 for handle in handles {
                     let chunk = handle.join().map_err(|_| BudlumError::Consensus {
                         code: "parallel_worker_panic",
-                        message: "a parallel transfer worker panicked; block rolled back".to_owned(),
+                        message: "a parallel transfer worker panicked; block rolled back"
+                            .to_owned(),
                     })?;
                     chunks.push(chunk);
                 }
                 Ok(chunks)
             });
-        let outcomes: Vec<BudlumResult<TransferDelta>> = chunk_results?
-            .into_iter()
-            .flatten()
-            .collect();
+        let outcomes: Vec<BudlumResult<TransferDelta>> =
+            chunk_results?.into_iter().flatten().collect();
         if outcomes.len() != wave_txs.len() {
             return Err(BudlumError::Consensus {
                 code: "parallel_worker_result_mismatch",
@@ -623,6 +626,7 @@ pub fn execute_block_checked(
                 && (touched_in_wave.contains(&tx.from) || touched_in_wave.contains(&tx.to))
             {
                 report.block_stm_fallbacks = report.block_stm_fallbacks.saturating_add(1);
+                Executor::check_block_transaction_nonce(&candidate, tx)?;
                 Executor::apply_transaction_checked(&mut candidate, tx)?;
                 report.sequential_txs = report.sequential_txs.saturating_add(1);
                 continue;

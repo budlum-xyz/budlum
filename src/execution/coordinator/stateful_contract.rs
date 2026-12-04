@@ -1,6 +1,6 @@
 //! Stateful contract deployment and execution for `TransactionType::ContractCall`.
 //!
-//! Legacy `ContractCall` executed raw BudZKVM bytecode statelessly and generated
+//! Legacy `ContractCall` executed raw `BudZKVM` bytecode statelessly and generated
 //! a full STARK proof inside every validator. When a
 //! `ContractCall` payload begins with [`STATEFUL_CONTRACT_MAGIC`]
 //! (`BDLM_UEL_STATEFUL_V1`), the coordinator decodes a [`StatefulContractEnvelope`]:
@@ -10,25 +10,25 @@
 //!   `ee/budzero/program`, initializes declared slots under `ee/budzero/storage`,
 //!   and registers the sender's alias in `uel/alias`.
 //! * `Call`: loads the deployed program from `ee/budzero/program` through
-//!   [`OverlayCore`] + [`BlockReadCache`], populates initial storage slots from
-//!   `ee/budzero/storage`, runs BudZero VM in execution-only mode, writes all
+//!   `OverlayCore` + [`BlockReadCache`], populates initial storage slots from
+//!   `ee/budzero/storage`, runs `BudZero` VM in execution-only mode, writes all
 //!   `vm.state_writes` back into `ee/budzero/storage`, and commits atomically
 //!   into [`AccountState`].
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use bud_isa::Instruction;
 use bud_vm::Vm;
-use budlum_uel_abi::{EeId, HostApi, HostRead, Namespace};
+use budlum_uel_abi::EeId;
 
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::core::transaction::Transaction;
-use crate::execution::coordinator::accounts::derive_contract_account;
-use crate::execution::coordinator::commitment::{NS_BUDZERO_PROGRAM, NS_BUDZERO_STORAGE};
+use crate::execution::coordinator::alias::derive_contract_account;
 use crate::execution::coordinator::deploy_policy::DeployPolicy;
-use crate::execution::coordinator::overlay::{
-    BlockReadCache, ExecutionOverlay, NoopDispatcher, OverlayCore,
-};
+use crate::execution::coordinator::overlay::{BlockReadCache, TxOverlay};
+use crate::execution::coordinator::state::{NS_BUDZERO_PROGRAM, NS_BUDZERO_STORAGE};
 use crate::execution::zkvm::DEFAULT_CONTRACT_GAS_LIMIT;
 
 /// Domain-separated prefix identifying a stateful UEL `ContractCall` payload.
@@ -36,6 +36,11 @@ pub const STATEFUL_CONTRACT_MAGIC: &[u8; 20] = b"BDLM_UEL_STATEFUL_V1";
 
 const STATEFUL_VM_MEMORY_BYTES: usize = 8192;
 const MAX_DECLARED_SLOTS: usize = 256;
+
+fn new_stateful_vm(gas_limit: u64) -> Vm {
+    Vm::with_mainnet_mode(STATEFUL_VM_MEMORY_BYTES, gas_limit, true)
+        .with_step_limit(bud_vm::MAX_CONTRACT_TRACE_STEPS)
+}
 
 /// Decoded stateful contract operation carried inside `Transaction::data`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,20 +198,7 @@ fn read_u64(cur: &mut &[u8]) -> Result<u64, String> {
 }
 
 fn decode_checked_budzero(code: &[u8]) -> Result<Vec<u64>, String> {
-    if code.is_empty() || !code.len().is_multiple_of(8) {
-        return Err("BudZero bytecode must be non-empty and 8-byte aligned".into());
-    }
-    let mut words = Vec::with_capacity(code.len() / 8);
-    for chunk in code.chunks_exact(8) {
-        let arr: [u8; 8] = chunk
-            .try_into()
-            .map_err(|_| "bad instruction word".to_string())?;
-        let raw = u64::from_le_bytes(arr);
-        Instruction::decode_for_mainnet(raw, bud_isa::MainnetActivation::default())
-            .map_err(|e| e.to_string())?;
-        words.push(raw);
-    }
-    Ok(words)
+    crate::execution::budzero_ee::decode_budzero_for_testnet(code)
 }
 
 /// Deterministic contract address derived from `(deployer, nonce, code)`.
@@ -218,13 +210,8 @@ pub fn derive_budzero_contract_address(
     code: &[u8],
 ) -> Result<Address, String> {
     let nonce_bytes = nonce.to_le_bytes();
-    let seed = hash_fields_bytes(&[
-        b"BDLM_UEL_STATEFUL_V1",
-        &deployer.0,
-        &nonce_bytes,
-        code,
-    ]);
-    derive_contract_account(EeId::BUDZERO, &seed).map_err(|e| e.to_string())
+    let seed = hash_fields_bytes(&[b"BDLM_UEL_STATEFUL_V1", &deployer.0, &nonce_bytes, code]);
+    Ok(derive_contract_account(EeId::BUDZERO, &seed))
 }
 
 fn storage_slot_key(contract: &Address, slot: u64) -> [u8; 40] {
@@ -253,38 +240,37 @@ pub fn execute_stateful_contract_tx(
         StatefulContractEnvelope::Deploy { code, init_slots } => {
             policy
                 .check_deploy_allowed(EeId::BUDZERO)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.message)?;
             let _ = decode_checked_budzero(&code)?;
             let contract_addr = derive_budzero_contract_address(&tx.from, tx.nonce, &code)?;
             if state
-                .uel_state
-                .read(NS_BUDZERO_PROGRAM, &contract_addr.0)
+                .execution_state
+                .read(NS_BUDZERO_PROGRAM, &contract_addr.0)?
                 .is_some()
             {
                 return Err("contract address already occupied".into());
             }
 
-            let mut cache = BlockReadCache::new();
-            let mut disp = NoopDispatcher;
-            let mut core =
-                OverlayCore::new(state, &mut cache, EeId::BUDZERO, DEFAULT_CONTRACT_GAS_LIMIT);
-            {
-                let mut host = ExecutionOverlay::new(&mut core, &mut disp);
-                let prog_ns = Namespace::new(NS_BUDZERO_PROGRAM).map_err(|e| e.to_string())?;
-                let store_ns = Namespace::new(NS_BUDZERO_STORAGE).map_err(|e| e.to_string())?;
-                host.write(&prog_ns, &contract_addr.0, Some(&code))
-                    .map_err(|e| e.to_string())?;
-                for (slot, val) in init_slots {
-                    let key = storage_slot_key(&contract_addr, slot);
-                    host.write(&store_ns, &key, Some(&val.to_le_bytes()))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            core.commit_root(state)?;
-            state
-                .uel_state
-                .ensure_alias_registered(&tx.from, EeId::BUDZERO)
+            let cache = BlockReadCache::new();
+            let mut overlay = TxOverlay::new(state, EeId::BUDZERO, DEFAULT_CONTRACT_GAS_LIMIT);
+            overlay
+                .write(NS_BUDZERO_PROGRAM, &contract_addr.0, Some(&code))
                 .map_err(|e| e.to_string())?;
+            for (slot, val) in init_slots {
+                if slot >= bud_vm::GOLDILOCKS_P || val >= bud_vm::GOLDILOCKS_P {
+                    return Err(format!(
+                        "init slot ({slot}, {val}) is out of canonical field range"
+                    ));
+                }
+                let key = storage_slot_key(&contract_addr, slot);
+                overlay
+                    .write(NS_BUDZERO_STORAGE, &key, Some(&val.to_le_bytes()))
+                    .map_err(|e| e.to_string())?;
+            }
+            overlay.commit_root(&mut state.execution_state, &cache)?;
+            state
+                .execution_state
+                .ensure_alias_registered(&tx.from, EeId::BUDZERO)?;
             Ok(Some(contract_addr))
         }
         StatefulContractEnvelope::Call {
@@ -294,33 +280,89 @@ pub fn execute_stateful_contract_tx(
             gas_limit,
         } => {
             let capped_limit = gas_limit.clamp(1, DEFAULT_CONTRACT_GAS_LIMIT);
-            let mut cache = BlockReadCache::new();
-            let mut disp = NoopDispatcher;
-            let prog_ns = Namespace::new(NS_BUDZERO_PROGRAM).map_err(|e| e.to_string())?;
-            let store_ns = Namespace::new(NS_BUDZERO_STORAGE).map_err(|e| e.to_string())?;
-
-            let mut core = OverlayCore::new(state, &mut cache, EeId::BUDZERO, capped_limit);
-            let code_bytes = HostRead::read(&core, &prog_ns, &contract.0)
+            let cache = BlockReadCache::new();
+            let mut overlay = TxOverlay::new(state, EeId::BUDZERO, capped_limit);
+            let code_bytes = overlay
+                .read(
+                    &state.execution_state,
+                    &cache,
+                    NS_BUDZERO_PROGRAM,
+                    &contract.0,
+                )
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "deployed BudZero contract not found".to_string())?;
             let program = decode_checked_budzero(&code_bytes)?;
 
-            let mut vm = Vm::with_mainnet_mode(STATEFUL_VM_MEMORY_BYTES, capped_limit, true);
+            let mut vm = new_stateful_vm(capped_limit);
             vm.context.set_sender_bytes(&tx.from.0);
             vm.context.nonce = tx.nonce;
             vm.context.block_height = state.current_block_height;
 
-            for slot in declared_slots {
-                let key = storage_slot_key(&contract, slot);
-                if let Some(raw) =
-                    HostRead::read(&core, &store_ns, &key).map_err(|e| e.to_string())?
-                {
-                    if let Ok(arr) = raw.as_slice().try_into() {
-                        vm.storage.insert(slot, u64::from_le_bytes(arr));
+            for raw in &program {
+                let inst =
+                    Instruction::decode_for_mainnet(*raw, bud_isa::MainnetActivation::default())
+                        .map_err(|e| format!("invalid BudZero instruction: {e:?}"))?;
+                if matches!(
+                    inst.opcode,
+                    bud_isa::Opcode::SRead | bud_isa::Opcode::SWrite
+                ) {
+                    if inst.imm == -1 {
+                        return Err("dynamic BudZero storage slot operand".to_string());
+                    }
+                    let slot = bud_vm::constant_storage_slot(inst.imm);
+                    let covered = if inst.opcode == bud_isa::Opcode::SWrite {
+                        declared_slots.contains(&slot)
+                    } else {
+                        declared_slots.contains(&slot)
+                            || call_inputs.iter().any(|(s, _)| *s == slot)
+                    };
+                    if !covered {
+                        return Err(format!("BudZero storage slot {slot} not declared"));
                     }
                 }
             }
+
+            for &slot in &declared_slots {
+                if slot >= bud_vm::GOLDILOCKS_P {
+                    return Err(format!(
+                        "declared storage slot {slot} is out of canonical field range"
+                    ));
+                }
+                let key = storage_slot_key(&contract, slot);
+                if let Some(raw) = overlay
+                    .read(&state.execution_state, &cache, NS_BUDZERO_STORAGE, &key)
+                    .map_err(|e| e.to_string())?
+                {
+                    let arr: [u8; 8] = raw
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| format!("corrupt committed storage word for slot {slot}"))?;
+                    let val = u64::from_le_bytes(arr);
+                    if val >= bud_vm::GOLDILOCKS_P {
+                        return Err(format!(
+                            "committed storage value for slot {slot} is out of canonical field range"
+                        ));
+                    }
+                    vm.storage.insert(slot, val);
+                }
+            }
             for (slot, val) in call_inputs {
+                if slot >= bud_vm::GOLDILOCKS_P || val >= bud_vm::GOLDILOCKS_P {
+                    return Err(format!(
+                        "call input ({slot}, {val}) is out of canonical field range"
+                    ));
+                }
+                let key = storage_slot_key(&contract, slot);
+                let collides_committed = declared_slots.contains(&slot)
+                    || overlay
+                        .read(&state.execution_state, &cache, NS_BUDZERO_STORAGE, &key)
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                if collides_committed {
+                    return Err(format!(
+                        "call input slot {slot} collides with committed contract storage"
+                    ));
+                }
                 vm.storage.insert(slot, val);
             }
 
@@ -332,26 +374,25 @@ pub fn execute_stateful_contract_tx(
                 });
             }
 
-            {
-                let mut host = ExecutionOverlay::new(&mut core, &mut disp);
-                host.charge(receipt.gas_used).map_err(|e| e.to_string())?;
-                for (slot, val) in &vm.state_writes {
-                    let key = storage_slot_key(&contract, *slot);
-                    host.write(&store_ns, &key, Some(&val.to_le_bytes()))
-                        .map_err(|e| e.to_string())?;
-                }
+            overlay
+                .charge_bgu(receipt.gas_used)
+                .map_err(|_| "out of gas in stateful BudZero call".to_string())?;
+            for (slot, val) in &vm.state_writes {
+                let key = storage_slot_key(&contract, *slot);
+                overlay
+                    .write(NS_BUDZERO_STORAGE, &key, Some(&val.to_le_bytes()))
+                    .map_err(|e| e.to_string())?;
             }
-            core.commit_root(state)?;
+            overlay.commit_root(&mut state.execution_state, &cache)?;
             state
-                .uel_state
-                .ensure_alias_registered(&tx.from, EeId::BUDZERO)
-                .map_err(|e| e.to_string())?;
+                .execution_state
+                .ensure_alias_registered(&tx.from, EeId::BUDZERO)?;
             Ok(None)
         }
     }
 }
 
-/// Read a persistent `u64` storage slot of a deployed BudZero contract.
+/// Read a persistent `u64` storage slot of a deployed `BudZero` contract.
 ///
 /// Convenience: exposed for RPC queries and stateful contract tests.
 #[must_use]
@@ -361,7 +402,10 @@ pub fn read_budzero_contract_slot(
     slot: u64,
 ) -> Option<u64> {
     let key = storage_slot_key(contract, slot);
-    let raw = state.uel_state.read(NS_BUDZERO_STORAGE, &key)?;
+    let raw = state
+        .execution_state
+        .read(NS_BUDZERO_STORAGE, &key)
+        .ok()??;
     let arr: [u8; 8] = raw.try_into().ok()?;
     Some(u64::from_le_bytes(arr))
 }
@@ -405,8 +449,8 @@ mod tests {
             Instruction {
                 opcode: Opcode::SWrite,
                 rd: 0,
-                rs1: 10,
-                rs2: 3,
+                rs1: 3,
+                rs2: 10,
                 imm: 0,
             },
             Instruction {
@@ -422,6 +466,30 @@ mod tests {
             out.extend_from_slice(&ins.encode().to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn stateful_vm_trace_is_capped_independently_of_the_gas_limit() {
+        let program = vec![Instruction {
+            opcode: Opcode::Jmp,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode()];
+        let mut vm = new_stateful_vm(1_000_000);
+
+        let receipt = vm.run_receipt(&program);
+
+        assert!(!receipt.success);
+        assert_eq!(receipt.error, Some(bud_vm::VmError::OutOfGas));
+        assert_eq!(
+            receipt.trace_len,
+            (bud_vm::MAX_CONTRACT_TRACE_STEPS + 1) as u64,
+            "only the synthetic terminal row may exceed the configured step cap"
+        );
+        assert!(vm.trace.len() <= bud_vm::MAX_CONTRACT_TRACE_STEPS + 1);
     }
 
     #[test]
@@ -469,6 +537,70 @@ mod tests {
         let mut call2 = call1;
         call2.nonce = 3;
         execute_stateful_contract_tx(&call2, &mut state, &policy).unwrap();
+        assert_eq!(read_budzero_contract_slot(&state, &contract, 0), Some(42));
+
+        // 4. Caller-supplied call_inputs must never overwrite committed storage slots.
+        let mut forged = Transaction::new(
+            alice,
+            contract,
+            0,
+            StatefulContractEnvelope::Call {
+                contract,
+                declared_slots: vec![0],
+                call_inputs: vec![(0, 999)],
+                gas_limit: 500_000,
+            }
+            .encode(),
+        );
+        forged.nonce = 4;
+        let err = execute_stateful_contract_tx(&forged, &mut state, &policy).unwrap_err();
+        assert!(
+            err.contains("collides with committed contract storage"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(read_budzero_contract_slot(&state, &contract, 0), Some(42));
+
+        // 5. Non-canonical Goldilocks field values (>= GOLDILOCKS_P) in call_inputs or init_slots must be rejected.
+        let mut non_canon_call = Transaction::new(
+            alice,
+            contract,
+            0,
+            StatefulContractEnvelope::Call {
+                contract,
+                declared_slots: vec![0],
+                call_inputs: vec![(9, bud_vm::GOLDILOCKS_P)],
+                gas_limit: 500_000,
+            }
+            .encode(),
+        );
+        non_canon_call.nonce = 5;
+        let err_nc =
+            execute_stateful_contract_tx(&non_canon_call, &mut state, &policy).unwrap_err();
+        assert!(
+            err_nc.contains("out of canonical field range"),
+            "unexpected error: {err_nc}"
+        );
+
+        // 6. Omitting required storage slot 0 from declared_slots must be rejected rather than reading 0.
+        let mut omitted_slot_call = Transaction::new(
+            alice,
+            contract,
+            0,
+            StatefulContractEnvelope::Call {
+                contract,
+                declared_slots: Vec::new(),
+                call_inputs: Vec::new(),
+                gas_limit: 500_000,
+            }
+            .encode(),
+        );
+        omitted_slot_call.nonce = 6;
+        let err_omit =
+            execute_stateful_contract_tx(&omitted_slot_call, &mut state, &policy).unwrap_err();
+        assert!(
+            err_omit.contains("not declared"),
+            "unexpected error: {err_omit}"
+        );
         assert_eq!(read_budzero_contract_slot(&state, &contract, 0), Some(42));
     }
 }

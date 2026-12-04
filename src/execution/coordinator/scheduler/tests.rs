@@ -172,6 +172,21 @@ fn parallel_scheduler_is_closed_on_testnet() {
     let default_policy = ParallelSchedulerPolicy::default();
     assert!(!default_policy.scheduler_active());
     assert!(!default_policy.intra_ee_parallelism_active());
+    for chain_id in [45_260, 99_999] {
+        assert!(!ParallelSchedulerPolicy {
+            chain_id,
+            ..default_policy
+        }
+        .scheduler_active());
+    }
+    assert!(ParallelSchedulerPolicy {
+        chain_id: 45_262,
+        ..default_policy
+    }
+    .scheduler_active());
+    let checked_default = ParallelExecutionConfig::default();
+    assert!(!checked_default.enabled);
+    assert!(!checked_default.block_stm_enabled);
 
     let txs = [transfer(1, 2, 5), transfer(3, 4, 5), transfer(5, 6, 5)];
     let mut state = funded();
@@ -248,8 +263,11 @@ fn parallel_block_execution_duration_report_matches_sequential_root() {
     );
     assert!(par_rep.used_parallel_waves);
     assert_eq!(seq_rep.state_root, par_rep.state_root);
+    // The leading newline is not cosmetic: libtest writes each test's own
+    // line first, so without it this print can be appended to a concurrent
+    // `... ok` line and become invisible to a line-anchored reader in CI.
     println!(
-        "PARALLEL_BLOCK_TIMING_JSON={{\"tx_count\":{},\"waves\":{},\"seq_us\":{},\"par_us\":{}}}",
+        "\nPARALLEL_BLOCK_TIMING_JSON={{\"tx_count\":{},\"waves\":{},\"seq_us\":{},\"par_us\":{}}}",
         par_rep.tx_count, par_rep.wave_count, seq_rep.elapsed_micros, par_rep.elapsed_micros
     );
 }

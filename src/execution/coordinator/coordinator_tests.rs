@@ -103,6 +103,7 @@ impl ExecutionEnvironment for CanonicalTestEe {
                     value: BudAmount(u128::from(ATTOS_PER_ATOM)),
                     input: sub_input,
                     gas_limit: call.gas_limit.saturating_sub(150),
+                    is_static: false,
                 };
                 match host.universal_call(ucall) {
                     Ok(res) => {
@@ -128,6 +129,49 @@ impl ExecutionEnvironment for CanonicalTestEe {
                     }),
                 }
             }
+            0x04 => {
+                // Child writes state and claims Success while reporting gas_used > budget.
+                host.write(&ns, b"overgas-key", Some(b"unpaid"))
+                    .expect("staged write");
+                Ok(EeOutcome {
+                    status: OutcomeStatus::Success,
+                    output: b"stole-gas".to_vec(),
+                    gas_used: call.gas_limit.saturating_add(1),
+                })
+            }
+            0x05 => {
+                let _ = host.charge(150);
+                let to_ee = EeId(call.input.get(1).copied().unwrap_or(EeId::WASM.0));
+                let is_static = call.input.get(2).copied() == Some(1);
+                let sub_input = call.input.get(3..).unwrap_or(&[]).to_vec();
+                let target = EeIdentity::new(to_ee, vec![0xCD; 32]).expect("target");
+                let ucall = UniversalCall {
+                    from: call.caller.clone(),
+                    to_ee,
+                    target,
+                    value: BudAmount(0),
+                    input: sub_input,
+                    gas_limit: 5_000,
+                    is_static,
+                };
+                match host.universal_call(ucall) {
+                    Ok(res) => Ok(EeOutcome {
+                        status: OutcomeStatus::Success,
+                        output: vec![u8::from(res.success)],
+                        gas_used: 150 + res.gas_used,
+                    }),
+                    Err(e) => Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: e.to_string().into_bytes(),
+                        gas_used: 250,
+                    }),
+                }
+            }
+            0x06 => Ok(EeOutcome {
+                status: OutcomeStatus::Success,
+                output: call.caller.id.clone(),
+                gas_used: 100,
+            }),
             _ => Ok(EeOutcome {
                 status: OutcomeStatus::InvalidCode,
                 output: Vec::new(),
@@ -149,7 +193,9 @@ impl ExecutionEnvironment for CanonicalTestEe {
 fn funded_state(addrs: &[Address]) -> AccountState {
     let mut state = AccountState::new();
     for a in addrs {
-        state.accounts.insert(*a, Account::with_balance(*a, 1_000_000));
+        state
+            .accounts
+            .insert(*a, Account::with_balance(*a, 1_000_000));
     }
     state.keys_dirty = true;
     state
@@ -163,7 +209,7 @@ fn sample_ctx() -> BlockContext {
     }
 }
 
-fn make_call_tx(sender: Address, nonce: u64, ee: EeId, input: Vec<u8>) -> UelTx {
+fn make_call_tx(sender: Address, seed: &[u8; 32], nonce: u64, ee: EeId, input: Vec<u8>) -> UelTx {
     let mut tx_hash = [0u8; 32];
     tx_hash[0] = ee.0;
     tx_hash[1..9].copy_from_slice(&nonce.to_le_bytes());
@@ -180,12 +226,14 @@ fn make_call_tx(sender: Address, nonce: u64, ee: EeId, input: Vec<u8>) -> UelTx 
         gas_limit_bgu: 50_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 100,
+        auth: UelTxAuth::default(),
     }
+    .signed(sample_ctx().chain_id, seed)
 }
 
 #[test]
 fn uel_worker_panic_yields_fault_receipt() {
-    let sender = Address::from([0x11; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x11);
     let proposer = Address::from([0x99; 32]);
     let mut state = funded_state(&[sender, proposer]);
     let mut coord = ExecutionCoordinator::new();
@@ -216,10 +264,10 @@ fn uel_worker_panic_yields_fault_receipt() {
         }));
     }
 
-    let panic_tx = make_call_tx(sender, 0, EeId::EVM, vec![0x02]);
+    let panic_tx = make_call_tx(sender, &sender_seed, 0, EeId::EVM, vec![0x02]);
     let mut ok_input = vec![0x00];
     ok_input.extend_from_slice(b"slotok-after-panic");
-    let next_tx = make_call_tx(sender, 1, EeId::EVM, ok_input);
+    let next_tx = make_call_tx(sender, &sender_seed, 1, EeId::EVM, ok_input);
 
     let receipts = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[panic_tx, next_tx])
@@ -251,7 +299,7 @@ fn uel_worker_panic_yields_fault_receipt() {
 
 #[test]
 fn uel_worker_death_does_not_commit() {
-    let sender = Address::from([0x21; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x21);
     let proposer = Address::from([0x22; 32]);
     let mut state = funded_state(&[sender, proposer]);
     let root_before = state.calculate_state_root();
@@ -285,9 +333,14 @@ fn uel_worker_death_does_not_commit() {
 
     let mut input = vec![0x00];
     input.extend_from_slice(b"key1val1");
-    let tx = make_call_tx(sender, 0, EeId::EVM, input);
+    let tx = make_call_tx(sender, &sender_seed, 0, EeId::EVM, input);
     let err = state
-        .execute_uel_block(&mut coord_dead, sample_ctx(), proposer, &[tx.clone()])
+        .execute_uel_block(
+            &mut coord_dead,
+            sample_ctx(),
+            proposer,
+            std::slice::from_ref(&tx),
+        )
         .expect_err("persistent worker death must halt without committing");
     assert!(matches!(
         err,
@@ -345,7 +398,7 @@ fn uel_worker_death_does_not_commit() {
 
 #[test]
 fn coordinator_overlay_rolls_back_frame() {
-    let sender = Address::from([0x31; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x31);
     let evm_contract = Address::from([0xAB; 32]);
     let proposer = Address::from([0x32; 32]);
     let mut state = funded_state(&[sender, evm_contract, proposer]);
@@ -364,7 +417,13 @@ fn coordinator_overlay_rolls_back_frame() {
     }));
 
     let evm_bal_before = state.get_attos_balance(&evm_contract);
-    let tx1 = make_call_tx(sender, 0, EeId::EVM, vec![0x03, EeId::WASM.0, 0x00, 0x01]);
+    let tx1 = make_call_tx(
+        sender,
+        &sender_seed,
+        0,
+        EeId::EVM,
+        vec![0x03, EeId::WASM.0, 0x00, 0x01],
+    );
     let r1 = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx1])
         .expect("block 1");
@@ -388,7 +447,7 @@ fn coordinator_overlay_rolls_back_frame() {
 
     let mut tx2_input = vec![0x03, EeId::WASM.0, 0xFF, 0x00];
     tx2_input.extend_from_slice(b"wkeywval");
-    let tx2 = make_call_tx(sender, 1, EeId::EVM, tx2_input);
+    let tx2 = make_call_tx(sender, &sender_seed, 1, EeId::EVM, tx2_input);
     let r2 = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx2])
         .expect("block 2");
@@ -405,7 +464,7 @@ fn coordinator_overlay_rolls_back_frame() {
 
 #[test]
 fn uel_reentrancy_forbidden() {
-    let sender = Address::from([0x41; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x41);
     let evm_contract = Address::from([0xAB; 32]);
     let wasm_contract = Address::from([0xCC; 32]);
     let proposer = Address::from([0x42; 32]);
@@ -425,12 +484,18 @@ fn uel_reentrancy_forbidden() {
     }));
 
     let chain_input = vec![0x03, EeId::WASM.0, 0x00, 0x03, EeId::EVM.0, 0x00, 0x00];
-    let tx = make_call_tx(sender, 0, EeId::EVM, chain_input);
+    let tx = make_call_tx(sender, &sender_seed, 0, EeId::EVM, chain_input);
     let receipts = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
         .expect("block");
     assert_eq!(receipts[0].status, UelReceiptStatus::Success);
-    assert_eq!(receipts[0].output, vec![0u8], "nested EVM re-entry failed");
+    assert!(
+        !receipts[0].output.is_empty() && receipts[0].output == vec![0u8],
+        "nested EVM re-entry failed"
+    );
+    let mut ov = TxOverlay::new(&state, EeId::EVM, 1_000_000);
+    ov.push_universal_frame(&state, EeId::WASM, false).unwrap();
+    assert!(ov.push_universal_frame(&state, EeId::EVM, false).is_err());
 }
 
 #[test]
@@ -505,7 +570,7 @@ fn uel_cross_arch_roots_equal() {
 
 #[test]
 fn ee_feature_flag_freezes_new_deploys() {
-    let sender = Address::from([0x61; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x61);
     let proposer = Address::from([0x62; 32]);
     let mut state = funded_state(&[sender, proposer]);
     let mut coord = ExecutionCoordinator::new();
@@ -529,7 +594,9 @@ fn ee_feature_flag_freezes_new_deploys() {
         gas_limit_bgu: 50_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 0,
-    };
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &sender_seed);
     let r1 = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[deploy1])
         .expect("deploy 1");
@@ -551,7 +618,9 @@ fn ee_feature_flag_freezes_new_deploys() {
         gas_limit_bgu: 50_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 0,
-    };
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &sender_seed);
     let mut call_input = vec![0x00];
     call_input.extend_from_slice(b"livekept");
     let existing_call = UelTx {
@@ -567,9 +636,16 @@ fn ee_feature_flag_freezes_new_deploys() {
         gas_limit_bgu: 50_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 0,
-    };
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &sender_seed);
     let r2 = state
-        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[deploy2, existing_call])
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[deploy2, existing_call],
+        )
         .expect("frozen block still executes");
     assert_eq!(r2[0].status, UelReceiptStatus::DeployFrozen);
     assert!(r2[0].contract_address.is_none());
@@ -591,7 +667,7 @@ fn uel_alias_collision_refused() {
 
 #[test]
 fn budzero_stateful_storage_persists_across_blocks() {
-    let sender = Address::from([0x81; 32]);
+    let (sender_seed, sender) = test_uel_signer(0x81);
     let proposer = Address::from([0x82; 32]);
     let mut state = funded_state(&[sender, proposer]);
     let mut coord = ExecutionCoordinator::new();
@@ -637,7 +713,9 @@ fn budzero_stateful_storage_persists_across_blocks() {
         gas_limit_bgu: 200_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 0,
-    };
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &sender_seed);
     let r1 = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[deploy])
         .expect("deploy budzero contract");
@@ -660,7 +738,9 @@ fn budzero_stateful_storage_persists_across_blocks() {
         gas_limit_bgu: 500_000,
         max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
         max_priority_fee_per_bgu_attos: 0,
-    };
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &sender_seed);
     let r2 = state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[call_tx])
         .expect("call budzero contract");
@@ -673,7 +753,506 @@ fn budzero_stateful_storage_persists_across_blocks() {
         state
             .execution_state
             .read("ee/budzero/storage", &full_key)
-            .expect("read budzero storage"),
+            .expect("read budfixed-commitment custody"),
         Some(b"persisted-budzero-state".to_vec())
+    );
+}
+
+/// A `BudZero` contract's storage is its owner's to write. The owner is the account that deployed
+/// it, and a call from anyone else that carries a slot and a value is refused with the storage
+/// untouched.
+#[test]
+fn a_non_owner_cannot_write_the_storage_of_a_budzero_contract() {
+    let (owner_seed, owner) = test_uel_signer(0x83);
+    let (stranger_seed, stranger) = test_uel_signer(0x84);
+    let proposer = Address::from([0x82; 32]);
+    let mut state = funded_state(&[owner, stranger, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+
+    let program = [
+        Instruction {
+            opcode: Opcode::Load,
+            rd: 1,
+            rs1: 0,
+            rs2: 0,
+            imm: 7,
+        }
+        .encode(),
+        Instruction {
+            opcode: Opcode::Log,
+            rd: 0,
+            rs1: 1,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode(),
+        Instruction {
+            opcode: Opcode::Halt,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode(),
+    ];
+    let code: Vec<u8> = program.into_iter().flat_map(u64::to_le_bytes).collect();
+    let deploy = UelTx {
+        tx_hash: [0xB5; 32],
+        sender: owner,
+        nonce: 0,
+        ee: EeId::BUDZERO,
+        action: UelAction::Deploy {
+            code,
+            salt: [0xAB; 32],
+        },
+        value_attos: 0,
+        gas_limit_bgu: 200_000,
+        max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+        max_priority_fee_per_bgu_attos: 0,
+        auth: UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, &owner_seed);
+    let deployed = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[deploy])
+        .expect("deploy budzero contract");
+    assert_eq!(deployed[0].status, UelReceiptStatus::Success);
+    let contract = deployed[0]
+        .contract_address
+        .expect("budzero contract address");
+
+    let slot = [0x45u8; 32];
+    let mut full_key = contract.0.to_vec();
+    full_key.extend_from_slice(&slot);
+    let write = |hash: u8, sender: Address, seed: &[u8; 32], nonce: u64, value: &[u8]| {
+        let mut input = slot.to_vec();
+        input.extend_from_slice(value);
+        UelTx {
+            tx_hash: [hash; 32],
+            sender,
+            nonce,
+            ee: EeId::BUDZERO,
+            action: UelAction::Call {
+                target: contract.0.to_vec(),
+                input,
+            },
+            value_attos: 0,
+            gas_limit_bgu: 500_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 0,
+            auth: UelTxAuth::default(),
+        }
+        .signed(sample_ctx().chain_id, seed)
+    };
+
+    // The stranger's write is refused and leaves the slot as it was.
+    let refused = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[write(
+                0xB6,
+                stranger,
+                &stranger_seed,
+                0,
+                b"stranger-wrote-this",
+            )],
+        )
+        .expect("stranger block");
+    assert_eq!(refused[0].status, UelReceiptStatus::Revert);
+    assert_eq!(
+        refused[0].output,
+        b"unauthorized storage write from budzero".to_vec()
+    );
+    assert_eq!(
+        state
+            .execution_state
+            .read("ee/budzero/storage", &full_key)
+            .expect("read the slot"),
+        None
+    );
+
+    // Control: the owner can write the same slot.
+    let accepted = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[write(0xB7, owner, &owner_seed, 1, b"owner-wrote-this")],
+        )
+        .expect("owner block");
+    assert_eq!(accepted[0].status, UelReceiptStatus::Success);
+    assert_eq!(
+        state
+            .execution_state
+            .read("ee/budzero/storage", &full_key)
+            .expect("read the slot"),
+        Some(b"owner-wrote-this".to_vec())
+    );
+}
+
+#[test]
+fn host_bridge_refuses_cross_ee_namespace_write_and_static_write() {
+    let actor = Address::from([0x11; 32]);
+    let mut state = funded_state(&[actor]);
+    let cache = BlockReadCache::new();
+    let mut supervisor = WorkerSupervisor::new();
+    let mut overlay = TxOverlay::new(&state, EeId::EVM, 100_000);
+    let ctx = sample_ctx();
+
+    let mut bridge = HostBridge {
+        supervisor: &mut supervisor,
+        state: &mut state,
+        cache: &cache,
+        overlay: &mut overlay,
+        ctx: &ctx,
+        tx_hash: [0x55; 32],
+        root_actor: actor,
+        frame_actor: EeIdentity {
+            ee: EeId::EVM,
+            id: vec![0xAA; 20],
+        },
+        frame_caller: EeIdentity {
+            ee: EeId::EVM,
+            id: vec![0x11; 20],
+        },
+        transport_failure: None,
+    };
+
+    let wasm_ns = Namespace::new("ee/wasm/store").unwrap();
+    let assets_ns = Namespace::new("uel/assets").unwrap();
+    let evm_ns = Namespace::new("ee/evm/storage").unwrap();
+
+    assert!(bridge.write(&wasm_ns, b"k", Some(b"v")).is_err());
+    assert!(bridge.write(&assets_ns, b"k", Some(b"v")).is_err());
+    bridge.write(&evm_ns, b"k", Some(b"v")).unwrap();
+
+    bridge
+        .overlay
+        .push_universal_frame(bridge.state, EeId::WASM, true)
+        .unwrap();
+    bridge.frame_actor = EeIdentity {
+        ee: EeId::WASM,
+        id: b"wasm-target".to_vec(),
+    };
+    assert!(
+        bridge.write(&wasm_ns, b"k2", Some(b"v")).is_err(),
+        "static frame must reject state write"
+    );
+}
+
+#[test]
+fn expansion_ee_all_twelve_environments_execute_on_devnet() {
+    let (sender_seed, sender) = test_uel_signer(0x77);
+    let proposer = Address::from([0x78; 32]);
+    let mut state = funded_state(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let testnet_ctx = BlockContext {
+        height: 55,
+        timestamp_ms: 1_700_000_055_000,
+        chain_id: crate::core::chain_config::Network::Testnet
+            .chain_id()
+            .value(),
+    };
+    let mut testnet_state = state.clone();
+    let testnet_before = testnet_state.execution_state.execution_root();
+    let refused = testnet_state
+        .execute_uel_block(
+            &mut coord,
+            testnet_ctx,
+            proposer,
+            &[UelTx {
+                tx_hash: [0xBF; 32],
+                sender,
+                nonce: 0,
+                ee: EeId::MOVE_SUI,
+                action: UelAction::Deploy {
+                    code: b"expansion-contract-0x05".to_vec(),
+                    salt: [0u8; 32],
+                },
+                value_attos: 0,
+                gas_limit_bgu: 200_000,
+                max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                max_priority_fee_per_bgu_attos: 100,
+                auth: UelTxAuth::default(),
+            }
+            .signed(testnet_ctx.chain_id, &sender_seed)],
+        )
+        .expect("testnet refusal receipt");
+    assert_eq!(refused[0].status, UelReceiptStatus::Revert);
+    assert_eq!(
+        testnet_state.execution_state.execution_root(),
+        testnet_before
+    );
+
+    let ctx = BlockContext {
+        height: 55,
+        timestamp_ms: 1_700_000_055_000,
+        chain_id: crate::core::chain_config::Network::Devnet
+            .chain_id()
+            .value(),
+    };
+
+    let expansion_envs = [
+        (EeId::MOVE_SUI, state::NS_SUI_OBJECT),
+        (EeId::CAIRO, state::NS_CAIRO_STATE),
+        (EeId::NEAR_WASM, state::NS_NEAR_STATE),
+        (EeId::POLKAVM, state::NS_POLKAVM_STATE),
+        (EeId::TVM, state::NS_TVM_STATE),
+        (EeId::UTXO, state::NS_UTXO_STATE),
+        (EeId::PLUTUS, state::NS_PLUTUS_STATE),
+        (EeId::RV32, state::NS_RV32_STATE),
+    ];
+
+    let mut nonce = 0u64;
+    for (idx, (ee, ns)) in expansion_envs.iter().enumerate() {
+        let idx_byte = u8::try_from(idx).unwrap_or(0);
+        let code = format!("expansion-contract-0x{:02x}", ee.0).into_bytes();
+        let dep = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xC0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Deploy {
+                        code,
+                        salt: [idx_byte; 32],
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: 200_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion deploy");
+        nonce += 1;
+        assert_eq!(dep[0].status, UelReceiptStatus::Success);
+        let target = dep[0].output.clone();
+
+        let call = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xD0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Call {
+                        target: target.clone(),
+                        input: b"invoke".to_vec(),
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: 200_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion call");
+        nonce += 1;
+        assert_eq!(call[0].status, UelReceiptStatus::Success);
+
+        let mut proof_key = Vec::with_capacity(5 + target.len() + 5);
+        proof_key.extend_from_slice(b"data:");
+        proof_key.extend_from_slice(&target);
+        proof_key.extend_from_slice(b":last");
+        let proof = state
+            .execution_state
+            .build_execution_proof(ns, &proof_key)
+            .expect("expansion proof");
+        assert!(state::uel_proof_matches_root(
+            &proof,
+            &state.execution_state.execution_root()
+        ));
+    }
+}
+
+#[test]
+fn unsigned_or_forged_uel_tx_is_refused_without_state_change() {
+    let (alice_seed, alice) = test_uel_signer(0xA1);
+    let (bob_seed, _bob) = test_uel_signer(0xB2);
+    let proposer = Address::from([0xC3; 32]);
+    let mut state = funded_state(&[alice, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    coord.register_worker(WorkerEndpoint::in_process(|| {
+        Box::new(CanonicalTestEe {
+            ee: EeId::EVM,
+            ns: "ee/evm/storage",
+        })
+    }));
+
+    let state_root_before = state.calculate_state_root();
+    let exec_root_before = state.execution_state.execution_root();
+    let bal_before = state.get_attos_balance(&alice);
+
+    // 1. Unsigned UelTx (default empty auth) must fail.
+    let unsigned = UelTx {
+        tx_hash: [0xE1; 32],
+        sender: alice,
+        nonce: 0,
+        ee: EeId::EVM,
+        action: UelAction::Call {
+            target: vec![0xAB; 32],
+            input: vec![0x00, 1, 2, 3, 4],
+        },
+        value_attos: 0,
+        gas_limit_bgu: 50_000,
+        max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+        max_priority_fee_per_bgu_attos: 0,
+        auth: UelTxAuth::default(),
+    };
+    assert!(state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            std::slice::from_ref(&unsigned),
+        )
+        .is_err());
+
+    // 2. Signed by Bob while claiming Alice as sender must fail.
+    let mut wrong_signer = unsigned.clone();
+    wrong_signer
+        .sign_with_ml_dsa_87_seed(sample_ctx().chain_id, &bob_seed)
+        .expect("sign");
+    assert!(state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[wrong_signer])
+        .is_err());
+
+    // 3. Signed for a different chain_id must fail.
+    let wrong_chain = unsigned
+        .clone()
+        .signed(sample_ctx().chain_id + 1, &alice_seed);
+    assert!(state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[wrong_chain])
+        .is_err());
+
+    // 4. Tampering with payload after signing must fail.
+    let mut tampered = unsigned.clone().signed(sample_ctx().chain_id, &alice_seed);
+    tampered.value_attos = 1;
+    assert!(state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tampered])
+        .is_err());
+
+    // Zero state mutation across all four rejected transactions.
+    assert_eq!(state.calculate_state_root(), state_root_before);
+    assert_eq!(state.execution_state.execution_root(), exec_root_before);
+    assert_eq!(state.get_attos_balance(&alice), bal_before);
+    assert_eq!(state.get_nonce(&alice), 0);
+
+    // Control: properly signed by Alice for sample_ctx().chain_id succeeds.
+    let valid = unsigned.signed(sample_ctx().chain_id, &alice_seed);
+    let receipts = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[valid])
+        .expect("valid ML-DSA-87 signed UelTx must succeed");
+    assert_eq!(receipts[0].status, UelReceiptStatus::Success);
+    assert_eq!(state.get_nonce(&alice), 1);
+}
+
+#[test]
+fn universal_call_rolls_back_overbudget_child_and_never_leaks_alias_on_static_or_revert() {
+    let (alice_seed, alice) = test_uel_signer(0x91);
+    let proposer = Address::from([0x92; 32]);
+    let mut state = funded_state(&[alice, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    coord.register_worker(WorkerEndpoint::in_process(|| {
+        Box::new(CanonicalTestEe {
+            ee: EeId::EVM,
+            ns: "ee/evm/storage",
+        })
+    }));
+    coord.register_worker(WorkerEndpoint::in_process(|| {
+        Box::new(CanonicalTestEe {
+            ee: EeId::WASM,
+            ns: "ee/wasm/store",
+        })
+    }));
+    let wasm_alias_key = super::alias::alias_storage_key(&alice, EeId::WASM);
+
+    // 1. Static cross-EE universal_call succeeds read-only without persisting Alice's WASM alias.
+    let static_tx = make_call_tx(
+        alice,
+        &alice_seed,
+        0,
+        EeId::EVM,
+        vec![0x05, EeId::WASM.0, 1, 0x06],
+    );
+    let r1 = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[static_tx])
+        .unwrap();
+    assert_eq!(r1[0].status, UelReceiptStatus::Success);
+    assert_eq!(r1[0].output, vec![1]);
+    assert!(
+        state
+            .execution_state
+            .read(super::ALIAS_NAMESPACE, &wasm_alias_key)
+            .unwrap()
+            .is_none(),
+        "static cross-EE universal_call must not persist a new target-EE alias"
+    );
+
+    // 2. Reverted cross-EE universal_call must roll back the newly inserted target-EE alias.
+    let revert_tx = make_call_tx(
+        alice,
+        &alice_seed,
+        1,
+        EeId::EVM,
+        vec![0x05, EeId::WASM.0, 0, 0x01],
+    );
+    let r2 = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[revert_tx])
+        .unwrap();
+    assert_eq!(r2[0].status, UelReceiptStatus::Success);
+    assert_eq!(r2[0].output, vec![0]);
+    assert!(
+        state
+            .execution_state
+            .read(super::ALIAS_NAMESPACE, &wasm_alias_key)
+            .unwrap()
+            .is_none(),
+        "reverted cross-EE universal_call must roll back Alice's WASM alias"
+    );
+
+    // 3. Over-budget child claiming OutcomeStatus::Success must roll back both state and alias.
+    let overgas_tx = make_call_tx(
+        alice,
+        &alice_seed,
+        2,
+        EeId::EVM,
+        vec![0x05, EeId::WASM.0, 0, 0x04],
+    );
+    let r3 = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[overgas_tx])
+        .unwrap();
+    assert_eq!(r3[0].status, UelReceiptStatus::Success);
+    assert_eq!(
+        r3[0].output,
+        vec![0],
+        "child reporting gas_used > budget must fail"
+    );
+    assert!(
+        state
+            .execution_state
+            .read("ee/wasm/store", b"overgas-key")
+            .unwrap()
+            .is_none(),
+        "over-budget child write must never commit"
+    );
+    assert!(
+        state
+            .execution_state
+            .read(super::ALIAS_NAMESPACE, &wasm_alias_key)
+            .unwrap()
+            .is_none(),
+        "over-budget child must also roll back newly inserted alias"
     );
 }
