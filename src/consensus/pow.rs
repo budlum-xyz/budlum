@@ -117,7 +117,7 @@ pub struct PoWConfig {
 }
 impl Default for PoWConfig {
     fn default() -> Self {
-        PoWConfig {
+        Self {
             difficulty: 2,
             target_block_time: 10,
             adjustment_interval: 100,
@@ -130,8 +130,9 @@ pub struct PoWEngine {
     current_difficulty: RwLock<usize>,
 }
 impl PoWEngine {
+    #[must_use]
     pub fn new(difficulty: usize) -> Self {
-        PoWEngine {
+        Self {
             config: PoWConfig {
                 difficulty,
                 ..Default::default()
@@ -173,18 +174,20 @@ impl PoWEngine {
     ///
     /// This constructor equates the target with the production rate, so the
     /// retarget measures real drift rather than a fixed calibration error.
+    #[must_use]
     pub fn calibrated(difficulty: usize, slot_ms: u64) -> Self {
         let target_block_time = (slot_ms / 1000).max(1);
-        PoWEngine::with_config(PoWConfig {
+        Self::with_config(PoWConfig {
             difficulty,
             target_block_time,
             ..Default::default()
         })
     }
 
+    #[must_use]
     pub fn with_config(config: PoWConfig) -> Self {
         let d = config.difficulty;
-        PoWEngine {
+        Self {
             config,
             current_difficulty: RwLock::new(d),
         }
@@ -580,7 +583,9 @@ impl ConsensusEngine for PoWEngine {
         // then block hash, then proposer, so every node that sees the same
         // two tips picks the same one regardless of arrival order. Work
         // that saturates U256 still compares equal here, and the
-        // low-128-bit score must never decide this branch.
+        // low-128-bit score must never decide this branch. The u128 score
+        // is informational here. U256 equality already decided this branch,
+        // so a saturated score does not order the tips.
         resolve_split_tie(
             &SplitCandidate::from_chain_tip(current, current_work.saturating_to_u128()),
             &SplitCandidate::from_chain_tip(candidate, candidate_work.saturating_to_u128()),
@@ -608,6 +613,23 @@ mod tests {
         let mut tampered = block.clone();
         tampered.hash = "invalid_hash".to_string();
         assert!(engine.validate_block(&tampered, &[], &state).is_err());
+    }
+    #[test]
+    fn saturated_work_tie_falls_through_to_height() {
+        assert_eq!(U256::MAX.saturating_to_u128(), u128::MAX);
+        let left = SplitCandidate {
+            block_hash: [1; 32],
+            proposer: [0; 32],
+            height: 10,
+            weight: u128::MAX,
+        };
+        let right = SplitCandidate {
+            block_hash: [2; 32],
+            proposer: [0; 32],
+            height: 11,
+            weight: u128::MAX,
+        };
+        assert_eq!(resolve_split_tie(&left, &right), SplitDecision::RightWins);
     }
     #[test]
     fn test_difficulty_levels() {

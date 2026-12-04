@@ -59,6 +59,12 @@ pub(crate) fn apply(state: &mut AccountState, block: &Block) -> Result<(), Strin
     accrue_operator_rewards(state, epoch);
     issue_challenges(state, block.chain_id, epoch, &block.vrf_output);
     finalize_missed_challenges(state, epoch)?;
+    let swept_challenges = state.storage_registry.prune_settled_challenges(epoch);
+    if swept_challenges > 0 {
+        tracing::info!(
+            "B.U.D. storage maintenance dropped {swept_challenges} settled retrieval challenges at epoch {epoch}"
+        );
+    }
     finalize_expired_deals(state, epoch)?;
     open_repair_band_tickets(state, epoch);
     annotate_placements(state, block.chain_id, epoch, &block.previous_hash);
@@ -142,7 +148,7 @@ pub(crate) fn accrue_operator_rewards(state: &mut AccountState, epoch: u64) -> (
 
 /// Open a retrieval challenge for every active deal whose interval elapsed
 /// this epoch. The byte range comes from the block's VRF output, folded with
-/// the deal and shard identity; a block without VRF entropy (a PoW or PoA
+/// the deal and shard identity; a block without VRF entropy (a `PoW` or `PoA`
 /// block) issues none rather than fall back to arithmetic a prover could
 /// precompute. Returns the number of challenges opened.
 pub(crate) fn issue_challenges(
@@ -151,10 +157,16 @@ pub(crate) fn issue_challenges(
     epoch: u64,
     vrf_output: &[u8],
 ) -> u32 {
+    // Sample the full small shard, then one sixty-fourth of a larger one,
+    // between 4 KiB and 64 KiB.
+    const MIN_CHALLENGE_RANGE_BYTES: u64 = 4 * 1024;
+    const MAX_CHALLENGE_RANGE_BYTES: u64 = 64 * 1024;
     if vrf_output.is_empty() {
         return 0;
     }
     let active: Vec<(
+        u64,
+        u64,
         u64,
         u64,
         crate::storage::content_id::ContentId,
@@ -164,20 +176,37 @@ pub(crate) fn issue_challenges(
         .all_deals()
         .iter()
         .filter(|d| d.is_active())
-        .map(|d| (d.deal_id, d.deal_start_epoch, d.manifest_id, d.shard_id))
+        .map(|d| {
+            (
+                d.deal_id,
+                d.deal_start_epoch,
+                d.deal_end_epoch,
+                d.shard_bytes,
+                d.manifest_id,
+                d.shard_id,
+            )
+        })
         .collect();
 
-    // Sample the full small shard, then one sixty-fourth of a larger one,
-    // between 4 KiB and 64 KiB.
-    const MIN_CHALLENGE_RANGE_BYTES: u64 = 4 * 1024;
-    const MAX_CHALLENGE_RANGE_BYTES: u64 = 64 * 1024;
     let mut issued = 0u32;
-    for (deal_id, start_epoch, manifest_id, shard_id) in active {
+    for (deal_id, start_epoch, end_epoch, deal_shard_bytes, manifest_id, shard_id) in active {
         let elapsed = epoch.saturating_sub(start_epoch);
         if elapsed == 0 || elapsed % DEFAULT_CHALLENGE_INTERVAL != 0 {
             continue;
         }
-        let Some(shard_size) = state
+        // The cadence asks for a ten-epoch answer window, and a challenge may
+        // not outlive the deal's term: `expire_deal` holds a deal with an
+        // unresolved challenge `Active`, so a window reaching past the term
+        // would defer the bond return, the expiry reallocation and the repair
+        // ticket. Skip the deal rather than raise and refuse one every interval.
+        if end_epoch
+            < epoch.saturating_add(
+                crate::domain::storage_deal::StorageRegistry::MIN_CHALLENGE_WINDOW_EPOCHS,
+            )
+        {
+            continue;
+        }
+        let Some(manifest_shard_size) = state
             .storage_registry
             .get_manifest(&manifest_id)
             .and_then(|manifest| manifest.shard(&shard_id))
@@ -186,6 +215,21 @@ pub(crate) fn issue_challenges(
             tracing::warn!("active deal {deal_id} has no registered shard size");
             continue;
         };
+        // Only challenge the byte length the operator actually consented to and
+        // was priced on (`deal.shard_bytes`). Skipping deals with zero consented
+        // bytes (e.g. Generated content or legacy deals without recorded
+        // `shard_bytes`) or a mismatch against the manifest prevents opening an
+        // unanswerable challenge range that would slash an honest operator.
+        if deal_shard_bytes == 0 || deal_shard_bytes != manifest_shard_size {
+            tracing::warn!(
+                deal_id,
+                deal_shard_bytes,
+                manifest_shard_size,
+                "active deal shard_bytes does not match registered manifest shard size; skipping challenge"
+            );
+            continue;
+        }
+        let shard_size = deal_shard_bytes;
         let range_len = if shard_size <= MIN_CHALLENGE_RANGE_BYTES {
             shard_size
         } else {
@@ -212,21 +256,23 @@ pub(crate) fn issue_challenges(
         let [e0, e1, e2, e3, e4, e5, e6, e7, ..] = entropy;
         let byte_start = u64::from_le_bytes([e0, e1, e2, e3, e4, e5, e6, e7]) % range_count;
         let byte_end = byte_start + range_len;
-        if state
-            .storage_registry
-            .open_challenge(
+        let opener_bond =
+            crate::domain::storage_deal::StorageRegistry::required_opener_bond(range_len);
+        match state.storage_registry.open_challenge(
+            deal_id,
+            byte_start,
+            byte_end,
+            epoch,
+            epoch + 10,
+            Address::from([0u8; 32]),
+            opener_bond,
+        ) {
+            Ok(_challenge_id) => issued += 1,
+            Err(error) => tracing::warn!(
                 deal_id,
-                byte_start,
-                byte_end,
-                epoch,
-                epoch + 10,
-                Address::from([0u8; 32]),
-                // The minimum opener bond for an automatic challenge.
-                1,
-            )
-            .is_ok()
-        {
-            issued += 1;
+                %error,
+                "automatic retrieval challenge could not be opened"
+            ),
         }
     }
     issued
@@ -301,20 +347,14 @@ pub(crate) fn apply_bond_slash(
     // delivered, so the unserved fee returns to the account that escrowed
     // it, which turns the escrow back into a balance and keeps the
     // committed total level.
-    let refund = match state.storage_registry.get_deal(deal_id) {
-        Some(deal) => {
-            let duration = deal.duration_epochs();
-            let served = epoch.saturating_sub(deal.deal_start_epoch).min(duration);
-            let unearned = deal
-                .total_fee(duration)
-                .saturating_sub(deal.total_fee(served));
-            match deal.payer {
-                Some(payer) if unearned > 0 => Some((payer, unearned)),
-                _ => None,
-            }
-        }
-        None => None,
-    };
+    let refund = state.storage_registry.get_deal(deal_id).and_then(|deal| {
+        let duration = deal.duration_epochs();
+        let served = epoch.saturating_sub(deal.deal_start_epoch).min(duration);
+        let unearned = deal
+            .total_fee(duration)
+            .saturating_sub(deal.total_fee(served));
+        deal.payer.filter(|_| unearned > 0).map(|p| (p, unearned))
+    });
     if let Some((payer, unearned)) = refund {
         state
             .try_add_balance(&payer, unearned)
@@ -358,13 +398,55 @@ pub(crate) fn finalize_missed_challenges(
         .map(|c| (c.challenge_id, c.deal_id))
         .collect();
 
+    let superseded_deals: std::collections::BTreeSet<u64> =
+        pending.iter().map(|(_, deal_id)| *deal_id).collect();
+    if !superseded_deals.is_empty() {
+        // Preflight every opener bond refund (primary due challenges plus any
+        // open siblings on deals that will be slashed) in one O(C) scan before
+        // mutating balances or registry state.
+        let mut refund_totals: std::collections::BTreeMap<Address, u64> =
+            std::collections::BTreeMap::new();
+        for challenge in state.storage_registry.all_challenges() {
+            if !superseded_deals.contains(&challenge.deal_id)
+                || state
+                    .storage_registry
+                    .get_result(challenge.challenge_id)
+                    .is_some()
+                || challenge.opener == Address::zero()
+                || challenge.opener_bond == 0
+            {
+                continue;
+            }
+            let entry = refund_totals.entry(challenge.opener).or_insert(0);
+            *entry = entry.checked_add(challenge.opener_bond).ok_or_else(|| {
+                format!(
+                    "sibling opener bond refund overflow for {}",
+                    challenge.opener
+                )
+            })?;
+        }
+        for (&opener, &bond) in &refund_totals {
+            if state.get_balance(&opener).checked_add(bond).is_none() {
+                return Err(format!("opener bond refund overflow for {opener}"));
+            }
+        }
+    }
+
     let mut finalized = 0u32;
     let mut total_slashed = 0u64;
-    for (challenge_id, deal_id) in pending {
+    for (challenge_id, deal_id) in pending.iter().copied() {
         let operator = state
             .storage_registry
             .get_deal(deal_id)
             .map_or_else(Address::zero, |deal| deal.operator);
+        // The opener is not at fault for the operator's silence: the bond
+        // `open_challenge` debited comes back, matching `answer_challenge`.
+        // Automatic challenges carry `Address::zero()` and no debit.
+        let opener_refund = state
+            .storage_registry
+            .get_challenge(challenge_id)
+            .map(|challenge| (challenge.opener, challenge.opener_bond))
+            .filter(|(opener, bond)| *bond > 0 && *opener != Address::zero());
         let Ok(result) = state
             .storage_registry
             .finalize_missed_challenge(challenge_id, epoch)
@@ -382,9 +464,33 @@ pub(crate) fn finalize_missed_challenges(
                 "missed challenge",
             )?;
         }
+        if let Some((opener, bond)) = opener_refund {
+            refund_opener_bond(state, opener, bond)?;
+        }
         finalized += 1;
     }
+    // A slashed deal leaves its other open challenges unanswerable: they are
+    // closed without a second slash and their opener bonds come back. This is
+    // one walk of the challenge registry for the whole block. Doing it per
+    // collapsed challenge made the block cost the product of the missed and
+    // the stored challenges.
+    let (closed, bond_refunds) = state
+        .storage_registry
+        .close_superseded_challenges_for_slashed_deals(&superseded_deals, epoch);
+    for (opener, bond) in bond_refunds {
+        refund_opener_bond(state, opener, bond)?;
+    }
+    finalized = finalized.saturating_add(closed);
     Ok((finalized, total_slashed))
+}
+
+/// Return to `opener` the bond `open_challenge` debited from it. The one
+/// place a challenge bond comes back in the missed-challenge settlement,
+/// for the challenge that carried the slash and for its closed siblings.
+fn refund_opener_bond(state: &mut AccountState, opener: Address, bond: u64) -> Result<(), String> {
+    state
+        .try_add_balance(&opener, bond)
+        .map_err(|error| format!("opener bond refund overflow for {opener}: {error}"))
 }
 
 /// Return the operator bond of every deal that reached its end epoch
@@ -608,6 +714,197 @@ fn registry_upkeep(state: &mut AccountState, epoch: u64) {
     if swept > 0 {
         tracing::info!(
             "B.U.D. storage maintenance dropped {swept} settled reallocation tickets at epoch {epoch}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::storage_deal::StorageEconomicsParams;
+    use crate::domain::storage_params::{StorageDomainParams, STORAGE_MIN_OPERATOR_BOND};
+    use crate::storage::{ContentManifest, ShardRef};
+
+    #[test]
+    fn automatic_challenge_refuses_unconsented_or_mismatched_deal_shard_bytes() {
+        let mut state = AccountState::new();
+        let owner = Address::from([0x11; 32]);
+        let operator = Address::from([0x22; 32]);
+        let bytes = vec![0x42u8; 8192];
+        let shard = ShardRef::from_bytes(0, &bytes);
+        let shard_id = shard.shard_id;
+        let manifest = ContentManifest::from_shards(vec![shard])
+            .unwrap()
+            .with_owner(owner);
+        state.storage_registry.register_manifest(&manifest);
+        let envelope = bud_proof::ProofEnvelope {
+            proof_format_version: 1,
+            backend: "test-backend".to_string(),
+            p3_version: "0.6".to_string(),
+            fri_params_id: "test-fri".to_string(),
+            public_inputs_hash: [0x42u8; 32],
+            proof_bytes: vec![0xABu8; 96],
+            degree_bits: 8,
+        };
+        let proof = bincode::serialize(&envelope).expect("envelope");
+        let deal_id = state
+            .storage_registry
+            .open_deal(
+                1,
+                &manifest,
+                shard_id,
+                operator,
+                0,
+                1,
+                500,
+                StorageEconomicsParams {
+                    operator_bond: STORAGE_MIN_OPERATOR_BOND,
+                    fee_per_byte_epoch: 1,
+                },
+                &StorageDomainParams::default(),
+                Some(proof),
+                Some([0x42; 32]),
+            )
+            .unwrap();
+
+        // Simulate a legacy deal deserialized without consented `shard_bytes` (0)
+        // by round-tripping the registry JSON with `shard_bytes` cleared to 0.
+        let mut val = serde_json::to_value(&state.storage_registry).unwrap();
+        val["deals"][deal_id.to_string()]["shard_bytes"] = serde_json::json!(0);
+        state.storage_registry = serde_json::from_value(val.clone()).unwrap();
+
+        let issued_zero = issue_challenges(
+            &mut state,
+            45262,
+            1 + DEFAULT_CHALLENGE_INTERVAL,
+            &[0x99; 32],
+        );
+        assert_eq!(
+            issued_zero, 0,
+            "challenge sweep must not derive a byte range for a deal without consented shard_bytes"
+        );
+
+        // A deal whose consented shard_bytes disagrees with the manifest shard size must also skip.
+        val["deals"][deal_id.to_string()]["shard_bytes"] = serde_json::json!(4096);
+        state.storage_registry = serde_json::from_value(val.clone()).unwrap();
+        let issued_mismatch = issue_challenges(
+            &mut state,
+            45262,
+            1 + DEFAULT_CHALLENGE_INTERVAL,
+            &[0x99; 32],
+        );
+        assert_eq!(
+            issued_mismatch, 0,
+            "challenge sweep must skip a deal whose consented shard_bytes mismatches the manifest"
+        );
+
+        // Once consented shard_bytes matches the manifest shard size, automatic challenging works.
+        val["deals"][deal_id.to_string()]["shard_bytes"] = serde_json::json!(8192);
+        state.storage_registry = serde_json::from_value(val).unwrap();
+        let issued_valid = issue_challenges(
+            &mut state,
+            45262,
+            1 + DEFAULT_CHALLENGE_INTERVAL,
+            &[0x99; 32],
+        );
+        assert_eq!(
+            issued_valid, 1,
+            "valid consented shard_bytes matching manifest must issue a retrieval challenge"
+        );
+    }
+
+    #[test]
+    fn slashing_a_deal_resolves_sibling_challenges_and_refunds_every_opener_bond() {
+        use crate::domain::storage_deal::{ChallengeOutcome, DealStatus};
+        let mut state = AccountState::new();
+        let owner = Address::from([0x10; 32]);
+        let operator = Address::from([0x11; 32]);
+        let opener_a = Address::from([0x21; 32]);
+        let opener_b = Address::from([0x22; 32]);
+        let bond = 500u64;
+        state.add_balance(&operator, 10_000);
+        state.add_balance(&opener_a, bond);
+        state.add_balance(&opener_b, bond);
+
+        let bytes = vec![0x42u8; 8_192];
+        let shard = ShardRef::from_bytes(0, &bytes);
+        let shard_id = shard.shard_id;
+        let manifest = ContentManifest::from_shards(vec![shard])
+            .unwrap()
+            .with_owner(owner);
+        state.storage_registry.register_manifest(&manifest);
+        let envelope = bud_proof::ProofEnvelope {
+            proof_format_version: 1,
+            backend: "test-backend".to_string(),
+            p3_version: "0.6".to_string(),
+            fri_params_id: "test-fri".to_string(),
+            public_inputs_hash: [0x42u8; 32],
+            proof_bytes: vec![0xABu8; 96],
+            degree_bits: 8,
+        };
+        let proof = bincode::serialize(&envelope).expect("envelope");
+        let deal_id = state
+            .storage_registry
+            .open_deal(
+                1,
+                &manifest,
+                shard_id,
+                operator,
+                0,
+                1,
+                500,
+                StorageEconomicsParams {
+                    operator_bond: STORAGE_MIN_OPERATOR_BOND,
+                    fee_per_byte_epoch: 1,
+                },
+                &StorageDomainParams::default(),
+                Some(proof),
+                Some([0x42; 32]),
+            )
+            .expect("open deal");
+        state.storage_registry.set_deal_payer(deal_id, owner);
+        // Debit both openers' bonds to mirror on-chain challenge escrow.
+        state.get_or_create(&opener_a).balance -= bond;
+        state.get_or_create(&opener_b).balance -= bond;
+        let c1 = state
+            .storage_registry
+            .open_challenge(deal_id, 0, 16, 10, 20, opener_a, bond)
+            .expect("open c1");
+        let c2 = state
+            .storage_registry
+            .open_challenge(deal_id, 0, 16, 15, 40, opener_b, bond)
+            .expect("open c2");
+
+        state.epoch_index = 25;
+        let _ = accrue_operator_rewards(&mut state, 25);
+        let total_before = state.total_bud_committed() + u128::from(state.burned_total);
+        let (finalized, slashed) = finalize_missed_challenges(&mut state, 25).expect("finalize");
+        assert_eq!(finalized, 2);
+        assert_eq!(slashed, STORAGE_MIN_OPERATOR_BOND);
+        assert_eq!(
+            state.storage_registry.get_deal(deal_id).unwrap().status,
+            DealStatus::Slashed
+        );
+        assert_eq!(
+            state.storage_registry.get_result(c1).unwrap().outcome,
+            ChallengeOutcome::Missed
+        );
+        let c2_res = state
+            .storage_registry
+            .get_result(c2)
+            .expect("sibling challenge must be resolved on slash");
+        assert_eq!(c2_res.outcome, ChallengeOutcome::Missed);
+        assert_eq!(c2_res.slashed_bond, 0);
+        assert_eq!(state.get_balance(&opener_a), bond);
+        assert_eq!(
+            state.get_balance(&opener_b),
+            bond,
+            "sibling opener bond must be refunded, never stranded"
+        );
+        let total_after = state.total_bud_committed() + u128::from(state.burned_total);
+        assert_eq!(
+            total_after, total_before,
+            "slash + sibling opener refunds must preserve total committed + burned supply"
         );
     }
 }

@@ -1,6 +1,6 @@
 use super::{
-    affordable_leader_round, now_millis, ConsensusEngine, ConsensusError, MAX_LEADER_ROUNDS,
-    MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS,
+    affordable_leader_round, now_millis, ConsensusEngine, ConsensusError, RoundPriceBook,
+    MAX_LEADER_ROUNDS, MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS,
 };
 use crate::core::account::{AccountState, Validator};
 use crate::core::address::Address;
@@ -69,7 +69,7 @@ pub struct PoAConfig {
 }
 impl Default for PoAConfig {
     fn default() -> Self {
-        PoAConfig {
+        Self {
             epoch_length: 30000,
             quorum_numerator: 2,
             quorum_denominator: 3,
@@ -87,24 +87,27 @@ pub struct PoAEngine {
     pub config: PoAConfig,
     keypair: Option<KeyPair>,
     signer: Option<Arc<dyn ConsensusSigner>>,
-    /// Optional isolated PoA authority set. When non-empty, only these
-    /// Addresses can be considered for PoA leadership even if other validators
+    /// Optional isolated `PoA` authority set. When non-empty, only these
+    /// Addresses can be considered for `PoA` leadership even if other validators
     /// Are active in the permissionless state.
     authorities: Vec<Address>,
     /// The validator-suite composite key of the
     /// same authority, when its key set holds an ML-DSA-65 key. Blocks are
     /// then signed in the composite form, the only one mainnet admits.
     composite: Option<Arc<crate::crypto::composite::CompositeKeypair>>,
+    round_prices: RoundPriceBook,
 }
 
 impl PoAEngine {
+    #[must_use]
     pub fn new(config: PoAConfig, keypair: Option<KeyPair>) -> Self {
-        PoAEngine {
+        Self {
             config,
             keypair,
             signer: None,
             authorities: Vec::new(),
             composite: None,
+            round_prices: RoundPriceBook::new(),
         }
     }
 
@@ -124,25 +127,28 @@ impl PoAEngine {
         keypair: Option<KeyPair>,
         signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
-        PoAEngine {
+        Self {
             config,
             keypair,
             signer: Some(signer),
             authorities: Vec::new(),
             composite: None,
+            round_prices: RoundPriceBook::new(),
         }
     }
+    #[must_use]
     pub fn with_config(
         config: PoAConfig,
         validators: Vec<Address>,
         keypair: Option<KeyPair>,
     ) -> Self {
-        PoAEngine {
+        Self {
             config,
             keypair,
             signer: None,
             authorities: validators,
             composite: None,
+            round_prices: RoundPriceBook::new(),
         }
     }
 
@@ -151,7 +157,7 @@ impl PoAEngine {
         self
     }
 
-    /// Validators allowed to lead or validate in this PoA domain right now.
+    /// Validators allowed to lead or validate in this `PoA` domain right now.
     ///
     /// Admission is decided by [`crate::registry::poa_onboarding`], recomputed
     /// at each block close and held in [`AccountState`] so every node agrees.
@@ -176,7 +182,7 @@ impl PoAEngine {
     ///
     /// The first attempt treated an empty admission registry as "nobody is
     /// admitted", which is right for a permissioned domain and wrong for
-    /// every other chain: a plain PoA devnet that never opted into admission
+    /// every other chain: a plain `PoA` devnet that never opted into admission
     /// control would have been unable to produce its first block. Two
     /// different situations - *gated and nobody let in* versus *not gated* -
     /// had been collapsed into the same silence.
@@ -217,7 +223,7 @@ impl PoAEngine {
             .collect()
     }
 
-    /// Deterministic leader selection for PoA.
+    /// Deterministic leader selection for `PoA`.
     ///
     /// Replaces pure round-robin (`block_index % n`) with a hash mix over
     /// `block_index` and the active validator set fingerprint so the next
@@ -252,13 +258,14 @@ impl PoAEngine {
     }
 
     /// VRF-like leader slot selection in `[0, n)`.
-    /// Added previous_block_hash as an
+    /// Added `previous_block_hash` as an
     /// Entropy source. Previously the leader was fully deterministic from
-    /// Public inputs (block_index + validator set), allowing DoS/bribery
+    /// Public inputs (`block_index` + validator set), allowing DoS/bribery
     /// Attacks. Now the leader is unpredictable until the previous block
     /// Is produced, since its hash is unknown beforehand.
     /// Test-only convenience wrapper.
     #[cfg(test)]
+    #[must_use]
     pub fn leader_slot(block_index: u64, active_validators: &[&Validator]) -> Option<usize> {
         Self::leader_slot_with_entropy(block_index, active_validators, &[0u8; 32], 0)
     }
@@ -276,6 +283,7 @@ impl PoAEngine {
     /// slot's leader. (Reordering an existing transaction set changes the hash
     /// at identical size and gas cost, so size and gas do not price it; the
     /// grandparent seed is what takes the choice away.)
+    #[must_use]
     pub fn leader_slot_with_entropy(
         block_index: u64,
         active_validators: &[&Validator],
@@ -346,11 +354,14 @@ impl PoAEngine {
         // same floor validation applies. A slot whose round-0 leader is
         // offline therefore advances one round per timeout instead of
         // stalling forever.
-        // One pricing rule for both sides: `affordable_leader_round` is what
-        // validation enforces, so a producer can never claim a round this node
-        // would not itself accept.
+        // Validation prices a claim from the shared parent stamp alone; this
+        // cap is the producer's own, stricter schedule (it also counts how long
+        // ago *this* node adopted the parent), so an authority never claims a
+        // round it would refuse from a peer - while a peer that paces itself
+        // differently is still judged on the shared stamp (RT-001).
         let round_cap = parent_timestamp.map_or(MAX_LEADER_ROUNDS, |prev_ts| {
-            affordable_leader_round(prev_ts, now_millis())
+            self.round_prices
+                .claimable_round_for(&block.previous_hash, prev_ts, now_millis())
         });
 
         for round in 0..=round_cap {
@@ -466,7 +477,7 @@ impl PoAEngine {
 }
 
 impl ConsensusEngine for PoAEngine {
-    /// The identity master registry opens writes on the PoA authority's
+    /// The identity master registry opens writes on the `PoA` authority's
     /// chain and nowhere else (identity architecture note). This is that declaration:
     /// the gate reads it from the engine the node itself started with.
     fn domain_kind(&self) -> crate::domain::ConsensusKind {
@@ -533,10 +544,10 @@ impl ConsensusEngine for PoAEngine {
         chain: &[Block],
         state: &AccountState,
     ) -> Result<(), ConsensusError> {
-        if block.hash != block.calculate_hash() {
-            return Err(ConsensusError("Invalid block hash".into()));
-        }
         if block.index == 0 {
+            if block.hash != block.calculate_hash() {
+                return Err(ConsensusError("Invalid block hash".into()));
+            }
             return Ok(());
         }
         if let Some(prev_block) = chain.last() {
@@ -602,16 +613,12 @@ impl ConsensusEngine for PoAEngine {
                     // may sit up to `MAX_FUTURE_BLOCK_TIME_MS` ahead of this
                     // node, which makes rounds 0..=5 affordable the moment the
                     // parent lands (CWE-807). Price the claim against this
-                    // node's clock with the same function the producer clamps
-                    // itself with, so an authority cannot publish a valid block
-                    // for a round another authority leads.
-                    // Priced from the parent's stamp, which every node
-                    // holding the parent reads the same way: a node-local
-                    // sighting put the same claim on different sides of the
-                    // boundary wherever nodes booted or synced seconds apart,
-                    // and a claim refused here is a block refused for good.
-                    // A future stamp buys no round, on any node.
-                    let affordable = affordable_leader_round(prev.timestamp, now_millis());
+                    // node's clock, from the shared parent stamp and from
+                    // nothing else: an authority's own view of when the parent
+                    // landed cannot decide another authority's block (RT-001,
+                    // where exactly that input forked a PoS network for good).
+                    let now_ms = now_millis();
+                    let affordable = affordable_leader_round(prev.timestamp, now_ms);
                     if round > affordable {
                         return Err(ConsensusError(format!(
                             "PoA leader round {round} claimed before it elapsed: only round \
@@ -619,6 +626,9 @@ impl ConsensusEngine for PoAEngine {
                         )));
                     }
                 }
+            }
+            if block.hash != block.calculate_hash() {
+                return Err(ConsensusError("Invalid block hash".into()));
             }
             // V5-SECURITY-12: the seed must match the one `prepare_common`
             // used - the grandparent, because the parent's hash is the
@@ -647,6 +657,22 @@ impl ConsensusEngine for PoAEngine {
                     block.index, expected.address, producer
                 )));
             }
+            if !expected.pq_public_key.is_empty() {
+                match block.composite_pq_key() {
+                    Some(pq) if pq == expected.pq_public_key.as_slice() => {}
+                    _ => {
+                        return Err(ConsensusError(
+                            "PoA block signature's ML-DSA-65 key is not the authority's registered key"
+                                .into(),
+                        ));
+                    }
+                }
+            } else if block.composite_pq_key().is_some() {
+                return Err(ConsensusError(
+                    "PoA block signature's ML-DSA-65 key is not the authority's registered key"
+                        .into(),
+                ));
+            }
 
             info!(
                 "PoA: Block {} signature verified (producer: {})",
@@ -658,6 +684,12 @@ impl ConsensusEngine for PoAEngine {
             ));
         }
         Ok(())
+    }
+    fn note_block_seen(&self, block_hash: &str, at_ms: u128) {
+        self.round_prices.note_tip_block(block_hash, at_ms);
+    }
+    fn round_price_sightings(&self) -> Vec<(String, u128)> {
+        self.round_prices.snapshot()
     }
     fn consensus_type(&self) -> &'static str {
         "PoA"
@@ -846,7 +878,7 @@ mod tests {
     }
 
     /// A state where every listed address is an active validator *and* holds a
-    /// live PoA admission record in domain 0.
+    /// live `PoA` admission record in domain 0.
     fn admitted_state(addrs: &[Address]) -> AccountState {
         let mut state = AccountState::new();
         for a in addrs {
@@ -1043,7 +1075,8 @@ mod tests {
     }
 
     /// an authority whose key set holds its ML-DSA-65 key signs the
-    /// composite block form, and the block verifies.
+    /// composite block form, and the block verifies only against the
+    /// authority's registered `pq_public_key`.
     #[test]
     fn a_poa_authority_with_a_pq_key_signs_composite_blocks() {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
@@ -1059,6 +1092,51 @@ mod tests {
         assert_eq!(block.producer, Some(pubkey));
         assert!(block.composite_pq_key().is_some());
         assert!(block.verify_signature());
+
+        let pq_bytes = block.composite_pq_key().unwrap().clone();
+        let unregistered_err = engine.validate_block(&block, &[], &state).unwrap_err();
+        assert!(
+            unregistered_err
+                .to_string()
+                .contains("ML-DSA-65 key is not the authority's registered key"),
+            "composite PoA block with unregistered PQ key must be rejected: {unregistered_err}"
+        );
+
+        let wrong_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let mut wrong_block = Block::new(1, "prev".into(), vec![]);
+        PoAEngine::new(PoAConfig::default(), Some(wrong_keys.sig_key.clone()))
+            .with_composite_key(wrong_keys.composite_keypair().unwrap())
+            .sign_prepared(
+                &mut wrong_block,
+                Some(Address::from(wrong_keys.sig_key.public_key_bytes())),
+            )
+            .unwrap();
+        state.validators.get_mut(&pubkey).unwrap().pq_public_key =
+            wrong_block.composite_pq_key().unwrap().clone();
+        let mismatch_err = engine.validate_block(&block, &[], &state).unwrap_err();
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("ML-DSA-65 key is not the authority's registered key"),
+            "composite PoA block with mismatched PQ key must be rejected: {mismatch_err}"
+        );
+
+        state.validators.get_mut(&pubkey).unwrap().pq_public_key = pq_bytes;
+        engine.validate_block(&block, &[], &state).unwrap();
+
+        let mut classical_only = Block::new(1, "prev".into(), vec![]);
+        classical_only.producer = Some(pubkey);
+        classical_only.sign(&keys.sig_key);
+        assert!(classical_only.composite_pq_key().is_none());
+        let skip_err = engine
+            .validate_block(&classical_only, &[], &state)
+            .expect_err("Ed25519-only PoA block must not bypass registered ML-DSA-65 key");
+        assert!(
+            skip_err
+                .to_string()
+                .contains("ML-DSA-65 key is not the authority's registered key"),
+            "missing composite PQ signature must be rejected: {skip_err}"
+        );
     }
 
     #[test]
