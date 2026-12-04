@@ -4,11 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, consensus-of-consensuses]
+    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
+  # On demand, for issue 203: the external-domain contract compile must be
+  # startable on a blocked head without pushing to it. Same per-ref
+  # concurrency group as the event runs, so no extra queue lane.
+  workflow_dispatch:
 
 concurrency:
   group: solidity-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 permissions:
   contents: read
@@ -28,7 +32,7 @@ jobs:
       # and must not drift with a floating compiler download.
       - name: Install solc 0.8.26
         run: |
-          curl -sSL -o /tmp/solc \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/solc \
             https://github.com/ethereum/solidity/releases/download/v0.8.26/solc-static-linux
           echo "d5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93f149ef  /tmp/solc" \
             | sha256sum -c -
@@ -49,7 +53,7 @@ jobs:
           echo "compiled ${#files[@]} file(s)"
 
   forge-test:
-    name: Foundry tests (F01-F06, Graft, Mikoriza)
+    name: Foundry tests (FinalityVerifier, AppBinding, Mikoriza)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -58,7 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master 2026-09-12
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: 1.97.1
 
@@ -66,7 +70,7 @@ jobs:
       # the pinned solc above.
       - name: Install Foundry v1.3.5
         run: |
-          curl -sSL -o /tmp/foundry.tgz \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/foundry.tgz \
             https://github.com/foundry-rs/foundry/releases/download/v1.3.5/foundry_v1.3.5_linux_amd64.tar.gz
           echo "9746c51f76c57ee2b099aa67d8b6fb8a93c82175671b654b1b8fd8ddba8e3b42  /tmp/foundry.tgz" \
             | sha256sum -c -
@@ -76,7 +80,7 @@ jobs:
 
       - name: Install solc 0.8.26 for forge
         run: |
-          curl -sSL -o /tmp/solc \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/solc \
             https://github.com/ethereum/solidity/releases/download/v0.8.26/solc-static-linux
           echo "d5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93f149ef  /tmp/solc" \
             | sha256sum -c -
@@ -95,7 +99,7 @@ jobs:
 
       # The BLS-only challenge window needs the real pairing precompile:
       # under prague the classical half verifies for the Rust-generated
-      # fixture and ML-DSA stays absent, which is the regime F02/F05/F06
+      # fixture and ML-DSA stays absent, which is the classical-only window regime these tests
       # pin (pending -> challenge -> settle).
       - name: "forge test (prague: BLS-only challenge window)"
         run: >-
@@ -115,5 +119,5 @@ jobs:
             sleep 1
           done
           from=$(cast rpc --rpc-url http://127.0.0.1:8546 eth_accounts | tr -d '[]"' | cut -d, -f1)
-          forge create --root contracts --offline graft/GraftExecutor.sol:GraftExecutor \
+          forge create --root contracts --offline app_binding/AppBindingExecutor.sol:AppBindingExecutor \
             --rpc-url http://127.0.0.1:8546 --unlocked --from "$from" --broadcast

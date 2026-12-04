@@ -30,7 +30,7 @@ permissions:
 
 concurrency:
   group: provenance-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 jobs:
   sbom-attestation:
@@ -54,7 +54,7 @@ jobs:
           toolchain: "1.97.1"
 
       - name: protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
 
       - name: SBOM uret (CycloneDX)
         run: cargo run --release --manifest-path xtask/tools/Cargo.toml -- generate-sbom

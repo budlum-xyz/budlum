@@ -1,20 +1,23 @@
-name: Fuzz Nightly
+name: Fuzz Weekly Full Sweep
 
-# Long fuzz runs. Every night at 03:17 UTC each target is fuzzed for 4 hours;
+# Long fuzz runs. Every Sunday at 00:17 UTC each target is fuzzed for 4 hours;
 # each target runs in its own matrix job (the GitHub job ceiling is 6 hours, so
 # 5x4h in a single job is impossible and the matrix is mandatory).
 # The corpus is cached on every run and restored on the next (a growing corpus =
 # deepening coverage). If a crash is found it is uploaded as an artifact and the
-# job FAILS.
+# job FAILS. The former daily matrix consumed roughly 50 runner-hours per run
+# before the last target expansion and held four of the shared runners nearly
+# continuously. Weekly keeps every target and the full four-hour budget while
+# leaving capacity for pull-request gates.
 
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 0 * * 0"
   workflow_dispatch:
 
 concurrency:
   group: fuzz-nightly-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 permissions:
   contents: read
@@ -26,6 +29,9 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
+      # Twelve four-hour jobs at once took the whole shared runner pool and left
+      # pull request checks queued for hours. Same coverage, four at a time.
+      max-parallel: 4
       matrix:
         target:
           - block_deserialize
@@ -58,6 +64,14 @@ jobs:
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
           - bud3_qr_frame_decode
+          # The aggregation layer: a claim frame arrives from any peer and in
+          # every block body, an envelope from any peer. Both parsers read
+          # lengths from a header before anything else.
+          - agg_claim_frame_decode
+          - agg_envelope_decode
+          # The header segment check decides which headers a finality
+          # certificate may name, and a peer supplies the segment.
+          - light_client_header_chain
           # BPQS WOTS chain-walk refusal safety (crates/bpqs). Runs the
           # quick gate too; here it gets the deep budget.
           - bpqs_wots_reject
@@ -85,8 +99,8 @@ jobs:
       # already installs protoc this way, so this also removes the last
       # inconsistency.
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        run: python3 .github/scripts/install_protoc.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
           shared-key: fuzz

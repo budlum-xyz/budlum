@@ -34,10 +34,16 @@ services:
     container_name: testnet-ceremony
     volumes:
       - ceremony:/home/budlum/ceremony
+    environment:
+      - RUST_LOG=info
+      # The ceremony seals the rehearsal wallets, so it needs the password the
+      # scenarios sign with. Throwaway value; this stack is loopback-only.
+      - BUD_WALLET_PASSWORD=rehearsal-only-password
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -eu
+        umask 077
         dir=/home/budlum/ceremony
         [ -f "$$dir/genesis.json" ] && exit 0
         mkdir -p "$$dir/operators"
@@ -52,25 +58,47 @@ services:
             | sed -n 's/^bootnode (config \[p2p\] bootnodes): "\(.*\)"$$/\1/p' > "$$dir/validator$$i.bootnode"
         done
         faucet=$$(budlum-faucet keygen --out "$$dir/faucet.seed" | sed -n 's/^faucet address: 0x//p')
+        # The scenarios sign with these. They are ceremony output because a
+        # `.bud` name is created by a primary seller settling a Primary offer,
+        # and the seller list is a hashed genesis field: an address created
+        # after the ceremony could never be one.
+        alice=$$(bud wallet create --key-file "$$dir/alice.key" | sed -n 's/^address: 0x//p')
+        bud wallet create --key-file "$$dir/bob.key" > /dev/null
+        # The testnet template has a 2025 timestamp. Use the wall clock just
+        # like the devnet ceremony, or the slot ladder starts years behind.
+        stamp_ms=$$(date +%s%3N)
         bud genesis assemble --network testnet --operators "$$dir/operators" \
+          --timestamp-ms "$$stamp_ms" \
           --community "$$faucet" \
           --liquidity 5151515151515151515151515151515151515151515151515151515151515151 \
           --ecosystem 5252525252525252525252525252525252525252525252525252525252525252 \
           --team 5353535353535353535353535353535353535353535353535353535353535353 \
           --burn-reserve 5454545454545454545454545454545454545454545454545454545454545454 \
-          --out "$$dir/genesis.json"
+          --bns-primary-seller "$$alice" \
+          --out "$$dir/genesis.tmp"
+        mv "$$dir/genesis.tmp" "$$dir/genesis.json"
     restart: "no"
 
   validator1:
     <<: *node
     container_name: testnet-validator1
+    networks:
+      testnet-local:
+        ipv4_address: 172.28.1.10
     volumes:
       - validator1_data:/home/budlum/data
       - ceremony:/home/budlum/ceremony:ro
-      - ./testnet-local-validator.sh:/home/budlum/testnet-local-validator.sh:ro
+      - ./testnet-local-validator.py:/home/budlum/testnet-local-validator.py:ro
     # Two seats share a container, never a key, port, database, or process.
-    entrypoint: ["/bin/sh", "/home/budlum/testnet-local-validator.sh"]
+    entrypoint: ["python3", "/home/budlum/testnet-local-validator.py"]
     command: ["1", "5", "validator2"]
+    # Two validator seats start in this container. Wait for both P2P sockets;
+    # a single ready seat cannot bootstrap all eight peers safely.
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001 && exec 4<>/dev/tcp/127.0.0.1/5002'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -78,48 +106,81 @@ services:
   validator2:
     <<: *node
     container_name: testnet-validator2
+    networks:
+      testnet-local:
+        ipv4_address: 172.28.2.10
     volumes:
       - validator2_data:/home/budlum/data
       - ceremony:/home/budlum/ceremony:ro
-      - ./testnet-local-validator.sh:/home/budlum/testnet-local-validator.sh:ro
+      - ./testnet-local-validator.py:/home/budlum/testnet-local-validator.py:ro
     # Two seats share a container, never a key, port, database, or process.
-    entrypoint: ["/bin/sh", "/home/budlum/testnet-local-validator.sh"]
+    entrypoint: ["python3", "/home/budlum/testnet-local-validator.py"]
     command: ["2", "6", "validator1"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001 && exec 4<>/dev/tcp/127.0.0.1/5002'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       ceremony:
         condition: service_completed_successfully
+      validator1:
+        condition: service_healthy
 
   validator3:
     <<: *node
     container_name: testnet-validator3
+    networks:
+      testnet-local:
+        ipv4_address: 172.28.3.10
     volumes:
       - validator3_data:/home/budlum/data
       - ceremony:/home/budlum/ceremony:ro
-      - ./testnet-local-validator.sh:/home/budlum/testnet-local-validator.sh:ro
+      - ./testnet-local-validator.py:/home/budlum/testnet-local-validator.py:ro
     # Two seats share a container, never a key, port, database, or process.
-    entrypoint: ["/bin/sh", "/home/budlum/testnet-local-validator.sh"]
+    entrypoint: ["python3", "/home/budlum/testnet-local-validator.py"]
     command: ["3", "7", "validator1"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001 && exec 4<>/dev/tcp/127.0.0.1/5002'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       ceremony:
         condition: service_completed_successfully
+      validator1:
+        condition: service_healthy
 
   validator4:
     <<: *node
     container_name: testnet-validator4
+    networks:
+      testnet-local:
+        ipv4_address: 172.28.4.10
     volumes:
       - validator4_data:/home/budlum/data
       - ceremony:/home/budlum/ceremony:ro
-      - ./testnet-local-validator.sh:/home/budlum/testnet-local-validator.sh:ro
+      - ./testnet-local-validator.py:/home/budlum/testnet-local-validator.py:ro
     # Two seats share a container, never a key, port, database, or process.
-    entrypoint: ["/bin/sh", "/home/budlum/testnet-local-validator.sh"]
+    entrypoint: ["python3", "/home/budlum/testnet-local-validator.py"]
     command: ["4", "8", "validator1"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001 && exec 4<>/dev/tcp/127.0.0.1/5002'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       ceremony:
         condition: service_completed_successfully
+      validator1:
+        condition: service_healthy
 
   rpc:
     <<: *node
     container_name: testnet-rpc
+    networks:
+      testnet-local:
+        ipv4_address: 172.28.5.10
     ports:
       - "127.0.0.1:28545:8545"
     volumes:
@@ -131,6 +192,7 @@ services:
       # without an API key; the method class table bounds what it can do.
       - BUDLUM_RPC_AUTH_REQUIRED=0
       - BUDLUM_RPC_ALLOWED_IPS=
+      - BUDLUM_RPC_RATE_LIMIT_PER_MINUTE=600
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
@@ -145,6 +207,8 @@ services:
     depends_on:
       ceremony:
         condition: service_completed_successfully
+      validator1:
+        condition: service_healthy
 
   faucet:
     <<: *node
@@ -163,6 +227,13 @@ services:
       - "--listen=0.0.0.0:18600"
       # Local rehearsal only; Docker's NAT can make clients share one IP.
       - "--allow-direct"
+    # The image probes the node's RPC listener; the faucet instead exposes /health.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:18600/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
     depends_on:
       - rpc
 
@@ -179,6 +250,13 @@ services:
       - "--db=/home/budlum/data/indexer"
       - "--listen=0.0.0.0:18700"
       - "--allow-direct"
+    # The image probes node RPC, not the indexer's own liveness endpoint.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:18700/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
     depends_on:
       - rpc
 
@@ -196,9 +274,8 @@ services:
       - testnet-local
 
   grafana:
-    # Tag pin; move it to a reviewed digest before this file serves anything
-    # beyond a local rehearsal (the Prometheus pin above is the model).
-    image: grafana/grafana:11.2.0
+    # Pinned to the manifest-list digest of grafana/grafana:11.2.0.
+    image: grafana/grafana:11.2.0@sha256:408afb9726de5122b00a2576763a8a57a3c86d5b0eff5305bc994ceb3eb96c3f
     container_name: testnet-grafana
     ports:
       - "127.0.0.1:23000:3000"
@@ -218,6 +295,15 @@ volumes:
   faucet_data:
   indexer_data:
 
+# Place each P2P node container in its own /24 inside a /16 bridge network so
+# the nine rehearsal processes (eight validator seats plus RPC) stay within
+# Network::Testnet's H5.1 max_peers_per_subnet = 4 eclipse bound without
+# weakening subnet enforcement.
 networks:
   testnet-local:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+          ip_range: 172.28.0.0/24
+          gateway: 172.28.0.1

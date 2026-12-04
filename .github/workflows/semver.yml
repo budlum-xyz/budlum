@@ -1,20 +1,42 @@
 name: Semver Check
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
+  # Heavy battery. It runs on pull requests to `main` (the PR that merges the
+  # stack), on demand and on pushes to `main`. A stacked pull request (base
+  # `testnet-quantum` or `testnet`) runs the PR gates in ci.yml,
+  # security-audit.yml, semgrep.yml and the other light workflows, and skips the
+  # jobs of this file through the job-level condition: GitHub evaluates the
+  # `branches` filter of a stacked pull request against the root of the stack,
+  # so the filter alone does not keep it out. This keeps one push from queueing
+  # more work than the shared runner pool can finish before the next push cancels it.
+  #
+  # 2026-11-27: `testnet-50` was added to this trigger and to the job
+  # condition(s) below. It was a delivery base with an open pull request into
+  # it, and the condition named only `main` and `consensus-of-consensuses`, so
+  # the job(s) of this file reported `skipped` there. GitHub counts a skipped
+  # job as a passing check, so the branch looked gated and was not. The gate
+  # `ci-full-battery-parity` now fails when a branch listed in
+  # `.github/workflows/ci-full-battery-branches.txt` is left out of either place.
   pull_request:
-    branches: [main]
+    branches: [main, consensus-of-consensuses, testnet-50, agg-phase-2, agg/phase-2-sig-claims, agg/phase-3-recursion-stark, agg/phase-4-program-claims, audit-2026-11-16, audit-testnet-2026-11, budlum, budlum-4-you, budlum-osv-coverage-agent, budlum-unification, budlum-universal, diag-rehearsal-a, diag-rehearsal-b, ortak-teslim]
 
 concurrency:
   group: semver-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 permissions:
   contents: read
 
 jobs:
   semver-check:
+    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
+    # does not start this job; a pull request into a delivery base listed in
+    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
+    # at the top of the file; the gate is `ci-full-battery-parity`.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
     # CI Expansion item 5: cargo-semver-checks, public API breakage detection.
     #
     # Hardening (2026-07-21): the old version carried `continue-on-error: true` on
@@ -61,14 +83,14 @@ jobs:
         # On nightly 'rustdoc' is NOT a separate component, it is part of the rustc
         # component (rustup: exit 1 with "did you mean 'rust-docs'?", 2026-07-21 CI evidence).
         run: rustup toolchain install nightly-2026-07-19 --profile minimal
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
           # In the two-checkout layout there is no Cargo.toml at the workspace root;
           # rust-cache's `cargo metadata` call blows up at the root (Error log).
           workspaces: ./current
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 current/.github/scripts/install_protoc.py
       - name: Install cargo-semver-checks (locked)
         run: cargo +1.97.1 install cargo-semver-checks --locked
       - name: Gate canary (vacuous-gate protection)

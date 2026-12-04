@@ -22,12 +22,12 @@ name: OSV Scanner
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
   push:
     branches: [main]
   schedule:
     # Weekly: a new advisory can be published without the code changing.
-    - cron: "0 5 * * 1"
+    - cron: "0 10 * * 1" # Monday 10:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -35,13 +35,16 @@ permissions:
 
 concurrency:
   group: osv-scanner-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 jobs:
   osv-scan:
     name: OSV Scanner (OSV.dev = RustSec + GHSA + NVD)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,7 +53,7 @@ jobs:
       - name: Install osv-scanner v2.4.0 (version + sha256 pinned)
         run: |
           set -euo pipefail
-          curl -sSfL -o /tmp/osv-scanner \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/osv-scanner \
             https://github.com/google/osv-scanner/releases/download/v2.4.0/osv-scanner_linux_amd64
           echo "15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0  /tmp/osv-scanner" | sha256sum -c -
           sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
@@ -90,7 +93,7 @@ jobs:
           fi
           echo "Canary caught -> the OSV alarm works."
 
-      # fuzz/Cargo.lock ve crates/wallet-core/Cargo.lock buraya sonradan eklendi.
+      # fuzz/Cargo.lock and crates/wallet-core/Cargo.lock were added here later.
       # The repository has four lockfiles and the scan read two of them. The fuzz
       # lock carries the same 23 git packages as the root lock plus its own
       # carries; wallet-core carries BIP39 and SLIP-0010 key derivation,
@@ -103,6 +106,45 @@ jobs:
       # lockfile scanned" step below caught exactly this: because budlum-explorer is its own
       # workspace it does not enter the root lock, and before being added to the
       # list by hand it was out of scope. The gate worked.
+      - name: Generate OSV SARIF report
+        run: |
+          set -uo pipefail
+          set +e
+          osv-scanner scan source \
+            --format=sarif \
+            --output=osv-scanner.sarif \
+            --config=osv-scanner.toml \
+            --lockfile=Cargo.lock \
+            --lockfile=budzero/Cargo.lock \
+            --lockfile=crates/ai-inference/Cargo.lock \
+            --lockfile=crates/bpqs/Cargo.lock \
+            --lockfile=crates/bud-codec/Cargo.lock \
+            --lockfile=crates/budlum-explorer/Cargo.lock \
+            --lockfile=crates/budlum-nipopow/Cargo.lock \
+            --lockfile=crates/budlum-types/Cargo.lock \
+            --lockfile=crates/note-packing/Cargo.lock \
+            --lockfile=crates/uel-abi/Cargo.lock \
+            --lockfile=crates/wallet-core/Cargo.lock \
+            --lockfile=fuzz/Cargo.lock \
+            --lockfile=kani/Cargo.lock \
+            --lockfile=mobile/core/Cargo.lock \
+            --lockfile=mobile/ffi/Cargo.lock \
+            --lockfile=mobile/tools/log-analyzer/Cargo.lock \
+            --lockfile=xtask/gates/Cargo.lock \
+            --lockfile=xtask/release/Cargo.lock \
+            --lockfile=xtask/tools/Cargo.lock
+          status=$?
+          set -e
+          if [ "$status" -gt 1 ] || [ ! -s osv-scanner.sarif ]; then
+            echo "::error::osv-scanner failed with status $status without producing SARIF"
+            exit 1
+          fi
+      - name: Upload OSV SARIF (Security tab)
+        if: always()
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: osv-scanner.sarif
+          category: osv-scanner
       - name: Scan - every lockfile in the repository (a finding = fail)
         run: |
           set -euo pipefail
@@ -110,16 +152,23 @@ jobs:
             --config=osv-scanner.toml \
             --lockfile=Cargo.lock \
             --lockfile=budzero/Cargo.lock \
-            --lockfile=fuzz/Cargo.lock \
-            --lockfile=crates/wallet-core/Cargo.lock \
-            --lockfile=crates/note-packing/Cargo.lock \
-            --lockfile=crates/bpqs/Cargo.lock \
-            --lockfile=xtask/gates/Cargo.lock \
-            --lockfile=xtask/tools/Cargo.lock \
             --lockfile=crates/ai-inference/Cargo.lock \
+            --lockfile=crates/bpqs/Cargo.lock \
+            --lockfile=crates/bud-codec/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
-            --lockfile=bud/Cargo.lock \
-            --lockfile=xtask/release/Cargo.lock
+            --lockfile=crates/budlum-nipopow/Cargo.lock \
+            --lockfile=crates/budlum-types/Cargo.lock \
+            --lockfile=crates/note-packing/Cargo.lock \
+            --lockfile=crates/uel-abi/Cargo.lock \
+            --lockfile=crates/wallet-core/Cargo.lock \
+            --lockfile=fuzz/Cargo.lock \
+            --lockfile=kani/Cargo.lock \
+            --lockfile=mobile/core/Cargo.lock \
+            --lockfile=mobile/ffi/Cargo.lock \
+            --lockfile=mobile/tools/log-analyzer/Cargo.lock \
+            --lockfile=xtask/gates/Cargo.lock \
+            --lockfile=xtask/release/Cargo.lock \
+            --lockfile=xtask/tools/Cargo.lock
 
       # So the list above never shrinks: every Cargo.lock in the repository must
       # be scanned. If a new sub-crate is added and its lock silently stays out

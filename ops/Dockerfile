@@ -40,6 +40,10 @@ WORKDIR /build
 # producing a bit-for-bit different binary.
 COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml ./
 COPY src/ ./src/
+# The VM-family modules embed these reviewed contract sources with
+# include_bytes! at compile time. They are not Cargo path dependencies, so
+# copying only src/ makes the release build fail for all four families.
+COPY contracts/object-layer/ ./contracts/object-layer/
 COPY benches/ ./benches/
 COPY proto/ ./proto/
 COPY budzero/ ./budzero/
@@ -48,6 +52,9 @@ COPY budzero/ ./budzero/
 # anything, it fails to resolve, which is how this line came to be missing
 # and be noticed the same hour.
 COPY crates/note-packing/ ./crates/note-packing/
+COPY crates/uel-abi/ ./crates/uel-abi/
+COPY crates/budlum-types/ ./crates/budlum-types/
+COPY crates/bud-codec/ ./crates/bud-codec/
 # Optional feature-gated research crate (`bpqs-research`); path dependencies
 # must exist in the build context even when their feature is off.
 COPY crates/bpqs/ ./crates/bpqs/
@@ -72,7 +79,7 @@ RUN pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" && \
     actual="${version_line#rustc }" && \
     actual="${actual%% *}" && \
     if [ "$pinned" != "$actual" ]; then \
-      echo "HATA: imaj rustc $actual tasiyor, rust-toolchain.toml $pinned pinliyor" >&2; \
+      echo "ERROR: image carries rustc $actual while rust-toolchain.toml pins $pinned" >&2; \
       exit 1; \
     fi && \
     echo "toolchain OK: rustc $actual == rust-toolchain.toml $pinned"
@@ -87,46 +94,30 @@ RUN PROTOC=/usr/bin/protoc cargo build --release --locked && \
     cp target/release/budlum-indexer /usr/local/bin/budlum-indexer
 
 # ── Stage 2: Runtime ────────────────────────────────────────
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
 
-# The base digest is refreshed deliberately, and the packages below are listed
-# explicitly although the image already carries them. Both are fixes for
-# findings in the Security tab, and each one was measured rather than assumed:
-#
-#   * Digest. The previous pin (88200866...) shipped liblzma5 5.4.1-1, which
-#     Trivy flags for DLA-4783-1 / TEMP-1147318-639065 (fixed in 5.4.1-1+deb12u2).
-#     The digest pinned here carries 5.4.1-1+deb12u2, read out of
-#     /var/lib/dpkg/status of the pulled image - not inferred from the tag.
-#   * tzdata. The image - including the digest pinned above - ships
-#     2026c-0+deb12u1, while bookworm-security publishes 2026e-0+deb12u1, the
-#     version DLA-4854-1 names as fixed. A digest bump alone does not move it
-#     (the snapshot in the image predates the upload), so the package is
-#     installed by name after `apt-get update` and apt selects the candidate.
-#   * libpcre2-8-0 and perl-base. The earlier digest shipped 10.42-1 and
-#     5.36.0-7+deb12u3, which Trivy flagged for CVE-2026-86145, CVE-2026-89161
-#     and the perl-base set; the patched revisions are 10.42-1+deb12u2 and
-#     5.36.0-7+deb12u4. The names stay listed so a future digest that slides
-#     back cannot reintroduce them silently.
-#
-# Named installs are what keeps this off `apt-get upgrade` (hadolint DL3005):
-# only the packages with a published fix are moved, the rest of the image stays
-# at the revision the digest pins.
-#
-# What this does NOT do: close the remaining base-image findings. Of the 197
-# Trivy alerts on this image (2026-10-25), 193 name no fixed version at all -
-# Debian has not published a fix for them in bookworm, so no change inside this
-# tree can close one. They are reported on purpose (docker-smoke sets
-# `ignore-unfixed: false` for the SARIF step) and the gate blocks only the
-# fixable ones; that split is deliberate, see .github/workflows/docker-smoke.yml.
-# hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    openssl \
+# Runtime stage migrated from debian:bookworm-slim (which carried 305 unfixed
+# Debian no-dsa Trivy OS advisories) to digest-pinned Chainguard Wolfi glibc
+# runtime. The Stage 1 binaries link only against glibc (`libc.so.6`, `libm.so.6`,
+# `ld-linux-x86-64.so.2`) and `libgcc_s.so.1`, while `coreutils`, `curl`, `grep`,
+# `sed`, `bash` and `shadow` preserve `date +%s%3N` in `ops/docker-compose.yml`
+# ceremony, the `node1` operator RPC healthcheck, and deterministic UID 1000 setup.
+# The eight-seat rehearsal's validator entrypoint is Python. The builder's
+# Python does not carry into this runtime image; install it explicitly.
+# hadolint ignore=DL3018
+RUN apk update && apk upgrade --no-cache && apk add --no-cache \
+    bash \
+    ca-certificates-bundle \
+    coreutils \
     curl \
-    libpcre2-8-0 \
-    perl-base \
-    tzdata \
-    && rm -rf /var/lib/apt/lists/*
+    glibc \
+    grep \
+    libgcc \
+    openssl \
+    python3 \
+    sed \
+    shadow \
+    tzdata
 
 COPY --from=builder /usr/local/bin/budlum-core /usr/local/bin/budlum-core
 # The CLI runs the validator key generation and the genesis ceremony
@@ -161,13 +152,13 @@ EXPOSE 4001 8545 8546 9090
 # `curl` is kept in the runtime image for this legitimate health check use.
 # If the container is up but the RPC port does not answer it is marked unhealthy.
 # The JSON form is hadolint DL3025's; the healthy/unhealthy decision is made by
-# curl's connect/timeout exit status, see P61-F03 below.
+# curl's connect/timeout exit status (see note below).
 # F-20: JSON-RPC probe on the public listener the image actually binds
 # (8545). Compose's operator listener (8546) is opt-in via
 # --rpc-operator-listener; a default `docker run` never opens it, so a
 # probe there would mark a live rpc-role node unhealthy. A bare GET of
 # / is not a JSON-RPC request.
-# P61-F03: no `-f`. The image and compose run with RPC auth required and the
+# Deliberately omit `-f`: The image and compose run with RPC auth required and the
 # probe carries no key, so the listener answers 401; `-f` turned that live
 # answer into an unhealthy container. Without it curl exits 0 on any HTTP
 # response and non-zero only when the port does not answer (connect failure

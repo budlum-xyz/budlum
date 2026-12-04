@@ -28,56 +28,42 @@ bpqs-research = ["dep:budlum-bpqs"]
 # and it only builds when somebody turns this on by hand. Cargo warns about a
 # required-features entry with no matching feature, and this is the declaration
 # that silences the warning without making the bench part of any normal build.
+# The native aggregation backend: the proof of a claim frame is the list of
+# its objects. It saves no bytes and does not bind the aggregator of a
+# segment, so it is for devnet builds and tests only. It is never a default
+# feature, and the `agg-native-backend-is-devnet-only` gate keeps it so.
+agg-native-backend = []
 __bench_domain_throughput_disabled = []
 
 [dependencies]
 sha2 = "0.11"
 # B.U.D. 3.0 segment coding: RFC 6330 (RaptorQ), pinned exactly so the
 # golden symbol vectors lock the encoder version.
-raptorq = { version = "=2.0.0", default-features = false, features = ["std"] }
+raptorq = { version = "=2.0.2", default-features = false, features = ["std"] }
 # zlib for Three payload pack (only when it shrinks).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # G1 payload AEAD (T11): content bytes encrypted before A1 pack.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 # HPKE RFC 9180 with KEM 0x647a (X-Wing), HKDF-SHA256, ChaCha20-Poly1305.
-hpke = { version = "=0.15.0", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
 # ISO QR encode for Three optical frames (EC=L, mask pin). MIT/Apache.
-qrcode = { version = "0.14", default-features = false, features = [] }
+qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
 rqrr = "0.11"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-postcard = { version = "1.0", features = ["alloc"] }
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 sled = "0.34"
 
 # P2P Networking
 tokio = { version = "1", features = ["full"] }
-# libp2p is taken from the rust-libp2p tree rather than crates.io.
-#
-# 0.57.0 is tagged upstream but unpublished, and it is the only build that
-# closes three advisories:
-#
-#   GHSA-vxx9-2994-q338  yamux < 0.13.10            (libp2p-yamux 0.47 linked
-#                                                    0.12.1 *and* 0.13.10)
-#   GHSA-3v94-mw7p-v465  hickory-proto <= 0.25.2    (no patched 0.25.x exists)
-#   GHSA-q2qq-hmj6-3wpp  hickory-proto <= 0.26.0    (fixed in 0.26.1)
-#
-# Neither dependency is optional: `dns` is what makes /dns4 bootstrap
-# multiaddrs dialable, and yamux is the muxer. libp2p-yamux 0.48.0 drops the
-# 0.12 path for yamux 0.14; libp2p-dns 0.45.0 moves to hickory 0.26.
-#
-# This is a direct git dependency rather than [patch.crates-io] on purpose:
-# tools that re-resolve the manifest in a scratch directory (cargo-semver-checks
-# among them) do not carry the patch table across, and then fail to select a
-# version for a requirement crates.io cannot satisfy.
-#
-# Pinned by full revision so the source cannot move. cargo-deny keeps
-# `unknown-git = "deny"` and allow-lists only this host.
-#
-# Revisit when 0.57.0 is published: swap back to a plain version requirement.
-# `advisory_reachability` pins the reason so the pin cannot be forgotten.
-libp2p = { git = "https://github.com/libp2p/rust-libp2p", rev = "38b8a2c0e91bf6955f5357adcdd40d3b6683a0dd", features = [
+# libp2p 0.57.1 is published on crates.io. Cargo.lock fixes the resolved
+# registry versions and checksums; cargo-vet audits them without git-fork
+# audit-as-crates-io overrides. This release removes the vulnerable yamux
+# 0.12 and hickory-proto 0.25 paths while keeping DNS and yamux available.
+# `advisory_reachability` checks that the vulnerable paths do not return.
+libp2p = { version = "0.57.1", features = [
     "tokio",
     "tcp",
     # `dns` wraps the TCP transport in a resolving layer so that /dns4, /dns6
@@ -146,31 +132,34 @@ sha2_010 = { package = "sha2", version = "0.10" }
 # the CVE-2026-24850 and RUSTSEC-2025-0144 fixes) and `libcrux-ml-dsa` (portable
 # backend only: `simd128` and `simd256` stay off, so the AVX2 advisories
 # RUSTSEC-2026-0125 and RUSTSEC-2026-0126 have no code path here).
-ml-dsa = { version = "=0.1.1", features = ["alloc", "rand_core", "zeroize"] }
-libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
+ml-dsa = { version = "=0.1.2", features = ["alloc", "rand_core", "zeroize"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
 # SLH-DSA (FIPS 205): recovery key, Root Seal, cold committee. One library, so
 # the ACVP vectors in `tests/vectors/pq` are mandatory.
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # Secret seeds are wiped on drop. 1.9 is the floor libcrux-ml-dsa asks for
 # (through tls_codec), so one pin serves the PQ core and the HPKE module.
-zeroize = { version = "=1.9.1", features = ["alloc"] }
+zeroize = { version = "=1.9.2", features = ["alloc"] }
 # the wallet password is NFKD normalized before it enters the
 # root derivation. No default features: the crate needs no std or table extras.
-unicode-normalization = { version = "=0.1.24", default-features = false }
+unicode-normalization = { version = "=0.1.26", default-features = false }
 # quantum canary puzzles. Classical curves appear only as puzzles whose
 # solution proves a break; none of them is on an acceptance path.
 shake = "=0.1.0"
 p192 = { version = "=0.14.0-rc.15", default-features = false, features = ["arithmetic"] }
 p224 = { version = "=0.14.0-rc.15", default-features = false, features = ["arithmetic"] }
 hash2curve = { version = "0.14.0", default-features = false }
-k256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "hash2curve"] }
+# `schnorr`: the Babylon EOTS adapter verifies BIP340 signatures over
+# secp256k1. Pinned to the same k256 release as the ECDSA paths so one
+# arithmetic backend serves both.
+k256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "hash2curve", "schnorr", "std"] }
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "hash2curve"] }
-curve25519-dalek = { version = "=4.1.3", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["alloc"] }
 jsonrpsee = { version = "0.26", features = ["server", "macros"] }
 # The TLS provider is installed by `crypto::tls` (aws-lc-rs, X25519MLKEM768 only),
 # so reqwest takes the provider-less rustls feature.
 reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots-no-provider"], default-features = false }
-tokio-rustls = { version = "=0.26.4", default-features = false }
+tokio-rustls = { version = "=0.26.6", default-features = false }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 prometheus = "0.14"
@@ -214,7 +203,7 @@ budlum-bpqs = { path = "crates/bpqs", optional = true }
 prost-build = "0.14.3"
 
 [dev-dependencies]
-rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.10"
 proptest = "1.5"
 tokio = { version = "1", features = ["full"] }
@@ -256,6 +245,10 @@ required-features = ["wallet-ml-dsa"]
 # needs no feature. It is registered by name so a build or a package listing
 # shows it; Cargo would otherwise only discover it by directory.
 [[bin]]
+name = "budlum-gateway"
+path = "src/bin/budlum-gateway.rs"
+
+[[bin]]
 name = "budlum-indexer"
 path = "src/bin/budlum-indexer.rs"
 
@@ -280,6 +273,14 @@ path = "benches/micro/merkle_scaling.rs"
 name = "bench_internal_pipeline_tps"
 path = "benches/single_node/internal_pipeline_tps.rs"
 
+# The phase 1 exit of the aggregation layer on real node processes. It needs
+# the native backend, so it is built only when that feature is asked for:
+# `cargo test --features agg-native-backend --test agg_devnet`.
+[[test]]
+name = "agg_devnet"
+path = "tests/aggregation/agg_devnet.rs"
+required-features = ["agg-native-backend", "wallet-ml-dsa"]
+
 # A dudect style timing-safe regression test. With harness=false,
 # `cargo bench --bench timing_safe` runs on the stable toolchain; it is a CI gate.
 [[bench]]
@@ -302,6 +303,48 @@ harness = false
 name = "erasure_rows"
 path = "benches/micro/erasure_rows.rs"
 harness = false
+
+# Aggregation Phase 0 baseline: what a post-quantum witness costs today, per
+# scheme and per block of 100 and 1000 transfers. A plain `main` like the two
+# benches above; `cargo bench --bench agg_baseline` runs it in CI and its
+# numbers belong to the host that ran the step.
+[[bench]]
+name = "agg_baseline"
+path = "benches/agg_baseline.rs"
+harness = false
+required-features = ["wallet-ml-dsa"]
+
+# Aggregation Phase 2 measurement: the steps the reference programs of the
+# aggregation layer take on the virtual machine, per stage and per tick size.
+# A plain `main` like `agg_baseline`; it proves nothing, it counts.
+[[bench]]
+name = "agg_tick_steps"
+path = "benches/agg_tick_steps.rs"
+harness = false
+required-features = ["wallet-ml-dsa"]
+
+# Aggregation Phase 3 measurement: AggMerge BudAir + BoundKeccakAir proof,
+# StarkBackend recursive MasterProofs (16 / 64 / 256 / 1024 claims), and
+# 10,000-block ShadowAuditor native/aggregation parity audit.
+[[bench]]
+name = "agg_phase3_stark"
+path = "benches/agg_phase3_stark.rs"
+harness = false
+required-features = ["wallet-ml-dsa"]
+
+# Phase 4 benchmark: hidden m-of-n multisig Claim::Prog, domain state-transition
+# Claim::Prog, and ClaimedDomainFinalityAdapter MasterProof finality.
+[[bench]]
+name = "agg_phase4_prog"
+path = "benches/agg_phase4_prog.rs"
+harness = false
+required-features = ["wallet-ml-dsa"]
+
+[[bench]]
+name = "agg_phase5_pcs"
+path = "benches/agg_phase5_pcs.rs"
+harness = false
+required-features = ["wallet-ml-dsa"]
 
 # Domain throughput/latency benchmarks (criterion.rs)
 [[bench]]
@@ -374,16 +417,116 @@ expect_used = "deny"
 # boundary stopped casting altogether when the bridge amount became u64;
 # each lint moves to deny when its ratchet count reaches zero.
 
-# SLH-DSA-SHAKE-256s signs with a few million SHAKE-256 calls. The cold
-# committee and Root Seal tests sign, and an unoptimized hash core would make
-# one signature take minutes. Only the hashing crates are optimized; the node
-# code under test keeps the debug profile.
+# SLH-DSA-SHAKE-256s, ML-DSA, and Plonky3 STARK proofs execute millions of
+# sponge, lattice-NTT, and Goldilocks-field operations per test. Unoptimized
+# debug builds make single tests take minutes (and hours under ASan/TSan).
+# Optimizing the pure math/hash dependencies keeps node code under the debug
+# profile while letting sanitizer and unit suites finish within budget.
+# Generic RustCrypto / Plonky3 types (`slh_dsa::SigningKey<Shake256s>`,
+# `ml_dsa::SigningKey<MlDsa87>`, Plonky3 AIRs) monomorphize inside the test
+# crate itself; `opt-level = 1` keeps `debug-assertions` and `overflow-checks`
+# enabled while eliminating 400x unoptimized sponge/NTT loop blowups in CI,
+# ASan, TSan, and cargo-mutants.
+[profile.test]
+opt-level = 1
+debug = false
+
+# `test` inherits `dev`'s `debug-assertions = true`. raptorq 2.0.0's hot paths
+# (GF(256) table setup, RNG) carry debug assertions that turn the k=4096
+# `SourceBlockEncoder::new` into ~179 s instead of ~13 ms (measured A/B on the
+# same tree), which is why `bud3_fountain_acceptance` never finishes and why
+# `Budlum Core library test` sits in_progress for over an hour. The
+# `[profile.dev.package.raptorq] opt-level = 3` override below was already in
+# place and is *not* the culprit: cargo applies it to this profile too. Turn
+# the assertions off for this one crate and leave the decoder's own errors to
+# the tests that assert on them.
+[profile.test.package.raptorq]
+debug-assertions = false
+overflow-checks = false
+
 [profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.generic-array]
+opt-level = 3
+[profile.dev.package.sponge-cursor]
+opt-level = 3
+[profile.dev.package.ctutils]
+opt-level = 3
+[profile.dev.package.subtle]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.turboshake]
+opt-level = 3
 [profile.dev.package.slh-dsa]
 opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+[profile.dev.package.bls12_381]
+opt-level = 3
+[profile.dev.package.p3-air]
+opt-level = 3
+[profile.dev.package.p3-challenger]
+opt-level = 3
+[profile.dev.package.p3-commit]
+opt-level = 3
+[profile.dev.package.p3-dft]
+opt-level = 3
+[profile.dev.package.p3-field]
+opt-level = 3
+[profile.dev.package.p3-fri]
+opt-level = 3
+[profile.dev.package.p3-goldilocks]
+opt-level = 3
+[profile.dev.package.p3-keccak]
+opt-level = 3
+[profile.dev.package.p3-matrix]
+opt-level = 3
+[profile.dev.package.p3-mds]
+opt-level = 3
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+[profile.dev.package.p3-poseidon1]
+opt-level = 3
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+[profile.dev.package.p3-symmetric]
+opt-level = 3
+[profile.dev.package.raptorq]
+opt-level = 3
+# Upstream rust-libp2p 0.54 uses `debug_assert!(false, ...)` on asynchronous
+# connection/substream teardown races (`libp2p-kad` handler.rs:860 / bootstrap.rs:90,
+# `libp2p-request-response` lib.rs:862..972, `libp2p-ping` handler.rs:202), which
+# panics dev-profile validator daemons (`exited=101`) when duplicate simultaneous
+# dials or stopped peers close a substream mid-flight while release builds ignore it.
+[profile.dev.package.libp2p-kad]
+debug-assertions = false
+[profile.dev.package.libp2p-request-response]
+debug-assertions = false
+[profile.dev.package.libp2p-ping]
+debug-assertions = false
+[profile.dev.package.libp2p-gossipsub]
+debug-assertions = false
 
 [profile.release]
 # Release hardening (research #196): panic=abort + overflow-checks + LTO +

@@ -26,11 +26,11 @@ name: Cargo Vet
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
   push:
     branches: [main]
   schedule:
-    - cron: "0 5 * * 2" # weekly: the imported audit sources are refreshed
+    - cron: "0 13 * * 3" # Wednesday 13:00 UTC: refresh imported audit sources
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,7 @@ permissions:
 
 concurrency:
   group: cargo-vet-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 jobs:
   vet:
@@ -56,9 +56,9 @@ jobs:
           toolchain: "1.97.1"
 
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
 

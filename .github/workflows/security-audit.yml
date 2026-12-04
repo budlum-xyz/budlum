@@ -24,16 +24,16 @@ name: Security Audit
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims, agg-phase-2, agg/phase-2-sig-claims, agg/phase-3-recursion-stark, agg/phase-4-program-claims, audit-2026-11-16, audit-testnet-2026-11, budlum, budlum-4-you, budlum-osv-coverage-agent, budlum-unification, budlum-universal, diag-rehearsal-a, diag-rehearsal-b, ortak-teslim]
   push:
     branches: [main]
   schedule:
-    - cron: "0 3 * * 1"   # weekly, Monday 03:00 UTC
+    - cron: "0 7 * * 2"   # weekly, Tuesday 07:00 UTC
   workflow_dispatch:
 
 concurrency:
   group: security-audit-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 permissions:
   contents: read
@@ -42,6 +42,7 @@ jobs:
   actionlint:
     name: actionlint (workflow YAML lint)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -53,6 +54,7 @@ jobs:
   zizmor:
     name: zizmor (GitHub Actions static analysis)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # BLOCKS. It used to carry `continue-on-error: true` with the justification
     # "informational". That justification was never measured: the tool reports ZERO
     # findings in the repository under the default persona, and none of the 73
@@ -162,13 +164,14 @@ jobs:
             cat /tmp/zizmor-canary.log >&2
             exit 1
           fi
-      - uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           persona: regular
 
   codeql:
     name: CodeQL (Rust SAST)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       security-events: write
@@ -177,7 +180,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           languages: rust
           queries: security-extended
@@ -187,19 +190,20 @@ jobs:
         with:
           toolchain: "1.97.1"
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
       - name: Build (CodeQL extraction)
         run: cargo build --lib --locked
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
 
   msrv:
     name: MSRV check (1.97.1)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,11 +212,11 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
       - name: Toolchain pins agree across workspaces
         # budzero/ is a separate workspace and can be built on its own, so it
         # carries its own pin. Two pins can drift; if they ever disagree the
@@ -240,6 +244,7 @@ jobs:
   cargo-hack:
     name: cargo-hack feature matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # BLOCKS. The justification was "informational; may be slow/heavy" and neither
     # half had been measured. Measured: the job PASSED on the last three runs and
     # took 1 minute 58 seconds, less than half of CodeQL in the same workflow. So
@@ -264,18 +269,18 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
       # The version was unpinned: `cargo install cargo-hack --locked` built the
       # then-latest version from source on every run, which is both slow and irreproducible.
       # sha256 indirilip hesaplandi.
       - name: Install cargo-hack (version + sha256 pinned)
         run: |
           set -euo pipefail
-          curl -sSfL -o /tmp/cargo-hack.tar.gz \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/cargo-hack.tar.gz \
             https://github.com/taiki-e/cargo-hack/releases/download/v0.6.45/cargo-hack-x86_64-unknown-linux-musl.tar.gz
           echo "b242dffcfd43317ac484dd2dbc3b9fc5f8a7eb3ba252af31b531503f0bad33d1  /tmp/cargo-hack.tar.gz" | sha256sum -c -
           tar -xzf /tmp/cargo-hack.tar.gz -C /tmp
@@ -342,6 +347,7 @@ jobs:
   hadolint:
     name: Hadolint (Dockerfile lint)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -353,6 +359,7 @@ jobs:
   cross-arch:
     name: Cross-arch determinism (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -365,11 +372,11 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
       - name: Install protoc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        run: python3 .github/scripts/install_protoc.py
       - name: Determinism test (genesis reproducibility)
         # The same determinism test must pass on both architectures (chain-split risk).
         run: |
@@ -382,8 +389,13 @@ jobs:
           fi
 
   scorecard:
+    # scorecard-action refuses every non-default ref. Keep the scheduled
+    # default-branch measurement, but do not turn an intentional testnet
+    # workflow dispatch into a red security verdict before SARIF exists.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: OpenSSF Scorecard
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       security-events: write
@@ -392,7 +404,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Scorecard
-        uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard.sarif
           results_format: sarif
@@ -405,7 +417,7 @@ jobs:
           publish_results: false
       - name: Upload Scorecard SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: scorecard.sarif
           category: scorecard
