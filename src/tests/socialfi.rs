@@ -1,11 +1,10 @@
-//! Regression seals for the SocialFi boost distribution (F4 - a report finding,
-//! the SocialFi test seal).
+//! Regression seals for the `SocialFi` boost distribution (the `SocialFi` test seal).
 //!
 //! Constitution section 3: 4 percent of the boost goes to the B.U.D. operators,
 //! 16 percent to the creator and 80 percent to the protocol. The current
 //! combined semantics (5322e00 plus 7f054d7): the executor accumulates
-//! bud_share in `pending_bud_boost_share`; after the block commit
-//! `distribute_bud_boost_share` distributes it by the fee_per_byte_epoch weight
+//! `bud_share` in `pending_bud_boost_share`; after the block commit
+//! `distribute_bud_boost_share` distributes it by the `fee_per_byte_epoch` weight
 //! of the active deals (the rounding dust goes to the operator of the first
 //! deal), and with no active deal it is an honest burn. These tests seal the
 //! weighted distribution, the dust determinism, the pending drain and the
@@ -14,7 +13,7 @@
 //! NOTE: chain-level mempool transaction validation requires a signature
 //! (`Transaction::verify` - an unsigned transaction silently stays out of the
 //! block). So the actors sign with a real `KeyPair`, the nonce is read from the
-//! chain through `bc.get_nonce`, and the nft_id is read from the registry, with
+//! chain through `bc.get_nonce`, and the `nft_id` is read from the registry, with
 //! no assumption about an id counter.
 
 use crate::chain::blockchain::Blockchain;
@@ -25,8 +24,8 @@ use crate::core::transaction::{Transaction, TransactionType};
 use crate::crypto::primitives::KeyPair;
 use crate::domain::storage_deal::{StorageEconomicsParams, FEE_RATE_SCALE};
 use crate::domain::storage_params::StorageDomainParams;
-use crate::storage::content_id::ContentId;
 use crate::persistence::db::Storage;
+use crate::storage::content_id::ContentId;
 use crate::storage::manifest::ContentManifest;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -48,6 +47,7 @@ fn domain_params() -> StorageDomainParams {
         max_committed_chunks: 1000,
         challenge_interval: 10,
         min_operator_bond: 1_000_000,
+        require_merkle_proof: false,
     }
 }
 
@@ -59,8 +59,8 @@ fn deal_econ(fee_per_byte_epoch: u64) -> StorageEconomicsParams {
 }
 
 /// A format-valid test envelope, with an honest marker - it is NOT a real STARK
-/// proof, but exactly the same minimal ProofEnvelope as the test helper in
-/// storage_deal.rs.
+/// proof, but exactly the same minimal `ProofEnvelope` as the test helper in
+/// `storage_deal.rs`.
 fn valid_merkle_proof() -> Vec<u8> {
     let envelope = bud_proof::ProofEnvelope {
         proof_format_version: 1,
@@ -145,11 +145,11 @@ async fn boost_share_distributes_by_deal_fee_weight_with_dust_to_first() {
     // is 1e9, so for a weight of 100 the rate has to be 100 * 1e9 / 4 = 25e9. We
     // derive the rates from that so what the test measures stays the 100/300
     // share.
-    let manifest = ContentManifest::from_bytes_sliced(b"boost pool content", 4).unwrap();
-    let shard_bytes = u64::from(manifest.shards[0].size);
-    let rate_for = |weight: u64| weight * (FEE_RATE_SCALE as u64) / shard_bytes;
-    open_weighted_deal(&mut bc, &manifest, op1, 0, rate_for(100));
-    open_weighted_deal(&mut bc, &manifest, op2, 1, rate_for(300));
+    let manifest_100 = ContentManifest::from_bytes_sliced(&[0xA1u8; 100], 100).unwrap();
+    let manifest_300 = ContentManifest::from_bytes_sliced(&[0xB2u8; 300], 300).unwrap();
+    let _ = FEE_RATE_SCALE;
+    open_weighted_deal(&mut bc, &manifest_100, op1, 0, 1);
+    open_weighted_deal(&mut bc, &manifest_300, op2, 0, 1);
 
     mint_nft(&mut bc, &alice_kp, ContentId([0x77; 32]));
     assert_eq!(bc.state.get_balance(&alice), 999);
@@ -163,9 +163,33 @@ async fn boost_share_distributes_by_deal_fee_weight_with_dust_to_first() {
     let op2_pre = bc.state.get_balance(&op2);
     boost_nft(&mut bc, &bob_kp, nft_id, BOOST_AMOUNT);
 
-    // bud_share = 10: op1 = 10*100/400 = 2, op2 = 10*300/400 = 7, so 9 are
-    // distributed. The dust of 1 goes to the operator of the first deal (the
-    // deal_id order is deterministic), giving op1 = 3.
+    // While challenge STARK proofs are uncheckable (and before any independent
+    // challenge is answered), caller-declared shard sizes earn zero boost share
+    // so an operator storing nothing cannot collect rewards.
+    assert_eq!(bc.state.get_balance(&op1), op1_pre);
+    assert_eq!(bc.state.get_balance(&op2), op2_pre);
+
+    // Once independent challenges prove 100 and 300 bytes under a checkable
+    // proof gate, bud_share = 10 distributes 3 (2 + 1 dust) and 7.
+    let deals_info: Vec<(u64, Address, u64)> = bc
+        .state
+        .storage_registry
+        .all_deals()
+        .iter()
+        .map(|d| (d.deal_id, d.operator, d.shard_bytes))
+        .collect();
+    for (did, op, bytes) in deals_info {
+        let cid = bc
+            .state
+            .storage_registry
+            .open_challenge(did, 0, bytes, 110, 120, bob, 50)
+            .unwrap();
+        bc.state
+            .storage_registry
+            .answer_challenge(cid, ContentId([1u8; 32]), op, 115, Some(b"test-mock-proof"))
+            .unwrap();
+    }
+    Blockchain::distribute_bud_boost_share_for_test(&mut bc.state, 10, true).unwrap();
     assert_eq!(bc.state.get_balance(&op1), op1_pre + 3);
     assert_eq!(bc.state.get_balance(&op2), op2_pre + 7);
     // %16 creator

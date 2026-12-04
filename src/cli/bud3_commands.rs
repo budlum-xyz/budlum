@@ -13,19 +13,26 @@ use crate::storage::bud3::content_ref::{ContentRef, ContentRefError};
 use crate::storage::bud3::delete::GrantShredAuth;
 use crate::storage::bud3::grants::{build_grant_row, compute_grant_tag, GrantBud3Error, GrantRow};
 use crate::storage::bud3::keys::{seal_key_package, KeyPkgBud3Error};
-use crate::storage::bud3::limits::Profile;
-use crate::storage::bud3::placement::{Candidate, Class, PlacementRow};
+use crate::storage::bud3::limits::{Bud3Limits, Profile};
+use crate::storage::bud3::pipeline::{
+    prepare_public_upload_two_path, view_public_optical, PipelineError, PreparedUpload,
+};
+use crate::storage::bud3::placement::{
+    place, segment_key, Candidate, Class, PlacementError, PlacementRow, Share,
+};
+use crate::storage::bud3::qr::OpticalSecond;
 use crate::storage::bud3::registry::{Bud3Registry, NftId, ObjectKey, RegistryError};
+use crate::storage::bud3::segment::Segmentation;
 use crate::storage::bud3::tx::StorageTxV3;
 use crate::storage::bud3::upload::{FinishedUploadSession, UploadError, UploadSessionManager};
-use crate::storage::bud3::view::{
-    view_from_network, NetworkSymbolSource, PaidViewReceipt, ViewBud3Error,
-};
+use crate::storage::bud3::view::{NetworkSymbolSource, PaidViewReceipt, ViewBud3Error};
 
 /// Domain tag deriving deterministic cross-environment account aliases (`bud alias show`).
 pub const DOMAIN_CLI_ALIAS: &[u8] = b"BDLM_BUD3_CLI_ALIAS_V1";
 
-/// Domain tag hashing faucet proof-of-work challenges (`bud faucet request`).
+/// Legacy B.U.D. CLI `PoW` test domain; NOT the testnet faucet's wire algorithm.
+/// The testnet service uses SHA-256 over `budlum-faucet-v1`, chain ID,
+/// challenge, recipient and nonce (see `src/bin/budlum-faucet.rs`).
 pub const DOMAIN_CLI_FAUCET_POW: &[u8] = b"BDLM_BUD3_CLI_FAUCET_POW_V1";
 
 /// Minimum Full-class validator stake in base BUD atoms (`10_000 BUD`, `1 BUD = 10^6`).
@@ -46,6 +53,10 @@ pub enum CliBud3Error {
     UnavailableNetworkBaseFee,
     /// Streaming upload session error.
     Upload(UploadError),
+    /// Optical two-path pipeline error.
+    Pipeline(PipelineError),
+    /// Placement error during optical upload preparation.
+    Placement(PlacementError),
     /// Content gateway error.
     Gateway(ContentGatewayError),
     /// Network view reconstruction error.
@@ -74,6 +85,8 @@ impl std::fmt::Display for CliBud3Error {
                 f.write_str("network base_fee must be queried and non-zero when --fee is omitted")
             }
             Self::Upload(e) => write!(f, "cli upload error: {e:?}"),
+            Self::Pipeline(e) => write!(f, "cli pipeline error: {e:?}"),
+            Self::Placement(e) => write!(f, "cli placement error: {e:?}"),
             Self::Gateway(e) => write!(f, "cli gateway error: {e:?}"),
             Self::View(e) => write!(f, "cli view error: {e:?}"),
             Self::InvalidContentRef(e) => write!(f, "cli ContentRef error: {e:?}"),
@@ -165,14 +178,7 @@ pub fn cli_storage_upload(
     }
 
     sessions
-        .finish_session(
-            sid,
-            &params.profile,
-            row,
-            candidates,
-            bud3,
-            params.now_secs,
-        )
+        .finish_session(sid, &params.profile, row, candidates, bud3, params.now_secs)
         .map_err(CliBud3Error::Upload)
 }
 
@@ -190,8 +196,8 @@ pub fn cli_storage_view<N: NetworkSymbolSource>(
     content_key: Option<&ContentKey>,
     paid_receipt: Option<&PaidViewReceipt>,
 ) -> Result<Vec<u8>, CliBud3Error> {
-    let entry = bud3
-        .object(object_commitment)
+    let (_, entry) = bud3
+        .resolve_live_object(object_commitment)
         .ok_or(CliBud3Error::Registry(RegistryError::UnknownObject))?;
     let cref = ContentRef::new(entry.record.content_id, *object_commitment, nft_id)
         .map_err(CliBud3Error::InvalidContentRef)?;
@@ -201,9 +207,86 @@ pub fn cli_storage_view<N: NetworkSymbolSource>(
             .map_err(CliBud3Error::Gateway);
     }
 
-    let _bundle = Bud3ContentGateway::fetch_symbol_bundle(bud3, &cref, network)
+    let bundle = Bud3ContentGateway::fetch_symbol_bundle(bud3, &cref, network)
         .map_err(CliBud3Error::Gateway)?;
-    view_from_network(bud3, object_commitment, content_key, network).map_err(CliBud3Error::View)
+    Bud3ContentGateway::decode_symbol_bundle(&bundle, content_key).map_err(CliBud3Error::View)
+}
+
+/// Prepare a public upload through optical two-path verification (Y10-Y12).
+///
+/// Builds the verified `ObjectRecord` and its unsigned `RegisterObject`
+/// transaction. exposed for `bud storage upload --optical` and
+/// `bud conformance`.
+///
+/// # Errors
+///
+/// Returns [`CliBud3Error`] if `signing_chain_id == 0`, two-path optical
+/// verification fails, or placement fails.
+pub fn cli_storage_upload_optical(
+    params: &CliUploadParams,
+    payload: &[u8],
+    row: &PlacementRow,
+    candidates: &[Candidate],
+) -> Result<(PreparedUpload, [u8; 32], StorageTxV3), CliBud3Error> {
+    if params.signing_chain_id == 0 {
+        return Err(CliBud3Error::MissingSigningChainId);
+    }
+    let symbols_per_segment = u32::try_from(row.total_symbols())
+        .map_err(|_| CliBud3Error::Placement(PlacementError::RowTooSmall))?;
+    let (prepared, video_commitment) = prepare_public_upload_two_path(
+        payload,
+        &params.profile,
+        &Bud3Limits::default(),
+        symbols_per_segment,
+    )
+    .map_err(CliBud3Error::Pipeline)?;
+    let seg = Segmentation::new(prepared.record.object_len, &params.profile)
+        .ok_or(CliBud3Error::Placement(PlacementError::RowTooSmall))?;
+    let mut shares: Vec<(u64, Share)> = Vec::new();
+    for index in 0..seg.count() {
+        let k_u64 = seg
+            .source_symbols(index)
+            .ok_or(CliBud3Error::Placement(PlacementError::RowTooSmall))?;
+        let k = u32::try_from(k_u64)
+            .map_err(|_| CliBud3Error::Placement(PlacementError::RowTooSmall))?;
+        let skey = segment_key(&prepared.record.commitment, index);
+        let seg_shares = place(
+            &skey,
+            candidates,
+            row,
+            k,
+            u32::from(params.profile.symbol_size),
+        )
+        .map_err(CliBud3Error::Placement)?;
+        for sh in seg_shares {
+            shares.push((index, sh));
+        }
+    }
+    let tx = StorageTxV3::RegisterObject {
+        record: prepared.record.clone(),
+        shares,
+        lifetime_epochs: params.lifetime_epochs,
+    };
+    Ok((prepared, video_commitment, tx))
+}
+
+/// Reconstruct and verify a public object through the G5 optical view path
+/// against the registered on-chain [`Bud3Registry`] record.
+/// exposed for `bud storage view --optical` and `bud conformance`.
+///
+/// # Errors
+///
+/// Returns [`CliBud3Error`] if the object is unknown or optical decoding/content
+/// verification fails.
+pub fn cli_storage_view_optical(
+    bud3: &Bud3Registry,
+    object_commitment: &ObjectKey,
+    seconds: &[OpticalSecond],
+) -> Result<Vec<u8>, CliBud3Error> {
+    let entry = bud3
+        .object(object_commitment)
+        .ok_or(CliBud3Error::Registry(RegistryError::UnknownObject))?;
+    view_public_optical(&entry.record, seconds).map_err(CliBud3Error::Pipeline)
 }
 
 /// Build a `bud storage renew` transaction (`StorageTxV3::RenewObject`).
@@ -249,13 +332,8 @@ pub fn cli_storage_grant(
     current_epoch: u64,
 ) -> Result<(GrantRow, StorageTxV3), CliBud3Error> {
     let tag = compute_grant_tag(&req.nft_id, &req.grant_nonce);
-    let sealed = seal_key_package(
-        req.grantee_hpke_public,
-        &tag,
-        &req.object,
-        req.content_key,
-    )
-    .map_err(CliBud3Error::KeyPackage)?;
+    let sealed = seal_key_package(req.grantee_hpke_public, &tag, &req.object, req.content_key)
+        .map_err(CliBud3Error::KeyPackage)?;
     let row = build_grant_row(
         &req.nft_id,
         &req.grant_nonce,
@@ -265,7 +343,14 @@ pub fn cli_storage_grant(
         current_epoch,
     )
     .map_err(CliBud3Error::Grant)?;
-    Ok((row.clone(), StorageTxV3::IssueViewGrant { row }))
+    Ok((
+        row.clone(),
+        StorageTxV3::IssueViewGrant {
+            nft: req.nft_id,
+            grant_nonce: req.grant_nonce,
+            row,
+        },
+    ))
 }
 
 /// Build a `bud storage revoke` transaction (`StorageTxV3::RevokeViewGrant`).
@@ -392,8 +477,9 @@ fn leading_zero_bits(digest: &[u8; 32]) -> u32 {
     total
 }
 
-/// Solve the faucet proof-of-work challenge (`bud faucet request --address <addr>`).
-/// exposed for `bud faucet request` CLI command.
+/// Solve the legacy B.U.D. CLI `PoW` test vector, not a production faucet
+/// challenge. No `bud faucet request` command currently calls this function;
+/// using it against the live faucet would generate an incompatible proof.
 ///
 /// # Errors
 ///
@@ -486,15 +572,61 @@ mod tests {
             let seg_syms = &finished.segments[usize::try_from(*seg_idx).unwrap()];
             let start = usize::try_from(sh.first_esi).unwrap();
             let end = start + usize::try_from(sh.symbols).unwrap();
-            for sym in &seg_syms[start..end] {
-                net.insert(sh.validator, key, sym.clone());
-            }
+            net.store_holder_share(sh.validator, key, *seg_idx, seg_syms[start..end].to_vec());
         }
 
         apply_bud3_tx(&mut bud3, uploader, finished.unsigned_tx, 1).unwrap();
-        bud3.bind_nft(nft_id, uploader, &key).unwrap();
+        bud3.bind_nft(nft_id, uploader, Some(uploader), &key)
+            .unwrap();
 
         let viewed = cli_storage_view(&bud3, &net, &key, Some(nft_id), None, None).unwrap();
+        assert_eq!(viewed, payload);
+    }
+
+    #[test]
+    fn cli_storage_optical_upload_and_view_round_trip() {
+        let mut bud3 = Bud3Registry::default();
+        let uploader = [0x43; 32];
+        let payload = b"bud cli g5 optical two-path upload and view round trip".to_vec();
+        let candidates: Vec<Candidate> = (0..4u8)
+            .map(|i| Candidate {
+                validator: [20 + i; 32],
+                account: [20 + i; 32],
+                class: Class::Full,
+                stake: 5_000,
+                free_quota_bytes: u64::MAX,
+                network: None,
+            })
+            .collect();
+        let row = PlacementRow {
+            n_full: 2,
+            s_full: 6,
+            n_mobile: 0,
+            s_mobile: 0,
+        };
+        let params = CliUploadParams {
+            uploader,
+            signing_chain_id: 45261,
+            chunk_size: 128,
+            profile: P,
+            lifetime_epochs: 20,
+            now_secs: 100,
+        };
+        let (prepared, video_commitment, tx) =
+            cli_storage_upload_optical(&params, &payload, &row, &candidates).unwrap();
+        assert_ne!(video_commitment, [0u8; 32]);
+        let key = prepared.record.commitment;
+        apply_bud3_tx(&mut bud3, uploader, tx, 1).unwrap();
+
+        let selected = bud_codec::select(&payload);
+        let object = crate::storage::bud3::bof1::Object::public_coded(
+            selected.codec,
+            selected.payload,
+            &payload,
+        )
+        .unwrap();
+        let seconds = crate::storage::bud3::qr::render_optical_seconds(&object, &P, 2).unwrap();
+        let viewed = cli_storage_view_optical(&bud3, &key, &seconds).unwrap();
         assert_eq!(viewed, payload);
     }
 
@@ -507,8 +639,8 @@ mod tests {
         let ok = cli_validator_register(addr, "mobile", 100_000_000, 2 << 30, 45261).unwrap();
         assert_eq!(ok.class, Class::Mobile);
 
-        let full = cli_validator_register(addr, "full", FULL_VALIDATOR_MIN_STAKE_ATOMS, 0, 45261)
-            .unwrap();
+        let full =
+            cli_validator_register(addr, "full", FULL_VALIDATOR_MIN_STAKE_ATOMS, 0, 45261).unwrap();
         assert_eq!(full.class, Class::Full);
     }
 
@@ -541,5 +673,97 @@ mod tests {
         let (nonce, digest) = solve_faucet_pow(&addr, &[0xAB; 32], 8, 100_000).unwrap();
         assert!(leading_zero_bits(&digest) >= 8);
         let _ = nonce;
+    }
+
+    #[test]
+    fn cli_storage_view_fetches_each_share_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNetwork<'a> {
+            inner: &'a MemorySymbolNetwork,
+            calls: AtomicUsize,
+        }
+        impl NetworkSymbolSource for CountingNetwork<'_> {
+            fn fetch_holder_symbols(
+                &self,
+                holder: &crate::storage::bud3::registry::Address,
+                object: &ObjectKey,
+                segment: u64,
+                first_esi: u32,
+                count: u32,
+            ) -> Vec<crate::storage::bud3::fountain::Symbol> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .fetch_holder_symbols(holder, object, segment, first_esi, count)
+            }
+        }
+
+        let uploader = [0x41; 32];
+        let mut sessions = UploadSessionManager::new(Bud3Limits::default());
+        let mut bud3 = Bud3Registry::default();
+        let mut net = MemorySymbolNetwork::default();
+        let payload = b"single pass cli storage view".repeat(4);
+        let row = PlacementRow {
+            n_full: 2,
+            s_full: 4,
+            n_mobile: 1,
+            s_mobile: 2,
+        };
+        let mut candidates: Vec<Candidate> = (0..2u8)
+            .map(|i| Candidate {
+                validator: [10 + i; 32],
+                account: [10 + i; 32],
+                class: Class::Full,
+                stake: 5_000,
+                free_quota_bytes: u64::MAX,
+                network: None,
+            })
+            .collect();
+        candidates.push(Candidate {
+            validator: [12; 32],
+            account: [12; 32],
+            class: Class::Mobile,
+            stake: 1_000,
+            free_quota_bytes: u64::MAX,
+            network: None,
+        });
+        let finished = cli_storage_upload(
+            &mut sessions,
+            &bud3,
+            &CliUploadParams {
+                uploader,
+                signing_chain_id: 45261,
+                chunk_size: 199,
+                profile: P,
+                lifetime_epochs: 20,
+                now_secs: 100,
+            },
+            &payload,
+            &row,
+            &candidates,
+        )
+        .unwrap();
+        let key = finished.record.commitment;
+        if let StorageTxV3::RegisterObject { shares, .. } = &finished.unsigned_tx {
+            for (seg, sh) in shares {
+                let start = sh.first_esi as usize;
+                let end = start + sh.symbols as usize;
+                net.store_holder_share(
+                    sh.validator,
+                    key,
+                    *seg,
+                    finished.segments[*seg as usize][start..end].to_vec(),
+                );
+            }
+        }
+        apply_bud3_tx(&mut bud3, uploader, finished.unsigned_tx, 1).unwrap();
+        let expected_shares = bud3.object(&key).unwrap().shares.len();
+        let counting = CountingNetwork {
+            inner: &net,
+            calls: AtomicUsize::new(0),
+        };
+        let recovered = cli_storage_view(&bud3, &counting, &key, None, None, None).unwrap();
+        assert_eq!(recovered, payload);
+        assert_eq!(counting.calls.load(Ordering::Relaxed), expected_shares);
     }
 }

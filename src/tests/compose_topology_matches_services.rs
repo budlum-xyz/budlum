@@ -33,6 +33,9 @@ fn services(compose: &str) -> Vec<String> {
     // at this indentation.
     let mut in_services = false;
     for line in compose.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
         // A top-level key starts in column zero. The `x-node: &node` anchor
         // above `services:` is such a key, and so are `volumes:` and `networks:`
         // below it, which is exactly why the scan is bounded at both ends.
@@ -133,8 +136,10 @@ fn both_stacks_pin_the_same_prometheus() {
     let pin = |body: &str| -> String {
         body.lines()
             .find_map(|line| line.trim().strip_prefix("image: prom/prometheus:"))
-            .map(|rest| rest.trim().to_string())
-            .unwrap_or_else(|| panic!("no prometheus image"))
+            .map_or_else(
+                || panic!("no prometheus image"),
+                |rest| rest.trim().to_string(),
+            )
     };
     assert_eq!(
         pin(&devnet),

@@ -45,7 +45,7 @@ mod settlement_prod_tests {
             ConsensusKind::PoA => "poa-authority-quorum",
             _ => "custom",
         };
-        default_domain(id, kind, 45262 + id as u64, adapter, 0)
+        default_domain(id, kind, 45262 + u64::from(id), adapter, 0)
     }
 
     fn commitment_for(
@@ -109,7 +109,7 @@ mod settlement_prod_tests {
         let mut validators = Vec::new();
         let mut sks = Vec::new();
         for i in 0..3u8 {
-            let sk = Scalar::from(1000 + i as u64);
+            let sk = Scalar::from(1000 + u64::from(i));
             let pk = G2Affine::from(G2Affine::generator() * sk)
                 .to_compressed()
                 .to_vec();
@@ -255,6 +255,120 @@ mod settlement_prod_tests {
         let mut commitment = commitment_for(domain, height, sequence, seed);
         commitment.finality_proof_hash = hash_finality_proof(proof).expect("finality proof hashes");
         commitment
+    }
+
+    /// A domain authority signature is not authorization from a native account
+    /// owner. Exercise the authenticated, bonded settlement transaction door,
+    /// including out-of-order commitments that would otherwise be staged.
+    #[cfg(feature = "wallet-ml-dsa")]
+    #[test]
+    fn poa_authorities_cannot_authorize_canonical_account_nonce_writes() -> Result<(), String> {
+        use crate::cross_domain::external::IntakeState;
+        use crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
+        use crate::domain::VerifiedDomainCommitment;
+        use crate::registry::role::roles;
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+
+        for admitted in [true, false] {
+            for bound_set in [false, true] {
+                for height in [1, 2] {
+                    for writes_accounts in [false, true] {
+                        let mut bc = test_chain();
+                        let owner_key =
+                            crate::crypto::primitives::WalletKeyPair::from_seed(&[0x31; 32]);
+                        let attacker = owner_key.address();
+                        let victim = Address::from([0xD8; 32]);
+                        let unknown = Address::from([0xD9; 32]);
+                        let mut domain = poa_domain(9001, 1);
+                        domain.operator = Some(attacker);
+                        domain.operator_bond = MIN_DOMAIN_OPERATOR_BOND;
+                        domain.bridge_enabled = false;
+                        if !bound_set {
+                            domain.validator_set_hash = [0; 32];
+                        }
+                        let stake = bc.state.registry.params().min_stake;
+                        bc.state
+                            .add_balance(&attacker, MIN_DOMAIN_OPERATOR_BOND + stake + 100);
+                        bc.state
+                            .registry
+                            .register(attacker, roles::RELAYER, stake, 0)
+                            .map_err(|error| format!("relayer registration: {error:?}"))?;
+                        let context = SettlementTxContext {
+                            sender: attacker,
+                            chain_id: bc.chain_id,
+                            fee: 1,
+                            bls: IntakeState::production_bls,
+                        };
+                        execute_settlement_tx(
+                            &mut bc.state,
+                            &context,
+                            &SettlementTx::RegisterDomain(Box::new(domain.clone())),
+                        )
+                        .map_err(|error| format!("domain registration: {error:?}"))?;
+                        if admitted {
+                            bc.state.poa_onboarding.add_admin(domain.id, attacker);
+                            let signer = poa_test_keys(1).1[0];
+                            bc.state
+                                .poa_onboarding
+                                .submit_application(domain.id, signer, [0x77; 32], 0)
+                                .map_err(|error| format!("poa application: {error:?}"))?;
+                            bc.state
+                                .poa_onboarding
+                                .approve(domain.id, attacker, signer, 0, 100)
+                                .map_err(|error| format!("poa approval: {error:?}"))?;
+                            bc.state.refresh_poa_admissions(0);
+                        }
+                        assert_eq!(bc.state.poa_is_permissioned(domain.id), admitted);
+                        bc.state.get_or_create(&victim).nonce = 4;
+                        let mut commitment = commitment_for(&domain, height, 1, 0x41);
+                        if writes_accounts {
+                            commitment.state_updates.insert(victim, 10);
+                            commitment.state_updates.insert(unknown, 20);
+                        }
+                        let proof =
+                            poa_proof_for(&commitment, domain.domain_chain_id, domain.id, 1, 1);
+                        commitment.finality_proof_hash =
+                            hash_finality_proof(&proof).map_err(|error| error.to_string())?;
+                        let root_before = bc.state.calculate_state_root();
+                        let result = execute_settlement_tx(
+                            &mut bc.state,
+                            &context,
+                            &SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
+                                commitment,
+                                proof,
+                            })),
+                        );
+                        if writes_accounts {
+                            assert!(result.is_err(), "self-declared PoA wrote or staged another account's nonce: admitted={admitted}, bound_set={bound_set}, height={height}");
+                            let error = result.err().ok_or("account-write rejection")?;
+                            assert!(
+                                format!("{error:?}").contains("account-owner authorization"),
+                                "{error:?}"
+                            );
+                            assert_eq!(bc.state.calculate_state_root(), root_before);
+                        } else {
+                            result.map_err(|error| {
+                                format!("ordinary PoA finality was refused: {error:?}")
+                            })?;
+                            assert_eq!(
+                                bc.state
+                                    .settlement
+                                    .domains
+                                    .get(domain.id)
+                                    .ok_or("domain")?
+                                    .last_committed_height,
+                                if height == 1 { 1 } else { 0 }
+                            );
+                        }
+                        assert_eq!(bc.state.get_nonce(&victim), 4);
+                        assert_eq!(bc.state.get_nonce(&unknown), 0);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -743,7 +857,7 @@ mod settlement_prod_tests {
                 target_domain: 2,
                 source_height: 44,
                 event_index: index,
-                nonce: index as u64,
+                nonce: u64::from(index),
                 sender: test_addr_from_byte(1u8),
                 recipient: test_addr_from_byte(2u8),
                 payload_hash,
@@ -1023,7 +1137,7 @@ mod settlement_prod_tests {
         let path = path.to_str().unwrap();
 
         let mut harness = BlockHarness::open(path);
-        let asset_id = AssetId(hash_fields_bytes(&[b"stored-bridge-asset"]));
+        let asset_id = AssetId::for_domain(101, b"stored-bridge-asset");
         harness.lock_through_blocks(asset_id, Address::from([0x42; 32]), 100);
         let header = harness.chain.build_global_header(None);
         let expected_bridge_root = header.bridge_state_root;
@@ -1048,7 +1162,7 @@ mod settlement_prod_tests {
 
         let mut harness = BlockHarness::open(path);
         let baseline = harness.chain.build_global_header(None);
-        let asset_id = AssetId(hash_fields_bytes(&[b"bridge-lock-message-root"]));
+        let asset_id = AssetId::for_domain(101, b"bridge-lock-message-root");
         harness.lock_through_blocks(asset_id, Address::from([0x52; 32]), 100);
         let after_lock = harness.chain.build_global_header(None);
         assert_ne!(baseline.message_root, after_lock.message_root);
@@ -1078,7 +1192,7 @@ mod settlement_prod_tests {
         let mut d = default_domain(
             id,
             ConsensusKind::Bft,
-            45262 + id as u64,
+            45262 + u64::from(id),
             "bft-quorum-commit",
             0,
         );
@@ -1090,7 +1204,7 @@ mod settlement_prod_tests {
         default_domain(
             id,
             ConsensusKind::Zk,
-            45262 + id as u64,
+            45262 + u64::from(id),
             "zk-proof-verification",
             0,
         )
@@ -1541,7 +1655,7 @@ mod settlement_prod_tests {
                 target_domain: 2,
                 source_height: 10,
                 event_index: i,
-                nonce: i as u64,
+                nonce: u64::from(i),
                 sender: test_addr_from_byte(1u8),
                 recipient: test_addr_from_byte(2u8),
                 payload_hash: ph,
@@ -1673,7 +1787,7 @@ mod settlement_prod_tests {
     /// The dead `settlement_finality_hashes` input was closed by replacing
     /// the stored field with a derived window (see the twin test in
     /// `chain/blockchain.rs`). This module is still disabled pending the
-    /// devnet FinalityProof rewrite, so the derivation is pinned here only
+    /// devnet `FinalityProof` rewrite, so the derivation is pinned here only
     /// through the pure helper.
     #[test]
     fn settlement_finality_window_is_derived_not_stored() {
@@ -1831,6 +1945,23 @@ mod settlement_prod_tests {
         bc.submit_domain_commitment(burn_commitment).unwrap();
 
         let burn_proof = burn_tree.proof(0).unwrap();
+        // While height 101 is staged above `last_committed_height`, unlock must refuse.
+        let unlinked_err = bc
+            .unlock_bridge_transfer_from_verified_event(
+                poa.id,
+                101,
+                0,
+                Some(burn_commitment_block_hash),
+                burn_event.clone(),
+                &burn_proof,
+            )
+            .expect_err("staged burn commitment above applied domain tip must be refused");
+        assert!(
+            unlinked_err.contains("not on the applied domain chain"),
+            "got: {unlinked_err}"
+        );
+
+        apply_chain_through(&mut bc, &poa, 101, 81);
         let alice_before = bc.state.get_balance(&alice);
         bc.unlock_bridge_transfer_from_verified_event(
             poa.id,
@@ -1972,7 +2103,7 @@ mod settlement_prod_tests {
     }
 }
 
-/// (Step 3) ZK finality now flows through the ProofClaimRegistry using a
+/// (Step 3) ZK finality now flows through the `ProofClaimRegistry` using a
 /// REAL STARK proof (produced by `execution::zkvm::prove_bytecode`) - replacing
 /// The deleted fake-hash acceptance test.
 #[cfg(test)]
@@ -2012,7 +2143,7 @@ mod zk_finality_real_proof {
         default_domain(
             DOMAIN_ID,
             ConsensusKind::Zk,
-            45262 + DOMAIN_ID as u64,
+            45262 + u64::from(DOMAIN_ID),
             "zk-proof-verification",
             0,
         )
@@ -2090,7 +2221,7 @@ mod zk_finality_real_proof {
         }
     }
 
-    /// Build a ZK commitment whose state_root matches `root`.
+    /// Build a ZK commitment whose `state_root` matches `root`.
     fn zk_commitment(dom: &crate::domain::ConsensusDomain, root: [u8; 32]) -> DomainCommitment {
         // Start from a block-derived commitment, then bind its state_root to the
         // Proven final_state_root and its consensus kind to Zk.
@@ -2212,8 +2343,8 @@ mod zk_finality_real_proof {
     }
 
     // The root folds are pure and deterministic, and the
-    // empty fold is domain-separated. Pinned so the finding's "roots are pure
-    // and deterministic" claim stays true under later refactors.
+    // empty fold is domain-separated, ensuring root folding determinism
+    // stays true under all conditions.
     #[test]
     fn root_folds_are_pure_and_deterministic() {
         use crate::settlement::merkle_root;

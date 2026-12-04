@@ -1,11 +1,11 @@
-//! Permanent regression locks for the lane-D findings that were found already
-//! fixed, with the fix in the tree and no test behind it.
+//! Permanent regression locks for lane-D security invariants that were found already
+//! fixed, with the fix in the tree and sealed by tests.
 //!
 //! The live verification walks 68 ledger rows and
 //! reaches a status for each by reading the tree. Six of them came back
 //! `closed - previously fixed` and one `closed by removal`: the code was
 //! already right when this pass arrived, but nothing failed if it stopped
-//! being right. A finding closed by reading is a finding one careless edit away
+//! being right. An invariant closed by reading is an invariant one careless edit away
 //! from being open again, so each of those six gets a test here.
 //!
 //! Two rows are deliberately absent, because they are already pinned and
@@ -28,7 +28,7 @@ mod tests {
     /// called `data` deeper in the tree still works; unanchored patterns were
     /// the original bug.
     #[test]
-    fn blg_005_the_secrets_and_data_directories_never_reach_git() {
+    fn the_secrets_and_data_directories_never_reach_git() {
         let ignore = include_str!("../../.gitignore");
         for entry in ["/secrets/", "/data/"] {
             assert!(
@@ -47,7 +47,7 @@ mod tests {
     /// `/proc/<pid>/cmdline`. The unit takes the key from a root-owned
     /// environment file and names the variable instead.
     #[test]
-    fn blg_011_the_validator_unit_dumps_no_core_and_reads_the_key_by_name() {
+    fn the_validator_unit_dumps_no_core_and_reads_the_key_by_name() {
         let unit = include_str!("../../ops/budlum-core.service");
         assert!(
             unit.lines().any(|line| line.trim() == "LimitCORE=0"),
@@ -64,12 +64,11 @@ mod tests {
 
     /// can audit.
     ///
-    /// The finding was a `scripts/` directory of shell hooks that CI never ran
-    /// and no document referenced - a green-looking gate that only worked on
-    /// the machines where someone had remembered to install it. It is closed by
-    /// removal: the same checks are `xtask` gates, which CI runs for everyone.
+    /// Invariant: reject legacy untracked `scripts/` directory of shell hooks.
+    /// Workflow consistency requires all quality checks to be standardized in `xtask` gates,
+    /// which CI runs deterministically.
     #[test]
-    fn blg_013_no_script_directory_is_the_documented_workflow() {
+    fn no_script_directory_is_the_documented_workflow() {
         let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts");
         assert!(
             !std::path::Path::new(scripts).exists(),
@@ -92,11 +91,11 @@ mod tests {
     /// status has to fail the drill. The shape under lock is the propagation:
     /// the child is spawned, then `map_err(...)?`, then the status check.
     #[test]
-    fn blg_014_a_failed_integrity_check_fails_the_drill() {
+    fn a_failed_integrity_check_fails_the_drill() {
         let drill = include_str!("../../xtask/tools/src/backup_drill.rs");
-        let start = drill
-            .find("\"--check-db\"")
-            .unwrap_or_else(|| panic!("the --check-db invocation is gone from xtask/tools/src/backup_drill.rs"));
+        let start = drill.find("\"--check-db\"").unwrap_or_else(|| {
+            panic!("the --check-db invocation is gone from xtask/tools/src/backup_drill.rs")
+        });
         // Look at the call site only, not the whole file: a status check
         // anywhere else would satisfy a weaker assertion.
         let tail = &drill[start..];
@@ -121,7 +120,7 @@ mod tests {
     /// make. Both halves are locked, because they fail independently: a README
     /// can keep the warning banner and quietly grow an "audited" claim later.
     #[test]
-    fn blg_092_the_readme_states_no_mainnet_and_no_audit() {
+    fn the_readme_states_no_mainnet_and_no_audit() {
         let readme = include_str!("../../README.md");
         assert!(
             readme.contains("Budlum has not launched a mainnet and has not been audited."),
@@ -145,11 +144,11 @@ mod tests {
     /// the same input must differ, which is only true while the domain
     /// separation tags stay distinct.
     #[test]
-    fn blg_150_prevote_precommit_and_block_signatures_are_not_interchangeable() {
+    fn prevote_precommit_and_block_signatures_are_not_interchangeable() {
         use crate::crypto::primitives::KeyPair;
         use crate::crypto::signer::{ConsensusSigner, KeyPairSigner};
 
-        let signer = KeyPairSigner::new(KeyPair::from_seed(&[7u8; 64]));
+        let signer = KeyPairSigner::new(KeyPair::from_seed(&[7u8; 32]).unwrap());
         let msg = b"the same bytes, three different meanings";
 
         let prevote = signer.sign_prevote(msg).expect("a prevote signs");
@@ -183,7 +182,7 @@ mod tests {
     /// that is applied but not registered sits outside the collision list the
     /// registry exists to check. Both halves are locked here.
     #[test]
-    fn blg_150_the_vote_domain_tags_are_registered_and_distinct() {
+    fn the_vote_domain_tags_are_registered_and_distinct() {
         let tags = include_str!("../crypto/domain_tags.rs");
         for tag in ["BDLM_PREVOTE_ED25519_V1", "BDLM_PRECOMMIT_ED25519_V1"] {
             assert!(

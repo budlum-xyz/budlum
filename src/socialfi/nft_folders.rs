@@ -1,7 +1,7 @@
-//! B.U.D. 3.0 SocialFi NFT bindings and `nft_folders` registry (Section 5.6).
-//! exposed for SocialFi transaction execution, RPC handlers, and wallet folder organization.
+//! B.U.D. 3.0 `SocialFi` NFT bindings and `nft_folders` registry (Section 5.6).
+//! exposed for `SocialFi` transaction execution, RPC handlers, and wallet folder organization.
 //!
-//! * Every B.U.D. 3.0 SocialFi NFT binds both its [`ContentId`] and its
+//! * Every B.U.D. 3.0 `SocialFi` NFT binds both its [`ContentId`] and its
 //!   `object_commitment` ([`ObjectKey`], Section 6.4 Y15).
 //! * Minting and burning strictly enforce ownership:
 //!   - A caller cannot mint an NFT bound to a third party's sealed object.
@@ -23,7 +23,7 @@ use crate::storage::bud3::content_ref::{ContentRef, ContentRefError};
 use crate::storage::bud3::delete::GrantShredAuth;
 use crate::storage::bud3::registry::{Bud3Registry, NftId, ObjectKey, RegistryError};
 
-/// Domain tag deriving the 32-byte B.U.D. 3.0 [`NftId`] from a SocialFi `u64` id.
+/// Domain tag deriving the 32-byte B.U.D. 3.0 [`NftId`] from a `SocialFi` `u64` id.
 pub const DOMAIN_SOCIALFI_NFT_ID: &[u8] = b"BDLM_BUD3_SOCIALFI_NFT_V1";
 
 /// Maximum folders one owner may create.
@@ -35,16 +35,16 @@ pub const MAX_NFTS_PER_FOLDER: usize = 4_096;
 /// Maximum UTF-8 byte length of a folder title.
 pub const MAX_FOLDER_NAME_BYTES: usize = 64;
 
-/// Derive the canonical 32-byte [`NftId`] for a SocialFi `u64` NFT id.
+/// Derive the canonical 32-byte [`NftId`] for a `SocialFi` `u64` NFT id.
 #[must_use]
 pub fn derive_bud3_nft_id(socialfi_id: u64) -> NftId {
     hash_fields_bytes(&[DOMAIN_SOCIALFI_NFT_ID, &socialfi_id.to_le_bytes()])
 }
 
-/// Errors returned by B.U.D. 3.0 SocialFi NFT bindings and `nft_folders`.
+/// Errors returned by B.U.D. 3.0 `SocialFi` NFT bindings and `nft_folders`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SocialFiBud3Error {
-    /// Underlying SocialFi NFT error (`NotOwner`, `NotFound`, `InvalidName`, etc.).
+    /// Underlying `SocialFi` NFT error (`NotOwner`, `NotFound`, `InvalidName`, etc.).
     Nft(String),
     /// Referenced `ObjectKey` does not exist in [`Bud3Registry`].
     UnknownObject,
@@ -81,7 +81,7 @@ impl std::fmt::Display for SocialFiBud3Error {
 
 impl std::error::Error for SocialFiBud3Error {}
 
-/// B.U.D. 3.0 commitment metadata attached to a minted SocialFi NFT (Section 6.4 Y15).
+/// B.U.D. 3.0 commitment metadata attached to a minted `SocialFi` NFT (Section 6.4 Y15).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bud3NftCommitment {
     pub id: u64,
@@ -100,7 +100,7 @@ pub struct NftFolder {
     pub nft_ids: Vec<u64>,
 }
 
-/// Owner-checked NFT folder registry and B.U.D. 3.0 SocialFi bridge.
+/// Owner-checked NFT folder registry and B.U.D. 3.0 `SocialFi` bridge.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NftFolderRegistry {
     commitments: BTreeMap<u64, Bud3NftCommitment>,
@@ -116,7 +116,7 @@ impl NftFolderRegistry {
         Self::default()
     }
 
-    /// Look up the B.U.D. 3.0 commitment record for a minted SocialFi NFT.
+    /// Look up the B.U.D. 3.0 commitment record for a minted `SocialFi` NFT.
     #[must_use]
     pub fn commitment(&self, id: u64) -> Option<&Bud3NftCommitment> {
         self.commitments.get(&id)
@@ -128,8 +128,8 @@ impl NftFolderRegistry {
         self.folders.get(&folder_id)
     }
 
-    /// Mint a SocialFi NFT bound to a registered B.U.D. 3.0 object.
-    /// exposed for SocialFi mint transaction execution and RPC handlers.
+    /// Mint a `SocialFi` NFT bound to a registered B.U.D. 3.0 object.
+    /// exposed for `SocialFi` mint transaction execution and RPC handlers.
     ///
     /// Enforces author-name bounds, sealed-object ownership, and increments the
     /// object's on-chain reference count via [`Bud3Registry::bind_nft`].
@@ -152,25 +152,34 @@ impl NftFolderRegistry {
         {
             return Err(SocialFiBud3Error::Nft(NftError::InvalidName.to_string()));
         }
-        let (cid, owner_addr) = {
-            let obj = bud3_reg
-                .object(&object_commitment)
+        let (live_key, cid, owner_addr) = {
+            let (live_key, obj) = bud3_reg
+                .resolve_live_object(&object_commitment)
                 .ok_or(SocialFiBud3Error::UnknownObject)?;
-            (obj.record.content_id, obj.owner)
+            (live_key, obj.record.content_id, obj.owner)
         };
         if cid.kind == ContentIdKind::Sealed && owner_addr != caller.0 {
             return Err(SocialFiBud3Error::UnauthorizedSealedObject);
         }
 
         let legacy_cid = crate::storage::content_id::ContentId(cid.digest);
+        // Validate every NFT & B.U.D. 3.0 precondition before mutating `nft_reg`
+        // so failed binds never leave orphaned NFTs minted in `nft_reg`.
+        let candidate_id = nft_reg.next_id;
+        let candidate_nft_id = derive_bud3_nft_id(candidate_id);
+        let content_ref = ContentRef::new(cid, live_key, Some(candidate_nft_id))
+            .map_err(SocialFiBud3Error::InvalidContentRef)?;
+        bud3_reg
+            .can_bind_nft(candidate_nft_id, caller.0, Some(caller.0), &live_key)
+            .map_err(SocialFiBud3Error::Registry)?;
+
         let id = nft_reg
             .mint(caller, legacy_cid, epoch, author_name)
             .map_err(|e| SocialFiBud3Error::Nft(e.to_string()))?;
+        debug_assert_eq!(id, candidate_id);
         let nft_id = derive_bud3_nft_id(id);
-        let content_ref = ContentRef::new(cid, object_commitment, Some(nft_id))
-            .map_err(SocialFiBud3Error::InvalidContentRef)?;
         bud3_reg
-            .bind_nft(nft_id, caller.0, &object_commitment)
+            .bind_nft(nft_id, caller.0, Some(caller.0), &live_key)
             .map_err(SocialFiBud3Error::Registry)?;
 
         let meta = Bud3NftCommitment {
@@ -178,15 +187,62 @@ impl NftFolderRegistry {
             nft_id,
             owner: caller,
             content_ref,
-            object_commitment,
+            object_commitment: live_key,
         };
         self.commitments.insert(id, meta.clone());
         Ok(meta)
     }
 
-    /// Burn a SocialFi NFT with strict owner verification and B.U.D. 3.0
+    /// Transfer a `SocialFi` NFT to `to`, keeping [`Bud3Registry`] ownership
+    /// synchronized and removing the transferred id from `caller`'s folders.
+    /// exposed for `SocialFi` transfer transaction execution and RPC handlers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocialFiBud3Error`] if `caller` is not the NFT owner or B.U.D.
+    /// 3.0 dependency invariants forbid the transfer.
+    pub fn transfer_bud3_nft(
+        &mut self,
+        nft_reg: &mut NftRegistry,
+        bud3_reg: &mut Bud3Registry,
+        id: u64,
+        caller: &Address,
+        to: Address,
+    ) -> Result<(), SocialFiBud3Error> {
+        let current = nft_reg
+            .get_nft(id)
+            .ok_or_else(|| SocialFiBud3Error::Nft(NftError::NotFound.to_string()))?;
+        if &current.owner != caller {
+            return Err(SocialFiBud3Error::Nft(NftError::NotOwner.to_string()));
+        }
+        let nft_id = derive_bud3_nft_id(id);
+        let has_binding = bud3_reg
+            .can_transfer_nft_reference(&nft_id, &caller.0, &to.0)
+            .map_err(SocialFiBud3Error::Registry)?;
+        nft_reg
+            .transfer(id, caller, to)
+            .map_err(|e| SocialFiBud3Error::Nft(e.to_string()))?;
+        if has_binding {
+            bud3_reg
+                .transfer_nft_reference(&nft_id, &caller.0, &to.0)
+                .map_err(SocialFiBud3Error::Registry)?;
+        }
+        if let Some(meta) = self.commitments.get_mut(&id) {
+            meta.owner = to;
+        }
+        if let Some(fids) = self.owner_folders.get(caller).cloned() {
+            for fid in fids {
+                if let Some(folder) = self.folders.get_mut(&fid) {
+                    folder.nft_ids.retain(|&x| x != id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Burn a `SocialFi` NFT with strict owner verification and B.U.D. 3.0
     /// reference release / cryptographic grant shredding.
-    /// exposed for SocialFi burn transaction execution and RPC handlers.
+    /// exposed for `SocialFi` burn transaction execution and RPC handlers.
     ///
     /// # Errors
     ///
@@ -239,16 +295,12 @@ impl NftFolderRegistry {
     }
 
     /// Create a named NFT folder owned by `caller`.
-    /// exposed for wallet SDK and SocialFi `nft_folders` RPC handlers.
+    /// exposed for wallet SDK and `SocialFi` `nft_folders` RPC handlers.
     ///
     /// # Errors
     ///
     /// Returns [`SocialFiBud3Error`] if the name or folder count is out of bounds.
-    pub fn create_folder(
-        &mut self,
-        caller: Address,
-        name: &str,
-    ) -> Result<u64, SocialFiBud3Error> {
+    pub fn create_folder(&mut self, caller: Address, name: &str) -> Result<u64, SocialFiBud3Error> {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_FOLDER_NAME_BYTES {
             return Err(SocialFiBud3Error::InvalidFolderName);
@@ -261,7 +313,14 @@ impl NftFolderRegistry {
             return Err(SocialFiBud3Error::FolderLimitExceeded);
         }
         let folder_id = self.next_folder_id;
-        self.next_folder_id = self.next_folder_id.saturating_add(1);
+        let next_folder_id = self
+            .next_folder_id
+            .checked_add(1)
+            .ok_or(SocialFiBud3Error::FolderLimitExceeded)?;
+        if self.folders.contains_key(&folder_id) {
+            return Err(SocialFiBud3Error::FolderLimitExceeded);
+        }
+        self.next_folder_id = next_folder_id;
         self.folders.insert(
             folder_id,
             NftFolder {
@@ -279,7 +338,7 @@ impl NftFolderRegistry {
     }
 
     /// Place an owned NFT into an owned folder.
-    /// exposed for wallet SDK and SocialFi `nft_folders` RPC handlers.
+    /// exposed for wallet SDK and `SocialFi` `nft_folders` RPC handlers.
     ///
     /// # Errors
     ///
@@ -344,15 +403,26 @@ mod tests {
             .register_object(
                 alice.0,
                 up.record,
-                vec![(
-                    0,
-                    Share {
-                        validator: [9u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 8,
-                    },
-                )],
+                vec![
+                    (
+                        0,
+                        Share {
+                            validator: [9u8; 32],
+                            class: Class::Full,
+                            first_esi: 0,
+                            symbols: 4,
+                        },
+                    ),
+                    (
+                        0,
+                        Share {
+                            validator: [10u8; 32],
+                            class: Class::Full,
+                            first_esi: 4,
+                            symbols: 4,
+                        },
+                    ),
+                ],
                 1,
                 20,
             )
@@ -396,5 +466,264 @@ mod tests {
             .unwrap();
         assert!(bud3_reg.object(&key).is_some());
         assert_eq!(bud3_reg.object(&key).unwrap().references.len(), 1);
+    }
+
+    #[test]
+    fn socialfi_nft_transfer_updates_bud3_binding_and_clears_sender_folder() {
+        let alice = Address([3u8; 32]);
+        let bob = Address([4u8; 32]);
+        let mut nft_reg = NftRegistry::new();
+        let mut bud3_reg = Bud3Registry::default();
+        let mut folders = NftFolderRegistry::new();
+
+        let body = b"transferable socialfi bud3 nft".repeat(5);
+        let up = prepare_public_upload(&body, &P, &Bud3Limits::default(), 8).unwrap();
+        let key = up.record.commitment;
+        bud3_reg
+            .register_object(
+                alice.0,
+                up.record,
+                vec![
+                    (
+                        0,
+                        Share {
+                            validator: [9u8; 32],
+                            class: Class::Full,
+                            first_esi: 0,
+                            symbols: 4,
+                        },
+                    ),
+                    (
+                        0,
+                        Share {
+                            validator: [10u8; 32],
+                            class: Class::Full,
+                            first_esi: 4,
+                            symbols: 4,
+                        },
+                    ),
+                ],
+                1,
+                20,
+            )
+            .unwrap();
+
+        let nft = folders
+            .mint_bud3_nft(&mut nft_reg, &mut bud3_reg, alice, key, 1, None)
+            .unwrap();
+        let fid = folders.create_folder(alice, "owned").unwrap();
+        folders
+            .add_nft_to_folder(&nft_reg, &alice, fid, nft.id)
+            .unwrap();
+
+        folders
+            .transfer_bud3_nft(&mut nft_reg, &mut bud3_reg, nft.id, &alice, bob)
+            .unwrap();
+        assert_eq!(nft_reg.get_nft(nft.id).unwrap().owner, bob);
+        assert_eq!(folders.commitment(nft.id).unwrap().owner, bob);
+        assert!(folders.folder(fid).unwrap().nft_ids.is_empty());
+        assert_eq!(bud3_reg.nft_binding(&nft.nft_id), Some((key, bob.0)));
+        assert_eq!(bud3_reg.object(&key).unwrap().owner, bob.0);
+    }
+
+    #[test]
+    fn mint_bud3_nft_follows_finalized_replacement() {
+        use crate::crypto::pq::ml_dsa_public_key;
+        use crate::crypto::scheme::SchemeId;
+        use crate::storage::bud3::replace::sign_replace_attestation;
+        use std::collections::BTreeMap;
+
+        let alice = Address([6u8; 32]);
+        let mut nft_reg = NftRegistry::new();
+        let mut bud3_reg = Bud3Registry::default();
+        let mut folders = NftFolderRegistry::new();
+
+        let body = b"mint nft pointing at finalized replaced commitment".repeat(4);
+        let up = prepare_public_upload(&body, &P, &Bud3Limits::default(), 12).unwrap();
+        let old_key = up.record.commitment;
+        let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
+        let shares = vec![
+            (
+                0,
+                Share {
+                    validator: validators[0],
+                    class: Class::Full,
+                    first_esi: 0,
+                    symbols: 4,
+                },
+            ),
+            (
+                0,
+                Share {
+                    validator: validators[1],
+                    class: Class::Full,
+                    first_esi: 4,
+                    symbols: 4,
+                },
+            ),
+            (
+                0,
+                Share {
+                    validator: validators[2],
+                    class: Class::Full,
+                    first_esi: 8,
+                    symbols: 4,
+                },
+            ),
+        ];
+        bud3_reg
+            .register_object(alice.0, up.record.clone(), shares.clone(), 0, 50)
+            .unwrap();
+        for v in &validators {
+            bud3_reg.ack(&old_key, v).unwrap();
+        }
+        let mut new_rec = up.record;
+        new_rec.codec = if new_rec.codec == 0 { 1 } else { 0 };
+        new_rec.object_len = new_rec.object_len.saturating_add(1);
+        new_rec.commitment = [0xC8; 32];
+        let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| {
+                (
+                    [v; 32],
+                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
+                )
+            })
+            .collect();
+        let atts: Vec<_> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| {
+                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
+            })
+            .collect();
+        let new_key = bud3_reg
+            .replace_object(
+                (validators[0], 10_000),
+                &old_key,
+                new_rec,
+                shares,
+                &atts,
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
+            )
+            .unwrap();
+        for v in &validators {
+            bud3_reg.ack(&new_key, v).unwrap();
+        }
+        assert!(bud3_reg.object(&old_key).is_none());
+
+        let minted = folders
+            .mint_bud3_nft(&mut nft_reg, &mut bud3_reg, alice, old_key, 3, None)
+            .expect("minting against replaced commitment must follow redirect");
+        assert_eq!(minted.object_commitment, new_key);
+        assert_eq!(minted.content_ref.object_commitment, new_key);
+        assert_eq!(
+            bud3_reg.nft_binding(&minted.nft_id),
+            Some((new_key, alice.0))
+        );
+    }
+
+    #[test]
+    fn mint_bud3_nft_does_not_mutate_nft_registry_when_bind_fails() {
+        use crate::crypto::pq::ml_dsa_public_key;
+        use crate::crypto::scheme::SchemeId;
+        use crate::storage::bud3::limits::{Bud3Limits, Profile};
+        use crate::storage::bud3::pipeline::prepare_public_upload;
+        use crate::storage::bud3::placement::{Class, Share};
+        use crate::storage::bud3::replace::sign_replace_attestation;
+
+        let mut folders = NftFolderRegistry::default();
+        let mut nft_reg = NftRegistry::new();
+        let mut bud3_reg = Bud3Registry::default();
+        let alice = Address([0xA5; 32]);
+        let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
+
+        let p = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 64,
+        };
+        let up = prepare_public_upload(
+            b"atomic mint_bud3_nft failure leaves nft_registry clean",
+            &p,
+            &Bud3Limits::default(),
+            8,
+        )
+        .unwrap();
+        let old_key = up.record.commitment;
+        let third = up.record.symbols_per_segment / 3;
+        let shares = vec![
+            (
+                0,
+                Share {
+                    validator: validators[0],
+                    class: Class::Full,
+                    first_esi: 0,
+                    symbols: third,
+                },
+            ),
+            (
+                0,
+                Share {
+                    validator: validators[1],
+                    class: Class::Full,
+                    first_esi: third,
+                    symbols: third,
+                },
+            ),
+            (
+                0,
+                Share {
+                    validator: validators[2],
+                    class: Class::Full,
+                    first_esi: third * 2,
+                    symbols: up.record.symbols_per_segment - third * 2,
+                },
+            ),
+        ];
+        bud3_reg
+            .register_object(alice.0, up.record.clone(), shares.clone(), 0, 50)
+            .unwrap();
+        for v in &validators {
+            bud3_reg.ack(&old_key, v).unwrap();
+        }
+        let mut new_rec = up.record;
+        new_rec.codec = if new_rec.codec == 0 { 1 } else { 0 };
+        new_rec.object_len = new_rec.object_len.saturating_add(1);
+        new_rec.commitment = [0xC9; 32];
+        let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| {
+                (
+                    [v; 32],
+                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
+                )
+            })
+            .collect();
+        let atts: Vec<_> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| {
+                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
+            })
+            .collect();
+        bud3_reg
+            .replace_object(
+                (validators[0], 10_000),
+                &old_key,
+                new_rec,
+                shares,
+                &atts,
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 1, &vkeys),
+            )
+            .unwrap();
+
+        let err = folders
+            .mint_bud3_nft(&mut nft_reg, &mut bud3_reg, alice, old_key, 2, None)
+            .unwrap_err();
+        assert!(matches!(err, SocialFiBud3Error::Registry(_)));
+        assert_eq!(nft_reg.next_id, 0);
+        assert!(nft_reg.nfts.is_empty());
+        assert!(folders.commitments.is_empty());
     }
 }

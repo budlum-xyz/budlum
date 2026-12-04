@@ -91,18 +91,32 @@ pub enum DutyRefusal {
         /// The ceiling it would cross.
         cap: usize,
     },
+    /// The batch alone is larger than the lane's share of one block.
+    ///
+    /// The producer skips a batch past the share, so one this large would
+    /// never be carried: it would only hold lane bytes until it expired.
+    BatchExceedsBlockShare {
+        /// The bytes the batch costs a block.
+        batch_bytes: usize,
+        /// The lane's share of one block.
+        share: usize,
+    },
 }
 
 impl std::fmt::Display for DutyRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DutyRefusal::SecondBatchInWindow { window, open_nonce } => write!(
+            Self::SecondBatchInWindow { window, open_nonce } => write!(
                 f,
                 "a duty batch for window {window} is already pending at nonce {open_nonce}"
             ),
-            DutyRefusal::LaneBytesFull { lane_bytes, cap } => write!(
+            Self::LaneBytesFull { lane_bytes, cap } => write!(
                 f,
                 "the duty lane would hold {lane_bytes} bytes against its {cap} byte ceiling"
+            ),
+            Self::BatchExceedsBlockShare { batch_bytes, share } => write!(
+                f,
+                "a duty batch of {batch_bytes} bytes exceeds the lane's {share} byte share of a block"
             ),
         }
     }
@@ -203,9 +217,9 @@ mod tests {
             tx
         };
 
-        let ack = build(TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck {
-            object: [1u8; 32],
-        })));
+        let ack = build(TransactionType::StorageV3(Box::new(
+            StorageTxV3::CustodyAck { object: [1u8; 32] },
+        )));
         assert!(is_duty(&ack));
         assert!(block_bytes(&ack) > 1);
 

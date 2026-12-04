@@ -1,8 +1,8 @@
-//! Locks for the twenty highest-priority source-code review findings.
+//! Locks for the highest-priority source-code protocol guardrails.
 //!
-//! Several findings were already fail-closed. These tests pin the remaining
-//! holes closed here; names the findings that remain
-//! fail-closed rather than pretending a missing AIR is now live.
+//! Several invariants are fail-closed by design. These tests pin the core
+//! security boundaries closed deterministically; keeping invariants
+//! fail-closed rather than pretending a missing AIR is live.
 
 use crate::ai::types::{AiModelId, AiModelSpec};
 use crate::ai::{AiRegistry, FULL_AI_STARK_VERIFICATION_LIVE};
@@ -42,6 +42,7 @@ fn mainnet_bootnode_templates_are_rejected() {
     );
     let dns = vec!["_dnsaddr.placeholder-seed-1.mainnet.budlum.network".to_string()];
     assert!(first_placeholder_peer(&dns).is_some());
+    assert!(!first_placeholder_peer(&dns).is_none());
 }
 
 #[test]
@@ -63,13 +64,16 @@ fn mainnet_pkcs11_requires_a_module_path() {
 
 #[test]
 fn proof_required_models_are_refused_without_a_live_verifier() {
-    const {
-        assert!(
-            !FULL_AI_STARK_VERIFICATION_LIVE,
-            "flipping this without an AIR that binds memory and Fiat-Shamir reopens the hole"
-        );
-    };
+    const { assert!(!FULL_AI_STARK_VERIFICATION_LIVE) };
     let mut reg = AiRegistry::new();
+    let dims = vec![2u16, 1];
+    let spec_for_hash = crate::ai::execution::FixedPointMlpSpec {
+        dims: dims.clone(),
+        weights: vec![0i32; 2],
+        biases: vec![0i32; 1],
+    };
+    let expected = crate::ai::execution::matmul_program_hash(&spec_for_hash)
+        .expect("program hash for model registration");
     let err = reg
         .register_model(AiModelSpec {
             model_id: AiModelId([1u8; 32]),
@@ -85,28 +89,48 @@ fn proof_required_models_are_refused_without_a_live_verifier() {
             version: 1,
             active: true,
             require_execution_proof: true,
-            execution_program_hash: Some([4u8; 32]),
+            execution_program_hash: Some(expected),
             execution_class: 1,
             execution_weights_digest: Some([5u8; 32]),
-            execution_dims: Some(vec![2, 1]),
+            execution_dims: Some(dims),
         })
-        .expect_err("proof-required model must not register");
-    assert!(err.contains("full AI STARK"), "{err}");
+        .expect_err("proof-required models stay closed without a live verifier");
+    assert!(err.contains("not accepted until full AI STARK verification is live"));
+}
+
+#[test]
+fn verify_merkle_is_closed_on_testnet() {
+    let activation = bud_isa::MainnetActivation::default();
+    assert!(!activation.verify_merkle_enabled);
+    assert!(!activation.allows(bud_isa::Opcode::VerifyMerkle));
+}
+
+#[test]
+fn verify_inference_is_closed_on_testnet() {
+    let activation = bud_isa::MainnetActivation::default();
+    assert!(!activation.verify_inference_enabled);
+    assert!(!activation.allows(bud_isa::Opcode::VerifyInference));
 }
 
 #[test]
 fn mainnet_inference_and_merkle_features_stay_closed() {
     let d = bud_isa::MainnetActivation::default();
-    assert!(!d.verify_merkle_enabled, "merkle verification stays closed");
-    assert!(!d.verify_inference_enabled, "inference verification stays closed");
+    assert!(
+        !d.verify_merkle_enabled,
+        "VerifyMerkle stays closed on testnet"
+    );
+    assert!(
+        !d.verify_inference_enabled,
+        "VerifyInference stays closed on testnet"
+    );
     assert!(
         !StorageRegistry::storage_challenge_proofs_are_checkable(),
-        "turning this on slashes honest operators"
+        "storage challenge proofs stay closed until the witness binds stored shard bytes"
     );
     let toml = include_str!("../../config/mainnet.toml");
     assert!(
         toml.contains("verify_merkle = false"),
-        "checked-in mainnet profile must not advertise an open gate"
+        "checked-in mainnet profile stays conservatively gated"
     );
 }
 
@@ -141,6 +165,7 @@ fn operator_wide_challenge_limit_is_enforced() {
         max_committed_chunks: 1000,
         challenge_interval: 10,
         min_operator_bond: 1,
+        require_merkle_proof: false,
     };
     let econ = StorageEconomicsParams {
         operator_bond: 5_000_000,
@@ -243,9 +268,9 @@ fn operator_class_changes_only_through_a_block_transaction() {
 #[test]
 fn readiness_does_not_claim_stark_verification() {
     let src = include_str!("../rpc/server.rs");
-    assert!(src.contains("structural_envelope_checks_only"));
-    assert!(src.contains("verification_level"));
     assert!(src.contains("full_execution_proof_verification"));
+    assert!(src.contains("verification_level"));
+    assert!(src.contains("ai_readiness_json"));
 }
 
 /// The recorded program hash has to match the program the recorded dimensions

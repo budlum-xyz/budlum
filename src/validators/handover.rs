@@ -1,7 +1,7 @@
 //! Instant Duty Handover (Section 7.6) and Disaster Recovery Mode (Section 7.7).
 //!
 //! Budlum validators never forfeit stake merely for going offline (`V-4`), and
-//! Mobile / MobileOpportunistic validators never sit on the finality path (`V-2`).
+//! Mobile / `MobileOpportunistic` validators never sit on the finality path (`V-2`).
 //! Every protocol duty therefore defines a deterministic, bounded-latency
 //! handover rule when its current holder fails to respond, alongside a bounded
 //! disaster recovery mode when more than one third of active finality seats go
@@ -21,7 +21,7 @@
 //! trade-off as Ethereum's inactivity leak), requiring post-partition social
 //! coordination if conflicting checkpoints finalize.
 //!
-//! WIRING: `Blockchain` owns `RecoveryTracker` and PoS calls
+//! WIRING: `Blockchain` owns `RecoveryTracker` and `PoS` calls
 //! `proposer_round_for_timestamps`. The seat, custody, repair and presence
 //! helpers remain drill/churn utilities until their state-transition callers
 //! adopt them; those harnesses are not production activation evidence.
@@ -29,9 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::consensus::{affordable_leader_round, ROUND_TIMEOUT_MS};
-use crate::storage::bud3::custody::{
-    CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS,
-};
+use crate::storage::bud3::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
 use crate::storage::bud3::placement::Class as StorageClass;
 use crate::storage::bud3::registry::{Address, Bud3Registry};
 use crate::storage::bud3::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
@@ -41,7 +39,7 @@ use super::ValidatorClass;
 /// Consensus proposer round timeout in milliseconds (`3_000` ms, matching
 /// [`ROUND_TIMEOUT_MS`]).
 pub const PROPOSER_ROUND_TIMEOUT_MS: u64 = 3_000;
-const _: () = assert!(u128::from(PROPOSER_ROUND_TIMEOUT_MS) == ROUND_TIMEOUT_MS);
+const _: () = assert!((PROPOSER_ROUND_TIMEOUT_MS as u128) == ROUND_TIMEOUT_MS);
 
 /// Consecutive missed `SeatParticipation` checkpoints before an active finality
 /// seat hands over to the standby Full queue (Section 7.6, Row 2).
@@ -211,31 +209,20 @@ pub fn proposer_round_for_timestamps(parent_timestamp_ms: u128, now_ms: u128) ->
 /// no block within `ROUND_TIMEOUT_MS`, `round + 1` deterministically hands the
 /// slot to a successor without waiting for an epoch boundary.
 #[must_use]
-pub fn select_round_proposer(
-    slot: u64,
-    round: u64,
-    active_full: &[Address],
-) -> Option<Address> {
+pub fn select_round_proposer(slot: u64, round: u64, active_full: &[Address]) -> Option<Address> {
     if active_full.is_empty() {
         return None;
     }
     let len = u64::try_from(active_full.len()).unwrap_or(1);
-    let idx = usize::try_from(
-        slot.wrapping_mul(131)
-            .wrapping_add(round)
-            .rem_euclid(len),
-    )
-    .unwrap_or(0);
+    let idx =
+        usize::try_from(slot.wrapping_mul(131).wrapping_add(round).rem_euclid(len)).unwrap_or(0);
     active_full.get(idx).copied()
 }
 
 /// Convenience: immediate client/peer failover for custody share reads, upload
 /// gateways, and relay reservations (Section 7.6, Rows 3, 7, 8).
 #[must_use]
-pub fn select_next_endpoint(
-    failed: &[Address],
-    candidates: &[Address],
-) -> Option<Address> {
+pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Option<Address> {
     candidates
         .iter()
         .find(|cand| !failed.contains(cand))
@@ -455,13 +442,21 @@ pub const fn is_finality_stalled_at_interval(
     checkpoint_interval: u64,
 ) -> bool {
     head_height.saturating_sub(finalized_height)
-        >= FINALITY_STALL_CHECKPOINTS.saturating_mul(checkpoint_interval.max(1))
+        >= FINALITY_STALL_CHECKPOINTS.saturating_mul(if checkpoint_interval > 1 {
+            checkpoint_interval
+        } else {
+            1
+        })
 }
 
 /// Testnet convenience wrapper using the five-block checkpoint interval.
 #[must_use]
 pub const fn is_finality_stalled(head_height: u64, finalized_height: u64) -> bool {
-    is_finality_stalled_at_interval(head_height, finalized_height, TESTNET_CHECKPOINT_INTERVAL_BLOCKS)
+    is_finality_stalled_at_interval(
+        head_height,
+        finalized_height,
+        TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    )
 }
 
 /// Node-level disaster recovery tracker implementing Section 7.7.
@@ -580,7 +575,7 @@ impl RecoveryTracker {
     /// records `(address, class, present_on_available_chain)` once at least 1
     /// epoch has elapsed in recovery mode.
     ///
-    /// Preserves invariant `V-2`: Mobile and MobileOpportunistic validators are
+    /// Preserves invariant `V-2`: Mobile and `MobileOpportunistic` validators are
     /// never admitted to the recovery committee. See module docs for residual
     /// partition risk `R-03`.
     #[must_use]
@@ -671,5 +666,76 @@ mod tests {
             assert_eq!(spec.bound, *bound);
             assert_eq!(handover_spec(*duty), *spec);
         }
+    }
+
+    fn full(seed: u8) -> (Address, ValidatorClass) {
+        ([seed; 32], ValidatorClass::Full)
+    }
+
+    #[test]
+    fn an_empty_seat_set_rotates_nothing_and_has_no_quorum() {
+        let mut tracker = SeatHandoverTracker::from_epoch_candidates(0, &[full(1), full(2)]);
+        assert!(tracker.active_seats().is_empty());
+        assert_eq!(tracker.standby_len(), 2);
+        assert_eq!(tracker.quorum_threshold(), 0);
+        for _ in 0..4 {
+            assert!(tracker
+                .record_checkpoint_participation(&BTreeSet::new())
+                .is_empty());
+        }
+        assert!(tracker.active_seats().is_empty());
+        assert_eq!(tracker.standby_len(), 2);
+    }
+
+    #[test]
+    fn a_single_seat_hands_over_after_two_misses_and_not_before() {
+        let mut tracker = SeatHandoverTracker::from_epoch_candidates(1, &[full(1), full(2)]);
+        assert_eq!(tracker.active_seats(), &[[1u8; 32]]);
+        assert_eq!(tracker.quorum_threshold(), 1);
+        let nobody = BTreeSet::new();
+        assert!(tracker.record_checkpoint_participation(&nobody).is_empty());
+        assert_eq!(
+            tracker.record_checkpoint_participation(&nobody),
+            vec![([1u8; 32], [2u8; 32])]
+        );
+        assert_eq!(tracker.active_seats(), &[[2u8; 32]]);
+        assert_eq!(tracker.standby_len(), 0);
+    }
+
+    #[test]
+    fn a_seat_with_no_standby_keeps_its_holder() {
+        let mut tracker = SeatHandoverTracker::from_epoch_candidates(1, &[full(1)]);
+        let nobody = BTreeSet::new();
+        for _ in 0..5 {
+            assert!(tracker.record_checkpoint_participation(&nobody).is_empty());
+        }
+        assert_eq!(tracker.active_seats(), &[[1u8; 32]]);
+    }
+
+    #[test]
+    fn handovers_per_checkpoint_stay_under_the_cap_at_every_seat_count() {
+        for seats in 1..=31u8 {
+            let candidates: Vec<_> = (1..=seats.saturating_mul(2)).map(full).collect();
+            let mut tracker =
+                SeatHandoverTracker::from_epoch_candidates(usize::from(seats), &candidates);
+            let cap = usize::from(seats).div_ceil(SEAT_MAX_HANDOVER_DIVISOR);
+            let nobody = BTreeSet::new();
+            assert!(tracker.record_checkpoint_participation(&nobody).is_empty());
+            let rotated = tracker.record_checkpoint_participation(&nobody);
+            assert_eq!(rotated.len(), cap, "seat count {seats}");
+            assert_eq!(tracker.active_seats().len(), usize::from(seats));
+        }
+    }
+
+    #[test]
+    fn a_vacated_holder_does_not_return_in_the_same_epoch() {
+        let mut tracker = SeatHandoverTracker::from_epoch_candidates(1, &[full(1), full(2)]);
+        let nobody = BTreeSet::new();
+        let _ = tracker.record_checkpoint_participation(&nobody);
+        assert_eq!(tracker.record_checkpoint_participation(&nobody).len(), 1);
+        for _ in 0..4 {
+            assert!(tracker.record_checkpoint_participation(&nobody).is_empty());
+        }
+        assert_eq!(tracker.active_seats(), &[[2u8; 32]]);
     }
 }

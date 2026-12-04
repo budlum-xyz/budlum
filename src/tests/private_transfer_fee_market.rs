@@ -25,6 +25,7 @@ fn private_transfer_fee_market_gates_inclusion() {
         nullifier_proofs: vec![budlum_note_packing::hash_from_field(0xA11CE)],
         authorization_sig: vec![0u8; 64],
         public_digest: [0u8; 32],
+        proof_bundle: None,
     };
     assert!(sub.validate_shape().is_ok());
 
@@ -44,7 +45,9 @@ fn private_transfer_fee_market_gates_inclusion() {
         authorization: None,
         chain_id: DEFAULT_CHAIN_ID,
         signature_version: SIGNATURE_VERSION_V5,
-        tx_type: TransactionType::PrivateTransferSubmit(sub),
+        tx_type: TransactionType::PrivateTransferSubmit(Box::new(sub)),
+        auth_claim: None,
+        claim_refs: Vec::new(),
     };
     tx.hash = tx.calculate_hash();
 

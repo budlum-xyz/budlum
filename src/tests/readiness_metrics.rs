@@ -50,23 +50,38 @@ fn register_object(
     };
     // One segment: 64 bytes of content is well under `symbol_size`, so the
     // object codes a single segment and the arithmetic below is one root.
+    let fill = u8::try_from(symbol_size & 0xFF).unwrap_or(7);
     let upload =
-        prepare_public_upload(&[7u8; 64], &profile, &Bud3Limits::default(), 24).expect("prepare");
+        prepare_public_upload(&[fill; 64], &profile, &Bud3Limits::default(), 24).expect("prepare");
     assert_eq!(upload.segments.len(), 1, "the fixture is one segment");
     let key = upload.record.commitment;
     let segments = upload.segments.len() as u64;
     let symbols = u64::from(upload.record.symbols_per_segment);
+    let total_syms = u32::try_from(symbols).expect("symbols per segment fits u32");
+    let mut second_holder = holder.0;
+    second_holder[0] = second_holder[0].wrapping_add(100);
     let shares = (0..segments)
-        .map(|segment| {
-            (
-                segment,
-                Share {
-                    validator: holder.0,
-                    class,
-                    first_esi: 0,
-                    symbols: u32::try_from(symbols).expect("symbols per segment fits u32"),
-                },
-            )
+        .flat_map(|segment| {
+            [
+                (
+                    segment,
+                    Share {
+                        validator: holder.0,
+                        class,
+                        first_esi: 0,
+                        symbols: 1,
+                    },
+                ),
+                (
+                    segment,
+                    Share {
+                        validator: second_holder,
+                        class,
+                        first_esi: 1,
+                        symbols: total_syms - 1,
+                    },
+                ),
+            ]
         })
         .collect();
     // `epoch`, then how many epochs the object is paid for. The second
@@ -74,7 +89,7 @@ fn register_object(
     // refused by the registry.
     state
         .bud3_registry
-        .register_object(upload.record, owner, shares, 0, 100)
+        .register_object(owner.0, upload.record, shares, 0, 100)
         .expect("register");
     (key, segments * symbols * u64::from(symbol_size))
 }
@@ -161,7 +176,7 @@ fn finality_gauges_follow_the_chain() {
 /// outage would stay at zero.
 #[test]
 fn state_root_mismatch_is_counted_at_the_refusal() {
-    let (mut bc, metrics) = chain_with_metrics(45262);
+    let (bc, metrics) = chain_with_metrics(45262);
     let good = bc.chain.clone();
     assert!(
         bc.is_valid_chain(&good),
@@ -234,8 +249,8 @@ fn bud3_health_gauges_read_the_rooted_registry() {
     // The one holder of both objects never comes back: every segment of both
     // is at risk, and still no repair task is open, because the lazy
     // threshold is measured in lost shares of a segment, not in a lost share.
-    bc.state.bud3_registry.mark_unseen(&full_holder);
-    bc.state.bud3_registry.mark_unseen(&mobile_holder);
+    bc.state.bud3_registry.mark_unseen(&full_holder.0);
+    bc.state.bud3_registry.mark_unseen(&mobile_holder.0);
     bc.emit_chain_metrics();
     let registry = &bc.state.bud3_registry;
     assert!(
@@ -282,10 +297,13 @@ fn open_audit_latency_uses_the_canonical_deadline() {
     bc.state.epoch_index = 12;
     bc.emit_chain_metrics();
     let body = metrics.encode();
-    assert_eq!(parse_scalar(&body, "bud3_audit_latency_seconds_count"), 1.0);
+    assert_eq!(
+        parse_scalar(&body, "budlum_bud3_audit_latency_seconds_count"),
+        1.0
+    );
     let expected = 2 * crate::core::chain_config::epoch_seconds_for_chain_id(45262);
     assert_eq!(
-        parse_scalar(&body, "bud3_audit_latency_seconds_sum"),
+        parse_scalar(&body, "budlum_bud3_audit_latency_seconds_sum"),
         expected as f64
     );
 }

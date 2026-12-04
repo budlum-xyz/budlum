@@ -1,4 +1,4 @@
-//! Project Manifest / BudL SDK primitives.
+//! Project Manifest / `BudL` SDK primitives.
 //!
 //! This module defines deterministic project manifests and fixture bundles for
 //! Local Budlum development. It does not start a network, call external APIs, or
@@ -21,9 +21,9 @@ pub enum DevnetTopology {
 impl DevnetTopology {
     fn tag(self) -> u8 {
         match self {
-            DevnetTopology::SingleNode => 1,
-            DevnetTopology::FourNodeMesh => 2,
-            DevnetTopology::MobileSelfReplica => 3,
+            Self::SingleNode => 1,
+            Self::FourNodeMesh => 2,
+            Self::MobileSelfReplica => 3,
         }
     }
 }
@@ -40,11 +40,11 @@ pub enum SdkFeature {
 impl SdkFeature {
     fn tag(&self) -> u8 {
         match self {
-            SdkFeature::WalletSigningV4 => 1,
-            SdkFeature::PollenGrantFlow => 2,
-            SdkFeature::ProofFixtureRunner => 3,
-            SdkFeature::RelayerPolicyFixture => 4,
-            SdkFeature::MobileSelfProfile => 5,
+            Self::WalletSigningV4 => 1,
+            Self::PollenGrantFlow => 2,
+            Self::ProofFixtureRunner => 3,
+            Self::RelayerPolicyFixture => 4,
+            Self::MobileSelfProfile => 5,
         }
     }
 }
@@ -58,6 +58,11 @@ pub struct BudlPackageFixture {
 }
 
 impl BudlPackageFixture {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), ProjectManifestError> {
         validate_label("package_name", &self.package_name)?;
         validate_label("compiler_profile", &self.compiler_profile)?;
@@ -87,9 +92,9 @@ pub enum ProofFixtureStatus {
 impl ProofFixtureStatus {
     fn tag(self) -> u8 {
         match self {
-            ProofFixtureStatus::Pending => 1,
-            ProofFixtureStatus::Verified => 2,
-            ProofFixtureStatus::Rejected => 3,
+            Self::Pending => 1,
+            Self::Verified => 2,
+            Self::Rejected => 3,
         }
     }
 }
@@ -104,6 +109,11 @@ pub struct ProofFixture {
 }
 
 impl ProofFixture {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), ProjectManifestError> {
         validate_label("proof fixture name", &self.name)?;
         if self.input_commitment == [0u8; 32] {
@@ -170,6 +180,11 @@ pub struct PollenFixture {
 }
 
 impl PollenFixture {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), ProjectManifestError> {
         if self.asset_id == [0u8; 32] {
             return Err(ProjectManifestError::ZeroPollenAssetId);
@@ -197,6 +212,11 @@ pub struct RelayerPolicyFixture {
 }
 
 impl RelayerPolicyFixture {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), ProjectManifestError> {
         validate_label("intent_kind", &self.intent_kind)?;
         if self.policy_hash == [0u8; 32] {
@@ -262,6 +282,11 @@ impl ProjectManifest {
         }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), ProjectManifestError> {
         validate_label("project_name", &self.project_name)?;
         if self.chain_id == 0 {
@@ -286,6 +311,7 @@ impl ProjectManifest {
         Ok(())
     }
 
+    #[must_use]
     pub fn project_id(&self) -> DeveloperProjectId {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_DEVELOPER_OS_MANIFEST_V1");

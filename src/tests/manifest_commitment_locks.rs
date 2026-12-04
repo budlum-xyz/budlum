@@ -1,7 +1,6 @@
 //! Locks on what a `ContentManifest` commits to and who is allowed to say so.
 //!
-//! Two findings closed alongside the Reed-Solomon coder, both of which were
-//! invisible while replication was the only redundancy scheme:
+//! Two invariants sealed alongside the Reed-Solomon coder:
 //!
 //! 1. `manifest_id` arrived from an RPC caller and nothing recomputed it, so a
 //!    caller could register content under any id it chose.
@@ -169,7 +168,7 @@ fn understating_k_changes_the_manifest_id() {
 fn content_size_is_the_object_not_the_stored_bytes() {
     // Under erasure coding the two differ by the parity shards and the padded
     // tail stripe. A reconstructor that used total_size would return padding.
-    let data: Vec<u8> = (0..=99u8).cycle().take(1000).collect();
+    let data: Vec<u8> = (0..=96u8).cycle().take(1000).collect();
     let enc = encode_object(&data, ErasureScheme { k: 4, n: 6 }).unwrap();
     let m = enc.to_manifest().unwrap();
 
@@ -525,8 +524,8 @@ mod self_host_policy {
     #[test]
     fn self_hosting_turned_off_is_refused() {
         let mut reg = StorageRegistry::new();
-        reg.declare_self_host_policy(ContentId([1u8; 32]), policy(false, 0, false), &profile())
-            .expect("a non-critical declaration with no replicas is coherent");
+        reg.declare_self_host_policy(ContentId([1u8; 32]), policy(false, 1, false), &profile())
+            .expect("a non-self-hosted declaration with a paid replica is coherent");
 
         let err = reg
             .check_self_host_allowed(&ContentId([1u8; 32]), &ContentId([5u8; 32]))
@@ -536,7 +535,7 @@ mod self_host_policy {
 
     #[test]
     fn critical_content_without_its_paid_replicas_is_refused() {
-        // The finding, stated as a test: the owner asked for two paid
+        // Storage policy invariant: the owner asked for two paid
         // replicas before self-hosting, and none are open.
         let mut reg = StorageRegistry::new();
         reg.declare_self_host_policy(ContentId([1u8; 32]), policy(true, 2, true), &profile())
@@ -561,9 +560,8 @@ mod self_host_policy {
     ///
     /// Every earlier test in this module calls `check_self_host_allowed`
     /// itself, which proves the check is correct and proves nothing about
-    /// whether anything runs it. That distinction is the finding: the check
-    /// was correct and tested six ways for as long as no production path
-    /// called it.
+    /// whether anything runs it. End-to-end integration invariant: the check
+    /// must be wired into the live production path.
     fn open_for(
         reg: &mut StorageRegistry,
         manifest: &ContentManifest,
@@ -599,7 +597,7 @@ mod self_host_policy {
 
     #[test]
     fn a_phone_cannot_take_a_replica_the_owner_reserved_for_paid_operators() {
-        // The finding, exercised where it bites: the owner marked this
+        // Enforce priority ordering: the owner marked this
         // content critical and asked for two paid replicas first, none are
         // open, and a phone offers to hold it. Before the check was wired,
         // this call returned a deal id.

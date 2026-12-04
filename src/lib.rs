@@ -8,12 +8,15 @@
 // no client has to learn a second shape.
 #![recursion_limit = "256"]
 /// Quantum-safe account abstraction. Signature verification is bound to ML-DSA-87
-/// it therefore requires the `wallet-ml-dsa` feature.
-#[cfg(feature = "wallet-ml-dsa")]
+/// it therefore requires the `wallet-ml-dsa` feature for its signing
+/// doors, but the registry itself is consensus state (folded into the
+/// block state root and the snapshot digest) and consensus state cannot
+/// depend on an optional feature: the module is always compiled.
 pub mod account_abstraction;
+pub mod aggregation;
 pub mod ai;
 pub mod ai_inference;
-pub mod app_registry;
+pub mod bat3;
 pub mod bns;
 pub mod budlumxyz;
 pub mod chain;
@@ -24,7 +27,6 @@ pub mod cross_domain;
 pub mod crypto;
 pub mod data_market;
 pub mod deed;
-pub mod project_manifest;
 pub mod domain;
 pub mod education_domain;
 pub mod error;
@@ -37,6 +39,7 @@ pub mod object_layer;
 pub mod persistence;
 pub mod pollen;
 pub mod privacy;
+pub mod project_manifest;
 pub mod prover;
 pub mod registry;
 pub mod relayer;
@@ -49,7 +52,9 @@ pub mod sharding;
 pub mod socialfi;
 pub mod storage;
 pub mod tokenomics;
+pub mod unification;
 pub mod validators;
+pub mod web_gateway;
 // The V5 command-line wallet; its keys are ML-DSA-87.
 #[cfg(feature = "wallet-ml-dsa")]
 pub mod wallet;
