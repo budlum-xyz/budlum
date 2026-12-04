@@ -21,7 +21,10 @@
 //! the testnet by `ACTIVATION`.
 
 use crate::core::address::Address;
+use crate::cross_domain::evm::account_proof;
 use crate::cross_domain::external::spec::{FinalityKind, TimeUnit};
+use crate::domain::types::Hash32;
+use crate::object_layer::charter::CharterRefusal;
 use crate::object_layer::family::encoding::{
     abi_address, abi_bytes, abi_u128, abi_word, eip55, keccak256,
 };
@@ -30,7 +33,8 @@ use crate::object_layer::family::{
     FamilyError, FamilyFinality, FamilyProfile, HomeVmFamily, RawEndpointEvent, SliceReadRule,
 };
 use crate::object_layer::ids::DepartureId;
-use crate::object_layer::rule::TemplateId;
+use crate::object_layer::registry::{HomeSliceProof, Refusal};
+use crate::object_layer::rule::{ClassSlice, TemplateId};
 
 pub const ARRIVE_SIGNATURE: &str = "Arrive(uint8,address,uint256,uint256,address,bytes32)";
 pub const HOME_CALL_SIGNATURE: &str = "HomeCall(address,uint64,bytes)";
@@ -91,6 +95,106 @@ pub fn uint256_decimal(be: &[u8]) -> String {
 }
 
 impl FamilyProfile for EvmFamily {
+    fn verify_home_code_entry(
+        &self,
+        _chain_reference: &str,
+        address: &[u8],
+        expected_code_hash: Hash32,
+        state_root: Hash32,
+        proof_nodes: &[Vec<u8>],
+    ) -> Result<(), CharterRefusal> {
+        if proof_nodes.is_empty() {
+            return Err(CharterRefusal::ProofDisagrees);
+        }
+        let addr20: [u8; 20] = address.try_into().map_err(|_| CharterRefusal::BadAddress)?;
+        let acct = account_proof::verify_account(proof_nodes, &state_root, &addr20)
+            .map_err(|_| CharterRefusal::ProofDisagrees)?;
+        if acct.code_hash != expected_code_hash {
+            return Err(CharterRefusal::ProofDisagrees);
+        }
+        Ok(())
+    }
+
+    fn verify_home_slice_proof(
+        &self,
+        _chain_reference: &str,
+        contract: &[u8],
+        slice: &ClassSlice,
+        proof: &HomeSliceProof,
+    ) -> Result<(), Refusal> {
+        let addr20: [u8; 20] = contract.try_into().map_err(|_| Refusal::UnprovenEvent)?;
+        let acct = account_proof::verify_account(
+            &proof.contract_account_proof,
+            &proof.state_root,
+            &addr20,
+        )
+        .map_err(|_| Refusal::UnprovenEvent)?;
+        if !slice.is_empty() && proof.storage_proofs.is_empty() {
+            return Err(Refusal::UnprovenEvent);
+        }
+        let mut verified_slots = std::collections::BTreeMap::<[u8; 32], [u8; 32]>::new();
+        for (slot, expected_val, nodes) in &proof.storage_proofs {
+            let proven = account_proof::verify_storage(nodes, &acct.storage_root, slot)
+                .map_err(|_| Refusal::UnprovenEvent)?
+                .unwrap_or([0u8; 32]);
+            if proven != *expected_val {
+                return Err(Refusal::UnprovenEvent);
+            }
+            if let Some(prev) = verified_slots.insert(*slot, proven) {
+                if prev != proven {
+                    return Err(Refusal::UnprovenEvent);
+                }
+            }
+        }
+        // EIP-1967 admin storage slot: bytes32(uint256(keccak256('eip1967.proxy.admin')) - 1).
+        const PROXY_ADMIN_STORAGE_SLOT: [u8; 32] = [
+            0xb5, 0x31, 0x27, 0x68, 0x4a, 0x56, 0x8b, 0x31, 0x73, 0xae, 0x13, 0xb9, 0xf8, 0xa6,
+            0x01, 0x6e, 0x24, 0x3e, 0x63, 0xb6, 0xe8, 0xee, 0x11, 0x78, 0xd6, 0xa7, 0x17, 0x85,
+            0x0b, 0x5d, 0x61, 0x03,
+        ];
+        // Bind EVERY key/value in `slice` to a proven storage slot under
+        // `acct.storage_root`, never leaving arbitrary rule/pause/program
+        // entries unproven alongside a valid unrelated slot proof.
+        for (field, val) in slice {
+            let expected_slot = if field == self.upgrade_authority_field() {
+                PROXY_ADMIN_STORAGE_SLOT
+            } else if let Some(hex_str) = field.strip_prefix("0x") {
+                let decoded = hex::decode(hex_str).map_err(|_| Refusal::UnprovenEvent)?;
+                let slot: [u8; 32] = decoded.try_into().map_err(|_| Refusal::UnprovenEvent)?;
+                slot
+            } else if let Ok(slot_num) = field.parse::<u128>() {
+                let mut w = [0u8; 32];
+                if let Some(tail) = w.get_mut(16..) {
+                    tail.copy_from_slice(&slot_num.to_be_bytes());
+                }
+                w
+            } else {
+                keccak256(field.as_bytes())
+            };
+            let Some(proven_word) = verified_slots.get(&expected_slot) else {
+                return Err(Refusal::UnprovenEvent);
+            };
+            let matches_word = if val.is_empty() {
+                *proven_word == [0u8; 32]
+            } else if val.len() == 32 {
+                proven_word.as_slice() == val.as_slice()
+            } else if val.len() < 32 {
+                let pad = 32 - val.len();
+                proven_word
+                    .get(..pad)
+                    .is_some_and(|head| head.iter().all(|b| *b == 0))
+                    && proven_word.get(pad..) == Some(val.as_slice())
+            } else {
+                // Multi-word slice values (e.g. rule bytecode) commit via keccak256.
+                *proven_word == keccak256(val)
+            };
+            if !matches_word {
+                return Err(Refusal::UnprovenEvent);
+            }
+        }
+        Ok(())
+    }
+
     fn family(&self) -> HomeVmFamily {
         HomeVmFamily::Evm
     }
@@ -124,7 +228,7 @@ impl FamilyProfile for EvmFamily {
         _ctx: &FamilyContext<'_>,
         raw: &RawEndpointEvent,
     ) -> Result<EndpointEvent, FamilyError> {
-        if raw.topics.len() != 1 || raw.topics[0].len() != 32 {
+        if raw.topics.len() != 1 || raw.topics[0].len() != 32 || !raw.attributes.is_empty() {
             return Err(FamilyError::UnknownEvent);
         }
         let topic = raw.topics[0].as_slice();
@@ -146,12 +250,17 @@ impl FamilyProfile for EvmFamily {
                 recipient: (recipient != [0u8; 32]).then_some(Address(recipient)),
             })
         } else if topic == keccak256(HOME_CALL_SIGNATURE.as_bytes()) {
+            const MAX_EVM_HOME_CALL_BYTES: usize = 8 * 1024;
             let nonce = u64::try_from(abi_u128(&abi_word(d, 1)?)?)
                 .map_err(|_| FamilyError::Malformed("nonce above u64"))?;
+            let calls = abi_bytes(d, 2)?;
+            if calls.len() > MAX_EVM_HOME_CALL_BYTES {
+                return Err(FamilyError::Malformed("call list too long"));
+            }
             Ok(EndpointEvent::Call {
                 sender: abi_address(&abi_word(d, 0)?)?.to_vec(),
                 nonce,
-                calls: abi_bytes(d, 2)?,
+                calls,
             })
         } else if topic == keccak256(RELEASED_SIGNATURE.as_bytes()) {
             exact_words(d, 1)?;
@@ -182,6 +291,10 @@ impl FamilyProfile for EvmFamily {
 
     fn validate_address(&self, raw: &[u8]) -> Result<(), FamilyError> {
         expect_len(raw, 20)
+    }
+
+    fn home_key_scheme(&self) -> crate::object_layer::tx::HomeKeyScheme {
+        crate::object_layer::tx::HomeKeyScheme::EthereumSecp256k1
     }
 
     fn display_address(&self, _ctx: &FamilyContext<'_>, raw: &[u8]) -> String {
@@ -299,7 +412,7 @@ pub(crate) mod fixture {
                 word_id(native_id),
                 word_u(amount),
                 word_addr(depositor),
-                recipient.map(|a| a.0).unwrap_or([0u8; 32]),
+                recipient.map_or([0u8; 32], |a| a.0),
             ];
             event(endpoint, ARRIVE_SIGNATURE, words, &[])
         }
@@ -387,5 +500,67 @@ mod tests {
             },
         );
         assert!(EvmFamily.translate_event(&ctx, &raw).is_err());
+    }
+
+    #[test]
+    fn evm_home_slice_proof_rejects_unproven_class_slice_fields() {
+        use crate::cross_domain::evm::{account_proof, mpt, rlp};
+
+        let addr20 = [0x42u8; 20];
+        let admin_slot: [u8; 32] = [
+            0xb5, 0x31, 0x27, 0x68, 0x4a, 0x56, 0x8b, 0x31, 0x73, 0xae, 0x13, 0xb9, 0xf8, 0xa6,
+            0x01, 0x6e, 0x24, 0x3e, 0x63, 0xb6, 0xe8, 0xee, 0x11, 0x78, 0xd6, 0xa7, 0x17, 0x85,
+            0x0b, 0x5d, 0x61, 0x03,
+        ];
+        let mut admin_val = [0u8; 32];
+        admin_val[12..].copy_from_slice(&[0x11u8; 20]);
+
+        // Build a single-leaf storage trie containing only the EIP-1967 admin slot.
+        let storage_key = keccak256(&admin_slot);
+        let rlp_val = rlp::encode(&rlp::Item::String(admin_val[12..].to_vec()));
+        let storage_leaf = rlp::encode(&rlp::Item::List(vec![
+            rlp::Item::String(mpt::hp_encode(&mpt::to_nibbles(&storage_key), true)),
+            rlp::Item::String(rlp_val),
+        ]));
+        let storage_root = keccak256(&storage_leaf);
+        let storage_proof = vec![storage_leaf];
+
+        // Build a single-leaf state trie containing the contract account.
+        let acct_rlp = rlp::encode(&rlp::Item::List(vec![
+            rlp::Item::String(rlp::encode_uint_bytes(1)),
+            rlp::Item::String(rlp::encode_uint_bytes(0)),
+            rlp::Item::String(storage_root.to_vec()),
+            rlp::Item::String(vec![0xABu8; 32]),
+        ]));
+        let acct_key = keccak256(&addr20);
+        let state_leaf = rlp::encode(&rlp::Item::List(vec![
+            rlp::Item::String(mpt::hp_encode(&mpt::to_nibbles(&acct_key), true)),
+            rlp::Item::String(acct_rlp),
+        ]));
+        let state_root = keccak256(&state_leaf);
+        let acct_proof = vec![state_leaf];
+        assert!(account_proof::verify_account(&acct_proof, &state_root, &addr20).is_ok());
+
+        let proof = HomeSliceProof {
+            state_root,
+            contract_account_proof: acct_proof,
+            storage_proofs: vec![(admin_slot, admin_val, storage_proof)],
+        };
+
+        // Slice containing ONLY the proven admin slot passes.
+        let mut honest_slice = ClassSlice::new();
+        honest_slice.insert(UPGRADE_AUTHORITY_FIELD.to_string(), vec![0x11u8; 20]);
+        assert_eq!(
+            EvmFamily.verify_home_slice_proof("1", &addr20, &honest_slice, &proof),
+            Ok(())
+        );
+
+        // Adding an unproven `paused` field alongside the valid admin slot MUST fail!
+        let mut forged_slice = honest_slice;
+        forged_slice.insert("paused".to_string(), vec![1u8]);
+        assert_eq!(
+            EvmFamily.verify_home_slice_proof("1", &addr20, &forged_slice, &proof),
+            Err(Refusal::UnprovenEvent)
+        );
     }
 }

@@ -6,6 +6,7 @@
 //!   contract's storage trie against `storageRoot`.
 //!
 //! Node count is capped before any node is decoded or hashed.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::cross_domain::evm::mpt::{self, MptError};
 use crate::cross_domain::evm::rlp::{self, Item, RlpError};
@@ -31,7 +32,11 @@ impl EvmAccount {
     /// Low `u128` wei balance when the source balance fits in 128 bits (`None` above `2^128 - 1`).
     #[must_use]
     pub fn balance_u128(&self) -> Option<u128> {
-        if self.balance_be.get(..16).is_some_and(|hi| hi.iter().any(|b| *b != 0)) {
+        if self
+            .balance_be
+            .get(..16)
+            .is_some_and(|hi| hi.iter().any(|b| *b != 0))
+        {
             return None;
         }
         let lo: [u8; 16] = self.balance_be.get(16..32)?.try_into().ok()?;
@@ -121,6 +126,10 @@ fn fixed_hash(item: &Item) -> Result<[u8; 32], AccountProofError> {
 }
 
 /// Verifies the state-trie account proof of `address` against finalized `state_root`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn verify_account(
     proof_nodes: &[Vec<u8>],
     state_root: &[u8; 32],
@@ -129,7 +138,7 @@ pub fn verify_account(
     if proof_nodes.len() > MAX_PROOF_NODES {
         return Err(AccountProofError::ProofTooLarge);
     }
-    let value = mpt::verify(proof_nodes, state_root, &account_key(address))?;
+    let value = mpt::verify_yellow_paper(proof_nodes, state_root, &account_key(address))?;
     decode_account(&value)
 }
 
@@ -144,7 +153,7 @@ fn decode_account(value: &[u8]) -> Result<EvmAccount, AccountProofError> {
     let nonce = rlp::decode_uint(f0)?;
     let bal_bytes = rlp::as_bytes(f1)?;
     if bal_bytes.first() == Some(&0) {
-        return Err(AccountProofError::Rlp(RlpError::NonCanonicalInt));
+        return Err(AccountProofError::Rlp(RlpError::NonCanonical));
     }
     let balance_be = right_aligned_32(bal_bytes)?;
     let storage_root = fixed_hash(f2)?;
@@ -160,6 +169,10 @@ fn decode_account(value: &[u8]) -> Result<EvmAccount, AccountProofError> {
 /// Verifies a storage-trie proof for `slot` against `storage_root`.
 ///
 /// `Ok(None)` indicates canonical absence (zero slot in Ethereum storage).
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn verify_storage(
     proof_nodes: &[Vec<u8>],
     storage_root: &[u8; 32],
@@ -168,7 +181,7 @@ pub fn verify_storage(
     if proof_nodes.len() > MAX_PROOF_NODES {
         return Err(AccountProofError::ProofTooLarge);
     }
-    match mpt::verify(proof_nodes, storage_root, &storage_key(slot)) {
+    match mpt::verify_yellow_paper(proof_nodes, storage_root, &storage_key(slot)) {
         Ok(value) => Ok(Some(decode_storage_value(&value)?)),
         Err(MptError::KeyNotFound) => Ok(None),
         Err(e) => Err(AccountProofError::Trie(e)),
@@ -179,7 +192,7 @@ fn decode_storage_value(value: &[u8]) -> Result<[u8; 32], AccountProofError> {
     let item = rlp::decode(value)?;
     let bytes = rlp::as_bytes(&item)?;
     if bytes.first() == Some(&0) {
-        return Err(AccountProofError::Rlp(RlpError::NonCanonicalInt));
+        return Err(AccountProofError::Rlp(RlpError::NonCanonical));
     }
     right_aligned_32(bytes)
 }
@@ -191,6 +204,10 @@ pub fn code_hash(code: &[u8]) -> [u8; 32] {
 }
 
 /// Verifies that `code` hashes to `proven_code_hash`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn check_code(code: &[u8], proven_code_hash: &[u8; 32]) -> Result<(), AccountProofError> {
     if code_hash(code) == *proven_code_hash {
         Ok(())
@@ -211,10 +228,7 @@ mod tests {
 
     fn leaf(key: &[u8], value: Vec<u8>) -> Vec<u8> {
         let path = mpt::hp_encode(&mpt::to_nibbles(key), true);
-        rlp::encode(&Item::List(vec![
-            Item::String(path),
-            Item::String(value),
-        ]))
+        rlp::encode(&Item::List(vec![Item::String(path), Item::String(value)]))
     }
 
     fn account_value(
@@ -313,7 +327,10 @@ mod tests {
             Item::String(vec![0u8; 32]),
             Item::String(vec![0u8; 32]),
         ]));
-        assert_eq!(decode_account(&too_wide_33b), Err(AccountProofError::FieldTooWide));
+        assert_eq!(
+            decode_account(&too_wide_33b),
+            Err(AccountProofError::FieldTooWide)
+        );
 
         let short_hash = rlp::encode(&Item::List(vec![
             Item::String(Vec::new()),

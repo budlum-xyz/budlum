@@ -14,6 +14,7 @@
 //! The codec register sits between content and payload: the upload path
 //! selects the codec and stores its payload, the view path decodes it back.
 //! Nothing after the object changes with the codec.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
@@ -100,6 +101,12 @@ pub struct PreparedUpload {
     pub segments: Vec<Vec<Symbol>>,
 }
 
+/// One ceiling for `symbols_per_segment` across registration, the
+/// constructors, and every read path. The read side materializes
+/// `symbols_per_segment` symbols before any root check, so an unbounded
+/// record is an allocation bomb, not a storage choice.
+pub const MAX_SYMBOLS_PER_SEGMENT: u32 = 16_384;
+
 /// Why an upload or a view failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
@@ -111,6 +118,8 @@ pub enum PipelineError {
     Object(Bof1Error),
     /// The placement asks for fewer symbols than a segment needs.
     TooFewSymbols { want: u32, k: u32 },
+    /// The placement asks for more symbols than the protocol ceiling.
+    TooManySymbols { want: u32, max: u32 },
     /// Some segment did not decode from the symbols given.
     SegmentMissing(u64),
     /// The decoded object does not match the commitment.
@@ -200,6 +209,12 @@ pub fn prepare_public_upload(
                 k,
             });
         }
+        if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: symbols_per_segment,
+                max: MAX_SYMBOLS_PER_SEGMENT,
+            });
+        }
         let mut symbols = enc.source_symbols();
         symbols.extend(enc.repair_symbols(0, symbols_per_segment - k)?);
         let leaves: Vec<(u32, [u8; 32])> = symbols
@@ -269,6 +284,12 @@ pub fn prepare_volume_upload(
             k,
         });
     }
+    if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
     let mut symbols = encoder.source_symbols();
     symbols.extend(encoder.repair_symbols(0, symbols_per_segment - k)?);
     let leaves: Vec<(u32, [u8; 32])> = symbols
@@ -303,23 +324,42 @@ pub fn view_public<I>(record: &ObjectRecord, symbols: I) -> Result<Vec<u8>, Pipe
 where
     I: IntoIterator<Item = Symbol>,
 {
+    // The record is submitter-chosen data and both budgets below scale with
+    // `symbols_per_segment`. Refuse an overstated record at the entry, before
+    // any allocation, so a caller can never read the outcome as a missing
+    // segment.
+    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: record.symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-    let count = usize::try_from(seg.count()).map_err(|_| PipelineError::TooLarge)?;
-    let mut decoders = Vec::with_capacity(count.min(1 << 16));
-    for index in 0..seg.count() {
-        let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
-        decoders.push(SegmentDecoder::new(index, len, &record.profile)?);
-    }
-    let mut meter = Meter::new(
-        record.object_len.saturating_mul(4).saturating_add(1 << 20),
-        u64::from(record.symbols_per_segment).saturating_mul(seg.count()),
-    );
+    let seg_count = seg.count();
+    let _ = usize::try_from(seg_count).map_err(|_| PipelineError::TooLarge)?;
+    let mut decoders: std::collections::BTreeMap<u64, SegmentDecoder> =
+        std::collections::BTreeMap::new();
+    let mut seen_esis: std::collections::BTreeSet<(u64, u32)> = std::collections::BTreeSet::new();
+    let step_budget = u64::from(
+        record
+            .symbols_per_segment
+            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
+    )
+    .saturating_mul(seg_count);
+    let byte_budget = step_budget
+        .saturating_mul(u64::from(record.profile.symbol_size))
+        .max(record.object_len.saturating_mul(4).saturating_add(1 << 20));
+    let mut meter = Meter::new(byte_budget, step_budget);
     for s in symbols {
-        let Some(dec) = usize::try_from(s.segment)
-            .ok()
-            .and_then(|i| decoders.get_mut(i))
-        else {
+        if s.segment >= seg_count || !seen_esis.insert((s.segment, s.esi)) {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(s.segment) {
+            let len = seg.len(s.segment).ok_or(PipelineError::TooLarge)?;
+            e.insert(SegmentDecoder::new(s.segment, len, &record.profile)?);
+        }
+        let Some(dec) = decoders.get_mut(&s.segment) else {
             continue;
         };
         if dec.is_done() {
@@ -329,11 +369,14 @@ where
         let _ = dec.push(s, &mut meter);
     }
     let cap = usize::try_from(record.object_len).map_err(|_| PipelineError::TooLarge)?;
-    let mut object = Vec::with_capacity(cap);
-    for (index, dec) in decoders.into_iter().enumerate() {
+    let mut object = Vec::with_capacity(cap.min(1 << 20));
+    for index in 0..seg_count {
+        let dec = decoders
+            .remove(&index)
+            .ok_or(PipelineError::SegmentMissing(index))?;
         let bytes = dec
             .into_bytes()
-            .ok_or(PipelineError::SegmentMissing(index as u64))?;
+            .ok_or(PipelineError::SegmentMissing(index))?;
         object.extend_from_slice(&bytes);
     }
     if commit_object(&object, &record.profile) != Some(record.commitment) {
@@ -341,7 +384,10 @@ where
     }
     let mut parse_meter = Meter::for_object(record.object_len);
     let parsed = Object::decode(&object, &mut parse_meter)?;
-    if parsed.header.codec != record.codec {
+    if parsed.header.codec != record.codec
+        || parsed.header.content_digest != record.content_id.digest
+        || parsed.header.content_len != record.content_id.len
+    {
         return Err(PipelineError::ContentMismatch);
     }
     let content = parsed
@@ -414,6 +460,28 @@ where
     if volume::root_of(&record.members) != record.root {
         return Err(PipelineError::Volume(VolumeError::RootMismatch));
     }
+    if record.symbol_root != [0u8; 32] {
+        if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: record.symbols_per_segment,
+                max: MAX_SYMBOLS_PER_SEGMENT,
+            });
+        }
+        let enc = SegmentEncoder::new(0, &bytes, &record.profile)?;
+        let repair_count = record.symbols_per_segment.checked_sub(enc.k()).ok_or(
+            PipelineError::TooFewSymbols {
+                want: record.symbols_per_segment,
+                k: enc.k(),
+            },
+        )?;
+        let mut syms = enc.source_symbols();
+        syms.extend(enc.repair_symbols(0, repair_count)?);
+        let leaves: Vec<(u32, [u8; 32])> =
+            syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
+        if symbol_root(&leaves) != record.symbol_root {
+            return Err(PipelineError::CommitmentMismatch);
+        }
+    }
     Ok(bytes)
 }
 
@@ -442,7 +510,10 @@ where
         .iter()
         .position(|m| m.content_id == *content_id)
         .ok_or(PipelineError::Volume(VolumeError::UnknownMember))?;
-    let member = record.members[index];
+    let member = *record
+        .members
+        .get(index)
+        .ok_or(PipelineError::Volume(VolumeError::UnknownMember))?;
     let proof = volume::proof_for(&record.members, index);
     if !volume::verify_member(
         &record.root,
@@ -471,11 +542,15 @@ fn check_volume_layout(members: &[VolumeMember], bytes: &[u8]) -> Result<(), Pip
         let offset = usize::try_from(member.offset).map_err(|_| PipelineError::TooLarge)?;
         let len = usize::try_from(member.len).map_err(|_| PipelineError::TooLarge)?;
         let end = offset.checked_add(len).ok_or(PipelineError::TooLarge)?;
-        if offset < expect {
+        if offset < expect || end > bytes.len() {
             return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
         }
-        bytes.get(offset..end).ok_or(PipelineError::TooLarge)?;
-        let hole = bytes.get(expect..offset).ok_or(PipelineError::TooLarge)?;
+        bytes
+            .get(offset..end)
+            .ok_or(PipelineError::Volume(VolumeError::LayoutMismatch))?;
+        let hole = bytes
+            .get(expect..offset)
+            .ok_or(PipelineError::Volume(VolumeError::LayoutMismatch))?;
         if !hole.iter().all(|byte| *byte == 0) {
             return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
         }
@@ -505,8 +580,7 @@ pub fn prepare_public_upload_two_path(
         .map_err(PipelineError::Limit)?;
     let selected = bud_codec::select(content);
     let candidate = Object::public_coded(selected.codec, selected.payload, content)?;
-    let verified =
-        super::two_path::verify_upload_two_path_and_round_trip(&candidate, profile, 2)?;
+    let verified = super::two_path::verify_upload_two_path_and_round_trip(&candidate, profile, 2)?;
     let up = prepare_public_upload(content, profile, limits, symbols_per_segment)?;
     if commit_object(&verified.object.encode(), profile) != Some(up.record.commitment) {
         return Err(PipelineError::CommitmentMismatch);
@@ -514,29 +588,132 @@ pub fn prepare_public_upload_two_path(
     Ok((up, verified.video_commitment))
 }
 
-/// Convenience: G5 optical view path verified against `record`.
+/// Convenience: G5 optical view path verified against the full on-chain
+/// [`ObjectRecord`] (`object_len`, `commitment`, `codec`, and `content_id`).
 ///
 /// # Errors
 ///
-/// Returns [`PipelineError`] if pixel QR decoding or content check fails.
+/// Returns [`PipelineError`] if pixel QR decoding, record commitment/codec
+/// binding, or `content_id` verification fails.
 pub fn view_public_optical(
     record: &ObjectRecord,
     seconds: &[super::qr::OpticalSecond],
 ) -> Result<Vec<u8>, PipelineError> {
     let mut meter = Meter::for_object(record.object_len.saturating_mul(8).saturating_add(1 << 20));
-    let content = super::two_path::decode_optical_path(seconds, &mut meter)?;
+    let obj = super::two_path::extract_object_from_optical_seconds(seconds, &mut meter)?;
+    let obj_bytes = obj.encode();
+    if u64::try_from(obj_bytes.len()) != Ok(record.object_len)
+        || commit_object(&obj_bytes, &record.profile) != Some(record.commitment)
+    {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    if obj.header.codec != record.codec
+        || obj.header.content_digest != record.content_id.digest
+        || obj.header.content_len != record.content_id.len
+    {
+        return Err(PipelineError::ContentMismatch);
+    }
+    let content = obj
+        .public_content()
+        .map_err(|_| PipelineError::ContentMismatch)?;
     if !record.content_id.matches_public(&content) {
         return Err(PipelineError::ContentMismatch);
     }
     Ok(content)
 }
 
-/// Prepare sealed content (`Flags::SEALED`, Padme-padded `XChaCha20Poly1305`,
-/// `content_len = 0`, `codec = CODEC_RAW`) for upload.
+/// Maximum number of `(ContentKey, salt)` pairs retained by the in-process
+/// nonce-reuse guard for [`prepare_sealed_upload`].
+const MAX_SEEN_SEALED_SALTS: usize = 4_096;
+
+type SeenSaltEntry = ([u8; 32], [u8; super::seal::SEAL_SALT_LEN]);
+type SeenSaltLedger = (
+    std::collections::VecDeque<SeenSaltEntry>,
+    std::collections::BTreeSet<SeenSaltEntry>,
+);
+
+fn seen_sealed_salts() -> &'static std::sync::Mutex<SeenSaltLedger> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<SeenSaltLedger>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::collections::VecDeque::with_capacity(MAX_SEEN_SEALED_SALTS),
+            std::collections::BTreeSet::new(),
+        ))
+    })
+}
+
+fn admit_sealed_salt_for_key(
+    content_key: &super::content_id::ContentKey,
+    salt: &[u8; super::seal::SEAL_SALT_LEN],
+) -> Result<(), PipelineError> {
+    if *salt == [0u8; super::seal::SEAL_SALT_LEN] {
+        return Err(PipelineError::Seal(
+            super::seal::SealBud3Error::EncryptFailed,
+        ));
+    }
+    let entry: SeenSaltEntry = (content_key.0, *salt);
+    let mut guard = seen_sealed_salts()
+        .lock()
+        .map_err(|_| PipelineError::Seal(super::seal::SealBud3Error::EncryptFailed))?;
+    if !guard.1.insert(entry) {
+        return Err(PipelineError::Seal(
+            super::seal::SealBud3Error::EncryptFailed,
+        ));
+    }
+    if guard.0.len() >= MAX_SEEN_SEALED_SALTS {
+        if let Some(evicted) = guard.0.pop_front() {
+            guard.1.remove(&evicted);
+        }
+    }
+    guard.0.push_back(entry);
+    Ok(())
+}
+
+/// Convenience: generate a fresh 24-byte sealing salt from the OS CSPRNG.
+#[must_use]
+pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
+    let mut salt = [0u8; super::seal::SEAL_SALT_LEN];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut salt);
+    salt
+}
+
+/// Convenience: prepare sealed content (`Flags::SEALED`, Padme-padded
+/// `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) using a fresh
+/// 24-byte salt drawn from the OS CSPRNG.
 ///
 /// # Errors
 ///
 /// [`PipelineError`] for a refused length, sealing failure, or coding error.
+pub fn prepare_sealed_upload_csprng(
+    content: &[u8],
+    content_key: &super::content_id::ContentKey,
+    profile: &Profile,
+    limits: &Bud3Limits,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    prepare_sealed_upload(
+        content,
+        content_key,
+        fresh_sealed_salt(),
+        profile,
+        limits,
+        symbols_per_segment,
+    )
+}
+
+/// Prepare sealed content (`Flags::SEALED`, Padme-padded `XChaCha20Poly1305`,
+/// `content_len = 0`, `codec = CODEC_RAW`) for upload.
+///
+/// The 24-byte `salt` MUST be unique per `content_key`: `seal_object` derives
+/// both the `XChaCha20-Poly1305` key and 24-byte `XNonce` deterministically from
+/// `(content_key, salt)`. All-zero salts and any `(content_key, salt)` pair this
+/// node has already sealed are refused with [`PipelineError::Seal`]. Prefer
+/// [`prepare_sealed_upload_csprng`] or [`fresh_sealed_salt`] in production.
+///
+/// # Errors
+///
+/// [`PipelineError`] for a refused length, duplicate/zero salt, sealing failure,
+/// or coding error.
 pub fn prepare_sealed_upload(
     content: &[u8],
     content_key: &super::content_id::ContentKey,
@@ -548,6 +725,7 @@ pub fn prepare_sealed_upload(
     limits
         .admit_content(content.len() as u64)
         .map_err(PipelineError::Limit)?;
+    admit_sealed_salt_for_key(content_key, &salt)?;
     let object = super::seal::seal_object(content, content_key, salt)?;
     let content_id = ContentId {
         kind: super::content_id::ContentIdKind::Sealed,
@@ -574,6 +752,12 @@ pub fn prepare_sealed_upload(
             return Err(PipelineError::TooFewSymbols {
                 want: symbols_per_segment,
                 k,
+            });
+        }
+        if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: symbols_per_segment,
+                max: MAX_SYMBOLS_PER_SEGMENT,
             });
         }
         let mut symbols = enc.source_symbols();
@@ -616,21 +800,30 @@ where
 {
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-    let count = usize::try_from(seg.count()).map_err(|_| PipelineError::TooLarge)?;
-    let mut decoders = Vec::with_capacity(count.min(1 << 16));
-    for index in 0..seg.count() {
-        let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
-        decoders.push(SegmentDecoder::new(index, len, &record.profile)?);
-    }
-    let mut meter = Meter::new(
-        record.object_len.saturating_mul(4).saturating_add(1 << 20),
-        u64::from(record.symbols_per_segment).saturating_mul(seg.count()),
-    );
+    let seg_count = seg.count();
+    let _ = usize::try_from(seg_count).map_err(|_| PipelineError::TooLarge)?;
+    let mut decoders: std::collections::BTreeMap<u64, SegmentDecoder> =
+        std::collections::BTreeMap::new();
+    let mut seen_esis: std::collections::BTreeSet<(u64, u32)> = std::collections::BTreeSet::new();
+    let step_budget = u64::from(
+        record
+            .symbols_per_segment
+            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
+    )
+    .saturating_mul(seg_count);
+    let byte_budget = step_budget
+        .saturating_mul(u64::from(record.profile.symbol_size))
+        .max(record.object_len.saturating_mul(4).saturating_add(1 << 20));
+    let mut meter = Meter::new(byte_budget, step_budget);
     for s in symbols {
-        let Some(dec) = usize::try_from(s.segment)
-            .ok()
-            .and_then(|i| decoders.get_mut(i))
-        else {
+        if s.segment >= seg_count || !seen_esis.insert((s.segment, s.esi)) {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(s.segment) {
+            let len = seg.len(s.segment).ok_or(PipelineError::TooLarge)?;
+            e.insert(SegmentDecoder::new(s.segment, len, &record.profile)?);
+        }
+        let Some(dec) = decoders.get_mut(&s.segment) else {
             continue;
         };
         if dec.is_done() {
@@ -639,11 +832,14 @@ where
         let _ = dec.push(s, &mut meter);
     }
     let cap = usize::try_from(record.object_len).map_err(|_| PipelineError::TooLarge)?;
-    let mut object = Vec::with_capacity(cap);
-    for (index, dec) in decoders.into_iter().enumerate() {
+    let mut object = Vec::with_capacity(cap.min(1 << 20));
+    for index in 0..seg_count {
+        let dec = decoders
+            .remove(&index)
+            .ok_or(PipelineError::SegmentMissing(index))?;
         let bytes = dec
             .into_bytes()
-            .ok_or(PipelineError::SegmentMissing(index as u64))?;
+            .ok_or(PipelineError::SegmentMissing(index))?;
         object.extend_from_slice(&bytes);
     }
     if commit_object(&object, &record.profile) != Some(record.commitment) {
@@ -748,12 +944,86 @@ mod tests {
             prepare_public_upload(&content(3000), &SMALL, &Bud3Limits::default(), 17),
             Err(PipelineError::TooFewSymbols { .. })
         ));
+        // One ceiling for every path: a placement row above the protocol
+        // maximum is an allocation bomb on the read side and is refused at
+        // the constructor already.
+        assert!(matches!(
+            prepare_public_upload(
+                &content(3000),
+                &SMALL,
+                &Bud3Limits::default(),
+                MAX_SYMBOLS_PER_SEGMENT + 1
+            ),
+            Err(PipelineError::TooManySymbols { .. })
+        ));
     }
 
     #[test]
     fn empty_content_round_trips() {
         let up = prepare_public_upload(b"", &SMALL, &Bud3Limits::default(), 4).unwrap();
         assert_eq!(view_public(&up.record, up.segments.concat()).unwrap(), b"");
+    }
+
+    #[test]
+    fn view_public_and_sealed_survive_duplicates_and_post_repair_esis_across_segments() {
+        use super::super::content_id::ContentKey;
+        use super::super::seal::SEAL_SALT_LEN;
+
+        let data: Vec<u8> = (0u64..92)
+            .flat_map(|i| crate::core::hash::hash_fields_bytes(&[b"SEG_DUP", &i.to_le_bytes()]))
+            .collect();
+        let pub_up = prepare_public_upload(&data, &SMALL, &Bud3Limits::default(), 20).unwrap();
+        assert!(pub_up.segments.len() >= 2);
+        // Flood segment 0 with 3x duplicates, keep `k - 2` initial symbols for segment 1,
+        // and append higher repair ESIs beyond initial `symbols_per_segment` (post-RecordRepair).
+        let mut syms = Vec::new();
+        for _ in 0..3 {
+            syms.extend(pub_up.segments[0].iter().cloned());
+        }
+        let seg_layout = Segmentation::new(pub_up.record.object_len, &SMALL).unwrap();
+        let seg1_len = seg_layout.len(1).unwrap();
+        let seg1_start = usize::try_from(seg_layout.offset(1).unwrap()).unwrap();
+        let pub_obj =
+            Object::public_coded(pub_up.record.codec, bud_codec::select(&data).payload, &data)
+                .unwrap()
+                .encode();
+        let enc1 = SegmentEncoder::new(
+            1,
+            &pub_obj[seg1_start..seg1_start + usize::try_from(seg1_len).unwrap()],
+            &SMALL,
+        )
+        .unwrap();
+        assert!(enc1.k() >= 4);
+        let repair1 = enc1.repair_symbols(20 - enc1.k(), 6).unwrap();
+        syms.extend(
+            pub_up.segments[1][..usize::try_from(enc1.k() - 2).unwrap()]
+                .iter()
+                .cloned(),
+        );
+        syms.extend(repair1);
+        assert_eq!(view_public(&pub_up.record, syms).unwrap(), data);
+
+        // Sealed multi-segment payload must likewise survive duplicates across segments.
+        let key = ContentKey([0x92u8; 32]);
+        let sealed_up = prepare_sealed_upload(
+            &data,
+            &key,
+            [0x13u8; SEAL_SALT_LEN],
+            &SMALL,
+            &Bud3Limits::default(),
+            20,
+        )
+        .unwrap();
+        assert!(sealed_up.segments.len() >= 2);
+        let mut sealed_syms = Vec::new();
+        for _ in 0..3 {
+            sealed_syms.extend(sealed_up.segments[0].iter().cloned());
+        }
+        sealed_syms.extend(sealed_up.segments[1].iter().cloned());
+        assert_eq!(
+            view_sealed(&sealed_up.record, &key, sealed_syms).unwrap(),
+            data
+        );
     }
     use super::super::volume::{Visibility, VolumeError};
 
@@ -778,7 +1048,10 @@ mod tests {
             prepare_volume_upload(&objects, Visibility::Public, &SMALL, &limits, 12).unwrap();
         assert_eq!(prepared.volume.members().len(), 2);
         assert_eq!(prepared.record.members, prepared.volume.members());
-        assert_eq!(prepared.record.bytes_len, (first.len() + second.len()) as u64);
+        assert_eq!(
+            prepared.record.bytes_len,
+            (first.len() + second.len()) as u64
+        );
         // The volume is coded as one segment. Lose a third of its symbols and
         // every member still comes back byte for byte, found by its position
         // and its proof.
@@ -798,7 +1071,10 @@ mod tests {
         // refused even when the volume itself verifies.
         let absent = ContentId::public(b"absent");
         let refused = view_volume_member(&prepared.record, prepared.symbols.clone(), &absent);
-        assert_eq!(refused, Err(PipelineError::Volume(VolumeError::UnknownMember)));
+        assert_eq!(
+            refused,
+            Err(PipelineError::Volume(VolumeError::UnknownMember))
+        );
     }
 
     #[test]
@@ -842,7 +1118,10 @@ mod tests {
         let mut record = prepared.record.clone();
         record.members[0].offset = 1;
         let seen = view_volume_bytes(&record, prepared.symbols.clone());
-        assert_eq!(seen, Err(PipelineError::Volume(VolumeError::LayoutMismatch)));
+        assert_eq!(
+            seen,
+            Err(PipelineError::Volume(VolumeError::LayoutMismatch))
+        );
 
         // The member root binds the table.
         let mut record = prepared.record.clone();
@@ -870,15 +1149,9 @@ mod tests {
         let owner_key = super::super::keys::derive_object_content_key(&[0x55; 32], 1);
         let wrong_key = super::super::keys::derive_object_content_key(&[0x55; 32], 2);
         let secret = b"sealed B.U.D. 3.0 payload requiring active grant key";
-        let up = prepare_sealed_upload(
-            secret,
-            &owner_key,
-            [0x19; super::super::seal::SEAL_SALT_LEN],
-            &SMALL,
-            &Bud3Limits::default(),
-            10,
-        )
-        .unwrap();
+        let up =
+            prepare_sealed_upload_csprng(secret, &owner_key, &SMALL, &Bud3Limits::default(), 10)
+                .unwrap();
         // Public view refuses sealed content; wrong key fails AEAD / keyed ContentId.
         assert!(view_public(&up.record, up.segments.concat()).is_err());
         assert!(view_sealed(&up.record, &wrong_key, up.segments.concat()).is_err());
@@ -886,6 +1159,118 @@ mod tests {
         assert_eq!(
             view_sealed(&up.record, &owner_key, up.segments.concat()).unwrap(),
             secret
+        );
+
+        // Consecutive CSPRNG-sealed uploads under the same ContentKey produce
+        // distinct commitments and ciphertexts without nonce reuse.
+        let up_second =
+            prepare_sealed_upload_csprng(secret, &owner_key, &SMALL, &Bud3Limits::default(), 10)
+                .unwrap();
+        assert_ne!(up.record.commitment, up_second.record.commitment);
+        assert_eq!(
+            view_sealed(&up_second.record, &owner_key, up_second.segments.concat()).unwrap(),
+            secret
+        );
+
+        // Zero-entropy and duplicate caller-supplied salts under the same
+        // ContentKey are refused before AEAD encryption.
+        assert!(matches!(
+            prepare_sealed_upload(
+                secret,
+                &owner_key,
+                [0u8; super::super::seal::SEAL_SALT_LEN],
+                &SMALL,
+                &Bud3Limits::default(),
+                10,
+            ),
+            Err(PipelineError::Seal(
+                super::super::seal::SealBud3Error::EncryptFailed
+            ))
+        ));
+        let caller_salt = [0x9Bu8; super::super::seal::SEAL_SALT_LEN];
+        let _first_explicit = prepare_sealed_upload(
+            b"first sealed payload under explicit salt",
+            &owner_key,
+            caller_salt,
+            &SMALL,
+            &Bud3Limits::default(),
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_sealed_upload(
+                b"second sealed payload reusing explicit salt",
+                &owner_key,
+                caller_salt,
+                &SMALL,
+                &Bud3Limits::default(),
+                10,
+            ),
+            Err(PipelineError::Seal(
+                super::super::seal::SealBud3Error::EncryptFailed
+            ))
+        ));
+        // The same salt under a distinct ContentKey remains valid.
+        assert!(prepare_sealed_upload(
+            b"second sealed payload under distinct key",
+            &wrong_key,
+            caller_salt,
+            &SMALL,
+            &Bud3Limits::default(),
+            10,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn view_public_optical_rejects_spoofed_commitment_or_codec() {
+        let payload = b"canonical optical verification content".repeat(6);
+        let (up, _) =
+            prepare_public_upload_two_path(&payload, &SMALL, &Bud3Limits::default(), 16).unwrap();
+        let selected = bud_codec::select(&payload);
+        let obj = Object::public_coded(selected.codec, selected.payload, &payload).unwrap();
+        let seconds = super::super::qr::render_optical_seconds(&obj, &SMALL, 2).unwrap();
+
+        assert_eq!(view_public_optical(&up.record, &seconds).unwrap(), payload);
+
+        let mut bad_commit = up.record.clone();
+        bad_commit.commitment[0] ^= 0xFF;
+        assert_eq!(
+            view_public_optical(&bad_commit, &seconds),
+            Err(PipelineError::CommitmentMismatch)
+        );
+
+        let mut bad_len = up.record.clone();
+        bad_len.object_len = bad_len.object_len.saturating_add(1);
+        assert_eq!(
+            view_public_optical(&bad_len, &seconds),
+            Err(PipelineError::CommitmentMismatch)
+        );
+
+        let mut bad_codec = up.record;
+        bad_codec.codec = bad_codec.codec.wrapping_add(1);
+        assert_eq!(
+            view_public_optical(&bad_codec, &seconds),
+            Err(PipelineError::ContentMismatch)
+        );
+    }
+
+    #[test]
+    fn view_volume_bytes_rejects_tampered_symbol_root() {
+        let objects = vec![small_object(b"volume symbol root bind")];
+        let prepared = prepare_volume_upload(
+            &objects,
+            Visibility::Public,
+            &SMALL,
+            &Bud3Limits::default(),
+            4,
+        )
+        .unwrap();
+        let mut tampered = prepared.record;
+        tampered.symbol_root[0] ^= 0xAA;
+        assert_eq!(
+            view_volume_bytes(&tampered, prepared.symbols),
+            Err(PipelineError::CommitmentMismatch)
         );
     }
 }

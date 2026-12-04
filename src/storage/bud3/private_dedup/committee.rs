@@ -10,9 +10,11 @@
 //!    pricing, and epoch-batched submission counters so public state never
 //!    reveals whether two owners hold the same sealed bytes.
 //!
-//! WIRING: unwired - post-launch T-Expansion private cross-owner deduplication
-//! ; closed on testnet 45261 until activation height is set by
-//! governance.
+//! WIRING: unwired - no production transaction consumes this experimental
+//! transcript model. Its hash-derived shares are not a threshold OPRF and the
+//! caller-supplied plaintext transcript is not a zero-knowledge ownership
+//! proof. The public request/upload methods stay closed on testnet until both
+//! primitives and the transaction admission path are implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,13 +43,17 @@ pub struct PrivateDedupActivation {
     pub height: Option<u64>,
 }
 
-/// Testnet launch configuration: closed per Section 1.5 and KR-36.
+/// Testnet configuration: cross-owner private deduplication has no activation
+/// height while threshold OPRF and witness-bound ownership remain unavailable.
 pub const ACTIVATION: PrivateDedupActivation = PrivateDedupActivation { height: None };
 
 impl PrivateDedupActivation {
-    /// Whether private cross-owner deduplication is active at `block_height`.
+    /// A requested height alone cannot activate the unimplemented primitives.
     #[must_use]
     pub const fn is_active(&self, block_height: u64) -> bool {
+        if !super::threshold::TESTNET_PRIVATE_DEDUP_ENABLED {
+            return false;
+        }
         match self.height {
             Some(active_at) => block_height >= active_at,
             None => false,
@@ -91,11 +97,11 @@ pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
     let mask = (1u64 << low_bits).saturating_sub(1);
     match raw_len.checked_add(mask) {
         Some(sum) => sum & !mask,
-        None => u64::MAX & !mask,
+        None => !mask,
     }
 }
 
-/// One validator's partial evaluation in the threshold OPRF committee.
+/// Experimental hash transcript share (not a cryptographic OPRF share).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OprfPartialShare {
     /// Committee seat index.
@@ -104,11 +110,11 @@ pub struct OprfPartialShare {
     pub evaluation: [u8; 32],
 }
 
-/// Deterministic `t`-of-`n` threshold OPRF committee model.
+/// Experimental deterministic transcript-share model, **not** a threshold OPRF.
 ///
-/// In production deployment each validator holds only its secret scalar share;
-/// any `threshold` seats produce identical reconstructed tokens via canonical
-/// epoch key derivation, while fewer than `threshold` shares reveal nothing.
+/// All shares are computed from one seed and a public digest; the final
+/// hash is neither blinded nor a threshold secret reconstruction. Never use
+/// this API as evidence of content ownership or privacy on a live network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThresholdOprfCommittee {
     epoch_secret_seed: [u8; 32],
@@ -185,12 +191,11 @@ impl ThresholdOprfCommittee {
     }
 }
 
-/// Proof of plaintext ownership bound to uploader, epoch, OPRF token and
-/// verifier challenge nonce.
+/// Plaintext challenge transcript, **not** a zero-knowledge ownership proof.
 ///
-/// Knowing only `SHA-256(plaintext)` or `oprf_token` is insufficient to construct
-/// [`OwnershipProof`] because `sampled_chunk_mac` absorbs challenge-selected
-/// windows of the raw plaintext bytes themselves.
+/// The caller supplies the entire plaintext to [`OwnershipProof::is_authentic`];
+/// a verifier receives the secret bytes. This is suitable only for isolated
+/// algorithm tests, not for private sealed-object admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipProof {
     /// Plain SHA-256 digest of the plaintext proven by the uploader.
@@ -339,14 +344,48 @@ impl Default for PrivateDedupEngine {
     }
 }
 
+/// Input parameters for [`PrivateDedupEngine::submit_sealed_upload`].
+#[derive(Debug, Clone, Copy)]
+pub struct CommitteeUploadRequest<'a> {
+    pub uploader: Address,
+    pub epoch: u64,
+    pub nft_id: &'a [u8; 32],
+    pub nft_blinding_factor: &'a [u8; 32],
+    pub oprf_token: &'a [u8; 32],
+    pub expected_challenge: &'a [u8; 32],
+    pub plaintext: &'a [u8],
+    pub proof: &'a OwnershipProof,
+    pub candidate_object_commitment: [u8; 32],
+}
+
 impl PrivateDedupEngine {
-    /// Request a rate-limited threshold OPRF token for `(account, epoch)`.
+    /// Reserved token request, closed until a real threshold OPRF and an
+    /// activation-height-aware network context are implemented.
     ///
     /// # Errors
     ///
-    /// Returns [`PrivateDedupError::RateLimited`] once `account` reaches
-    /// `max_queries_per_epoch` in `epoch`.
+    /// Returns [`PrivateDedupError::ClosedOnNetwork`] under the testnet gate.
+    /// Convenience: exposed for B.U.D. 3.0 threshold OPRF client request builder.
     pub fn request_oprf_token(
+        &mut self,
+        committee: &ThresholdOprfCommittee,
+        account: Address,
+        epoch: u64,
+        content_digest: &[u8; 32],
+        shares: &[OprfPartialShare],
+    ) -> Result<[u8; 32], PrivateDedupError> {
+        // This API has no block-height context. It cannot open at an arbitrary
+        // configured height; with the default closed gate it must not even
+        // consume a rate-limit slot or reveal a deterministic content token.
+        if !ACTIVATION.is_active(0) {
+            return Err(PrivateDedupError::ClosedOnNetwork);
+        }
+        self.request_oprf_token_inner(committee, account, epoch, content_digest, shares)
+    }
+
+    // Private simulation core. Test-only callers exercise bookkeeping without
+    // implying that the public, proof-bearing endpoint has been activated.
+    fn request_oprf_token_inner(
         &mut self,
         committee: &ThresholdOprfCommittee,
         account: Address,
@@ -366,29 +405,43 @@ impl PrivateDedupEngine {
         committee.finalize_token(content_digest, shares)
     }
 
-    /// Submit a sealed upload with mandatory plaintext ownership proof.
-    ///
-    /// Both cross-owner hits and brand-new sealed objects charge the exact same
-    /// Padme-bucketed sealed-pool average fee, emit a fresh unlinkable
-    /// `blinded_object_field`, and update only the epoch-batched public summary.
+    /// Reserved cross-owner sealed upload. Default testnet refuses before
+    /// touching balances, indices, or public epoch counters; the isolated
+    /// simulation below is not a private proof or an on-chain admission path.
     ///
     /// # Errors
     ///
-    /// Refuses invalid ownership proofs or insufficient fee balances.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns [`PrivateDedupError::ClosedOnNetwork`] under the testnet gate.
     pub fn submit_sealed_upload(
         &mut self,
-        uploader: Address,
         payer_balance: &mut u64,
-        epoch: u64,
-        nft_id: &[u8; 32],
-        nft_blinding_factor: &[u8; 32],
-        oprf_token: &[u8; 32],
-        expected_challenge: &[u8; 32],
-        plaintext: &[u8],
-        proof: &OwnershipProof,
-        candidate_object_commitment: [u8; 32],
+        req: &CommitteeUploadRequest<'_>,
     ) -> Result<PublicSealedNftView, PrivateDedupError> {
+        // The caller supplies the plaintext and a self-declared transcript;
+        // neither that transcript nor a locally set flag is authorization to
+        // deduplicate another owner's sealed object on a real network.
+        if !ACTIVATION.is_active(0) {
+            return Err(PrivateDedupError::ClosedOnNetwork);
+        }
+        self.submit_sealed_upload_inner(payer_balance, req)
+    }
+
+    fn submit_sealed_upload_inner(
+        &mut self,
+        payer_balance: &mut u64,
+        req: &CommitteeUploadRequest<'_>,
+    ) -> Result<PublicSealedNftView, PrivateDedupError> {
+        let CommitteeUploadRequest {
+            uploader,
+            epoch,
+            nft_id,
+            nft_blinding_factor,
+            oprf_token,
+            expected_challenge,
+            plaintext,
+            proof,
+            candidate_object_commitment,
+        } = *req;
         if !proof.is_authentic(plaintext, &uploader, epoch, oprf_token, expected_challenge) {
             return Err(PrivateDedupError::OwnershipProofInvalid);
         }
@@ -445,6 +498,7 @@ impl PrivateDedupEngine {
     /// Publicly visible epoch summary (batched counter only; zero hit/miss
     /// breakdown).
     #[must_use]
+    /// Convenience: exposed for B.U.D. 3.0 private-dedup epoch summary reader.
     pub fn public_epoch_summary(&self, epoch: u64) -> PublicEpochDedupSummary {
         self.epoch_summaries
             .get(&epoch)
@@ -485,36 +539,81 @@ mod tests {
     }
 
     #[test]
-    fn private_dedup_is_closed_on_testnet() {
+    fn private_dedup_request_and_upload_stay_closed_without_balance_or_index_changes() {
+        assert_eq!(ACTIVATION.height, None);
         assert!(!ACTIVATION.is_active(0));
-        assert!(!ACTIVATION.is_active(500_000));
-        let opened = PrivateDedupActivation { height: Some(2_000) };
-        assert!(!opened.is_active(1_999));
-        assert!(opened.is_active(2_000));
+        assert!(!ACTIVATION.is_active(u64::MAX));
+        // A local caller cannot open this incomplete primitive by setting
+        // the height independently of the proof/OPRF security gate.
+        let proposed = PrivateDedupActivation {
+            height: Some(2_000),
+        };
+        assert!(!proposed.is_active(2_000));
+
+        let committee = test_committee();
+        let mut engine = PrivateDedupEngine::default();
+        let account = Address([0x11; 32]);
+        let plaintext = b"sealed, owner-controlled test object";
+        let digest: [u8; 32] = Sha256::digest(plaintext).into();
+        let shares = collect_shares(&committee, &digest);
+        assert_eq!(
+            engine.request_oprf_token(&committee, account, 7, &digest, &shares),
+            Err(PrivateDedupError::ClosedOnNetwork)
+        );
+        assert!(
+            engine.oprf_queries.is_empty(),
+            "closed requests spend no quota"
+        );
+
+        let token = committee.finalize_token(&digest, &shares).unwrap();
+        let challenge = [0x55; 32];
+        let proof = OwnershipProof::prove(plaintext, &account, 7, &token, challenge);
+        let mut payer = 10_000u64;
+        assert_eq!(
+            engine.submit_sealed_upload(
+                &mut payer,
+                &CommitteeUploadRequest {
+                    uploader: account,
+                    epoch: 7,
+                    nft_id: &[0x20; 32],
+                    nft_blinding_factor: &[0x30; 32],
+                    oprf_token: &token,
+                    expected_challenge: &challenge,
+                    plaintext,
+                    proof: &proof,
+                    candidate_object_commitment: [0x40; 32],
+                },
+            ),
+            Err(PrivateDedupError::ClosedOnNetwork)
+        );
+        assert_eq!(payer, 10_000);
+        assert_eq!(engine.sealed_endowment_pool, 0);
+        assert!(engine.sealed_index.is_empty());
+        assert_eq!(engine.public_epoch_summary(7).total_sealed_submissions, 0);
     }
 
     #[test]
-    fn bud3_private_dedup_rate_limited() {
+    fn simulated_private_dedup_rate_limited() {
         let committee = test_committee();
         let mut engine = PrivateDedupEngine {
             max_queries_per_epoch: 3,
             ..PrivateDedupEngine::default()
         };
-        let alice = Address::from_bytes([0x11; 20]);
-        let bob = Address::from_bytes([0x22; 20]);
+        let alice = Address([0x11; 32]);
+        let bob = Address([0x22; 32]);
 
         for idx in 0..3u8 {
             let digest = [idx; 32];
             let shares = collect_shares(&committee, &digest);
             assert!(engine
-                .request_oprf_token(&committee, alice, 7, &digest, &shares)
+                .request_oprf_token_inner(&committee, alice, 7, &digest, &shares)
                 .is_ok());
         }
 
         let fourth_digest = [9u8; 32];
         let fourth_shares = collect_shares(&committee, &fourth_digest);
         assert_eq!(
-            engine.request_oprf_token(&committee, alice, 7, &fourth_digest, &fourth_shares),
+            engine.request_oprf_token_inner(&committee, alice, 7, &fourth_digest, &fourth_shares),
             Err(PrivateDedupError::RateLimited {
                 account: alice,
                 epoch: 7,
@@ -525,41 +624,43 @@ mod tests {
         // Another account in the same epoch and the same account in the next
         // epoch each get a fresh quota.
         assert!(engine
-            .request_oprf_token(&committee, bob, 7, &fourth_digest, &fourth_shares)
+            .request_oprf_token_inner(&committee, bob, 7, &fourth_digest, &fourth_shares)
             .is_ok());
         assert!(engine
-            .request_oprf_token(&committee, alice, 8, &fourth_digest, &fourth_shares)
+            .request_oprf_token_inner(&committee, alice, 8, &fourth_digest, &fourth_shares)
             .is_ok());
     }
 
     #[test]
-    fn bud3_private_dedup_needs_ownership_proof() {
+    fn simulated_private_dedup_checks_ownership_transcript() {
         let committee = test_committee();
         let mut engine = PrivateDedupEngine::default();
-        let owner_a = Address::from_bytes([0xA1; 20]);
-        let attacker = Address::from_bytes([0xB2; 20]);
+        let owner_a = Address([0xA1; 32]);
+        let attacker = Address([0xB2; 32]);
         let secret_doc = b"confidential clinical dataset v1 - full bytes required".repeat(16);
         let digest: [u8; 32] = Sha256::digest(&secret_doc).into();
         let shares = collect_shares(&committee, &digest);
 
         let token_a = engine
-            .request_oprf_token(&committee, owner_a, 10, &digest, &shares)
+            .request_oprf_token_inner(&committee, owner_a, 10, &digest, &shares)
             .unwrap();
         let challenge_a = [0x55; 32];
         let proof_a = OwnershipProof::prove(&secret_doc, &owner_a, 10, &token_a, challenge_a);
         let mut bal_a = 100_000u64;
         engine
-            .submit_sealed_upload(
-                owner_a,
+            .submit_sealed_upload_inner(
                 &mut bal_a,
-                10,
-                &[1u8; 32],
-                &[0xAA; 32],
-                &token_a,
-                &challenge_a,
-                &secret_doc,
-                &proof_a,
-                [0xC1; 32],
+                &CommitteeUploadRequest {
+                    uploader: owner_a,
+                    epoch: 10,
+                    nft_id: &[1u8; 32],
+                    nft_blinding_factor: &[0xAA; 32],
+                    oprf_token: &token_a,
+                    expected_challenge: &challenge_a,
+                    plaintext: &secret_doc,
+                    proof: &proof_a,
+                    candidate_object_commitment: [0xC1; 32],
+                },
             )
             .unwrap();
 
@@ -569,17 +670,19 @@ mod tests {
         let challenge_b = [0x66; 32];
         let mut bal_attacker = 100_000u64;
         assert_eq!(
-            engine.submit_sealed_upload(
-                attacker,
+            engine.submit_sealed_upload_inner(
                 &mut bal_attacker,
-                10,
-                &[2u8; 32],
-                &[0xBB; 32],
-                &token_a,
-                &challenge_b,
-                &secret_doc,
-                &proof_a,
-                [0xC2; 32],
+                &CommitteeUploadRequest {
+                    uploader: attacker,
+                    epoch: 10,
+                    nft_id: &[2u8; 32],
+                    nft_blinding_factor: &[0xBB; 32],
+                    oprf_token: &token_a,
+                    expected_challenge: &challenge_b,
+                    plaintext: &secret_doc,
+                    proof: &proof_a,
+                    candidate_object_commitment: [0xC2; 32],
+                },
             ),
             Err(PrivateDedupError::OwnershipProofInvalid)
         );
@@ -587,13 +690,13 @@ mod tests {
     }
 
     #[test]
-    fn bud3_private_dedup_hides_match_from_public() {
+    fn simulated_private_dedup_hides_match_from_public() {
         let committee = test_committee();
         let mut hit_world = PrivateDedupEngine::default();
         let mut miss_world = PrivateDedupEngine::default();
 
-        let alice = Address::from_bytes([0x31; 20]);
-        let bob = Address::from_bytes([0x32; 20]);
+        let alice = Address([0x31; 32]);
+        let bob = Address([0x32; 32]);
         let shared_doc = vec![0x7Au8; 1_500];
         let distinct_doc = vec![0x4Bu8; 1_520]; // Different length inside same Padme bucket!
 
@@ -604,46 +707,50 @@ mod tests {
             let d1: [u8; 32] = Sha256::digest(&shared_doc).into();
             let s1 = collect_shares(&committee, &d1);
             let tok1 = engine
-                .request_oprf_token(&committee, alice, 3, &d1, &s1)
+                .request_oprf_token_inner(&committee, alice, 3, &d1, &s1)
                 .unwrap();
             let ch1 = [0x10; 32];
             let p1 = OwnershipProof::prove(&shared_doc, &alice, 3, &tok1, ch1);
             let mut bal1 = 50_000u64;
             let view1 = engine
-                .submit_sealed_upload(
-                    alice,
+                .submit_sealed_upload_inner(
                     &mut bal1,
-                    3,
-                    &[0x01; 32],
-                    &[0x91; 32],
-                    &tok1,
-                    &ch1,
-                    &shared_doc,
-                    &p1,
-                    [0xE1; 32],
+                    &CommitteeUploadRequest {
+                        uploader: alice,
+                        epoch: 3,
+                        nft_id: &[0x01; 32],
+                        nft_blinding_factor: &[0x91; 32],
+                        oprf_token: &tok1,
+                        expected_challenge: &ch1,
+                        plaintext: &shared_doc,
+                        proof: &p1,
+                        candidate_object_commitment: [0xE1; 32],
+                    },
                 )
                 .unwrap();
 
             let d2: [u8; 32] = Sha256::digest(second_doc).into();
             let s2 = collect_shares(&committee, &d2);
             let tok2 = engine
-                .request_oprf_token(&committee, bob, 3, &d2, &s2)
+                .request_oprf_token_inner(&committee, bob, 3, &d2, &s2)
                 .unwrap();
             let ch2 = [0x20; 32];
             let p2 = OwnershipProof::prove(second_doc, &bob, 3, &tok2, ch2);
             let mut bal2 = 50_000u64;
             let view2 = engine
-                .submit_sealed_upload(
-                    bob,
+                .submit_sealed_upload_inner(
                     &mut bal2,
-                    3,
-                    &[0x02; 32],
-                    &[0x92; 32],
-                    &tok2,
-                    &ch2,
-                    second_doc,
-                    &p2,
-                    [0xE2; 32],
+                    &CommitteeUploadRequest {
+                        uploader: bob,
+                        epoch: 3,
+                        nft_id: &[0x02; 32],
+                        nft_blinding_factor: &[0x92; 32],
+                        oprf_token: &tok2,
+                        expected_challenge: &ch2,
+                        plaintext: second_doc,
+                        proof: &p2,
+                        candidate_object_commitment: [0xE2; 32],
+                    },
                 )
                 .unwrap();
 

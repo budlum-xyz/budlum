@@ -47,11 +47,13 @@ pub struct LivenessTracker {
 }
 
 impl LivenessTracker {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Current consecutive-miss count for a validator.
+    #[must_use]
     pub fn missed_count(&self, validator: &Address) -> u64 {
         self.missed.get(validator).copied().unwrap_or(0)
     }
@@ -78,7 +80,9 @@ impl LivenessTracker {
     }
 
     /// Apply resumes whose epoch has come; returns the reactivated
-    /// validators and clears their miss streak.
+    /// validators. The accrued miss streak survives until `record_epoch`
+    /// observes genuine on-chain participation, preventing a non-participating
+    /// validator from resetting its streak with control-plane resumes alone.
     pub fn activate_due_resumes(&mut self, epoch: u64) -> Vec<Address> {
         let due: Vec<Address> = self
             .reported
@@ -88,8 +92,6 @@ impl LivenessTracker {
             .collect();
         for addr in &due {
             self.reported.remove(addr);
-            self.missed.remove(addr);
-            self.streak_start_epoch.remove(addr);
         }
         due
     }
@@ -205,10 +207,12 @@ impl LivenessTracker {
 }
 
 impl LivenessTracker {
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.missed.is_empty() && self.streak_start_epoch.is_empty() && self.reported.is_empty()
     }
 
+    #[must_use]
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -357,6 +361,9 @@ mod tests {
         assert!(t.activate_due_resumes(5).is_empty());
         assert_eq!(t.activate_due_resumes(6), vec![v]);
         assert!(!t.is_suspended(&v));
+        // Resume keeps the historical streak until real epoch participation.
+        assert_eq!(t.missed_count(&v), 1);
+        t.record_epoch(6, &[v], |_| true, &p);
         assert_eq!(t.missed_count(&v), 0);
     }
 

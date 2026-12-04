@@ -7,25 +7,25 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | [`content_id`] | `ContentId`: SHA-256 and length for public content, keyed HMAC-SHA-256 and length for sealed content |
-//! | [`limits`] | Profiles (P0) and the genesis limits |
-//! | [`meter`] | The parser and decoder budget |
-//! | [`varint`] | Bounded LEB128 |
-//! | [`bof1`] | The BOF-1 object: canonical binary header and payload |
-//! | [`segment`] | Segmentation, segment digests and the object commitment |
-//! | [`placement`] | Stake-weighted rendezvous placement, diversity caps, the placement table |
-//! | [`registry`] | Chain state: objects, dedup, references, deletion, shares, audits, object replacement |
-//! | [`tx`] | `StorageTx` v3 and its one apply door |
-//! | [`custody`] | Sub-block tree, symbol root, the audit draw and custody proofs |
-//! | [`fees`] | Physical-byte storage fees, Custody Endowment, 95/5 split and epoch custody rewards |
-//! | [`repair`] | Segment repair scheduling and Instant Duty Handover |
-//! | [`pipeline`] | Upload (content to record and symbols) and view (symbols to checked content) |
-//! | [`fountain`] | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
-//! | [`live`] | Live stream T-Expansion: time segments, the `prev_object` chain, the ratioless send order |
-//! | [`live_broadcast`] | Post-launch live gateway and bounded-subscriber RFC 6330 broadcast driver |
-//! | [`compression_context`] | Post-launch shared compression context, corpus rotation and access tiering |
-//! | [`private_dedup`] | Post-launch threshold-OPRF private cross-owner deduplication |
-//! | [`upload`] | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
+//! | `content_id` | `ContentId`: SHA-256 and length for public content, keyed HMAC-SHA-256 and length for sealed content |
+//! | `limits` | Profiles (P0) and the genesis limits |
+//! | `meter` | The parser and decoder budget |
+//! | `varint` | Bounded LEB128 |
+//! | `bof1` | The BOF-1 object: canonical binary header and payload |
+//! | `segment` | Segmentation, segment digests and the object commitment |
+//! | `placement` | Stake-weighted rendezvous placement, diversity caps, the placement table |
+//! | `registry` | Chain state: objects, dedup, references, deletion, shares, audits, object replacement |
+//! | `tx` | `StorageTx` v3 and its one apply door |
+//! | `custody` | Sub-block tree, symbol root, the audit draw and custody proofs |
+//! | `fees` | Physical-byte storage fees, Custody Endowment, 95/5 split and epoch custody rewards |
+//! | `repair` | Segment repair scheduling and Instant Duty Handover |
+//! | `pipeline` | Upload (content to record and symbols) and view (symbols to checked content) |
+//! | `fountain` | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
+//! | `live` | Live stream T-Expansion: time segments, the `prev_object` chain, the ratioless send order |
+//! | `live_broadcast` | Post-launch live gateway and bounded-subscriber RFC 6330 broadcast driver |
+//! | `compression_context` | Post-launch shared compression context, corpus rotation and access tiering |
+//! | `private_dedup` | Post-launch threshold-OPRF private cross-owner deduplication |
+//! | `upload` | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
 //!
 //! The commitment is fixed-size (32 bytes). The object is not fixed-size: it
 //! is the header plus the payload, and it is at most the header larger than
@@ -36,6 +36,7 @@
 //! share is acknowledged, and then keeps the old commitment as a redirect.
 
 pub mod access_tiering;
+pub mod app_bundle;
 pub mod bof1;
 pub mod compression_context;
 pub mod content_gateway;
@@ -74,15 +75,16 @@ pub mod view;
 pub mod volume;
 
 pub use access_tiering::{
-    AccessTier, AccessTierTracker, TierTransition, COLD_DWELL_FOR_ARCHIVE_SECS,
-    COLD_MAX_ACCESSES, COLD_WINDOW_SECS, HOT_MIN_ACCESSES, HOT_WINDOW_SECS,
+    AccessTier, AccessTierTracker, TierTransition, COLD_DWELL_FOR_ARCHIVE_SECS, COLD_MAX_ACCESSES,
+    COLD_WINDOW_SECS, HOT_MIN_ACCESSES, HOT_WINDOW_SECS,
 };
 pub use bof1::{Bof1Error, Flags, Header, Object};
 pub use content_gateway::{Bud3ContentGateway, GatewaySymbolBundle};
 pub use content_id::{ContentId, ContentKey};
 pub use content_ref::{ContentRef, ContentRefError};
+pub use custody::{prove_symbol_root_path, verify_symbol_root_path};
 pub use delete::{
-    check_same_owner_dependency, requires_rehydration_before_transfer, GrantShredAuth,
+    check_same_owner_dependency, requires_rehydration_before_transfer, DeletionSet, GrantShredAuth,
     ShredOutcome,
 };
 pub use fees::{
@@ -127,35 +129,16 @@ pub use placement::{
     Share, MOBILE_SYMBOL_FLOOR_MILLI,
 };
 pub use qr::{
-    frame_to_matrix, frame_to_png, png_to_frame, render_optical_seconds,
-    render_p1_optical_seconds, Bud3QrError, OpticalSecond,
+    frame_to_matrix, frame_to_png, png_to_frame, render_optical_seconds, render_p1_optical_seconds,
+    Bud3QrError, OpticalSecond,
 };
 pub use repair::{
-    assign_repairer, bad_repair_slash_amount, build_segment_repair, is_unseen_share_lost,
-    repair_task_key, should_audit_repair_batch, verify_repaired_symbol, PreparedRepair,
-    RepairError, BAD_REPAIR_SLASH_BPS, FULL_UNSEEN_LOSS_SECS, MOBILE_UNSEEN_LOSS_SECS,
-    REPAIR_AUDIT_PPM, REPAIR_HANDOVER_BLOCKS,
-};
-pub use seal::{
-    open_sealed_object, padme_padded_len, seal_object, SealBud3Error, MIN_SEALED_BUCKET_BYTES,
-    SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN,
-};
-pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
-pub use symbol_protocol::{
-    build_symbol_range_response, verify_symbol_range_response, CustodyPushMessage, LinkMetering,
-    MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest,
-    SymbolRangeResponse, VerifiedSymbolItem, CUSTODY_PROTOCOL_ID, MAX_CUSTODY_STREAMS_PER_PEER,
-    MAX_STREAMS_PER_SHARE, MAX_SYMBOLS_PER_REQUEST, MAX_SYMBOL_REQUESTS_PER_SEC,
-    SYMBOLS_PROTOCOL_ID,
-};
-pub use two_path::{
-    decode_logical_path, decode_optical_path, extract_object_from_frames,
-    extract_object_from_optical_seconds, verify_upload_two_path_and_round_trip, TwoPathError,
-    VerifiedOpticalObject,
-};
-pub use video::{
-    chain_segment_video_digests, fold_frame_digests, video_commitment,
-    video_commitment_from_frames,
+    assign_repairer, bad_repair_slash_amount, build_repair_proven_witness, build_segment_repair,
+    is_unseen_share_lost, repair_attestation_digest, repair_task_key, should_audit_repair_batch,
+    sign_repair_attestation, verify_repaired_symbol, PreparedRepair, RepairAttestation,
+    RepairClaim, RepairError, RepairSymbolProof, RepairWitness, BAD_REPAIR_SLASH_BPS,
+    FULL_UNSEEN_LOSS_SECS, MAX_REPAIR_WITNESS_SYMBOLS, MIN_REPAIR_ATTESTATIONS,
+    MOBILE_UNSEEN_LOSS_SECS, REPAIR_ATTEST_DOMAIN, REPAIR_AUDIT_PPM, REPAIR_HANDOVER_BLOCKS,
 };
 pub use replace::{
     admit_object_replacement, select_codec_with_fast_probe, PendingReplacementBarrier,
@@ -163,6 +146,25 @@ pub use replace::{
     GENERIC_ENTROPY_CEILING_MILLIBITS, MIN_REPLACE_ATTESTATIONS,
 };
 pub use rpc::{Bud3RpcService, BUD3_RPC_METHODS};
+pub use seal::{
+    open_sealed_object, open_sealed_object_with_profile, padme_padded_len, seal_object,
+    seal_object_with_profile, sealed_key_commitment, sealed_plaintext_root, CipherProfile,
+    ConsentProof, ObjectVisibility, SealBud3Error, SealedObjectManifest, MIN_SEALED_BUCKET_BYTES,
+    SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN,
+};
+pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
+pub use symbol_protocol::{
+    build_symbol_range_response, verify_item_against_entry, verify_symbol_range_response,
+    Bud3SymbolStore, CustodyPushMessage, LinkMetering, MobileServePolicy, SymbolPeerLimiter,
+    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
+    CUSTODY_PROTOCOL_ID, MAX_CUSTODY_STREAMS_PER_PEER, MAX_STREAMS_PER_SHARE,
+    MAX_SYMBOLS_PER_REQUEST, MAX_SYMBOL_REQUESTS_PER_SEC, SYMBOLS_PROTOCOL_ID,
+};
+pub use two_path::{
+    decode_logical_path, decode_optical_path, extract_object_from_frames,
+    extract_object_from_optical_seconds, verify_upload_two_path_and_round_trip, TwoPathError,
+    VerifiedOpticalObject,
+};
 pub use upload::{
     admit_testnet_flags, deterministic_pixel_sample_indices, max_two_segment_memory_bytes,
     FinishedUploadSession, UploadError, UploadSessionManager, CLOSED_FLAG_BIT3,
@@ -170,10 +172,13 @@ pub use upload::{
     MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT, MAX_GATEWAY_SESSIONS, MAX_OPEN_SESSIONS_PER_ACCOUNT,
     MAX_UPLOAD_SESSION_BYTES, UPLOAD_PROTOCOL_ID, UPLOAD_SESSION_TTL_SECS,
 };
+pub use video::{
+    chain_segment_video_digests, fold_frame_digests, video_commitment, video_commitment_from_frames,
+};
 pub use view::{
     collect_symbols_full_then_mobile, fallback_decode_public, view_from_network,
-    MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, RevealSessionManager,
-    ViewBud3Error, MIN_PAID_VIEW_FEE_ATOMS,
+    MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, RevealSessionManager, ViewBud3Error,
+    MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{
     proof_for, root_of, verify_member, volume_id_of, AggregationVolume, Freed, PathStep, Removal,

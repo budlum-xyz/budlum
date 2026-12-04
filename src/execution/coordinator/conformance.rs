@@ -1,9 +1,11 @@
 //! Conformance runners, BGU gas calibration, and cross-EE golden block harness.
 //!
 //! Implements section 8.9 item 4, section 8.13, section 8.15, and section 8.16:
-//! - Per-environment conformance suites across EVM, WASM, SVM, Move, and BudZero.
+//! - Per-environment conformance suites across EVM, WASM, SVM, Move, and `BudZero`.
 //! - P95 (`top 5%` worst-case) nanoseconds-per-BGU calibration (`<= 16 ns / BGU`).
 //! - Deterministic multi-environment golden block state-root verification.
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::account::AccountState;
 use crate::core::address::Address;
@@ -17,10 +19,8 @@ use crate::execution::coordinator::svm_ee::{
     FORBIDDEN_SVM_VOTE_PROGRAM_ID, SVM_MEMO_PROGRAM_ID,
 };
 use crate::execution::coordinator::wasm_ee::{build_valid_cosmwasm_module, WasmEe};
-use crate::execution::coordinator::{
-    ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx,
-};
-use budlum_uel_abi::{BlockContext, BudAmount, EeId, ExecutionEnvironment};
+use crate::execution::coordinator::{ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx};
+use budlum_uel_abi::{BlockContext, EeId, ExecutionEnvironment};
 use std::time::Instant;
 
 /// Target upper bound in nanoseconds per BGU at the 95th percentile (`section 8.9.4`).
@@ -74,31 +74,43 @@ fn conformance_ctx() -> BlockContext {
     BlockContext {
         height: 1_000,
         timestamp_ms: 1_700_100_000_000,
-        chain_id: 45_261,
-        randao: [0xC3; 32],
-        base_fee: BudAmount(MIN_UEL_BASE_FEE_ATTOS),
+        chain_id: crate::core::chain_config::Network::Testnet
+            .chain_id()
+            .value(),
     }
 }
 
-fn funded_pair() -> (AccountState, Address, Address) {
-    let sender = Address::from([0xA1; 32]);
+const CONFORMANCE_SENDER_SEED: [u8; 32] = [0xA1; 32];
+
+fn funded_pair() -> Result<(AccountState, Address, Address), String> {
+    let sender = UelTx::signer_address_from_seed(&CONFORMANCE_SENDER_SEED)?;
     let proposer = Address::from([0xA2; 32]);
     let mut state = AccountState::new();
-    state.credit_account(&sender, 50_000);
-    state.credit_account(&proposer, 50_000);
-    (state, sender, proposer)
+    state.add_balance(&sender, 50_000);
+    state.add_balance(&proposer, 50_000);
+    Ok((state, sender, proposer))
+}
+
+fn sign_conformance_tx(tx: UelTx) -> Result<UelTx, String> {
+    tx.signed_with_seed(conformance_ctx().chain_id, &CONFORMANCE_SENDER_SEED)
 }
 
 /// Runs the Prague EVM conformance vector pack.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
     let ee = EvmEe::new();
     // EIP-3860 initcode > 49_152 bytes must be refused (documented limit).
     let oversized = vec![0x00u8; 49_153];
     if ee.validate_deploy(&oversized).is_ok() {
-        return Err(String::from("EIP-3860 initcode ceiling failed to refuse >49152 bytes"));
+        return Err(String::from(
+            "EIP-3860 initcode ceiling failed to refuse >49152 bytes",
+        ));
     }
 
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     // Arithmetic + PUSH0 (`0x5f`) + MSTORE + SSTORE + RETURN conformance contract:
     // PUSH0, PUSH1 7, ADD -> 7, DUP1, PUSH1 0, SSTORE, PUSH1 0, MSTORE, RETURN(0, 32)
@@ -111,7 +123,7 @@ pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
             &mut coord,
             conformance_ctx(),
             proposer,
-            &[UelTx {
+            &[sign_conformance_tx(UelTx {
                 tx_hash: [0x01; 32],
                 sender,
                 nonce: 0,
@@ -124,7 +136,8 @@ pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
                 gas_limit_bgu: 250_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: super::UelTxAuth::default(),
+            })?],
         )
         .map_err(|e| format!("{e:?}"))?;
     let Some(dep_rec) = dep.first() else {
@@ -140,7 +153,7 @@ pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
             &mut coord,
             conformance_ctx(),
             proposer,
-            &[UelTx {
+            &[sign_conformance_tx(UelTx {
                 tx_hash: [0x02; 32],
                 sender,
                 nonce: 1,
@@ -153,14 +166,17 @@ pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
                 gas_limit_bgu: 250_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: super::UelTxAuth::default(),
+            })?],
         )
         .map_err(|e| format!("{e:?}"))?;
     let Some(call_rec) = call.first() else {
         return Err(String::from("missing EVM call receipt"));
     };
     if call_rec.status != UelReceiptStatus::Success || call_rec.output.last() != Some(&7u8) {
-        return Err(String::from("EVM PUSH0+ADD+SSTORE conformance output mismatch"));
+        return Err(String::from(
+            "EVM PUSH0+ADD+SSTORE conformance output mismatch",
+        ));
     }
 
     let root = state.execution_state.execution_root();
@@ -172,7 +188,11 @@ pub fn run_evm_conformance() -> Result<ConformanceReport, String> {
     })
 }
 
-/// Runs the CosmWasm WASM conformance vector pack.
+/// Runs the `CosmWasm` WASM conformance vector pack.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn run_wasm_conformance() -> Result<ConformanceReport, String> {
     let wasm = WasmEe::new();
     let float_mod = build_valid_cosmwasm_module(&["execute"], &[0x92]);
@@ -181,7 +201,7 @@ pub fn run_wasm_conformance() -> Result<ConformanceReport, String> {
         return Err(String::from("WASM float/IBC refusal failed"));
     }
 
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     let ok_mod = build_valid_cosmwasm_module(&["instantiate", "execute", "query"], &[0x01]);
     let dep = state
@@ -189,7 +209,7 @@ pub fn run_wasm_conformance() -> Result<ConformanceReport, String> {
             &mut coord,
             conformance_ctx(),
             proposer,
-            &[UelTx {
+            &[sign_conformance_tx(UelTx {
                 tx_hash: [0x11; 32],
                 sender,
                 nonce: 0,
@@ -202,7 +222,8 @@ pub fn run_wasm_conformance() -> Result<ConformanceReport, String> {
                 gas_limit_bgu: 200_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: super::UelTxAuth::default(),
+            })?],
         )
         .map_err(|e| format!("{e:?}"))?;
     let Some(r0) = dep.first() else {
@@ -221,12 +242,16 @@ pub fn run_wasm_conformance() -> Result<ConformanceReport, String> {
 }
 
 /// Runs the SBPF SVM conformance vector pack.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
     let svm = SvmEe::new();
     if svm.config().jit_enabled {
         return Err(String::from("SVM JIT must remain disabled"));
     }
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     let mut elf = ELF_MAGIC.to_vec();
     elf.extend_from_slice(&[0x02, 0x01, 0x01, 0x00]);
@@ -241,7 +266,7 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
             conformance_ctx(),
             proposer,
             &[
-                UelTx {
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x21; 32],
                     sender,
                     nonce: 0,
@@ -254,8 +279,9 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
-                UelTx {
+                    auth: super::UelTxAuth::default(),
+                })?,
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x22; 32],
                     sender,
                     nonce: 1,
@@ -268,8 +294,9 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
-                UelTx {
+                    auth: super::UelTxAuth::default(),
+                })?,
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x23; 32],
                     sender,
                     nonce: 2,
@@ -282,8 +309,9 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
-                UelTx {
+                    auth: super::UelTxAuth::default(),
+                })?,
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x24; 32],
                     sender,
                     nonce: 3,
@@ -296,14 +324,15 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
+                    auth: super::UelTxAuth::default(),
+                })?,
             ],
         )
         .map_err(|e| format!("{e:?}"))?;
-    if recs.first().map(|r| r.status) != Some(UelReceiptStatus::Success)
-        || recs.get(1).map(|r| r.status) != Some(UelReceiptStatus::Success)
-        || recs.get(2).map(|r| r.status) != Some(UelReceiptStatus::Revert)
-        || recs.get(3).map(|r| r.status) != Some(UelReceiptStatus::Revert)
+    if recs.first().map(|r| r.status.clone()) != Some(UelReceiptStatus::Success)
+        || recs.get(1).map(|r| r.status.clone()) != Some(UelReceiptStatus::Success)
+        || recs.get(2).map(|r| r.status.clone()) != Some(UelReceiptStatus::Revert)
+        || recs.get(3).map(|r| r.status.clone()) != Some(UelReceiptStatus::Revert)
     {
         return Err(String::from("SVM conformance statuses unexpected"));
     }
@@ -317,12 +346,16 @@ pub fn run_svm_conformance() -> Result<ConformanceReport, String> {
 }
 
 /// Runs the Aptos Move conformance vector pack.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn run_move_conformance() -> Result<ConformanceReport, String> {
     let mv = MoveEe::new();
     if mv.validate_deploy(b"bad").is_ok() {
         return Err(String::from("Move invalid binary magic must be refused"));
     }
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     let mut mod_bytes = MOVE_BINARY_MAGIC.to_vec();
     mod_bytes.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
@@ -339,7 +372,7 @@ pub fn run_move_conformance() -> Result<ConformanceReport, String> {
             conformance_ctx(),
             proposer,
             &[
-                UelTx {
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x31; 32],
                     sender,
                     nonce: 0,
@@ -352,8 +385,9 @@ pub fn run_move_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
-                UelTx {
+                    auth: super::UelTxAuth::default(),
+                })?,
+                sign_conformance_tx(UelTx {
                     tx_hash: [0x32; 32],
                     sender,
                     nonce: 1,
@@ -366,12 +400,13 @@ pub fn run_move_conformance() -> Result<ConformanceReport, String> {
                     gas_limit_bgu: 150_000,
                     max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                     max_priority_fee_per_bgu_attos: 100,
-                },
+                    auth: super::UelTxAuth::default(),
+                })?,
             ],
         )
         .map_err(|e| format!("{e:?}"))?;
-    if recs.first().map(|r| r.status) != Some(UelReceiptStatus::Success)
-        || recs.get(1).map(|r| r.status) != Some(UelReceiptStatus::Revert)
+    if recs.first().map(|r| r.status.clone()) != Some(UelReceiptStatus::Success)
+        || recs.get(1).map(|r| r.status.clone()) != Some(UelReceiptStatus::Revert)
     {
         return Err(String::from("Move conformance statuses unexpected"));
     }
@@ -384,9 +419,13 @@ pub fn run_move_conformance() -> Result<ConformanceReport, String> {
     })
 }
 
-/// Runs the BudZero native EE conformance vector pack.
+/// Runs the `BudZero` native EE conformance vector pack.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn run_budzero_conformance() -> Result<ConformanceReport, String> {
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     // 8-byte aligned BudZero bytecode (`HALT` = `[0x00; 8]`).
     let prog = vec![0u8; 16];
@@ -395,7 +434,7 @@ pub fn run_budzero_conformance() -> Result<ConformanceReport, String> {
             &mut coord,
             conformance_ctx(),
             proposer,
-            &[UelTx {
+            &[sign_conformance_tx(UelTx {
                 tx_hash: [0x41; 32],
                 sender,
                 nonce: 0,
@@ -408,13 +447,34 @@ pub fn run_budzero_conformance() -> Result<ConformanceReport, String> {
                 gas_limit_bgu: 100_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: super::UelTxAuth::default(),
+            })?],
         )
         .map_err(|e| format!("{e:?}"))?;
-    if recs.first().map(|r| r.status) != Some(UelReceiptStatus::Success) {
+    if recs.first().map(|r| r.status.clone()) != Some(UelReceiptStatus::Success) {
         return Err(String::from("BudZero conformance deploy failed"));
     }
     let root = state.execution_state.execution_root();
+    let ctx = conformance_ctx();
+    let uer_batch: Vec<_> = recs
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            crate::execution::uer::UniversalExecutionReceipt::from_uel_receipt(
+                &ctx,
+                u32::try_from(idx).unwrap_or(u32::MAX),
+                EeId::BUDZERO,
+                r,
+                root,
+                None,
+            )
+        })
+        .collect();
+    let uer_root =
+        crate::execution::uer::compute_uer_batch_root(&uer_batch).map_err(|e| e.to_string())?;
+    let uer_proof =
+        crate::execution::uer::prove_uer_inclusion(&uer_batch, 0).map_err(|e| e.to_string())?;
+    uer_proof.verify(&uer_root).map_err(|e| e.to_string())?;
     Ok(ConformanceReport {
         ee: EeId::BUDZERO,
         passed_vectors: 2,
@@ -425,10 +485,14 @@ pub fn run_budzero_conformance() -> Result<ConformanceReport, String> {
 
 /// Measures the p95 nanoseconds-per-BGU across `samples` executions and returns
 /// `(measured_p95_ns_per_bgu, recalibrated_schedule)`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn calibrate_bgu_schedule(samples: usize) -> Result<(u64, CalibratedBguSchedule), String> {
     let count = samples.max(20);
     let mut ns_per_bgu_samples = Vec::with_capacity(count);
-    let (mut state, sender, proposer) = funded_pair();
+    let (mut state, sender, proposer) = funded_pair()?;
     let mut coord = ExecutionCoordinator::new();
     let runtime_code = vec![0x60, 0x00, 0x35, 0x60, 0x01, 0x55, 0x00];
     let dep = state
@@ -436,7 +500,7 @@ pub fn calibrate_bgu_schedule(samples: usize) -> Result<(u64, CalibratedBguSched
             &mut coord,
             conformance_ctx(),
             proposer,
-            &[UelTx {
+            &[sign_conformance_tx(UelTx {
                 tx_hash: [0x90; 32],
                 sender,
                 nonce: 0,
@@ -449,7 +513,8 @@ pub fn calibrate_bgu_schedule(samples: usize) -> Result<(u64, CalibratedBguSched
                 gas_limit_bgu: 250_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: super::UelTxAuth::default(),
+            })?],
         )
         .map_err(|e| format!("{e:?}"))?;
     let target = dep.first().map(|r| r.output.clone()).unwrap_or_default();
@@ -463,27 +528,24 @@ pub fn calibrate_bgu_schedule(samples: usize) -> Result<(u64, CalibratedBguSched
         if let Some(b0) = h.get_mut(..8) {
             b0.copy_from_slice(&(i as u64).to_le_bytes());
         }
+        let tx = sign_conformance_tx(UelTx {
+            tx_hash: h,
+            sender,
+            nonce: 1 + i as u64,
+            ee: EeId::EVM,
+            action: UelAction::Call {
+                target: target.clone(),
+                input: word.to_vec(),
+            },
+            value_attos: 0,
+            gas_limit_bgu: 250_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 100,
+            auth: super::UelTxAuth::default(),
+        })?;
         let t0 = Instant::now();
         let rec = state
-            .execute_uel_block(
-                &mut coord,
-                conformance_ctx(),
-                proposer,
-                &[UelTx {
-                    tx_hash: h,
-                    sender,
-                    nonce: 1 + i as u64,
-                    ee: EeId::EVM,
-                    action: UelAction::Call {
-                        target: target.clone(),
-                        input: word.to_vec(),
-                    },
-                    value_attos: 0,
-                    gas_limit_bgu: 250_000,
-                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
-                    max_priority_fee_per_bgu_attos: 100,
-                }],
-            )
+            .execute_uel_block(&mut coord, conformance_ctx(), proposer, &[tx])
             .map_err(|e| format!("{e:?}"))?;
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let used = rec.first().map_or(1u64, |r| r.gas_used_bgu.max(1));

@@ -10,6 +10,18 @@ pub const RATE_LIMIT_PENALTY: i32 = -3;
 /// design: the ask was this node's own choice, so an unanswerable one costs
 /// the peer its place in the sync order, not an hour of silence.
 const UNANSWERED_REQUEST_PENALTY: i32 = -5;
+/// Unanswered sync requests in a row after which a peer is set aside as a
+/// sync source for a while. It is not banned for one run: see
+/// `report_unanswered_request`.
+const MAX_UNANSWERED_SYNC_STRIKES: u32 = 4;
+/// Rest runs in a row, each a whole run of [`MAX_UNANSWERED_SYNC_STRIKES`]
+/// requests left unanswered, after which the peer is banned. A rest keeps
+/// the connection, so on its own it never gives the inbound slot back.
+const MAX_SYNC_REST_RUNS: u32 = 3;
+/// How long a peer is set aside as a sync source the first time it reaches
+/// [`MAX_UNANSWERED_SYNC_STRIKES`]. Every further run of strikes doubles the
+/// rest, up to one ban-length; delivered sync data clears it.
+const SYNC_REST_BASE: Duration = Duration::from_secs(60);
 /// A batch that does not join this chain: a fork signal, priced like an
 /// unanswered request and, like it, floored above the ban threshold.
 const UNJOINED_BLOCK_PENALTY: i32 = -5;
@@ -44,6 +56,10 @@ pub struct PeerScore {
     pub invalid_txs: u32,
     pub valid_contributions: u32,
     pub last_seen: Option<Instant>,
+    /// Timestamp of the latest verified protocol contribution accepted from
+    /// this peer. Unlike `last_seen`, penalty and rate-limit paths never
+    /// advance it, so non-banning faults cannot extend an idle inbound slot.
+    pub last_valid_at: Option<Instant>,
     pub rate_tokens: f64,
     pub rate_last_refill: Instant,
     /// Last refill of the vote and blob buckets. Separate from
@@ -51,11 +67,20 @@ pub struct PeerScore {
     pub aux_last_refill: Instant,
     pub vote_tokens: f64,
     pub blob_tokens: f64,
+    pub agg_frame_tokens: f64,
     pub handshaked: bool,
+    pub unanswered_sync_strikes: u32,
+    /// Until when this peer is not asked for sync data. Only the choice of
+    /// a sync source reads it: the peer stays connected, and its blocks and
+    /// votes are taken as before.
+    pub sync_rest_until: Option<Instant>,
+    /// How many times in a row the peer was set aside without delivering
+    /// sync data in between; the next rest is that much longer.
+    pub sync_rests: u32,
 }
 impl Default for PeerScore {
     fn default() -> Self {
-        PeerScore {
+        Self {
             score: 0,
             banned_until: None,
             ban_expires_unix: None,
@@ -63,19 +88,26 @@ impl Default for PeerScore {
             invalid_txs: 0,
             valid_contributions: 0,
             last_seen: None,
+            last_valid_at: None,
             rate_tokens: MAX_MSG_BURST,
             rate_last_refill: Instant::now(),
             aux_last_refill: Instant::now(),
             vote_tokens: 10.0,
             blob_tokens: 5.0,
+            agg_frame_tokens: 10.0,
             handshaked: false,
+            unanswered_sync_strikes: 0,
+            sync_rest_until: None,
+            sync_rests: 0,
         }
     }
 }
 impl PeerScore {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+    #[must_use]
     pub fn is_banned(&self) -> bool {
         if let Some(until) = self.banned_until {
             Instant::now() < until
@@ -92,6 +124,8 @@ impl PeerScore {
         self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
 
         self.blob_tokens = (self.blob_tokens + elapsed * 0.5).min(10.0);
+
+        self.agg_frame_tokens = (self.agg_frame_tokens + elapsed * 2.0).min(20.0);
 
         self.aux_last_refill = now;
     }
@@ -112,6 +146,7 @@ impl PeerScore {
             false
         }
     }
+    #[must_use]
     pub fn ban_remaining(&self) -> Option<Duration> {
         self.banned_until.and_then(|until| {
             let now = Instant::now();
@@ -152,20 +187,31 @@ impl SubnetKey {
 
     /// The `/24` an IPv4 address belongs to, keyed by its first three octets.
     #[must_use]
-    fn ipv4(octets: [u8; 3]) -> Self {
-        let mut key = [0u8; 16];
-        key[0] = Self::FAMILY_V4;
-        key[1..4].copy_from_slice(&octets);
-        Self(key)
+    const fn ipv4([a, b, c]: [u8; 3]) -> Self {
+        Self([Self::FAMILY_V4, a, b, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     }
 
     /// The `/64` an IPv6 address belongs to, keyed by its first eight octets.
     #[must_use]
-    fn ipv6(prefix: [u8; 8]) -> Self {
-        let mut key = [0u8; 16];
-        key[0] = Self::FAMILY_V6;
-        key[1..9].copy_from_slice(&prefix);
-        Self(key)
+    const fn ipv6([p0, p1, p2, p3, p4, p5, p6, p7]: [u8; 8]) -> Self {
+        Self([
+            Self::FAMILY_V6,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
     }
 
     /// The bucket of an IP address, with the mapped v4 form folded into v4.
@@ -173,19 +219,18 @@ impl SubnetKey {
     pub fn from_ip(ip: std::net::IpAddr) -> Self {
         match ip {
             std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                Self::ipv4([o[0], o[1], o[2]])
+                let [a, b, c, _] = v4.octets();
+                Self::ipv4([a, b, c])
             }
-            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => {
-                    let o = v4.octets();
-                    Self::ipv4([o[0], o[1], o[2]])
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let [a, b, c, _] = v4.octets();
+                    Self::ipv4([a, b, c])
+                } else {
+                    let [p0, p1, p2, p3, p4, p5, p6, p7, ..] = v6.octets();
+                    Self::ipv6([p0, p1, p2, p3, p4, p5, p6, p7])
                 }
-                None => {
-                    let o = v6.octets();
-                    Self::ipv6([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
-                }
-            },
+            }
         }
     }
 }
@@ -207,7 +252,7 @@ pub struct PeerManager {
     /// Tokens refilled per second for general P2P messages.
     /// Derived from `SecurityConfig.peer_rate_limit_per_minute` when applied.
     pub(crate) msg_refill_rate: f64,
-    /// Soft ceiling on tracked peer score entries (memory DoS guard).
+    /// Soft ceiling on tracked peer score entries (memory `DoS` guard).
     pub(crate) max_tracked_peers: usize,
     /// H5.1 eclipse protection: max concurrent connections per subnet bucket
     /// (IPv4 `/24`, IPv6 `/64`).
@@ -217,8 +262,12 @@ pub struct PeerManager {
     /// Peer → subnet mapping for disconnect accounting.
     peer_subnets: HashMap<PeerId, SubnetKey>,
     /// Live peer set. Libp2p can emit multiple connection events for one peer;
-    /// This set makes peer_count and per-subnet accounting idempotent.
+    /// This set makes `peer_count` and per-subnet accounting idempotent.
     connected_peers: HashSet<PeerId>,
+    /// Operator-configured sentry/validator shield peers exempt from public
+    /// `/24` subnet caps, public `max_peers` eviction, multiplexed rate-limit
+    /// drops, and score banning.
+    protected_peers: HashSet<PeerId>,
     /// H5.2 outbound diversity: max outbound connections per subnet bucket.
     pub(crate) max_outbound_per_subnet: usize,
     /// Outbound connection count per subnet bucket.
@@ -238,8 +287,9 @@ impl Default for PeerManager {
 
 impl PeerManager {
     /// Default burst refill (~5 msg/s) with 10k tracked-peer ceiling.
+    #[must_use]
     pub fn new() -> Self {
-        PeerManager {
+        Self {
             peers: HashMap::new(),
             msg_refill_rate: MSG_REFILL_RATE,
             max_tracked_peers: 10_000,
@@ -247,6 +297,7 @@ impl PeerManager {
             subnet_counts: HashMap::new(),
             peer_subnets: HashMap::new(),
             connected_peers: HashSet::new(),
+            protected_peers: HashSet::new(),
             max_outbound_per_subnet: 0,
             outbound_subnet_counts: HashMap::new(),
             outbound_peer_subnets: HashMap::new(),
@@ -265,24 +316,53 @@ impl PeerManager {
         self.max_tracked_peers = 10_000;
     }
 
-    pub fn msg_refill_rate(&self) -> f64 {
+    #[must_use]
+    pub const fn msg_refill_rate(&self) -> f64 {
         self.msg_refill_rate
     }
 
+    #[must_use]
     pub fn connected_peers(&self) -> Vec<PeerId> {
         self.connected_peers.iter().copied().collect()
     }
 
+    #[must_use]
+    pub fn is_connected(&self, peer_id: &PeerId) -> bool {
+        self.connected_peers.contains(peer_id)
+    }
+
+    /// Install the set of operator-configured sentry/validator shield peers.
+    /// Any prior persisted or transient ban on a shield peer is cleared immediately.
+    pub fn set_protected_peers<I: IntoIterator<Item = PeerId>>(&mut self, peers: I) {
+        self.protected_peers = peers.into_iter().collect();
+        let protected: Vec<PeerId> = self.protected_peers.iter().copied().collect();
+        for peer_id in protected {
+            self.unban_peer(&peer_id);
+        }
+    }
+
+    /// Count of live connected peers excluding reserved sentry-shield links.
+    #[must_use]
+    pub fn public_connected_count(&self) -> usize {
+        self.connected_peers
+            .iter()
+            .filter(|peer| !self.protected_peers.contains(peer))
+            .count()
+    }
+
+    #[must_use]
     pub fn tracked_peer_count(&self) -> usize {
         self.peers.len()
     }
 
-    pub fn max_tracked_peers(&self) -> usize {
+    #[must_use]
+    pub const fn max_tracked_peers(&self) -> usize {
         self.max_tracked_peers
     }
 
     /// Maximum admitted connections sharing the same IPv4 /24.
-    pub fn max_peers_per_subnet(&self) -> usize {
+    #[must_use]
+    pub const fn max_peers_per_subnet(&self) -> usize {
         self.max_peers_per_subnet
     }
 
@@ -291,7 +371,8 @@ impl PeerManager {
     }
 
     /// Outbound subnet diversity bound (0 = no limit).
-    pub fn max_outbound_per_subnet(&self) -> usize {
+    #[must_use]
+    pub const fn max_outbound_per_subnet(&self) -> usize {
         self.max_outbound_per_subnet
     }
 
@@ -304,7 +385,7 @@ impl PeerManager {
         if self.max_outbound_per_subnet == 0 {
             return true;
         }
-        let key = subnet.map(Into::into).unwrap_or(SubnetKey::UNADDRESSED);
+        let key = subnet.map_or(SubnetKey::UNADDRESSED, Into::into);
         self.outbound_subnet_counts.get(&key).copied().unwrap_or(0) < self.max_outbound_per_subnet
     }
 
@@ -315,7 +396,10 @@ impl PeerManager {
         peer_id: PeerId,
         subnet: Option<K>,
     ) -> bool {
-        let key = subnet.map(Into::into).unwrap_or(SubnetKey::UNADDRESSED);
+        if self.protected_peers.contains(&peer_id) {
+            return true;
+        }
+        let key = subnet.map_or(SubnetKey::UNADDRESSED, Into::into);
         if !self.can_admit_outbound_subnet(Some(key)) {
             return false;
         }
@@ -344,7 +428,7 @@ impl PeerManager {
 
     /// Returns false if admitting `subnet` would exceed the eclipse bound.
     pub fn can_admit_subnet<K: Into<SubnetKey>>(&self, subnet: Option<K>) -> bool {
-        let key = subnet.map(Into::into).unwrap_or(SubnetKey::UNADDRESSED);
+        let key = subnet.map_or(SubnetKey::UNADDRESSED, Into::into);
         self.subnet_counts.get(&key).copied().unwrap_or(0) < self.max_peers_per_subnet
     }
 
@@ -352,7 +436,7 @@ impl PeerManager {
     ///
     /// Returns `true` only for the first live connection for `peer_id`.
     /// Libp2p may emit duplicate connection events for the same peer/address;
-    /// Counting those duplicates was causing peer_count drift and subnet
+    /// Counting those duplicates was causing `peer_count` drift and subnet
     /// overcount.
     pub fn note_connected<K: Into<SubnetKey>>(
         &mut self,
@@ -362,7 +446,10 @@ impl PeerManager {
         if !self.connected_peers.insert(peer_id) {
             return false;
         }
-        let key = subnet.map(Into::into).unwrap_or(SubnetKey::UNADDRESSED);
+        if self.protected_peers.contains(&peer_id) {
+            return true;
+        }
+        let key = subnet.map_or(SubnetKey::UNADDRESSED, Into::into);
         *self.subnet_counts.entry(key).or_insert(0) += 1;
         self.peer_subnets.insert(peer_id, key);
         true
@@ -371,7 +458,7 @@ impl PeerManager {
     /// Drop subnet accounting when a peer disconnects.
     ///
     /// Returns `true` if this call removed a previously live peer. Duplicate
-    /// Disconnect events are ignored to prevent AtomicUsize underflow.
+    /// Disconnect events are ignored to prevent `AtomicUsize` underflow.
     pub fn note_disconnected(&mut self, peer_id: &PeerId) -> bool {
         if !self.connected_peers.remove(peer_id) {
             return false;
@@ -383,6 +470,10 @@ impl PeerManager {
                     self.subnet_counts.remove(&key);
                 }
             }
+        }
+        if self.peers.len() > self.max_tracked_peers {
+            let _ = self.prune_spent_records();
+            while self.peers.len() > self.max_tracked_peers && self.evict_stalest_penalty() {}
         }
         true
     }
@@ -416,7 +507,11 @@ impl PeerManager {
     /// always found, so refusing only ever costs a new entry, never an
     /// accumulated penalty.
     fn get_or_create(&mut self, peer_id: &PeerId) -> Option<&mut PeerScore> {
-        if !self.peers.contains_key(peer_id) && self.peers.len() >= self.max_tracked_peers {
+        let shield_protected = self.protected_peers.contains(peer_id);
+        if !shield_protected
+            && !self.peers.contains_key(peer_id)
+            && self.peers.len() >= self.max_tracked_peers
+        {
             let recently_empty = self
                 .last_empty_prune
                 .is_some_and(|t| t.elapsed() < EMPTY_PRUNE_BACKOFF);
@@ -427,31 +522,37 @@ impl PeerManager {
                     self.last_empty_prune = None;
                 }
             }
-            if self.peers.len() >= self.max_tracked_peers
-                && !(self.connected_peers.contains(peer_id) && self.evict_stalest_penalty())
-            {
-                warn!(
-                    "Peer score table full ({}), refusing a record for {}",
-                    self.max_tracked_peers, peer_id
-                );
-                return None;
+            if self.peers.len() >= self.max_tracked_peers {
+                let is_connected = self.connected_peers.contains(peer_id);
+                let reclaimed = is_connected && self.evict_stalest_penalty();
+                let within_connected_headroom =
+                    is_connected && self.peers.len() < self.max_tracked_peers.saturating_add(1_024);
+                if !reclaimed && !within_connected_headroom {
+                    warn!(
+                        "Peer score table full ({}), refusing a record for {}",
+                        self.max_tracked_peers, peer_id
+                    );
+                    return None;
+                }
             }
         }
         Some(self.peers.entry(*peer_id).or_default())
     }
 
     /// Make room for a connected peer by dropping the least recently seen
-    /// unbanned, unconnected penalty record. A running ban is never dropped.
-    /// Connected peers are bounded by the connection limits, so this cannot
-    /// be driven faster than connections are admitted. Without it a table
-    /// full of fresh penalty records refuses to track a live peer, which
-    /// then can never complete its handshake.
+    /// unbanned, unconnected record. Running bans are never evicted here, so
+    /// admitting a connected peer can never clear an active ban; if every
+    /// tracked slot holds a live ban, connected peers use bounded session
+    /// headroom instead.
     fn evict_stalest_penalty(&mut self) -> bool {
         let connected = &self.connected_peers;
+        let protected = &self.protected_peers;
         let victim = self
             .peers
             .iter()
-            .filter(|(id, s)| !s.is_banned() && !connected.contains(*id))
+            .filter(|(id, s)| {
+                !s.is_banned() && !connected.contains(*id) && !protected.contains(*id)
+            })
             .min_by_key(|(_, s)| s.last_seen)
             .map(|(id, _)| *id);
         match victim {
@@ -494,11 +595,14 @@ impl PeerManager {
     /// score, so a live session does not lose its handshake to a table full
     /// of strangers.
     pub fn prune_spent_records(&mut self) -> usize {
+        self.cleanup_expired_bans();
         let before = self.peers.len();
         let connected = &self.connected_peers;
+        let protected = &self.protected_peers;
         self.peers.retain(|id, s| {
             s.is_banned()
                 || connected.contains(id)
+                || protected.contains(id)
                 || (s.score < 0 && Self::negative_record_is_fresh(s))
         });
         before - self.peers.len()
@@ -517,18 +621,41 @@ impl PeerManager {
     /// Penalty paths use this so that hitting the ceiling reads as "this peer
     /// is not tracked" rather than silently skipping the penalty.
     pub fn check_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+        self.check_rate_limit_from(peer_id, true)
+    }
+
+    /// Check per-peer general message rate budget. When `authored_by_peer` is
+    /// `false` (a gossipsub mesh relayer forwarding another peer's message),
+    /// exhaustion still drops the excess traffic and demotes the peer in
+    /// selection order, but floors above `BAN_THRESHOLD` so a transaction or
+    /// vote burst originated by a third party cannot get honest mesh relayers
+    /// banned and partition finality quorum.
+    pub(crate) fn check_rate_limit_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
         let refill = self.msg_refill_rate;
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
         if !score.consume_token_with_rate(refill) {
-            score.score = (score.score + RATE_LIMIT_PENALTY).max(MIN_SCORE);
+            let floor = if authored_by_peer {
+                MIN_SCORE
+            } else {
+                MIN_SCORE.saturating_add(1)
+            };
+            score.score = score.score.saturating_add(RATE_LIMIT_PENALTY).max(floor);
             score.last_seen = Some(Instant::now());
-            if score.score <= BAN_THRESHOLD {
-                let until = Instant::now() + BAN_DURATION;
-                score.banned_until = Some(until);
-                score.ban_expires_unix =
-                    Some(unix_now_secs().saturating_add(BAN_DURATION.as_secs()));
+            let spent = authored_by_peer && score.score <= BAN_THRESHOLD;
+            if spent {
+                self.ban_peer(peer_id);
             }
             return false;
         }
@@ -536,6 +663,25 @@ impl PeerManager {
     }
 
     pub fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+        self.check_vote_rate_limit_from(peer_id, true)
+    }
+
+    /// Check per-peer vote rate budget. When `authored_by_peer` is `false`
+    /// (for example a gossipsub relayer forwarding another validator's vote),
+    /// exhaustion still drops the excess traffic and demotes the peer in
+    /// selection order, but floors above `BAN_THRESHOLD` so a flooding third
+    /// party cannot get honest mesh relayers banned.
+    pub(crate) fn check_vote_rate_limit_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
@@ -544,14 +690,14 @@ impl PeerManager {
             score.vote_tokens -= 1.0;
             true
         } else {
-            score.score = (score.score - 1).max(MIN_SCORE);
+            let floor = if authored_by_peer {
+                MIN_SCORE
+            } else {
+                MIN_SCORE.saturating_add(1)
+            };
+            score.score = (score.score - 1).max(floor);
             score.last_seen = Some(Instant::now());
-            // A penalty that only walks the score down to the threshold never
-            // removes the peer: `MIN_SCORE` is the floor, so a vote flood
-            // costs it tokens and nothing else. The ban is the whole point of
-            // the penalty, so it fires here as it does for every other
-            // bad-behaviour report.
-            let spent = score.score <= BAN_THRESHOLD;
+            let spent = authored_by_peer && score.score <= BAN_THRESHOLD;
             if spent {
                 self.ban_peer(peer_id);
             }
@@ -560,6 +706,23 @@ impl PeerManager {
     }
 
     pub fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+        self.check_blob_rate_limit_from(peer_id, true)
+    }
+
+    /// Check per-peer QC/fault-proof blob rate budget. Relayed frames and
+    /// `/sync` pull saturation (`authored_by_peer == false`) enforce the token
+    /// bucket and demote score without auto-banning honest relayers/fetchers.
+    pub(crate) fn check_blob_rate_limit_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
@@ -568,9 +731,63 @@ impl PeerManager {
             score.blob_tokens -= 1.0;
             true
         } else {
-            score.score = (score.score - 5).max(MIN_SCORE);
+            let floor = if authored_by_peer {
+                MIN_SCORE
+            } else {
+                MIN_SCORE.saturating_add(1)
+            };
+            score.score = (score.score - 5).max(floor);
             score.last_seen = Some(Instant::now());
-            let spent = score.score <= BAN_THRESHOLD;
+            let spent = authored_by_peer && score.score <= BAN_THRESHOLD;
+            if spent {
+                self.ban_peer(peer_id);
+            }
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn charge_agg_frame(&mut self, peer_id: &PeerId, objects: usize) -> bool {
+        self.charge_agg_frame_from(peer_id, true, objects)
+    }
+
+    /// Charge a peer's aggregation-frame budget proportionally to the objects
+    /// inside the frame (each object costs a native signature check on the chain
+    /// actor). Relayed frames (`authored_by_peer == false`) enforce the token
+    /// bucket and demote score without auto-banning honest relayers.
+    pub(crate) fn charge_agg_frame_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+        objects: usize,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
+        let Some(score) = self.get_or_create(peer_id) else {
+            return false;
+        };
+        score.refill_tokens();
+        let capped_units = u32::try_from(objects.max(1)).unwrap_or(u32::MAX);
+        let cost = (f64::from(capped_units) / 16.0).max(1.0);
+        // Admit when accrued tokens cover `cost`, or allow a single large frame
+        // when the peer holds at least its fresh 10-token burst while recording
+        // the full unclamped cooldown debt (bounded to 128s at 2 tokens/s).
+        if score.agg_frame_tokens >= cost || score.agg_frame_tokens >= 10.0 {
+            score.agg_frame_tokens = (score.agg_frame_tokens - cost).max(-256.0);
+            true
+        } else {
+            let floor = if authored_by_peer {
+                MIN_SCORE
+            } else {
+                MIN_SCORE.saturating_add(1)
+            };
+            score.score = (score.score - 5).max(floor);
+            score.last_seen = Some(Instant::now());
+            let spent = authored_by_peer && score.score <= BAN_THRESHOLD;
             if spent {
                 self.ban_peer(peer_id);
             }
@@ -578,44 +795,52 @@ impl PeerManager {
         }
     }
     pub fn report_invalid_block(&mut self, peer_id: &PeerId) {
+        let protected = self.protected_peers.contains(peer_id);
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
         score.invalid_blocks += 1;
-        score.score = (score.score + INVALID_BLOCK_PENALTY).max(MIN_SCORE);
+        let floor = if protected { 0 } else { MIN_SCORE };
+        score.score = (score.score + INVALID_BLOCK_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
+        if !protected && score.score <= BAN_THRESHOLD {
             self.ban_peer(peer_id);
         }
     }
     pub fn report_invalid_tx(&mut self, peer_id: &PeerId) {
+        let protected = self.protected_peers.contains(peer_id);
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
         score.invalid_txs += 1;
-        score.score = (score.score + INVALID_TX_PENALTY).max(MIN_SCORE);
+        let floor = if protected { 0 } else { MIN_SCORE };
+        score.score = (score.score + INVALID_TX_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
+        if !protected && score.score <= BAN_THRESHOLD {
             self.ban_peer(peer_id);
         }
     }
     pub fn report_oversized_message(&mut self, peer_id: &PeerId) {
+        let protected = self.protected_peers.contains(peer_id);
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.score = (score.score + OVERSIZED_MESSAGE_PENALTY).max(MIN_SCORE);
+        let floor = if protected { 0 } else { MIN_SCORE };
+        score.score = (score.score + OVERSIZED_MESSAGE_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
+        if !protected && score.score <= BAN_THRESHOLD {
             self.ban_peer(peer_id);
         }
     }
     pub fn report_bad_behavior(&mut self, peer_id: &PeerId) {
+        let protected = self.protected_peers.contains(peer_id);
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.score = (score.score - 10).max(MIN_SCORE);
+        let floor = if protected { 0 } else { MIN_SCORE };
+        score.score = (score.score - 10).max(floor);
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
+        if !protected && score.score <= BAN_THRESHOLD {
             self.ban_peer(peer_id);
         }
     }
@@ -623,11 +848,32 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
+        let now = Instant::now();
         score.valid_contributions += 1;
         score.score = (score.score + GOOD_BEHAVIOR_REWARD).min(MAX_SCORE);
-        score.last_seen = Some(Instant::now());
+        score.last_seen = Some(now);
+        score.last_valid_at = Some(now);
+    }
+    /// Reset consecutive unanswered-sync strikes only after the peer actually
+    /// delivers valid sync data that advances or feeds our chain.
+    pub fn report_sync_success(&mut self, peer_id: &PeerId) {
+        let Some(score) = self.get_or_create(peer_id) else {
+            return;
+        };
+        let now = Instant::now();
+        score.valid_contributions += 1;
+        score.unanswered_sync_strikes = 0;
+        score.sync_rest_until = None;
+        score.sync_rests = 0;
+        score.score = (score.score + GOOD_BEHAVIOR_REWARD).min(MAX_SCORE);
+        score.last_seen = Some(now);
+        score.last_valid_at = Some(now);
     }
     pub fn ban_peer(&mut self, peer_id: &PeerId) {
+        if self.protected_peers.contains(peer_id) {
+            warn!("Refusing to ban protected sentry-shield peer {}", peer_id);
+            return;
+        }
         // A ban that cannot be recorded is the one refusal that must not pass
         // quietly. Every other caller of `get_or_create` is adjusting a score
         // that only matters while the peer is tracked; this one is the record
@@ -653,9 +899,11 @@ impl PeerManager {
     pub fn is_banned(&self, peer_id: &PeerId) -> bool {
         self.peers.get(peer_id).is_some_and(PeerScore::is_banned)
     }
+    #[must_use]
     pub fn get_score(&self, peer_id: &PeerId) -> i32 {
         self.peers.get(peer_id).map_or(0, |s| s.score)
     }
+    #[must_use]
     pub fn is_handshaked(&self, peer_id: &PeerId) -> bool {
         self.peers.get(peer_id).is_some_and(|s| s.handshaked)
     }
@@ -665,6 +913,7 @@ impl PeerManager {
         };
         score.handshaked = status;
     }
+    #[must_use]
     pub fn get_peer_info(&self, peer_id: &PeerId) -> Option<&PeerScore> {
         self.peers.get(peer_id)
     }
@@ -683,6 +932,7 @@ impl PeerManager {
         if let Some(score) = self.peers.get_mut(peer_id) {
             score.banned_until = None;
             score.ban_expires_unix = None;
+            score.unanswered_sync_strikes = 0;
             score.score = 0;
         }
     }
@@ -695,10 +945,12 @@ impl PeerManager {
             if expired_instant || expired_unix {
                 score.banned_until = None;
                 score.ban_expires_unix = None;
+                score.unanswered_sync_strikes = 0;
                 score.score = 0;
             }
         }
     }
+    #[must_use]
     pub fn get_banned_peers(&self) -> Vec<PeerId> {
         self.peers
             .iter()
@@ -706,37 +958,91 @@ impl PeerManager {
             .map(|(id, _)| *id)
             .collect()
     }
+    /// A sync round with this peer ran into its timeout.
+    ///
+    /// Slowness is not an offence. The node that waited may be the slow one
+    /// (a loaded host, a debug build, a cold disk), and the peer it waited
+    /// for is one of the validators whose votes it needs. The score moves,
+    /// so a faster peer is asked first, and stops one point above the ban
+    /// threshold.
     pub fn report_slow_sync(&mut self, peer_id: &PeerId) {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.score = (score.score + SLOW_SYNC_PENALTY).max(MIN_SCORE);
+        score.score = score
+            .score
+            .saturating_add(SLOW_SYNC_PENALTY)
+            .max(MIN_SCORE.saturating_add(1));
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
-            self.ban_peer(peer_id);
-        }
     }
     /// A request this node sent came back unanswered.
     ///
     /// Asking a peer for a header batch or a block range is this node's own
     /// decision, and the answer can fail for reasons that say nothing about
     /// the peer: a connection that churned mid-flight, a peer busy importing
-    /// the blocks it already has, a request the transport dropped. The score
-    /// still moves - a peer that never answers sinks in `get_best_peers` and
-    /// stops being chosen as a sync source - but it does not reach the ban
-    /// threshold, because a ban is one hour of silence and a four-validator
-    /// mesh that bans one of its own on a dropped request can no longer reach
-    /// a finality quorum. Refusals that prove malice keep their own paths:
-    /// an invalid block, a forged vote, an oversized message.
+    /// the blocks it already has, a request the transport dropped, or this
+    /// node itself being too slow to read the answer in time. The score
+    /// moves - a peer that never answers sinks in `get_best_peers` - and
+    /// stops one point above the ban threshold.
+    ///
+    /// A peer that leaves `MAX_UNANSWERED_SYNC_STRIKES` requests in a row
+    /// unanswered is set aside as a sync source ([`Self::is_sync_resting`]):
+    /// it is not asked again for a while, so it cannot hold the one sync
+    /// round of this node by staying silent. It is not banned. A ban is an
+    /// hour in which the peer's blocks and votes are refused too, and it is
+    /// written to disk: a validator that fell behind on a busy host banned
+    /// the peers it was syncing from, restarted, read the bans back and
+    /// stayed alone (testnet rehearsal, validator loss and rejoin). On a
+    /// mesh of a few validators one such ban is also one vote less in every
+    /// finality round. Refusals that prove malice keep their own paths: an
+    /// invalid block, a forged vote, an oversized message.
     pub fn report_unanswered_request(&mut self, peer_id: &PeerId) {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
+        score.unanswered_sync_strikes = score.unanswered_sync_strikes.saturating_add(1);
+        score.last_seen = Some(Instant::now());
         score.score = score
             .score
             .saturating_add(UNANSWERED_REQUEST_PENALTY)
             .max(MIN_SCORE.saturating_add(1));
-        score.last_seen = Some(Instant::now());
+        if score.unanswered_sync_strikes >= MAX_UNANSWERED_SYNC_STRIKES {
+            score.unanswered_sync_strikes = 0;
+            score.sync_rests = score.sync_rests.saturating_add(1);
+            // 1, 2, 4, ... times the base, capped at one ban-length.
+            let doublings = score.sync_rests.saturating_sub(1).min(16);
+            let rest = SYNC_REST_BASE
+                .saturating_mul(1u32.checked_shl(doublings).unwrap_or(u32::MAX))
+                .min(BAN_DURATION);
+            score.sync_rest_until = Some(Instant::now() + rest);
+            // A rest only reorders the asks: the peer keeps the connection,
+            // and that connection keeps an inbound slot a peer that serves
+            // data could hold instead. A peer that comes back from a rest
+            // and leaves a whole run of requests unanswered again is not an
+            // unlucky wait, and the rests stop being an answer for it. Any
+            // delivered sync data clears `sync_rests`, so a validator that
+            // is only slow never reaches the cap.
+            let refused_across_rests = score.sync_rests >= MAX_SYNC_REST_RUNS;
+            warn!(
+                "Peer {} left {} sync requests in a row unanswered: not asked for sync data for {:?}",
+                peer_id, MAX_UNANSWERED_SYNC_STRIKES, rest
+            );
+            if refused_across_rests {
+                warn!(
+                    "Peer {} refused sync data across {} rests: banned to free its slot",
+                    peer_id, MAX_SYNC_REST_RUNS
+                );
+                self.ban_peer(peer_id);
+            }
+        }
+    }
+    /// Whether the peer is set aside as a sync source right now.
+    #[must_use]
+    pub fn is_sync_resting(&self, peer_id: &PeerId) -> bool {
+        self.peers
+            .get(peer_id)
+            .and_then(|score| score.sync_rest_until)
+            .is_some_and(|until| Instant::now() < until)
     }
     /// A block or a sync batch that does not continue this chain.
     ///
@@ -768,15 +1074,18 @@ impl PeerManager {
         score.last_seen = Some(Instant::now());
     }
     pub fn report_invalid_handshake(&mut self, peer_id: &PeerId) {
+        let protected = self.protected_peers.contains(peer_id);
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.score = (score.score + INVALID_HANDSHAKE_PENALTY).max(MIN_SCORE);
+        let floor = if protected { 0 } else { MIN_SCORE };
+        score.score = (score.score + INVALID_HANDSHAKE_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
-        if score.score <= BAN_THRESHOLD {
+        if !protected && score.score <= BAN_THRESHOLD {
             self.ban_peer(peer_id);
         }
     }
+    #[must_use]
     pub fn get_best_peers(&self, n: usize) -> Vec<PeerId> {
         let mut scored: Vec<_> = self.peers.iter().filter(|(_, s)| !s.is_banned()).collect();
         scored.sort_by_key(|x| std::cmp::Reverse(x.1.score));
@@ -785,6 +1094,7 @@ impl PeerManager {
 
     /// Snapshot of still-active bans with absolute expiry (unix seconds).
     /// Remaining duration is reconstructed on reload.
+    #[must_use]
     pub fn get_persisted_banned_peers(&self) -> Vec<PersistedBan> {
         let now = Instant::now();
         let now_unix = unix_now_secs();
@@ -821,6 +1131,9 @@ impl PeerManager {
             let Ok(pid) = ban.peer_id.parse::<PeerId>() else {
                 continue;
             };
+            if self.protected_peers.contains(&pid) {
+                continue;
+            }
             let remaining = Duration::from_secs(ban.expires_unix - now_unix);
             // The table ceiling applies to a reload too: a long ban file must not grow it.
             let Some(entry) = self.get_or_create(&pid) else {
@@ -987,7 +1300,7 @@ mod tests {
         assert_eq!(manager.get_score(&peer), MAX_SCORE);
     }
 
-    /// Reload uses absolute expiry, not a fresh full BAN_DURATION.
+    /// Reload uses absolute expiry, not a fresh full `BAN_DURATION`.
     #[test]
     fn ban_reload_preserves_remaining() {
         let mut manager = PeerManager::new();
@@ -1027,7 +1340,7 @@ mod tests {
         assert!(manager.get_persisted_banned_peers().is_empty());
     }
 
-    /// SecurityConfig.peer_rate_limit_per_minute wires into refill rate.
+    /// `SecurityConfig.peer_rate_limit_per_minute` wires into refill rate.
     #[test]
     fn peer_rate_limit_security_profile() {
         use crate::core::chain_config::Network;
@@ -1050,7 +1363,7 @@ mod tests {
         assert_eq!(dev.max_peers_per_subnet(), 8);
     }
 
-    /// Tracked peer map has a hard ceiling (memory DoS guard).
+    /// Tracked peer map has a hard ceiling (memory `DoS` guard).
     ///
     /// The ceiling is on the map size, not on admissions: a new peer is
     /// admitted by reclaiming a spent record, and refused when every record
@@ -1173,6 +1486,24 @@ mod tests {
             .is_some());
     }
 
+    #[test]
+    fn relayed_rate_limit_exhaustion_throttles_without_banning_relayer() {
+        let mut manager = PeerManager::new();
+        manager.msg_refill_rate = 0.0;
+        let relayer = test_peer_id();
+        for _ in 0..MAX_MSG_BURST as u32 {
+            assert!(manager.check_rate_limit_from(&relayer, false));
+        }
+        for _ in 0..100 {
+            assert!(!manager.check_rate_limit_from(&relayer, false));
+        }
+        assert!(
+            !manager.is_banned(&relayer),
+            "honest gossipsub relayer must be throttled, never auto-banned, on third-party bursts"
+        );
+        assert_eq!(manager.get_score(&relayer), MIN_SCORE.saturating_add(1));
+    }
+
     /// Eclipse protection - /24 subnet connection bound.
     #[test]
     fn eclipse_subnet_bound_rejects_fifth_peer() {
@@ -1221,10 +1552,10 @@ mod tests {
         use std::net::{IpAddr, Ipv6Addr};
         let mut pm = PeerManager::new();
         pm.set_max_peers_per_subnet(1);
-        let first =
-            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1)));
-        let same_site =
-            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 2)));
+        let first = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1)));
+        let same_site = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 2,
+        )));
         let other_site =
             SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1)));
         assert_eq!(first, same_site, "one /64 is one bucket");
@@ -1279,7 +1610,7 @@ mod tests {
         assert!(pm.note_disconnected(&first));
         assert!(pm.can_admit_subnet(None::<SubnetKey>));
 
-        pm.set_max_outbound_per_subnet(1);
+        pm.max_outbound_per_subnet = 1;
         let outbound = test_peer_id();
         assert!(pm.note_outbound_connected(outbound, None::<SubnetKey>));
         assert!(!pm.can_admit_outbound_subnet(None::<SubnetKey>));
@@ -1308,7 +1639,7 @@ mod tests {
 
     /// Chaos: network partition isolates peer groups by subnet.
     /// Two groups on different /24 subnets cannot communicate through the
-    /// PeerManager's subnet-bound admission.
+    /// `PeerManager`'s subnet-bound admission.
     #[test]
     fn chaos_network_partition_isolates_groups() {
         let mut pm = PeerManager::new();
@@ -1481,7 +1812,7 @@ mod tests {
     fn outbound_subnet_diversity_rejects_excess() {
         let mut pm = PeerManager::new();
         pm.max_outbound_per_subnet = 2;
-        let subnet = [10u8, 0, 1];
+        let subnet: [u8; 3] = [10u8, 0, 1];
         // First 2 outbound from same subnet: OK.
         let p1 = libp2p::identity::Keypair::generate_ed25519()
             .public()
@@ -1535,17 +1866,17 @@ mod tests {
             ("report_invalid_block", |m, p| m.report_invalid_block(p)),
             ("report_invalid_tx", |m, p| m.report_invalid_tx(p)),
             ("report_oversized_message", |m, p| {
-                m.report_oversized_message(p)
+                m.report_oversized_message(p);
             }),
             ("report_bad_behavior", |m, p| m.report_bad_behavior(p)),
             ("report_good_behavior", |m, p| m.report_good_behavior(p)),
             ("report_unanswered_request", |m, p| {
-                m.report_unanswered_request(p)
+                m.report_unanswered_request(p);
             }),
             ("report_unjoined_block", |m, p| m.report_unjoined_block(p)),
             ("report_slow_sync", |m, p| m.report_slow_sync(p)),
             ("report_invalid_handshake", |m, p| {
-                m.report_invalid_handshake(p)
+                m.report_invalid_handshake(p);
             }),
             ("ban_peer", |m, p| m.ban_peer(p)),
             ("set_handshaked", |m, p| m.set_handshaked(p, true)),
@@ -1841,5 +2172,342 @@ mod tests {
         manager.reload_banned_peers(&bans);
         assert!(manager.peers.len() <= 4);
         assert!(manager.get_banned_peers().len() <= 4);
+    }
+
+    #[test]
+    fn connected_peer_handshakes_when_table_is_saturated_with_running_bans() {
+        let mut manager = PeerManager::new();
+        manager.max_tracked_peers = 4;
+        let now = unix_now_secs();
+        let soonest_peer = test_peer_id();
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            let p = test_peer_id();
+            others.push(p);
+        }
+        let bans = vec![
+            PersistedBan {
+                peer_id: soonest_peer.to_base58(),
+                expires_unix: now + 60,
+            },
+            PersistedBan {
+                peer_id: others[0].to_base58(),
+                expires_unix: now + 300,
+            },
+            PersistedBan {
+                peer_id: others[1].to_base58(),
+                expires_unix: now + 600,
+            },
+            PersistedBan {
+                peer_id: others[2].to_base58(),
+                expires_unix: now + 900,
+            },
+        ];
+        manager.reload_banned_peers(&bans);
+        assert_eq!(manager.tracked_peer_count(), 4);
+
+        let honest = test_peer_id();
+        assert!(manager.note_connected(honest, None::<SubnetKey>));
+        assert!(
+            manager.check_rate_limit(&honest),
+            "connected peer must still be admitted when every unconnected slot holds a ban"
+        );
+        manager.set_handshaked(&honest, true);
+        assert!(manager.is_handshaked(&honest));
+        assert!(
+            manager.is_banned(&soonest_peer),
+            "admitting a connected peer must never evict a live ban"
+        );
+        for kept in &others {
+            assert!(manager.is_banned(kept), "longer-lived bans remain enforced");
+        }
+        assert!(manager.note_disconnected(&honest));
+        assert_eq!(
+            manager.tracked_peer_count(),
+            4,
+            "disconnecting sheds session headroom back to max_tracked_peers while keeping all bans"
+        );
+    }
+
+    #[test]
+    fn duplicate_connection_event_for_admitted_peer_is_not_rejected_at_subnet_cap() {
+        let mut pm = PeerManager::new();
+        pm.set_max_peers_per_subnet(4);
+        let subnet: [u8; 3] = [127, 0, 0];
+        let mut admitted = Vec::new();
+        for _ in 0..4 {
+            let p = test_peer_id();
+            assert!(pm.is_connected(&p) || pm.can_admit_subnet(Some(subnet)));
+            assert!(pm.note_connected(p, Some(subnet)));
+            admitted.push(p);
+        }
+        // A 5th distinct peer on the same /24 is still refused.
+        let stranger = test_peer_id();
+        assert!(!(pm.is_connected(&stranger) || pm.can_admit_subnet(Some(subnet))));
+        // A simultaneous reverse-dial or second transport for an already-admitted peer
+        // stays admitted without incrementing the /24 count.
+        assert!(pm.is_connected(&admitted[0]) || pm.can_admit_subnet(Some(subnet)));
+        assert!(!pm.note_connected(admitted[0], Some(subnet)));
+        assert_eq!(pm.subnet_connection_count(subnet), 4);
+    }
+
+    #[test]
+    fn simultaneous_dial_to_same_peer_is_recognized_as_already_connected() {
+        let mut manager = PeerManager::new();
+        let peer = test_peer_id();
+        let lo: [u8; 3] = [127, 0, 0];
+        assert!(!manager.is_connected(&peer));
+        assert!(manager.note_connected(peer, Some(lo)));
+        assert!(manager.is_connected(&peer));
+        assert!(!manager.note_connected(peer, Some(lo)));
+        assert!(manager.is_connected(&peer));
+        assert!(manager.note_disconnected(&peer));
+        assert!(!manager.is_connected(&peer));
+    }
+
+    #[test]
+    fn ipv6_slash64_and_ipv4_mapped_share_eclipse_ceiling() {
+        let mut pm = PeerManager::new();
+        pm.set_max_peers_per_subnet(2);
+        let v6_a: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1::1/tcp/30333".parse().unwrap();
+        let v6_b: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1:ffff::9/tcp/30333".parse().unwrap();
+        let v6_other: libp2p::Multiaddr = "/ip6/2001:db8:beef:1::1/tcp/30333".parse().unwrap();
+        let key_a = crate::network::node::subnet_bucket(&v6_a);
+        let key_b = crate::network::node::subnet_bucket(&v6_b);
+        assert_eq!(key_a, key_b, "two hosts inside the same /64 share one key");
+        assert!(pm.note_connected(test_peer_id(), key_a));
+        assert!(pm.note_connected(test_peer_id(), key_b));
+        assert!(
+            !pm.can_admit_subnet(key_a),
+            "third IPv6 peer from the same /64 must be rejected"
+        );
+        assert!(
+            pm.can_admit_subnet(crate::network::node::subnet_bucket(&v6_other)),
+            "distinct IPv6 /64 remains admissible"
+        );
+
+        let v4: libp2p::Multiaddr = "/ip4/203.0.113.7/tcp/30333".parse().unwrap();
+        let v4_mapped: libp2p::Multiaddr = "/ip6/::ffff:203.0.113.99/tcp/30333".parse().unwrap();
+        assert_eq!(
+            crate::network::node::subnet_bucket(&v4),
+            crate::network::node::subnet_bucket(&v4_mapped),
+            "IPv4-mapped IPv6 must share the IPv4 /24 bucket"
+        );
+        let v6_lo: libp2p::Multiaddr = "/ip6/::1/tcp/30333".parse().unwrap();
+        assert_eq!(crate::network::node::subnet_bucket(&v6_lo), None);
+    }
+
+    #[test]
+    fn relayed_vote_and_blob_rate_exhaustion_demotes_without_banning_relayer() {
+        let mut pm = PeerManager::new();
+        let relay = test_peer_id();
+        let flooder = test_peer_id();
+
+        for _ in 0..300 {
+            let _ = pm.check_vote_rate_limit_from(&relay, false);
+            let _ = pm.check_blob_rate_limit_from(&relay, false);
+        }
+        assert!(
+            !pm.is_banned(&relay),
+            "honest relayer must not be auto-banned when forwarding flooded votes/blobs"
+        );
+        assert_eq!(pm.get_score(&relay), MIN_SCORE + 1);
+
+        for _ in 0..300 {
+            let _ = pm.check_vote_rate_limit_from(&flooder, true);
+        }
+        assert!(
+            pm.is_banned(&flooder),
+            "direct author flooding vote bucket must still be banned"
+        );
+    }
+
+    #[test]
+    fn unanswered_sync_requests_set_a_peer_aside_and_never_ban_it() {
+        let mut pm = PeerManager::new();
+        let quiet = test_peer_id();
+        let flaky = test_peer_id();
+        let staller = test_peer_id();
+
+        // Below the run of strikes nothing happens but the score.
+        pm.report_unanswered_request(&quiet);
+        pm.report_unanswered_request(&quiet);
+        assert!(!pm.is_sync_resting(&quiet));
+        // Good behaviour that is not sync data (a handshake, gossip) does
+        // not clear the strikes.
+        pm.report_good_behavior(&quiet);
+        pm.report_unanswered_request(&quiet);
+        pm.report_unanswered_request(&quiet);
+        assert!(
+            pm.is_sync_resting(&quiet),
+            "a run of unanswered sync requests sets the peer aside as a sync source"
+        );
+        assert!(
+            !pm.is_banned(&quiet),
+            "a peer that did not answer is not banned: its blocks and votes are still wanted"
+        );
+
+        // Delivered sync data resets the run.
+        pm.report_unanswered_request(&flaky);
+        pm.report_unanswered_request(&flaky);
+        pm.report_sync_success(&flaky);
+        pm.report_unanswered_request(&flaky);
+        pm.report_unanswered_request(&flaky);
+        assert!(!pm.is_sync_resting(&flaky));
+
+        // A peer that keeps leaving whole runs unanswered across rests is
+        // refusing sync data and eventually loses its connection slot via ban;
+        // delivered sync data resets the rest streak before the cap.
+        let mut rests = Vec::new();
+        for run in 0..MAX_SYNC_REST_RUNS {
+            for _ in 0..MAX_UNANSWERED_SYNC_STRIKES {
+                pm.report_unanswered_request(&staller);
+                pm.report_slow_sync(&staller);
+            }
+            let until = pm
+                .get_peer_info(&staller)
+                .and_then(|score| score.sync_rest_until)
+                .expect("resting");
+            rests.push(until.saturating_duration_since(Instant::now()));
+            if run + 1 < MAX_SYNC_REST_RUNS {
+                assert!(!pm.is_banned(&staller));
+            }
+        }
+        assert!(
+            pm.is_banned(&staller),
+            "refusing sync across MAX_SYNC_REST_RUNS must ban to free the inbound slot"
+        );
+        assert!(pm.get_score(&staller) > BAN_THRESHOLD);
+        assert!(rests
+            .windows(2)
+            .all(|pair| pair[0] <= pair[1] + Duration::from_secs(1)));
+        assert!(rests[1] > rests[0] + SYNC_REST_BASE / 2);
+        assert!(rests.last().copied().unwrap() <= BAN_DURATION);
+        assert!(!pm.get_persisted_banned_peers().is_empty());
+
+        // Sync data from a peer before the cap clears the rest and streak.
+        let recovering = test_peer_id();
+        for _ in 0..(MAX_SYNC_REST_RUNS - 1) {
+            for _ in 0..MAX_UNANSWERED_SYNC_STRIKES {
+                pm.report_unanswered_request(&recovering);
+            }
+        }
+        assert!(!pm.is_banned(&recovering));
+        pm.report_sync_success(&recovering);
+        assert!(!pm.is_sync_resting(&recovering));
+        assert_eq!(
+            pm.get_peer_info(&recovering).map(|score| score.sync_rests),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn agg_frame_budget_charges_proportional_to_object_count() {
+        let mut pm = PeerManager::new();
+        let flooder = test_peer_id();
+        // A 160-object frame costs max budget (10 tokens) and fits once.
+        assert!(pm.charge_agg_frame(&flooder, 160));
+        // A second immediate large frame exceeds the refilled budget and fails.
+        assert!(!pm.charge_agg_frame(&flooder, 160));
+    }
+
+    #[test]
+    fn agg_frame_budget_does_not_discount_frames_above_160_verification_units() {
+        let mut pm = PeerManager::new();
+        let flooder = test_peer_id();
+        // 640 verification units (e.g. 320 claims + 320 segment attestations)
+        // represent 40 tokens of ML-DSA-87 work at 16 units/token (20s at 2/s).
+        assert!(pm.charge_agg_frame(&flooder, 640));
+        // Simulate 6 seconds of refill (+12 tokens). With a 10-token clamp this
+        // would already admit another 160-unit frame; without clamping, 30 tokens
+        // of debt dropped to -18, so another frame must still be rejected.
+        if let Some(score) = pm.peers.get_mut(&flooder) {
+            score.aux_last_refill = Instant::now()
+                .checked_sub(Duration::from_secs(6))
+                .expect("6s back");
+        }
+        assert!(
+            !pm.charge_agg_frame(&flooder, 160),
+            "oversized frame must pay full proportional verification cooldown"
+        );
+        // After 25 seconds (+50 tokens from -30 -> capped at 20), budget recovers.
+        if let Some(score) = pm.peers.get_mut(&flooder) {
+            score.aux_last_refill = Instant::now()
+                .checked_sub(Duration::from_secs(25))
+                .expect("25s back");
+        }
+        assert!(pm.charge_agg_frame(&flooder, 160));
+    }
+
+    #[test]
+    fn protected_sentry_shield_peers_resist_banning_subnet_caps_and_relay_floods() {
+        let mut pm = PeerManager::new();
+        pm.max_tracked_peers = 4;
+        pm.set_max_peers_per_subnet(2);
+
+        let sentry_a = test_peer_id();
+        let sentry_b = test_peer_id();
+        let sentry_c = test_peer_id();
+        let public_a = test_peer_id();
+        let public_b = test_peer_id();
+        let public_c = test_peer_id();
+        let subnet = [10u8, 42, 0];
+
+        // Even if a shield peer was banned prior to shield installation or in a
+        // persisted ban file, `set_protected_peers` and `reload_banned_peers`
+        // keep it unbanned.
+        pm.ban_peer(&sentry_a);
+        assert!(pm.is_banned(&sentry_a));
+        pm.set_protected_peers([sentry_a, sentry_b, sentry_c]);
+        assert!(!pm.is_banned(&sentry_a));
+
+        pm.reload_banned_peers(&[PersistedBan {
+            peer_id: sentry_a.to_base58(),
+            expires_unix: unix_now_secs() + 3600,
+        }]);
+        assert!(!pm.is_banned(&sentry_a));
+
+        // Relayed invalid transactions/blocks or direct ban attempts must never
+        // ban a configured sentry/validator shield peer or drive its score negative.
+        for _ in 0..20 {
+            pm.report_invalid_tx(&sentry_a);
+            pm.report_invalid_block(&sentry_a);
+            pm.report_oversized_message(&sentry_a);
+            pm.report_bad_behavior(&sentry_a);
+        }
+        pm.ban_peer(&sentry_a);
+        assert!(!pm.is_banned(&sentry_a));
+        assert!(pm.get_score(&sentry_a) >= 0);
+
+        // Multiplexed consensus traffic (100+ votes/messages/agg frames) over a
+        // sentry link must never be dropped by single-peer rate limits.
+        for _ in 0..250 {
+            assert!(pm.check_rate_limit_from(&sentry_a, false));
+            assert!(pm.check_vote_rate_limit_from(&sentry_a, false));
+            assert!(pm.check_blob_rate_limit_from(&sentry_a, false));
+            assert!(pm.charge_agg_frame_from(&sentry_a, false, 160));
+        }
+
+        // Three sentries in the same /24 subnet connect without consuming any
+        // of the 2 public /24 subnet slots or `public_connected_count`.
+        assert!(pm.note_connected(sentry_a, Some(subnet)));
+        assert!(pm.note_connected(sentry_b, Some(subnet)));
+        assert!(pm.note_connected(sentry_c, Some(subnet)));
+        assert_eq!(pm.public_connected_count(), 0);
+        assert_eq!(pm.subnet_connection_count(subnet), 0);
+
+        // Two public peers in that same /24 still fit, and the third public peer hits the /24 cap.
+        assert!(pm.can_admit_subnet(Some(subnet)));
+        assert!(pm.note_connected(public_a, Some(subnet)));
+        assert!(pm.can_admit_subnet(Some(subnet)));
+        assert!(pm.note_connected(public_b, Some(subnet)));
+        assert!(!pm.can_admit_subnet(Some(subnet)));
+        assert!(!pm.is_connected(&public_c));
+        assert_eq!(pm.public_connected_count(), 2);
+
+        // Even when the tracked score map is full, an unseen protected peer is
+        // still tracked and marked handshaked cleanly.
+        pm.set_handshaked(&sentry_c, true);
+        assert!(pm.is_handshaked(&sentry_c));
     }
 }

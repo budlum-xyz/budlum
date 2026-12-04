@@ -1,4 +1,4 @@
-//! WIRING: unwired - verify_ml_dsa_single is reached only from the PQ vector tests in this tree; the production path verifies through the batched backend dispatch.
+//! WIRING: unwired - `verify_ml_dsa_single` is reached only from the PQ vector tests in this tree; the production path verifies through the batched backend dispatch.
 //! Post-quantum verification facade.
 //!
 //! One entry point, [`verify`], for every ML-DSA and SLH-DSA signature the node
@@ -11,7 +11,7 @@
 //! # ML-DSA is verified twice
 //!
 //! Consensus verification of an ML-DSA signature needs the acceptance of two
-//! independent implementations: RustCrypto `ml-dsa` and `libcrux-ml-dsa` (the
+//! independent implementations: `RustCrypto` `ml-dsa` and `libcrux-ml-dsa` (the
 //! portable backend only; the SIMD features are off, so the AVX2 advisories
 //! RUSTSEC-2026-0125 and RUSTSEC-2026-0126 have no code path here). Both
 //! libraries shipped a bug in 2026 that accepted an invalid signature
@@ -24,7 +24,7 @@
 //!
 //! # SLH-DSA has one library
 //!
-//! RustCrypto `slh-dsa` is the only implementation. The NIST ACVP vectors in
+//! `RustCrypto` `slh-dsa` is the only implementation. The NIST ACVP vectors in
 //! `tests/vectors/pq` are therefore mandatory (`pq_vectors_*` tests).
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
@@ -364,7 +364,7 @@ pub fn verify_ml_dsa_single(
 /// One of the two ML-DSA implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlDsaBackend {
-    /// RustCrypto `ml-dsa`.
+    /// `RustCrypto` `ml-dsa`.
     RustCrypto,
     /// `libcrux-ml-dsa`, portable backend.
     Libcrux,
@@ -753,7 +753,10 @@ mod tests {
     #[test]
     fn an_unregistered_context_or_scheme_is_refused_before_the_keys() {
         let scheme = SchemeId::ML_DSA_65;
-        assert_eq!(verify(scheme, &[], &[], b"", &[]), Err(PqError::EmptyContext));
+        assert_eq!(
+            verify(scheme, &[], &[], b"", &[]),
+            Err(PqError::EmptyContext)
+        );
         let too_long = vec![b'C'; MAX_CONTEXT_LEN + 1];
         assert!(matches!(
             verify(scheme, &[], &[], &too_long, &[]),
@@ -953,8 +956,8 @@ mod tests {
     #[test]
     fn pq_verify_requires_registered_context_and_explicit_scheme() {
         let pk65 = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed(11)).unwrap();
-        let sig65 = ml_dsa_sign(SchemeId::ML_DSA_65, &seed(11), MSG, ctx::TX_V7, &[0u8; 32])
-            .unwrap();
+        let sig65 =
+            ml_dsa_sign(SchemeId::ML_DSA_65, &seed(11), MSG, ctx::TX_V7, &[0u8; 32]).unwrap();
         assert_eq!(
             verify(SchemeId::ML_DSA_65, &pk65, MSG, b"", &sig65),
             Err(PqError::EmptyContext)

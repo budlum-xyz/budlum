@@ -1,4 +1,4 @@
-//! A2: the RFC 6330 (RaptorQ) fountain code.
+//! A2: the RFC 6330 (`RaptorQ`) fountain code.
 //!
 //! Each segment is one RFC 6330 source block, coded on its own with source
 //! block number 0, one sub-block and alignment 1. The code is systematic: the
@@ -28,6 +28,7 @@
 //! 24-bit ESI with no degree counter, so independence does not saturate, and
 //! every length and offset is `u64`, so the only object ceiling is the genesis
 //! parameter `Bud3Limits::max_content_bytes`.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::limits::Profile;
 use super::meter::{Meter, MeterError};
@@ -45,7 +46,7 @@ pub const MAX_ESI: u32 = (1 << 24) - 1;
 pub const MAX_EXTRA_SYMBOLS: u32 = 1024;
 
 /// One coded symbol of one segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     /// Segment index in the object.
     pub segment: u64,
@@ -330,15 +331,19 @@ impl SegmentDecoder {
     }
 }
 
-/// The object ceiling check the streamer runs before it reads one byte: the
-/// ceiling is the genesis parameter, not a constant in this module, so a
+/// The object ceiling check the streamer runs before it reads one byte.
+///
+/// The ceiling is the genesis parameter, not a constant in this module, so a
 /// governance change moves the streamer with it (section 6.21.1).
 ///
 /// # Errors
 ///
 /// [`FountainError::ContentTooLarge`] when `object_len` is above
 /// `max_content_bytes`.
-pub fn check_object_ceiling(object_len: u64, max_content_bytes: u64) -> Result<(), FountainError> {
+pub const fn check_object_ceiling(
+    object_len: u64,
+    max_content_bytes: u64,
+) -> Result<(), FountainError> {
     if object_len > max_content_bytes {
         return Err(FountainError::ContentTooLarge {
             len: object_len,
@@ -348,9 +353,10 @@ pub fn check_object_ceiling(object_len: u64, max_content_bytes: u64) -> Result<(
     Ok(())
 }
 
-/// Stream an object through A2: read it segment by segment from `reader`,
-/// hand every source symbol and `repair_per_segment` repair symbols to
-/// `sink`, and return the object commitment. One segment buffer and one
+/// Stream an object through A2 into `sink` and return the object commitment.
+///
+/// Reads segment by segment from `reader` and hands every source symbol plus
+/// `repair_per_segment` repair symbols to `sink`. One segment buffer and one
 /// encoder are alive at a time, so memory is bounded by two segments whatever
 /// the object length.
 ///
@@ -428,14 +434,61 @@ mod tests {
     /// How many times the acceptance sweep repeats each loss case. The
     /// directive asks for 10 000 independent trials over `k` in `{100, 1000,
     /// 4096}`; that is the nightly figure and it is reached by setting
-    /// `BUDLUM_BUD3_ACCEPTANCE_TRIALS`. The default keeps an ordinary debug
-    /// `cargo test --lib` in the same shape at a fraction of the cost, which is
-    /// the split `pq_vectors_differential_random_inputs` already uses.
+    /// `BUDLUM_BUD3_ACCEPTANCE_TRIALS`. The everyday `cargo test --lib` keeps
+    /// the sweep's shape (both loss models, every `k`) at one trial per case:
+    /// measured at eight trials a single acceptance test ran 73 of the suite's
+    /// 84 minutes on a two-core host, so the default is a smoke cost, not a
+    /// statistical bar. The nightly `bud3_fountain_acceptance_suite` and an
+    /// explicit `BUDLUM_BUD3_ACCEPTANCE_TRIALS=10000` keep the directive's
+    /// 99.99 % figure.
+    const DEFAULT_ACCEPTANCE_TRIALS: usize = 1;
+
+    /// Pure so the default and the fail-closed parse are testable without
+    /// touching the process environment (env edits race the parallel suite).
+    fn trials_from(raw: Option<&str>) -> usize {
+        raw.and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_ACCEPTANCE_TRIALS)
+    }
+
     fn acceptance_trials() -> usize {
-        std::env::var("BUDLUM_BUD3_ACCEPTANCE_TRIALS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
+        trials_from(
+            std::env::var("BUDLUM_BUD3_ACCEPTANCE_TRIALS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// The everyday suite must not inherit a multi-hour sweep: the default
+    /// stays a smoke cost (one trial per loss case) or the suite's wall clock
+    /// belongs to this single test.
+    #[test]
+    fn acceptance_default_trials_stay_cheap() {
+        assert_eq!(
+            trials_from(None),
+            DEFAULT_ACCEPTANCE_TRIALS,
+            "the lib-suite default is the cost ceiling for this sweep"
+        );
+        assert!(
+            trials_from(None) <= 2,
+            "default trials rose to {}: the everyday suite pays for it on every run",
+            trials_from(None)
+        );
+    }
+
+    /// The directive's stronger figures stay reachable through the env, and a
+    /// malformed value falls closed to the cheap default instead of a panic
+    /// or an accidental mega-sweep.
+    #[test]
+    fn acceptance_trials_env_overrides_and_fails_closed() {
+        assert_eq!(trials_from(Some("1")), 1);
+        assert_eq!(trials_from(Some("8")), 8);
+        assert_eq!(trials_from(Some("10000")), 10_000);
+        assert_eq!(
+            trials_from(Some("not-a-number")),
+            DEFAULT_ACCEPTANCE_TRIALS,
+            "a malformed override must fall closed to the default"
+        );
+        assert_eq!(trials_from(Some("-3")), DEFAULT_ACCEPTANCE_TRIALS);
     }
 
     /// A deterministic index generator: the same trial always drops the same
@@ -564,10 +617,8 @@ mod tests {
                 assert_eq!(n as u32, k + 2);
                 for trial in 0..trials {
                     let mode = if burst_loss { 1u64 } else { 0u64 };
-                    let mut state = 0xB0D3_0000_0001u64
-                        ^ u64::from(k)
-                        ^ ((trial as u64) << 32)
-                        ^ (mode << 63);
+                    let mut state =
+                        0xB0D3_0000_0001u64 ^ u64::from(k) ^ ((trial as u64) << 32) ^ (mode << 63);
                     let lost = usize::try_from(next(&mut state) % n as u64).unwrap();
                     let burst = usize::try_from(next(&mut state) % n as u64).unwrap();
                     let mut dec = SegmentDecoder::new(0, data.len() as u64, &p).unwrap();
@@ -596,7 +647,11 @@ mod tests {
             "both loss models ran every k in the sweep"
         );
         // The directive's bar: at least 99.99 % recovery. Stated as a ratio so
-        // the nightly figure and the default both read the same rule.
+        // the nightly figure and the default both read the same rule. At the
+        // debug default the denominator is `trials * 6`, far below 10 000, so
+        // here the rule degenerates into "no failure at all"; the sweep that
+        // actually resolves 99.99 % is `bud3_fountain_acceptance_suite`, which
+        // carries the same inequality at 10 000+ trials per k.
         assert!(
             failures * 10_000 <= decoded,
             "T6 wants at least 99.99 % recovery; {failures} of {decoded} trials failed"
@@ -686,19 +741,26 @@ mod tests {
         assert_eq!(repair.len(), 2048);
         let mut seen = std::collections::BTreeSet::new();
         for s in &repair {
-            assert!(seen.insert(s.esi), "repair ESI {} was produced twice", s.esi);
+            assert!(
+                seen.insert(s.esi),
+                "repair ESI {} was produced twice",
+                s.esi
+            );
         }
-        let far = enc.repair_symbols(20_000, 4).unwrap();
+        let far = enc.repair_symbols(65_000, 4).unwrap();
         assert!(far.iter().all(|s| s.esi > 255));
         assert!(far.iter().all(|s| s.esi > u32::from(u16::MAX)));
         // Independence, measured rather than asserted: the 4096 source symbols
         // and one repair symbol from the far end of the ESI space still build
         // the segment, so the far symbol carried new information and not a
         // repeat of a source symbol.
-        let far_one = enc.repair_symbols(20_000, 1).unwrap().remove(0);
+        let far_one = enc.repair_symbols(65_000, 1).unwrap().remove(0);
         let mut symbols = enc.source_symbols();
         let same_as_source = symbols.iter().any(|s| s.data == far_one.data);
-        assert!(!same_as_source, "a far repair symbol repeated a source symbol");
+        assert!(
+            !same_as_source,
+            "a far repair symbol repeated a source symbol"
+        );
         symbols.push(far_one);
         let mut dec = SegmentDecoder::new(0, data.len() as u64, &p).unwrap();
         let mut meter = Meter::new(1 << 30, 1 << 20);
@@ -878,7 +940,7 @@ mod tests {
 
     #[test]
     #[ignore = "nightly T6: 10_000-trial RaptorQ acceptance across k in {100, 1000, 4096} under independent and burst loss"]
-    fn bud3_fountain_acceptance() {
+    fn bud3_fountain_acceptance_suite() {
         for &k_target in &[100u32, 1000, 4096] {
             let prof = Profile {
                 id: 0,
@@ -894,7 +956,18 @@ mod tests {
             let mut pool = enc.source_symbols();
             pool.extend(enc.repair_symbols(0, repair_budget).unwrap());
 
-            let trials = 3_400u32;
+            let trials = 10_200u32;
+            // A 99.99 % bar is only a *measurement* when the denominator can
+            // absorb one failure. Below 10 000 trials the inequality below is
+            // a strict zero-failure rule wearing a ratio's clothes, so the run
+            // would print a figure it never resolved. At 10 200 trials one
+            // failure still clears the bar and two do not, which is what makes
+            // the ratio a measurement rather than a restatement of "no
+            // failure".
+            assert!(
+                trials >= 10_000,
+                "the 99.99 % bar needs at least 10 000 trials per k; this sweep runs {trials}"
+            );
             let mut successes = 0u32;
             for trial in 0..trials {
                 let mut dec = SegmentDecoder::new(0, data.len() as u64, &prof).unwrap();

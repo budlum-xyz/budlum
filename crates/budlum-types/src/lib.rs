@@ -35,7 +35,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
 pub mod class;
+pub mod handoff;
 pub mod presence;
 
 pub use class::{
@@ -58,8 +60,8 @@ use std::str::FromStr;
 /// closes  by making `"0"` and `"0x0"` errors and adding a `0X` prefix.
 /// That change is still correct and still needed; it now lands **here**, on
 /// `from_hex` below, rather than in `src/core/address.rs`, which is a re-export
-/// as of this commit. The behaviour was moved verbatim so that this PR decides
-/// nothing about the finding either way.
+/// as of this commit. The behaviour was moved verbatim so that address
+/// parsing remains identical.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(pub [u8; 32]);
 
@@ -204,9 +206,9 @@ mod tests {
     #[test]
     fn ordering_is_by_bytes() {
         let mut low = [0u8; 32];
-        low[0] = 0x01;
+        low[31] = 0x01;
         let mut high = [0u8; 32];
-        high[31] = 0x01;
+        high[0] = 0x01;
         assert!(Address::from(low) < Address::from(high));
         assert_eq!(Address::from(low), Address::from(low));
     }

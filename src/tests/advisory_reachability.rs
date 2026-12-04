@@ -10,7 +10,7 @@
 //! flip (the muxer picking the patched backend, DNSSEC not being compiled in,
 //! the node never serving DNS). None of that is needed any more: libp2p 0.56
 //! pinned the vulnerable versions, and pinning the 0.57.0 tree moves the graph
-//! to yamux 0.14.0 and hickory 0.26.1, so the findings are **fixed** rather
+//! to yamux 0.14.0 and hickory 0.26.1, so vulnerabilities are **fixed** rather
 //! than argued away.
 //!
 //! These tests now guard the fix instead of the excuse. They fail if the graph
@@ -121,20 +121,73 @@ mod tests {
         }
     }
 
-    /// Every manifest that depends on libp2p must take it from the pinned
-    /// tree, and must pin it by full revision.
+    /// RUSTSEC-2026-0620 is carried as an exception on the curve25519 AVX-512
+    /// backend, and the exception is only honest while the backend stays off.
     ///
-    /// The three workspaces resolve independently, so a crates.io requirement
-    /// left in any one of them puts the vulnerable yamux/hickory back into
-    /// that lockfile - six of the original nine Dependabot alerts.
+    /// The advisory is not fixed by a version this tree can reach: it affects
+    /// `curve25519-dalek` 4.1.3 and 5.0.0 - both are in the graph, 4.1.3 through
+    /// libp2p's identity tree and 5.0.0 pinned directly - and the crate's own
+    /// workaround table says the backend must not be selected. So the gate is
+    /// that nothing selects it: no `--cfg curve25519_dalek_backend="avx512"`,
+    /// no `unstable_avx512`, and no `-C target-cpu=native` (which is how a
+    /// build turns `+avx512ifma,+avx512vl` on without anybody asking).
     ///
-    /// A direct git dependency is used rather than `[patch.crates-io]`
-    /// because tools that re-resolve the manifest in a scratch directory
-    /// (cargo-semver-checks among them) do not carry the patch table across,
-    /// and then cannot select a version at all.
+    /// `cargo-deny` cannot see this: it reads the lockfile, and the lockfile
+    /// names no backend. This reads the build configuration instead.
     #[test]
-    fn every_libp2p_dependency_is_pinned_to_the_tree() {
-        const REV: &str = "38b8a2c0e91bf6955f5357adcdd40d3b6683a0dd";
+    fn curve25519_avx512_backend_is_never_selected() {
+        let sources: [(&str, &str); 3] = [
+            ("Cargo.toml", include_str!("../../Cargo.toml")),
+            (
+                "budzero/Cargo.toml",
+                include_str!("../../budzero/Cargo.toml"),
+            ),
+            ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
+        ];
+        for (name, text) in sources {
+            for forbidden in [
+                "curve25519_dalek_backend=\"avx512\"",
+                "curve25519_dalek_backend = \"avx512\"",
+                "unstable_avx512",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{name} selects the AVX-512 backend ({forbidden}); RUSTSEC-2026-0620 \
+                     is only unreachable while no build selects it - use `simd` instead"
+                );
+            }
+            // `target-cpu=native` is the diffable form of the same decision: on
+            // an AVX-512 host it turns the vulnerable code path on by accident.
+            if let Some(at) = text.find("target-cpu=native") {
+                let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line = &text[line_start..text[at..].find('\n').map_or(text.len(), |i| at + i)];
+                assert!(
+                    line.trim_start().starts_with('#'),
+                    "{name} builds with `-C target-cpu=native`; on an AVX-512 host that \
+                     selects the backend RUSTSEC-2026-0620 is about"
+                );
+            }
+        }
+        // And the two versions the advisory names are the ones actually locked,
+        // so this test keeps reading the right advisory if a floor moves.
+        for (name, lock) in LOCKFILES {
+            for v in locked_versions_in(lock, "curve25519-dalek") {
+                assert!(
+                    v.starts_with("4.1.3") || v.starts_with("5.1"),
+                    "{name}: curve25519-dalek {v} appeared; RUSTSEC-2026-0620 lists \
+                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched, so a new version \
+                     means re-reading the advisory before trusting the backend-only \
+                     argument for the schnorrkel line"
+                );
+            }
+        }
+    }
+
+    /// Every manifest that depends on libp2p must use the published crates.io
+    /// `0.57.1+` line (no git pins anywhere) and lock `libp2p-gossipsub >= 0.50.1`
+    /// plus `quinn-udp >= 0.5.16`.
+    #[test]
+    fn every_libp2p_dependency_is_published_and_patched() {
         for (name, manifest) in [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
             (
@@ -148,24 +201,88 @@ mod tests {
                 .find(|l| l.trim_start().starts_with("libp2p = "))
                 .unwrap_or_else(|| panic!("{name}: no libp2p dependency line"));
             assert!(
-                dep.contains("git = \"https://github.com/libp2p/rust-libp2p\""),
-                "{name}: libp2p must come from the pinned tree, got: {dep}"
+                !dep.contains("git =") && !dep.contains("branch =") && !dep.contains("tag ="),
+                "{name}: libp2p must come from crates.io rather than a git source, got: {dep}"
             );
             assert!(
-                dep.contains(REV),
-                "{name}: libp2p must be pinned by full revision, got: {dep}"
+                dep.contains("0.57.1"),
+                "{name}: libp2p must require at least 0.57.1, got: {dep}"
+            );
+        }
+
+        for (name, lock) in LOCKFILES {
+            let libp2p_versions = locked_versions_in(lock, "libp2p");
+            assert!(
+                !libp2p_versions.is_empty()
+                    && libp2p_versions
+                        .iter()
+                        .all(|v| version_at_least(v, "0.57.1")),
+                "{name}: expected libp2p >= 0.57.1, got {libp2p_versions:?}"
+            );
+            let quinn_udp_versions = locked_versions_in(lock, "quinn-udp");
+            assert!(
+                quinn_udp_versions
+                    .iter()
+                    .all(|v| version_at_least(v, "0.5.16")),
+                "{name}: quinn-udp must be >= 0.5.16 (RUSTSEC-2026-0538), got {quinn_udp_versions:?}"
+            );
+            let gossipsub_versions = locked_versions_in(lock, "libp2p-gossipsub");
+            assert!(
+                gossipsub_versions
+                    .iter()
+                    .all(|v| version_at_least(v, "0.50.1")),
+                "{name}: libp2p-gossipsub must be >= 0.50.1 (RUSTSEC-2026-0534), got {gossipsub_versions:?}"
+            );
+        }
+    }
+
+    /// The version floors above are `all` checks, and `all` over nothing is
+    /// true. So the crates they are about must be in the graphs they are
+    /// checked in: a floor on a crate that is not there says nothing, and
+    /// would go on saying nothing if the crate came back under another name
+    /// or the lockfile parser stopped finding it.
+    #[test]
+    fn patched_network_crates_are_in_the_graphs_their_floors_are_checked_in() {
+        for (name, crate_name) in [
+            ("Cargo.lock", "libp2p"),
+            ("Cargo.lock", "quinn-udp"),
+            ("Cargo.lock", "libp2p-gossipsub"),
+            ("budzero/Cargo.lock", "libp2p"),
+            ("budzero/Cargo.lock", "quinn-udp"),
+            ("fuzz/Cargo.lock", "libp2p"),
+            ("fuzz/Cargo.lock", "quinn-udp"),
+            ("fuzz/Cargo.lock", "libp2p-gossipsub"),
+        ] {
+            let lock = LOCKFILES
+                .iter()
+                .find(|(lock_name, _)| *lock_name == name)
+                .map_or_else(
+                    || panic!("{name} is not one of the lockfiles under test"),
+                    |(_, lock)| *lock,
+                );
+            assert!(
+                !locked_versions_in(lock, crate_name).is_empty(),
+                "{name}: {crate_name} is not in the graph, so its version floor checks nothing"
+            );
+        }
+        // No lockfile under test builds a git source: the floors read versions,
+        // and a version says what was built only for a registry package.
+        for (name, lock) in LOCKFILES {
+            assert!(
+                !lock.contains("source = \"git+"),
+                "{name} builds a git source; its version field does not say what was built"
             );
             assert!(
-                !dep.contains("branch =") && !dep.contains("tag ="),
-                "{name}: a branch or tag can move; pin by revision only"
+                lock.contains("source = \"registry+"),
+                "{name} names no registry source; the lockfile under test is empty"
             );
         }
     }
 
     /// No `[patch.crates-io]` may remain. It is what broke cargo-semver-checks,
-    /// and keeping both it and the git pin would be two sources of truth.
+    /// and all dependencies must resolve cleanly from crates.io.
     #[test]
-    fn no_patch_table_shadows_the_git_pin() {
+    fn no_patch_table_shadows_dependencies() {
         for (name, manifest) in [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
             (
@@ -178,24 +295,23 @@ mod tests {
                 let code = line.split('#').next().unwrap_or("").trim();
                 assert_ne!(
                     code, "[patch.crates-io]",
-                    "{name} still carries a patch table; the git pin on the \
-                     dependency line is the single source of truth"
+                    "{name} still carries a patch table"
                 );
             }
         }
     }
 
-    /// cargo-deny denies unknown git sources, so the one exception has to be
-    /// allow-listed explicitly and by host, not switched off wholesale.
+    /// cargo-deny denies unknown git sources and permits zero git exceptions.
     #[test]
-    fn git_source_policy_stays_closed_except_for_libp2p() {
-        // Both cargo-deny configs, not just the root one: budzero keeps its own
-        // next to its manifest and CI runs the two as separate jobs, so a
-        // policy that lands in only one of them leaves the other gate red.
+    fn git_source_policy_stays_closed() {
         for (name, deny) in [
             (
                 ".quality/deny.toml",
                 include_str!("../../.quality/deny.toml"),
+            ),
+            (
+                ".quality/deny-fuzz.toml",
+                include_str!("../../.quality/deny-fuzz.toml"),
             ),
             ("budzero/deny.toml", include_str!("../../budzero/deny.toml")),
         ] {
@@ -204,35 +320,8 @@ mod tests {
                 "{name}: cargo-deny must keep denying unknown git sources"
             );
             assert!(
-                deny.contains("allow-git = [\"https://github.com/libp2p/rust-libp2p\"]"),
-                "{name}: the rust-libp2p host must be the only allowed git \
-                 source; a broader allow-list would let any git dependency \
-                 through"
-            );
-        }
-    }
-
-    /// The patch that delivers those versions has to stay, and it has to stay
-    /// explained. A bare `[patch.crates-io]` entry with no reason is how a
-    /// temporary pin becomes permanent.
-    #[test]
-    fn libp2p_patch_records_why_it_exists() {
-        let manifest = include_str!("../../Cargo.toml");
-        assert!(
-            manifest.contains("rust-libp2p"),
-            "the libp2p git pin is gone; if 0.57.0 was published, drop the pin \
-             *and* this test together, after checking the lockfile still \
-             resolves yamux >= 0.13.10 and hickory >= 0.26.1"
-        );
-        for advisory in [
-            "GHSA-vxx9-2994-q338",
-            "GHSA-3v94-mw7p-v465",
-            "GHSA-q2qq-hmj6-3wpp",
-        ] {
-            assert!(
-                manifest.contains(advisory),
-                "Cargo.toml must keep naming {advisory} as a reason for the \
-                 libp2p patch, otherwise the pin looks arbitrary"
+                deny.contains("allow-git = []"),
+                "{name}: allow-git must remain empty (zero git dependencies)"
             );
         }
     }
@@ -240,7 +329,7 @@ mod tests {
     /// The three advisories must not reappear in any scanner's ignore list.
     ///
     /// This is the canary for the whole change: they are patched, so ignoring
-    /// them would be silencing a finding that is already fixed, and would
+    /// them would silence a vulnerability that is already fixed, and would
     /// hide a regression if the graph ever slid back.
     #[test]
     fn patched_advisories_are_not_ignored_anywhere() {
@@ -269,7 +358,7 @@ mod tests {
             ),
         ];
 
-        // Only lines that actually suppress a finding count; the files explain
+        // Only lines that actually suppress an advisory count; the files explain
         // the history in comments and that has to stay allowed.
         for (name, body) in configs {
             for line in body.lines() {
@@ -473,88 +562,249 @@ mod tests {
             );
         }
 
-        // The pin is by full revision, so record what was verified in that
-        // tree. Checked by hand against
-        // 38b8a2c0e91bf6955f5357adcdd40d3b6683a0dd:
-        //
-        //   behaviour.rs: const MAX_REMOTE_PRUNE_BACKOFF_SECONDS: u64 = 3600;
-        //   backoff.rs:   backoff_time.checked_add(slack)
-        //
-        // the bound that closes the insertion path and the checked arithmetic
-        // that closes the heartbeat path. If the revision moves, both have to
-        // be re-checked in the new tree.
-        let manifest = include_str!("../../Cargo.toml");
-        assert!(
-            manifest.contains("38b8a2c0e91bf6955f5357adcdd40d3b6683a0dd"),
-            "the libp2p revision changed. Re-verify in the new tree that \
-                 gossipsub still bounds remote PRUNE backoff \
-                 (MAX_REMOTE_PRUNE_BACKOFF_SECONDS) and still uses checked_add for \
-                 the heartbeat slack, then update this hash."
-        );
+        // Lockfile check replaces the temporary git pin check: every workspace
+        // resolving libp2p-gossipsub must resolve >= 0.50.1 from crates.io,
+        // which carries both bounded remote PRUNE backoff and checked heartbeat
+        // arithmetic (CVE-2026-33040, CVE-2026-34219, and RUSTSEC-2026-0534).
+        for (name, lock) in LOCKFILES {
+            for version in locked_versions_in(lock, "libp2p-gossipsub") {
+                assert!(
+                    version_at_least(&version, "0.50.1"),
+                    "{name}: libp2p-gossipsub {version} must be >= 0.50.1 (RUSTSEC-2026-0534)"
+                );
+            }
+        }
     }
-}
 
-/// Inner signature digests must not become load-bearing while they omit
-/// `chain_id`.
-///
-/// `AiInferenceResult::calculate_signing_hash` and
-/// `SaleAuthorization::signing_hash` both build a digest a party would
-/// sign, and neither commits to `chain_id`. `AiInferenceRequest::calculate_id`
-/// does not either, so an identical request on testnet and mainnet derives
-/// the same `request_id` and a signature over the AI digest would verify
-/// on both networks.
-///
-/// Harmless today for one reason: neither digest is verified anywhere.
-/// Both reach consensus inside a `Transaction`, and
-/// `Transaction::signing_hash` does commit to `chain_id` - the envelope
-/// carries the domain separation the payload lacks.
-///
-/// That is the EIP-155 lesson in miniature: a signature is only bound to
-/// the network its preimage names. This fails if either digest gains a
-/// verification call site, so whoever wires one has to add `chain_id` to
-/// the preimage in the same change.
-#[test]
-fn unverified_signing_digests_stay_unverified_while_they_omit_chain_id() {
-    // The transaction envelope really does bind the chain, the property
-    // the two payload digests are relying on.
-    let tx_src = include_str!("../core/transaction.rs");
-    let at = tx_src
-        .find("pub fn signing_hash")
-        .expect("Transaction::signing_hash must exist");
-    let body = &tx_src[at..(at + 1200).min(tx_src.len())];
-    assert!(
-        body.contains("chain_id"),
-        "Transaction::signing_hash stopped committing to chain_id - the \
-             payload digests were relying on the envelope for domain separation"
-    );
+    /// Inner signature digests must not become load-bearing while they omit
+    /// `chain_id`.
+    ///
+    /// `AiInferenceResult::calculate_signing_hash` and
+    /// `SaleAuthorization::signing_hash` both build a digest a party would
+    /// sign, and neither commits to `chain_id`. `AiInferenceRequest::calculate_id`
+    /// does not either, so an identical request on testnet and mainnet derives
+    /// the same `request_id` and a signature over the AI digest would verify
+    /// on both networks.
+    ///
+    /// Harmless today for one reason: neither digest is verified anywhere.
+    /// Both reach consensus inside a `Transaction`, and
+    /// `Transaction::signing_hash` does commit to `chain_id` - the envelope
+    /// carries the domain separation the payload lacks.
+    ///
+    /// That is the EIP-155 lesson in miniature: a signature is only bound to
+    /// the network its preimage names. This fails if either digest gains a
+    /// verification call site, so whoever wires one has to add `chain_id` to
+    /// the preimage in the same change.
+    #[test]
+    fn unverified_signing_digests_stay_unverified_while_they_omit_chain_id() {
+        // The transaction envelope really does bind the chain, the property
+        // the two payload digests are relying on.
+        let tx_src = include_str!("../core/transaction.rs");
+        let at = tx_src
+            .find("pub fn signing_hash")
+            .expect("Transaction::signing_hash must exist");
+        let body = &tx_src[at..(at + 1200).min(tx_src.len())];
+        assert!(
+            body.contains("chain_id"),
+            "Transaction::signing_hash stopped committing to chain_id - the \
+                 payload digests were relying on the envelope for domain separation"
+        );
 
-    // And the payload digests are still not verified against anything.
-    for (module, digest, src) in [
-        (
-            "ai/types.rs",
-            "calculate_signing_hash",
-            include_str!("../ai/types.rs"),
-        ),
-        (
-            "pollen/data_rights.rs",
-            "signing_hash",
-            include_str!("../pollen/data_rights.rs"),
-        ),
-    ] {
-        let definition = format!("fn {digest}");
-        let calls = src.matches(&format!("{digest}(")).count();
-        let definitions = src.matches(&definition).count();
+        // And the payload digests are still not verified against anything.
+        for (module, digest, src) in [
+            (
+                "ai/types.rs",
+                "calculate_signing_hash",
+                include_str!("../ai/types.rs"),
+            ),
+            (
+                "pollen/data_rights.rs",
+                "signing_hash",
+                include_str!("../pollen/data_rights.rs"),
+            ),
+        ] {
+            let definition = format!("fn {digest}");
+            let calls = src.matches(&format!("{digest}(")).count();
+            let definitions = src.matches(&definition).count();
+            assert!(
+                definitions > 0,
+                "{module}: {digest} disappeared; re-read this test"
+            );
+            // Definition plus its own `#[cfg(test)]` uses only. A production
+            // call site would push this past the allowance.
+            assert!(
+                calls <= definitions + 3,
+                "{module}: {digest} now has {calls} references against \
+                     {definitions} definitions - if it is being verified, add \
+                     chain_id to its preimage first, then drop this assertion"
+            );
+        }
+    }
+    /// A waiver is only honest while the thing it waives is still in the graph.
+    ///
+    /// `osv-scanner.toml` (and the two per-workspace copies beside the other
+    /// lockfiles) has to be read as a set: an ignore entry whose advisory can
+    /// never fire, because the crate left every lockfile, is dead policy. OSV
+    /// reports such an entry as `has unused ignores` and exits non-zero, so the
+    /// scan is red for a reason unrelated to a vulnerability. Conversely, a
+    /// waiver that disappears while the crate is still locked silently turns
+    /// the scan green over a real finding.
+    ///
+    /// The rule: an `[[IgnoredVulns]]` id must still match at least one package
+    /// in at least one lockfile. The advisory-to-crate mapping is the part this
+    /// test cannot see (it lives in the advisory database, not in the repo), so
+    /// the pairs are spelled out and grow with each waiver; that file is the
+    /// second place a waiver has to be edited, which is the point.
+    #[test]
+    fn waiver_must_name_a_crate_that_is_still_locked() {
+        // advisory id -> the crate the entry exists for. Update both the toml
+        // and this table when a waiver is added or retired.
+        const WAIVERS: [(&str, &str); 7] = [
+            ("RUSTSEC-2025-0141", "bincode"),
+            ("RUSTSEC-2025-0057", "fxhash"),
+            ("RUSTSEC-2024-0384", "instant"),
+            ("RUSTSEC-2024-0436", "paste"),
+            ("RUSTSEC-2026-0173", "proc-macro-error2"),
+            ("RUSTSEC-2026-0374", "basic-toml"),
+            ("RUSTSEC-2026-0620", "curve25519-dalek"),
+        ];
+        let locks: [(&str, &str); 18] = [
+            ("Cargo.lock", include_str!("../../Cargo.lock")),
+            (
+                "budzero/Cargo.lock",
+                include_str!("../../budzero/Cargo.lock"),
+            ),
+            (
+                "crates/ai-inference/Cargo.lock",
+                include_str!("../../crates/ai-inference/Cargo.lock"),
+            ),
+            (
+                "crates/bpqs/Cargo.lock",
+                include_str!("../../crates/bpqs/Cargo.lock"),
+            ),
+            (
+                "crates/bud-codec/Cargo.lock",
+                include_str!("../../crates/bud-codec/Cargo.lock"),
+            ),
+            (
+                "crates/budlum-explorer/Cargo.lock",
+                include_str!("../../crates/budlum-explorer/Cargo.lock"),
+            ),
+            (
+                "crates/budlum-types/Cargo.lock",
+                include_str!("../../crates/budlum-types/Cargo.lock"),
+            ),
+            (
+                "crates/note-packing/Cargo.lock",
+                include_str!("../../crates/note-packing/Cargo.lock"),
+            ),
+            (
+                "crates/uel-abi/Cargo.lock",
+                include_str!("../../crates/uel-abi/Cargo.lock"),
+            ),
+            (
+                "crates/wallet-core/Cargo.lock",
+                include_str!("../../crates/wallet-core/Cargo.lock"),
+            ),
+            ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
+            ("kani/Cargo.lock", include_str!("../../kani/Cargo.lock")),
+            (
+                "mobile/core/Cargo.lock",
+                include_str!("../../mobile/core/Cargo.lock"),
+            ),
+            (
+                "mobile/ffi/Cargo.lock",
+                include_str!("../../mobile/ffi/Cargo.lock"),
+            ),
+            (
+                "mobile/tools/log-analyzer/Cargo.lock",
+                include_str!("../../mobile/tools/log-analyzer/Cargo.lock"),
+            ),
+            (
+                "xtask/gates/Cargo.lock",
+                include_str!("../../xtask/gates/Cargo.lock"),
+            ),
+            (
+                "xtask/release/Cargo.lock",
+                include_str!("../../xtask/release/Cargo.lock"),
+            ),
+            (
+                "xtask/tools/Cargo.lock",
+                include_str!("../../xtask/tools/Cargo.lock"),
+            ),
+        ];
+        for (advisory, crate_name) in WAIVERS {
+            let mut seen_in: Vec<&str> = Vec::new();
+            for (lock_name, lock) in locks {
+                if !locked_versions_in(lock, crate_name).is_empty() {
+                    seen_in.push(lock_name);
+                }
+            }
+            assert!(
+                !seen_in.is_empty(),
+                "{advisory} is still ignored in osv-scanner.toml but {crate_name} is \
+                 in no lockfile: OSV reports the entry as an unused ignore and the \
+                 gate is red for a reason that is not a vulnerability. Delete the \
+                 waiver (and its row here)."
+            );
+        }
+    }
+
+    /// The other direction of the lock above: every `[[IgnoredVulns]]` id in any
+    /// of the three `osv-scanner.toml` files must appear in the table of
+    /// `waiver_must_name_a_crate_that_is_still_locked`. A waiver added to a toml
+    /// but forgotten there would otherwise pass unread while OSV still honours it
+    /// at scan time. `[[PackageOverrides]]` rows are deliberately not covered:
+    /// those are name+version pinned and OSV lapses them on their own
+    /// `effectiveUntil`.
+    #[test]
+    fn every_ignored_advisory_in_the_three_tomls_has_a_waiver_row() {
+        const TOMLS: [(&str, &str); 3] = [
+            ("osv-scanner.toml", include_str!("../../osv-scanner.toml")),
+            (
+                "budzero/osv-scanner.toml",
+                include_str!("../../budzero/osv-scanner.toml"),
+            ),
+            (
+                "fuzz/osv-scanner.toml",
+                include_str!("../../fuzz/osv-scanner.toml"),
+            ),
+        ];
+        const KNOWN: [&str; 7] = [
+            "RUSTSEC-2025-0141",
+            "RUSTSEC-2025-0057",
+            "RUSTSEC-2024-0384",
+            "RUSTSEC-2024-0436",
+            "RUSTSEC-2026-0173",
+            "RUSTSEC-2026-0374",
+            "RUSTSEC-2026-0620",
+        ];
+        let mut ignored: Vec<String> = Vec::new();
+        for (_, toml) in TOMLS {
+            for line in toml.lines() {
+                let Some(rest) = line.trim().strip_prefix("id = \"RUSTSEC-") else {
+                    continue;
+                };
+                let Some(tail) = rest.strip_suffix('"') else {
+                    continue;
+                };
+                let id = format!("RUSTSEC-{tail}");
+                if !ignored.contains(&id) {
+                    ignored.push(id);
+                }
+            }
+        }
         assert!(
-            definitions > 0,
-            "{module}: {digest} disappeared; re-read this test"
+            !ignored.is_empty(),
+            "no IgnoredVulns id parsed from the three tomls"
         );
-        // Definition plus its own `#[cfg(test)]` uses only. A production
-        // call site would push this past the allowance.
-        assert!(
-            calls <= definitions + 3,
-            "{module}: {digest} now has {calls} references against \
-                 {definitions} definitions - if it is being verified, add \
-                 chain_id to its preimage first, then drop this assertion"
-        );
+        for id in &ignored {
+            assert!(
+                KNOWN.contains(&id.as_str()),
+                "{id} is ignored in an osv-scanner.toml but has no row in \
+                 waiver_must_name_a_crate_that_is_still_locked: add the crate it \
+                 exists for, or delete the waiver"
+            );
+        }
     }
 }

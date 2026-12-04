@@ -9,7 +9,7 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::domain::storage_deal::{
-    DealStatus, ReallocationStatus, StorageEconomicsParams, StorageError,
+    DealStatus, ReallocationCause, ReallocationStatus, StorageEconomicsParams, StorageError,
 };
 use crate::domain::storage_params::StorageDomainParams;
 use crate::domain::Hash32;
@@ -31,6 +31,7 @@ pub struct DealOpenTerms<'a> {
 
 /// What a repair acceptance asks for. The placement itself (manifest, shard,
 /// replica, domain) comes from the ticket, not from the caller.
+/// WIRING: carried by the in-block `StorageTx::AcceptReallocation` door.
 pub struct ReallocationTerms {
     pub ticket_id: u64,
     pub replacement_operator: Address,
@@ -56,12 +57,16 @@ struct Escrow {
 ///
 /// `payer_reserve` is a balance the payer must keep after paying. It is
 /// required, not spent.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn open_deal_escrowed(
     state: &mut AccountState,
     terms: &DealOpenTerms<'_>,
     payer: Address,
     now_unix_secs: u64,
-    min_operator_bond: u64,
+    domain_params: &StorageDomainParams,
     payer_reserve: u64,
 ) -> Result<u64, String> {
     let operator = terms.operator;
@@ -117,7 +122,7 @@ pub fn open_deal_escrowed(
             terms.start_epoch,
             terms.end_epoch,
             terms.economics.clone(),
-            &registry_params(min_operator_bond),
+            domain_params,
             terms.merkle_proof.clone(),
             terms.storage_root,
         )
@@ -136,12 +141,15 @@ pub fn open_deal_escrowed(
 /// read only, the registry acceptance writes nothing when it refuses, and the
 /// debits come last. The escrow is priced on `held_bytes` of the ticket's
 /// shard, which is what the replacement deal records.
+/// WIRING: the in-block `StorageTx::AcceptReallocation` door (which verifies
+/// replacement-operator consent before calling here); until that transaction
+/// lands, only the test harness reaches this kernel.
 pub fn accept_reallocation_escrowed(
     state: &mut AccountState,
     terms: &ReallocationTerms,
     payer: Address,
     now_unix_secs: u64,
-    min_operator_bond: u64,
+    domain_params: &StorageDomainParams,
     payer_reserve: u64,
 ) -> Result<u64, String> {
     let ticket_id = terms.ticket_id;
@@ -160,18 +168,73 @@ pub fn accept_reallocation_escrowed(
             "reallocation ticket {ticket_id} is not open for acceptance"
         ));
     }
-    // The identity refusal precedes the cooldown refusal deliberately: the
-    // slash that opened this very ticket also starts the operator's
-    // cooldown, so the cooldown message would otherwise always shadow the
-    // more specific answer: "you are the operator this ticket replaces".
-    // A cooldown expires; being the slashed operator of the ticket does
-    // not, and the caller deserves the refusal that never goes away.
+    // The identity refusal precedes the cooldown refusal and payer binding
+    // deliberately: the slash that opened this very ticket also starts the
+    // operator's cooldown, and being the slashed operator of the ticket is a
+    // permanent structural refusal regardless of who offers to fund it.
     if operator == ticket.slashed_operator {
         return Err(format!(
             "operator {operator} is the slashed operator of ticket {ticket_id}"
         ));
     }
     refuse_cooling_operator(state, &operator, now_unix_secs)?;
+    // Bind `payer` to the authority behind the ticket before any write:
+    // a failed-deal ticket may only be funded by the client whose deal failed,
+    // and a never-placed ticket may only be funded by the manifest's owner.
+    match ticket.cause {
+        ReallocationCause::NeverPlaced => {
+            if !state
+                .storage_registry
+                .has_manifest_claim(&ticket.manifest_id, &payer)
+                || state
+                    .storage_registry
+                    .owner_of(&ticket.manifest_id)
+                    .is_some_and(|owner| owner != payer)
+            {
+                return Err(format!(
+                    "manifest {} does not belong to payer {payer}; refusing to fund never-placed ticket {ticket_id}",
+                    ticket.manifest_id
+                ));
+            }
+        }
+        _ => {
+            let funded_by = state
+                .storage_registry
+                .get_deal(ticket.failed_deal_id)
+                .and_then(|deal| deal.payer)
+                .ok_or_else(|| {
+                    format!(
+                        "failed deal {} behind ticket {ticket_id} records no payer; refusing a repair funded by an unnamed account",
+                        ticket.failed_deal_id
+                    )
+                })?;
+            if payer != funded_by {
+                return Err(format!(
+                    "failed deal {} behind ticket {ticket_id} was funded by {funded_by}, not by payer {payer}",
+                    ticket.failed_deal_id
+                ));
+            }
+        }
+    }
+    // Same durability guard as `open_deal_escrowed`: one operator holds at
+    // most one active copy of a shard over overlapping epochs, so a repair
+    // accepted by an operator already serving the shard adds no redundancy.
+    let duplicate = state
+        .storage_registry
+        .deals_for_shard(&ticket.manifest_id, &ticket.shard_id)
+        .iter()
+        .any(|d| {
+            d.status == DealStatus::Active
+                && d.operator == operator
+                && d.deal_start_epoch < terms.end_epoch
+                && terms.start_epoch < d.deal_end_epoch
+        });
+    if duplicate {
+        return Err(format!(
+            "an active deal already covers shard {:?} for operator {operator} over epochs {}..{}; refusing a replacement that adds no durability",
+            ticket.shard_id, terms.start_epoch, terms.end_epoch
+        ));
+    }
 
     let manifest = state
         .storage_registry
@@ -214,7 +277,7 @@ pub fn accept_reallocation_escrowed(
             terms.start_epoch,
             terms.end_epoch,
             terms.economics.clone(),
-            &registry_params(min_operator_bond),
+            domain_params,
             terms.merkle_proof.clone(),
             terms.storage_root,
         )
@@ -340,15 +403,6 @@ fn check_funds(
     Ok(Escrow { fee, bond })
 }
 
-/// The registry reads only `min_operator_bond` from the domain params when it
-/// opens a deal, so the defaults for every other field are inert here.
-fn registry_params(min_operator_bond: u64) -> StorageDomainParams {
-    StorageDomainParams {
-        min_operator_bond,
-        ..StorageDomainParams::default()
-    }
-}
-
 /// Move the fee and the bond out of the balances. The checks before the
 /// registry write make a failure here unreachable.
 fn debit_escrow(
@@ -463,7 +517,14 @@ mod tests {
         reserve: u64,
     ) -> Result<u64, String> {
         let before = snapshot(&state);
-        let result = open_deal_escrowed(&mut state, t, payer_address, now, BOND, reserve);
+        let result = open_deal_escrowed(
+            &mut state,
+            t,
+            payer_address,
+            now,
+            &crate::domain::storage_params::protocol_params(),
+            reserve,
+        );
         if result.is_err() {
             assert_eq!(snapshot(&state), before, "a refusal must not write");
         }
@@ -505,7 +566,15 @@ mod tests {
         let manifest = manifest();
         let t = terms(&manifest, operator());
         let mut state = funded(5_000_000, 5_000_000);
-        open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).unwrap();
+        open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let mut shifted = terms(&manifest, operator());
         shifted.replica_index = 1;
         shifted.start_epoch = t.start_epoch + 1;
@@ -518,7 +587,15 @@ mod tests {
         let manifest = manifest();
         let t = terms(&manifest, operator());
         let mut state = funded(5_000_000, 5_000_000);
-        open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).unwrap();
+        open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let err = open_without_write(state, &t, payer(), 0, 0).unwrap_err();
         assert!(err.contains("refusing a replayed open"), "got {err:?}");
     }
@@ -545,7 +622,22 @@ mod tests {
         let manifest = manifest();
         let mut t = terms(&manifest, operator());
         t.merkle_proof = None;
-        let err = open_without_write(funded(5_000_000, 5_000_000), &t, payer(), 0, 0).unwrap_err();
+        // With the VerifyMerkle gate closed the missing envelope is legal, so
+        // this test opens the gate: what it pins is that the registry's own
+        // refusal reaches the caller as `open_deal failed` and writes nothing.
+        let gate_open = crate::domain::storage_params::StorageDomainParams {
+            require_merkle_proof: true,
+            ..crate::domain::storage_params::protocol_params()
+        };
+        let err = open_deal_escrowed(
+            &mut funded(5_000_000, 5_000_000),
+            &t,
+            payer(),
+            0,
+            &gate_open,
+            0,
+        )
+        .unwrap_err();
         assert!(err.contains("open_deal failed"), "got {err:?}");
     }
 
@@ -571,8 +663,15 @@ mod tests {
             short.get_balance(&operator()),
             short.storage_registry.root(),
         );
-        let err = open_deal_escrowed(&mut short, &t, operator(), 0, BOND, 0)
-            .expect_err("one unit short must be refused");
+        let err = open_deal_escrowed(
+            &mut short,
+            &t,
+            operator(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("one unit short must be refused");
         assert!(err.contains("Insufficient operator balance"), "got {err:?}");
         assert_eq!(
             (
@@ -584,7 +683,15 @@ mod tests {
 
         let mut exact = AccountState::new();
         exact.add_balance(&operator(), fee + BOND);
-        open_deal_escrowed(&mut exact, &t, operator(), 0, BOND, 0).unwrap();
+        open_deal_escrowed(
+            &mut exact,
+            &t,
+            operator(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         assert_eq!(exact.get_balance(&operator()), 0);
     }
 
@@ -606,14 +713,22 @@ mod tests {
         assert!(err.contains("Insufficient payer balance"), "got {err:?}");
 
         let mut state = funded(fee + reserve, 5_000_000);
-        open_deal_escrowed(&mut state, &t, payer(), 0, BOND, reserve).unwrap();
+        open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            reserve,
+        )
+        .unwrap();
         assert_eq!(state.get_balance(&payer()), reserve);
         assert_eq!(state.get_balance(&operator()), 5_000_000 - BOND);
     }
 
-    /// The finding: the escrow left balances with no supply-denominator
-    /// counterpart, so every open deal looked like supply destruction and
-    /// opened that much minting headroom under the fixed cap.
+    /// Escrow balance invariant: the escrow must preserve supply-denominator
+    /// counterpart, so open deals never look like supply destruction or
+    /// open artificial minting headroom under the fixed cap.
     #[test]
     fn an_open_deal_moves_supply_into_escrow_without_changing_what_is_committed() {
         let manifest = manifest();
@@ -621,7 +736,15 @@ mod tests {
         let mut state = funded(5_000_000, 5_000_000);
         let committed = state.total_bud_committed();
         let capacity = state.supply_capacity_remaining();
-        let deal_id = open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).expect("opens");
+        let deal_id = open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect("opens");
         let deal = state.storage_registry.get_deal(deal_id).expect("deal");
         // The escrow holds the client fee and the operator bond, both of which
         // left balances; committed supply and the remaining capacity do not
@@ -636,7 +759,15 @@ mod tests {
         let manifest = manifest();
         let t = terms(&manifest, operator());
         let mut state = funded(5_000_000, 5_000_000);
-        let deal_id = open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).unwrap();
+        let deal_id = open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let deal = state.storage_registry.get_deal(deal_id).unwrap();
         assert_eq!(deal.status, DealStatus::Active);
         let epochs = t.end_epoch - t.start_epoch;
@@ -660,8 +791,15 @@ mod tests {
             state.get_balance(&operator()),
             state.storage_registry.root(),
         );
-        let err = open_deal_escrowed(&mut state, &t, operator(), 0, BOND, reserve)
-            .expect_err("fee, reserve and bond together must be covered");
+        let err = open_deal_escrowed(
+            &mut state,
+            &t,
+            operator(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            reserve,
+        )
+        .expect_err("fee, reserve and bond together must be covered");
         assert!(err.contains("Insufficient operator balance"), "got {err:?}");
         assert_eq!(
             (
@@ -674,7 +812,15 @@ mod tests {
 
         let mut enough = AccountState::new();
         enough.add_balance(&operator(), fee + BOND + reserve);
-        open_deal_escrowed(&mut enough, &t, operator(), 0, BOND, reserve).unwrap();
+        open_deal_escrowed(
+            &mut enough,
+            &t,
+            operator(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            reserve,
+        )
+        .unwrap();
         assert_eq!(enough.get_balance(&operator()), reserve);
     }
 
@@ -730,7 +876,15 @@ mod tests {
         );
 
         let mut state = funded(5_000_000, 5_000_000);
-        let deal_id = open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).unwrap();
+        let deal_id = open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let deal = state.storage_registry.get_deal(deal_id).unwrap();
         assert_eq!(deal.shard_bytes, 4);
         assert_eq!(deal.total_fee(epochs), 4 * epochs);
@@ -752,7 +906,15 @@ mod tests {
         );
 
         let mut state = funded(5_000_000, 5_000_000);
-        let deal_id = open_deal_escrowed(&mut state, &t, payer(), 0, BOND, 0).unwrap();
+        let deal_id = open_deal_escrowed(
+            &mut state,
+            &t,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let deal = state.storage_registry.get_deal(deal_id).unwrap();
         assert_eq!(deal.shard_bytes, 0);
         assert_eq!(deal.total_fee(epochs), 0);
@@ -792,10 +954,12 @@ mod tests {
         operator_balance: u64,
     ) -> (AccountState, u64) {
         let mut state = funded(payer_balance, operator_balance);
-        state.storage_registry.register_manifest(manifest);
+        let mut owned = manifest.clone();
+        owned.owner = payer();
+        state.storage_registry.register_manifest(&owned);
         let ticket_id = state
             .storage_registry
-            .open_never_placed_ticket(42, manifest.manifest_id, manifest.shards[0].shard_id, 0, 1)
+            .open_never_placed_ticket(42, owned.manifest_id, owned.shards[0].shard_id, 0, 1)
             .expect("the sweep's ticket opens for an empty slot");
         (state, ticket_id)
     }
@@ -807,8 +971,15 @@ mod tests {
         let terms = reallocation_terms(ticket_id, operator(), &manifest);
         let before = snapshot(&state);
 
-        let err = accept_reallocation_escrowed(&mut state, &terms, payer(), 0, BOND, 0)
-            .expect_err("a short operator cannot take the repair");
+        let err = accept_reallocation_escrowed(
+            &mut state,
+            &terms,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("a short operator cannot take the repair");
         assert!(err.contains("Insufficient operator balance"), "got {err:?}");
         assert_eq!(snapshot(&state), before, "the payer must not lose the fee");
         let ticket = state
@@ -830,8 +1001,15 @@ mod tests {
             terms.economics.total_fee(listed, epochs)
         );
 
-        let deal_id =
-            accept_reallocation_escrowed(&mut state, &terms, payer(), 0, BOND, 0).unwrap();
+        let deal_id = accept_reallocation_escrowed(
+            &mut state,
+            &terms,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
         let deal = state.storage_registry.get_deal(deal_id).unwrap();
         assert_eq!(deal.shard_bytes, 4);
         assert_eq!(deal.total_fee(epochs), 4 * epochs);
@@ -851,9 +1029,149 @@ mod tests {
             .begin_operator_cooldown(operator(), 100);
         let terms = reallocation_terms(ticket_id, operator(), &manifest);
         let before = snapshot(&state);
-        let err = accept_reallocation_escrowed(&mut state, &terms, payer(), 200, BOND, 0)
-            .expect_err("the cooldown applies to repairs too");
+        let err = accept_reallocation_escrowed(
+            &mut state,
+            &terms,
+            payer(),
+            200,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("the cooldown applies to repairs too");
         assert!(err.contains("missed a challenge"), "got {err:?}");
         assert_eq!(snapshot(&state), before);
+    }
+
+    #[test]
+    fn a_reallocation_refuses_an_unrelated_payer_without_a_write() {
+        let manifest = manifest();
+        let stranger = Address::from([99u8; 32]);
+        let (mut state, ticket_id) = state_with_ticket(&manifest, 5_000_000, 5_000_000);
+        state.add_balance(&stranger, 5_000_000);
+        let terms = reallocation_terms(ticket_id, operator(), &manifest);
+        let before = snapshot(&state);
+
+        let err = accept_reallocation_escrowed(
+            &mut state,
+            &terms,
+            stranger,
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("a stranger must not be debited to fund another owner's ticket");
+        assert!(err.contains("does not belong to payer"), "got {err:?}");
+        assert_eq!(snapshot(&state), before);
+        assert_eq!(state.get_balance(&stranger), 5_000_000);
+    }
+
+    #[test]
+    fn a_slashed_deal_reallocation_binds_to_the_original_deal_payer() {
+        let mut owned = manifest();
+        owned.owner = payer();
+        let mut state = funded(5_000_000, 5_000_000);
+        let replacement = Address::from([33u8; 32]);
+        let victim = Address::from([44u8; 32]);
+        state.add_balance(&replacement, 5_000_000);
+        state.add_balance(&victim, 5_000_000);
+        state.storage_registry.register_manifest(&owned);
+
+        let initial_terms = terms(&owned, operator());
+        let deal_id = open_deal_escrowed(
+            &mut state,
+            &initial_terms,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
+        let ticket_id = state
+            .storage_registry
+            .open_expiry_reallocation(deal_id, 10)
+            .expect("a lapsed deal opens a FailedDeal reallocation ticket");
+
+        let repair_terms = reallocation_terms(ticket_id, replacement, &owned);
+        let err = accept_reallocation_escrowed(
+            &mut state,
+            &repair_terms,
+            victim,
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("naming a victim as payer on a slashed-deal ticket must fail");
+        assert!(err.contains("was funded by"), "got {err:?}");
+        assert_eq!(state.get_balance(&victim), 5_000_000);
+
+        let replacement_id = accept_reallocation_escrowed(
+            &mut state,
+            &repair_terms,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect("the original deal payer may fund the repair");
+        assert_eq!(
+            state
+                .storage_registry
+                .get_deal(replacement_id)
+                .and_then(|d| d.payer),
+            Some(payer())
+        );
+    }
+
+    #[test]
+    fn accept_reallocation_refuses_operator_already_serving_shard() {
+        let mut state = AccountState::new();
+        let owned = manifest();
+        let op_a = operator();
+        let op_b = Address::from([21u8; 32]);
+        state.add_balance(&payer(), 10_000_000);
+        state.add_balance(&op_a, 10_000_000);
+        state.add_balance(&op_b, 10_000_000);
+        state.storage_registry.register_manifest(&owned);
+
+        let mut terms_a = terms(&owned, op_a);
+        terms_a.replica_index = 0;
+        let deal_a = open_deal_escrowed(
+            &mut state,
+            &terms_a,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
+
+        let mut terms_b = terms(&owned, op_b);
+        terms_b.replica_index = 1;
+        let _deal_b = open_deal_escrowed(
+            &mut state,
+            &terms_b,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .unwrap();
+
+        let ticket_id = state
+            .storage_registry
+            .open_expiry_reallocation(deal_a, 10)
+            .expect("lapsed deal opens reallocation ticket");
+
+        let repair_by_existing = reallocation_terms(ticket_id, op_b, &owned);
+        let err = accept_reallocation_escrowed(
+            &mut state,
+            &repair_by_existing,
+            payer(),
+            0,
+            &crate::domain::storage_params::protocol_params(),
+            0,
+        )
+        .expect_err("operator already serving shard over overlapping epochs must be refused");
+        assert!(err.contains("adds no durability"), "got: {err:?}");
     }
 }

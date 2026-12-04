@@ -70,6 +70,14 @@ pub struct BlockHeader {
     /// derived from it.
     #[serde(default)]
     pub seat_participation: Option<crate::validators::committee::SeatParticipation>,
+    /// The hash of the claim frame of the block (aggregation layer, block
+    /// rule 10). `None` on a block that carries no frame. Folded into the
+    /// block hash when present, so the frame of a block cannot be swapped
+    /// for another. On the genesis block the slot carries the commitment of
+    /// the aggregation parameters instead: a chain with other rules is
+    /// another chain.
+    #[serde(default)]
+    pub frame_hash: Option<[u8; 32]>,
 }
 
 /// Stand-in bytes hashed when slashing evidence cannot be serialized.
@@ -102,6 +110,7 @@ struct BlockPreimage<'a> {
     shards_root: Option<&'a [u8; 32]>,
     witness_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
+    frame_hash: Option<&'a [u8; 32]>,
 }
 
 fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
@@ -197,12 +206,19 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         fields.push(b"BDLM_SEAT_PARTICIPATION_V1");
         fields.push(bytes.as_slice());
     }
+    // Tagged and folded only when present, like the two above: a block
+    // without a claim frame hashes exactly as it did before.
+    if let Some(frame_hash) = &p.frame_hash {
+        fields.push(b"BDLM_BLOCK_FRAME_HASH_V1");
+        fields.push(frame_hash.as_slice());
+    }
     hash_fields_bytes(&fields)
 }
 
 impl BlockHeader {
+    #[must_use]
     pub fn from_block(block: &Block) -> Self {
-        BlockHeader {
+        Self {
             index: block.index,
             timestamp: block.timestamp,
             previous_hash: block.previous_hash.clone(),
@@ -224,13 +240,16 @@ impl BlockHeader {
             shards_root: block.shards_root,
             witness_root: block.witness_root,
             seat_participation: block.seat_participation.clone(),
+            frame_hash: block.frame_hash,
         }
     }
 
+    #[must_use]
     pub fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_hash_bytes())
     }
 
+    #[must_use]
     pub fn calculate_hash_bytes(&self) -> [u8; 32] {
         hash_block_preimage(&BlockPreimage {
             index: self.index,
@@ -252,9 +271,11 @@ impl BlockHeader {
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
+            frame_hash: self.frame_hash.as_ref(),
         })
     }
 
+    #[must_use]
     pub fn verify_signature(&self, signature: &[u8]) -> bool {
         let producer_addr = match &self.producer {
             Some(p) => p,
@@ -332,13 +353,28 @@ pub struct Block {
     /// derived from it.
     #[serde(default)]
     pub seat_participation: Option<crate::validators::committee::SeatParticipation>,
+    /// The hash of the claim frame of the block (aggregation layer, block
+    /// rule 10). `None` on a block that carries no frame. Folded into the
+    /// block hash when present, so the frame of a block cannot be swapped
+    /// for another. On the genesis block the slot carries the commitment of
+    /// the aggregation parameters instead: a chain with other rules is
+    /// another chain.
+    #[serde(default)]
+    pub frame_hash: Option<[u8; 32]>,
+    /// The claim frame of the block: the claims its transactions use, and
+    /// one proof that every object behind them was verified. Part of the
+    /// body; the header commits to it through `frame_hash`.
+    #[serde(default)]
+    pub claim_frame: Option<crate::aggregation::frame::ClaimFrame>,
 }
 
 impl Block {
+    #[must_use]
     pub fn new(index: u64, previous_hash: String, transactions: Vec<Transaction>) -> Self {
         Self::new_with_chain_id(index, previous_hash, transactions, DEFAULT_CHAIN_ID)
     }
 
+    #[must_use]
     pub fn new_with_chain_id(
         index: u64,
         previous_hash: String,
@@ -350,7 +386,7 @@ impl Block {
             .unwrap_or_default()
             .as_millis();
 
-        let mut block = Block {
+        let mut block = Self {
             index,
             timestamp,
             previous_hash,
@@ -374,13 +410,16 @@ impl Block {
             shards_root: None,
             witness_root: None,
             seat_participation: None,
+            frame_hash: None,
+            claim_frame: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
         block
     }
+    #[must_use]
     pub fn genesis() -> Self {
-        let mut block = Block::new(0, "0".repeat(64), vec![Transaction::genesis()]);
+        let mut block = Self::new(0, "0".repeat(64), vec![Transaction::genesis()]);
         block.timestamp = 0;
         block.hash = block.calculate_hash();
         block
@@ -446,6 +485,7 @@ impl Block {
         }
     }
 
+    #[must_use]
     pub fn calculate_tx_root(&self) -> String {
         let mut tx_hashes: Vec<[u8; 32]> = self
             .transactions
@@ -468,20 +508,19 @@ impl Block {
                 // Collapse to the SAME leaf on every node, deterministic, and
                 // Guaranteed not to collide with any well-formed 32-byte hash because
                 // Of the distinct 0x01 domain tag.
-                match hex_32(&tx.hash) {
-                    Some(bytes) => leaf.extend_from_slice(&bytes),
-                    None => {
-                        // Domain tag 0x01: malformed hash. The leaf commits to
-                        // a digest of the string itself, not to a constant:
-                        // with a constant every malformed hash produced the
-                        // same leaf, so two different transaction lists
-                        // shared one `tx_root`, and PoW/PoS validation does
-                        // not recompute the root from `Transaction::verify`.
-                        leaf[0] = 0x01;
-                        leaf.extend_from_slice(&crate::core::hash::calculate_hash_bytes(
-                            tx.hash.as_bytes(),
-                        ));
-                    }
+                if let Some(bytes) = hex_32(&tx.hash) {
+                    leaf.extend_from_slice(&bytes);
+                } else {
+                    // Domain tag 0x01: malformed hash. The leaf commits to
+                    // a digest of the string itself, not to a constant:
+                    // with a constant every malformed hash produced the
+                    // same leaf, so two different transaction lists
+                    // shared one `tx_root`, and PoW/PoS validation does
+                    // not recompute the root from `Transaction::verify`.
+                    leaf[0] = 0x01;
+                    leaf.extend_from_slice(&crate::core::hash::calculate_hash_bytes(
+                        tx.hash.as_bytes(),
+                    ));
                 }
                 crate::core::hash::calculate_hash_bytes(&leaf)
             })
@@ -533,10 +572,12 @@ impl Block {
         hex::encode(tx_hashes[0])
     }
 
+    #[must_use]
     pub fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_hash_bytes())
     }
 
+    #[must_use]
     pub fn calculate_hash_bytes(&self) -> [u8; 32] {
         hash_block_preimage(&BlockPreimage {
             index: self.index,
@@ -558,6 +599,7 @@ impl Block {
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
+            frame_hash: self.frame_hash.as_ref(),
         })
     }
     pub fn sign(&mut self, keypair: &KeyPair) {
@@ -658,6 +700,11 @@ impl Block {
             .map(|public| public.pq)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn sign_with_signer(&mut self, signer: &dyn ConsensusSigner) -> Result<(), String> {
         // A backend that holds the validator's ML-DSA-65 key signs the
         // composite form, the only one mainnet admits. Off mainnet a
@@ -700,6 +747,7 @@ impl Block {
 
     /// Verify under the scheme statuses of a fresh genesis. Consensus calls
     /// [`Self::verify_signature_in`] with the chain-state registry.
+    #[must_use]
     pub fn verify_signature(&self) -> bool {
         self.verify_signature_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
     }
@@ -708,19 +756,17 @@ impl Block {
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> bool {
-        let producer_addr = match &self.producer {
-            Some(p) => p,
-            None => {
-                warn!("Block has no producer");
-                return false;
-            }
+        let producer_addr = if let Some(p) = &self.producer {
+            p
+        } else {
+            warn!("Block has no producer");
+            return false;
         };
-        let signature = match &self.signature {
-            Some(s) => s,
-            None => {
-                warn!("Block has no signature");
-                return false;
-            }
+        let signature = if let Some(s) = &self.signature {
+            s
+        } else {
+            warn!("Block has no signature");
+            return false;
         };
         let binary_hash = self.calculate_hash_bytes();
         let calculated_hash = hex::encode(binary_hash);
@@ -803,7 +849,8 @@ impl Block {
             }
         }
     }
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    #[cfg(test)]
+    #[must_use]
     pub fn verify_signature_with_pubkey(&self, expected_pubkey: &Address) -> bool {
         self.verify_signature_with_pubkey_in(
             &crate::crypto::scheme::SchemeStatusRegistry::genesis(),

@@ -8,13 +8,11 @@ use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
 use crate::execution::coordinator::state::{
     uel_proof_matches_root, ExecutionState, NS_BUDZERO_STORAGE, NS_EVM_STORAGE,
 };
-use crate::execution::coordinator::{
-    ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx,
-};
+use crate::execution::coordinator::{ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx};
 use crate::execution::proof_verifier::MAX_DEGREE_BITS;
-use crate::execution::zkvm::{DEFAULT_CONTRACT_GAS_LIMIT, ZkVmExecutor};
+use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
 use bud_isa::{Instruction, Opcode};
-use budlum_uel_abi::{BlockContext, BudAmount, EeId};
+use budlum_uel_abi::{BlockContext, EeId};
 
 fn encode_program(insts: &[Instruction]) -> Vec<u8> {
     insts
@@ -28,8 +26,6 @@ fn sample_ctx(height: u64) -> BlockContext {
         height,
         timestamp_ms: 1_700_000_000_000 + height * 3_000,
         chain_id: 45_261,
-        randao: [0x77; 32],
-        base_fee: BudAmount(MIN_UEL_BASE_FEE_ATTOS),
     }
 }
 
@@ -37,8 +33,22 @@ fn sample_ctx(height: u64) -> BlockContext {
 fn verify_merkle_is_closed_on_testnet() {
     let bytecode = encode_program(&[
         Instruction {
+            opcode: Opcode::Load,
+            rd: 1,
+            rs1: 0,
+            rs2: 0,
+            imm: 1,
+        },
+        Instruction {
+            opcode: Opcode::Load,
+            rd: 2,
+            rs1: 0,
+            rs2: 0,
+            imm: 2,
+        },
+        Instruction {
             opcode: Opcode::VerifyMerkle,
-            rd: 0,
+            rd: 4,
             rs1: 1,
             rs2: 2,
             imm: 0,
@@ -51,22 +61,34 @@ fn verify_merkle_is_closed_on_testnet() {
             imm: 0,
         },
     ]);
-    assert!(
-        decode_budzero_for_testnet(&bytecode).is_err(),
-        "VerifyMerkle must be refused at BudZero EE deploy validation on testnet"
-    );
-    assert!(
-        ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT).is_err(),
-        "VerifyMerkle must be refused at BudZero VM execution on testnet"
-    );
+    let refusal = decode_budzero_for_testnet(&bytecode)
+        .expect_err("an unbound storage path must not deploy on testnet");
+    assert!(refusal.contains("VerifyMerkle"), "{refusal}");
+    let refusal = ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT)
+        .expect_err("the production VM must not prove unbound VerifyMerkle");
+    assert!(format!("{refusal:?}").contains("VerifyMerkle"));
 }
 
 #[test]
-fn verify_inference_is_closed_on_testnet() {
+fn verify_inference_stays_closed_at_budzero_ee_and_vm_doors() {
     let bytecode = encode_program(&[
         Instruction {
+            opcode: Opcode::Load,
+            rd: 1,
+            rs1: 0,
+            rs2: 0,
+            imm: 7,
+        },
+        Instruction {
+            opcode: Opcode::Load,
+            rd: 2,
+            rs1: 0,
+            rs2: 0,
+            imm: 11,
+        },
+        Instruction {
             opcode: Opcode::VerifyInference,
-            rd: 0,
+            rd: 4,
             rs1: 1,
             rs2: 2,
             imm: 3,
@@ -79,14 +101,12 @@ fn verify_inference_is_closed_on_testnet() {
             imm: 0,
         },
     ]);
-    assert!(
-        decode_budzero_for_testnet(&bytecode).is_err(),
-        "VerifyInference must be refused at BudZero EE deploy validation on testnet"
-    );
-    assert!(
-        ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT).is_err(),
-        "VerifyInference must be refused at BudZero VM execution on testnet"
-    );
+    let deploy = decode_budzero_for_testnet(&bytecode)
+        .expect_err("testnet deployment must not bypass the staged inference gate");
+    assert!(deploy.contains("VerifyInference"), "{deploy}");
+    let runtime = ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT)
+        .expect_err("the production VM must refuse staged inference");
+    assert!(format!("{runtime:?}").contains("VerifyInference"));
 }
 
 #[test]
@@ -114,11 +134,11 @@ fn budzero_sender_is_four_words() {
 
 #[test]
 fn budzero_ee_stateful_program_persists() {
-    let sender = Address::from([0x91; 32]);
+    let (sender_seed, sender) = crate::execution::coordinator::test_uel_signer(0x91);
     let proposer = Address::from([0x92; 32]);
     let mut state = AccountState::new();
-    state.credit_account(&sender, 20_000);
-    state.credit_account(&proposer, 20_000);
+    state.add_balance(&sender, 20_000);
+    state.add_balance(&proposer, 20_000);
     let mut coord = ExecutionCoordinator::new();
 
     let halt_prog = encode_program(&[Instruction {
@@ -130,10 +150,11 @@ fn budzero_ee_stateful_program_persists() {
     }]);
 
     // Block 1: deploy BudZero program.
+    let ctx1 = sample_ctx(1);
     let dep = state
         .execute_uel_block(
             &mut coord,
-            sample_ctx(1),
+            ctx1,
             proposer,
             &[UelTx {
                 tx_hash: [0x81; 32],
@@ -148,7 +169,9 @@ fn budzero_ee_stateful_program_persists() {
                 gas_limit_bgu: 200_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: crate::execution::coordinator::UelTxAuth::default(),
+            }
+            .signed(ctx1.chain_id, &sender_seed)],
         )
         .expect("deploy budzero");
     assert_eq!(dep[0].status, UelReceiptStatus::Success);
@@ -158,10 +181,11 @@ fn budzero_ee_stateful_program_persists() {
     let slot32 = [0xABu8; 32];
     let mut put_input = slot32.to_vec();
     put_input.extend_from_slice(b"persisted");
+    let ctx2 = sample_ctx(2);
     let put_rec = state
         .execute_uel_block(
             &mut coord,
-            sample_ctx(2),
+            ctx2,
             proposer,
             &[UelTx {
                 tx_hash: [0x82; 32],
@@ -176,16 +200,19 @@ fn budzero_ee_stateful_program_persists() {
                 gas_limit_bgu: 200_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: crate::execution::coordinator::UelTxAuth::default(),
+            }
+            .signed(ctx2.chain_id, &sender_seed)],
         )
         .expect("put budzero");
     assert_eq!(put_rec[0].status, UelReceiptStatus::Success);
 
     // Block 3: call deployed program again and verify slot persists across blocks.
+    let ctx3 = sample_ctx(3);
     let call_rec = state
         .execute_uel_block(
             &mut coord,
-            sample_ctx(3),
+            ctx3,
             proposer,
             &[UelTx {
                 tx_hash: [0x83; 32],
@@ -200,7 +227,9 @@ fn budzero_ee_stateful_program_persists() {
                 gas_limit_bgu: 200_000,
                 max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
                 max_priority_fee_per_bgu_attos: 100,
-            }],
+                auth: crate::execution::coordinator::UelTxAuth::default(),
+            }
+            .signed(ctx3.chain_id, &sender_seed)],
         )
         .expect("call budzero");
     assert_eq!(call_rec[0].status, UelReceiptStatus::Success);
@@ -219,10 +248,8 @@ fn budzero_ee_stateful_program_persists() {
 #[test]
 fn verifier_dos_bounds_and_optional_proof_market() {
     assert!(evaluate_preprocessed_setup(0, 64, 500_000).is_err());
-    assert!(evaluate_preprocessed_setup(MAX_DEGREE_BITS + 1, 64, 500_000).is_err());
-    assert!(
-        evaluate_preprocessed_setup(16, MAX_SETUP_PREPROCESSED_BYTES + 1, 50_000_000).is_err()
-    );
+    assert!(evaluate_preprocessed_setup((MAX_DEGREE_BITS as usize) + 1, 64, 500_000).is_err());
+    assert!(evaluate_preprocessed_setup(16, MAX_SETUP_PREPROCESSED_BYTES + 1, 50_000_000).is_err());
     assert!(evaluate_preprocessed_setup(16, 4_096, 1_000).is_err());
 
     let receipt =

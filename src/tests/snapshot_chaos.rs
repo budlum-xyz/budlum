@@ -27,7 +27,7 @@ mod tests {
 
     /// The sled file lock is not released synchronously on drop, so this is a
     /// bounded-wait reopen - a mirror of the restart practice in
-    /// disaster_recovery.rs.
+    /// `disaster_recovery.rs`.
     fn open_storage_bounded(path: &str) -> Storage {
         for _ in 0..100 {
             if let Ok(storage) = Storage::new(path) {
@@ -338,13 +338,35 @@ mod tests {
             let _ = bc.produce_block(zero); // tip 1
             snap_height_a = bc.last_block().index;
             let pm = PruningManager::new(10, 10, snap_dir_of(&dir));
-            let snap_a = StateSnapshotV2::from_state(&bc.state, params_v2(snap_height_a, 45262));
+            let snap_a = StateSnapshotV2::from_state(
+                &bc.state,
+                StateSnapshotV2Params {
+                    height: snap_height_a,
+                    block_hash: bc.last_block().hash.clone(),
+                    genesis_hash: bc.chain[0].hash.clone(),
+                    chain_id: 45262,
+                    finalized_height: bc.finalized_height,
+                    finalized_hash: bc.finalized_hash.clone(),
+                    finality_certificates: vec![],
+                },
+            );
             pm.save_snapshot_v2(&snap_a).expect("save A");
 
             bc.state.add_balance(&alice, 300); // 1000
             let _ = bc.produce_block(zero); // tip 2
             snap_height_b = bc.last_block().index;
-            let snap_b = StateSnapshotV2::from_state(&bc.state, params_v2(snap_height_b, 45262));
+            let snap_b = StateSnapshotV2::from_state(
+                &bc.state,
+                StateSnapshotV2Params {
+                    height: snap_height_b,
+                    block_hash: bc.last_block().hash.clone(),
+                    genesis_hash: bc.chain[0].hash.clone(),
+                    chain_id: 45262,
+                    finalized_height: bc.finalized_height,
+                    finalized_hash: bc.finalized_hash.clone(),
+                    finality_certificates: vec![],
+                },
+            );
             pm.save_snapshot_v2(&snap_b).expect("save B");
 
             let _ = bc.produce_block(zero); // tip 3 (chain_len=4 > hB=2)

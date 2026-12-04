@@ -1,5 +1,5 @@
-//! WIRING: unwired - verify_evm_receipt's production caller is adapter.rs, which declares itself unwired in this tree; the observed relayer path that wires it is not in this tree yet.
-//! F10.2 security core: `verify_evm_receipt`, the deterministic orchestrator.
+//! WIRING: unwired - `verify_evm_receipt`'s production caller is adapter.rs, which declares itself unwired in this tree; the observed relayer path that wires it is not in this tree yet.
+//! EVM receipt verification core: `verify_evm_receipt`, the deterministic orchestrator.
 //!
 //! Combines the steps of RFC section 4.1 (the ETH -> Budlum mint flow) into a
 //! single verification surface. It runs on-chain, inside Budlum consensus,
@@ -15,7 +15,7 @@
 //!    neither (RFC Q2, N-conf).
 //! 2. `proof_nodes` plus `target_header.receipts_root`: MPT verify yields the
 //!    receipt bytes.
-//! 3. `receipt` RLP decode (F10.2 `receipt.rs`) yields `{status, logs}`.
+//! 3. `receipt` RLP decode (`receipt.rs`) yields `{status, logs}`.
 //! 4. `status == true`, meaning the transaction succeeded.
 //! 5. Deposit log match: `find_log(emitter, topic0)` against the expected
 //!    payload.
@@ -72,16 +72,16 @@ pub enum VerifyError {
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            VerifyError::Header(m) => write!(f, "evm verify: header chain: {m}"),
-            VerifyError::Mpt(e) => write!(f, "evm verify: mpt: {e}"),
-            VerifyError::Receipt(e) => write!(f, "evm verify: receipt: {e}"),
-            VerifyError::TxFailed => write!(f, "evm verify: transaction status=false"),
-            VerifyError::EmptyTransactionHash => {
+            Self::Header(m) => write!(f, "evm verify: header chain: {m}"),
+            Self::Mpt(e) => write!(f, "evm verify: mpt: {e}"),
+            Self::Receipt(e) => write!(f, "evm verify: receipt: {e}"),
+            Self::TxFailed => write!(f, "evm verify: transaction status=false"),
+            Self::EmptyTransactionHash => {
                 write!(f, "evm verify: transaction hash is empty")
             }
-            VerifyError::LogNotFound => write!(f, "evm verify: deposit log not found"),
-            VerifyError::PayloadMismatch => write!(f, "evm verify: deposit payload mismatch"),
-            VerifyError::SyncCommittee(e) => write!(f, "evm verify: sync-committee: {e}"),
+            Self::LogNotFound => write!(f, "evm verify: deposit log not found"),
+            Self::PayloadMismatch => write!(f, "evm verify: deposit payload mismatch"),
+            Self::SyncCommittee(e) => write!(f, "evm verify: sync-committee: {e}"),
         }
     }
 }
@@ -90,17 +90,17 @@ impl std::error::Error for VerifyError {}
 
 impl From<MptError> for VerifyError {
     fn from(e: MptError) -> Self {
-        VerifyError::Mpt(e)
+        Self::Mpt(e)
     }
 }
 impl From<ReceiptError> for VerifyError {
     fn from(e: ReceiptError) -> Self {
-        VerifyError::Receipt(e)
+        Self::Receipt(e)
     }
 }
 impl From<SyncCommitteeError> for VerifyError {
     fn from(e: SyncCommitteeError) -> Self {
-        VerifyError::SyncCommittee(e)
+        Self::SyncCommittee(e)
     }
 }
 
@@ -163,7 +163,7 @@ pub struct EvmDepositProof<'a> {
     pub emitter_address: &'a [u8],
     /// Deposit event signature: `topic0 = keccak256("Deposit(...)")`.
     pub deposit_topic0: &'a [u8; 32],
-    /// Ethereum PoS attestation over the target header, when the relayer has
+    /// Ethereum `PoS` attestation over the target header, when the relayer has
     /// one.
     ///
     /// `None` keeps the previous behaviour exactly: finality rests on
@@ -172,10 +172,10 @@ pub struct EvmDepositProof<'a> {
     /// `None`, so nothing that verified before stops verifying now.
     ///
     /// `Some` is the stronger claim, and it is checked. This module's header
-    /// and `adapter.rs` have both said "F10.3 (sync-committee) is used"
+    /// and `adapter.rs` have both said "sync-committee verification is used"
     /// since they were written, and neither did: `verify_sync_aggregate`
     /// existed, was tested six ways, and no production path reached it. A
-    /// bridge whose documentation claims PoS finality and whose code counts
+    /// bridge whose documentation claims `PoS` finality and whose code counts
     /// confirmations is claiming a guarantee it does not have.
     ///
     /// The signed message is not the caller's. It is rebuilt from the beacon
@@ -254,6 +254,10 @@ pub struct SyncAttestation<'a> {
 /// On success the caller gets a `VerifiedDeposit` holding every proven field
 /// the mint needs. On failure it gets a `VerifyError` naming the step at which
 /// the proof turned out to be invalid.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn verify_evm_receipt(
     proof: &EvmDepositProof<'_>,
     trusted_checkpoint: Option<&(u64, [u8; 32])>,
@@ -282,8 +286,9 @@ pub fn verify_evm_receipt(
     )
     .map_err(|e| VerifyError::Header(e.to_string()))?;
 
-    // 2. MPT verify: receiptsRoot → receipt bytes.
-    let receipt_bytes = mpt::verify(proof.proof_nodes, &target.receipts_root, proof.receipt_key)?;
+    // 2. Strict Yellow Paper MPT verify: receiptsRoot -> receipt bytes.
+    let receipt_bytes =
+        mpt::verify_yellow_paper(proof.proof_nodes, &target.receipts_root, proof.receipt_key)?;
 
     // 3. Receipt RLP decode.
     let receipt: EthReceipt = receipt::decode_receipt(&receipt_bytes)?;
@@ -821,10 +826,10 @@ mod tests {
         );
     }
 
-    /// A proof that claims PoS finality has the claim checked.
+    /// A proof that claims `PoS` finality has the claim checked.
     ///
     /// This is the defect. `sync_committee.rs` implements Altair verification
-    /// and is tested six ways; `adapter.rs` said "F10.3 (sync-committee)
+    /// and is tested six ways; `adapter.rs` said "sync-committee verification
     /// is used" in two places, and no production path called
     /// `verify_sync_aggregate`. A bridge whose documentation claims proof of
     /// stake finality and whose code counts confirmations is claiming a

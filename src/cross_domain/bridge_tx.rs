@@ -133,7 +133,7 @@ pub struct BridgeTxContext {
 
 /// Why a bridge transaction was refused. A refused transaction changes
 /// nothing.
-/// exposed for execute_bridge_tx: the executor's Bridge arm reports it by its message, not by name.
+/// exposed for `execute_bridge_tx`: the executor's Bridge arm reports it by its message, not by name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BridgeTxError {
     #[error("only the operator of domain {0} may register its bridge assets")]
@@ -169,6 +169,19 @@ pub fn verify_domain_event_proof(
     event: DomainEvent,
     proof: &MerkleProof,
 ) -> Result<VerifiedDomainEvent, ProofVerificationError> {
+    // Check adapter-specific attestation (`for_domain`), not only `for_kind`:
+    // a `ConsensusKind::PoW` domain running `bitcoin-spv-v1` attests only
+    // `parent` and `tx_root`, never `event_root`.
+    let Some(domain) = state.settlement.domains.get(domain_id) else {
+        return Err(ProofVerificationError::MissingCommitment {
+            domain_id,
+            domain_height,
+            sequence,
+        });
+    };
+    if !crate::settlement::domains::CommitmentAttestation::for_domain(domain).event_root {
+        return Err(ProofVerificationError::UnattestedEventRoot);
+    }
     SettlementProofVerifier::verify_event_from_registry(
         &state.settlement.commitments,
         domain_id,
@@ -252,6 +265,9 @@ pub fn register_asset(
         .map_err(|e| e.to_string())
 }
 
+/// Maximum lock expiry window above `source_height`, matching `MAX_BURN_EXPIRY_BLOCKS`.
+pub const MAX_BRIDGE_LOCK_EXPIRY_BLOCKS: u64 = 100_000;
+
 /// Lock `amount` of the owner's balance: open the transfer, register its
 /// message, debit the owner and enqueue the relay. `reserve` is what the
 /// owner must still hold afterwards (the transaction fee).
@@ -282,6 +298,20 @@ pub fn lock(
     }
     if params.amount == 0 {
         return Err("Bridge transfer amount must be non-zero".into());
+    }
+    // Measure the lock-expiry window strictly from the executing Budlum block
+    // height (`height`), never from the caller-chosen `source_height`: the
+    // pending-lock sweep compares `expiry_height` against Budlum height, so
+    // measuring from an attacker-chosen `source_height` would let one lock
+    // carry an unreachable expiry and strand the asset's transfer lane forever.
+    if params.expiry_height <= height {
+        return Err("Bridge transfer expiry must be after the current height".into());
+    }
+    if params.expiry_height > height.saturating_add(MAX_BRIDGE_LOCK_EXPIRY_BLOCKS) {
+        return Err(format!(
+            "Bridge transfer expiry exceeds the protocol window (current height {height}, expiry {}, max window {MAX_BRIDGE_LOCK_EXPIRY_BLOCKS} blocks)",
+            params.expiry_height
+        ));
     }
     if params.expiry_height <= params.source_height {
         return Err("Bridge transfer expiry must be after source height".into());
@@ -365,6 +395,20 @@ pub fn mint_from_verified_event(
     if !domain.bridge_enabled {
         return Err(format!("Bridge mint disabled for domain {source_domain}"));
     }
+    crate::settlement::finality_gate::enforce_domain_not_refuted(
+        &state.settlement,
+        height,
+        crate::settlement::finality_gate::ValueGate::BridgeMint,
+        source_domain,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::settlement::finality_gate::enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        crate::settlement::finality_gate::ValueGate::BridgeMint,
+        source_domain,
+    )
+    .map_err(|e| e.to_string())?;
+    ensure_domain_class_intake(state, source_domain, source_height)?;
     // A finalized proof may arrive out of order and be staged in the
     // commitment registry; bridge verification may not consume it until the
     // domain's parent-linked chain has actually advanced past it.
@@ -429,16 +473,33 @@ pub fn mint_from_verified_event(
     state
         .ensure_mint_headroom(minted)
         .map_err(|e| format!("Bridge mint: {e}"))?;
+    // Any transfer claiming origin on an anchored external consensus domain
+    // must pass an explicitly configured BridgeEconomicGuard policy rather than
+    // falling through the internal-domain bypass.
+    if state.external_roots.contains_key(&message.source_domain) {
+        state
+            .bridge_state
+            .economic_guard
+            .ensure_domain_configured(message.source_domain)
+            .map_err(|e| e.to_string())?;
+    }
     ensure_relay_credits_fit(
         state,
         (transfer.recipient, final_amount.get()),
         (relayer, fee.get()),
     )?;
 
-    state
-        .bridge_state
-        .mint(&message, height)
-        .map_err(|e| e.to_string())?;
+    if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
+        state
+            .bridge_state
+            .mint_with_certificate(&message, height, &finality_cert)
+            .map_err(|e| e.to_string())?;
+    } else {
+        state
+            .bridge_state
+            .mint(&message, height)
+            .map_err(|e| e.to_string())?;
+    }
     // The supply-creating path: the on-chain counterpart of the asset
     // arriving from the bridge is minted here, both legs under the fixed
     // ceiling.
@@ -463,6 +524,37 @@ pub fn burn_with_event(
     reserve: u64,
     height: u64,
 ) -> Result<DomainEvent, String> {
+    // `expiry_height == 0` means "no refund window": the burn is final and
+    // no sweep ever refunds it. A nonzero expiry must still be live.
+    if request.expiry_height != 0 && request.expiry_height <= height {
+        return Err(format!(
+            "Bridge burn expiry must be above current block height (current {height}, expiry {})",
+            request.expiry_height
+        ));
+    }
+    if request.expiry_height
+        > height.saturating_add(crate::cross_domain::bridge::MAX_BURN_EXPIRY_BLOCKS)
+    {
+        return Err(format!(
+            "Bridge burn expiry exceeds the protocol window (current height {height}, expiry {}, max window {} blocks)",
+            request.expiry_height,
+            crate::cross_domain::bridge::MAX_BURN_EXPIRY_BLOCKS
+        ));
+    }
+    if let Some(domain_cfg) = state.settlement.domains.get(request.domain) {
+        if domain_cfg.status != crate::domain::types::DomainStatus::Active {
+            return Err(format!(
+                "Bridge burn domain {} is not active (status={:?})",
+                request.domain, domain_cfg.status
+            ));
+        }
+        if !domain_cfg.bridge_enabled {
+            return Err(format!(
+                "Bridge burn disabled for domain {}",
+                request.domain
+            ));
+        }
+    }
     let message_id = request.message_id;
     // Burn is the debit half of mint. The recipient
     // holds what the mint credited to it - the amount less the relayer fee -
@@ -531,6 +623,41 @@ pub fn unlock_from_verified_event(
     proven: &ProvenBridgeEvent,
     height: u64,
 ) -> Result<(), String> {
+    let domain = state
+        .settlement
+        .domains
+        .get(proven.domain)
+        .ok_or_else(|| format!("Bridge target domain {} is not registered", proven.domain))?;
+    if !domain.bridge_enabled {
+        return Err(format!(
+            "Bridge unlock disabled for domain {}",
+            proven.domain
+        ));
+    }
+    crate::settlement::finality_gate::enforce_domain_not_refuted(
+        &state.settlement,
+        height,
+        crate::settlement::finality_gate::ValueGate::BridgeUnlock,
+        proven.domain,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::settlement::finality_gate::enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        crate::settlement::finality_gate::ValueGate::BridgeUnlock,
+        proven.domain,
+    )
+    .map_err(|e| e.to_string())?;
+    ensure_domain_class_intake(state, proven.domain, proven.height)?;
+    // A finalized commitment may arrive out of order and sit staged in the
+    // commitment registry until its parent chain links up; bridge unlock may
+    // not consume it before `last_committed_height` reaches `proven.height`.
+    if proven.height > domain.last_committed_height {
+        return Err(format!(
+            "Bridge target commitment at height {} is not on the applied domain chain (tip {})",
+            proven.height, domain.last_committed_height
+        ));
+    }
+
     let verified = verify_domain_event_proof(
         state,
         proven.domain,
@@ -565,40 +692,13 @@ pub fn unlock_from_verified_event(
         .ok_or_else(|| "Verified bridge burn message is missing correlation id".to_string())?;
     let transfer = state
         .bridge_state
-        .transfer(&transfer_id)
-        .ok_or_else(|| "Unknown bridge transfer".to_string())?;
+        .verify_burn_message_matches_transfer(&transfer_id, &message)
+        .map_err(|e| e.to_string())?;
     crate::cross_domain::bridge::check_burn_matches_lock_domain(
         transfer.source_domain,
         message.target_domain,
     )
     .map_err(|e| e.to_string())?;
-    if transfer.target_domain != message.source_domain {
-        return Err("Verified bridge burn source domain mismatch".into());
-    }
-    if transfer.source_domain != message.target_domain {
-        return Err("Verified bridge burn target domain mismatch".into());
-    }
-    if transfer.recipient != message.sender {
-        return Err("Verified bridge burn sender mismatch".into());
-    }
-    if transfer.owner != message.recipient {
-        return Err("Verified bridge burn recipient mismatch".into());
-    }
-    // The burn payload commits the Ethereum destination.
-    let expected_payload_hash = match transfer.recipient_eth {
-        Some(recipient_eth) => crate::cross_domain::bridge::bridge_burn_payload_hash(
-            transfer.asset_id,
-            transfer.amount.get(),
-            &recipient_eth,
-        ),
-        None => crate::cross_domain::bridge::bridge_payload_hash(
-            transfer.asset_id,
-            transfer.amount.get(),
-        ),
-    };
-    if message.payload_hash != expected_payload_hash {
-        return Err("Verified bridge burn payload does not match transfer".into());
-    }
     // Credit the exact units the burn debited, never a fresh split from
     // live fee parameters.
     if transfer.burned_amount == 0 {
@@ -610,11 +710,33 @@ pub fn unlock_from_verified_event(
         .get_balance(&owner)
         .checked_add(returned)
         .ok_or_else(|| "Bridge unlock (owner credit) would overflow".to_string())?;
+    if state.external_roots.contains_key(&message.source_domain) {
+        state
+            .bridge_state
+            .economic_guard
+            .ensure_domain_configured(message.source_domain)
+            .map_err(|e| e.to_string())?;
+    }
 
-    state
+    let bridge_before = state.bridge_state.clone();
+    if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
+        state
+            .bridge_state
+            .unlock_with_certificate(transfer_id, message.source_domain, height, &finality_cert)
+            .map_err(|e| e.to_string())?;
+    } else {
+        state
+            .bridge_state
+            .unlock(transfer_id, message.source_domain, height)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = state
         .bridge_state
-        .unlock(transfer_id, message.source_domain, height)
-        .map_err(|e| e.to_string())?;
+        .record_burn_message_processed(&message, height)
+    {
+        state.bridge_state = bridge_before;
+        return Err(e.to_string());
+    }
     state
         .try_add_balance(&owner, returned)
         .map_err(|e| format!("Bridge unlock (owner credit): {e}"))
@@ -644,7 +766,29 @@ pub fn submit_relay_proof(
             .relayer
             .pending_relay(&message_id)
             .ok_or_else(|| format!("no pending relay for message {}", hex::encode(message_id)))?;
+        if pending.source_event.domain_id != source_domain {
+            return Err(format!(
+                "pending relay originates from domain {}, not caller-supplied domain {source_domain}",
+                pending.source_event.domain_id
+            ));
+        }
         let source_height = pending.source_event.domain_height;
+        let domain = state
+            .settlement
+            .domains
+            .get(source_domain)
+            .ok_or_else(|| format!("Unknown bridge source domain {source_domain}"))?;
+        if matches!(domain.kind, crate::domain::types::ConsensusKind::PoW)
+            && domain.finality_adapter != POW_HEADER_CHAIN_ADAPTER
+        {
+            return Err(
+                "Bridge relay from PoW domains requires pow-header-chain-v1 finality".into(),
+            );
+        }
+        if !domain.bridge_enabled {
+            return Err(format!("Bridge relay disabled for domain {source_domain}"));
+        }
+        ensure_domain_class_intake(state, source_domain, source_height)?;
         let commitment = state
             .settlement
             .commitments
@@ -654,13 +798,34 @@ pub fn submit_relay_proof(
                     "No committed event root for domain {source_domain} at height {source_height}"
                 )
             })?;
+        let has_conflict = state
+            .settlement
+            .commitments
+            .commitments_for_global_block()
+            .into_iter()
+            .filter(|c| c.domain_id == source_domain && c.domain_height == source_height)
+            .any(|c| {
+                c.domain_block_hash != commitment.domain_block_hash
+                    || c.event_root != commitment.event_root
+            });
+        if has_conflict {
+            return Err(format!(
+                "conflicting commitments recorded for domain {source_domain} at height {source_height}; refusing ambiguous relay"
+            ));
+        }
+        if source_height > domain.last_committed_height {
+            return Err(format!(
+                "Bridge source commitment at height {source_height} is not on the applied domain chain (tip {})",
+                domain.last_committed_height
+            ));
+        }
         // The root is the root of trust only when the commitment's finality
         // proof binds it. A PoS or BFT certificate signs the checkpoint hash
         // and nothing else, so under one of those the event root is the
         // submitter's claim and a relay proven against it would mint from a
         // message the source domain never emitted.
-        if !crate::settlement::domains::CommitmentAttestation::for_kind(&commitment.consensus_kind)
-            .event_root
+        if !crate::settlement::domains::CommitmentAttestation::for_domain(domain).event_root
+            || commitment.event_root == [0u8; 32]
         {
             return Err(format!(
                 "domain {source_domain} height {source_height}: event root is not bound by the \
@@ -720,15 +885,29 @@ fn apply_relay_effects(
             state
                 .ensure_mint_headroom(minted)
                 .map_err(|e| format!("Bridge relay mint: {e}"))?;
+            if state.external_roots.contains_key(&message.source_domain) {
+                state
+                    .bridge_state
+                    .economic_guard
+                    .ensure_domain_configured(message.source_domain)
+                    .map_err(|e| e.to_string())?;
+            }
             ensure_relay_credits_fit(
                 state,
                 (transfer.recipient, final_amount.get()),
                 (relayer, fee.get()),
             )?;
-            state
-                .bridge_state
-                .mint(message, height)
-                .map_err(|e| e.to_string())?;
+            if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
+                state
+                    .bridge_state
+                    .mint_with_certificate(message, height, &finality_cert)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                state
+                    .bridge_state
+                    .mint(message, height)
+                    .map_err(|e| e.to_string())?;
+            }
             state
                 .try_mint_balance(&transfer.recipient, final_amount.get())
                 .map_err(|e| format!("Bridge relay mint (recipient): {e}"))?;
@@ -745,8 +924,8 @@ fn apply_relay_effects(
             })?;
             let transfer = state
                 .bridge_state
-                .get_transfer(&transfer_id)
-                .ok_or_else(|| "Unknown bridge transfer".to_string())?
+                .verify_burn_message_matches_transfer(&transfer_id, message)
+                .map_err(|e| e.to_string())?
                 .clone();
             crate::cross_domain::bridge::check_burn_matches_lock_domain(
                 transfer.source_domain,
@@ -758,10 +937,37 @@ fn apply_relay_effects(
             }
             let returned = transfer.burned_amount;
             ensure_relay_credits_fit(state, (transfer.owner, returned), (relayer, 0))?;
-            state
+            if state.external_roots.contains_key(&message.source_domain) {
+                state
+                    .bridge_state
+                    .economic_guard
+                    .ensure_domain_configured(message.source_domain)
+                    .map_err(|e| e.to_string())?;
+            }
+            let bridge_before = state.bridge_state.clone();
+            if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
+                state
+                    .bridge_state
+                    .unlock_with_certificate(
+                        transfer_id,
+                        message.source_domain,
+                        height,
+                        &finality_cert,
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                state
+                    .bridge_state
+                    .unlock(transfer_id, message.source_domain, height)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Err(e) = state
                 .bridge_state
-                .unlock(transfer_id, message.source_domain, height)
-                .map_err(|e| e.to_string())?;
+                .record_burn_message_processed(message, height)
+            {
+                state.bridge_state = bridge_before;
+                return Err(e.to_string());
+            }
             state
                 .try_add_balance(&transfer.owner, returned)
                 .map_err(|e| format!("Bridge relay unlock overflow (owner): {e}"))?;
@@ -814,6 +1020,244 @@ fn ensure_carrier(state: &AccountState, sender: &Address) -> Result<(), BridgeTx
     }
 }
 
+/// The quantum-alarm intake rule for a bridge door. The class of the source
+/// domain is the one its finality adapter observed, never one a proof claims;
+/// a domain nothing has been observed for falls back to the class its
+/// consensus kind implies. Non-active (e.g. Isolate-frozen) domains are
+/// refused outright, Watch holds classical-class sources from the Budlum
+/// height their commitment was accepted at, and Restrict / Isolate stops them.
+fn ensure_domain_class_intake(
+    state: &AccountState,
+    domain_id: DomainId,
+    domain_height: u64,
+) -> Result<(), String> {
+    use crate::crypto::facts::QuantumClass;
+    use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| format!("Unknown bridge domain {domain_id}"))?;
+    if domain.status != crate::domain::DomainStatus::Active {
+        return Err(format!(
+            "Bridge domain {domain_id} is not active (status={:?})",
+            domain.status
+        ));
+    }
+    let class = state
+        .settlement
+        .domains
+        .observed(domain_id)
+        .quantum_class()
+        .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind));
+    if class != QuantumClass::Classical {
+        return Ok(());
+    }
+    match classical_intake(state.settlement.quantum.alarm()) {
+        ClassicalIntake::Open => Ok(()),
+        ClassicalIntake::Stopped => Err(format!(
+            "the quantum alarm has stopped the intake of classical-class value from domain {domain_id}"
+        )),
+        ClassicalIntake::Wait(blocks) => {
+            let anchored_at = state
+                .settlement
+                .commitments
+                .earliest_accepted_height(domain_id, domain_height)
+                .ok_or_else(|| {
+                    format!(
+                        "classical-class bridge event from domain {domain_id} is held by the quantum alarm: its commitment is not anchored on Budlum"
+                    )
+                })?;
+            let ready = anchored_at.saturating_add(blocks);
+            if state.current_block_height < ready {
+                return Err(format!(
+                    "classical-class bridge event from domain {domain_id} is held by the quantum alarm until height {ready} (anchored at {anchored_at})"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Configure or update the adaptive escrow ceiling and optional prover bond
+/// guarding bridge flows for `domain_id`.
+///
+/// WIRING: production bridge economic-guard configuration entry point paired
+/// with [`crate::cross_domain::bridge::BridgeState::mint`],
+/// [`crate::cross_domain::bridge::BridgeState::unlock`], and
+/// [`report_bridge_contradiction`].
+///
+/// # Errors
+///
+/// Returns an error string when `policy` violates protocol bounds, when the
+/// new bond names an address other than `caller`, or when a recorded bond
+/// held by someone else would be displaced or released.
+pub fn configure_domain_economic_guard(
+    state: &mut AccountState,
+    caller: &Address,
+    domain_id: DomainId,
+    policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+    prover_bond: Option<crate::cross_domain::external::prover::ProverBond>,
+) -> Result<(), String> {
+    // The bond is spendable balance moved into slashable escrow: only its
+    // owner may pledge it, and only the recorded owner may displace or
+    // release what is already locked. Without these two checks any caller
+    // could escrow a stranger's balance or evict a domain's live backing.
+    if let Some(bond) = &prover_bond {
+        if bond.prover != *caller {
+            return Err("Bridge economic guard bond must pledge the caller's own balance".into());
+        }
+    }
+    let prior_bond = state
+        .bridge_state
+        .economic_guard
+        .record(domain_id)
+        .and_then(|r| r.prover_bond.as_ref())
+        .map(|b| (b.prover, b.live_atoms()));
+    if let Some((old_prover, old_atoms)) = prior_bond {
+        if old_atoms > 0 && old_prover != *caller {
+            return Err("Only the recorded bond owner may displace or release its bond".into());
+        }
+    }
+    let new_bond_spec = match &prover_bond {
+        None => None,
+        Some(b) => {
+            let live = u64::try_from(b.live_atoms())
+                .map_err(|_| "Prover bond exceeds u64 escrow representation".to_string())?;
+            Some((b.prover, live))
+        }
+    };
+    let guard_before = state.bridge_state.economic_guard.clone();
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(domain_id, policy, prover_bond)
+        .map_err(|e| e.to_string())?;
+
+    if let Some((old_prover, old_atoms)) = prior_bond {
+        if old_atoms > 0 {
+            let old_u64 = if let Ok(v) = u64::try_from(old_atoms) {
+                v
+            } else {
+                state.bridge_state.economic_guard = guard_before;
+                return Err("Existing prover bond exceeds u64 escrow representation".into());
+            };
+            if let Err(err) = state.release_external_bond(&old_prover, old_u64) {
+                state.bridge_state.economic_guard = guard_before;
+                return Err(format!("Bridge economic guard bond release: {err}"));
+            }
+        }
+    }
+    if let Some((new_prover, new_u64)) = new_bond_spec {
+        if new_u64 > 0 {
+            if let Err(err) = state.lock_external_bond(&new_prover, new_u64) {
+                if let Some((old_prover, old_atoms)) = prior_bond {
+                    if let Ok(old_u64) = u64::try_from(old_atoms) {
+                        if old_u64 > 0 {
+                            let _ = state.lock_external_bond(&old_prover, old_u64);
+                        }
+                    }
+                }
+                state.bridge_state.economic_guard = guard_before;
+                return Err(format!("Bridge economic guard bond lock: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refresh a guarded external domain's verified `SecurityBacking` from a
+/// cryptographic consensus proof (`restaking-avs-v1`, `auxpow-pop-v1`, or
+/// `simplex-bft-v1`).
+///
+/// WIRING: production bridge adapter-backing refresh entry point updating the
+/// consensus-committed [`crate::cross_domain::bridge::BridgeState::economic_guard`].
+///
+/// # Errors
+///
+/// Returns an error string when the domain is unknown, frozen, or the adapter
+/// rejects `evidence` under `verification_policy`.
+pub fn refresh_domain_economic_backing(
+    state: &mut AccountState,
+    domain_id: DomainId,
+    adapter_cfg: &crate::cross_domain::economic_guard::GuardedExternalAdapter,
+    evidence: &crate::cross_domain::external::spec::RawConsensusEvidence,
+    verification_policy: &crate::cross_domain::external::spec::VerificationPolicy,
+) -> Result<crate::cross_domain::external::spec::FinalityAttestation, String> {
+    state
+        .bridge_state
+        .economic_guard
+        .refresh_backing_from_adapter(domain_id, adapter_cfg, evidence, verification_policy)
+        .map_err(|e| e.to_string())
+}
+
+/// Verify permissionless contradiction or equivocation evidence against a
+/// guarded bridge domain, freeze its bridge flows without any admin key, slash
+/// its attached prover bond, and credit the challenger's bounded reward.
+///
+/// WIRING: production bridge prover-fraud slashing entry point closing the
+/// contradiction slash loop over
+/// [`crate::cross_domain::bridge::BridgeState::economic_guard`].
+///
+/// # Errors
+///
+/// Returns an error string if verification fails, the evidence was already
+/// consumed, or crediting `challenger` would overflow `u64`.
+pub fn report_bridge_contradiction(
+    state: &mut AccountState,
+    domain_id: DomainId,
+    evidence: &crate::cross_domain::economic_guard::ContradictionEvidence,
+    challenger: Address,
+    height: u64,
+) -> Result<crate::cross_domain::economic_guard::ContradictionOutcome, String> {
+    let guard_before = state.bridge_state.economic_guard.clone();
+    let outcome = state
+        .bridge_state
+        .economic_guard
+        .submit_contradiction(domain_id, evidence, challenger, height)
+        .map_err(|e| e.to_string())?;
+    if outcome.slashed_bond_atoms > 0 {
+        let Some(prover) = outcome.slashed_prover else {
+            state.bridge_state.economic_guard = guard_before;
+            return Err("Slashed bond outcome missing prover address".into());
+        };
+        let slashed_u64 = if let Ok(v) = u64::try_from(outcome.slashed_bond_atoms) {
+            v
+        } else {
+            state.bridge_state.economic_guard = guard_before;
+            return Err("Slashed bond exceeds u64 escrow representation".into());
+        };
+        let reward_u64 = if let Ok(v) = u64::try_from(outcome.challenger_reward_atoms) {
+            v
+        } else {
+            state.bridge_state.economic_guard = guard_before;
+            return Err("Challenger reward exceeds u64 escrow representation".into());
+        };
+        if let Err(err) = state.slash_external_bond(&prover, slashed_u64, reward_u64, &challenger) {
+            state.bridge_state.economic_guard = guard_before;
+            return Err(format!("Bridge contradiction bond slash: {err}"));
+        }
+    }
+    Ok(outcome)
+}
+
+/// Bind `state.bridge_state.economic_guard` to `chain_id`'s fail-closed policy
+/// mode: strict mandatory domain policies on mainnet (`45260`) and public
+/// testnet (`45261`), permissive internal-domain mode on local devnets.
+///
+/// WIRING: production chain-mode configuration helper pairing
+/// [`crate::cross_domain::economic_guard::BridgeEconomicGuard::for_chain_id`]
+/// with consensus-committed bridge state.
+pub fn enable_chain_economic_guard_mode(state: &mut AccountState, chain_id: u64) -> bool {
+    let strict = crate::cross_domain::economic_guard::BridgeEconomicGuard::for_chain_id(chain_id)
+        .requires_configured_domains();
+    state
+        .bridge_state
+        .economic_guard
+        .set_require_configured_domains(strict);
+    strict
+}
+
 /// Apply one bridge write to `state`.
 ///
 /// # Errors
@@ -834,6 +1278,17 @@ pub fn execute_bridge_tx(
                 .operator;
             if operator != Some(ctx.sender) {
                 return Err(BridgeTxError::NotTheOperator(*domain));
+            }
+            // Public registrations live in a domain namespace. Existing
+            // legacy rows remain readable, but no operator can occupy the id
+            // another domain will need: the first four bytes unambiguously
+            // name the declaring domain.
+            if !asset_id.is_namespaced_for(*domain) {
+                return Err(refused(format!(
+                    "a bridge asset id must be namespaced by its declaring domain: \
+                     the id names domain {}, the transaction declares domain {domain}",
+                    asset_id.namespace_domain()
+                )));
             }
             register_asset(state, *asset_id, *domain).map_err(refused)
         }
@@ -965,7 +1420,7 @@ mod tests {
         let (mut state, operator) = bridged();
         let stranger = Address::from([0xEE; 32]);
         let tx = BridgeTx::RegisterAsset {
-            asset_id: AssetId([0xB6; 32]),
+            asset_id: AssetId::for_domain(1, b"operator-owned asset"),
             domain: 1,
         };
         assert_eq!(
@@ -974,6 +1429,41 @@ mod tests {
         );
         let root_before = state.bridge_state.root();
         execute_bridge_tx(&mut state, &ctx(operator), &tx).unwrap();
+        assert_ne!(state.bridge_state.root(), root_before);
+    }
+
+    #[test]
+    fn one_domain_cannot_squat_another_domains_asset_namespace() {
+        let (mut state, domain_one_operator) = bridged();
+        let domain_two_operator = state
+            .settlement
+            .domains
+            .get(2)
+            .and_then(|domain| domain.operator)
+            .expect("domain two has an operator");
+        let domain_two_asset = AssetId::for_domain(2, b"canonical-local-asset");
+        assert_eq!(domain_two_asset.namespace_domain(), 2);
+        assert!(!domain_two_asset.is_namespaced_for(1));
+
+        let claim_for_one = BridgeTx::RegisterAsset {
+            asset_id: domain_two_asset,
+            domain: 1,
+        };
+        let root_before = state.bridge_state.root();
+        let error = execute_bridge_tx(&mut state, &ctx(domain_one_operator), &claim_for_one)
+            .expect_err("domain one must not occupy domain two's namespace");
+        assert!(error.to_string().contains("namespaced"), "{error}");
+        assert_eq!(state.bridge_state.root(), root_before);
+
+        execute_bridge_tx(
+            &mut state,
+            &ctx(domain_two_operator),
+            &BridgeTx::RegisterAsset {
+                asset_id: domain_two_asset,
+                domain: 2,
+            },
+        )
+        .expect("the namespace owner can register its id");
         assert_ne!(state.bridge_state.root(), root_before);
     }
 
@@ -1087,12 +1577,8 @@ mod tests {
         ));
         assert_eq!(state.spendable_balance(&team), 0);
 
-        let err = execute_bridge_tx(
-            &mut state,
-            &ctx(team),
-            &BridgeTx::Lock(lock_request(1_000)),
-        )
-        .unwrap_err();
+        let err = execute_bridge_tx(&mut state, &ctx(team), &BridgeTx::Lock(lock_request(1_000)))
+            .unwrap_err();
         assert!(matches!(err, BridgeTxError::Unfunded { .. }));
         let req = lock_request(1_000);
         let direct = lock(&mut state, team, &req, FEE, 5);
@@ -1143,8 +1629,8 @@ mod tests {
 
         // Anchor domain 10 commitment at height 1 with lock_event in its tree.
         let mut d10_tree = DomainEventTree::new();
-        let d10_idx = d10_tree.push(lock_event.clone());
-        let d10_proof = d10_tree.proof(d10_idx).unwrap();
+        d10_tree.push(lock_event.clone());
+        let d10_proof = d10_tree.proof(0).unwrap();
         let d10_hash = [0xD1; 32];
         let d10_comm = DomainCommitment {
             domain_id: 10,
@@ -1160,7 +1646,7 @@ mod tests {
             timestamp_ms: 1_000,
             sequence: 0,
             producer: None,
-            state_updates: vec![],
+            state_updates: std::collections::BTreeMap::new(),
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
@@ -1196,8 +1682,8 @@ mod tests {
 
         // Anchor domain 11 commitment at height 1 with burn_event in its tree.
         let mut d11_tree = DomainEventTree::new();
-        let d11_idx = d11_tree.push(burn_event.clone());
-        let d11_proof = d11_tree.proof(d11_idx).unwrap();
+        d11_tree.push(burn_event.clone());
+        let d11_proof = d11_tree.proof(0).unwrap();
         let d11_hash = [0xD2; 32];
         let d11_comm = DomainCommitment {
             domain_id: 11,
@@ -1213,7 +1699,7 @@ mod tests {
             timestamp_ms: 2_000,
             sequence: 0,
             producer: None,
-            state_updates: vec![],
+            state_updates: std::collections::BTreeMap::new(),
         };
         accept_verified_commitment(&mut state, d11_comm).unwrap();
 
@@ -1233,5 +1719,367 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.get_balance(&owner), 9_000 + FEE + minted_balance);
+    }
+
+    #[test]
+    fn bridge_value_doors_enforce_quantum_alarm_intake_ladder() {
+        use crate::crypto::facts::{CryptoFacts, ObservedScheme};
+        use crate::domain::types::DomainCommitment;
+        use crate::security::quantum_canary::{CanaryClaim, CanaryId};
+
+        let mut state = AccountState::new();
+        let mut dom = crate::domain::plugin::default_domain(
+            7,
+            crate::domain::ConsensusKind::PoW,
+            7007,
+            POW_HEADER_CHAIN_ADAPTER,
+            1,
+        );
+        dom.bridge_enabled = true;
+        dom.last_committed_height = 10;
+        state.settlement.domains.register(dom).unwrap();
+
+        let mut facts = CryptoFacts::new();
+        facts.record(ObservedScheme::Secp256k1);
+        state.settlement.domains.record_observed(7, &facts);
+
+        let commitment = DomainCommitment {
+            domain_id: 7,
+            domain_height: 10,
+            domain_block_hash: [0x11; 32],
+            parent_domain_block_hash: [0u8; 32],
+            state_root: [0x22; 32],
+            tx_root: [0x33; 32],
+            event_root: [0x44; 32],
+            finality_proof_hash: [0x55; 32],
+            consensus_kind: crate::domain::ConsensusKind::PoW,
+            validator_set_hash: [0u8; 32],
+            timestamp_ms: 1_000,
+            sequence: 0,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+        };
+        state
+            .settlement
+            .commitments
+            .insert_at_height(commitment, 20)
+            .unwrap();
+
+        // Clear alarm: allowed.
+        ensure_domain_class_intake(&state, 7, 10).expect("clear alarm allows classical domain");
+
+        // Watch alarm (Ecc192): held before anchored_at + wait, allowed once elapsed.
+        state.current_block_height = 25;
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc192,
+            CanaryClaim {
+                commit_height: 24,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: 25,
+            },
+        );
+        let held = ensure_domain_class_intake(&state, 7, 10).unwrap_err();
+        assert!(held.contains("held by the quantum alarm"), "{held}");
+
+        state.current_block_height =
+            20 + crate::security::alarm_effects::CLASSICAL_MESSAGE_WAIT_BLOCKS;
+        ensure_domain_class_intake(&state, 7, 10).expect("Watch hold releases after wait blocks");
+
+        // Restrict alarm (Ecc224): stopped outright even after wait.
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc224,
+            CanaryClaim {
+                commit_height: state.current_block_height,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: state.current_block_height + 1,
+            },
+        );
+        let stopped = ensure_domain_class_intake(&state, 7, 10).unwrap_err();
+        assert!(stopped.contains("stopped the intake"), "{stopped}");
+    }
+
+    #[test]
+    fn bridge_lock_rejects_unbounded_expiry_height() {
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let base = lock_request(100);
+        let over_window = LockRequest {
+            expiry_height: base.source_height + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS + 1,
+            ..base.clone()
+        };
+        assert!(lock(&mut state, owner, &over_window, FEE, 5).is_err());
+
+        let max_uint = LockRequest {
+            expiry_height: u64::MAX,
+            ..base.clone()
+        };
+        assert!(lock(&mut state, owner, &max_uint, FEE, 5).is_err());
+
+        let at_limit = LockRequest {
+            expiry_height: 5 + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS,
+            ..base.clone()
+        };
+        assert!(lock(&mut state, owner, &at_limit, FEE, 5).is_ok());
+
+        // A far-future caller-supplied `source_height` cannot extend the
+        // expiry window past `height + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS`.
+        let forged_source = LockRequest {
+            source_height: 10_000_000,
+            expiry_height: 10_000_500,
+            ..base
+        };
+        assert!(lock(&mut state, owner, &forged_source, FEE, 5).is_err());
+    }
+
+    #[test]
+    fn verify_domain_event_proof_refuses_unattested_bitcoin_spv_event_root() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::{ConsensusKind, DomainCommitment, BITCOIN_SPV_ADAPTER};
+        use std::collections::BTreeMap;
+
+        let mut state = AccountState::new();
+        let domain_id = 77;
+        let domain = default_domain(domain_id, ConsensusKind::PoW, 8332, BITCOIN_SPV_ADAPTER, 6);
+        state.settlement.domains.register(domain).expect("register");
+
+        let forged_event = DomainEvent {
+            domain_id,
+            domain_height: 1,
+            event_index: 0,
+            emitter: Address::from([0x12; 32]),
+            kind: DomainEventKind::Custom("forged".into()),
+            payload_hash: [0xde; 32],
+            message: None,
+        };
+        let mut tree = DomainEventTree::new();
+        tree.push(forged_event.clone());
+        let proof = tree.proof(0).expect("event proof");
+        let commitment = DomainCommitment {
+            domain_id,
+            domain_height: 1,
+            domain_block_hash: [0x42; 32],
+            parent_domain_block_hash: [0x01; 32],
+            state_root: [0u8; 32],
+            tx_root: [0x55; 32],
+            event_root: tree.root(),
+            finality_proof_hash: [0x66; 32],
+            consensus_kind: ConsensusKind::PoW,
+            validator_set_hash: [0u8; 32],
+            producer: Some(Address::from([0x77; 32])),
+            timestamp_ms: 1,
+            sequence: 1,
+            state_updates: BTreeMap::new(),
+        };
+        state
+            .settlement
+            .commitments
+            .insert_at_height(commitment, 1)
+            .expect("insert commitment");
+
+        let err =
+            verify_domain_event_proof(&state, domain_id, 1, 1, [0x42; 32], forged_event, &proof)
+                .expect_err("bitcoin-spv-v1 headers never bind event_root");
+        assert_eq!(err, ProofVerificationError::UnattestedEventRoot);
+    }
+
+    #[test]
+    fn burn_with_event_refuses_unbounded_horizon_and_accepts_final_zero_expiry() {
+        let (mut state, _) = bridged();
+        state.current_block_height = 50;
+        let owner = Address::from([0x51; 32]);
+        let recipient = Address::from([0x22; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        state.add_balance(&recipient, 2_000 + FEE);
+        let (transfer, lock_ev) = lock(&mut state, owner, &lock_request(1_000), FEE, 10).unwrap();
+        state
+            .bridge_state
+            .mint(&lock_ev.message.unwrap(), 15)
+            .unwrap();
+
+        let root_before = state.bridge_state.root();
+        let immortal = BurnRequest {
+            message_id: transfer.message_id,
+            domain: 2,
+            domain_height: u64::MAX - 20,
+            event_index: 0,
+            expiry_height: u64::MAX - 10,
+            recipient_eth: [0x55; 20],
+        };
+        let err = burn_with_event(&mut state, &immortal, FEE, 50)
+            .expect_err("caller domain_height near u64::MAX must be refused");
+        assert!(err.contains("expiry"), "got: {err}");
+        assert_eq!(state.bridge_state.root(), root_before);
+
+        let same_block = BurnRequest {
+            domain_height: 10,
+            expiry_height: 50,
+            ..immortal
+        };
+        let serr = burn_with_event(&mut state, &same_block, FEE, 50)
+            .expect_err("expiry_height == current block height must be refused");
+        assert!(serr.contains("expiry"), "got: {serr}");
+        assert_eq!(state.bridge_state.root(), root_before);
+
+        // `expiry_height == 0` is the final burn: no refund window, no sweep.
+        // The door accepts it and the burn lands.
+        let zero_exp = BurnRequest {
+            domain_height: 50,
+            expiry_height: 0,
+            ..immortal
+        };
+        burn_with_event(&mut state, &zero_exp, FEE, 50)
+            .expect("zero expiry_height is a final burn with no refund window");
+        assert_ne!(state.bridge_state.root(), root_before);
+    }
+
+    #[test]
+    fn relay_unlock_refuses_claimed_transfer_and_forged_burn_fields() {
+        use crate::cross_domain::message::CrossDomainMessageParams;
+
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x61; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let attacker = Address::from([0xEE; 32]);
+        let relayer = Address::from([0xCA; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        state.add_balance(&recipient, 2_000 + FEE);
+        let (transfer, lock_ev) = lock(&mut state, owner, &lock_request(1_000), FEE, 10).unwrap();
+        state
+            .bridge_state
+            .mint(&lock_ev.message.unwrap(), 12)
+            .unwrap();
+        let burn_ev = burn_with_event(
+            &mut state,
+            &BurnRequest {
+                message_id: transfer.message_id,
+                domain: 2,
+                domain_height: 20,
+                event_index: 0,
+                expiry_height: 400,
+                recipient_eth: [0xAB; 20],
+            },
+            FEE,
+            20,
+        )
+        .unwrap();
+        let real_burn = burn_ev.message.unwrap();
+
+        let forged_burn = CrossDomainMessage::new_correlated(
+            CrossDomainMessageParams {
+                source_domain: 2,
+                target_domain: 1,
+                source_height: 20,
+                event_index: 9,
+                nonce: 99,
+                sender: attacker,
+                recipient: owner,
+                payload_hash: [0xFF; 32],
+                kind: MessageKind::BridgeBurn,
+                expiry_height: 400,
+            },
+            transfer.message_id,
+        );
+        let owner_before = state.get_balance(&owner);
+        let ferr = apply_relay_effects(&mut state, &forged_burn, relayer, 25)
+            .expect_err("forged burn sender/payload must never unlock transfer");
+        assert!(
+            ferr.contains("sender") || ferr.contains("payload"),
+            "got: {ferr}"
+        );
+        assert_eq!(state.get_balance(&owner), owner_before);
+
+        state
+            .bridge_state
+            .record_claim_issued(&transfer.message_id, 25)
+            .unwrap();
+        let cerr = apply_relay_effects(&mut state, &real_burn, relayer, 30)
+            .expect_err("externally claimed burn must not unlock through relay");
+        assert!(cerr.contains("claim"), "got: {cerr}");
+        assert_eq!(state.get_balance(&owner), owner_before);
+    }
+
+    #[test]
+    fn submit_relay_proof_refuses_ambiguous_commitments_at_same_height() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45270, POW_HEADER_CHAIN_ADAPTER, 1);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45271, POW_HEADER_CHAIN_ADAPTER, 1);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+
+        let owner = Address::from([0x71; 32]);
+        let recipient = Address::from([0x72; 32]);
+        let relayer = Address::from([0x73; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let (_, lock_ev) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        let lock_id = lock_ev.message.as_ref().unwrap().message_id;
+
+        let mut tree_a = DomainEventTree::new();
+        tree_a.push(lock_ev);
+        let proof_a = tree_a.proof(0).unwrap();
+
+        let comm_a = DomainCommitment {
+            domain_id: 10,
+            domain_height: 1,
+            domain_block_hash: [0xA1; 32],
+            parent_domain_block_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0u8; 32],
+            event_root: tree_a.root(),
+            validator_set_hash: [0u8; 32],
+            consensus_kind: ConsensusKind::PoW,
+            finality_proof_hash: [0x21; 32],
+            timestamp_ms: 1_000,
+            sequence: 1,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+        };
+        let comm_b = DomainCommitment {
+            domain_block_hash: [0xB2; 32],
+            event_root: [0xEE; 32],
+            finality_proof_hash: [0x22; 32],
+            sequence: 2,
+            ..comm_a.clone()
+        };
+        state
+            .settlement
+            .commitments
+            .insert_at_height(comm_a, 1)
+            .unwrap();
+        state
+            .settlement
+            .commitments
+            .insert_at_height(comm_b, 1)
+            .unwrap();
+        if let Some(d) = state.settlement.domains.get_mut(10) {
+            d.last_committed_height = 1;
+        }
+
+        let err = submit_relay_proof(&mut state, lock_id, relayer, &proof_a, 10, 2)
+            .expect_err("conflicting commitments at same (domain, height) must fail closed");
+        assert!(
+            err.contains("conflicting") || err.contains("ambiguous"),
+            "got: {err}"
+        );
     }
 }

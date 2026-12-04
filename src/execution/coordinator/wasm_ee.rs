@@ -1,17 +1,21 @@
-//! WASM (CosmWasm ABI) execution environment (`EeId::WASM` = `0x02`) over `HostApi`.
+//! WASM (`CosmWasm` ABI) execution environment (`EeId::WASM` = `0x02`) over `HostApi`.
 //!
 //! Implements  items 1-3 and the WASM leg of :
 //! - Deterministic WebAssembly module validation: refuses IEEE-754 floating-point
 //!   types (`f32`/`f64`) and opcodes, enforces the 64 MiB (1024-page) memory ceiling,
 //!   and refuses IBC entry-point exports (`ibc_channel_*`, `ibc_packet_*`).
-//! - CosmWasm storage/contract namespaces (`ee/wasm/code`, `ee/wasm/contract`,
+//! - `CosmWasm` storage/contract namespaces (`ee/wasm/code`, `ee/wasm/contract`,
 //!   `ee/wasm/store`) backed strictly by `HostApi`.
 //! - Refuses `StakingMsg`, `DistributionMsg`, `GovMsg`, and `IbcMsg` messages.
 //! - Supports `BudlumMsg::UniversalCall` (`SubMsg` reply model), `BudlumQuery::UniversalView`,
 //!   CW20 (`cw20-base`), CW721 (`cw721-base`), and zero-balance UEL pointers to EVM.
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::execution::coordinator::assets::{
-    decode_pointer_bytecode, AssetStandard, PointerDescriptor,
+    is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
+    verify_canonical_pointer_bytecode, AssetStandard, MovePointerFlavor, MovePointerOp,
+    PointerDescriptor, SplPointerOp,
 };
 use crate::execution::coordinator::evm_ee::solidity_selector;
 use crate::execution::coordinator::state::{NS_WASM_CODE, NS_WASM_CONTRACT, NS_WASM_STORE};
@@ -19,9 +23,10 @@ use crate::execution::coordinator::universal_call::{
     has_reserved_static_prefix, unwrap_static_universal_input, wrap_static_universal_input,
     BudlumMsg,
 };
+use crate::object_layer::family::encoding::bech32_decode;
 use budlum_uel_abi::{
     BlockContext, BudAmount, CodeInfo, EeCall, EeCallKind, EeFault, EeId, EeIdentity, EeLog,
-    EeOutcome, EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostError, HostRead, Namespace,
+    EeOutcome, EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostRead, Namespace,
     OutcomeStatus, RefusalCode, UniversalCall,
 };
 use serde::{Deserialize, Serialize};
@@ -30,10 +35,10 @@ use sha3::Keccak256;
 
 /// Maximum WASM linear memory in 64 KiB pages (`1024 * 64 KiB = 64 MiB`, 8.3.5 item 1).
 pub const MAX_WASM_MEMORY_PAGES: u32 = 1_024;
-/// Maximum CosmWasm module bytecode size (2 MiB).
+/// Maximum `CosmWasm` module bytecode size (2 MiB).
 pub const MAX_WASM_CODE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Forbidden CosmWasm IBC export symbols (section 8.15 WASM row).
+/// Forbidden `CosmWasm` IBC export symbols (section 8.15 WASM row).
 pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
     "ibc_channel_open",
     "ibc_channel_connect",
@@ -43,7 +48,7 @@ pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
     "ibc_packet_timeout",
 ];
 
-/// Forbidden Cosmos / CosmWasm message families refused at runtime (section 8.15).
+/// Forbidden Cosmos / `CosmWasm` message families refused at runtime (section 8.15).
 pub const FORBIDDEN_COSMOS_SUBMSG_KEYS: &[&str] = &["staking", "distribution", "gov", "ibc"];
 
 fn read_leb_u32(buf: &[u8], cur: &mut usize) -> Result<u32, String> {
@@ -88,7 +93,15 @@ fn check_valtype_no_float(vt: u8) -> Result<(), String> {
 fn is_float_opcode(op: u8) -> bool {
     matches!(
         op,
-        0x2a | 0x2b | 0x38 | 0x39 | 0x43 | 0x44 | 0x5b..=0x66 | 0x8b..=0x9f | 0xa8..=0xbf
+        0x2a | 0x2b
+            | 0x38
+            | 0x39
+            | 0x43
+            | 0x44
+            | 0x5b..=0x66
+            | 0x8b..=0xa6
+            | 0xa8..=0xab
+            | 0xae..=0xbf
     )
 }
 
@@ -156,10 +169,17 @@ fn scan_code_body_no_floats(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a WebAssembly binary for UEL determinism, page limits, and CosmWasm rules.
+/// Validates a WebAssembly binary for UEL determinism, page limits, and `CosmWasm` rules.
+///
+/// # Errors
+///
+/// Returns an error if the bytecode uses a reserved pointer prefix, exceeds size or memory
+/// bounds, lacks valid WASM headers, uses floating-point instructions, or exports IBC symbols.
 pub fn validate_cosmwasm_bytecode(code: &[u8]) -> Result<(), String> {
-    if decode_pointer_bytecode(code).is_some() {
-        return Ok(());
+    if is_pointer_bytecode_prefixed(code) {
+        return Err(String::from(
+            "system pointer bytecode prefix is reserved for uel/assets",
+        ));
     }
     if code.len() > MAX_WASM_CODE_BYTES {
         return Err(String::from("WASM module exceeds 2 MiB size ceiling"));
@@ -269,7 +289,7 @@ pub fn validate_cosmwasm_bytecode(code: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds a minimal valid WebAssembly binary carrying CosmWasm exports
+/// Builds a minimal valid WebAssembly binary carrying `CosmWasm` exports
 /// (`instantiate`, `execute`, `query`) so tests and CW20/CW721 templates pass
 /// real binary validation.
 #[must_use]
@@ -280,11 +300,7 @@ pub fn build_valid_cosmwasm_module(export_names: &[&str], body_ops: &[u8]) -> Ve
     // Section 3: Function (1 func of type 0)
     wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
     // Section 5: Memory (min 1 page, max 256 pages <= 1024)
-    wasm.extend_from_slice(&[0x05, 0x04, 0x01, 0x01, 0x01, 0x80, 0x02]);
-    let fix_mem = wasm.len() - 5;
-    if let Some(len_slot) = wasm.get_mut(fix_mem) {
-        *len_slot = 0x05;
-    }
+    wasm.extend_from_slice(&[0x05, 0x05, 0x01, 0x01, 0x01, 0x80, 0x02]);
     // Section 7: Exports
     let mut exp_sec = vec![export_names.len() as u8];
     for name in export_names {
@@ -309,13 +325,13 @@ pub fn build_valid_cosmwasm_module(export_names: &[&str], body_ops: &[u8]) -> Ve
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WasmContractMeta {
-    code_hash: String,
-    creator: String,
-    label: String,
+pub(crate) struct WasmContractMeta {
+    pub(crate) code_hash: String,
+    pub(crate) creator: String,
+    pub(crate) label: String,
 }
 
-/// Stateless WASM (CosmWasm ABI) execution environment worker (`budlum-ee-wasm`).
+/// Stateless WASM (`CosmWasm` ABI) execution environment worker (`budlum-ee-wasm`).
 #[derive(Debug, Default, Clone)]
 pub struct WasmEe;
 
@@ -326,7 +342,7 @@ impl WasmEe {
     }
 }
 
-fn wasm_store_key(contract: &[u8], key: &[u8]) -> Vec<u8> {
+pub(crate) fn wasm_store_key(contract: &[u8], key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(contract.len() + 1 + key.len());
     out.extend_from_slice(contract);
     out.push(b':');
@@ -340,15 +356,100 @@ fn read_store(host: &dyn HostRead, contract: &[u8], key: &[u8]) -> Result<Option
         .map_err(|e| e.to_string())
 }
 
+/// BGU charged per byte of key plus value a `CosmWasm` store write stages.
+const WASM_STORE_BYTE_BGU: u64 = 200;
+/// BGU charged per byte of module code a `CosmWasm` deploy stores.
+const WASM_DEPLOY_BYTE_BGU: u64 = 200;
+/// Longest store key a message may produce. Every key is a short fixed prefix
+/// followed by names the caller chooses.
+const MAX_WASM_STORE_KEY_BYTES: usize = 1_280;
+/// Largest value one store entry may hold.
+const MAX_WASM_STORE_VALUE_BYTES: usize = 64 * 1024;
+
+/// The BGU a store write of `key` and `val` for `contract` costs.
+fn store_write_cost(contract: &[u8], key: &[u8], val: Option<&[u8]>) -> u64 {
+    let bytes = contract
+        .len()
+        .saturating_add(1)
+        .saturating_add(key.len())
+        .saturating_add(val.map_or(0, <[u8]>::len));
+    u64::try_from(bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(WASM_STORE_BYTE_BGU)
+}
+
+/// Stage one `CosmWasm` store write.
+///
+/// This is the only door a message has to `ee/wasm/store`, so the bound on an
+/// entry and the price of its bytes live here and not in the message that
+/// asked for it: a message shape cannot be cheaper than another, and a shape
+/// added later cannot be added unpriced. Consensus state grows by the key and
+/// the value, so the charge is linear in both, and a write the remaining
+/// budget cannot pay for fails the call.
 fn write_store(
     host: &mut dyn HostApi,
     contract: &[u8],
     key: &[u8],
     val: Option<&[u8]>,
 ) -> Result<(), String> {
+    if key.len() > MAX_WASM_STORE_KEY_BYTES {
+        return Err(String::from("CosmWasm storage key exceeds 1280 bytes"));
+    }
+    if val.is_some_and(|v| v.len() > MAX_WASM_STORE_VALUE_BYTES) {
+        return Err(String::from("CosmWasm storage value exceeds 64 KiB cap"));
+    }
     let ns = Namespace::new(NS_WASM_STORE).map_err(|e| e.to_string())?;
+    host.charge(store_write_cost(contract, key, val))
+        .map_err(|_| String::from("out of gas writing CosmWasm storage"))?;
     host.write(&ns, &wasm_store_key(contract, key), val)
         .map_err(|e| e.to_string())
+}
+
+fn load_contract_meta(
+    host: &dyn HostRead,
+    contract: &[u8],
+) -> Result<Option<WasmContractMeta>, String> {
+    let c_ns = Namespace::new(NS_WASM_CONTRACT).map_err(|e| e.to_string())?;
+    let Some(meta_b) = host.read(&c_ns, contract).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let meta: WasmContractMeta = serde_json::from_slice(&meta_b).map_err(|e| e.to_string())?;
+    Ok(Some(meta))
+}
+
+fn require_creator_or_self(
+    host: &dyn HostRead,
+    contract: &[u8],
+    sender_str: &str,
+) -> Result<(), String> {
+    let contract_str = String::from_utf8_lossy(contract);
+    if sender_str == contract_str.as_ref() {
+        return Ok(());
+    }
+    let Some(meta) = load_contract_meta(host, contract)? else {
+        return Err(String::from("unknown CosmWasm contract metadata"));
+    };
+    if meta.creator == sender_str {
+        Ok(())
+    } else {
+        Err(String::from("unauthorized CosmWasm creator action"))
+    }
+}
+
+fn require_authorized_writer(
+    host: &dyn HostRead,
+    contract: &[u8],
+    sender_str: &str,
+) -> Result<(), String> {
+    if require_creator_or_self(host, contract, sender_str).is_ok() {
+        return Ok(());
+    }
+    let allow_k = format!("sys:allowed_writer:{sender_str}");
+    if read_store(host, contract, allow_k.as_bytes())?.is_some_and(|v| v == b"1") {
+        Ok(())
+    } else {
+        Err(String::from("unauthorized CosmWasm storage write"))
+    }
 }
 
 fn load_wasm_code(host: &dyn HostRead, contract: &[u8]) -> Result<Vec<u8>, String> {
@@ -433,6 +534,7 @@ fn execute_wasm_pointer_to_evm(
             value: BudAmount(0),
             input: wrapped,
             gas_limit: gas_budget / 2 + 10_000,
+            is_static: read_only,
         })
         .map_err(|e| e.to_string())
     };
@@ -629,7 +731,259 @@ fn execute_wasm_pointer_to_evm(
             ures.output,
         ));
     }
-    Ok((OutcomeStatus::Revert, b"unsupported CW pointer action".to_vec()))
+    Ok((
+        OutcomeStatus::Revert,
+        b"unsupported CW pointer action".to_vec(),
+    ))
+}
+
+fn parse_wasm_party32(host: &dyn HostRead, home_ee: EeId, raw: &str) -> [u8; 32] {
+    let trimmed_raw = raw.trim();
+    if let Ok((hrp, bytes)) = bech32_decode(trimmed_raw) {
+        if hrp == "bud" {
+            if let Ok(arr32) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                let resolved = resolve_pointer_party_for_home(host, &arr32, home_ee);
+                if let Ok(mapped) = <[u8; 32]>::try_from(resolved.as_slice()) {
+                    return mapped;
+                }
+                return arr32;
+            }
+        }
+    }
+    let trimmed = trimmed_raw.trim_start_matches("0x");
+    if let Ok(bytes) = hex::decode(trimmed) {
+        if let Ok(arr32) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            let resolved = resolve_pointer_party_for_home(host, &arr32, home_ee);
+            if let Ok(mapped) = <[u8; 32]>::try_from(resolved.as_slice()) {
+                return mapped;
+            }
+            return arr32;
+        }
+    }
+    Sha256::digest(trimmed_raw.as_bytes()).into()
+}
+
+fn execute_wasm_pointer_to_svm_or_move(
+    ptr: &PointerDescriptor,
+    sender_str: &str,
+    msg_json: &serde_json::Value,
+    is_static: bool,
+    gas_budget: u64,
+    host: &mut dyn HostApi,
+) -> Result<(OutcomeStatus, Vec<u8>), String> {
+    let home_ee = EeId(ptr.home_ee);
+    if let Some(q_obj) = msg_json.get("query") {
+        if q_obj.get("token_info").is_some() {
+            let out = serde_json::to_vec(&serde_json::json!({
+                "name": ptr.name,
+                "symbol": ptr.symbol,
+                "decimals": ptr.decimals,
+            }))
+            .map_err(|e| e.to_string())?;
+            return Ok((OutcomeStatus::Success, out));
+        }
+        let (key_name, raw_payload) = if let Some(bal_q) = q_obj.get("balance") {
+            let owner = parse_wasm_party32(
+                host,
+                home_ee,
+                bal_q
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            );
+            let bytes = if home_ee == EeId::SVM {
+                serde_json::to_vec(&SplPointerOp::BalanceOf { owner }).map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_vec(&MovePointerOp::Balance {
+                    flavor: MovePointerFlavor::FungibleAsset,
+                    owner,
+                })
+                .map_err(|e| e.to_string())?
+            };
+            ("balance", bytes)
+        } else if let Some(alw_q) = q_obj.get("allowance") {
+            let owner = parse_wasm_party32(
+                host,
+                home_ee,
+                alw_q
+                    .get("owner")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            );
+            let party = parse_wasm_party32(
+                host,
+                home_ee,
+                alw_q
+                    .get("spender")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            );
+            let bytes = if home_ee == EeId::SVM {
+                serde_json::to_vec(&SplPointerOp::Allowance {
+                    owner,
+                    delegate: party,
+                })
+                .map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_vec(&MovePointerOp::Allowance {
+                    flavor: MovePointerFlavor::FungibleAsset,
+                    owner,
+                    spender: party,
+                })
+                .map_err(|e| e.to_string())?
+            };
+            ("allowance", bytes)
+        } else {
+            return Ok((
+                OutcomeStatus::Revert,
+                b"unsupported CW pointer query".to_vec(),
+            ));
+        };
+        let ures = host
+            .universal_call(UniversalCall {
+                from: EeIdentity {
+                    ee: EeId::WASM,
+                    id: sender_str.as_bytes().to_vec(),
+                },
+                to_ee: home_ee,
+                target: EeIdentity {
+                    ee: home_ee,
+                    id: ptr.home_ref.clone(),
+                },
+                value: BudAmount(0),
+                input: wrap_static_universal_input(&raw_payload),
+                gas_limit: gas_budget / 2 + 10_000,
+                is_static: true,
+            })
+            .map_err(|e| e.to_string())?;
+        if !ures.success {
+            return Ok((OutcomeStatus::Revert, ures.output));
+        }
+        let num = <[u8; 16]>::try_from(ures.output.as_slice()).map_or(0, u128::from_le_bytes);
+        let out = serde_json::to_vec(&serde_json::json!({ key_name: num.to_string() }))
+            .map_err(|e| e.to_string())?;
+        return Ok((OutcomeStatus::Success, out));
+    }
+
+    if is_static {
+        return Ok((OutcomeStatus::Revert, b"static CW pointer write".to_vec()));
+    }
+    let exec_obj = msg_json.get("execute").unwrap_or(msg_json);
+    let raw_payload = if let Some(tr) = exec_obj.get("transfer") {
+        let to = parse_wasm_party32(
+            host,
+            home_ee,
+            tr.get("recipient")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        );
+        let amount: u128 = tr
+            .get("amount")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if home_ee == EeId::SVM {
+            serde_json::to_vec(&SplPointerOp::Transfer { to, amount }).map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_vec(&MovePointerOp::Transfer {
+                flavor: MovePointerFlavor::FungibleAsset,
+                to,
+                amount,
+            })
+            .map_err(|e| e.to_string())?
+        }
+    } else if let Some(inc) = exec_obj
+        .get("increase_allowance")
+        .or_else(|| exec_obj.get("approve"))
+    {
+        let party = parse_wasm_party32(
+            host,
+            home_ee,
+            inc.get("spender")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        );
+        let amount: u128 = inc
+            .get("amount")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if home_ee == EeId::SVM {
+            serde_json::to_vec(&SplPointerOp::Approve {
+                delegate: party,
+                amount,
+            })
+            .map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_vec(&MovePointerOp::Approve {
+                flavor: MovePointerFlavor::FungibleAsset,
+                spender: party,
+                amount,
+            })
+            .map_err(|e| e.to_string())?
+        }
+    } else if let Some(tf) = exec_obj.get("transfer_from") {
+        let owner = parse_wasm_party32(
+            host,
+            home_ee,
+            tf.get("owner").and_then(|v| v.as_str()).unwrap_or_default(),
+        );
+        let to = parse_wasm_party32(
+            host,
+            home_ee,
+            tf.get("recipient")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        );
+        let amount: u128 = tf
+            .get("amount")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if home_ee == EeId::SVM {
+            serde_json::to_vec(&SplPointerOp::TransferFrom { owner, to, amount })
+                .map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_vec(&MovePointerOp::TransferFrom {
+                flavor: MovePointerFlavor::FungibleAsset,
+                owner,
+                to,
+                amount,
+            })
+            .map_err(|e| e.to_string())?
+        }
+    } else {
+        return Ok((
+            OutcomeStatus::Revert,
+            b"unsupported CW pointer action".to_vec(),
+        ));
+    };
+
+    let ures = host
+        .universal_call(UniversalCall {
+            from: EeIdentity {
+                ee: EeId::WASM,
+                id: sender_str.as_bytes().to_vec(),
+            },
+            to_ee: home_ee,
+            target: EeIdentity {
+                ee: home_ee,
+                id: ptr.home_ref.clone(),
+            },
+            value: BudAmount(0),
+            input: raw_payload,
+            gas_limit: gas_budget / 2 + 10_000,
+            is_static: false,
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((
+        if ures.success {
+            OutcomeStatus::Success
+        } else {
+            OutcomeStatus::Revert
+        },
+        ures.output,
+    ))
 }
 
 fn handle_cw_query(
@@ -693,6 +1047,10 @@ fn handle_cw_query(
     }
     if let Some(raw_q) = q_obj.get("raw") {
         let key_s = raw_q.as_str().unwrap_or_default();
+        let kv_key = format!("kv:{key_s}");
+        if let Some(val) = read_store(host, contract, kv_key.as_bytes())? {
+            return Ok(val);
+        }
         return Ok(read_store(host, contract, key_s.as_bytes())?.unwrap_or_default());
     }
     Err(String::from("unknown CosmWasm query"))
@@ -736,7 +1094,29 @@ fn execute_cosmwasm_json(
 
     let exec_obj = msg_json.get("execute").unwrap_or(msg_json);
 
+    if let Some(auth) = exec_obj.get("authorize_caller") {
+        if let Err(reason) = require_creator_or_self(host, contract, sender_str) {
+            return Ok((OutcomeStatus::Revert, reason.into_bytes()));
+        }
+        let caller_str = auth
+            .get("caller")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if caller_str.is_empty() {
+            return Ok((OutcomeStatus::Revert, b"empty authorized caller".to_vec()));
+        }
+        let allow_k = format!("sys:allowed_writer:{caller_str}");
+        write_store(host, contract, allow_k.as_bytes(), Some(b"1"))?;
+        return Ok((OutcomeStatus::Success, b"{\"ok\":true}".to_vec()));
+    }
+
     if let Some(init_cw20) = exec_obj.get("instantiate_cw20") {
+        if let Err(reason) = require_creator_or_self(host, contract, sender_str) {
+            return Ok((OutcomeStatus::Revert, reason.into_bytes()));
+        }
+        if read_store(host, contract, b"cw20:info")?.is_some() {
+            return Ok((OutcomeStatus::Revert, b"cw20 already instantiated".to_vec()));
+        }
         let name = init_cw20
             .get("name")
             .and_then(|v| v.as_str())
@@ -756,12 +1136,28 @@ fn execute_cosmwasm_json(
                     .get("address")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                let amt: u128 = item
-                    .get("amount")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                total = total.saturating_add(amt);
+                if addr.is_empty() {
+                    return Ok((
+                        OutcomeStatus::Revert,
+                        b"empty cw20 initial balance address".to_vec(),
+                    ));
+                }
+                let Some(amt_str) = item.get("amount").and_then(|v| v.as_str()) else {
+                    return Ok((
+                        OutcomeStatus::Revert,
+                        b"missing cw20 initial balance amount".to_vec(),
+                    ));
+                };
+                let Ok(amt) = amt_str.parse::<u128>() else {
+                    return Ok((
+                        OutcomeStatus::Revert,
+                        b"invalid cw20 initial balance amount".to_vec(),
+                    ));
+                };
+                let Some(next_total) = total.checked_add(amt) else {
+                    return Ok((OutcomeStatus::Revert, b"cw20 supply overflow".to_vec()));
+                };
+                total = next_total;
                 write_store(
                     host,
                     contract,
@@ -816,9 +1212,13 @@ fn execute_cosmwasm_json(
             tk.as_bytes(),
             Some(cur_to.saturating_add(amt).to_string().as_bytes()),
         )?;
+        let topic_arr: [u8; 32] = Sha256::digest(b"wasm:transfer").into();
         host.emit_log(EeLog {
-            address: contract.to_vec(),
-            topics: vec![Sha256::digest(b"wasm:transfer").into()],
+            emitter: EeIdentity {
+                ee: EeId::WASM,
+                id: contract.to_vec(),
+            },
+            topics: vec![topic_arr.to_vec()],
             data: format!("{sender_str}->{rcpt}:{amt}").into_bytes(),
         })
         .map_err(|e| e.to_string())?;
@@ -836,7 +1236,12 @@ fn execute_cosmwasm_json(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let ak = format!("cw20:alw:{sender_str}:{spender}");
-        write_store(host, contract, ak.as_bytes(), Some(amt.to_string().as_bytes()))?;
+        write_store(
+            host,
+            contract,
+            ak.as_bytes(),
+            Some(amt.to_string().as_bytes()),
+        )?;
         return Ok((OutcomeStatus::Success, b"{\"ok\":true}".to_vec()));
     }
 
@@ -921,10 +1326,16 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(mint_nft) = exec_obj.get("mint_nft") {
+        if let Err(reason) = require_creator_or_self(host, contract, sender_str) {
+            return Ok((OutcomeStatus::Revert, reason.into_bytes()));
+        }
         let tid = mint_nft
             .get("token_id")
             .and_then(|v| v.as_str())
             .unwrap_or("1");
+        if read_store(host, contract, format!("cw721:owner:{tid}").as_bytes())?.is_some() {
+            return Ok((OutcomeStatus::Revert, b"cw721 already minted".to_vec()));
+        }
         let owner = mint_nft
             .get("owner")
             .and_then(|v| v.as_str())
@@ -999,6 +1410,9 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(custom_val) = exec_obj.get("budlum_msg") {
+        if let Err(reason) = require_creator_or_self(host, contract, sender_str) {
+            return Ok((OutcomeStatus::Revert, reason.into_bytes()));
+        }
         let bmsg: BudlumMsg = serde_json::from_value(custom_val.clone())
             .map_err(|e| format!("invalid BudlumMsg: {e}"))?;
         match bmsg {
@@ -1030,6 +1444,7 @@ fn execute_cosmwasm_json(
                         value: BudAmount(value_attos),
                         input: input_b,
                         gas_limit: gas_limit_bgu.min(gas_budget),
+                        is_static: false,
                     })
                     .map_err(|e| e.to_string())?;
                 return Ok((
@@ -1045,13 +1460,45 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(kv) = exec_obj.get("put") {
+        // A raw store write is restricted to the contract creator, self, or an
+        // explicitly authorized universal caller, and reserved state prefixes
+        // (`cw20:`, `cw721:`, `sys:`) may never be overwritten via `put`.
+        if let Err(reason) = require_authorized_writer(host, contract, sender_str) {
+            return Ok((OutcomeStatus::Revert, reason.into_bytes()));
+        }
         let k = kv.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+        if k.is_empty()
+            || k.len() > 1_024
+            || k.starts_with("cw20:")
+            || k.starts_with("cw721:")
+            || k.starts_with("sys:")
+        {
+            return Ok((
+                OutcomeStatus::Revert,
+                b"reserved or oversized CosmWasm storage key".to_vec(),
+            ));
+        }
         let v = kv.get("value").and_then(|v| v.as_str()).unwrap_or_default();
-        write_store(host, contract, k.as_bytes(), Some(v.as_bytes()))?;
+        if v.len() > MAX_WASM_STORE_VALUE_BYTES {
+            return Ok((
+                OutcomeStatus::Revert,
+                b"CosmWasm storage value exceeds 64 KiB cap".to_vec(),
+            ));
+        }
+        let namespaced = format!("kv:{k}");
+        // `write_store` charges the bytes. A write the call's own limit could
+        // never pay for is refused before the host is asked.
+        if store_write_cost(contract, namespaced.as_bytes(), Some(v.as_bytes())) > gas_budget {
+            return Err(String::from("out of gas writing CosmWasm storage"));
+        }
+        write_store(host, contract, namespaced.as_bytes(), Some(v.as_bytes()))?;
         return Ok((OutcomeStatus::Success, v.as_bytes().to_vec()));
     }
 
-    Ok((OutcomeStatus::Revert, b"unknown CosmWasm execute message".to_vec()))
+    Ok((
+        OutcomeStatus::Revert,
+        b"unknown CosmWasm execute message".to_vec(),
+    ))
 }
 
 impl ExecutionEnvironment for WasmEe {
@@ -1103,6 +1550,18 @@ impl ExecutionEnvironment for WasmEe {
                         gas_used: 15_000,
                     });
                 }
+                // The module is consensus state as well: its bytes are priced
+                // like the bytes a contract stores.
+                let deploy_gas = u64::try_from(raw_in.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(WASM_DEPLOY_BYTE_BGU);
+                if host.charge(deploy_gas).is_err() {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::OutOfGas,
+                        output: Vec::new(),
+                        gas_used: call.gas_limit,
+                    });
+                }
                 let code_hash: [u8; 32] = Sha256::digest(raw_in).into();
                 let Ok(code_ns) = Namespace::new(NS_WASM_CODE) else {
                     return Ok(EeOutcome {
@@ -1118,6 +1577,23 @@ impl ExecutionEnvironment for WasmEe {
                         gas_used: 15_000,
                     });
                 };
+                match host.read(&contract_ns, &call.target.id) {
+                    Ok(Some(_)) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"target CosmWasm contract already exists".to_vec(),
+                            gas_used: 15_000,
+                        });
+                    }
+                    Err(_) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"failed reading wasm contract meta".to_vec(),
+                            gas_used: 15_000,
+                        });
+                    }
+                    Ok(None) => {}
+                }
                 if host.write(&code_ns, &code_hash, Some(raw_in)).is_err() {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
@@ -1144,7 +1620,7 @@ impl ExecutionEnvironment for WasmEe {
                 Ok(EeOutcome {
                     status: OutcomeStatus::Success,
                     output: call.target.id.clone(),
-                    gas_used: 25_000,
+                    gas_used: 25_000u64.saturating_add(deploy_gas),
                 })
             }
             EeCallKind::Call => {
@@ -1165,6 +1641,17 @@ impl ExecutionEnvironment for WasmEe {
                         gas_used: 15_000,
                     });
                 }
+                let verified_ptr =
+                    match verify_canonical_pointer_bytecode(&code, EeId::WASM, &call.target.id) {
+                        Ok(ptr) => ptr,
+                        Err(reason) => {
+                            return Ok(EeOutcome {
+                                status: OutcomeStatus::Revert,
+                                output: reason.into_bytes(),
+                                gas_used: 15_000,
+                            });
+                        }
+                    };
                 let Ok(msg_json) = serde_json::from_slice::<serde_json::Value>(raw_in) else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
@@ -1172,15 +1659,26 @@ impl ExecutionEnvironment for WasmEe {
                         gas_used: 15_000,
                     });
                 };
-                let res = if let Some(ptr) = decode_pointer_bytecode(&code) {
-                    execute_wasm_pointer_to_evm(
-                        &ptr,
-                        &sender_str,
-                        &msg_json,
-                        is_static,
-                        call.gas_limit,
-                        host,
-                    )
+                let res = if let Some(ptr) = verified_ptr {
+                    if EeId(ptr.home_ee) == EeId::EVM {
+                        execute_wasm_pointer_to_evm(
+                            &ptr,
+                            &sender_str,
+                            &msg_json,
+                            is_static,
+                            call.gas_limit,
+                            host,
+                        )
+                    } else {
+                        execute_wasm_pointer_to_svm_or_move(
+                            &ptr,
+                            &sender_str,
+                            &msg_json,
+                            is_static,
+                            call.gas_limit,
+                            host,
+                        )
+                    }
                 } else {
                     execute_cosmwasm_json(
                         &call.target.id,
@@ -1228,5 +1726,343 @@ impl ExecutionEnvironment for WasmEe {
             code: RefusalCode::Denied,
             message,
         })
+    }
+}
+
+#[cfg(test)]
+mod creator_gate_tests {
+    use super::*;
+    use budlum_uel_abi::{HostError, OutOfGas, UniversalResult};
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct MockHost {
+        /// BGU charged so far.
+        charged: u64,
+        /// The most the host lets a call charge, when set.
+        budget: Option<u64>,
+        store: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    }
+
+    impl MockHost {
+        fn with_creator(contract: &[u8], creator: &str) -> Self {
+            let mut host = Self::default();
+            let meta = serde_json::json!({
+                "code_hash": "00",
+                "creator": creator,
+                "label": "cosmwasm",
+            });
+            host.store.insert(
+                (NS_WASM_CONTRACT.to_owned(), contract.to_vec()),
+                serde_json::to_vec(&meta).unwrap(),
+            );
+            host
+        }
+    }
+
+    impl HostRead for MockHost {
+        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+            Ok(self
+                .store
+                .get(&(ns.as_str().to_owned(), key.to_vec()))
+                .cloned())
+        }
+
+        fn bud_balance(&self, _who: &EeIdentity) -> Result<BudAmount, HostError> {
+            Ok(BudAmount(0))
+        }
+    }
+
+    impl HostApi for MockHost {
+        fn write(
+            &mut self,
+            ns: &Namespace,
+            key: &[u8],
+            value: Option<&[u8]>,
+        ) -> Result<(), HostError> {
+            match value {
+                Some(v) => {
+                    self.store
+                        .insert((ns.as_str().to_owned(), key.to_vec()), v.to_vec());
+                }
+                None => {
+                    self.store.remove(&(ns.as_str().to_owned(), key.to_vec()));
+                }
+            }
+            Ok(())
+        }
+
+        fn universal_call(&mut self, _call: UniversalCall) -> Result<UniversalResult, HostError> {
+            Err(HostError::Denied(String::from("no universal call in test")))
+        }
+
+        fn emit_log(&mut self, _log: EeLog) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
+            let next = self.charged.saturating_add(bgu);
+            if self.budget.is_some_and(|budget| next > budget) {
+                return Err(OutOfGas);
+            }
+            self.charged = next;
+            Ok(())
+        }
+
+        fn bud_transfer(
+            &mut self,
+            _from: &EeIdentity,
+            _to: &EeIdentity,
+            _attos: u128,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    /// What one message charges a fresh host.
+    fn charged_by(sender: &str, msg: &serde_json::Value) -> u64 {
+        let contract = b"contract-1";
+        let mut host = MockHost::with_creator(contract, "creator");
+        let (status, _) =
+            execute_cosmwasm_json(contract, sender, msg, false, u64::MAX, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Success, "msg: {msg}");
+        host.charged
+    }
+
+    /// Every message that writes the store pays for the bytes of the key and
+    /// the value it writes, not only `put`. A caller-chosen name that is 500
+    /// bytes longer costs exactly 500 bytes more.
+    #[test]
+    fn every_store_write_is_priced_by_its_key_and_value_bytes() {
+        let short = "r".repeat(100);
+        let long = "r".repeat(600);
+        // Each shape with the number of keys the chosen name goes into. The
+        // last one is `put` at the root of the message, without the `execute`
+        // wrapper, which the dispatcher also accepts.
+        let message = |shape: &str, name: &str| match shape {
+            "transfer" => {
+                serde_json::json!({"execute": {"transfer": {"recipient": name, "amount": "0"}}})
+            }
+            "set_allowance" => {
+                serde_json::json!({"execute": {"set_allowance": {"spender": name, "amount": "7"}}})
+            }
+            "increase_allowance" => serde_json::json!(
+                {"execute": {"increase_allowance": {"spender": name, "amount": "7"}}}
+            ),
+            "mint_nft" => {
+                serde_json::json!({"execute": {"mint_nft": {"token_id": name, "owner": "alice"}}})
+            }
+            "put" => serde_json::json!({"execute": {"put": {"key": name, "value": "v"}}}),
+            _ => serde_json::json!({"put": {"key": name, "value": "v"}}),
+        };
+        for (shape, keys) in [
+            ("transfer", 1u64),
+            ("set_allowance", 1),
+            ("increase_allowance", 1),
+            ("mint_nft", 2),
+            ("put", 1),
+            ("root put", 1),
+        ] {
+            let base = charged_by("creator", &message(shape, &short));
+            let grown = charged_by("creator", &message(shape, &long));
+            assert!(base > 0, "{shape} writes the store and must be charged");
+            assert_eq!(
+                grown - base,
+                keys * 500 * WASM_STORE_BYTE_BGU,
+                "{shape}: 500 more bytes in {keys} key(s) cost that many more bytes"
+            );
+        }
+
+        // The value is priced on the same scale as the key.
+        let small = charged_by(
+            "creator",
+            &serde_json::json!({"execute": {"put": {"key": "k", "value": "v"}}}),
+        );
+        let large = charged_by(
+            "creator",
+            &serde_json::json!({"execute": {"put": {"key": "k", "value": "v".repeat(1_001)}}}),
+        );
+        assert_eq!(large - small, 1_000 * WASM_STORE_BYTE_BGU);
+    }
+
+    /// A write the remaining budget cannot pay for fails the call and stages
+    /// nothing, and a key past the cap is refused whatever the budget.
+    #[test]
+    fn store_write_fails_when_unpaid_and_refuses_an_oversized_key() {
+        let contract = b"contract-1";
+        let recipient = "r".repeat(600);
+        let transfer =
+            serde_json::json!({"execute": {"transfer": {"recipient": recipient, "amount": "0"}}});
+        let key = format!("cw20:bal:{recipient}");
+
+        let needed = charged_by("anyone", &transfer);
+        let mut poor = MockHost::with_creator(contract, "creator");
+        poor.budget = Some(needed - 1);
+        let refusal =
+            execute_cosmwasm_json(contract, "anyone", &transfer, false, u64::MAX, &mut poor)
+                .unwrap_err();
+        assert!(refusal.contains("out of gas"), "{refusal}");
+        assert!(read_store(&poor, contract, key.as_bytes())
+            .unwrap()
+            .is_none());
+
+        let mut funded = MockHost::with_creator(contract, "creator");
+        funded.budget = Some(needed);
+        execute_cosmwasm_json(contract, "anyone", &transfer, false, u64::MAX, &mut funded).unwrap();
+        assert!(read_store(&funded, contract, key.as_bytes())
+            .unwrap()
+            .is_some());
+
+        let oversized = "r".repeat(MAX_WASM_STORE_KEY_BYTES);
+        for msg in [
+            serde_json::json!({"execute": {"transfer": {"recipient": oversized, "amount": "0"}}}),
+            serde_json::json!({"execute": {"set_allowance": {"spender": oversized, "amount": "1"}}}),
+        ] {
+            let mut host = MockHost::with_creator(contract, "creator");
+            let refusal =
+                execute_cosmwasm_json(contract, "anyone", &msg, false, u64::MAX, &mut host)
+                    .unwrap_err();
+            assert!(refusal.contains("storage key exceeds"), "{refusal}");
+            assert!(
+                host.store
+                    .keys()
+                    .all(|(_, key)| key.len() < MAX_WASM_STORE_KEY_BYTES),
+                "the oversized key is not staged"
+            );
+        }
+    }
+
+    #[test]
+    fn non_creator_cannot_instantiate_mint_or_put() {
+        let contract = b"contract-1";
+        let mut host = MockHost::with_creator(contract, "creator");
+        for msg in [
+            serde_json::json!({
+                "execute": {
+                    "instantiate_cw20": {
+                        "name": "T",
+                        "initial_balances": [{"address": "attacker", "amount": "100"}]
+                    }
+                }
+            }),
+            serde_json::json!({"execute": {"mint_nft": {"token_id": "1", "owner": "attacker"}}}),
+            serde_json::json!({"execute": {"put": {"key": "cw20:bal:attacker", "value": "100"}}}),
+        ] {
+            let (status, _) =
+                execute_cosmwasm_json(contract, "attacker", &msg, false, 100_000, &mut host)
+                    .unwrap();
+            assert_eq!(status, OutcomeStatus::Revert, "msg: {msg}");
+        }
+        assert!(read_store(&host, contract, b"cw20:info").unwrap().is_none());
+        assert!(read_store(&host, contract, b"cw721:owner:1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn creator_instantiates_once_and_mints_once() {
+        let contract = b"contract-1";
+        let mut host = MockHost::with_creator(contract, "creator");
+        let init = serde_json::json!({
+            "execute": {
+                "instantiate_cw20": {
+                    "name": "T",
+                    "initial_balances": [{"address": "creator", "amount": "100"}]
+                }
+            }
+        });
+        let (status, _) =
+            execute_cosmwasm_json(contract, "creator", &init, false, 100_000, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Success);
+        let (status, _) =
+            execute_cosmwasm_json(contract, "creator", &init, false, 100_000, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Revert);
+
+        let mint =
+            serde_json::json!({"execute": {"mint_nft": {"token_id": "1", "owner": "alice"}}});
+        let (status, _) =
+            execute_cosmwasm_json(contract, "creator", &mint, false, 100_000, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Success);
+        let steal =
+            serde_json::json!({"execute": {"mint_nft": {"token_id": "1", "owner": "attacker"}}});
+        let (status, _) =
+            execute_cosmwasm_json(contract, "creator", &steal, false, 100_000, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Revert);
+        assert_eq!(
+            read_store(&host, contract, b"cw721:owner:1").unwrap(),
+            Some(b"alice".to_vec())
+        );
+    }
+
+    #[test]
+    fn authorize_caller_put_prefix_guard_and_integer_extend_opcodes() {
+        // 0xac (i64.extend_i32_s) and 0xad (i64.extend_i32_u) are integer ops, not floats.
+        let int_wasm =
+            build_valid_cosmwasm_module(&["instantiate", "execute", "query"], &[0xac, 0xad]);
+        assert!(validate_cosmwasm_bytecode(&int_wasm).is_ok());
+
+        let contract = b"contract-1";
+        let mut host = MockHost::with_creator(contract, "creator");
+        let auth_by_attacker =
+            serde_json::json!({"execute": {"authorize_caller": {"caller": "bridge"}}});
+        let (st, _) = execute_cosmwasm_json(
+            contract,
+            "attacker",
+            &auth_by_attacker,
+            false,
+            100_000,
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(st, OutcomeStatus::Revert);
+
+        let auth_by_creator =
+            serde_json::json!({"execute": {"authorize_caller": {"caller": "bridge"}}});
+        let (st, _) = execute_cosmwasm_json(
+            contract,
+            "creator",
+            &auth_by_creator,
+            false,
+            100_000,
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(st, OutcomeStatus::Success);
+
+        let put_ok = serde_json::json!({"execute": {"put": {"key": "hello", "value": "world"}}});
+        let (st, _) =
+            execute_cosmwasm_json(contract, "bridge", &put_ok, false, 100_000, &mut host).unwrap();
+        assert_eq!(st, OutcomeStatus::Success);
+
+        for reserved in [
+            "cw20:bal:attacker",
+            "cw721:owner:1",
+            "sys:allowed_writer:x",
+            "",
+        ] {
+            let put_bad = serde_json::json!({"execute": {"put": {"key": reserved, "value": "x"}}});
+            let (st, _) =
+                execute_cosmwasm_json(contract, "creator", &put_bad, false, 100_000, &mut host)
+                    .unwrap();
+            assert_eq!(st, OutcomeStatus::Revert);
+        }
+
+        // Large `put` payloads are charged per byte so a small gas stipend runs
+        // out of gas instead of writing kilobytes for a flat fee.
+        let big_val = "a".repeat(2_048);
+        let put_big = serde_json::json!({"execute": {"put": {"key": "blob", "value": big_val}}});
+        let err = execute_cosmwasm_json(contract, "creator", &put_big, false, 100_000, &mut host);
+        assert!(
+            err.is_err(),
+            "expected out-of-gas error for 2 KiB put under 100k gas"
+        );
+
+        // Oversized values above the 64 KiB cap revert even with ample gas.
+        let huge_val = "b".repeat(65 * 1024);
+        let put_huge = serde_json::json!({"execute": {"put": {"key": "huge", "value": huge_val}}});
+        let (st, _) =
+            execute_cosmwasm_json(contract, "creator", &put_huge, false, 50_000_000, &mut host)
+                .unwrap();
+        assert_eq!(st, OutcomeStatus::Revert);
     }
 }

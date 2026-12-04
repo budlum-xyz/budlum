@@ -6,6 +6,8 @@
 //! - `TxOverlay` stacks one root transaction frame plus up to 8 cross-EE
 //!   `UniversalCall` frames, rolling back failed frames without leaving state
 //!   mutations behind (G-4).
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::account::{AccountState, BudEnvUnit};
 use crate::core::address::Address;
@@ -18,9 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
 
 /// Block-scoped read cache in front of committed `ExecutionState`.
+type ReadCacheMap = BTreeMap<(String, String), Option<Vec<u8>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct BlockReadCache {
-    entries: RefCell<BTreeMap<(String, String), Option<Vec<u8>>>>,
+    entries: RefCell<ReadCacheMap>,
 }
 
 impl BlockReadCache {
@@ -31,6 +35,10 @@ impl BlockReadCache {
     }
 
     /// Reads `(ns, key)` through the cache, populating from `committed` on miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn read(
         &self,
         committed: &ExecutionState,
@@ -62,6 +70,16 @@ impl BlockReadCache {
 }
 
 #[derive(Debug, Clone)]
+struct FrameCheckpoint {
+    id: u64,
+    frame_idx: usize,
+    writes: BTreeMap<(String, String), Option<Vec<u8>>>,
+    touched_keys: BTreeSet<(String, String)>,
+    accounts_snapshot: BTreeMap<Address, (u64, u64)>,
+    logs_len: usize,
+}
+
+#[derive(Debug, Clone)]
 struct FrameSnapshot {
     ee: EeId,
     is_static: bool,
@@ -69,6 +87,8 @@ struct FrameSnapshot {
     touched_keys: BTreeSet<(String, String)>,
     accounts_snapshot: BTreeMap<Address, (u64, u64)>,
     logs_len: usize,
+    frame_gas_limit_bgu: Option<u64>,
+    frame_gas_used_bgu: u64,
 }
 
 /// Nested overlay for a single UEL transaction and its `UniversalCall` stack.
@@ -77,17 +97,23 @@ pub struct TxOverlay {
     logs: Vec<(EeId, EeLog)>,
     gas_limit_bgu: u64,
     gas_used_bgu: u64,
+    next_checkpoint_id: u64,
+    checkpoints: Vec<FrameCheckpoint>,
+}
+
+fn snapshot_accounts(state: &AccountState) -> BTreeMap<Address, (u64, u64)> {
+    state
+        .accounts
+        .iter()
+        .map(|(addr, a)| (*addr, (a.balance, a.frac_attos)))
+        .collect()
 }
 
 impl TxOverlay {
     /// Opens a root transaction overlay for `root_ee` with `gas_limit_bgu`.
     #[must_use]
     pub fn new(state: &AccountState, root_ee: EeId, gas_limit_bgu: u64) -> Self {
-        let accounts_snapshot = state
-            .accounts
-            .iter()
-            .map(|(addr, a)| (*addr, (a.balance, a.frac_attos)))
-            .collect();
+        let accounts_snapshot = snapshot_accounts(state);
         Self {
             frames: vec![FrameSnapshot {
                 ee: root_ee,
@@ -96,10 +122,14 @@ impl TxOverlay {
                 touched_keys: BTreeSet::new(),
                 accounts_snapshot,
                 logs_len: 0,
+                frame_gas_limit_bgu: None,
+                frame_gas_used_bgu: 0,
             }],
             logs: Vec::new(),
             gas_limit_bgu,
             gas_used_bgu: 0,
+            next_checkpoint_id: 1,
+            checkpoints: Vec::new(),
         }
     }
 
@@ -127,33 +157,71 @@ impl TxOverlay {
         self.gas_used_bgu
     }
 
-    /// Remaining BGU budget in the transaction.
+    /// Remaining BGU budget in the transaction (bounded by active nested frame caps).
     #[must_use]
-    pub const fn remaining_bgu(&self) -> u64 {
-        self.gas_limit_bgu.saturating_sub(self.gas_used_bgu)
+    pub fn remaining_bgu(&self) -> u64 {
+        let mut rem = self.gas_limit_bgu.saturating_sub(self.gas_used_bgu);
+        for frame in &self.frames {
+            if let Some(limit) = frame.frame_gas_limit_bgu {
+                rem = rem.min(limit.saturating_sub(frame.frame_gas_used_bgu));
+            }
+        }
+        rem
     }
 
-    /// Charges `bgu` against the transaction gas limit.
+    /// Charges `bgu` against the transaction and every active frame budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn charge_bgu(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
-        let next = self
-            .gas_used_bgu
-            .checked_add(bgu)
-            .ok_or(budlum_uel_abi::OutOfGas)?;
-        if next > self.gas_limit_bgu {
-            self.gas_used_bgu = self.gas_limit_bgu;
+        let avail = self.remaining_bgu();
+        if bgu > avail {
+            for frame in &mut self.frames {
+                frame.frame_gas_used_bgu = frame.frame_gas_used_bgu.saturating_add(avail);
+            }
+            self.gas_used_bgu = self
+                .gas_used_bgu
+                .saturating_add(avail)
+                .min(self.gas_limit_bgu);
             return Err(budlum_uel_abi::OutOfGas);
         }
-        self.gas_used_bgu = next;
+        for frame in &mut self.frames {
+            frame.frame_gas_used_bgu = frame.frame_gas_used_bgu.saturating_add(bgu);
+        }
+        self.gas_used_bgu = self
+            .gas_used_bgu
+            .saturating_add(bgu)
+            .min(self.gas_limit_bgu);
         Ok(())
     }
 
     /// Opens a child `UniversalCall` frame, enforcing depth `<= 8` and
     /// cross-EE non-reentrancy (`ReentrancyForbidden`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn push_universal_frame(
         &mut self,
         state: &AccountState,
         target_ee: EeId,
         call_static: bool,
+    ) -> Result<(), HostError> {
+        self.push_universal_frame_with_budget(state, target_ee, call_static, None)
+    }
+
+    /// Opens a child `UniversalCall` frame with an optional per-frame BGU budget cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn push_universal_frame_with_budget(
+        &mut self,
+        state: &AccountState,
+        target_ee: EeId,
+        call_static: bool,
+        budget_bgu: Option<u64>,
     ) -> Result<(), HostError> {
         if self.universal_depth() >= MAX_UNIVERSAL_CALL_DEPTH {
             return Err(HostError::DepthExceeded);
@@ -178,6 +246,8 @@ impl TxOverlay {
             touched_keys: BTreeSet::new(),
             accounts_snapshot,
             logs_len: self.logs.len(),
+            frame_gas_limit_bgu: budget_bgu,
+            frame_gas_used_bgu: 0,
         });
         Ok(())
     }
@@ -188,6 +258,8 @@ impl TxOverlay {
         if self.frames.len() <= 1 {
             return;
         }
+        let popped_idx = self.frames.len() - 1;
+        self.checkpoints.retain(|cp| cp.frame_idx < popped_idx);
         if let Some(child) = self.frames.pop() {
             cache.invalidate(&child.touched_keys);
             if let Some(parent) = self.frames.last_mut() {
@@ -203,6 +275,8 @@ impl TxOverlay {
         if self.frames.len() <= 1 {
             return;
         }
+        let popped_idx = self.frames.len() - 1;
+        self.checkpoints.retain(|cp| cp.frame_idx < popped_idx);
         if let Some(child) = self.frames.pop() {
             restore_accounts(state, &child.accounts_snapshot);
             self.logs.truncate(child.logs_len);
@@ -214,6 +288,7 @@ impl TxOverlay {
         while self.frames.len() > 1 {
             let _ = self.frames.pop();
         }
+        self.checkpoints.clear();
         if let Some(root) = self.frames.first() {
             restore_accounts(state, &root.accounts_snapshot);
         }
@@ -224,7 +299,87 @@ impl TxOverlay {
         self.logs.clear();
     }
 
+    /// Opens a LIFO checkpoint inside the active frame for sub-call rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame stack is empty or checkpoint IDs overflow.
+    pub fn begin_checkpoint(&mut self, state: &AccountState) -> Result<u64, HostError> {
+        let Some(top) = self.frames.last() else {
+            return Err(HostError::Invalid(String::from("no active overlay frame")));
+        };
+        let id = self.next_checkpoint_id;
+        self.next_checkpoint_id = self
+            .next_checkpoint_id
+            .checked_add(1)
+            .ok_or_else(|| HostError::Invalid(String::from("checkpoint id overflow")))?;
+        self.checkpoints.push(FrameCheckpoint {
+            id,
+            frame_idx: self.frames.len() - 1,
+            writes: top.writes.clone(),
+            touched_keys: top.touched_keys.clone(),
+            accounts_snapshot: snapshot_accounts(state),
+            logs_len: self.logs.len(),
+        });
+        Ok(id)
+    }
+
+    /// Commits checkpoint `id` into the active overlay frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` does not match the innermost active checkpoint.
+    pub fn commit_checkpoint(&mut self, id: u64) -> Result<(), HostError> {
+        let cur_idx = self.frames.len().saturating_sub(1);
+        let Some(top) = self.checkpoints.last() else {
+            return Err(HostError::Invalid(format!("unknown checkpoint {id}")));
+        };
+        if top.id != id || top.frame_idx != cur_idx {
+            return Err(HostError::Invalid(format!(
+                "out-of-order checkpoint commit {id}"
+            )));
+        }
+        self.checkpoints.pop();
+        Ok(())
+    }
+
+    /// Rolls back checkpoint `id` inside the active overlay frame, restoring
+    /// writes, touched keys, account balances, and emitted logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` does not match the innermost active checkpoint.
+    pub fn rollback_checkpoint(
+        &mut self,
+        state: &mut AccountState,
+        id: u64,
+    ) -> Result<(), HostError> {
+        let cur_idx = self.frames.len().saturating_sub(1);
+        let Some(top) = self.checkpoints.last() else {
+            return Err(HostError::Invalid(format!("unknown checkpoint {id}")));
+        };
+        if top.id != id || top.frame_idx != cur_idx {
+            return Err(HostError::Invalid(format!(
+                "out-of-order checkpoint rollback {id}"
+            )));
+        }
+        let Some(cp) = self.checkpoints.pop() else {
+            return Err(HostError::Invalid(String::from("missing checkpoint")));
+        };
+        if let Some(frame) = self.frames.last_mut() {
+            frame.writes = cp.writes;
+            frame.touched_keys = cp.touched_keys;
+        }
+        restore_accounts(state, &cp.accounts_snapshot);
+        self.logs.truncate(cp.logs_len);
+        Ok(())
+    }
+
     /// Reads `(ns, key)` through the active overlay frame, falling back to `cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn read(
         &self,
         committed: &ExecutionState,
@@ -245,14 +400,27 @@ impl TxOverlay {
     }
 
     /// Stages a write (`Some`) or deletion (`None`) in the active overlay frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn write(&mut self, ns: &str, key: &[u8], value: Option<&[u8]>) -> Result<(), HostError> {
         if self.is_static() {
             return Err(HostError::Denied(String::from(
                 "static call cannot write state",
             )));
         }
-        if RootGroup::for_namespace(ns).is_none() {
+        let Some(group) = RootGroup::for_namespace(ns) else {
             return Err(HostError::Denied(format!("unknown UEL namespace `{ns}`")));
+        };
+        let uol_write = ns == crate::execution::coordinator::state::NS_UEL_ASSETS
+            && self.current_ee() == EeId::EVM
+            && key.starts_with(b"uol:");
+        if RootGroup::for_ee(self.current_ee()) != Some(group) && !uol_write {
+            return Err(HostError::Denied(format!(
+                "environment 0x{:02x} may not write namespace `{ns}`",
+                self.current_ee().0
+            )));
         }
         let entry_key = (ns.to_string(), hex::encode(key));
         if let Some(top) = self.frames.last_mut() {
@@ -264,6 +432,10 @@ impl TxOverlay {
     }
 
     /// Moves `attos` attoBUD in `state` under `unit`, guarded against static frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn transfer_attos(
         &self,
         state: &mut AccountState,
@@ -283,6 +455,10 @@ impl TxOverlay {
     }
 
     /// Appends a log tagged with the emitting environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {
         if self.is_static() {
             return Err(HostError::Denied(String::from(
@@ -296,6 +472,10 @@ impl TxOverlay {
 
     /// Flushes a succeeded root transaction's staged writes into `committed`
     /// and invalidates `cache`, returning emitted `(EeId, EeLog)` pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn commit_root(
         mut self,
         committed: &mut ExecutionState,
@@ -325,4 +505,49 @@ fn restore_accounts(state: &mut AccountState, snap: &BTreeMap<Address, (u64, u64
         }
     }
     state.keys_dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_frame_oog_debits_parent_frame_budget_and_burns_on_u64_max() {
+        let mut state = AccountState::default();
+        let mut overlay = TxOverlay::new(&state, EeId::EVM, 1_000);
+
+        // Parent frame (WASM) capped at 100 BGU spawns child (SVM) capped at 60 BGU.
+        overlay
+            .push_universal_frame_with_budget(&state, EeId::WASM, false, Some(100))
+            .unwrap();
+        overlay
+            .push_universal_frame_with_budget(&state, EeId::SVM, false, Some(60))
+            .unwrap();
+
+        // Child attempts 80 BGU (> 60): burns 60 BGU and returns OutOfGas.
+        assert!(overlay.charge_bgu(80).is_err());
+        assert_eq!(overlay.gas_used_bgu(), 60);
+        overlay.rollback_universal_frame(&mut state);
+
+        // Parent frame (budget 100) MUST have only 40 BGU remaining, not 100.
+        assert_eq!(
+            overlay.remaining_bgu(),
+            40,
+            "child OOG burn must debit every enclosing frame budget"
+        );
+
+        // A second child asking for u64::MAX must burn the remaining 40 BGU (not 0)
+        // and leave the parent frame exhausted, preserving 900 BGU in root tx.
+        overlay
+            .push_universal_frame_with_budget(&state, EeId::SVM, false, Some(60))
+            .unwrap();
+        assert!(overlay.charge_bgu(u64::MAX).is_err());
+        overlay.rollback_universal_frame(&mut state);
+        assert_eq!(overlay.gas_used_bgu(), 100);
+        assert_eq!(overlay.remaining_bgu(), 0);
+
+        // Once parent rolls back, root caller still holds its unspent 900 BGU.
+        overlay.rollback_universal_frame(&mut state);
+        assert_eq!(overlay.remaining_bgu(), 900);
+    }
 }

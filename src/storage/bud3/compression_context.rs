@@ -1,9 +1,8 @@
 //! Shared compression context implementations.
 //!
-//! `committed` retains the existing committed-manifest/local-cache API and
-//! fee/rotation engine. `corpus` preserves the source branch's corpus frame,
-//! activation and access-observation model without replacing that API. Both
-//! remain closed on testnet until their independent activation gates open.
+//! `committed` retains the committed-manifest/local-cache API and fee/rotation
+//! engine. `corpus` provides the corpus frame, activation, and access-observation
+//! model. Both remain closed at public-testnet launch (`ACTIVATION.height == None`).
 
 pub mod committed;
 pub mod corpus;
@@ -19,8 +18,8 @@ pub use corpus::{
     decode_with_context, encode_with_context, AccessObservation, AccessTierPolicy,
     ContentStoredReceipt, ContextActivation, ContextEncodedPayload, ContextState,
     ContextStoredObject, CorpusEntry, ACTIVATION, CODEC_LZ_CONTEXT, COLD_DWELL_SECS,
-    COLD_WINDOW_SECS, HOT_WINDOW_SECS, CONTEXT_FRAME_MAGIC,
-    CONTEXT_MANIFEST_TAG, MAX_CONTEXT_DICTIONARY_BYTES,
+    COLD_WINDOW_SECS, CONTEXT_FRAME_MAGIC, CONTEXT_MANIFEST_TAG, HOT_WINDOW_SECS,
+    MAX_CONTEXT_DICTIONARY_BYTES,
 };
 pub use corpus::{
     AccessTier as CorpusAccessTier, ContextError as CorpusContextError,

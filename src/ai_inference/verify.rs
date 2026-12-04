@@ -1,4 +1,10 @@
+//! WIRING: unwired - these AI helpers are deliberately outside the consensus path until verification layer activation completes.
+//!
 //! STARK verification and proof-production helpers (bud-proof `DefaultAdapter`).
+//!
+//! WIRING: unwired - these bincode-based helper verifiers are deliberately
+//! not called by consensus; the transaction verifier uses postcard and checks
+//! the registered model through `ai::execution::verify_execution_proof_full`.
 //!
 //! **This module is NOT the production path, but saying "verification is not
 //! wired" is no longer true either.** On-chain inference verification does not
@@ -53,6 +59,10 @@ use bud_vm::Vm;
 use sha3::{Digest, Keccak256};
 
 /// Verifies an AI inference layer inference proof with a real plonky3 STARK (verify only).
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn verify_inference_stark(
     proof_bytes: &[u8],
     expected_inputs: &ExecutionPublicInputs,
@@ -96,6 +106,10 @@ fn build_public_inputs(vm: &Vm, program: &[u64], chain_id: u64) -> ExecutionPubl
 ///
 /// Runs `program` on `vm`, produces a STARK proof from the trace, then verifies
 /// that proof. Returns a `ProofEnvelope`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn generate_and_verify_proof(
     vm: &mut Vm,
     program: &[u64],

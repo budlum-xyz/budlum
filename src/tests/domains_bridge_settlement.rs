@@ -1,7 +1,7 @@
 //! Domains, cross-domain bridge, settlement, and testnet feature-matrix
 //! regression locks (`zk_domain_refuses_empty_halt_proof`,
 //! `bridge_e2e_lock_mint_burn_unlock`, `ethereum_sync_committee_is_closed_on_testnet`,
-//! `shared_security_is_closed_on_testnet`, `app_binding_is_closed_on_testnet`,
+//! `shared_security_is_closed_on_testnet`, `app_binding_is_open_on_devnet`,
 //! and functional regression names).
 
 use crate::chain::blockchain::Blockchain;
@@ -38,10 +38,10 @@ use crate::domain::plugin::default_domain;
 use crate::domain::{ConsensusKind, DomainCommitment, Hash32, POW_HEADER_CHAIN_ADAPTER};
 use crate::execution::zkvm::{prove_bytecode, DEFAULT_CONTRACT_GAS_LIMIT};
 use crate::prover::ZkProofSubmission;
+use crate::settlement::app_binding::{execute_app_binding_tx, AppBindingTx};
 use crate::settlement::domains::{
     execute_settlement_tx, submit_zk_proof, SettlementTx, SettlementTxContext,
 };
-use crate::settlement::graft::{execute_graft_tx, GraftTx};
 use crate::settlement::proof_market::{ProofReceipt, ReceiptStatus};
 use crate::settlement::shared_security::{execute_shared_security_tx, SharedSecurityTx};
 use crate::tokenomics::VestingSchedule;
@@ -108,6 +108,10 @@ impl BlsVerifier for AcceptTestBls {
         }
         Ok(())
     }
+
+    fn sync_committee_closed(&self) -> bool {
+        false
+    }
 }
 
 fn test_bls() -> Box<dyn BlsVerifier> {
@@ -139,7 +143,7 @@ fn zk_domain_refuses_empty_halt_proof() {
     assert!(crate::prover::is_empty_or_halt_only_program(&[]));
     assert!(crate::prover::is_empty_or_halt_only_program(&halt_words));
 
-    let (envelope, mut pi) =
+    let (envelope, mut pi, _) =
         prove_bytecode(&halt_bytes, DEFAULT_CONTRACT_GAS_LIMIT).expect("prove bare Halt");
     pi.chain_id = TESTNET_CHAIN_ID;
     pi.block_height = 1;
@@ -165,9 +169,9 @@ fn zk_domain_refuses_empty_halt_proof() {
         .register(zk_domain)
         .expect("register zk domain");
 
-    let payload_hash =
-        ZkProofSubmission::payload_binding_hash(&envelope, &pi, &halt_words, 7, 1);
+    let payload_hash = ZkProofSubmission::payload_binding_hash(&envelope, &pi, &halt_words, 7, 1);
     let msg = CrossDomainMessage::new(CrossDomainMessageParams {
+        nonce: 0,
         source_domain: 7,
         source_height: 1,
         event_index: 0,
@@ -178,12 +182,13 @@ fn zk_domain_refuses_empty_halt_proof() {
         kind: MessageKind::Custom(b"zk-proof".to_vec()),
         expiry_height: 0,
     });
-    let sub = ZkProofSubmission {
+    let mut sub = ZkProofSubmission {
         message: msg,
         proof: envelope.clone(),
         public_inputs: pi.clone(),
         program: halt_words.clone(),
     };
+    sub.message.payload_hash = sub.expected_payload_hash();
     let err = submit_zk_proof(&mut state, &sub, TESTNET_CHAIN_ID, 1, 10)
         .expect_err("bare Halt proof must be refused by submit_zk_proof");
     assert!(err.contains("Halt"), "unexpected error: {err}");
@@ -219,49 +224,58 @@ fn zk_domain_refuses_empty_halt_proof() {
 #[test]
 fn zkvm_adapter_refuses_bare_halt_program() {
     zk_domain_refuses_empty_halt_proof();
+    assert!(
+        !crate::core::chain_config::Network::Testnet
+            .shared_security()
+            .enabled
+    );
+    assert!(
+        !crate::core::chain_config::Network::Mainnet
+            .shared_security()
+            .enabled
+    );
 }
 
-/// Ethereum sync-committee external domain
-/// registration is refused on Testnet (`45261`).
+/// Ethereum sync-committee verification exists, but external-domain admission
+/// remains closed on public Testnet (`45261`) and Mainnet (`45260`) until the
+/// weak-subjectivity and production-rehearsal gates pass.
 #[test]
 fn ethereum_sync_committee_is_closed_on_testnet() {
+    use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
+
     let poster = addr(0x21);
+    let sk = Scalar::from(11u64);
+    let pk_compressed = G1Affine::from(G1Projective::generator() * sk).to_compressed();
+    let mut agg_pk = vec![0u8; 96];
+    agg_pk[..48].copy_from_slice(&pk_compressed);
+
+    let committee = PinnedCommittee {
+        period: 0,
+        aggregate_pubkey: agg_pk.clone(),
+        next_committee_root: [0xbb; 32],
+    };
     let spec = AdapterSpec::EthereumSync {
         network: "testnet".to_string(),
-        committee: Some(PinnedCommittee {
-            period: 0,
-            aggregate_pubkey: vec![0x11; 96],
-            next_committee_root: [0xbb; 32],
-        }),
+        committee: Some(committee.clone()),
     };
-    let adapter = spec.build(Some(test_bls()), None);
+    let adapter = spec.build(Some(IntakeState::production_bls()), None);
     let economics = IntakeState::conservative_economics(1_000_000);
     let bond = u64::try_from(economics.required_bond_atoms()).expect("bond fits u64");
 
-    let mut payload = vec![0u8; layout::LEN];
-    if let Some(s) = payload.get_mut(layout::FINALIZED_ROOT) {
-        s.copy_from_slice(&[0xaa; 32]);
-    }
-    if let Some(s) = payload.get_mut(layout::FINALIZED_SLOT) {
-        s.copy_from_slice(&64u64.to_le_bytes());
-    }
-    if let Some(s) = payload.get_mut(layout::ATTESTED_SLOT) {
-        s.copy_from_slice(&128u64.to_le_bytes());
-    }
-    if let Some(s) = payload.get_mut(layout::NEXT_COMMITTEE_ROOT) {
-        s.copy_from_slice(&[0xbb; 32]);
-    }
-    if let Some(s) = payload.get_mut(layout::AGGREGATE_PUBKEY) {
-        s.copy_from_slice(&[0x11; 96]);
-    }
+    let mut payload = crate::cross_domain::external::ethereum::build_deneb_update_payload(
+        64,
+        128,
+        0,
+        &committee,
+        &[0u8; 96],
+        &[0xff; 64],
+        [0xcc; 32],
+    );
+    let update = crate::cross_domain::external::ethereum::parse_update(&payload).expect("update");
+    let root = crate::cross_domain::external::ethereum::signing_root_v2(&update);
+    let sig = G2Affine::from(G2Projective::from(crate::chain::finality::hash_to_g2(&root)) * sk);
     if let Some(s) = payload.get_mut(layout::SIGNATURE) {
-        s.copy_from_slice(&[0x22; 96]);
-    }
-    if let Some(s) = payload.get_mut(layout::PARTICIPATION_BITS) {
-        s.copy_from_slice(&[0xff; 64]);
-    }
-    if let Some(s) = payload.get_mut(layout::STATE_ROOT) {
-        s.copy_from_slice(&[0xcc; 32]);
+        s.copy_from_slice(&sig.to_compressed());
     }
 
     let request = RegistrationRequest {
@@ -284,93 +298,187 @@ fn ethereum_sync_committee_is_closed_on_testnet() {
 
     let mut state = AccountState::new();
     state.add_balance(&poster, bond.saturating_mul(4));
+    state
+        .settlement
+        .external_intake
+        .pin_ethereum_committee("testnet", committee);
     let ctx = ExternalDomainTxContext {
         sender: poster,
         chain_id: Network::Testnet.chain_id().value(),
         fee: 10,
-        bls: test_bls,
+        bls: IntakeState::production_bls,
     };
-    let err = execute_external_domain_tx(
-        &mut state,
-        &ctx,
-        &ExternalDomainTx::Register(Box::new(request)),
-    )
-    .expect_err("EthereumSync must be refused on testnet chain id 45261");
+    let tx = ExternalDomainTx::Register(Box::new(request));
+    let before = state.calculate_state_root();
+    let err = execute_external_domain_tx(&mut state, &ctx, &tx)
+        .expect_err("EthereumSync must remain closed on public testnet");
     assert_eq!(err, ExternalDomainTxError::TestnetSyncCommitteeDisabled);
+    assert_eq!(state.calculate_state_root(), before);
     assert!(state.settlement.external_intake.entries.is_empty());
-    assert_eq!(state.get_balance(&poster), bond.saturating_mul(4));
-}
 
-#[test]
-fn ethereum_sync_committee_refused_on_testnet_chain_id() {
-    ethereum_sync_committee_is_closed_on_testnet();
-}
-
-/// shared security (`shared_security`) is closed on Testnet (`45261`).
-#[test]
-fn shared_security_is_closed_on_testnet() {
-    assert!(!Network::Testnet.shared_security().enabled);
-    let operator = addr(0x31);
-    let mut state = AccountState::new();
-    let ctx = SettlementTxContext {
-        sender: operator,
-        chain_id: Network::Testnet.chain_id().value(),
+    let mainnet_ctx = ExternalDomainTxContext {
+        sender: poster,
+        chain_id: Network::Mainnet.chain_id().value(),
         fee: 10,
         bls: IntakeState::production_bls,
     };
-    let err = execute_shared_security_tx(
-        &mut state,
-        &ctx,
-        &SharedSecurityTx::SetRegistrar {
-            domain_key: 1,
-            registrar: vec![0xAB; 20],
-        },
-    )
-    .expect_err("shared_security must be closed on testnet");
-    assert!(err.to_string().contains("not enabled"), "{err}");
+    let err = execute_external_domain_tx(&mut state, &mainnet_ctx, &tx)
+        .expect_err("EthereumSync must remain gated on mainnet 45260");
+    assert_eq!(err, ExternalDomainTxError::MainnetDisabled);
 }
 
-/// remote app binding (`app_binding`) is closed on Testnet (`45261`).
 #[test]
-fn app_binding_is_closed_on_testnet() {
-    assert!(!Network::Testnet.app_binding_enabled());
-    assert!(Network::Devnet.app_binding_enabled());
-    let registrant = addr(0x32);
+fn ethereum_sync_committee_closed_on_testnet_chain_id() {
+    ethereum_sync_committee_is_closed_on_testnet();
+}
+
+/// Shared security is a post-launch feature. Public Testnet (`45261`) and
+/// Mainnet (`45260`) refuse it; Devnet (`45262`) keeps the implementation door
+/// available for integration tests.
+#[test]
+fn shared_security_is_closed_on_testnet() {
+    assert!(!Network::Testnet.shared_security().enabled);
+    assert!(Network::Devnet.shared_security().enabled);
+    assert!(!Network::Mainnet.shared_security().enabled);
+    let operator = addr(0x31);
     let mut state = AccountState::new();
-    state.add_balance(&registrant, 1_000_000);
+    state.add_balance(&operator, 1_000_000);
     let mut domain = default_domain(
-        9,
+        1,
         ConsensusKind::PoW,
         TESTNET_CHAIN_ID,
         POW_HEADER_CHAIN_ADAPTER,
         1,
     );
-    domain.operator = Some(registrant);
+    domain.operator = Some(operator);
     crate::settlement::domains::register_domain(&mut state, domain).expect("register domain");
 
-    let ctx = SettlementTxContext {
+    let testnet_ctx = SettlementTxContext {
+        sender: operator,
+        chain_id: Network::Testnet.chain_id().value(),
+        fee: 10,
+        bls: IntakeState::production_bls,
+    };
+    let before = state.calculate_state_root();
+    let err = execute_shared_security_tx(
+        &mut state,
+        &testnet_ctx,
+        &SharedSecurityTx::SetRegistrar {
+            domain_key: 1,
+            registrar: vec![0xAB; 20],
+        },
+    )
+    .expect_err("shared_security must remain closed on testnet");
+    assert!(err.to_string().contains("not enabled"), "{err}");
+    assert_eq!(state.calculate_state_root(), before);
+
+    let mainnet_ctx = SettlementTxContext {
+        sender: operator,
+        chain_id: Network::Mainnet.chain_id().value(),
+        fee: 10,
+        bls: IntakeState::production_bls,
+    };
+    let err = execute_shared_security_tx(
+        &mut state,
+        &mainnet_ctx,
+        &SharedSecurityTx::SetRegistrar {
+            domain_key: 1,
+            registrar: vec![0xCD; 20],
+        },
+    )
+    .expect_err("shared_security must remain closed on mainnet");
+    assert!(err.to_string().contains("not enabled"), "{err}");
+}
+
+/// Remote app binding (`app_binding`) is open on Devnet (`45262`) and closed
+/// on Testnet (`45261`) and Mainnet (`45260`).
+#[test]
+fn app_binding_is_open_on_devnet() {
+    assert!(!Network::Testnet.app_binding_enabled());
+    assert!(Network::Devnet.app_binding_enabled());
+    assert!(!Network::Mainnet.app_binding_enabled());
+    let registrant = addr(0x32);
+    let mut state = AccountState::new();
+    state.add_balance(&registrant, 1_000_000_000_000);
+    let mut domain = default_domain(
+        9,
+        ConsensusKind::PoA,
+        TESTNET_CHAIN_ID,
+        "poa-authority-quorum",
+        1,
+    );
+    domain.operator = Some(registrant);
+    crate::settlement::domains::register_domain(&mut state, domain).expect("register domain");
+    state.poa_onboarding.add_admin(9, registrant);
+
+    let devnet_ctx = SettlementTxContext {
+        sender: registrant,
+        chain_id: Network::Devnet.chain_id().value(),
+        fee: 5,
+        bls: IntakeState::production_bls,
+    };
+    let tx = AppBindingTx::Register {
+        domain_key: 9,
+        origin_app: vec![0x44; 20],
+        manifest_hash: [0x55; 32],
+    };
+    let mainnet_ctx = SettlementTxContext {
+        sender: registrant,
+        chain_id: Network::Mainnet.chain_id().value(),
+        fee: 5,
+        bls: IntakeState::production_bls,
+    };
+    let before = state.calculate_state_root();
+    let err = execute_app_binding_tx(&mut state, &mainnet_ctx, &tx)
+        .expect_err("mainnet must refuse app binding");
+    assert!(err.to_string().contains("not enabled"), "{err}");
+    assert_eq!(state.calculate_state_root(), before);
+    let outer = execute_settlement_tx(
+        &mut state,
+        &mainnet_ctx,
+        &SettlementTx::AppBinding(Box::new(tx.clone())),
+    )
+    .expect_err("settlement must refuse app binding on mainnet");
+    assert!(outer.to_string().contains("not enabled"), "{outer}");
+    assert_eq!(state.calculate_state_root(), before);
+
+    execute_app_binding_tx(&mut state, &devnet_ctx, &tx)
+        .expect("app_binding must execute on devnet 45262");
+    assert_eq!(state.settlement.app_binding.apps.len(), 1);
+
+    let testnet_ctx = SettlementTxContext {
         sender: registrant,
         chain_id: Network::Testnet.chain_id().value(),
         fee: 5,
         bls: IntakeState::production_bls,
     };
-    let tx = GraftTx::Register {
+    let testnet_tx = AppBindingTx::Register {
         domain_key: 9,
-        origin_app: vec![0x44; 20],
-        manifest_hash: [0x55; 32],
+        origin_app: vec![0x45; 20],
+        manifest_hash: [0x56; 32],
     };
-    let err = execute_graft_tx(&mut state, &ctx, &tx)
-        .expect_err("app_binding must be closed on testnet");
-    assert!(err.to_string().contains("not enabled"), "{err}");
-    assert!(state.settlement.graft.apps.is_empty());
+    let testnet_err = execute_settlement_tx(
+        &mut state,
+        &testnet_ctx,
+        &SettlementTx::AppBinding(Box::new(testnet_tx)),
+    )
+    .expect_err("settlement app registration must remain closed on testnet 45261");
+    assert!(
+        testnet_err.to_string().contains("not enabled"),
+        "{testnet_err}"
+    );
+    assert_eq!(state.settlement.app_binding.apps.len(), 1);
 
     let outer_err = execute_settlement_tx(
         &mut state,
-        &ctx,
-        &SettlementTx::Graft(Box::new(tx)),
-        1,
+        &mainnet_ctx,
+        &SettlementTx::AppBinding(Box::new(AppBindingTx::Register {
+            domain_key: 9,
+            origin_app: vec![0x46; 20],
+            manifest_hash: [0x57; 32],
+        })),
     )
-    .expect_err("SettlementTx::Graft must be closed on testnet");
+    .expect_err("settlement app registration must remain closed on mainnet");
     assert!(outer_err.to_string().contains("not enabled"), "{outer_err}");
 }
 
@@ -392,20 +500,48 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         );
         d.operator = Some(op);
         d.bridge_enabled = true;
+        // A domain that claims a committed height carries the commitment at
+        // that height: the finality certificate binds the tip, and a claimed
+        // tip without one is Pending (EvidenceMissing), which the bridge
+        // value gates refuse.
+        let tip_hash = [0xE0 | u8::try_from(id).unwrap_or(0x0F); 32];
         d.last_committed_height = 50;
+        d.last_committed_hash = tip_hash;
         bc.state
             .settlement
             .domains
             .register(d)
             .expect("register domain");
+        bc.state
+            .settlement
+            .commitments
+            .insert(make_commitment(
+                id,
+                50,
+                1,
+                tip_hash,
+                [0xE5; 32],
+                ConsensusKind::PoW,
+            ))
+            .expect("insert committed tip");
     }
 
-    let asset = AssetId([0x77; 32]);
+    let asset = AssetId::for_domain(1, &[0x77; 32]);
     let relayer = addr(0x43);
     let owner = addr(0x44);
     let recipient = addr(0x45);
-    let min_relayer = bc.state.registry.params.min_relayer_stake;
-    bc.state.add_balance(&relayer, min_relayer.saturating_mul(2));
+    let min_relayer = bc.state.registry.params().min_stake;
+    let seed_total = min_relayer.saturating_mul(2) + 10_000 + 100 + 1_000;
+    let rich_genesis = *bc
+        .state
+        .get_all_balances()
+        .iter()
+        .max_by_key(|(_, bal)| **bal)
+        .expect("genesis balance")
+        .0;
+    bc.state.get_or_create(&rich_genesis).balance -= seed_total;
+    bc.state
+        .add_balance(&relayer, min_relayer.saturating_mul(2));
     bc.state
         .bond_relayer(&relayer, min_relayer)
         .expect("bond relayer");
@@ -491,6 +627,10 @@ fn bridge_e2e_lock_mint_burn_unlock() {
     )
     .expect("fee split");
     assert_eq!(bc.state.get_balance(&recipient), 100 + held_bud.get());
+    assert_eq!(
+        bc.state.get_balance(&relayer),
+        min_relayer + relayer_fee_bud.get()
+    );
 
     // 4) Recipient burns minted units to return to source domain.
     let burn_event = burn_with_event(
@@ -544,7 +684,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         bc.state.get_balance(&owner)
             + bc.state.get_balance(&recipient)
             + bc.state.get_balance(&relayer),
-        10_000 + 100 + min_relayer + relayer_fee_bud.get(),
+        10_000 + 100 + min_relayer,
         "full bridge round-trip conserves every atom"
     );
 }
@@ -706,7 +846,14 @@ fn relay_proof_rolls_back_ledger_on_supply_ceiling_refusal() {
     state
         .settlement
         .commitments
-        .insert(make_commitment(1, 10, 1, [0xD1; 32], root, ConsensusKind::PoW))
+        .insert(make_commitment(
+            1,
+            10,
+            1,
+            [0xD1; 32],
+            root,
+            ConsensusKind::PoW,
+        ))
         .expect("commit");
 
     let err = submit_relay_proof(&mut state, msg_id, relayer, &proof, 1, 15)
@@ -758,7 +905,7 @@ fn finality_adapters_reject_cross_domain_commitment_and_empty_authorities() {
         set_hash: empty_snap.set_hash.clone(),
         seat_table_version: 0,
     };
-    let pos_res = PoSFinalityAdapter::default()
+    let pos_res = PoSFinalityAdapter
         .verify_finality(
             &pos_domain,
             &wrong_commitment,
@@ -845,42 +992,27 @@ fn proof_market_paid_receipt_cannot_be_revoked() {
 #[test]
 fn external_registry_readmit_requires_probes_and_height_is_monotonic() {
     let poster = addr(0x81);
+    let committee = PinnedCommittee {
+        period: 0,
+        aggregate_pubkey: vec![0x11; 96],
+        next_committee_root: [0xbb; 32],
+    };
     let spec = AdapterSpec::EthereumSync {
         network: "devnet".to_string(),
-        committee: Some(PinnedCommittee {
-            period: 0,
-            aggregate_pubkey: vec![0x11; 96],
-            next_committee_root: [0xbb; 32],
-        }),
+        committee: Some(committee.clone()),
     };
     let adapter = spec.build(Some(test_bls()), None);
     let economics = IntakeState::conservative_economics(1_000_000);
     let make_ev = |height: u64, root_byte: u8| -> RawConsensusEvidence {
-        let mut payload = vec![0u8; layout::LEN];
-        if let Some(s) = payload.get_mut(layout::FINALIZED_ROOT) {
-            s.copy_from_slice(&[0xaa; 32]);
-        }
-        if let Some(s) = payload.get_mut(layout::FINALIZED_SLOT) {
-            s.copy_from_slice(&height.to_le_bytes());
-        }
-        if let Some(s) = payload.get_mut(layout::ATTESTED_SLOT) {
-            s.copy_from_slice(&(height.saturating_mul(2)).to_le_bytes());
-        }
-        if let Some(s) = payload.get_mut(layout::NEXT_COMMITTEE_ROOT) {
-            s.copy_from_slice(&[0xbb; 32]);
-        }
-        if let Some(s) = payload.get_mut(layout::AGGREGATE_PUBKEY) {
-            s.copy_from_slice(&[0x11; 96]);
-        }
-        if let Some(s) = payload.get_mut(layout::SIGNATURE) {
-            s.copy_from_slice(&[0x22; 96]);
-        }
-        if let Some(s) = payload.get_mut(layout::PARTICIPATION_BITS) {
-            s.copy_from_slice(&[0xff; 64]);
-        }
-        if let Some(s) = payload.get_mut(layout::STATE_ROOT) {
-            s.copy_from_slice(&[root_byte; 32]);
-        }
+        let payload = crate::cross_domain::external::ethereum::build_deneb_update_payload(
+            height,
+            height.saturating_mul(2),
+            0,
+            &committee,
+            &[0x22; 96],
+            &[0xff; 64],
+            [root_byte; 32],
+        );
         RawConsensusEvidence {
             adapter: adapter.descriptor().id,
             evidence_version: 2,
@@ -893,10 +1025,11 @@ fn external_registry_readmit_requires_probes_and_height_is_monotonic() {
     };
 
     let mut intake = IntakeState::new();
+    intake.pin_ethereum_committee("devnet", committee.clone());
     let key = intake
         .register_domain(
             RegistrationRequest {
-                spec,
+                spec: spec.clone(),
                 policy: VerificationPolicy::strict(1_000),
                 bond_atoms: economics.required_bond_atoms(),
                 economics,
@@ -948,10 +1081,14 @@ fn external_registry_readmit_requires_probes_and_height_is_monotonic() {
         .registry
         .readmit(&key, &zero_probe_report, "zero probes")
         .expect_err("0-probe report must not readmit a faulted domain");
-    assert!(matches!(err_zero, ExternalRegistryError::AdmissionFailed { .. }));
+    assert!(matches!(
+        err_zero,
+        ExternalRegistryError::AdmissionFailed { .. }
+    ));
 
+    let adapter_with_golden = spec.build(Some(test_bls()), Some(make_ev(64, 0xcc)));
     let mut wrong_ver = crate::cross_domain::external::admit(
-        adapter.as_ref(),
+        adapter_with_golden.as_ref(),
         &VerificationPolicy::strict(1_000),
     );
     wrong_ver.evidence_version = 999;

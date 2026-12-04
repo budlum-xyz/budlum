@@ -4,31 +4,39 @@
 //! - a selective Merkle source opening (`SourceCitation`, gated by owner
 //!   consent so unconsented sources expose existence only and never quote
 //!   bytes),
-//! - a deterministic BudZero VM calculator execution (`CalculatorProof`), or
+//! - a deterministic `BudZero` VM calculator execution (`CalculatorProof`), or
 //! - an explicit `[unverified commentary]` tag (`UnverifiedCommentary`).
 //!
 //! Untyped factual sentences are refused. Verification level upgrades
 //! mutate only the proof envelope inside the fenced `apb` Markdown block while
 //! keeping the prose text byte-for-byte invariant.
 //!
-//! WIRING: unwired - post-launch T-Expansion Answer Proof Bundle;
-//! exercised by deterministic bundle tests until on-device assistant clients connect.
+//! WIRING: reached only through `ai::audit_answer_proof_markdown`. No
+//! transaction, RPC method or CLI command calls that door yet, so the bundle
+//! is exercised by its deterministic tests alone.
 
 use bud_isa::{Instruction, Opcode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::crypto::primitives::PqKeyPair;
 
 use super::execution::{field_to_i32, i32_to_field, stark_program_hash_from_words};
 use super::verification_level::{LevelRecord, LevelRefusal, VerificationLevel};
 
 /// Domain tag for selective-opening document leaves.
 pub const APB_LEAF_TAG: &[u8] = b"BDLM_AI_APB_LEAF_V1";
+/// Domain tag for power-of-two tree padding slots (disjoint from real chunks).
+/// Convenience: exposed for proof-bundle tree verification.
+pub const APB_PAD_TAG: &[u8] = b"BDLM_AI_APB_PAD_V1";
 /// Domain tag for selective-opening internal Merkle nodes.
 pub const APB_NODE_TAG: &[u8] = b"BDLM_AI_APB_NODE_V1";
-/// Domain tag for BudZero calculator proof transcripts.
+/// Domain tag for `BudZero` calculator proof transcripts.
 pub const APB_CALCULATOR_TAG: &[u8] = b"BDLM_AI_APB_CALCULATOR_V1";
 /// Domain tag for canonical APB prose commitments.
 pub const APB_PROSE_TAG: &[u8] = b"BDLM_AI_APB_PROSE_V1";
+/// Domain tag for signed chain-side verification-level attestations.
+pub const APB_LEVEL_ATTESTATION_TAG: &[u8] = b"BDLM_AI_APB_LEVEL_ATTESTATION_V1";
 
 /// Markdown code fence tag holding the serialized [`AnswerProofBundle`].
 pub const APB_FENCE_OPEN: &str = "```apb\n";
@@ -46,10 +54,15 @@ pub enum ApbError {
     InvalidMerkleOpening { index: usize },
     /// Unconsented citation attempted to retain plaintext excerpt.
     UnconsentedExcerptLeak { index: usize },
-    /// BudZero calculator execution disagreed with claimed result.
+    /// `BudZero` calculator execution disagreed with claimed result.
     InvalidCalculatorProof { index: usize },
     /// Monotonic verification level refusal.
     LevelTransition(LevelRefusal),
+    /// The level attestation does not cover this bundle's prose.
+    LevelUnbound,
+    /// The level attestation failed cryptographic verification against the
+    /// trusted verifier key.
+    InvalidAttestationSignature,
     /// Markdown container is missing a valid `apb` block or prose disagrees
     /// with `prose_digest`.
     MalformedMarkdown(&'static str),
@@ -57,7 +70,7 @@ pub enum ApbError {
     Json(String),
 }
 
-/// Arithmetic operations supported by the deterministic BudZero calculator
+/// Arithmetic operations supported by the deterministic `BudZero` calculator
 /// guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CalcOp {
@@ -112,6 +125,13 @@ fn hash_chunk_leaf(chunk_index: u32, bytes: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn hash_padding_leaf(slot_index: u32) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(APB_PAD_TAG);
+    h.update(slot_index.to_le_bytes());
+    h.finalize().into()
+}
+
 fn hash_merkle_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(APB_NODE_TAG);
@@ -122,7 +142,9 @@ fn hash_merkle_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 
 impl CommittedSourceDocument {
     /// Commit `chunks` into a binary Merkle tree supporting single-chunk
-    /// selective openings.
+    /// selective openings. Padding slots carry a dedicated domain tag so an
+    /// out-of-range padding leaf can never authenticate as an empty source chunk.
+    /// Convenience: kept for the CLI proof-bundle builder.
     #[must_use]
     pub fn from_chunks(chunks: Vec<String>) -> Self {
         let base_count = chunks.len().max(1);
@@ -131,7 +153,7 @@ impl CommittedSourceDocument {
         for idx in 0..cap {
             let leaf = match chunks.get(idx) {
                 Some(text) => hash_chunk_leaf(idx as u32, text.as_bytes()),
-                None => hash_chunk_leaf(idx as u32, b""),
+                None => hash_padding_leaf(idx as u32),
             };
             padded_leaves.push(leaf);
         }
@@ -163,6 +185,7 @@ impl CommittedSourceDocument {
     /// When `consent_granted` is `false`, `disclosed_excerpt` is omitted so
     /// only existence under `root` is conveyed.
     #[must_use]
+    /// Convenience: exposed for SDK/CLI proof-bundle chunk verifier.
     pub fn open_chunk(
         &self,
         chunk_index: usize,
@@ -199,29 +222,35 @@ impl CommittedSourceDocument {
 }
 
 impl SourceCitationProof {
-    /// Audit the selective Merkle branch and consent redaction invariants.
+    /// Audit the selective Merkle branch, domain separation against padding
+    /// slots, and exact consent/disclosure agreement.
     #[must_use]
     pub fn is_authentic(&self) -> bool {
         let cap = self.tree_leaf_count as usize;
-        if !cap.is_power_of_two() || (self.chunk_index as usize) >= cap {
+        if cap == 0 || !cap.is_power_of_two() || (self.chunk_index as usize) >= cap {
             return false;
         }
         let expected_depth = cap.trailing_zeros() as usize;
         if self.merkle_siblings.len() != expected_depth {
             return false;
         }
-        if !self.consent_granted && self.disclosed_excerpt.is_some() {
+        // Reject padding slots even on unconsented existence-only openings.
+        if self.leaf_digest == hash_padding_leaf(self.chunk_index) {
             return false;
         }
-        if let Some(excerpt) = &self.disclosed_excerpt {
-            if hash_chunk_leaf(self.chunk_index, excerpt.as_bytes()) != self.leaf_digest {
-                return false;
+        match (self.consent_granted, &self.disclosed_excerpt) {
+            (false, Some(_)) | (true, None) => return false,
+            (false, None) => {}
+            (true, Some(excerpt)) => {
+                if hash_chunk_leaf(self.chunk_index, excerpt.as_bytes()) != self.leaf_digest {
+                    return false;
+                }
             }
         }
         let mut acc = self.leaf_digest;
         let mut idx = self.chunk_index as usize;
         for sib in &self.merkle_siblings {
-            acc = if idx % 2 == 0 {
+            acc = if idx.is_multiple_of(2) {
                 hash_merkle_pair(&acc, sib)
             } else {
                 hash_merkle_pair(sib, &acc)
@@ -231,13 +260,17 @@ impl SourceCitationProof {
         acc == self.document_root
     }
 
-    /// Public view honoring owner consent.
+    /// Public view honoring owner consent and cryptographic authenticity: an
+    /// excerpt is emitted only when both `consent_granted` and `is_authentic()`
+    /// hold.
     #[must_use]
+    /// Convenience: exposed for RPC/explorer proof-bundle projection.
     pub fn public_view(&self) -> PublicCitationView {
+        let authentic = self.is_authentic();
         PublicCitationView {
             document_root: self.document_root,
-            exists_in_committed_source: self.is_authentic(),
-            excerpt: if self.consent_granted {
+            exists_in_committed_source: authentic,
+            excerpt: if authentic && self.consent_granted {
                 self.disclosed_excerpt.clone()
             } else {
                 None
@@ -246,7 +279,7 @@ impl SourceCitationProof {
     }
 }
 
-/// Deterministic BudZero VM proof for an arithmetic tool call.
+/// Deterministic `BudZero` VM proof for an arithmetic tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalculatorVmProof {
     pub lhs: i32,
@@ -272,9 +305,11 @@ fn build_calculator_program(lhs: i32, rhs: i32, op: CalcOp) -> Vec<u64> {
     let mut prog = Vec::with_capacity(8);
     // Load signed operands into memory words 0 and 8 via host setup, then
     // execute arithmetic inside `bud_vm::Vm` over field-encoded registers.
+    // Use `rs1 = 4` (`r4 == 0`, non-zero register index) so `Opcode::Load`
+    // performs a memory load (`memory[r4 + imm]`) rather than load-immediate.
     let _ = (lhs, rhs);
-    prog.push(enc(Opcode::Load, 1, 0, 0, 0));
-    prog.push(enc(Opcode::Load, 2, 0, 0, 8));
+    prog.push(enc(Opcode::Load, 1, 4, 0, 0));
+    prog.push(enc(Opcode::Load, 2, 4, 0, 8));
     let alu = match op {
         CalcOp::Add => Opcode::Add,
         CalcOp::Sub => Opcode::Sub,
@@ -310,7 +345,7 @@ pub fn prove_calculator_in_vm(
         return Err(ApbError::InvalidCalculatorProof { index: 0 });
     }
     let vm_log_word = receipt
-        .logs
+        .events
         .first()
         .copied()
         .ok_or(ApbError::InvalidCalculatorProof { index: 0 })?;
@@ -352,7 +387,7 @@ impl CalculatorVmProof {
 pub enum SentenceClaimKind {
     /// Backed by a selective Merkle opening into a committed source document.
     SourceBacked(SourceCitationProof),
-    /// Backed by a deterministic BudZero VM calculator execution.
+    /// Backed by a deterministic `BudZero` VM calculator execution.
     ComputationBacked(CalculatorVmProof),
     /// Explicitly labeled unverified commentary (carries no factual claim).
     UnverifiedCommentary,
@@ -372,12 +407,105 @@ pub struct VerifiedSentence {
     pub claim_kind: SentenceClaimKind,
 }
 
+/// Cryptographically verified attestation that a verification level was earned
+/// on chain, bound to the prose it certifies.
+///
+/// Fields are private so callers cannot forge an attestation without passing a
+/// valid post-quantum ML-DSA-65 signature under a trusted verifier key through
+/// [`Self::verified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelAttestation {
+    /// The level the chain actually recorded for this answer.
+    level: VerificationLevel,
+    /// Prose digest the recording was made against.
+    prose_digest: [u8; 32],
+    /// SHA-256 digest of the trusted ML-DSA-65 verifying key that certified
+    /// `(level, prose_digest)`.
+    verifier_key_hash: [u8; 32],
+}
+
+impl LevelAttestation {
+    /// Canonical signing digest committed to by a chain-side verifier for
+    /// `(level, prose_digest)`.
+    /// Convenience: exposed for chain verifiers and SDK signers.
+    #[must_use]
+    pub fn signing_digest(level: VerificationLevel, prose_digest: [u8; 32]) -> [u8; 32] {
+        let level_byte: u8 = match level {
+            VerificationLevel::Receipt => 0,
+            VerificationLevel::CommitteeAgreement => 1,
+            VerificationLevel::ChallengeWindowClosed => 2,
+            VerificationLevel::FullProof => 3,
+        };
+        let mut h = Sha256::new();
+        h.update(APB_LEVEL_ATTESTATION_TAG);
+        h.update([level_byte]);
+        h.update(prose_digest);
+        h.finalize().into()
+    }
+
+    /// Verify a post-quantum ML-DSA-65 signature from `trusted_verifier_key`
+    /// over `(level, prose_digest)` before minting a [`LevelAttestation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApbError::InvalidAttestationSignature`] if the key is malformed
+    /// or ML-DSA-65 verification rejects the signature.
+    /// Convenience: exposed for chain verifiers and proof-bundle consumers.
+    pub fn verified(
+        level: VerificationLevel,
+        prose_digest: [u8; 32],
+        trusted_verifier_key: &[u8],
+        signature: &[u8],
+    ) -> Result<Self, ApbError> {
+        let digest = Self::signing_digest(level, prose_digest);
+        PqKeyPair::verify(
+            trusted_verifier_key,
+            crate::crypto::ctx::APB_LEVEL_V1,
+            &digest,
+            signature,
+        )
+        .map_err(|_| ApbError::InvalidAttestationSignature)?;
+        let verifier_key_hash: [u8; 32] = Sha256::digest(trusted_verifier_key).into();
+        Ok(Self {
+            level,
+            prose_digest,
+            verifier_key_hash,
+        })
+    }
+
+    /// Verified level carried by this attestation.
+    /// Convenience: exposed for proof-bundle consumers.
+    #[must_use]
+    pub const fn level(&self) -> VerificationLevel {
+        self.level
+    }
+
+    /// Prose digest bound by this attestation.
+    /// Convenience: exposed for proof-bundle consumers.
+    #[must_use]
+    pub const fn prose_digest(&self) -> [u8; 32] {
+        self.prose_digest
+    }
+
+    /// SHA-256 digest of the trusted verifier key that signed this attestation.
+    /// Convenience: exposed for proof-bundle consumers.
+    #[must_use]
+    pub const fn verifier_key_hash(&self) -> &[u8; 32] {
+        &self.verifier_key_hash
+    }
+}
+
 /// Answer Proof Bundle (`APB`) pairing immutable response prose with
 /// per-sentence evidence and a monotonically rising [`LevelRecord`].
+///
+/// The level is chain-side state, not part of the document: it is never
+/// deserialized from the `apb` block, so a parsed document always starts at
+/// VL-0 until [`Self::upgrade_level`] is handed an attestation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerProofBundle {
     pub sentences: Vec<VerifiedSentence>,
     pub prose_digest: [u8; 32],
+    #[serde(skip_deserializing)]
     pub verification_level: LevelRecord,
 }
 
@@ -403,7 +531,7 @@ impl AnswerProofBundle {
         }
         let mut sentences = Vec::with_capacity(candidates.len());
         for (index, item) in candidates.into_iter().enumerate() {
-            if item.text.trim().is_empty() {
+            if item.text.trim().is_empty() || item.text.contains("```apb") {
                 return Err(ApbError::EmptySentence { index });
             }
             let Some(kind) = item.claim_kind else {
@@ -457,6 +585,7 @@ impl AnswerProofBundle {
         }
         self.sentences.iter().all(|s| {
             !s.text.trim().is_empty()
+                && !s.text.contains("```apb")
                 && match &s.claim_kind {
                     SentenceClaimKind::SourceBacked(src) => src.is_authentic(),
                     SentenceClaimKind::ComputationBacked(calc) => calc.is_authentic(),
@@ -465,15 +594,25 @@ impl AnswerProofBundle {
         })
     }
 
+    /// Whether this verified proof bundle may carry economic value (`>= VL-2`
+    /// and not refuted, with every internal prose and sentence proof valid).
+    #[must_use]
+    pub fn may_carry_value(&self) -> bool {
+        self.is_authentic() && self.verification_level.may_carry_value()
+    }
+
     /// Monotonically raise the bundle's verification level when asynchronous
     /// committee or STARK proofs arrive. Never alters sentence prose.
     ///
     /// # Errors
     ///
     /// Returns [`ApbError::LevelTransition`] on any attempt to lower the level.
-    pub fn upgrade_level(&mut self, next: VerificationLevel) -> Result<(), ApbError> {
+    pub fn upgrade_level(&mut self, attestation: &LevelAttestation) -> Result<(), ApbError> {
+        if attestation.prose_digest != self.prose_digest {
+            return Err(ApbError::LevelUnbound);
+        }
         self.verification_level
-            .raise(next)
+            .raise(attestation.level)
             .map_err(ApbError::LevelTransition)
     }
 
@@ -483,6 +622,7 @@ impl AnswerProofBundle {
     /// # Errors
     ///
     /// Returns [`ApbError::Json`] if JSON encoding fails.
+    /// Convenience: exposed for SDK/CLI proof-bundle markdown exporter.
     pub fn to_markdown_document(&self) -> Result<String, ApbError> {
         let json = match serde_json::to_string_pretty(self) {
             Ok(encoded) => encoded,
@@ -504,6 +644,7 @@ impl AnswerProofBundle {
     ///
     /// Refuses missing/multiple `apb` blocks, tampered prose outside the block,
     /// or invalid sentence proofs inside the block.
+    /// Convenience: exposed for SDK/CLI proof-bundle markdown parser.
     pub fn from_markdown_document(markdown: &str) -> Result<Self, ApbError> {
         let Some(fence_pos) = markdown.find(APB_FENCE_OPEN) else {
             return Err(ApbError::MalformedMarkdown("missing ```apb block"));
@@ -519,6 +660,15 @@ impl AnswerProofBundle {
         let Some(close_rel) = rest.find(APB_FENCE_CLOSE) else {
             return Err(ApbError::MalformedMarkdown("unclosed ```apb block"));
         };
+        let after_close = close_rel + APB_FENCE_CLOSE.len();
+        let trailing = rest
+            .get(after_close..)
+            .ok_or(ApbError::MalformedMarkdown("invalid trailing slice"))?;
+        if !trailing.trim().is_empty() {
+            return Err(ApbError::MalformedMarkdown(
+                "unexpected trailing content or extra apb block after closing fence",
+            ));
+        }
         let json_slice = rest
             .get(..close_rel)
             .ok_or(ApbError::MalformedMarkdown("invalid apb json slice"))?;
@@ -595,7 +745,7 @@ mod tests {
         assert!(!tampered.is_authentic());
     }
 
-    /// calculator result is verified via deterministic BudZero VM
+    /// calculator result is verified via deterministic `BudZero` VM
     /// execution.
     #[test]
     fn calculator_result_verified_by_budzero_vm() {
@@ -661,26 +811,73 @@ mod tests {
 
         let prose_before = bundle.prose_body();
         let digest_before = bundle.prose_digest;
-        assert_eq!(bundle.verification_level.level(), VerificationLevel::Receipt);
+        assert_eq!(
+            bundle.verification_level.level(),
+            VerificationLevel::Receipt
+        );
 
-        // proof arrives asynchronously -> level rises to VL-2 -> VL-3,
-        // prose text and prose_digest stay byte-identical.
+        // A chain-side post-quantum attestation signed by a trusted verifier for
+        // this exact prose arrives -> the level rises to VL-2 -> VL-3, prose
+        // text and prose_digest stay identical.
+        let verifier_kp = PqKeyPair::generate();
+        let verifier_pk = verifier_kp.public_key_bytes().to_vec();
+        let attest = |level: VerificationLevel, digest: [u8; 32]| {
+            let msg = LevelAttestation::signing_digest(level, digest);
+            let sig = verifier_kp
+                .sign(crate::crypto::ctx::APB_LEVEL_V1, &msg)
+                .expect("pq sign");
+            LevelAttestation::verified(level, digest, &verifier_pk, &sig).unwrap()
+        };
+
+        // A forged signature cannot mint an attestation at all.
+        assert_eq!(
+            LevelAttestation::verified(
+                VerificationLevel::FullProof,
+                digest_before,
+                &verifier_pk,
+                &[0u8; 64],
+            ),
+            Err(ApbError::InvalidAttestationSignature)
+        );
+
         bundle
-            .upgrade_level(VerificationLevel::CommitteeAgreement)
+            .upgrade_level(&attest(
+                VerificationLevel::CommitteeAgreement,
+                digest_before,
+            ))
             .unwrap();
         bundle
-            .upgrade_level(VerificationLevel::ChallengeWindowClosed)
+            .upgrade_level(&attest(
+                VerificationLevel::ChallengeWindowClosed,
+                digest_before,
+            ))
             .unwrap();
-        bundle.upgrade_level(VerificationLevel::FullProof).unwrap();
+        bundle
+            .upgrade_level(&attest(VerificationLevel::FullProof, digest_before))
+            .unwrap();
         assert_eq!(bundle.prose_body(), prose_before);
         assert_eq!(bundle.prose_digest, digest_before);
 
-        // single Markdown file with embedded ```apb block round-trips and
-        // detects prose tampering.
+        // An attestation earned for other prose cannot raise this bundle.
+        assert_eq!(
+            bundle.upgrade_level(&attest(VerificationLevel::FullProof, [0u8; 32])),
+            Err(ApbError::LevelUnbound)
+        );
+
+        // single Markdown file with embedded ```apb block round-trips prose and
+        // starts at VL-0 rather than trusting an embedded level claim.
         let md = bundle.to_markdown_document().unwrap();
         assert!(md.contains("```apb\n"));
         let parsed = AnswerProofBundle::from_markdown_document(&md).unwrap();
-        assert_eq!(parsed, bundle);
+        assert_eq!(parsed.prose_body(), bundle.prose_body());
+        assert_eq!(parsed.prose_digest, bundle.prose_digest);
+        assert_eq!(
+            parsed.verification_level,
+            LevelRecord::new(),
+            "a parsed document carries no earned level"
+        );
+        assert!(!parsed.may_carry_value());
+        assert!(bundle.may_carry_value());
 
         let tampered_md = md.replacen("150 seconds", "999 seconds", 1);
         assert!(AnswerProofBundle::from_markdown_document(&tampered_md).is_err());
@@ -698,5 +895,52 @@ mod tests {
         }
         assert!(AnswerProofBundle::from_markdown_document("").is_err());
         assert!(AnswerProofBundle::from_markdown_document("```apb\n").is_err());
+    }
+
+    #[test]
+    fn rejects_padding_leaf_forgery_unverified_public_excerpt_and_trailing_prose() {
+        // 3 chunks -> padded to 4 leaves; slot 3 is domain-separated padding.
+        let doc = CommittedSourceDocument::from_chunks(vec![
+            "chunk-0".to_owned(),
+            "chunk-1".to_owned(),
+            "chunk-2".to_owned(),
+        ]);
+        let valid = doc.open_chunk(2, false).unwrap();
+        assert!(valid.is_authentic());
+
+        let forged_pad = SourceCitationProof {
+            document_root: doc.root(),
+            chunk_index: 3,
+            tree_leaf_count: valid.tree_leaf_count,
+            merkle_siblings: vec![valid.leaf_digest, *valid.merkle_siblings.get(1).unwrap()],
+            consent_granted: false,
+            disclosed_excerpt: None,
+            leaf_digest: *valid.merkle_siblings.first().unwrap(),
+        };
+        assert!(
+            !forged_pad.is_authentic(),
+            "padding leaf must never authenticate as a source chunk"
+        );
+
+        let mut stripped = doc.open_chunk(0, true).unwrap();
+        stripped.disclosed_excerpt = None;
+        assert!(!stripped.is_authentic());
+
+        let mut forged_quote = doc.open_chunk(0, true).unwrap();
+        forged_quote.disclosed_excerpt = Some("tampered quote".to_owned());
+        let view = forged_quote.public_view();
+        assert!(!view.exists_in_committed_source);
+        assert_eq!(view.excerpt, None);
+
+        let bundle = AnswerProofBundle::build(vec![CandidateSentence {
+            text: "Verified statement.".to_owned(),
+            claim_kind: Some(SentenceClaimKind::SourceBacked(
+                doc.open_chunk(0, true).unwrap(),
+            )),
+        }])
+        .unwrap();
+        let mut md = bundle.to_markdown_document().unwrap();
+        md.push_str("\nUnverified trailing paragraph.");
+        assert!(AnswerProofBundle::from_markdown_document(&md).is_err());
     }
 }

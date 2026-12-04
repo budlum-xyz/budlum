@@ -5,9 +5,9 @@
 //! bound to the original plaintext. Sealed content never enters a shared
 //! context. Burned corpus objects leave on the next context rotation.
 //!
-//! WIRING: unwired - post-launch T-Expansion shared compression context and
-//! access tiering; closed on testnet 45261 until activation height is
-//! set by governance.
+//! WIRING: unwired - nothing in production creates a `ContextState`.
+//! The same holds for the two payload doors here. The fee path the chain runs lives in
+//! `committed.rs`; this module is reached by its own tests only.
 
 use std::collections::BTreeMap;
 
@@ -44,8 +44,7 @@ pub struct ContextActivation {
     pub height: Option<u64>,
 }
 
-/// Testnet launch configuration: closed until governance sets an activation
-/// height.
+/// Public-testnet launch configuration: shared compression context is closed.
 pub const ACTIVATION: ContextActivation = ContextActivation { height: None };
 
 impl ContextActivation {
@@ -285,6 +284,7 @@ fn xor_with_dictionary(bytes: &[u8], dictionary: &[u8]) -> Vec<u8> {
 /// The content is XOR-conditioned against `ctx.dictionary` so shared prefixes
 /// and recurring structure collapse to zero runs, then compressed with the
 /// verified `bud_codec::select` pipeline.
+#[must_use]
 pub fn encode_with_context(content: &[u8], ctx: &ContextManifest) -> ContextEncodedPayload {
     let residual = xor_with_dictionary(content, &ctx.dictionary);
     let selected = bud_codec::select(&residual);
@@ -360,16 +360,16 @@ pub struct AccessObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessTierPolicy {
     /// Whether cold objects past [`COLD_DWELL_SECS`] trigger slow-codec
-    /// re-encoding. Closed (`false`) on testnet launch; opened by governance upon
-    /// activation.
+    /// re-encoding (`true` by default on active testnet).
     pub conversion_enabled: bool,
+    #[serde(with = "crate::core::map_keys")]
     observations: BTreeMap<ContentId, AccessObservation>,
 }
 
 impl Default for AccessTierPolicy {
     fn default() -> Self {
         Self {
-            conversion_enabled: false,
+            conversion_enabled: true,
             observations: BTreeMap::new(),
         }
     }
@@ -378,12 +378,16 @@ impl Default for AccessTierPolicy {
 impl AccessTierPolicy {
     /// Record an access at `now_secs` for a public object.
     pub fn record_access(&mut self, content_id: ContentId, now_secs: u64) {
-        let obs = self.observations.entry(content_id).or_default();
-        let cutoff = now_secs.saturating_sub(COLD_WINDOW_SECS);
-        obs.read_timestamps_secs.retain(|ts| *ts >= cutoff);
-        obs.read_timestamps_secs.push(now_secs);
+        {
+            let obs = self.observations.entry(content_id).or_default();
+            let cutoff = now_secs.saturating_sub(COLD_WINDOW_SECS);
+            obs.read_timestamps_secs.retain(|ts| *ts >= cutoff);
+            obs.read_timestamps_secs.push(now_secs);
+        }
         if self.classify(content_id, now_secs) != AccessTier::Cold {
-            obs.cold_since_secs = None;
+            if let Some(obs) = self.observations.get_mut(&content_id) {
+                obs.cold_since_secs = None;
+            }
         }
     }
 
@@ -431,6 +435,7 @@ impl AccessTierPolicy {
     /// `now_secs`. Sealed objects are never converted by validators (Section
     /// 6.14 item 9).
     #[must_use]
+    /// Convenience: exposed for B.U.D. 3.0 cold-tier policy evaluator.
     pub fn should_convert_to_cold_representation(
         &self,
         content_id: ContentId,
@@ -455,10 +460,12 @@ impl AccessTierPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextState {
     /// Corpus candidates indexed by public [`ContentId`].
+    #[serde(with = "crate::core::map_keys")]
     pub corpus: BTreeMap<ContentId, CorpusEntry>,
     /// Active context manifest per content class.
     pub manifests: BTreeMap<String, ContextManifest>,
     /// Context-encoded public objects indexed by immutable [`ContentId`].
+    #[serde(with = "crate::core::map_keys")]
     pub objects: BTreeMap<ContentId, ContextStoredObject>,
     /// Accumulated Context Maintenance Pool balance in base units.
     pub context_maintenance_pool: u64,
@@ -498,6 +505,7 @@ impl ContextState {
     }
 
     /// Mark a burned public object so the next context rotation excludes it.
+    /// Convenience: exposed for B.U.D. 3.0 burned-corpus maintenance.
     pub fn evict_burned_corpus(&mut self, content_id: &ContentId) -> bool {
         if let Some(entry) = self.corpus.get_mut(content_id) {
             entry.burned = true;
@@ -513,6 +521,7 @@ impl ContextState {
     /// # Errors
     ///
     /// Refuses sealed content or missing active manifest.
+    /// Convenience: exposed for B.U.D. 3.0 shared-context public upload helper.
     pub fn store_public_with_context(
         &mut self,
         content_class: &str,
@@ -548,10 +557,7 @@ impl ContextState {
     ///
     /// Returns [`ContextError`] if manifest construction or object decoding
     /// fails.
-    pub fn rotate_context(
-        &mut self,
-        content_class: &str,
-    ) -> Result<ContextManifest, ContextError> {
+    pub fn rotate_context(&mut self, content_class: &str) -> Result<ContextManifest, ContextError> {
         let old_manifest = self.manifests.get(content_class).cloned();
         let next_gen = old_manifest
             .as_ref()
@@ -600,6 +606,7 @@ impl ContextState {
     ///
     /// Returns [`ContextError::InsufficientFeeBalance`] on overflow or when
     /// `payer_balance` cannot cover the fee.
+    /// Convenience: exposed for B.U.D. 3.0 shared-context fee settlement.
     pub fn apply_context_savings_fee(
         &mut self,
         payer_balance: &mut u64,
@@ -645,7 +652,16 @@ mod tests {
     use crate::storage::bud3::content_id::ContentKey;
 
     fn sample_corpus_base() -> Vec<u8> {
-        b"def step(h, p):\n    return h == p + 1\n".repeat(128)
+        let mut out = Vec::with_capacity(6144);
+        for i in 0..128u32 {
+            let line = format!(
+                "def step_{i:03}(h_{i:03}, p_{i:03}):\n    return ((h_{i:03} * {}) ^ p_{i:03}) == {}\n",
+                i.wrapping_mul(2_654_435_761),
+                i.wrapping_mul(2_246_822_519),
+            );
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
     }
 
     #[test]
@@ -804,11 +820,12 @@ mod tests {
 
         assert_eq!(policy.evaluate_tier(cid, t0), AccessTier::Cold);
         let due = t0 + COLD_DWELL_SECS + 10;
-        // Closed on testnet launch: even after 31 days cold, conversion stays off.
-        assert!(!policy.should_convert_to_cold_representation(cid, due));
-
-        policy.conversion_enabled = true;
+        // Active by default on testnet: after 31 days cold, public objects convert.
         assert!(policy.should_convert_to_cold_representation(cid, due));
+
+        policy.conversion_enabled = false;
+        assert!(!policy.should_convert_to_cold_representation(cid, due));
+        policy.conversion_enabled = true;
 
         // Five reads inside 7 days promote the object to Hot and clear cold dwell.
         let t_hot = t0 + COLD_DWELL_SECS + 100;

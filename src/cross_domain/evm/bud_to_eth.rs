@@ -1,4 +1,4 @@
-//! F10.5, the Bud-to-Ethereum direction: a Budlum burn event plus a finality
+//! Bud-to-Ethereum bridge direction: a Budlum burn event plus a finality
 //! proof turned into an Ethereum claim.
 //!
 //! There are two sides:
@@ -61,20 +61,35 @@ pub enum BudToEthError {
     AmountExceedsCap,
     /// The burn recorded no net debit, so there is no amount to unlock.
     BurnDebitNotRecorded,
+    /// The burn's refund expiry height has already passed at `finalized_height`.
+    BurnExpired,
+    /// An external claim or delivery was already recorded for this burn.
+    ClaimAlreadyIssued,
+    /// The finalized Budlum height is zero (genesis cannot hold a burn).
+    InvalidFinalizedHeight,
 }
 
 impl std::fmt::Display for BudToEthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BudToEthError::BurnEventNotFound => write!(f, "bud-to-eth: burn event not found"),
-            BudToEthError::NotBurned => write!(f, "bud-to-eth: transfer not in Burned status"),
-            BudToEthError::InvalidRecipient => {
+            Self::BurnEventNotFound => write!(f, "bud-to-eth: burn event not found"),
+            Self::NotBurned => write!(f, "bud-to-eth: transfer not in Burned status"),
+            Self::InvalidRecipient => {
                 write!(f, "bud-to-eth: invalid Ethereum recipient (20 bytes)")
             }
-            BudToEthError::FinalityProofMissing => write!(f, "bud-to-eth: finality proof missing"),
-            BudToEthError::AmountExceedsCap => write!(f, "bud-to-eth: amount exceeds bridge cap"),
-            BudToEthError::BurnDebitNotRecorded => {
+            Self::FinalityProofMissing => write!(f, "bud-to-eth: finality proof missing"),
+            Self::AmountExceedsCap => write!(f, "bud-to-eth: amount exceeds bridge cap"),
+            Self::BurnDebitNotRecorded => {
                 write!(f, "bud-to-eth: the burn recorded no net debit")
+            }
+            Self::BurnExpired => {
+                write!(f, "bud-to-eth: burn expired before finalized claim height")
+            }
+            Self::ClaimAlreadyIssued => {
+                write!(f, "bud-to-eth: claim or delivery already recorded for burn")
+            }
+            Self::InvalidFinalizedHeight => {
+                write!(f, "bud-to-eth: finalized height must be non-zero")
             }
         }
     }
@@ -92,8 +107,12 @@ pub const DEFAULT_BRIDGE_CAP: u128 = 1_000_000_000_000; // 1T $BUD (6 decimals)
 /// from a Budlum node and produces a `BudToEthClaim`, the calldata to be sent to
 /// the Ethereum bridge contract. The Ethereum contract verifies Budlum finality
 /// and unlocks.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn build_bud_to_eth_claim(
-    bridge: &BridgeState,
+    bridge: &mut BridgeState,
     message_id: &MessageId,
     finalized_height: u64,
     finalized_header_hash: Hash32,
@@ -101,50 +120,69 @@ pub fn build_bud_to_eth_claim(
     burn_event_proof: Vec<u8>,
     bridge_cap: u128,
 ) -> Result<BudToEthClaim, BudToEthError> {
-    // 1. Check that the transfer exists and is in the Burned status.
-    let transfer: &BridgeTransfer = bridge
-        .transfer(message_id)
-        .ok_or(BudToEthError::BurnEventNotFound)?;
-    if !matches!(transfer.status, BridgeStatus::Burned { .. }) {
-        return Err(BudToEthError::NotBurned);
-    }
+    // 1. Check that the transfer exists, is in the Burned status, and has not
+    // reached its local refund expiry height.
+    let (amount, asset_id, recipient_eth) = {
+        let transfer: &BridgeTransfer = bridge
+            .transfer(message_id)
+            .ok_or(BudToEthError::BurnEventNotFound)?;
+        if !matches!(transfer.status, BridgeStatus::Burned { .. }) {
+            return Err(BudToEthError::NotBurned);
+        }
+        if finalized_height == 0 {
+            return Err(BudToEthError::InvalidFinalizedHeight);
+        }
+        if transfer.claim_issued_height.is_some() || transfer.delivered_height.is_some() {
+            return Err(BudToEthError::ClaimAlreadyIssued);
+        }
+        if transfer.expiry_height > 0 && finalized_height >= transfer.expiry_height {
+            return Err(BudToEthError::BurnExpired);
+        }
 
-    // 2. The finality proof is present.
-    if finality_proof.is_empty() {
-        return Err(BudToEthError::FinalityProofMissing);
-    }
+        // 2. The finality proof is present.
+        if finality_proof.is_empty() {
+            return Err(BudToEthError::FinalityProofMissing);
+        }
 
-    // 3. The amount is the net the burn destroyed, and the cap is applied to
-    // it. The gross `amount` is the transfer's full size; the burn debited
-    // `burned_amount`, which is what left Budlum and what Ethereum may
-    // release. Asserting the gross unlocked the relayer fee a second time out
-    // of destination escrow - the fee was never burned, so it was never owed
-    // on the other side.
-    let amount = transfer.burned_amount;
-    if amount == 0 {
-        return Err(BudToEthError::BurnDebitNotRecorded);
-    }
-    if u128::from(amount) > bridge_cap {
-        return Err(BudToEthError::AmountExceedsCap);
-    }
+        // 3. The amount is the net the burn destroyed, and the cap is applied to
+        // it. The gross `amount` is the transfer's full size; the burn debited
+        // `burned_amount`, which is what left Budlum and what Ethereum may
+        // release. Asserting the gross unlocked the relayer fee a second time out
+        // of destination escrow - the fee was never burned, so it was never owed
+        // on the other side.
+        let amount = transfer.burned_amount;
+        if amount == 0 {
+            return Err(BudToEthError::BurnDebitNotRecorded);
+        }
+        if u128::from(amount) > bridge_cap {
+            return Err(BudToEthError::AmountExceedsCap);
+        }
 
-    // 4. The asset id, in a single lookup.
-    let bytes: &[u8] = transfer.asset_id.as_ref();
-    let mut asset_id = [0u8; 32];
-    let len = bytes.len().min(32);
-    asset_id[..len].copy_from_slice(&bytes[..len]);
+        // 4. The asset id, in a single lookup.
+        let bytes: &[u8] = transfer.asset_id.as_ref();
+        let mut asset_id = [0u8; 32];
+        let len = bytes.len().min(32);
+        if let Some(dst) = asset_id.get_mut(..len) {
+            if let Some(src) = bytes.get(..len) {
+                dst.copy_from_slice(src);
+            }
+        }
 
-    // The recipient is the one the burn committed,
-    // not a free parameter the caller picks here.
-    let recipient_eth = transfer
-        .recipient_eth
-        .ok_or(BudToEthError::InvalidRecipient)?;
-    if recipient_eth == [0u8; 20] {
-        return Err(BudToEthError::InvalidRecipient);
-    }
-    if burn_event_proof.is_empty() || finalized_header_hash == [0u8; 32] {
-        return Err(BudToEthError::FinalityProofMissing);
-    }
+        // The recipient is the one the burn committed,
+        // not a free parameter the caller picks here.
+        let recipient_eth = transfer
+            .recipient_eth
+            .filter(|eth| *eth != [0u8; 20])
+            .ok_or(BudToEthError::InvalidRecipient)?;
+        if burn_event_proof.is_empty() || finalized_header_hash == [0u8; 32] {
+            return Err(BudToEthError::FinalityProofMissing);
+        }
+        (amount, asset_id, recipient_eth)
+    };
+
+    bridge
+        .record_claim_issued(message_id, finalized_height)
+        .map_err(|_| BudToEthError::BurnExpired)?;
 
     Ok(BudToEthClaim {
         message_id: *message_id,
@@ -165,9 +203,9 @@ mod tests {
 
     #[test]
     fn empty_finality_proof_rejected() {
-        let bridge = BridgeState::new();
+        let mut bridge = BridgeState::new();
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &MessageId::default(),
             100,
             [0u8; 32],
@@ -195,9 +233,9 @@ mod tests {
     #[test]
     fn garbage_claim_does_not_panic() {
         // DoS safety: an empty bridge with random input gives an Err and NO panic.
-        let bridge = BridgeState::new();
+        let mut bridge = BridgeState::new();
         let _ = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &MessageId::default(),
             0,
             [0u8; 32],
@@ -227,7 +265,7 @@ mod tests {
         let id = transfer.message_id;
         let lock_message = event.message.unwrap();
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0u8; 32],
@@ -245,7 +283,7 @@ mod tests {
             .burn_with_event(id, 2, 20, 0, 500, [9u8; 20])
             .unwrap();
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0u8; 32],
@@ -258,7 +296,7 @@ mod tests {
 
         // Burned with finality, but over the cap: AmountExceedsCap.
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0u8; 32],
@@ -271,7 +309,7 @@ mod tests {
 
         // Empty burn_event_proof or zero finalized_header_hash is refused.
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0x11; 32],
@@ -283,7 +321,7 @@ mod tests {
         assert_eq!(err, BudToEthError::FinalityProofMissing);
 
         let err = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0u8; 32],
@@ -294,8 +332,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, BudToEthError::FinalityProofMissing);
 
+        // Burned past its expiry height: BurnExpired.
+        let err = build_bud_to_eth_claim(
+            &mut bridge,
+            &id,
+            500,
+            [0x11; 32],
+            vec![1],
+            vec![2],
+            DEFAULT_BRIDGE_CAP,
+        )
+        .unwrap_err();
+        assert_eq!(err, BudToEthError::BurnExpired);
+
         let ok = build_bud_to_eth_claim(
-            &bridge,
+            &mut bridge,
             &id,
             100,
             [0x11; 32],
@@ -307,8 +358,10 @@ mod tests {
         assert_eq!(ok.recipient_eth, [9u8; 20]);
 
         // Zero Ethereum recipient ([0u8; 20]) is refused so funds never unlock to 0x0.
+        let a2 = AssetId(hash_fields_bytes(&[b"bte-neg-2"]));
+        bridge.register_asset(a2, 1).unwrap();
         let (t2, ev2) = bridge
-            .lock(1, 2, 30, 1, a, owner, recipient, 100, 500)
+            .lock(1, 2, 30, 1, a2, owner, recipient, 100, 500)
             .unwrap();
         let id2 = t2.message_id;
         bridge.mint(&ev2.message.unwrap(), 31).unwrap();
@@ -317,7 +370,7 @@ mod tests {
             .is_ok()
         {
             let err = build_bud_to_eth_claim(
-                &bridge,
+                &mut bridge,
                 &id2,
                 100,
                 [0x11; 32],
@@ -328,5 +381,112 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, BudToEthError::InvalidRecipient);
         }
+    }
+
+    #[test]
+    fn issued_bud_to_eth_claim_blocks_burn_expiry_refund() {
+        use crate::core::address::Address;
+        use crate::core::hash::hash_fields_bytes;
+        use crate::core::money::Bud;
+        use crate::cross_domain::bridge::AssetId;
+
+        let mut bridge = BridgeState::new();
+        let asset = AssetId(hash_fields_bytes(&[b"bte-no-double-payout"]));
+        bridge.register_asset(asset, 1).unwrap();
+        let owner = Address::from([3u8; 32]);
+        let recipient = Address::from([4u8; 32]);
+        let (transfer, event) = bridge
+            .lock(1, 2, 10, 0, asset, owner, recipient, 100, 50)
+            .unwrap();
+        let id = transfer.message_id;
+        bridge.mint(&event.message.unwrap(), 11).unwrap();
+        bridge
+            .burn_with_event(id, 2, 20, 0, 200, [7u8; 20])
+            .unwrap();
+        bridge.record_burn_debit(&id, Bud::new(95));
+        let root_before = bridge.root();
+
+        let claim = build_bud_to_eth_claim(
+            &mut bridge,
+            &id,
+            120,
+            [0xAB; 32],
+            vec![1, 2, 3],
+            vec![4, 5],
+            DEFAULT_BRIDGE_CAP,
+        )
+        .expect("claim before burn expiry must succeed");
+        assert_eq!(claim.amount, 95);
+        assert_eq!(bridge.transfer(&id).unwrap().claim_issued_height, Some(120));
+        assert_ne!(
+            bridge.root(),
+            root_before,
+            "bridge root must commit claim_issued_height"
+        );
+        assert!(
+            bridge.sweep_expired_locks(200).is_empty(),
+            "a burn with an issued external claim must never be refunded on expiry"
+        );
+    }
+
+    #[test]
+    fn duplicate_or_genesis_height_bud_to_eth_claim_is_refused() {
+        use crate::core::address::Address;
+        use crate::core::hash::hash_fields_bytes;
+        use crate::cross_domain::bridge::AssetId;
+
+        let mut bridge = BridgeState::new();
+        let asset = AssetId(hash_fields_bytes(&[b"bte-single-claim"]));
+        bridge.register_asset(asset, 1).unwrap();
+        let owner = Address::from([5u8; 32]);
+        let recipient = Address::from([6u8; 32]);
+        let (transfer, event) = bridge
+            .lock(1, 2, 10, 0, asset, owner, recipient, 100, 500)
+            .unwrap();
+        let id = transfer.message_id;
+        bridge.mint(&event.message.unwrap(), 11).unwrap();
+        bridge
+            .burn_with_event(id, 2, 25, 0, 500, [8u8; 20])
+            .unwrap();
+
+        assert!(
+            build_bud_to_eth_claim(
+                &mut bridge,
+                &id,
+                0,
+                [0xCD; 32],
+                vec![1, 2],
+                vec![3, 4],
+                DEFAULT_BRIDGE_CAP,
+            )
+            .is_err(),
+            "genesis finalized_height 0 must be refused"
+        );
+
+        let first = build_bud_to_eth_claim(
+            &mut bridge,
+            &id,
+            120,
+            [0xCD; 32],
+            vec![1, 2],
+            vec![3, 4],
+            DEFAULT_BRIDGE_CAP,
+        )
+        .expect("first claim succeeds");
+        assert_eq!(first.finalized_height, 120);
+
+        assert!(
+            build_bud_to_eth_claim(
+                &mut bridge,
+                &id,
+                130,
+                [0xEF; 32],
+                vec![1, 2],
+                vec![3, 4],
+                DEFAULT_BRIDGE_CAP,
+            )
+            .is_err(),
+            "second outbound claim for an already-claimed burn must be refused"
+        );
     }
 }

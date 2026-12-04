@@ -63,10 +63,16 @@ const BUDGETS: &[Budget] = &[
         reason: "a build script runs before the crate exists; a failure here must stop the build, and a panic is the only channel cargo reads",
     },
     Budget {
-        file: "budzero/bud-proof/src/bud_stark/prover.rs",
+        file: "budzero/bud-proof/src/bud_stark/preprocessed.rs",
         lint: "clippy::expect_used",
         count: 1,
-        reason: "`prove` does not return a `Result` in this trait, so a shape violation the prover itself constructed has nowhere to go; the verifier-side counterpart of this check is a returned error, which is where adversary-supplied input arrives",
+        reason: "`setup_preprocessed` returns a tuple rather than a `Result`, and Plonky3 0.8 `Pcs::commit_preprocessing` returns `Result<_, InputError>` over a fixed trace whose height was just asserted against `init_degree`",
+    },
+    Budget {
+        file: "budzero/bud-proof/src/bud_stark/prover.rs",
+        lint: "clippy::expect_used",
+        count: 5,
+        reason: "`prove` does not return a `Result` in this trait (`next_point` plus four Plonky3 0.8 `Pcs` commit/open `InputError` results), so a shape violation the prover itself constructed has nowhere to go; the verifier-side counterpart of these checks is a returned error, which is where adversary-supplied input arrives",
     },
     Budget {
         file: "budzero/bud-proof/src/bud_stark/prover.rs",
@@ -243,13 +249,13 @@ const BUDGETS: &[Budget] = &[
         reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
     },
     Budget {
-        file: "src/ai/registry.rs",
+        file: "crates/wallet-core/src/transfer.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
+        reason: "the SDK constructor for a transfer to a verified `.bud` recipient; every argument is a field the host signs over, and the browser and mobile bindings pass them positionally",
     },
     Budget {
-        file: "src/bin/bud.rs",
+        file: "src/ai/registry.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
         reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
@@ -260,7 +266,7 @@ const BUDGETS: &[Budget] = &[
         count: 4,
         reason: "the bridge lock, verified-mint and settlement evidence entry points, whose arguments are all required and none of which groups into a meaningful struct; the storage escrow wrappers that were here left when deal opening and repair acceptance became `StorageTx` transactions, and the evidence path arrived with the slashing work",
     },
-        Budget {
+    Budget {
         file: "src/cross_domain/bridge.rs",
         lint: "clippy::too_many_arguments",
         count: 1,

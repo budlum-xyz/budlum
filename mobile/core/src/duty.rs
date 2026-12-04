@@ -2,7 +2,7 @@
 
 use crate::custody::{Audit, CustodyProofBatch};
 use crate::error::CoreError;
-use crate::handover::{fetch_from_holders, Holder, ShareSource};
+use crate::handover::{fetch_from_holders, fetch_verified_from_holders, Holder, ShareSource};
 use crate::policy::Policy;
 use crate::presence::{network_hint_ipv4, PresenceSignal, ResumeValidator, ValidatorClass};
 use crate::quota::{below_floor, QUOTA_MIN_BYTES};
@@ -94,8 +94,12 @@ impl MobileCore {
         relays: Vec<RelayOffer>,
         available_bytes: u64,
     ) -> Self {
+        let mut policy = Policy::default();
+        if let Some(cap) = class.max_custody_quota_bytes() {
+            policy.quota_bytes = policy.quota_bytes.min(cap).max(QUOTA_MIN_BYTES);
+        }
         Self {
-            policy: Policy::default(),
+            policy,
             store: ShareStore::new(),
             relays: RelayPool::new(relays),
             available_bytes,
@@ -184,7 +188,8 @@ impl MobileCore {
                 "free space is below 2 GB; the core released shares and will not accept more",
             ));
         }
-        let incoming = assigned.symbol.len() as u64;
+        let incoming =
+            crate::store::share_retained_bytes(assigned.symbol.len(), assigned.placed.len());
         if self
             .available_bytes
             .checked_sub(incoming)
@@ -289,6 +294,23 @@ impl MobileCore {
         fetch_from_holders(holders, source)
     }
 
+    /// Fetch a symbol verified against its committed Merkle leaf and length,
+    /// failing over across silent, corrupted, or zero-truncated holders.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] when the expected length is invalid, all holders are
+    /// silent, or no responding holder matches `expected_leaf` and `expected_len`.
+    pub fn fetch_verified_symbol<S: ShareSource>(
+        &self,
+        holders: &[Holder],
+        expected_leaf: &[u8; 32],
+        expected_len: usize,
+        source: &S,
+    ) -> Result<Vec<u8>, CoreError> {
+        fetch_verified_from_holders(holders, expected_leaf, expected_len, source)
+    }
+
     // Drop the largest shares first so a quota reduction is immediately
     // reflected in the store. The caller queues the corresponding duty.
     fn release_until_quota(&mut self, quota: u64) -> Vec<ShareId> {
@@ -326,7 +348,11 @@ impl MobileCore {
                 None => break,
             }
         }
-        self.policy.quota_bytes = self.store.stored_bytes().max(QUOTA_MIN_BYTES);
+        self.policy.quota_bytes = self
+            .store
+            .stored_bytes()
+            .min(self.policy.quota_bytes)
+            .max(QUOTA_MIN_BYTES);
         if released.is_empty() {
             None
         } else {
@@ -393,11 +419,16 @@ mod tests {
         else {
             panic!("expected an acknowledgement");
         };
-        assert_eq!(core.status().stored_bytes, 300);
-        let released = core.release_until_quota(100);
+        let first_size = crate::store::share_retained_bytes(100, 1);
+        let second_size = crate::store::share_retained_bytes(200, 1);
+        assert_eq!(core.status().stored_bytes, first_size + second_size);
+        let released = core.release_until_quota(first_size);
         assert_eq!(released, vec![largest]);
-        assert_eq!(core.status().stored_bytes, 100);
-        assert_eq!(core.available_bytes(), FREE_SPACE_FLOOR_BYTES + 900);
-        assert!(core.release_until_quota(100).is_empty());
+        assert_eq!(core.status().stored_bytes, first_size);
+        assert_eq!(
+            core.available_bytes(),
+            FREE_SPACE_FLOOR_BYTES + 1_000 - first_size
+        );
+        assert!(core.release_until_quota(first_size).is_empty());
     }
 }

@@ -1,8 +1,8 @@
 //! Budlum settlement endpoint, CosmWasm family.
 //!
-//! Takes custody of CW20 and CW721 assets that enter the Budlum Universal
-//! Object Layer, carries home calls, and tracks the last accepted Budlum
-//! checkpoint for the silence window. Instantiated with no migrate admin:
+//! Custody and home calls are closed until departure and escape can return
+//! assets. Only finalized checkpoint tracking remains available. Instantiated
+//! with no migrate admin:
 //! no admin, no upgrade, no pause.
 //!
 //! Events are `wasm-budlum/object-layer/<name>/v1` with string attributes;
@@ -14,12 +14,19 @@
 use crate::verifier;
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
-    entry_point, from_json, Binary, DepsMut, Env, Event, MessageInfo, Response, StdError,
-    StdResult, Uint128,
+    entry_point, from_json, to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo,
+    Response, StdError, StdResult, Uint128,
 };
 use cw20::Cw20ReceiveMsg;
-use cw721::Cw721ReceiveMsg;
 use cw_storage_plus::{Item, Map};
+
+/// Standard CW721 `SendNft` hook message (`cosmwasm-std 2` compatible).
+#[cw_serde]
+pub struct Cw721ReceiveMsg {
+    pub sender: String,
+    pub token_id: String,
+    pub msg: Binary,
+}
 
 /// Seconds without a newly accepted checkpoint before the exit opens.
 pub const SILENCE_WINDOW_SECS: u64 = 1_209_600;
@@ -29,7 +36,11 @@ const LAST_ACCEPTED_AT: Item<u64> = Item::new("last_accepted_at");
 const HOME_NONCE: Map<&str, u64> = Map::new("home_nonce");
 
 #[cw_serde]
-pub struct InstantiateMsg {}
+#[derive(Default)]
+pub struct InstantiateMsg {
+    /// Optional pinned finality committee bound once at instantiation.
+    pub committee: Option<verifier::CommitteeConfig>,
+}
 
 #[cw_serde]
 pub enum ExecuteMsg {
@@ -39,10 +50,29 @@ pub enum ExecuteMsg {
     ReceiveNft(Cw721ReceiveMsg),
     /// Budlum runs `calls` (hex of the canonical call list) as the home
     /// identity of `info.sender`.
-    HomeCall { calls: Binary },
-    AcceptHeader { height: u64 },
-    Release { proof: Binary },
-    Escape { proof: Binary },
+    HomeCall {
+        calls: Binary,
+    },
+    /// Permissionlessly rotate the finality committee via a `> 2/3` handoff certificate.
+    RotateCommittee {
+        handoff: verifier::CommitteeHandoffProof,
+    },
+    /// Verify and record a finalized Budlum checkpoint via signature-format proof.
+    RecordCheckpoint {
+        height: u64,
+        state_root: [u8; 32],
+        header_hash: [u8; 32],
+        proof: verifier::SignedFinalityProof,
+    },
+    AcceptHeader {
+        height: u64,
+    },
+    Release {
+        proof: Binary,
+    },
+    Escape {
+        proof: Binary,
+    },
 }
 
 #[cw_serde]
@@ -52,28 +82,79 @@ pub struct ArriveMsg {
     pub recipient: Option<String>,
 }
 
+#[cw_serde]
+pub enum QueryMsg {
+    HeightFinal { height: u64 },
+    RootAtHeight { height: u64 },
+    LatestFinalHeight {},
+    FinalityModeAtHeight { height: u64 },
+    AcceptedProofFormat {},
+}
+
 #[entry_point]
-pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, _msg: InstantiateMsg) -> StdResult<Response> {
+pub fn instantiate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> StdResult<Response> {
     if !info.funds.is_empty() {
         return Err(StdError::generic_err("no funds at instantiate"));
     }
     LAST_ACCEPTED_HEIGHT.save(deps.storage, &0)?;
     LAST_ACCEPTED_AT.save(deps.storage, &env.block.time.seconds())?;
+    if let Some(committee) = msg.committee.as_ref() {
+        verifier::initialize_committee(deps.storage, committee)?;
+    }
     Ok(Response::new())
 }
 
+#[entry_point]
+pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
+    match msg {
+        QueryMsg::HeightFinal { height } => {
+            to_json_binary(&verifier::height_final(deps.storage, height))
+        }
+        QueryMsg::RootAtHeight { height } => {
+            to_json_binary(&verifier::root_at_height(deps.storage, height))
+        }
+        QueryMsg::LatestFinalHeight {} => {
+            to_json_binary(&verifier::latest_final_height(deps.storage))
+        }
+        QueryMsg::FinalityModeAtHeight { height } => {
+            to_json_binary(&verifier::finality_mode_at_height(deps.storage, height))
+        }
+        QueryMsg::AcceptedProofFormat {} => to_json_binary(&verifier::accepted_proof_format()),
+    }
+}
+
 fn recipient(msg: &Binary) -> StdResult<Option<String>> {
-    let parsed: ArriveMsg = if msg.is_empty() { ArriveMsg { recipient: None } } else { from_json(msg)? };
+    let parsed: ArriveMsg = if msg.is_empty() {
+        ArriveMsg { recipient: None }
+    } else {
+        from_json(msg)?
+    };
     if let Some(r) = &parsed.recipient {
-        let ok = r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let ok = r.len() == 64
+            && r.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if !ok {
-            return Err(StdError::generic_err("recipient must be 64 lower-case hex characters"));
+            return Err(StdError::generic_err(
+                "recipient must be 64 lower-case hex characters",
+            ));
         }
     }
     Ok(parsed.recipient)
 }
 
-fn arrive_event(kind: &str, token: &str, token_id: Option<&str>, amount: Uint128, depositor: &str, recipient: Option<String>) -> Event {
+fn arrive_event(
+    kind: &str,
+    token: &str,
+    token_id: Option<&str>,
+    amount: Uint128,
+    depositor: &str,
+    recipient: Option<String>,
+) -> Event {
     let mut e = Event::new("budlum/object-layer/arrive/v1")
         .add_attribute("kind", kind)
         .add_attribute("token", token)
@@ -93,6 +174,17 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     if !info.funds.is_empty() {
         return Err(StdError::generic_err("native funds are not taken"));
     }
+    // A Receive hook acknowledges a token transfer. With both exit paths
+    // closed, acknowledging it would permanently trap CW20/CW721 assets.
+    // Direct calls to hooks must not fabricate Arrive events either.
+    if matches!(
+        &msg,
+        ExecuteMsg::Receive(_) | ExecuteMsg::ReceiveNft(_) | ExecuteMsg::HomeCall { .. }
+    ) {
+        return Err(StdError::generic_err(
+            "not open: object-layer arrival and exit proofs",
+        ));
+    }
     match msg {
         ExecuteMsg::Receive(r) => {
             if r.amount.is_zero() {
@@ -101,7 +193,14 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             let to = recipient(&r.msg)?;
             // `info.sender` is the CW20 contract: the hook is only callable
             // by the token that moved the balance.
-            Ok(Response::new().add_event(arrive_event("fungible", info.sender.as_str(), None, r.amount, &r.sender, to)))
+            Ok(Response::new().add_event(arrive_event(
+                "fungible",
+                info.sender.as_str(),
+                None,
+                r.amount,
+                &r.sender,
+                to,
+            )))
         }
         ExecuteMsg::ReceiveNft(r) => {
             let to = recipient(&r.msg)?;
@@ -128,11 +227,35 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                     .add_attribute("calls", hex::encode(calls.as_slice())),
             ))
         }
+        ExecuteMsg::RotateCommittee { handoff } => {
+            let new_epoch = verifier::rotate_committee(deps.storage, deps.api, &handoff)?;
+            Ok(Response::new()
+                .add_attribute("action", "rotate_committee")
+                .add_attribute("epoch", new_epoch.to_string()))
+        }
+        ExecuteMsg::RecordCheckpoint {
+            height,
+            state_root,
+            header_hash,
+            proof,
+        } => {
+            verifier::record(
+                deps.storage,
+                deps.api,
+                height,
+                state_root,
+                header_hash,
+                &proof,
+            )?;
+            Ok(Response::new()
+                .add_attribute("action", "record_checkpoint")
+                .add_attribute("height", height.to_string()))
+        }
         ExecuteMsg::AcceptHeader { height } => {
             if height <= LAST_ACCEPTED_HEIGHT.load(deps.storage)? {
                 return Err(StdError::generic_err("not newer"));
             }
-            if !verifier::height_final(height) {
+            if !verifier::height_final(deps.storage, height) {
                 return Err(StdError::generic_err("not final"));
             }
             LAST_ACCEPTED_HEIGHT.save(deps.storage, &height)?;
@@ -141,8 +264,44 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
         }
         // Both need an opening of the object-layer root in an accepted
         // Budlum header.
-        ExecuteMsg::Release { .. } | ExecuteMsg::Escape { .. } => {
-            Err(StdError::generic_err("not open: needs the object-layer root opening"))
+        ExecuteMsg::Release { .. } | ExecuteMsg::Escape { .. } => Err(StdError::generic_err(
+            "not open: needs the object-layer root opening",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
+    use cosmwasm_std::Addr;
+
+    #[test]
+    fn custody_and_home_calls_stay_closed_without_exit_proofs() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        let info = message_info(&Addr::unchecked("token"), &[]);
+        for msg in [
+            ExecuteMsg::Receive(Cw20ReceiveMsg {
+                sender: "owner".into(),
+                amount: Uint128::new(10),
+                msg: Binary::default(),
+            }),
+            ExecuteMsg::ReceiveNft(Cw721ReceiveMsg {
+                sender: "owner".into(),
+                token_id: "unique-1".into(),
+                msg: Binary::default(),
+            }),
+            ExecuteMsg::HomeCall {
+                calls: Binary::default(),
+            },
+        ] {
+            let err = execute(deps.as_mut(), env.clone(), info.clone(), msg).unwrap_err();
+            assert!(err.to_string().contains("not open"), "{err}");
         }
+        assert!(HOME_NONCE
+            .may_load(&deps.storage, "token")
+            .unwrap()
+            .is_none());
     }
 }

@@ -11,10 +11,12 @@
 //! - Non-deterministic worker deaths / socket EOFs / timeouts return
 //!   `WorkerError::Transport`, causing the coordinator to discard the block
 //!   overlay, restart the worker, and retry up to 3 times before halting.
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use budlum_uel_abi::{
-    panic_digest, panic_message, BlockContext, CodeInfo, EeCall, EeFault, EeId, EeOutcome,
-    EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostRead, RefusalCode,
+    panic_digest, panic_message, BlockContext, CodeInfo, EeCall, EeFault, EeId, EeOutcome, EeQuery,
+    EeRefusal, ExecutionEnvironment, HostApi, HostRead, RefusalCode,
 };
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -56,6 +58,29 @@ impl std::fmt::Display for WorkerError {
 
 /// Factory creating fresh in-process environment instances after a restart.
 pub type InProcessFactory = Box<dyn Fn() -> Box<dyn ExecutionEnvironment + Send> + Send>;
+
+/// Where the code that answers a UEL call actually lives.
+///
+/// The distinction is not cosmetic. An in-process environment is an in-tree
+/// interpreter written to the same ABI as the engine it stands in for: it reads
+/// the same transactions and returns the same shape of receipt, so nothing in
+/// the receipt tells a caller which of the two produced it. A chain can
+/// therefore execute under the stand-in and publish the result as the engine's
+/// own, which is exactly the difference the feature matrix calls "model" and
+/// "real engine".
+///
+/// The class is derived from the registered endpoint, never declared by the
+/// environment itself: an environment that could name its own class would be
+/// the same unverifiable claim in another place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineClass {
+    /// The upstream engine (`revm`, `wasmi`, `solana-sbpf`, `BudZero`) behind a
+    /// separate `budlum-ee-*` worker process, reached over its own socket.
+    Real,
+    /// The in-tree interpreter that stands in for the engine. Its answer is a
+    /// faithful implementation of the written rules, not the engine's answer.
+    Model,
+}
 
 /// Endpoint backing one registered execution environment.
 pub enum WorkerEndpoint {
@@ -117,7 +142,26 @@ impl WorkerEndpoint {
         }
     }
 
+    /// Which engine answers a call routed to this endpoint.
+    ///
+    /// A socket-backed endpoint is the engine: the node spawns the worker
+    /// binary and speaks its protocol. An in-process endpoint is this tree's
+    /// interpreter for that environment, so it reports [`EngineClass::Model`]
+    /// no matter how complete it is.
+    #[must_use]
+    pub const fn engine_class(&self) -> EngineClass {
+        match self {
+            Self::InProcess { .. } => EngineClass::Model,
+            #[cfg(unix)]
+            Self::UnixSocket { .. } => EngineClass::Real,
+        }
+    }
+
     /// Restarts the worker cleanly after a caught engine panic or transport drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn restart(&mut self) -> Result<(), WorkerError> {
         match self {
             Self::InProcess {
@@ -191,6 +235,10 @@ impl WorkerEndpoint {
     /// Validates contract deployment bytecode on the worker.
     ///
     /// exposed for: UEL mempool admission preflight (..).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_deploy(
         &mut self,
         code: &[u8],
@@ -225,6 +273,10 @@ impl WorkerEndpoint {
     }
 
     /// Executes one call on the worker, serving host callbacks through `host`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn execute(
         &mut self,
         ctx: &BlockContext,
@@ -262,6 +314,10 @@ impl WorkerEndpoint {
     /// Runs a read-only query on the worker.
     ///
     /// exposed for: compatibility RPC gateways and Universal Asset metadata (..).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn query(
         &mut self,
         ctx: &BlockContext,
@@ -319,6 +375,10 @@ impl WorkerSupervisor {
     }
 
     /// Mutable lookup of `ee`'s worker endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn get_mut(&mut self, ee: EeId) -> Result<&mut WorkerEndpoint, WorkerError> {
         self.workers
             .get_mut(&ee.0)
@@ -334,6 +394,10 @@ impl WorkerSupervisor {
 
     /// Records a caught deterministic panic fault for `ee` (`budlum_ee_fault_total{ee}`)
     /// and restarts the worker so subsequent transactions get a clean engine state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn note_fault_and_restart(&mut self, ee: EeId) -> Result<(), WorkerError> {
         let count = self.fault_counts.entry(ee.0).or_insert(0);
         *count = count.saturating_add(1);
@@ -341,6 +405,10 @@ impl WorkerSupervisor {
     }
 
     /// Restarts all registered workers before a block-level retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn restart_all(&mut self) -> Result<(), WorkerError> {
         let ids: Vec<u8> = self.workers.keys().copied().collect();
         for raw_id in ids {
@@ -357,6 +425,25 @@ impl WorkerSupervisor {
     #[must_use]
     pub fn fault_count(&self, ee: EeId) -> u64 {
         self.fault_counts.get(&ee.0).copied().unwrap_or(0)
+    }
+
+    /// Every registered environment with the class of the engine behind it,
+    /// in catalog order.
+    #[must_use]
+    pub fn registered_engines(&self) -> Vec<(EeId, EngineClass)> {
+        self.workers
+            .iter()
+            .map(|(raw, endpoint)| (EeId(*raw), endpoint.engine_class()))
+            .collect()
+    }
+
+    /// Engine class registered for `ee`, or `None` when nothing is registered.
+    ///
+    /// `None` is not a class: a caller that treats "no endpoint" as "the stand-in
+    /// is fine" starts a chain on an environment it cannot name.
+    #[must_use]
+    pub fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
+        self.workers.get(&ee.0).map(WorkerEndpoint::engine_class)
     }
 
     /// Records a critical node halt alarm after 3 failed worker retries.

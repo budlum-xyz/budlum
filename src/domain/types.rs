@@ -10,10 +10,24 @@ pub type Hash32 = [u8; 32];
 
 pub const POW_HEADER_CHAIN_ADAPTER: &str = "pow-header-chain-v1";
 
+/// Canonical name of the Bitcoin SPV finality adapter.
+///
+/// Set as the `ConsensusDomain::finality_adapter` value when registering a
+/// `PoW` domain whose headers are Bitcoin headers (80-byte serialization,
+/// double-SHA256, compact `bits` targets, Bitcoin-style chainwork). It is a
+/// separate name from `POW_HEADER_CHAIN_ADAPTER` because the two adapters
+/// hash different header preimages and accumulate work under different
+/// rules; a proof for one must never be judged by the other. Registration
+/// accepts `pow_parameters` for this adapter exactly as for
+/// `POW_HEADER_CHAIN_ADAPTER` (difficulty bounds, chainwork floor, header
+/// ceiling), and `min_confirmations` is read the same way: the window starts
+/// at the committed header and must be at least that deep.
+pub const BITCOIN_SPV_ADAPTER: &str = "bitcoin-spv-v1";
+
 /// Canonical name of the storage-attestation domain finality adapter.
 ///
 /// Set as the `ConsensusDomain::finality_adapter` value when registering a
-/// `StorageAttestation` domain. Distinct from the PoW header-chain adapter
+/// `StorageAttestation` domain. Distinct from the `PoW` header-chain adapter
 /// (`POW_HEADER_CHAIN_ADAPTER`) because storage finality is **not** the same
 /// Shape as bounded-PoW header finality (will introduce
 /// `StorageFinalityAdapter`, vision +).
@@ -36,7 +50,7 @@ pub enum ConsensusKind {
     Bft,
     Zk,
     Custom(String),
-    /// B.U.D. Storage ConsensusDomain.
+    /// B.U.D. Storage `ConsensusDomain`.
     ///
     /// Carries the bounded `StorageDomainParams` so the type system forces
     /// Every consumer to handle the storage-specific limits. We use a new
@@ -57,22 +71,20 @@ pub enum ConsensusKind {
     /// Within Budlum's multi-consensus architecture, analogous to
     /// `StorageAttestation` for B.U.D. but for AI verification.
     AiInference,
+    Dag,
+    Poh,
+    Pospace,
 }
 
 impl ConsensusKind {
     pub fn as_bytes(&self) -> Vec<u8> {
         match self {
-            ConsensusKind::PoW => b"pow".to_vec(),
-            ConsensusKind::PoS => b"pos".to_vec(),
-            ConsensusKind::PoA => b"poa".to_vec(),
-            ConsensusKind::Bft => b"bft".to_vec(),
-            ConsensusKind::Zk => b"zk".to_vec(),
-            ConsensusKind::Custom(name) => {
-                let mut out = b"custom:".to_vec();
-                out.extend_from_slice(name.as_bytes());
-                out
-            }
-            ConsensusKind::StorageAttestation(params) => {
+            Self::PoW => b"pow".to_vec(),
+            Self::PoS => b"pos".to_vec(),
+            Self::PoA => b"poa".to_vec(),
+            Self::Bft => b"bft".to_vec(),
+            Self::Zk => b"zk".to_vec(),
+            Self::StorageAttestation(params) => {
                 // Tag + parameters: distinct from any `Custom(...)` string so
                 // Downstream code that already pattern-matches on `as_bytes`
                 // Can recognize storage domains unambiguously.
@@ -80,18 +92,37 @@ impl ConsensusKind {
                 out.extend_from_slice(&crate::domain::storage_params::storage_params_bytes(params));
                 out
             }
-            ConsensusKind::AiInference => b"ai_inference".to_vec(),
+            Self::AiInference => b"ai_inference".to_vec(),
+            Self::Dag => b"dag".to_vec(),
+            Self::Poh => b"poh".to_vec(),
+            Self::Pospace => b"pospace".to_vec(),
+            Self::Custom(name) => format!("custom:{name}").into_bytes(),
         }
     }
 
     /// Convenience: is this a B.U.D. storage domain?
-    pub fn is_storage(&self) -> bool {
-        matches!(self, ConsensusKind::StorageAttestation(_))
+    pub const fn is_storage(&self) -> bool {
+        matches!(self, Self::StorageAttestation(_))
     }
 
     /// Convenience: is this an AI Inference domain?
-    pub fn is_ai(&self) -> bool {
-        matches!(self, ConsensusKind::AiInference)
+    pub const fn is_ai(&self) -> bool {
+        matches!(self, Self::AiInference)
+    }
+
+    /// Convenience: is this a DAG domain?
+    pub const fn is_dag(&self) -> bool {
+        matches!(self, Self::Dag)
+    }
+
+    /// Convenience: is this a `PoH` domain?
+    pub const fn is_poh(&self) -> bool {
+        matches!(self, Self::Poh)
+    }
+
+    /// Convenience: is this a `PoSpace` domain?
+    pub const fn is_pospace(&self) -> bool {
+        matches!(self, Self::Pospace)
     }
 }
 
@@ -113,10 +144,10 @@ pub enum RootScheme {
 impl RootScheme {
     pub fn as_bytes(&self) -> Vec<u8> {
         match self {
-            RootScheme::BudlumBlockV2 => b"budlum-block-v2".to_vec(),
-            RootScheme::Sha256 => b"sha256".to_vec(),
-            RootScheme::Sha3_256 => b"sha3-256".to_vec(),
-            RootScheme::Custom(name) => {
+            Self::BudlumBlockV2 => b"budlum-block-v2".to_vec(),
+            Self::Sha256 => b"sha256".to_vec(),
+            Self::Sha3_256 => b"sha3-256".to_vec(),
+            Self::Custom(name) => {
                 let mut out = b"custom:".to_vec();
                 out.extend_from_slice(name.as_bytes());
                 out
@@ -129,11 +160,11 @@ fn default_domain_operator() -> Option<Address> {
     Some(Address::zero())
 }
 
-fn default_domain_operator_bond() -> u64 {
+const fn default_domain_operator_bond() -> u64 {
     crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND
 }
 
-/// Consensus-critical limits for the bounded PoW header-chain verifier.
+/// Consensus-critical limits for the bounded `PoW` header-chain verifier.
 ///
 /// These parameters are fixed when a domain is registered. In particular,
 /// Difficulty is never accepted from a relayer without checking it against
@@ -147,6 +178,11 @@ pub struct PoWDomainParameters {
 }
 
 impl PoWDomainParameters {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self, min_confirmations: u64) -> Result<(), String> {
         if self.min_difficulty_bits == 0 || self.max_difficulty_bits > 120 {
             return Err("PoW difficulty range must be within 1..=120 bits".into());
@@ -187,7 +223,8 @@ pub struct ConsensusDomain {
     pub tx_root_scheme: RootScheme,
     pub last_committed_height: u64,
     pub last_committed_hash: Hash32,
-    /// Required when `finality_adapter == "pow-header-chain-v1"`.
+    /// Required when `finality_adapter == "pow-header-chain-v1"` or
+    /// `finality_adapter == "bitcoin-spv-v1"`; rejected otherwise.
     /// Appended for bincode field-order stability; legacy records are migrated
     /// By the storage loader and remain bridge-gated.
     #[serde(default)]
@@ -227,6 +264,38 @@ pub struct ConsensusDomain {
     /// When kind is `ConsensusKind::Custom(_)`, the plugin must match this committed hash.
     #[serde(default)]
     pub plugin_code_hash: Option<Hash32>,
+    /// The starting state root of this domain, declared at registration.
+    ///
+    /// A newly registered domain has a zero `last_committed_hash` until a
+    /// claim commits one, and a zero tip must not act as a wildcard that lets
+    /// the first proof choose any starting state. Appended last so existing
+    /// bincode records keep their field order and default to `[0; 32]`.
+    #[serde(default)]
+    pub genesis_state_root: Hash32,
+}
+
+/// Derive the expected `initial_state_root` for the next ZK transition on
+/// `domain` from consensus-registered state.
+///
+/// Until the first height commits (`last_committed_height == 0` with an unset
+/// `[0; 32]` tip or restored `genesis_state_root`), the domain starts from its
+/// registered `genesis_state_root`. Once a claim has committed beyond genesis,
+/// the AIR's `initial_state_root` only carries the linear Horner fold of seeded
+/// reads (not a collision-resistant state-tree digest over the prior write
+/// digest), so a subsequent advance has no cryptographically sound expected
+/// initial root until a full 32-byte starting-image commitment lands; returning
+/// `None` causes `submit_zk_proof` to refuse trust in prover-chosen fold
+/// anchors.
+#[must_use]
+pub fn expected_initial_root(domain: &ConsensusDomain, _program: &[u64]) -> Option<Hash32> {
+    if domain.last_committed_height == 0
+        && (domain.last_committed_hash == [0u8; 32]
+            || domain.last_committed_hash == domain.genesis_state_root)
+    {
+        Some(domain.genesis_state_root)
+    } else {
+        None
+    }
 }
 
 impl ConsensusDomain {
@@ -234,7 +303,7 @@ impl ConsensusDomain {
         self.status == DomainStatus::Active
     }
 
-    pub fn has_operator_bond(&self, minimum_bond: u64) -> bool {
+    pub const fn has_operator_bond(&self, minimum_bond: u64) -> bool {
         self.operator.is_some() && self.operator_bond >= minimum_bond
     }
 }
@@ -260,6 +329,11 @@ pub struct DomainCommitment {
 }
 
 impl DomainCommitment {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn from_block(
         domain: &ConsensusDomain,
         block: &Block,
@@ -397,6 +471,10 @@ pub fn validator_set_commitment(
 /// That pass-through means `tag`, `domain_id` and `scheme` only take effect
 /// for inputs that are *not* 32 bytes. Do not use this to commit to something
 /// that must be unique per domain - see [`validator_set_commitment`].
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn normalize_hash32(
     tag: &[u8],
     domain_id: DomainId,

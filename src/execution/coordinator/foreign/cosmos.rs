@@ -5,6 +5,8 @@
 //! - Chain ID `budlum-testnet-1`, `account_number`, and `sequence` replay checks.
 //! - Secp256k1 ECDSA verification (`k256`, EIP-2 low-`s`) and canonical 20-byte
 //!   Cosmos address derivation `RIPEMD160(SHA256(compressed_pubkey_33))`.
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::execution::coordinator::alias::derive_foreign_cosmos_bech32;
 use k256::ecdsa::{Signature, VerifyingKey};
@@ -34,6 +36,41 @@ pub struct ProtoCoin {
     pub denom: String,
     #[prost(string, tag = "2")]
     pub amount: String,
+}
+
+/// Maximum serialized `cosmos.tx.v1beta1.TxRaw` byte length (`256 KiB`).
+pub const MAX_COSMOS_TX_BYTES: usize = 256 * 1024;
+
+/// Maximum messages carried in one Cosmos `TxBody` (`64`).
+pub const MAX_COSMOS_MESSAGES: usize = 64;
+
+/// Cosmos `cosmos.bank.v1beta1.MsgSend`.
+#[derive(Clone, PartialEq, Message)]
+pub struct ProtoMsgSend {
+    #[prost(string, tag = "1")]
+    pub from_address: String,
+    #[prost(string, tag = "2")]
+    pub to_address: String,
+    #[prost(message, repeated, tag = "3")]
+    pub amount: Vec<ProtoCoin>,
+}
+
+/// Decodes `(from_address, to_address, amount)` of a canonical `cosmos.bank.v1beta1.MsgSend`,
+/// rejecting trailing/unknown protobuf fields (such as multi-send overrides).
+#[must_use]
+pub fn decode_msg_send_endpoints(payload: &[u8]) -> Option<(String, String, Vec<ProtoCoin>)> {
+    let msg = ProtoMsgSend::decode(payload).ok()?;
+    if msg.encode_to_vec() != payload {
+        return None;
+    }
+    Some((msg.from_address, msg.to_address, msg.amount))
+}
+
+/// Decodes the `to_address` of a `cosmos.bank.v1beta1.MsgSend` payload.
+#[cfg(test)]
+#[must_use]
+pub fn decode_msg_send_recipient(payload: &[u8]) -> Option<String> {
+    decode_msg_send_endpoints(payload).map(|(_, to, _)| to)
 }
 
 /// Cosmos `cosmos.tx.v1beta1.TxBody`.
@@ -181,28 +218,26 @@ impl std::fmt::Display for CosmosEnvelopeError {
 #[must_use]
 pub fn ripemd160(data: &[u8]) -> [u8; 20] {
     const RL: [usize; 80] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0,
-        9, 5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10,
-        0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2, 4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15,
-        13,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9,
+        5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8,
+        12, 4, 13, 3, 7, 15, 14, 5, 6, 2, 4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
     ];
     const RR: [usize; 80] = [
-        5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 6, 11, 3, 7, 0, 13, 5, 10, 14, 15,
-        8, 12, 4, 9, 1, 2, 15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13, 8, 6, 4, 1, 3,
-        11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14, 12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9,
-        11,
+        5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8,
+        12, 4, 9, 1, 2, 15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13, 8, 6, 4, 1, 3, 11,
+        15, 0, 5, 12, 2, 13, 9, 7, 10, 14, 12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
     ];
     const SL: [u32; 80] = [
         11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8, 7, 6, 8, 13, 11, 9, 7, 15, 7, 12,
         15, 9, 11, 7, 13, 12, 11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5, 11, 12, 14,
-        15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12, 9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14,
-        11, 8, 5, 6,
+        15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12, 9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11,
+        8, 5, 6,
     ];
     const SR: [u32; 80] = [
         8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6, 9, 13, 15, 7, 12, 8, 9, 11, 7, 7,
-        12, 7, 6, 15, 13, 11, 9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5, 15, 5, 8,
-        11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8, 8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15,
-        13, 11, 11,
+        12, 7, 6, 15, 13, 11, 9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5, 15, 5, 8, 11,
+        14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8, 8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13,
+        11, 11,
     ];
 
     let mut padded = data.to_vec();
@@ -219,12 +254,10 @@ pub fn ripemd160(data: &[u8]) -> [u8; 20] {
     let mut h3: u32 = 0x1032_5476;
     let mut h4: u32 = 0xc3d2_e1f0;
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut x = [0u32; 16];
-        for (word_slot, word_bytes) in x.iter_mut().zip(chunk.chunks_exact(4)) {
-            if let Ok(arr) = <[u8; 4]>::try_from(word_bytes) {
-                *word_slot = u32::from_le_bytes(arr);
-            }
+        for (word_slot, word_bytes) in x.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word_slot = u32::from_le_bytes(*word_bytes);
         }
         let (mut al, mut bl, mut cl, mut dl, mut el) = (h0, h1, h2, h3, h4);
         let (mut ar, mut br, mut cr, mut dr, mut er) = (h0, h1, h2, h3, h4);
@@ -300,6 +333,10 @@ pub fn cosmos_addr20_from_compressed_pubkey(pubkey33: &[u8; 33]) -> [u8; 20] {
 }
 
 /// Decodes and verifies a `cosmos.tx.v1beta1.TxRaw` envelope.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn decode_cosmos_tx(
     tx_raw_bytes: &[u8],
     chain_id: &str,
@@ -311,6 +348,11 @@ pub fn decode_cosmos_tx(
             expected: expected_chain_id.to_string(),
             got: chain_id.to_string(),
         });
+    }
+    if tx_raw_bytes.len() > MAX_COSMOS_TX_BYTES {
+        return Err(CosmosEnvelopeError::MalformedProto(String::from(
+            "Cosmos TxRaw exceeds 256 KiB limit",
+        )));
     }
     let tx_hash: [u8; 32] = Sha256::digest(tx_raw_bytes).into();
     let tx_raw = ProtoTxRaw::decode(tx_raw_bytes)
@@ -324,6 +366,11 @@ pub fn decode_cosmos_tx(
         .map_err(|e| CosmosEnvelopeError::MalformedProto(e.to_string()))?;
     if body.messages.is_empty() {
         return Err(CosmosEnvelopeError::EmptyMessages);
+    }
+    if body.messages.len() > MAX_COSMOS_MESSAGES {
+        return Err(CosmosEnvelopeError::MalformedProto(String::from(
+            "Cosmos TxBody exceeds 64 message cap",
+        )));
     }
     let mut message_types = Vec::with_capacity(body.messages.len());
     let mut message_payloads = Vec::with_capacity(body.messages.len());
@@ -352,8 +399,7 @@ pub fn decode_cosmos_tx(
         .mode_info
         .as_ref()
         .and_then(|m| m.single.as_ref())
-        .map(|s| s.mode)
-        .unwrap_or(0);
+        .map_or(0, |s| s.mode);
     if mode != SIGN_MODE_DIRECT {
         return Err(CosmosEnvelopeError::UnsupportedSignMode(mode));
     }
@@ -383,7 +429,7 @@ pub fn decode_cosmos_tx(
         .ok_or_else(|| CosmosEnvelopeError::InvalidSignature(String::from("missing sig")))?;
     let sig = Signature::from_slice(sig_bytes)
         .map_err(|e| CosmosEnvelopeError::InvalidSignature(e.to_string()))?;
-    if sig.normalize_s().is_some() {
+    if sig.normalize_s() != sig {
         return Err(CosmosEnvelopeError::InvalidSignature(String::from(
             "high-s secp256k1 signature refused",
         )));
@@ -406,6 +452,7 @@ pub fn decode_cosmos_tx(
         .as_ref()
         .ok_or_else(|| CosmosEnvelopeError::InvalidFee(String::from("missing Fee")))?;
     let mut fee_ubud = 0u128;
+    let mut seen_ubud = false;
     for coin in &fee.amount {
         if coin.denom != "ubud" {
             return Err(CosmosEnvelopeError::InvalidFee(format!(
@@ -413,15 +460,59 @@ pub fn decode_cosmos_tx(
                 coin.denom
             )));
         }
+        if seen_ubud {
+            return Err(CosmosEnvelopeError::InvalidFee(String::from(
+                "duplicate ubud fee coin entry",
+            )));
+        }
+        seen_ubud = true;
+        if coin.amount.is_empty() || !coin.amount.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CosmosEnvelopeError::InvalidFee(String::from(
+                "bad fee amount",
+            )));
+        }
         let parsed: u128 = coin
             .amount
             .parse()
             .map_err(|_| CosmosEnvelopeError::InvalidFee(String::from("bad fee amount")))?;
-        fee_ubud = fee_ubud.saturating_add(parsed);
+        fee_ubud = fee_ubud
+            .checked_add(parsed)
+            .ok_or_else(|| CosmosEnvelopeError::InvalidFee(String::from("fee amount overflow")))?;
     }
 
     let sender_addr20 = cosmos_addr20_from_compressed_pubkey(&pk33);
     let sender_bech32 = derive_foreign_cosmos_bech32(&sender_addr20);
+
+    for (ty, payload) in message_types.iter().zip(message_payloads.iter()) {
+        if ty == "/cosmos.bank.v1beta1.MsgSend" {
+            if let Ok(msg) = ProtoMsgSend::decode(payload.as_slice()) {
+                if !msg.from_address.is_empty() && msg.from_address != sender_bech32 {
+                    return Err(CosmosEnvelopeError::MalformedProto(String::from(
+                        "MsgSend from_address does not match authenticated signer",
+                    )));
+                }
+                let mut seen_send_ubud = false;
+                for c in &msg.amount {
+                    if c.denom != "ubud" {
+                        return Err(CosmosEnvelopeError::InvalidFee(format!(
+                            "unsupported MsgSend denom `{}`",
+                            c.denom
+                        )));
+                    }
+                    if seen_send_ubud
+                        || c.amount.is_empty()
+                        || !c.amount.bytes().all(|b| b.is_ascii_digit())
+                        || c.amount.parse::<u128>().is_err()
+                    {
+                        return Err(CosmosEnvelopeError::InvalidFee(String::from(
+                            "invalid MsgSend ubud coin entry",
+                        )));
+                    }
+                    seen_send_ubud = true;
+                }
+            }
+        }
+    }
 
     Ok(DecodedCosmosTx {
         tx_hash,
@@ -438,6 +529,10 @@ pub fn decode_cosmos_tx(
 }
 
 /// Builds and signs a canonical `SIGN_MODE_DIRECT` Cosmos `TxRaw` envelope.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn sign_cosmos_tx_direct(
     secret_key: &[u8; 32],
     chain_id: &str,
@@ -452,7 +547,7 @@ pub fn sign_cosmos_tx_direct(
 
     let signing_key =
         SigningKey::from_bytes(secret_key.into()).map_err(|e| format!("bad secp256k1 key: {e}"))?;
-    let compressed = signing_key.verifying_key().to_encoded_point(true);
+    let compressed = signing_key.verifying_key().to_sec1_point(true);
     let pk_msg = ProtoSecp256k1PubKey {
         key: compressed.as_bytes().to_vec(),
     };
@@ -494,7 +589,7 @@ pub fn sign_cosmos_tx_direct(
         account_number,
     };
     let raw_sig: K256Sig = signing_key.sign(&sign_doc.encode_to_vec());
-    let low_s = raw_sig.normalize_s().unwrap_or(raw_sig);
+    let low_s = raw_sig.normalize_s();
     let tx_raw = ProtoTxRaw {
         body_bytes,
         auth_info_bytes,

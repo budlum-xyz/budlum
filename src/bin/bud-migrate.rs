@@ -1,9 +1,9 @@
 //! Offline EVM Migration Kit verifier and bundle tool (directive 8.12).
 //!
 //! Commands:
-//! - `bud-migrate digest --contract 0x... --chain-id <id> --source-block <n>`
+//! - `bud-migrate digest --contract 0x... --chain-id <id> --source-block <n> --state-root 0x... --code-hash 0x...`
 //! - `bud-migrate analyze --code-file <path> [--json]`
-//! - `bud-migrate verify <bundle.json> <chain-fee-schedule.json>`
+//! - `bud-migrate verify <bundle.json> <chain-fee-schedule.json> --chain-id <id>`
 
 use std::collections::BTreeMap;
 use std::env;
@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use budlum_core::cross_domain::evm::account_proof;
 use budlum_core::execution::coordinator::migration::{
     begin_import, dependency_report, verify_deployment, DependencyReport, DeploymentProof,
-    ImportEvmStorageChunk, MigrationAuthorization,
-    MigrationFeeSchedule, MigrationRecord, MigrationRequest, StorageEntry,
+    ImportEvmStorageChunk, MigrationAuthorization, MigrationFeeSchedule, MigrationRecord,
+    MigrationRequest, StorageEntry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +51,9 @@ fn usage() -> String {
         "",
         "Commands:",
         "  digest   --contract 0x<20-bytes> --chain-id <u64> --source-block <u64>",
+        "           --state-root 0x<32-bytes> --code-hash 0x<32-bytes>",
         "  analyze  --code-file <path> [--json]",
-        "  verify   <bundle.json> <chain-fee-schedule.json>",
+        "  verify   <bundle.json> <chain-fee-schedule.json> --chain-id <u64>",
     ]
     .join("\n")
 }
@@ -61,6 +62,8 @@ fn run_digest(args: &[String]) -> Result<String, String> {
     let mut contract = None;
     let mut chain_id = None;
     let mut source_block = None;
+    let mut state_root = None;
+    let mut code_hash = None;
     let mut idx = 0usize;
     while let Some(flag) = args.get(idx) {
         let val = args
@@ -70,6 +73,8 @@ fn run_digest(args: &[String]) -> Result<String, String> {
             "--contract" => contract = Some(parse_hex_array::<20>(val)?),
             "--chain-id" => chain_id = Some(parse_u64(val, "--chain-id")?),
             "--source-block" => source_block = Some(parse_u64(val, "--source-block")?),
+            "--state-root" => state_root = Some(parse_hex_array::<32>(val)?),
+            "--code-hash" => code_hash = Some(parse_hex_array::<32>(val)?),
             other => return Err(format!("unknown digest option `{other}`")),
         }
         idx += 2;
@@ -78,6 +83,8 @@ fn run_digest(args: &[String]) -> Result<String, String> {
         contract: contract.ok_or_else(|| String::from("--contract is required"))?,
         budlum_chain_id: chain_id.ok_or_else(|| String::from("--chain-id is required"))?,
         source_block: source_block.ok_or_else(|| String::from("--source-block is required"))?,
+        state_root: state_root.ok_or_else(|| String::from("--state-root is required"))?,
+        code_hash: code_hash.ok_or_else(|| String::from("--code-hash is required"))?,
         signature: Vec::new(),
     };
     Ok(format!("0x{}", hex::encode(auth.digest())))
@@ -106,25 +113,26 @@ fn run_analyze(args: &[String]) -> Result<String, String> {
     let path = code_file.ok_or_else(|| String::from("--code-file is required"))?;
     let raw = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
     let code = parse_hex_bytes(raw.trim())?;
-    let report = dependency_report(&code);
+    let scanned_bytes = code.len();
+    let report = dependency_report([0u8; 20], &code, &[]);
     if json {
-        serde_json::to_string_pretty(&JsonDependencyReport::from(&report))
+        serde_json::to_string_pretty(&JsonDependencyReport::from_report(&report, scanned_bytes))
             .map_err(|e| format!("encode report: {e}"))
     } else {
-        Ok(format_dependency_report(&report))
+        Ok(format_dependency_report(&report, scanned_bytes))
     }
 }
 
-fn format_dependency_report(report: &DependencyReport) -> String {
+fn format_dependency_report(report: &DependencyReport, scanned_bytes: usize) -> String {
     let mut lines = vec![
-        format!("scanned_bytes: {}", report.scanned_bytes),
-        format!("external_call_opcodes: {}", report.external_call_opcodes),
+        format!("scanned_bytes: {scanned_bytes}"),
+        format!("static_targets: {}", report.static_targets.len()),
     ];
-    if report.addresses.is_empty() {
+    if report.static_targets.is_empty() {
         lines.push(String::from("hardcoded_addresses: none"));
     } else {
         lines.push(String::from("hardcoded_addresses:"));
-        for address in &report.addresses {
+        for address in &report.static_targets {
             lines.push(format!("  0x{}", hex::encode(address)));
         }
     }
@@ -132,13 +140,17 @@ fn format_dependency_report(report: &DependencyReport) -> String {
 }
 
 fn run_verify(args: &[String]) -> Result<String, String> {
-    if args.len() != 2 {
-        return Err(String::from(
-            "verify expects <bundle.json> and <chain-fee-schedule.json>",
-        ));
+    let usage = "verify expects <bundle.json> <chain-fee-schedule.json> --chain-id <u64>";
+    let (path, fee_path, flag, value) = match args {
+        [path, fee_path, flag, value] => (path, fee_path, flag, value),
+        _ => return Err(String::from(usage)),
+    };
+    // The chain id is node configuration, like the fee schedule: a bundle that
+    // named its own chain would let one deployer signature replay anywhere.
+    if flag != "--chain-id" {
+        return Err(String::from(usage));
     }
-    let path = &args[0];
-    let fee_path = &args[1];
+    let chain_id = parse_u64(value, "--chain-id")?;
     let raw = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let bundle: MigrationBundleFile =
         serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
@@ -146,13 +158,14 @@ fn run_verify(args: &[String]) -> Result<String, String> {
     let fee_raw = fs::read_to_string(fee_path).map_err(|e| format!("read {fee_path}: {e}"))?;
     let fee_schedule: MigrationFeeSchedule =
         serde_json::from_str(&fee_raw).map_err(|e| format!("parse {fee_path}: {e}"))?;
-    let output = verify_bundle(bundle, &fee_schedule)?;
+    let output = verify_bundle(bundle, &fee_schedule, chain_id)?;
     serde_json::to_string_pretty(&output).map_err(|e| format!("encode output: {e}"))
 }
 
 fn verify_bundle(
     bundle: MigrationBundleFile,
     fee_schedule: &MigrationFeeSchedule,
+    chain_id: u64,
 ) -> Result<VerifiedMigrationOutput, String> {
     let deployment = bundle.deployment.into_proof()?;
     let evidence = verify_deployment(&deployment, bundle.source_chain_id)
@@ -169,10 +182,11 @@ fn verify_bundle(
         contract: parse_hex_array::<20>(&bundle.authorization.contract)?,
         budlum_chain_id: bundle.authorization.budlum_chain_id,
         source_block: bundle.authorization.source_block,
+        state_root: parse_hex_array::<32>(&bundle.authorization.state_root)?,
+        code_hash: parse_hex_array::<32>(&bundle.authorization.code_hash)?,
         signature: parse_hex_bytes(&bundle.authorization.signature)?,
     };
     let request = MigrationRequest {
-        chain_id: bundle.chain_id,
         source_chain_id: bundle.source_chain_id,
         source_domain: bundle.source_domain,
         source_block: bundle.source_block,
@@ -183,25 +197,26 @@ fn verify_bundle(
         code,
         occupied: bundle.occupied,
     };
-    let mut plan = begin_import(request).map_err(|e| e.to_string())?;
+    let mut plan = begin_import(request, chain_id).map_err(|e| e.to_string())?;
     for chunk in bundle.chunks {
         let decoded = chunk.into_chunk()?;
         plan.import_chunk(&decoded).map_err(|e| e.to_string())?;
     }
-    let deps = dependency_report(&parse_hex_bytes(&bundle.code)?);
+    let raw_code = parse_hex_bytes(&bundle.code)?;
+    let deps = dependency_report(evidence.contract, &raw_code, &[]);
     let record = plan.finalize(fee_schedule).map_err(|e| e.to_string())?;
     Ok(VerifiedMigrationOutput::from_record(
         record,
         evidence.deployer,
         source_account.balance_u128(),
         &deps,
+        raw_code.len(),
     ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationBundleFile {
-    chain_id: u64,
     source_chain_id: u64,
     source_domain: String,
     source_block: u64,
@@ -247,6 +262,8 @@ struct AuthorizationFile {
     contract: String,
     budlum_chain_id: u64,
     source_block: u64,
+    state_root: String,
+    code_hash: String,
     signature: String,
 }
 
@@ -289,13 +306,13 @@ struct JsonDependencyReport {
     addresses: Vec<String>,
 }
 
-impl From<&DependencyReport> for JsonDependencyReport {
-    fn from(report: &DependencyReport) -> Self {
+impl JsonDependencyReport {
+    fn from_report(report: &DependencyReport, scanned_bytes: usize) -> Self {
         Self {
-            scanned_bytes: report.scanned_bytes,
-            external_call_opcodes: report.external_call_opcodes,
+            scanned_bytes,
+            external_call_opcodes: report.static_targets.len(),
             addresses: report
-                .addresses
+                .static_targets
                 .iter()
                 .map(|addr| format!("0x{}", hex::encode(addr)))
                 .collect(),
@@ -343,6 +360,7 @@ impl VerifiedMigrationOutput {
         deployer: [u8; 20],
         source_eth_balance: Option<u128>,
         deps: &DependencyReport,
+        scanned_bytes: usize,
     ) -> Self {
         let mut storage = BTreeMap::new();
         for (slot, value) in record.storage {
@@ -365,7 +383,7 @@ impl VerifiedMigrationOutput {
                 address: format!("0x{}", hex::encode(record.imported_from.address)),
             },
             storage,
-            dependencies: JsonDependencyReport::from(deps),
+            dependencies: JsonDependencyReport::from_report(deps, scanned_bytes),
             fee: FeeOutput {
                 proof_nodes: record.usage.proof_nodes,
                 code_bytes: record.usage.code_bytes,
@@ -404,4 +422,82 @@ fn parse_hex_array<const N: usize>(value: &str) -> Result<[u8; N], String> {
     bytes
         .try_into()
         .map_err(|_| format!("expected {N} hex bytes, got {len}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTRACT: &str = "0xa3183498b579bd228aa2b62101c40cc1da978f24";
+    /// The same known answer the library pins in
+    /// `the_authorization_digest_matches_the_known_answer`, reached through the CLI.
+    const KNOWN_ANSWER: &str = "0xa270d0a4b367237f543fc31799b0483e5739224c286716cecdfe7acc14da9df8";
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    fn digest_args(with_root: bool, with_code: bool) -> Vec<String> {
+        let state_root = format!("0x{}", "11".repeat(32));
+        let code_hash = format!("0x{}", "22".repeat(32));
+        let mut out = args(&[
+            "--contract",
+            CONTRACT,
+            "--chain-id",
+            "45261",
+            "--source-block",
+            "19000000",
+        ]);
+        if with_root {
+            out.extend(args(&["--state-root", &state_root]));
+        }
+        if with_code {
+            out.extend(args(&["--code-hash", &code_hash]));
+        }
+        out
+    }
+
+    #[test]
+    fn the_digest_command_prints_the_known_answer() {
+        assert_eq!(
+            run_digest(&digest_args(true, true)),
+            Ok(KNOWN_ANSWER.to_string())
+        );
+    }
+
+    #[test]
+    fn the_digest_command_refuses_a_signature_that_names_no_payload() {
+        assert_eq!(
+            run_digest(&digest_args(false, false)),
+            Err(String::from("--state-root is required"))
+        );
+        assert_eq!(
+            run_digest(&digest_args(true, false)),
+            Err(String::from("--code-hash is required"))
+        );
+    }
+
+    #[test]
+    fn verify_takes_the_chain_id_from_the_node_and_nowhere_else() {
+        for bad in [
+            args(&["bundle.json", "fees.json"]),
+            args(&["bundle.json", "fees.json", "--chain", "45261"]),
+            args(&["bundle.json", "fees.json", "--chain-id"]),
+        ] {
+            let error = run_verify(&bad).expect_err("the chain id flag is required");
+            assert!(error.contains("--chain-id <u64>"), "{error}");
+        }
+        let error = run_verify(&args(&["bundle.json", "fees.json", "--chain-id", "x"]))
+            .expect_err("a chain id is a number");
+        assert!(error.contains("--chain-id"), "{error}");
+    }
+
+    #[test]
+    fn a_bundle_that_names_its_own_chain_is_refused() {
+        let error = match serde_json::from_str::<MigrationBundleFile>(r#"{"chain_id": 45261}"#) {
+            Ok(_) => panic!("a bundle with a chain_id field must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("unknown field `chain_id`"), "{error}");
+    }
 }

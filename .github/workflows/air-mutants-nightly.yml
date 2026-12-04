@@ -1,15 +1,26 @@
-# Nightly mutation check of the AIR rules.
+# Weekly mutation check of the AIR rules.
 #
 # Each AIR rule must be noticed by at least one test: a mutant that changes a
 # rule and leaves the tests green means a constraint nobody checks. This runs
-# on a schedule and by hand only. It never runs on a pull request, so it never
-# blocks one.
+# on a staggered weekly schedule and by hand only. It never runs on a pull
+# request, so it never blocks one.
 
-name: AIR Mutants Nightly
+name: AIR Mutants Weekly
 
 on:
   schedule:
-    - cron: "15 2 * * *"   # nightly, 02:15 UTC
+    - cron: "15 0 * * 6"   # Saturday 00:15 UTC; isolated from the deep fuzz sweep
+  # The sharded rewrite of this file (32 shards, `max-parallel: 4`) has never
+  # run. The job was one 350-minute step, it hit `timeout-minutes: 350` and
+  # ended `cancelled` on every weekly firing, and there was no other way to ask
+  # for it: a schedule only fires on the default branch, so a branch that fixes
+  # the job could not execute the fix without waiting a week. With a `push`
+  # trigger limited to this file, a change to it proves itself in the same
+  # push that makes it, and no other push pays for it.
+  push:
+    branches: [main, consensus-of-consensuses, testnet-50, garden]
+    paths:
+      - ".github/workflows/air-mutants-nightly.yml"
   workflow_dispatch:
 
 concurrency:
@@ -21,9 +32,39 @@ permissions:
 
 jobs:
   air-mutants:
-    name: cargo mutants (AIR rules)
+    # `bud-proof/src/plonky3_air.rs` produced ~2,069 viable mutants when this
+    # file was written. Running them serially in one hosted runner took
+    # ~139 runner-hours and hit the 350-minute job timeout on every weekly run
+    # before reaching 4% of the file. Splitting across deterministic
+    # `cargo-mutants` shards keeps every individual job inside the cap, with
+    # zero softening: every shard validates the unmutated baseline first and
+    # fails on any surviving mutant, timeout, or unviable baseline.
+    #
+    # MEASURED 2026-11-28 (run 46175296521, shard 0, the first time this
+    # sharded form ever executed): the file now holds fewer mutants than the
+    # comment above assumed - 67 mutants in one shard, "67 mutants tested in
+    # 5h: 1 missed, 55 caught, 11 unviable". That is ~4.5 runner-minutes per
+    # mutant, so 32 shards x ~67 mutants cannot be spread 8 to a wave under
+    # `max-parallel: 4`: eight waves of five hours is ~40 hours of wall clock
+    # per weekly run, and the four-shard wave in flight would each sit within
+    # 20 minutes of the 350-minute cap. `max-parallel` is therefore raised to
+    # 32 - every shard in one wave, ~5 hours total - and the per-job cap stays
+    # at 350, which the measurement says a shard fits inside. This raises no
+    # per-shard cost: it is the same 32 jobs, released at once instead of in
+    # eight waves. (GitHub's concurrent-job limit, not this number, decides
+    # how many actually start together; the queue behind it is the same work.)
+    name: cargo mutants AIR shard ${{ matrix.shard_index }}/32
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 32
+      matrix:
+        shard_index:
+          [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+          ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,17 +73,60 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: budzero-air-mutants
+          shared-key: budzero-air-mutants-${{ matrix.shard_index }}
           workspaces: budzero
+          cache-on-failure: true
       - name: cargo install cargo-mutants
         run: cargo install cargo-mutants --locked
       # The baseline is not skipped: the unmutated tree has to be green before
       # a verdict is trusted. A timeout is never counted as caught.
-      - name: cargo mutants (AIR constraint file)
+      - name: cargo mutants (AIR constraint shard ${{ matrix.shard_index }}/32)
         working-directory: budzero
         run: |
           set -euo pipefail
+          shard='${{ matrix.shard_index }}'
+          shards=32
           cargo mutants --in-place --timeout 900 \
+            --shard "${shard}/${shards}" \
             --file bud-proof/src/plonky3_air.rs -- --lib
+      - name: Summarize AIR mutant shard outcomes
+        if: always()
+        env:
+          SHARD_INDEX: ${{ matrix.shard_index }}
+        run: |
+          set -euo pipefail
+          out_dir="budzero/mutants.out"
+          count_lines() {
+            if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi
+          }
+          caught="$(count_lines "$out_dir/caught.txt")"
+          missed="$(count_lines "$out_dir/missed.txt")"
+          timed_out="$(count_lines "$out_dir/timeout.txt")"
+          unviable="$(count_lines "$out_dir/unviable.txt")"
+          {
+            echo "### AIR mutants shard ${SHARD_INDEX}/32"
+            echo ""
+            echo "| verdict | count |"
+            echo "| :-- | --: |"
+            echo "| caught | ${caught} |"
+            echo "| missed | ${missed} |"
+            echo "| timeout | ${timed_out} |"
+            echo "| unviable | ${unviable} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$out_dir/missed.txt" ]; then
+            echo "=== Surviving AIR mutants in shard ${SHARD_INDEX}/32 ===" >&2
+            cat "$out_dir/missed.txt" >&2
+          fi
+      - name: Upload surviving/timed-out mutant report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: air-mutants-shard-${{ matrix.shard_index }}
+          path: |
+            budzero/mutants.out/missed.txt
+            budzero/mutants.out/timeout.txt
+            budzero/mutants.out/outcomes.json
+          if-no-files-found: ignore
+          retention-days: 30

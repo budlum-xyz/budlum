@@ -47,7 +47,11 @@
 //! - `tee_enabled`: execution-time confidentiality - **fail-closed** without a
 //!   Linked SGX/Nitro runtime (no silent plaintext fallback).
 
+#[cfg(test)]
+mod api_surface_tests;
 mod bip39_wordlist;
+/// `.bud` recipient validation and Merkle state-proof verification.
+pub mod bns;
 /// Wallet-side blinded consent confirmation screen, Padme buckets, and Shamir escrow.
 pub mod consent_screen;
 /// The cryptographic core shared with the node: scheme registry, FIPS 204 and
@@ -62,6 +66,8 @@ pub mod rpc;
 mod tee;
 /// V5 transfers the node accepts, and the V7 composite transfer.
 pub mod transfer;
+/// Pre-sign stale simulation guard, agent spending caps, and sender-bound proof nullifiers.
+pub mod tx_safety;
 /// The V3 wallet: 24 words, SHAKE256 branches, Address V3.
 pub mod wallet_v3;
 
@@ -608,6 +614,12 @@ pub struct Wallet {
     /// and can make the second one unspendable, so a counter may only be used
     /// once even though the caller picks it.
     next_blinding_counter: u64,
+    /// Note commitments this wallet actually prepared to receive (or produced as
+    /// change) and has not yet spent. Checking `derive_spend_secret` alone is
+    /// circular whenever the caller also builds the witness via
+    /// `note_input_from_receive`, so `build_private_transfer` only signs for a
+    /// commitment recorded here.
+    received_note_commitments: std::sync::Mutex<std::collections::BTreeSet<u64>>,
 }
 
 // Zeroize sensitive material on drop.
@@ -907,6 +919,36 @@ pub mod uniffi_bindings {
     pub fn binding_capabilities() -> WalletBindingCapabilities {
         WalletBindingCapabilities::current()
     }
+
+    /// Verify a `bud_bnsProof` answer against the headers the host has
+    /// verified, and return what it proves as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::bns::verify_bns_proof`].
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    pub fn verify_bns_proof(
+        name: &str,
+        proof_json: &str,
+        headers: &crate::bns::BnsHeaderBook,
+    ) -> Result<String, String> {
+        crate::bns::verify_bns_proof(name, proof_json, headers).map(|v| v.to_json())
+    }
+
+    /// Resolve `name` from the `bud_bnsGetProof` answers of the configured
+    /// nodes, and return what the freshest verified answer proves as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::bns::resolve_bns`].
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    pub fn resolve_bns(
+        name: &str,
+        answers: &[String],
+        headers: &crate::bns::BnsHeaderBook,
+    ) -> Result<String, String> {
+        crate::bns::resolve_bns(name, answers, headers).map(|v| v.to_json())
+    }
 }
 
 #[cfg(feature = "wasm")]
@@ -923,7 +965,7 @@ pub mod wasm_bindings {
     ///). The words stay inside the wasm instance; only the address and
     /// signed transactions leave it.
     #[wasm_bindgen]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub struct BrowserWallet {
         inner: super::Wallet,
     }
@@ -962,7 +1004,7 @@ pub mod wasm_bindings {
         /// # Errors
         ///
         /// A recipient that is not 32 bytes of hex.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
         pub fn sign_transfer(
             &self,
             to_hex: &str,
@@ -994,10 +1036,92 @@ pub mod wasm_bindings {
         }
     }
 
+    /// The headers a page has verified with its own light client. A `.bud`
+    /// proof is checked against these and nothing else.
+    #[wasm_bindgen]
+    #[derive(Default)]
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    pub struct BrowserHeaderBook {
+        inner: crate::bns::BnsHeaderBook,
+    }
+
+    #[wasm_bindgen]
+    impl BrowserHeaderBook {
+        /// An empty book.
+        #[wasm_bindgen(constructor)]
+        #[must_use]
+        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Add a header the page has verified: its height, the `.bud`
+        /// registry root it commits to as 32 bytes of hex, and its epoch.
+        ///
+        /// # Errors
+        ///
+        /// A root that is not 32 bytes of hex.
+        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+        pub fn trust(
+            &mut self,
+            height: u64,
+            bns_root_hex: &str,
+            epoch: u64,
+        ) -> Result<(), JsError> {
+            let clean = bns_root_hex.strip_prefix("0x").unwrap_or(bns_root_hex);
+            let bytes = hex::decode(clean).map_err(|_| JsError::new("root is not hex"))?;
+            let bns_root = <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| JsError::new("root is not 32 bytes"))?;
+            self.inner.trust(crate::bns::TrustedBnsHeader {
+                height,
+                bns_root,
+                epoch,
+            });
+            Ok(())
+        }
+    }
+
+    /// Verify a `bud_bnsProof` answer against `headers` and return what it
+    /// proves as JSON: `{"held": false, "height"}` or the record of the name.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::bns::verify_bns_proof`].
+    #[wasm_bindgen]
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    pub fn verify_bns_proof(
+        name: &str,
+        proof_json: &str,
+        headers: &BrowserHeaderBook,
+    ) -> Result<String, JsError> {
+        crate::bns::verify_bns_proof(name, proof_json, &headers.inner)
+            .map(|v| v.to_json())
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Resolve `name` from the `bud_bnsGetProof` answers the page fetched
+    /// from its configured nodes. Returns the same JSON as
+    /// [`verify_bns_proof`], for the freshest answer that verifies.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::bns::resolve_bns`].
+    #[wasm_bindgen]
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    pub fn resolve_bns(
+        name: &str,
+        answers: Vec<String>,
+        headers: &BrowserHeaderBook,
+    ) -> Result<String, JsError> {
+        crate::bns::resolve_bns(name, &answers, &headers.inner)
+            .map(|v| v.to_json())
+            .map_err(|e| JsError::new(&e))
+    }
+
     /// The `bud_sendRawTransaction` body of a signed transaction.
     #[wasm_bindgen]
     #[must_use]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn send_raw_transaction_body(signed_json: &str) -> String {
         super::rpc::send_raw_transaction(signed_json)
     }
@@ -1005,7 +1129,7 @@ pub mod wasm_bindings {
     /// The `bud_getNonce` body of an address.
     #[wasm_bindgen]
     #[must_use]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn get_nonce_body(address_hex: &str) -> String {
         super::rpc::get_nonce(address_hex)
     }
@@ -1013,7 +1137,7 @@ pub mod wasm_bindings {
     /// The `bud_chainId` body.
     #[wasm_bindgen]
     #[must_use]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn chain_id_body() -> String {
         super::rpc::chain_id()
     }
@@ -1024,7 +1148,7 @@ pub mod wasm_bindings {
     ///
     /// The node's error, or a result that is not a number.
     #[wasm_bindgen]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn quantity_result(answer: &str) -> Result<u64, JsError> {
         super::rpc::quantity_result(answer).map_err(|e| JsError::new(&e))
     }
@@ -1106,6 +1230,9 @@ impl Wallet {
         self.mnemonic.zeroize();
         self.seed.zeroize();
         self.privacy.view_key.zeroize();
+        if let Ok(mut notes) = self.received_note_commitments.lock() {
+            notes.clear();
+        }
     }
     /// Create a new wallet (random entropy -> mnemonic -> seed -> keypair).
     ///
@@ -1187,6 +1314,7 @@ impl Wallet {
             privacy: WalletPrivacyConfig::default(),
             trusted_tee_measurement: None,
             next_blinding_counter: 0,
+            received_note_commitments: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -1220,6 +1348,7 @@ impl Wallet {
             privacy: WalletPrivacyConfig::default(),
             trusted_tee_measurement: None,
             next_blinding_counter: 0,
+            received_note_commitments: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -1279,7 +1408,7 @@ impl Wallet {
 
     /// Sign under an explicit FIPS 204 context from [`crypto::ctx`].
     #[must_use]
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn sign_for(&self, ctx: &[u8], message: &[u8]) -> SignatureBytes {
         sign_message(&self.signing_key, ctx, message)
     }
@@ -1291,7 +1420,7 @@ impl Wallet {
     }
 
     /// Verify under an explicit FIPS 204 context from [`crypto::ctx`].
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_for(
         public_key: &PublicKeyBytes,
         ctx: &[u8],
@@ -1443,11 +1572,14 @@ impl Wallet {
             // Bind the exact sealed bytes to a quote: an untrusted runtime
             // cannot predict SHA-256(sealed) in advance, so replacing the
             // sealed payload breaks the report data the quote is bound to.
-            let seal_digest: [u8; 32] = {
+            let (msg_digest, seal_digest): ([u8; 32], [u8; 32]) = {
                 use sha3::{Digest, Sha3_256};
+                let msg_digest: [u8; 32] = Sha3_256::digest(message).into();
                 let mut h = Sha3_256::new();
+                h.update(b"BUDLUM_TEE_SEAL_BIND_V1");
+                h.update(msg_digest);
                 h.update(&sealed);
-                h.finalize().into()
+                (msg_digest, h.finalize().into())
             };
             let quote = runtime.quote(seal_digest)?;
             // The wallet's root of trust is the verifier it owns, which
@@ -1478,9 +1610,12 @@ impl Wallet {
                     "TEE attestation does not bind the sealed intent digest".into(),
                 ));
             }
-            // Sign the sealed bytes plus the attestation measurement so the
-            // signature commits to the enclave that sealed them.
-            let mut to_sign = Vec::with_capacity(sealed.len() + 32);
+            // Bind the caller's plaintext digest, sealed envelope, and enclave
+            // measurement into the signed payload so a faulty `seal_private_intent`
+            // implementation cannot substitute another intent's ciphertext.
+            let mut to_sign = Vec::with_capacity(25 + 32 + sealed.len() + 32);
+            to_sign.extend_from_slice(b"BUDLUM_TEE_INTENT_BIND_V1");
+            to_sign.extend_from_slice(&msg_digest);
             to_sign.extend_from_slice(&sealed);
             to_sign.extend_from_slice(&attestation.measurement);
             Ok(self.sign(&to_sign))
@@ -1535,6 +1670,30 @@ impl Wallet {
         if req.input.recipient_tag != wallet_tag {
             return Err(WalletError::InvalidPrivateTransfer(
                 "input note recipient tag does not match this wallet's address".into(),
+            ));
+        }
+        let input_commitment = req.input.commitment();
+        let expected_secret_bytes = derive_spend_secret(&self.seed, input_commitment).to_le_bytes();
+        let caller_secret_bytes = req.input.spend_secret.to_le_bytes();
+        let mut secret_diff = 0u8;
+        for (&lhs, &rhs) in caller_secret_bytes.iter().zip(expected_secret_bytes.iter()) {
+            secret_diff |= lhs ^ rhs;
+        }
+        if secret_diff != 0 {
+            return Err(WalletError::InvalidPrivateTransfer(
+                "input note spend_secret does not match wallet seed derivation".into(),
+            ));
+        }
+        let known_note = self
+            .received_note_commitments
+            .lock()
+            .map_err(|_| {
+                WalletError::InvalidPrivateTransfer("wallet note tracker lock poisoned".into())
+            })?
+            .contains(&input_commitment);
+        if !known_note {
+            return Err(WalletError::InvalidPrivateTransfer(
+                "input note commitment was never prepared or received by this wallet".into(),
             ));
         }
         let change = req.input.amount - req.send_amount;
@@ -1592,6 +1751,14 @@ impl Wallet {
         };
         let auth_msg = privacy_transfer::intent_authorization_message(&intent);
         intent.authorization_sig = self.sign_for(PRIVATE_TRANSFER_CTX, &auth_msg);
+        if let Ok(mut notes) = self.received_note_commitments.lock() {
+            notes.remove(&input_commitment);
+            if change > 0 {
+                if let Some(change_output) = intent.outputs.get(1) {
+                    notes.insert(change_output.commitment());
+                }
+            }
+        }
 
         Ok(intent)
     }
@@ -1660,6 +1827,12 @@ impl Wallet {
         let tag = address_to_recipient_tag(&self.address());
         // privacy_commit(amount, blinding, recipient_tag)
         let commitment = privacy_commit(amount, blinding, tag);
+        self.received_note_commitments
+            .lock()
+            .map_err(|_| {
+                WalletError::InvalidPrivateTransfer("wallet note tracker lock poisoned".into())
+            })?
+            .insert(commitment);
         Ok((blinding, commitment, hash_from_field(commitment)))
     }
 
@@ -1676,6 +1849,18 @@ impl Wallet {
         let tag = address_to_recipient_tag(&self.address());
         // privacy_commit(amount, blinding, recipient_tag)
         let commitment = privacy_commit(amount, blinding, tag);
+        let known_note = self
+            .received_note_commitments
+            .lock()
+            .map_err(|_| {
+                WalletError::InvalidPrivateTransfer("wallet note tracker lock poisoned".into())
+            })?
+            .contains(&commitment);
+        if !known_note {
+            return Err(WalletError::InvalidPrivateTransfer(
+                "note commitment was never prepared or received by this wallet".into(),
+            ));
+        }
         let spend_secret = derive_spend_secret(&self.seed, commitment);
         Ok(PrivateNoteInput {
             amount,
@@ -1689,6 +1874,7 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_v3::WalletV3;
 
     /// Rotation is counter-indexed, so the property the
     /// design depends on must be pinned: same (seed, counter) -> same key no
@@ -1857,7 +2043,10 @@ mod tests {
     #[test]
     fn from_entropy_valid_sizes() {
         assert!(
-            matches!(Wallet::from_entropy(&[0u8; 16]), Err(WalletError::InvalidEntropy(16))),
+            matches!(
+                Wallet::from_entropy(&[0u8; 16]),
+                Err(WalletError::InvalidEntropy(16))
+            ),
             "16 bytes refused per "
         );
         assert!(Wallet::from_entropy(&[0u8; 32]).is_ok(), "32 bytes OK");
@@ -1990,6 +2179,84 @@ mod tests {
         assert!(caps.uniffi_feature_compiles);
         assert!(!caps.bindings_are_wired);
         assert!(!caps.exports_seed_material);
+    }
+
+    /// An absence proof over an empty registry, and the root it folds to.
+    #[cfg(any(feature = "uniffi", feature = "wasm"))]
+    fn binding_bns_fixture() -> (String, [u8; 32]) {
+        let meta = [0x33u8; 32];
+        let root = crate::bns::compute_bns_registry_root(&meta, &[0u8; 32]);
+        let proof = format!(
+            r#"{{"name":"free.bud","included":false,"meta_digest":"0x{}","height":7,"entry":null,"absence":{{"siblings":[],"occupant":null}}}}"#,
+            hex::encode(meta)
+        );
+        (proof, root)
+    }
+
+    #[cfg(feature = "uniffi")]
+    #[test]
+    fn binding_uniffi_verifies_a_bns_proof_against_the_host_headers() {
+        let (proof, root) = binding_bns_fixture();
+        let mut book = crate::bns::BnsHeaderBook::new();
+        assert!(uniffi_bindings::verify_bns_proof("free.bud", &proof, &book).is_err());
+        book.trust(crate::bns::TrustedBnsHeader {
+            height: 7,
+            bns_root: root,
+            epoch: 10,
+        });
+        assert_eq!(
+            uniffi_bindings::verify_bns_proof("free.bud", &proof, &book).unwrap(),
+            r#"{"height":7,"held":false}"#
+        );
+        let bent = proof.replace("0x33", "0x34");
+        assert!(uniffi_bindings::verify_bns_proof("free.bud", &bent, &book).is_err());
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn binding_wasm_verifies_a_bns_proof_against_the_page_headers() {
+        let (proof, root) = binding_bns_fixture();
+        let mut book = wasm_bindings::BrowserHeaderBook::new();
+        assert!(book.trust(7, &hex::encode(root), 10).is_ok());
+        let verified = wasm_bindings::verify_bns_proof("free.bud", &proof, &book);
+        assert_eq!(
+            verified.ok().as_deref(),
+            Some(r#"{"height":7,"held":false}"#)
+        );
+    }
+
+    #[cfg(feature = "uniffi")]
+    #[test]
+    fn binding_uniffi_resolves_a_name_past_a_node_that_lies() {
+        let (proof, root) = binding_bns_fixture();
+        let mut book = crate::bns::BnsHeaderBook::new();
+        book.trust(crate::bns::TrustedBnsHeader {
+            height: 7,
+            bns_root: root,
+            epoch: 10,
+        });
+        let bent = proof.replace("0x33", "0x34");
+        assert!(
+            uniffi_bindings::resolve_bns("free.bud", std::slice::from_ref(&bent), &book).is_err()
+        );
+        assert_eq!(
+            uniffi_bindings::resolve_bns("free.bud", &[bent, proof], &book).unwrap(),
+            r#"{"height":7,"held":false}"#
+        );
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn binding_wasm_resolves_a_name_past_a_node_that_lies() {
+        let (proof, root) = binding_bns_fixture();
+        let mut book = wasm_bindings::BrowserHeaderBook::new();
+        assert!(book.trust(7, &hex::encode(root), 10).is_ok());
+        let bent = proof.replace("0x33", "0x34");
+        let resolved = wasm_bindings::resolve_bns("free.bud", vec![bent, proof], &book);
+        assert_eq!(
+            resolved.ok().as_deref(),
+            Some(r#"{"height":7,"held":false}"#)
+        );
     }
 
     #[cfg(feature = "wasm")]
@@ -2568,7 +2835,7 @@ mod tests {
     /// formatted value takes to the terminal.
     #[test]
     fn a_formatted_transfer_never_prints_the_note_opening() {
-        let w = Wallet::from_entropy(&[0x44u8; 32]).unwrap();
+        let _w = Wallet::from_entropy(&[0x44u8; 32]).unwrap();
         let inp = PrivateNoteInput {
             amount: 987_654_321,
             recipient_tag: 112_233_445_566,
@@ -2770,6 +3037,7 @@ mod tests {
 
     #[test]
     fn d2_wallet_tee_ready_mock_allows_sign() {
+        use sha3::{Digest, Sha3_256};
         let rt = crate::tee::mock::MockTeeRuntime::new(TeeBackendKind::ClientSgx);
         let verifier = crate::tee::mock::MockQuoteVerifier::default();
         let mut w = Wallet::from_entropy(&[0x66u8; 32]).unwrap();
@@ -2778,12 +3046,104 @@ mod tests {
         // wallet would refuse any attestation, self-attested or not.
         w.set_trusted_tee_measurement(crate::tee::mock::MOCK_MEASUREMENT);
         let sig = w.sign_with_privacy(b"hello", &rt, &verifier).unwrap();
-        // Signature is over sealed bytes + measurement, not raw message.
+        // Signature binds caller message digest + sealed bytes + measurement.
         assert!(!Wallet::verify(&w.public_key(), b"hello", &sig));
         let sealed = rt.seal_private_intent(b"hello").unwrap();
-        let mut to_sign = sealed.clone();
+        let msg_digest: [u8; 32] = Sha3_256::digest(b"hello").into();
+        let mut to_sign = Vec::new();
+        to_sign.extend_from_slice(b"BUDLUM_TEE_INTENT_BIND_V1");
+        to_sign.extend_from_slice(&msg_digest);
+        to_sign.extend_from_slice(&sealed);
         to_sign.extend_from_slice(&crate::tee::mock::MOCK_MEASUREMENT);
         assert!(Wallet::verify(&w.public_key(), &to_sign, &sig));
+
+        // A signature produced for `"hello"` never verifies under `"other"` even
+        // if an untrusted runtime replayed the same sealed ciphertext.
+        let mut substituted = Vec::new();
+        let other_digest: [u8; 32] = Sha3_256::digest(b"other").into();
+        substituted.extend_from_slice(b"BUDLUM_TEE_INTENT_BIND_V1");
+        substituted.extend_from_slice(&other_digest);
+        substituted.extend_from_slice(&sealed);
+        substituted.extend_from_slice(&crate::tee::mock::MOCK_MEASUREMENT);
+        assert!(!Wallet::verify(&w.public_key(), &substituted, &sig));
+    }
+
+    #[test]
+    fn d2_wallet_rejects_forged_spend_secret_and_bad_blindings() {
+        // 32 bytes: this test is about the private-transfer refusals below,
+        // not about entropy size, and a 16-byte seed is refused by design
+        // (`generate_12_word_wallet_is_refused`).
+        let mut w = Wallet::from_entropy(&[0x67u8; 32]).unwrap();
+        w.set_note_privacy_enabled(true);
+        let (blinding, _, _) = w.prepare_receive_note(100, 0).unwrap();
+        let mut bad_secret_input = w.note_input_from_receive(100, blinding).unwrap();
+        bad_secret_input.spend_secret ^= 1;
+        let err = w
+            .build_private_transfer(
+                PrivateTransferRequest {
+                    input: bad_secret_input,
+                    to: [0x11u8; 32],
+                    send_amount: 100,
+                    output_blinding: 7,
+                    change_recipient_tag: None,
+                    change_blinding: None,
+                },
+                &w.default_tee_runtime(),
+                45262,
+                0,
+            )
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidPrivateTransfer(_)));
+
+        let input = w.note_input_from_receive(100, blinding).unwrap();
+        let unreceived_witness_err = w.note_input_from_receive(100, 777).unwrap_err();
+        assert!(matches!(
+            unreceived_witness_err,
+            WalletError::InvalidPrivateTransfer(_)
+        ));
+        let forged_unreceived = PrivateNoteInput {
+            amount: 100,
+            recipient_tag: input.recipient_tag,
+            blinding: 777,
+            spend_secret: derive_spend_secret(
+                &w.seed,
+                privacy_commit(100, 777, input.recipient_tag),
+            ),
+        };
+        let forged_err = w
+            .build_private_transfer(
+                PrivateTransferRequest {
+                    input: forged_unreceived,
+                    to: [0x11u8; 32],
+                    send_amount: 100,
+                    output_blinding: 9,
+                    change_recipient_tag: None,
+                    change_blinding: None,
+                },
+                &w.default_tee_runtime(),
+                45262,
+                0,
+            )
+            .unwrap_err();
+        assert!(matches!(forged_err, WalletError::InvalidPrivateTransfer(_)));
+        for bad_out in [0u64, budlum_note_packing::GOLDILOCKS_P, blinding] {
+            let err = w
+                .build_private_transfer(
+                    PrivateTransferRequest {
+                        input: input.clone(),
+                        to: [0x11u8; 32],
+                        send_amount: 100,
+                        output_blinding: bad_out,
+                        change_recipient_tag: None,
+                        change_blinding: None,
+                    },
+                    &w.default_tee_runtime(),
+                    45262,
+                    0,
+                )
+                .unwrap_err();
+            assert!(matches!(err, WalletError::InvalidPrivateTransfer(_)));
+        }
     }
 
     #[test]
@@ -2934,10 +3294,10 @@ mod tests {
         assert_eq!(restored.mnemonic(), canonical.mnemonic());
         assert_eq!(restored.address(), canonical.address());
 
-        let v3_canonical = WalletV3::from_mnemonic(canonical.mnemonic(), "caf\u{00e9}")
-            .expect("v3 canonical");
+        let v3_canonical =
+            WalletV3::from_mnemonic(canonical.mnemonic(), "resum\u{00e9}").expect("v3 canonical");
         let v3_decomposed =
-            WalletV3::from_mnemonic(&compat, "cafe\u{0301}").expect("v3 NFKD");
+            WalletV3::from_mnemonic(&compat, "resum\u{0065}\u{0301}").expect("v3 NFKD");
         assert_eq!(
             v3_canonical.account(0, 0).unwrap().address,
             v3_decomposed.account(0, 0).unwrap().address
@@ -2948,6 +3308,10 @@ mod tests {
     fn wallet_refuses_12_word_and_normalizes_nfkd() {
         wallet_refuses_12_word_seed();
         wallet_mnemonic_is_nfkd_normalised();
+        assert!(Wallet::from_mnemonic(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        )
+        .is_err());
     }
 
     #[test]
@@ -2980,11 +3344,11 @@ mod tests {
         let approvals = [
             GuardianApproval {
                 public_key: g1.public_key(),
-                signature: g1.sign_for(RECOVERY_GUARDIAN_CTX, &digest),
+                signature: g1.sign_for(RECOVERY_CTX, &digest),
             },
             GuardianApproval {
                 public_key: g2.public_key(),
-                signature: g2.sign_for(RECOVERY_GUARDIAN_CTX, &digest),
+                signature: g2.sign_for(RECOVERY_CTX, &digest),
             },
         ];
         assert!(prop.is_executable(&policy, &approvals, 110, 45261, 5));

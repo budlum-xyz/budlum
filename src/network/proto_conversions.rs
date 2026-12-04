@@ -83,7 +83,7 @@ fn decode_validator_tx(data: &[u8]) -> Result<crate::validators::ValidatorTx, St
         .map_err(|e| format!("Invalid validator transaction payload: {e}"))
 }
 
-/// The largest StorageTx v3 payload a peer may send.
+/// The largest `StorageTx` v3 payload a peer may send.
 const MAX_STORAGE_V3_TX_BYTES: usize = 1 << 20;
 
 fn decode_storage_v3_tx(data: &[u8]) -> Result<crate::storage::bud3::tx::StorageTxV3, String> {
@@ -91,13 +91,20 @@ fn decode_storage_v3_tx(data: &[u8]) -> Result<crate::storage::bud3::tx::Storage
         .map_err(|e| format!("Invalid StorageTx v3 payload: {e}"))
 }
 
+/// The largest `VerifyStarkTx` payload a peer may send.
+const MAX_VERIFY_STARK_TX_BYTES: usize = 1 << 20;
+
+fn decode_verify_stark_tx(
+    data: &[u8],
+) -> Result<crate::aggregation::programs::pcs_claim::VerifyStarkTx, String> {
+    decode_bounded_bincode(data, MAX_VERIFY_STARK_TX_BYTES)
+        .map_err(|e| format!("Invalid VerifyStark payload: {e}"))
+}
+
 /// Decode a peer-supplied transaction-type payload under both a byte ceiling
 /// and an aggregate collection-count budget. `what` names the wire union arm
 /// in the refusal; fixint encoding and legacy trailing bytes stay compatible.
-fn decode_tx_payload<T: serde::de::DeserializeOwned>(
-    data: &[u8],
-    what: &str,
-) -> Result<T, String> {
+fn decode_tx_payload<T: serde::de::DeserializeOwned>(data: &[u8], what: &str) -> Result<T, String> {
     decode_bounded_bincode(data, MAX_TRANSACTION_TYPE_PAYLOAD_BYTES)
         .map_err(|e| format!("Invalid {what} payload: {e}"))
 }
@@ -109,7 +116,7 @@ const TX_WIRE_VERSION: u32 = 2;
 /// the shared decoder above, which additionally bounds collection count hints.
 const MAX_WIRE_NESTED_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-fn decode_bounded_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn decode_bounded_json<T: serde::de::DeserializeOwned>(
     data: &[u8],
     what: &str,
 ) -> Result<T, String> {
@@ -200,13 +207,35 @@ impl From<&Transaction> for pb::ProtoTransaction {
             TransactionType::Unstake => (pb::ProtoTransactionType::Unstake as i32, None),
             TransactionType::Vote => (pb::ProtoTransactionType::Vote as i32, None),
             TransactionType::ContractCall => (pb::ProtoTransactionType::ContractCall as i32, None),
-            TransactionType::BnsRegister => (pb::ProtoTransactionType::BnsRegister as i32, None),
+            TransactionType::BnsCreateOffer => {
+                (pb::ProtoTransactionType::BnsCreateOffer as i32, None)
+            }
+            TransactionType::BnsCancelOffer => {
+                (pb::ProtoTransactionType::BnsCancelOffer as i32, None)
+            }
+            TransactionType::BnsBuyName => (pb::ProtoTransactionType::BnsBuyName as i32, None),
+            TransactionType::BnsSetAddress => {
+                (pb::ProtoTransactionType::BnsSetAddress as i32, None)
+            }
+            TransactionType::BnsSetPrimary => {
+                (pb::ProtoTransactionType::BnsSetPrimary as i32, None)
+            }
+            TransactionType::BnsSetRecords => {
+                (pb::ProtoTransactionType::BnsSetRecords as i32, None)
+            }
             TransactionType::BnsSetContent => {
                 (pb::ProtoTransactionType::BnsSetContent as i32, None)
             }
             TransactionType::BnsRegisterSubdomain => {
                 (pb::ProtoTransactionType::BnsRegisterSubdomain as i32, None)
             }
+            TransactionType::BnsRemoveSubdomain => {
+                (pb::ProtoTransactionType::BnsRemoveSubdomain as i32, None)
+            }
+            TransactionType::BnsSetSubdomainContent => (
+                pb::ProtoTransactionType::BnsSetSubdomainContent as i32,
+                None,
+            ),
             TransactionType::BnsSetStorage => {
                 (pb::ProtoTransactionType::BnsSetStorage as i32, None)
             }
@@ -356,6 +385,14 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 Some(pb::proto_transaction::TypePayload::StorageV3(
                     pb::ProtoStorageV3Tx {
                         data: bincode_payload_or_log("StorageTxV3", storage_tx.as_ref()),
+                    },
+                )),
+            ),
+            TransactionType::VerifyStark(verify_tx) => (
+                pb::ProtoTransactionType::VerifyStark as i32,
+                Some(pb::proto_transaction::TypePayload::VerifyStark(
+                    pb::ProtoVerifyStarkTx {
+                        data: bincode_payload_or_log("VerifyStarkTx", verify_tx.as_ref()),
                     },
                 )),
             ),
@@ -713,7 +750,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
             ),
         };
 
-        pb::ProtoTransaction {
+        Self {
             from: tx.from.to_string(),
             to: tx.to.to_string(),
             amount: tx.amount,
@@ -730,6 +767,8 @@ impl From<&Transaction> for pb::ProtoTransaction {
             tx_type: tx_type_i32,
             wire_version: TX_WIRE_VERSION,
             type_payload,
+            auth_claim: tx.auth_claim.map(Vec::from).unwrap_or_default(),
+            claim_refs: tx.claim_refs.concat(),
             signer_public_key: tx.signer_public_key.clone(),
             authorization: tx
                 .authorization
@@ -1136,6 +1175,21 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
         } else {
             Some(proto.signature)
         };
+        let auth_claim = decode_optional_hash32(proto.auth_claim, "transaction auth_claim")?;
+        if !proto.claim_refs.len().is_multiple_of(32) {
+            return Err(format!(
+                "Invalid claim references: {} bytes are not whole 32-byte digests",
+                proto.claim_refs.len()
+            ));
+        }
+        if proto.claim_refs.len() / 32 > crate::core::transaction::MAX_CLAIM_REFS_PER_TX {
+            return Err(format!(
+                "Too many claim references: {} > {}",
+                proto.claim_refs.len() / 32,
+                crate::core::transaction::MAX_CLAIM_REFS_PER_TX
+            ));
+        }
+        let claim_refs: Vec<[u8; 32]> = proto.claim_refs.as_chunks::<32>().0.to_vec();
         let tx_type_proto = pb::ProtoTransactionType::try_from(proto.tx_type)
             .map_err(|_| "Invalid transaction type in proto payload")?;
 
@@ -1228,9 +1282,26 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::Unstake => TransactionType::Unstake,
             pb::ProtoTransactionType::Vote => TransactionType::Vote,
             pb::ProtoTransactionType::ContractCall => TransactionType::ContractCall,
-            pb::ProtoTransactionType::BnsRegister => TransactionType::BnsRegister,
+            pb::ProtoTransactionType::BnsCreateOffer => TransactionType::BnsCreateOffer,
+            pb::ProtoTransactionType::BnsCancelOffer => TransactionType::BnsCancelOffer,
+            pb::ProtoTransactionType::BnsBuyName => TransactionType::BnsBuyName,
+            pb::ProtoTransactionType::BnsSetAddress => TransactionType::BnsSetAddress,
+            pb::ProtoTransactionType::BnsSetPrimary => TransactionType::BnsSetPrimary,
+            pb::ProtoTransactionType::BnsSetRecords => TransactionType::BnsSetRecords,
+            pb::ProtoTransactionType::BnsRegister => {
+                return Err("BnsRegister is retired; a name is bought through an offer".into())
+            }
             pb::ProtoTransactionType::BnsSetContent => TransactionType::BnsSetContent,
+            pb::ProtoTransactionType::BnsSetBud3Content => {
+                return Err(
+                    "BnsSetBud3Content is retired; BnsSetContent carries the reference".into(),
+                )
+            }
             pb::ProtoTransactionType::BnsRegisterSubdomain => TransactionType::BnsRegisterSubdomain,
+            pb::ProtoTransactionType::BnsRemoveSubdomain => TransactionType::BnsRemoveSubdomain,
+            pb::ProtoTransactionType::BnsSetSubdomainContent => {
+                TransactionType::BnsSetSubdomainContent
+            }
             pb::ProtoTransactionType::BnsSetStorage => TransactionType::BnsSetStorage,
             pb::ProtoTransactionType::BnsRenew => TransactionType::BnsRenew,
             pb::ProtoTransactionType::BnsTransfer => TransactionType::BnsTransfer,
@@ -1341,6 +1412,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::StateUpdate(p)) => p,
                     _ => return Err("Missing or mismatched StateUpdate payload".into()),
                 };
+                if payload.state_updates.len() > crate::domain::types::MAX_STATE_UPDATES {
+                    return Err(format!(
+                        "StateUpdate exceeds maximum entry count ({})",
+                        crate::domain::types::MAX_STATE_UPDATES
+                    ));
+                }
                 let mut state_updates = Vec::with_capacity(payload.state_updates.len());
                 for entry in payload.state_updates {
                     if entry.address.len() != 32 {
@@ -1368,10 +1445,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::PoaOnboarding(p)) => p,
                     _ => return Err("Missing or mismatched PoA onboarding payload".into()),
                 };
-                TransactionType::PoaOnboarding(decode_tx_payload(
-                    &payload.data,
-                    "PoA onboarding",
-                )?)
+                TransactionType::PoaOnboarding(decode_tx_payload(&payload.data, "PoA onboarding")?)
             }
             pb::ProtoTransactionType::RoleBond => {
                 let payload = match proto.type_payload {
@@ -1400,6 +1474,13 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     _ => return Err("Missing or mismatched StorageV3 payload".into()),
                 };
                 TransactionType::StorageV3(Box::new(decode_storage_v3_tx(&payload.data)?))
+            }
+            pb::ProtoTransactionType::VerifyStark => {
+                let payload = match proto.type_payload {
+                    Some(pb::proto_transaction::TypePayload::VerifyStark(p)) => p,
+                    _ => return Err("Missing or mismatched VerifyStark payload".into()),
+                };
+                TransactionType::VerifyStark(Box::new(decode_verify_stark_tx(&payload.data)?))
             }
             pb::ProtoTransactionType::CrossDomainMessage => {
                 let payload = match proto.type_payload {
@@ -1550,6 +1631,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     execution_dims: if payload.execution_dims.is_empty() {
                         None
                     } else {
+                        const MAX_PROTO_EXECUTION_DIMS: usize = 64;
+                        if payload.execution_dims.len() > MAX_PROTO_EXECUTION_DIMS {
+                            return Err(format!(
+                                "AiModelRegister execution_dims exceeds {MAX_PROTO_EXECUTION_DIMS}"
+                            ));
+                        }
                         let mut dims = Vec::with_capacity(payload.execution_dims.len());
                         for d in &payload.execution_dims {
                             dims.push(u16::try_from(*d).map_err(|_| {
@@ -1832,10 +1919,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::PollenGrantAccess(p)) => p,
                     _ => return Err("Missing or mismatched PollenGrantAccess payload".into()),
                 };
-                TransactionType::PollenGrantAccess(decode_tx_payload(
-                    &payload.data,
-                    "AccessGrant",
-                )?)
+                TransactionType::PollenGrantAccess(decode_tx_payload(&payload.data, "AccessGrant")?)
             }
             pb::ProtoTransactionType::PollenRevokeGrant => {
                 let payload = match proto.type_payload {
@@ -1894,14 +1978,23 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .iter()
                     .map(|c| to32(c, "proof"))
                     .collect();
-                TransactionType::PrivateTransferSubmit(crate::privacy::PrivateTransferSubmit {
-                    spent_commitments: spent?,
-                    nullifiers: nulls?,
-                    output_commitments: outs?,
-                    nullifier_proofs: proofs?,
-                    authorization_sig: payload.authorization_sig,
-                    public_digest: to32(&payload.public_digest, "digest")?,
-                })
+                TransactionType::PrivateTransferSubmit(Box::new(
+                    crate::privacy::PrivateTransferSubmit {
+                        spent_commitments: spent?,
+                        nullifiers: nulls?,
+                        output_commitments: outs?,
+                        nullifier_proofs: proofs?,
+                        authorization_sig: payload.authorization_sig,
+                        public_digest: to32(&payload.public_digest, "digest")?,
+                        // The protobuf schema predates the bundle. A transfer
+                        // decoded from the wire therefore carries none, and the
+                        // executor refuses it on a privacy-enabled chain rather
+                        // than settling it unverified. Adding the field to the
+                        // .proto is the next step; refusing is the safe state
+                        // until then.
+                        proof_bundle: None,
+                    },
+                ))
             }
             pb::ProtoTransactionType::PrivacyNoteInsert => {
                 let payload = match proto.type_payload {
@@ -1975,7 +2068,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             }
         };
 
-        Ok(Transaction {
+        Ok(Self {
             from: Address::from_hex(&proto.from)
                 .map_err(|e| format!("Invalid from address: {e}"))?,
             to: Address::from_hex(&proto.to).map_err(|e| format!("Invalid to address: {e}"))?,
@@ -1989,28 +2082,58 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             hash: proto.hash,
             signature,
             signer_public_key: proto.signer_public_key,
-            authorization: proto.authorization.map(|auth| {
-                crate::core::transaction::MultisigAuthorizationV6 {
-                    scheme_id: auth.scheme_id,
-                    owners: auth.owners,
-                    threshold: auth.threshold,
-                    signatures: auth
-                        .signatures
-                        .into_iter()
-                        .map(|s| (s.public_key, s.signature))
-                        .collect(),
+            authorization: match proto.authorization {
+                Some(auth) => {
+                    let (max_owners, max_sigs) = if proto.signature_version
+                        == crate::core::transaction::SIGNATURE_VERSION_V8
+                    {
+                        (
+                            crate::crypto::address_v3::MAX_MULTISIG_OWNERS,
+                            crate::core::transaction::MAX_V8_SIGNERS,
+                        )
+                    } else {
+                        (
+                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                        )
+                    };
+                    if auth.owners.len() > max_owners {
+                        return Err(format!(
+                            "authorization carries {} owners; maximum is {max_owners}",
+                            auth.owners.len()
+                        ));
+                    }
+                    if auth.signatures.len() > max_sigs {
+                        return Err(format!(
+                            "authorization carries {} signatures; maximum is {max_sigs}",
+                            auth.signatures.len()
+                        ));
+                    }
+                    Some(crate::core::transaction::MultisigAuthorizationV6 {
+                        scheme_id: auth.scheme_id,
+                        owners: auth.owners,
+                        threshold: auth.threshold,
+                        signatures: auth
+                            .signatures
+                            .into_iter()
+                            .map(|s| (s.public_key, s.signature))
+                            .collect(),
+                    })
                 }
-            }),
+                None => None,
+            },
             chain_id: proto.chain_id,
             signature_version: proto.signature_version,
             tx_type,
+            auth_claim,
+            claim_refs,
         })
     }
 }
 
 impl From<&SlashingEvidence> for pb::ProtoSlashingEvidence {
     fn from(ev: &SlashingEvidence) -> Self {
-        pb::ProtoSlashingEvidence {
+        Self {
             header1: Some(pb::ProtoBlockHeader::from(&ev.header1)),
             header2: Some(pb::ProtoBlockHeader::from(&ev.header2)),
             signature1: ev.signature1.clone(),
@@ -2024,7 +2147,7 @@ impl TryFrom<pb::ProtoSlashingEvidence> for SlashingEvidence {
     fn try_from(proto: pb::ProtoSlashingEvidence) -> Result<Self, Self::Error> {
         let header1 = proto.header1.ok_or("Missing header1 in proto evidence")?;
         let header2 = proto.header2.ok_or("Missing header2 in proto evidence")?;
-        Ok(SlashingEvidence {
+        Ok(Self {
             header1: BlockHeader::try_from(header1)?,
             header2: BlockHeader::try_from(header2)?,
             signature1: proto.signature1,
@@ -2035,7 +2158,7 @@ impl TryFrom<pb::ProtoSlashingEvidence> for SlashingEvidence {
 
 impl From<&BlockHeader> for pb::ProtoBlockHeader {
     fn from(header: &BlockHeader) -> Self {
-        pb::ProtoBlockHeader {
+        Self {
             index: header.index,
             timestamp: header.timestamp.to_string(),
             previous_hash: header.previous_hash.clone(),
@@ -2061,6 +2184,7 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
+            frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
             producer_public_key: header.producer_public_key.clone(),
             slashing_reports: header
                 .slashing_reports
@@ -2090,6 +2214,9 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
                     .map_err(|e| format!("Invalid producer address: {e}"))?,
             )
         };
+        if proto.slashing_evidence.len() > 64 {
+            return Err("Too many slashing evidence entries in block header".into());
+        }
         let mut evidence = Vec::new();
         for ev in proto.slashing_evidence {
             evidence.push(SlashingEvidence::try_from(ev)?);
@@ -2116,7 +2243,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
         } else {
             Some(reports)
         };
-        Ok(BlockHeader {
+        Ok(Self {
             index: proto.index,
             timestamp,
             previous_hash: proto.previous_hash,
@@ -2141,13 +2268,14 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
                 proto.seat_participation,
                 "block header seat_participation",
             )?,
+            frame_hash: decode_optional_hash32(proto.frame_hash, "block header frame_hash")?,
         })
     }
 }
 
 impl From<&Block> for pb::ProtoBlock {
     fn from(block: &Block) -> Self {
-        pb::ProtoBlock {
+        Self {
             index: block.index,
             timestamp: block.timestamp.to_string(),
             previous_hash: block.previous_hash.clone(),
@@ -2179,6 +2307,12 @@ impl From<&Block> for pb::ProtoBlock {
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
+            frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
+            claim_frame: block
+                .claim_frame
+                .as_ref()
+                .map(crate::aggregation::frame::ClaimFrame::encode)
+                .unwrap_or_default(),
             producer_public_key: block.producer_public_key.clone(),
             slashing_reports: block
                 .slashing_reports
@@ -2214,6 +2348,9 @@ impl TryFrom<pb::ProtoBlock> for Block {
             Some(proto.signature)
         };
 
+        if proto.slashing_evidence.len() > 64 {
+            return Err("Too many slashing evidence entries in block".into());
+        }
         let mut evidence = Vec::new();
         for ev in proto.slashing_evidence {
             evidence.push(SlashingEvidence::try_from(ev)?);
@@ -2241,12 +2378,15 @@ impl TryFrom<pb::ProtoBlock> for Block {
             Some(reports)
         };
 
-        let mut transactions = Vec::new();
+        if proto.transactions.len() > crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+            return Err("Too many transactions in block".into());
+        }
+        let mut transactions = Vec::with_capacity(proto.transactions.len());
         for t in proto.transactions {
             transactions.push(Transaction::try_from(t)?);
         }
 
-        Ok(Block {
+        Ok(Self {
             index: proto.index,
             timestamp,
             previous_hash: proto.previous_hash,
@@ -2273,6 +2413,8 @@ impl TryFrom<pb::ProtoBlock> for Block {
                 proto.seat_participation,
                 "block seat_participation",
             )?,
+            frame_hash: decode_optional_hash32(proto.frame_hash, "block frame_hash")?,
+            claim_frame: crate::aggregation::chain::decode_wire_frame(&proto.claim_frame)?,
         })
     }
 }
@@ -2438,6 +2580,40 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 scheme_id: scheme_id.clone(),
                 seat_table_version: *seat_table_version,
             }),
+            NetworkMessage::GetFinalityCert { checkpoint_height } => {
+                pb::proto_network_message::Payload::GetFinalityCert(pb::ProtoGetFinalityCert {
+                    checkpoint_height: *checkpoint_height,
+                })
+            }
+            NetworkMessage::FinalityCertResponse {
+                found,
+                epoch,
+                checkpoint_height,
+                checkpoint_hash,
+                agg_sig_bls,
+                bitmap,
+                set_hash,
+                scheme_id,
+                seat_table_version,
+            } => pb::proto_network_message::Payload::FinalityCertResponse(
+                pb::ProtoFinalityCertResponse {
+                    found: *found,
+                    cert: if *found {
+                        Some(pb::ProtoFinalityCert {
+                            epoch: *epoch,
+                            checkpoint_height: *checkpoint_height,
+                            checkpoint_hash: checkpoint_hash.clone(),
+                            agg_sig_bls: agg_sig_bls.clone(),
+                            bitmap: bitmap.clone(),
+                            set_hash: set_hash.clone(),
+                            scheme_id: scheme_id.clone(),
+                            seat_table_version: *seat_table_version,
+                        })
+                    } else {
+                        None
+                    },
+                },
+            ),
             NetworkMessage::GetQcBlob {
                 epoch,
                 checkpoint_height,
@@ -2486,6 +2662,18 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     pb::ProtoSlashingEvidence::from(evidence),
                 )
             }
+            NetworkMessage::AggObject {
+                envelope,
+                transaction,
+            } => pb::proto_network_message::Payload::AggObject(pb::ProtoAggObject {
+                envelope: envelope.clone(),
+                transaction: Some(pb::ProtoTransaction::from(transaction)),
+            }),
+            NetworkMessage::AggFrame(frame) => {
+                pb::proto_network_message::Payload::AggFrame(pb::ProtoAggFrame {
+                    frame: frame.clone(),
+                })
+            }
             NetworkMessage::GlobalHeader(header) => {
                 pb::proto_network_message::Payload::GlobalHeader(pb::ProtoGlobalHeader {
                     data: serialize_payload_or_log("GlobalHeader", header),
@@ -2500,7 +2688,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
             }
         };
 
-        pb::ProtoNetworkMessage {
+        Self {
             payload: Some(payload),
         }
     }
@@ -2513,16 +2701,11 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
             .payload
             .ok_or("Empty payload in ProtoNetworkMessage")?;
         match payload {
-            pb::proto_network_message::Payload::Handshake(h) => Ok(NetworkMessage::Handshake {
-                version_major: h.version_major,
-                version_minor: h.version_minor,
-                chain_id: h.chain_id,
-                best_height: h.best_height,
-                validator_set_hash: h.validator_set_hash,
-                supported_schemes: h.supported_schemes,
-            }),
-            pb::proto_network_message::Payload::HandshakeAck(h) => {
-                Ok(NetworkMessage::HandshakeAck {
+            pb::proto_network_message::Payload::Handshake(h) => {
+                if h.supported_schemes.len() > 64 {
+                    return Err("Handshake supported_schemes exceeds limit".into());
+                }
+                Ok(Self::Handshake {
                     version_major: h.version_major,
                     version_minor: h.version_minor,
                     chain_id: h.chain_id,
@@ -2531,17 +2714,28 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     supported_schemes: h.supported_schemes,
                 })
             }
-            pb::proto_network_message::Payload::Block(b) => {
-                Ok(NetworkMessage::Block(Block::try_from(b)?))
+            pb::proto_network_message::Payload::HandshakeAck(h) => {
+                if h.supported_schemes.len() > 64 {
+                    return Err("HandshakeAck supported_schemes exceeds limit".into());
+                }
+                Ok(Self::HandshakeAck {
+                    version_major: h.version_major,
+                    version_minor: h.version_minor,
+                    chain_id: h.chain_id,
+                    best_height: h.best_height,
+                    validator_set_hash: h.validator_set_hash,
+                    supported_schemes: h.supported_schemes,
+                })
             }
+            pb::proto_network_message::Payload::Block(b) => Ok(Self::Block(Block::try_from(b)?)),
             pb::proto_network_message::Payload::Transaction(t) => {
-                Ok(NetworkMessage::Transaction(Transaction::try_from(t)?))
+                Ok(Self::Transaction(Transaction::try_from(t)?))
             }
             pb::proto_network_message::Payload::GetHeaders(h) => {
                 if h.locator.len() > crate::network::protocol::MAX_HEADER_LOCATOR_HASHES {
                     return Err("GetHeaders locator exceeds the limit".into());
                 }
-                Ok(NetworkMessage::GetHeaders {
+                Ok(Self::GetHeaders {
                     locator: h.locator,
                     limit: h.limit,
                 })
@@ -2556,14 +2750,12 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 for header in h.headers {
                     headers.push(BlockHeader::try_from(header)?);
                 }
-                Ok(NetworkMessage::Headers(headers))
+                Ok(Self::Headers(headers))
             }
-            pb::proto_network_message::Payload::GetBlocksRange(r) => {
-                Ok(NetworkMessage::GetBlocksRange {
-                    from: r.from_index,
-                    to: r.to_index,
-                })
-            }
+            pb::proto_network_message::Payload::GetBlocksRange(r) => Ok(Self::GetBlocksRange {
+                from: r.from_index,
+                to: r.to_index,
+            }),
             pb::proto_network_message::Payload::Blocks(b) => {
                 if b.blocks.len() > crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS {
                     return Err("Blocks message exceeds the block limit".into());
@@ -2572,10 +2764,10 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 for block in b.blocks {
                     blocks.push(Block::try_from(block)?);
                 }
-                Ok(NetworkMessage::Blocks(blocks))
+                Ok(Self::Blocks(blocks))
             }
             pb::proto_network_message::Payload::GetBlocksByHeight(r) => {
-                Ok(NetworkMessage::GetBlocksByHeight {
+                Ok(Self::GetBlocksByHeight {
                     from_height: r.from_height,
                     to_height: r.to_height,
                 })
@@ -2588,32 +2780,30 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 for block in b.blocks {
                     blocks.push(Block::try_from(block)?);
                 }
-                Ok(NetworkMessage::BlocksByHeight(blocks))
+                Ok(Self::BlocksByHeight(blocks))
             }
             pb::proto_network_message::Payload::StateSnapshotResponse(r) => {
-                Ok(NetworkMessage::StateSnapshotResponse {
+                Ok(Self::StateSnapshotResponse {
                     height: r.height,
                     state_root: r.state_root,
                     ok: r.ok,
                 })
             }
-            pb::proto_network_message::Payload::NewTip(t) => Ok(NetworkMessage::NewTip {
+            pb::proto_network_message::Payload::NewTip(t) => Ok(Self::NewTip {
                 height: t.height,
                 hash: t.hash,
             }),
             pb::proto_network_message::Payload::GetStateSnapshot(s) => {
-                Ok(NetworkMessage::GetStateSnapshot { height: s.height })
+                Ok(Self::GetStateSnapshot { height: s.height })
             }
-            pb::proto_network_message::Payload::SnapshotChunk(c) => {
-                Ok(NetworkMessage::SnapshotChunk {
-                    height: c.height,
-                    index: c.index,
-                    total: c.total,
-                    data: c.data,
-                    session_id: c.session_id,
-                })
-            }
-            pb::proto_network_message::Payload::Prevote(v) => Ok(NetworkMessage::Prevote {
+            pb::proto_network_message::Payload::SnapshotChunk(c) => Ok(Self::SnapshotChunk {
+                height: c.height,
+                index: c.index,
+                total: c.total,
+                data: c.data,
+                session_id: c.session_id,
+            }),
+            pb::proto_network_message::Payload::Prevote(v) => Ok(Self::Prevote {
                 epoch: v.epoch,
                 checkpoint_height: v.checkpoint_height,
                 checkpoint_hash: v.checkpoint_hash,
@@ -2621,7 +2811,7 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 sig_bls: v.sig_bls,
                 auth_sig: v.auth_sig,
             }),
-            pb::proto_network_message::Payload::Precommit(v) => Ok(NetworkMessage::Precommit {
+            pb::proto_network_message::Payload::Precommit(v) => Ok(Self::Precommit {
                 epoch: v.epoch,
                 checkpoint_height: v.checkpoint_height,
                 checkpoint_hash: v.checkpoint_hash,
@@ -2630,8 +2820,43 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 auth_sig: v.auth_sig,
                 pq_sig: v.pq_sig,
             }),
-            pb::proto_network_message::Payload::FinalityCert(f) => {
-                Ok(NetworkMessage::FinalityCert {
+            pb::proto_network_message::Payload::FinalityCert(f) => Ok(Self::FinalityCert {
+                epoch: f.epoch,
+                checkpoint_height: f.checkpoint_height,
+                checkpoint_hash: f.checkpoint_hash,
+                agg_sig_bls: f.agg_sig_bls,
+                bitmap: f.bitmap,
+                set_hash: f.set_hash,
+                scheme_id: f.scheme_id,
+                seat_table_version: f.seat_table_version,
+            }),
+            pb::proto_network_message::Payload::GetFinalityCert(q) => Ok(Self::GetFinalityCert {
+                checkpoint_height: q.checkpoint_height,
+            }),
+            pb::proto_network_message::Payload::FinalityCertResponse(r) => {
+                if !r.found {
+                    if r.cert.is_some() {
+                        return Err(
+                            "FinalityCertResponse with found=false must not carry cert".into()
+                        );
+                    }
+                    return Ok(Self::FinalityCertResponse {
+                        found: false,
+                        epoch: 0,
+                        checkpoint_height: 0,
+                        checkpoint_hash: String::new(),
+                        agg_sig_bls: Vec::new(),
+                        bitmap: Vec::new(),
+                        set_hash: String::new(),
+                        scheme_id: String::new(),
+                        seat_table_version: 0,
+                    });
+                }
+                let f = r
+                    .cert
+                    .ok_or("FinalityCertResponse with found=true is missing cert")?;
+                Ok(Self::FinalityCertResponse {
+                    found: true,
                     epoch: f.epoch,
                     checkpoint_height: f.checkpoint_height,
                     checkpoint_hash: f.checkpoint_hash,
@@ -2642,45 +2867,61 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     seat_table_version: f.seat_table_version,
                 })
             }
-            pb::proto_network_message::Payload::GetQcBlob(q) => Ok(NetworkMessage::GetQcBlob {
+            pb::proto_network_message::Payload::GetQcBlob(q) => Ok(Self::GetQcBlob {
                 epoch: q.epoch,
                 checkpoint_height: q.checkpoint_height,
                 chunk_index: q.chunk_index,
             }),
-            pb::proto_network_message::Payload::QcBlobResponse(q) => {
-                Ok(NetworkMessage::QcBlobResponse {
-                    epoch: q.epoch,
-                    checkpoint_height: q.checkpoint_height,
-                    checkpoint_hash: q.checkpoint_hash,
-                    blob_data: q.blob_data,
-                    found: q.found,
-                    chunk_index: q.chunk_index,
-                    chunk_count: q.chunk_count,
-                })
-            }
-            pb::proto_network_message::Payload::QcFaultProof(p) => {
-                Ok(NetworkMessage::QcFaultProof {
-                    proof_data: p.proof_data,
-                })
-            }
+            pb::proto_network_message::Payload::QcBlobResponse(q) => Ok(Self::QcBlobResponse {
+                epoch: q.epoch,
+                checkpoint_height: q.checkpoint_height,
+                checkpoint_hash: q.checkpoint_hash,
+                blob_data: q.blob_data,
+                found: q.found,
+                chunk_index: q.chunk_index,
+                chunk_count: q.chunk_count,
+            }),
+            pb::proto_network_message::Payload::QcFaultProof(p) => Ok(Self::QcFaultProof {
+                proof_data: p.proof_data,
+            }),
             pb::proto_network_message::Payload::DomainCommitment(c) => {
                 let commitment = decode_bounded_json(&c.data, "domain commitment payload")?;
-                Ok(NetworkMessage::DomainCommitment(commitment))
+                Ok(Self::DomainCommitment(commitment))
             }
             pb::proto_network_message::Payload::VerifiedDomainCommitment(c) => {
                 let payload = decode_bounded_json(&c.data, "verified domain commitment payload")?;
-                Ok(NetworkMessage::VerifiedDomainCommitment(payload))
+                Ok(Self::VerifiedDomainCommitment(payload))
             }
-            pb::proto_network_message::Payload::SlashingEvidence(e) => Ok(
-                NetworkMessage::SlashingEvidence(SlashingEvidence::try_from(e)?),
-            ),
+            pb::proto_network_message::Payload::SlashingEvidence(e) => {
+                Ok(Self::SlashingEvidence(SlashingEvidence::try_from(e)?))
+            }
+            pb::proto_network_message::Payload::AggObject(object) => {
+                if object.envelope.is_empty()
+                    || object.envelope.len() > crate::network::protocol::MAX_AGG_OBJECT_BYTES
+                {
+                    return Err("AggObject envelope is empty or over the limit".into());
+                }
+                let transaction = object
+                    .transaction
+                    .ok_or_else(|| "AggObject carries no transaction".to_string())?;
+                Ok(Self::AggObject {
+                    envelope: object.envelope,
+                    transaction: Transaction::try_from(transaction)?,
+                })
+            }
+            pb::proto_network_message::Payload::AggFrame(frame) => {
+                if frame.frame.is_empty() {
+                    return Err("AggFrame is empty".into());
+                }
+                Ok(Self::AggFrame(frame.frame))
+            }
             pb::proto_network_message::Payload::GlobalHeader(h) => {
                 let header = decode_bounded_json(&h.data, "global header payload")?;
-                Ok(NetworkMessage::GlobalHeader(header))
+                Ok(Self::GlobalHeader(header))
             }
             pb::proto_network_message::Payload::CrossDomainMessage(m) => {
                 let msg = decode_bounded_json(&m.data, "cross domain message payload")?;
-                Ok(NetworkMessage::CrossDomainMessage(msg))
+                Ok(Self::CrossDomainMessage(msg))
             }
         }
     }
@@ -2724,8 +2965,7 @@ mod tests {
         assert!(err.contains("Invalid probe payload"), "{err}");
 
         let honest = bincode::serialize(&"budlum".to_string()).expect("a string serializes");
-        let back: String =
-            decode_tx_payload(&honest, "probe").expect("an honest payload decodes");
+        let back: String = decode_tx_payload(&honest, "probe").expect("an honest payload decodes");
         assert_eq!(back, "budlum");
 
         // The ceiling is checked before the decoder is entered, so the error
@@ -2778,8 +3018,7 @@ mod tests {
             Some(&encoded_one[..]),
             "the identity method count follows the enum tag and encoded subject"
         );
-        hostile[methods_count_offset..methods_count_end]
-            .copy_from_slice(&4_096u64.to_le_bytes());
+        hostile[methods_count_offset..methods_count_end].copy_from_slice(&4_096u64.to_le_bytes());
         payload.data = hostile;
 
         let envelope = pb::ProtoNetworkMessage {
@@ -2937,6 +3176,31 @@ mod tests {
             .clear();
         let legacy = Transaction::try_from(legacy_wire).unwrap();
         assert!(!legacy.verify());
+
+        // Wire decode must reject oversized owners and signatures before
+        // allocating a domain transaction.
+        let max_owners = crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS;
+        let mut oversized_sigs = pb::ProtoTransaction::from(&tx);
+        oversized_sigs
+            .authorization
+            .as_mut()
+            .expect("V6 authorization on wire")
+            .signatures = vec![
+            pb::ProtoOwnerSignature {
+                public_key: vec![0u8; 32],
+                signature: vec![0u8; 64],
+            };
+            max_owners + 1
+        ];
+        assert!(Transaction::try_from(oversized_sigs).is_err());
+
+        let mut oversized_owners = pb::ProtoTransaction::from(&tx);
+        oversized_owners
+            .authorization
+            .as_mut()
+            .expect("V6 authorization on wire")
+            .owners = vec![vec![0u8; 32]; max_owners + 1];
+        assert!(Transaction::try_from(oversized_owners).is_err());
     }
 
     #[test]
@@ -2965,9 +3229,16 @@ mod tests {
             TransactionType::Unstake,
             TransactionType::Vote,
             TransactionType::ContractCall,
-            TransactionType::BnsRegister,
+            TransactionType::BnsCreateOffer,
+            TransactionType::BnsCancelOffer,
+            TransactionType::BnsBuyName,
+            TransactionType::BnsSetAddress,
+            TransactionType::BnsSetPrimary,
+            TransactionType::BnsSetRecords,
             TransactionType::BnsSetContent,
             TransactionType::BnsRegisterSubdomain,
+            TransactionType::BnsRemoveSubdomain,
+            TransactionType::BnsSetSubdomainContent,
             TransactionType::BnsSetStorage,
             TransactionType::BnsRenew,
             TransactionType::BnsTransfer,
@@ -3103,6 +3374,7 @@ mod tests {
                     domain_id: 7,
                     manifest_id: crate::storage::ContentId([1u8; 32]),
                     shard_id: crate::storage::ContentId([2u8; 32]),
+                    shard_size: 512,
                     operator: to,
                     replica_index: 1,
                     start_epoch: 3,
@@ -3191,6 +3463,7 @@ mod tests {
                     pow_parameters: None,
                     zk_program_allowlist: vec![[3u8; 32]],
                     plugin_code_hash: None,
+                    genesis_state_root: [0u8; 32],
                 }),
             )),
             TransactionType::Bridge(crate::cross_domain::bridge_tx::BridgeTx::RegisterAsset {
@@ -3263,6 +3536,8 @@ mod tests {
             type_payload: None, // Missing payload for NftBoost!
             signer_public_key: Vec::new(),
             authorization: None,
+            auth_claim: Vec::new(),
+            claim_refs: Vec::new(),
         };
 
         assert!(Transaction::try_from(proto.clone()).is_err());
@@ -3314,6 +3589,8 @@ mod tests {
             )),
             signer_public_key: Vec::new(),
             authorization: None,
+            auth_claim: Vec::new(),
+            claim_refs: Vec::new(),
         };
         assert!(Transaction::try_from(proto.clone()).is_err());
 
@@ -3559,8 +3836,13 @@ mod tests {
             identity_root: None,
             checkpoint_height: 70,
             external_intake_root: Some([8u8; 32]),
-            graft_root: Some([9u8; 32]),
+            app_binding_root: Some([9u8; 32]),
             delegation_root: Some([10u8; 32]),
+            object_layer_root: Some([11u8; 32]),
+            proof_root: Some([12u8; 32]),
+            proven_height: 7,
+            ulp_domains_root: Some([13u8; 32]),
+            finality_certificate_root: Some([14u8; 32]),
         };
         let msg = NetworkMessage::GlobalHeader(header.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
@@ -3639,7 +3921,10 @@ mod tests {
         forged.extend_from_slice(&[0xaa; 4]);
         let err = decode_bounded_bincode::<Vec<u8>>(&forged, MAX_WIRE_NESTED_PAYLOAD_BYTES)
             .expect_err("crafted multi-exabyte length prefix must be refused before allocation");
-        assert!(err.contains("payload length"), "got: {err}");
+        assert!(
+            err.contains("payload-derived budget") || err.contains("payload length"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -3655,8 +3940,8 @@ mod tests {
     #[test]
     fn nested_bincode_blobs_past_the_wire_ceiling_are_refused() {
         let oversize = vec![0u8; MAX_WIRE_NESTED_PAYLOAD_BYTES + 1];
-        let err = decode_bounded_bincode::<u8>(&oversize, MAX_WIRE_NESTED_PAYLOAD_BYTES)
-            .unwrap_err();
+        let err =
+            decode_bounded_bincode::<u8>(&oversize, MAX_WIRE_NESTED_PAYLOAD_BYTES).unwrap_err();
         assert!(err.contains("payload length"));
     }
 
@@ -3665,5 +3950,80 @@ mod tests {
         let oversize = vec![b'{'; MAX_WIRE_NESTED_PAYLOAD_BYTES + 1];
         let err = decode_bounded_json::<serde_json::Value>(&oversize, "test json").unwrap_err();
         assert!(err.contains("exceeds size limit"));
+    }
+
+    #[test]
+    fn finality_cert_sync_messages_roundtrip_and_reject_malformed_missing() {
+        let req = NetworkMessage::GetFinalityCert {
+            checkpoint_height: 30,
+        };
+        let req_bytes = req.to_bytes();
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&req_bytes),
+            Ok(NetworkMessage::GetFinalityCert {
+                checkpoint_height: 30
+            })
+        ));
+
+        let resp_found = NetworkMessage::FinalityCertResponse {
+            found: true,
+            epoch: 1,
+            checkpoint_height: 50,
+            checkpoint_hash: "aa".repeat(32),
+            agg_sig_bls: vec![1u8; 48],
+            bitmap: vec![0b0111],
+            set_hash: "bb".repeat(32),
+            scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
+            seat_table_version: 2,
+        };
+        let resp_bytes = resp_found.to_bytes();
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&resp_bytes),
+            Ok(NetworkMessage::FinalityCertResponse {
+                found: true,
+                epoch: 1,
+                checkpoint_height: 50,
+                seat_table_version: 2,
+                ..
+            })
+        ));
+
+        let resp_missing = NetworkMessage::FinalityCertResponse {
+            found: false,
+            epoch: 0,
+            checkpoint_height: 0,
+            checkpoint_hash: String::new(),
+            agg_sig_bls: Vec::new(),
+            bitmap: Vec::new(),
+            set_hash: String::new(),
+            scheme_id: String::new(),
+            seat_table_version: 0,
+        };
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&resp_missing.to_bytes()),
+            Ok(NetworkMessage::FinalityCertResponse { found: false, .. })
+        ));
+
+        let malformed = pb::ProtoNetworkMessage {
+            payload: Some(pb::proto_network_message::Payload::FinalityCertResponse(
+                pb::ProtoFinalityCertResponse {
+                    found: false,
+                    cert: Some(pb::ProtoFinalityCert::default()),
+                },
+            )),
+        };
+        assert!(NetworkMessage::try_from(malformed).is_err());
+    }
+
+    #[test]
+    fn qc_fault_proof_decode_rejects_oversized_payload_before_json_parse() {
+        let oversized = vec![b' '; MAX_WIRE_NESTED_PAYLOAD_BYTES + 1];
+        let err =
+            decode_bounded_json::<crate::consensus::qc::QcFaultProof>(&oversized, "qc fault proof")
+                .unwrap_err();
+        assert!(
+            err.contains("exceeds size limit"),
+            "expected size limit refusal, got: {err}"
+        );
     }
 }

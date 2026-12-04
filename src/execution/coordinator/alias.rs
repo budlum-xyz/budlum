@@ -6,7 +6,9 @@
 //! - Contract accounts (`BDLM_CONTRACT_ACCOUNT_V1`, deployed code)
 //! - Deterministic aliases for EVM (`BDLM_EVM_ALIAS_V1`), WASM (`bud1...`),
 //!   SVM (`BDLM_SVM_ALIAS_V1`, guaranteed off the Ed25519 curve), Move
-//!   (`SHA3-256(addr32 || 0xBD)`) and BudZero (`addr32`).
+//!   (`SHA3-256(addr32 || 0xBD)`) and `BudZero` (`addr32`).
+//!
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
 use crate::object_layer::family::encoding::bech32_encode;
@@ -33,6 +35,8 @@ pub enum ForeignScheme {
     Aptos = 3,
     /// Cosmos 20-byte secp256k1 address.
     CosmosSecp256k1 = 4,
+    /// Sui 32-byte Ed25519 address.
+    SuiEd25519 = 5,
 }
 
 /// Quantum security classification of an account in the unified model.
@@ -97,19 +101,19 @@ pub fn derive_evm_alias(addr: &Address) -> [u8; 20] {
     tail
 }
 
-/// Deterministic CosmWasm bech32 alias (`bud1...`) of a native 32-byte account.
+/// Deterministic `CosmWasm` bech32 alias (`bud1...`) of a native 32-byte account.
 #[must_use]
 pub fn derive_wasm_alias(addr: &Address) -> String {
     bech32_encode("bud", &addr.0)
 }
 
-/// Deterministic CosmWasm bech32 address (`bud1...`) of a 20-byte Cosmos account.
+/// Deterministic `CosmWasm` bech32 address (`bud1...`) of a 20-byte Cosmos account.
 #[must_use]
 pub fn derive_foreign_cosmos_bech32(addr20: &[u8; 20]) -> String {
     bech32_encode("bud", addr20)
 }
 
-/// Deterministic CosmWasm bech32 contract address (`bud1...`) from a 32-byte digest.
+/// Deterministic `CosmWasm` bech32 contract address (`bud1...`) from a 32-byte digest.
 #[must_use]
 pub fn bech32_contract_addr(digest32: &[u8; 32]) -> String {
     bech32_encode("bud", digest32)
@@ -122,6 +126,10 @@ pub fn bech32_contract_addr(digest32: &[u8; 32]) -> String {
 ///
 /// Returns `Err` only in the astronomically unreachable `2^-256` case where all
 /// 256 seeds land on the curve.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn derive_svm_alias(addr: &Address) -> Result<([u8; 32], u8), String> {
     for step in 0u8..=255u8 {
         let seed = 255u8.wrapping_sub(step);
@@ -155,21 +163,45 @@ pub fn derive_move_alias(addr: &Address) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Deterministic 32-byte BudZero alias of an account (`addr32` itself).
+/// Deterministic 32-byte `BudZero` alias of an account (`addr32` itself).
 #[must_use]
 pub const fn derive_budzero_alias(addr: &Address) -> [u8; 32] {
     addr.0
 }
 
 /// Derives the raw alias bytes for `addr` in environment `ee`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn derive_alias_bytes(addr: &Address, ee: EeId) -> Result<Vec<u8>, String> {
     match ee {
         EeId::BUDZERO => Ok(derive_budzero_alias(addr).to_vec()),
-        EeId::EVM => Ok(derive_evm_alias(addr).to_vec()),
+        EeId::EVM | EeId::POLKAVM => Ok(derive_evm_alias(addr).to_vec()),
         EeId::WASM => Ok(derive_wasm_alias(addr).into_bytes()),
         EeId::SVM => derive_svm_alias(addr).map(|(pk, _)| pk.to_vec()),
-        EeId::MOVE => Ok(derive_move_alias(addr).to_vec()),
-        other => Err(format!("unsupported execution environment 0x{:02x}", other.0)),
+        EeId::MOVE
+        | EeId::MOVE_SUI
+        | EeId::CAIRO
+        | EeId::TVM
+        | EeId::UTXO
+        | EeId::PLUTUS
+        | EeId::RV32 => Ok(derive_move_alias(addr).to_vec()),
+        EeId::NEAR_WASM => {
+            let mut h = Sha256::new();
+            h.update(b"BDLM_NEAR_ALIAS_V1");
+            h.update(addr.0);
+            let digest: [u8; 32] = h.finalize().into();
+            Ok(format!(
+                "{}.budlum",
+                hex::encode(digest.get(..16).unwrap_or(&digest))
+            )
+            .into_bytes())
+        }
+        other => Err(format!(
+            "unsupported execution environment 0x{:02x}",
+            other.0
+        )),
     }
 }
 
@@ -189,6 +221,15 @@ pub fn alias_storage_key(addr: &Address, ee: EeId) -> [u8; 33] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rv32_deploy_has_a_bounded_canonical_alias_and_unknown_ees_are_refused() {
+        let address = Address::from([0x91; 32]);
+        let alias = derive_alias_bytes(&address, EeId::RV32).expect("RV32 is catalogued");
+        assert_eq!(alias, derive_move_alias(&address));
+        assert_eq!(alias.len(), 32);
+        assert!(derive_alias_bytes(&address, EeId(0xFD)).is_err());
+    }
 
     #[test]
     fn uel_svm_alias_is_off_curve() {

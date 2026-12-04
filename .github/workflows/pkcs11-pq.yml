@@ -7,14 +7,22 @@ name: PKCS#11 3.2 post-quantum token
 # software token (src/crypto/mainnet_policy.rs).
 
 on:
+  pull_request:
+    # `main` is the delivery branch: a pull request into it pays the full
+    # battery, same as the other promised branches in
+    # `.github/workflows/ci-full-battery-branches.txt`.
+    branches: [main, consensus-of-consensuses]
+  workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  # Heavy battery. It runs on pull requests into a promised branch, on demand
+  # (the evidence-window owner dispatches it on the wave head), and on pushes
+  # to `main`. The fan-out budget gate `ci-pull-request-fanout-is-budgeted`
+  # still pins the shared runner pool's total size.
 
 concurrency:
   group: pkcs11-pq-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 permissions:
   contents: read
@@ -25,24 +33,34 @@ env:
 
 jobs:
   kryoptic-pq-token:
+    # Heavy battery: out of the pull-request path on purpose. See the note at
+    # the top of the file.
     name: Software token with PKCS#11 3.2 (kryoptic)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master 2026-09-12
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
       - name: Install build dependencies
+        run: python3 .github/scripts/install_protoc.py
+      - name: Install build deps (clang, sqlite, perl)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler clang libclang-dev libsqlite3-dev perl
+          set -euo pipefail
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            printf 'http://azure.archive.ubuntu.com/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          if [ ! -f /usr/include/sqlite3.h ] || ! command -v clang >/dev/null 2>&1 || ! command -v perl >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo apt-get -o Acquire::Retries=5 install -y -qq --fix-missing clang libclang-dev libsqlite3-dev perl
+          fi
       - name: Fetch OpenSSL and kryoptic sources
         run: |
           set -euo pipefail

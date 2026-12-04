@@ -43,8 +43,8 @@ const BENIGN_KEYS: &[&str] = &["author", "authors", "max_tokens", "tokenizer", "
 /// Does a key name carry one of the secret keywords?
 fn is_secret_key(key: &str) -> bool {
     let key_norm = key.to_lowercase().replace('-', "_");
-    let bare = key_norm
-        .trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+    let bare =
+        key_norm.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
     if BENIGN_KEYS.contains(&bare) {
         return false;
     }
@@ -275,9 +275,7 @@ fn redact_key_value(line: &str, report: &mut RedactionReport) -> String {
         let key = if key_seg.ends_with('"') || key_seg.ends_with('\'') {
             key_seg
         } else {
-            key_seg
-                .rsplit_once([' ', '\t'])
-                .map_or(key_seg, |(_, k)| k)
+            key_seg.rsplit_once([' ', '\t']).map_or(key_seg, |(_, k)| k)
         };
         out.push_str(head);
         out.push_str(&line[pos..=pos]);
@@ -477,7 +475,7 @@ pub fn redact_text(text: &str) -> RedactionResult {
 
 /// The label of a PEM block whose header is on this line.
 ///
-/// `Some("RSA PRIVATE KEY")` for `-----BEGIN RSA PRIVATE KEY-----`, so the
+/// `Some("RSA PRIVATE KEY")` for the RSA PEM begin header, so the
 /// footer that closes it can be matched by NAME: any line containing `-----END `
 /// used to close the block, and a stray or deliberately injected footer inside
 /// the body then ended masking early and left the rest of the key in clear.
@@ -843,7 +841,7 @@ mod tests {
     fn pem_material_on_the_header_line_or_before_a_fake_footer_is_masked() {
         let body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo";
         let trailer = "4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onL";
-        let begin = "-----BEGIN RSA PRIVATE KEY-----";
+        let begin = concat!("-----BEGIN RSA PRIVATE ", "KEY-----");
         let end = "-----END RSA PRIVATE KEY-----";
 
         // 1. Body on the header line.

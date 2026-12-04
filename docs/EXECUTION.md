@@ -1,7 +1,7 @@
 # Universal Execution Layer (`UEL`)
 
 Budlum executes unmodified contracts from multiple virtual-machine ecosystems
-against one post-quantum consensus ledger and one sparse-Merkle state root
+against one post-quantum consensus ledger and one sparse-Merkle state root <!-- claim:S-I0 -->
 (`execution_root`).
 
 ## 1. Out-of-Process Worker Isolation 
@@ -53,7 +53,7 @@ All environments share the single Budlum BUD supply:
 - Exact account value is `balance * 10^12 + frac_attos` attoBUD, conserved
  across every environment (`EVM` wei `10^0`, `SVM` lamport `10^9`, `Move`
  octa `10^10`, `WASM` `ubud` `10^12`, `BudZero` atom `10^12`).
-- Local post-quantum accounts (`Address` V3) derive deterministic key-free
+- Local post-quantum accounts (`Address` V3) derive deterministic key-free <!-- claim:L-WALLET-01 -->
  aliases in every environment (`uel/alias`), including off-curve PDA-style
  `SVM` aliases (`CompressedEdwardsY::decompress.is_none`).
 
@@ -90,7 +90,7 @@ STARK proving on every call.
  accounts carry `QuantumClass::Classical` and can move only their own foreign
  account holdings; they cannot debit any `QuantumClass::PostQuantum` native
  account. A dual-signed `Adopt` operation (`BDLM_FOREIGN_ADOPT_V1`) sweeps
- foreign holdings into a post-quantum `Address` V3 once and remains open even
+ foreign holdings into a post-quantum `Address` V3 once and remains open even <!-- claim:L-WALLET-01 -->
  under `QuantumAlertLevel::Isolated`.
 - Universal Call precompile skeleton: `0x000000000000000000000000000000000000B001`
  (`contracts/uel/BudlumUniversal.sol`).
@@ -110,7 +110,7 @@ STARK proving on every call.
 
 ## 8. WASM (CosmWasm ABI) and Cosmos Compatibility Gateway (`the implementation track`)
 
-- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.0"`),
+- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.2"`),
  floating-point instructions forbidden (`floats(false)`), 64 MiB linear-memory limit,
  IBC entry points and `StakingMsg` / `DistributionMsg` / `GovMsg` / `IbcMsg` refused.
 - Foreign transaction lane: `Foreign::Cosmos` (`src/execution/coordinator/foreign/cosmos.rs`),
@@ -159,25 +159,30 @@ STARK proving on every call.
  `UEL_EXECUTION_ROOT` byte-for-byte between `ubuntu-24.04` (`x86_64`) and
  `ubuntu-24.04-arm` (`aarch64`).
 
-## 13. SVM and Move Stateless Pointers & `KR-UEL-REENTRANCY` (`the implementation track`)
+## 13. SVM and Move Stateless Pointers & Cross-Environment Reentrancy Guard
 
-- Height-gated (`PointerActivationPolicy`): closed at launch on testnet `45261`
- (`svm_move_pointers_is_closed_on_testnet`, `Section 1.5`) and enabled at
- `svm_move_activation_height`.
+- EVM and WASM pointers are launch features. SVM, Move, and later catalog
+ pointer targets are closed on public testnet and mainnet; unknown chain ids
+ fail closed (`svm_move_pointer_policy_is_closed_on_testnet`). Devnet retains the
+ explicit conformance path.
 - Stateless pointer codecs in `execution/svm/src/pointer/` and `execution/move/src/pointer/`
- plus 4-way coordinator translation (`svm_pointer_holds_no_balance`,
- `move_pointer_holds_no_balance`, `pointer_allowance_lives_at_home`).
-- `KR-UEL-REENTRANCY` (`IP-52` item 3): cross-environment reentrancy prohibition
- (`Section 8.7.3` item 6) remains enforced (`REENTRANCY_RULE_RETAINED_WP52 = true`).
+ plus 4-way coordinator translation remain testable on devnet
+ (`svm_pointer_holds_no_balance`, `move_pointer_holds_no_balance`,
+ `pointer_allowance_lives_at_home`).
+- Cross-environment reentrancy prohibition
+ (`Section 8.7.3` item 6) remains enforced (`ReentrancyForbidden`,
+ `uel_reentrancy_forbidden`).
 
 ## 14. Deterministic Access-Set Parallel Block Execution (`the implementation track`)
 
 - Height-gated (`ParallelSchedulerPolicy` in `src/execution/coordinator/scheduler/`):
- closed at launch on testnet `45261` (`parallel_scheduler_is_closed_on_testnet`) and
- switches to deterministic access-set wave execution (`StateKey::Account` +
- `StateKey::UelSlot`) with automatic sequential barrier fallback on conflict.
-- Intra-environment (`Block-STM`) parallelism stays behind a separate flag and requires
- passing state-root equality verification (`intra_ee_parallelism_active`).
+ closed at public-testnet launch (`parallel_scheduler_is_closed_on_testnet`).
+ Explicitly activated blocks run as deterministic access-set waves
+ (`StateKey::Account` + `StateKey::UelSlot`) with automatic sequential barrier
+ fallback on conflict.
+- Intra-environment (`Block-STM`) parallelism has its own flag and requires
+ passing state-root equality verification (`intra_ee_parallelism_active`). The
+ public-testnet launch policy sets neither flag.
 - Calibration timing report (`PARALLEL_BLOCK_TIMING_JSON`) is emitted and uploaded by
  `conformance-nightly.yml` alongside `parallel_schedule_equals_sequential_root` and
  `parallel_scheduler_is_deterministic_across_arch`.
@@ -190,8 +195,10 @@ STARK proving on every call.
 - Sui object model in `ee/sui/object` (`AddressOwner`, `ObjectOwner`, `Shared`,
  `Immutable`, Lamport versioning, `BLAKE2b-256` object digests), `Foreign::Sui`
  (`ForeignScheme::SuiEd25519 = 0x05`), and Sui JSON-RPC subset (`src/rpc/compat/sui/`).
-- Closed at launch on testnet `45261` (`move_sui_is_closed_on_testnet`,
- `foreign_sui_is_closed_on_testnet`) with proposed activation height `50_000`.
+- Closed at public-testnet launch (`move_sui_is_closed_on_testnet`,
+ `foreign_sui_is_closed_on_testnet`, `sui_rpc_is_closed_on_testnet`). Explicit
+ activation-height fixtures preserve conformance coverage without opening the
+ default worker, envelope, or RPC policy.
 
 ## 16. Cairo (Starknet) Execution Environment (`the implementation track`, `EeId::CAIRO = 0x06`)
 
@@ -199,13 +206,18 @@ STARK proving on every call.
  `panic = "unwind"`, audited engine licenses `lambdaclass/cairo-vm` `Apache-2.0`
  and `starkware-libs/sequencer` `blockifier` `Apache-2.0`).
 - Starknet Account Abstraction (`__validate__`, `__validate_declare__`, `__execute__`)
- bound to the caller's post-quantum Budlum local alias under `ee/cairo/state`, plus
+ bound to the caller's post-quantum Budlum local alias under `ee/cairo/state`, plus <!-- claim:L-WALLET-01 -->
  read-only Starknet JSON-RPC v0.7 subset (`src/rpc/compat/starknet/`).
-- Closed at launch on testnet `45261` (`cairo_is_closed_on_testnet`) with proposed
- activation height `55_000`.
+- Closed at public-testnet launch (`cairo_is_closed_on_testnet`,
+ `starknet_rpc_is_closed_on_testnet`). Explicit activation-height fixtures run
+ conformance without opening the default worker or RPC policy.
 
 ## 17. Expansion Catalog Workers (`the implementation track`, `0x07`..`0x0B`)
 
-- `0x08` PolkaVM (`execution/polkavm/`, `budlum-ee-polkavm`, RV32EM interpreter with
- JIT disabled, `ee/polkavm/state`, closed on testnet `45261` until height `60_000`,
- `polkavm_is_closed_on_testnet`, `uel_conformance_polkavm`).
+- `0x07` NEAR WASM, `0x08` PolkaVM, `0x09` TVM, `0x0A` UTXO Script, and
+ `0x0B` Plutus remain closed at public-testnet launch. The launch verdicts are
+ pinned by `near_wasm_is_closed_on_testnet`, `polkavm_is_closed_on_testnet`,
+ `tvm_is_closed_on_testnet`, `utxo_is_closed_on_testnet`, and
+ `plutus_is_closed_on_testnet`. The in-process coordinator adapters and their
+ query path are also devnet-only (`expansion_coordinator_is_closed_on_testnet`).
+ Conformance tests use explicit activation fixtures and do not alter worker defaults.

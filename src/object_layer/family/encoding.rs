@@ -20,6 +20,14 @@ use sha3::{Digest, Keccak256};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireError(pub &'static str);
 
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for WireError {}
+
 /// Keccak-256, the EVM event-selector and EIP-55 hash.
 #[must_use]
 pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
@@ -40,6 +48,11 @@ impl<'a> Reader<'a> {
         Self { bytes, at: 0 }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
         let end = self.at.checked_add(n).ok_or(WireError("length overflow"))?;
         let slice = self
@@ -50,22 +63,42 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn array32(&mut self) -> Result<[u8; 32], WireError> {
         let mut out = [0u8; 32];
         out.copy_from_slice(self.take(32)?);
         Ok(out)
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn u8(&mut self) -> Result<u8, WireError> {
         Ok(self.take(1)?[0])
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn u32_le(&mut self) -> Result<u32, WireError> {
         let mut b = [0u8; 4];
         b.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(b))
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn u64_le(&mut self) -> Result<u64, WireError> {
         let mut b = [0u8; 8];
         b.copy_from_slice(self.take(8)?);
@@ -73,6 +106,10 @@ impl<'a> Reader<'a> {
     }
 
     /// BCS sequence length: ULEB128, at most 2^31 - 1, canonical form only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn uleb128(&mut self) -> Result<u64, WireError> {
         let mut value: u64 = 0;
         for shift in (0..32).step_by(7) {
@@ -92,6 +129,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Borsh / BCS `Option<T>` tag. Only 0 and 1 are valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn option_tag(&mut self) -> Result<bool, WireError> {
         match self.u8()? {
             0 => Ok(false),
@@ -102,6 +143,10 @@ impl<'a> Reader<'a> {
 
     /// The reader consumed every byte. Trailing bytes are refused so one
     /// event has exactly one encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn finish(&self) -> Result<(), WireError> {
         if self.at == self.bytes.len() {
             Ok(())
@@ -114,6 +159,10 @@ impl<'a> Reader<'a> {
 // ---------------------------------------------------------------- EVM ABI
 
 /// The `index`-th 32-byte ABI word of `data`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn abi_word(data: &[u8], index: usize) -> Result<[u8; 32], WireError> {
     let start = index.checked_mul(32).ok_or(WireError("word overflow"))?;
     let mut r = Reader::new(data);
@@ -122,6 +171,10 @@ pub fn abi_word(data: &[u8], index: usize) -> Result<[u8; 32], WireError> {
 }
 
 /// An ABI `address` word: twelve zero bytes, then twenty.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn abi_address(word: &[u8; 32]) -> Result<[u8; 20], WireError> {
     if word.iter().take(12).any(|b| *b != 0) {
         return Err(WireError("address word has dirty high bytes"));
@@ -134,6 +187,10 @@ pub fn abi_address(word: &[u8; 32]) -> Result<[u8; 20], WireError> {
 }
 
 /// An ABI unsigned word that must fit in `u128`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn abi_u128(word: &[u8; 32]) -> Result<u128, WireError> {
     if word.iter().take(16).any(|b| *b != 0) {
         return Err(WireError("uint word above u128"));
@@ -146,18 +203,30 @@ pub fn abi_u128(word: &[u8; 32]) -> Result<u128, WireError> {
 }
 
 /// A dynamic ABI `bytes` value whose head word sits at `head_index`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
 pub fn abi_bytes(data: &[u8], head_index: usize) -> Result<Vec<u8>, WireError> {
+    let min_head_len = head_index
+        .checked_add(1)
+        .and_then(|words| words.checked_mul(32))
+        .ok_or(WireError("word overflow"))?;
     let offset = usize::try_from(abi_u128(&abi_word(data, head_index)?)?)
         .map_err(|_| WireError("offset too large"))?;
-    if offset % 32 != 0 {
-        return Err(WireError("unaligned bytes offset"));
+    if offset != min_head_len {
+        return Err(WireError("non-canonical or overlapping bytes offset"));
     }
     let len = usize::try_from(abi_u128(&abi_word(data, offset / 32)?)?)
         .map_err(|_| WireError("length too large"))?;
+    let body_start = offset.checked_add(32).ok_or(WireError("offset overflow"))?;
     let mut r = Reader::new(data);
-    r.take(offset + 32)?;
+    r.take(body_start)?;
     let value = r.take(len)?.to_vec();
-    let padded = len.div_ceil(32) * 32;
+    let padded = len
+        .div_ceil(32)
+        .checked_mul(32)
+        .ok_or(WireError("length overflow"))?;
     let padding = r.take(padded - len)?;
     if padding.iter().any(|b| *b != 0) {
         return Err(WireError("dirty bytes padding"));
@@ -224,10 +293,11 @@ fn base58_decode(text: &str) -> Result<Vec<u8>, WireError> {
     let zeros = text.bytes().take_while(|b| *b == b'1').count();
     let mut bytes: Vec<u8> = Vec::new();
     for c in text.bytes().skip(zeros) {
-        let value = BASE58_ALPHABET
+        let pos = BASE58_ALPHABET
             .iter()
             .position(|a| *a == c)
-            .ok_or(WireError("not a base58 character"))? as u32;
+            .ok_or(WireError("not a base58 character"))?;
+        let value = u32::try_from(pos).map_err(|_| WireError("base58 index overflow"))?;
         let mut carry = value;
         for byte in &mut bytes {
             carry += u32::from(*byte) * 58;
@@ -417,5 +487,12 @@ mod tests {
         let last = data.len() - 1;
         data[last] = 1;
         assert!(abi_bytes(&data, 0).is_err());
+
+        // Head-overlapping offset (`offset = 32 < min_head_len = 96` for `head_index = 2`)
+        // that previously decoded `word[2]` simultaneously as offset and payload is refused.
+        let mut smuggled = vec![0u8; 96];
+        smuggled[63] = 0x20; // word[1] = 32 (forged len)
+        smuggled[95] = 0x20; // word[2] = 32 (offset pointing back into word[1])
+        assert!(abi_bytes(&smuggled, 2).is_err());
     }
 }

@@ -2,16 +2,17 @@
 //!
 //! Provides deterministic model registry specifications, bounded execution reference
 //! Payloads, attestation request/result primitives, and consensus agreement outcomes.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Maximum allowed byte size for `input_ref` or `output_ref` payloads (`64 KiB`).
-/// Prevents state/mempool/snapshot DoS vectors via oversize inference references.
+/// Prevents state/mempool/snapshot `DoS` vectors via oversize inference references.
 pub const MAX_INFERENCE_REF_BYTES: usize = 65_536;
 
-/// Highest whitelisted execution class id (1 = FixedPointMlpV1, 0 = none).
+/// Highest whitelisted execution class id (1 = `FixedPointMlpV1`, 0 = none).
 const MAX_EXECUTION_CLASS: u8 = 1;
 
 /// Basis of the fixed-point reputation scores: one unit of trust is
@@ -44,16 +45,16 @@ fn permyriad_of_ratio(numerator: u64, denominator: u64) -> u64 {
     if denominator == 0 {
         return 0;
     }
-    let scaled = u128::from(numerator) * u128::from(TRUST_SCORE_BASIS_POINTS)
-        / u128::from(denominator);
+    let scaled =
+        u128::from(numerator) * u128::from(TRUST_SCORE_BASIS_POINTS) / u128::from(denominator);
     let capped = scaled.min(u128::from(TRUST_SCORE_BASIS_POINTS));
     u64::try_from(capped).unwrap_or(TRUST_SCORE_BASIS_POINTS)
 }
 
 /// Applies a permyriad factor to a permyriad score, truncating toward zero.
 fn permyriad_scale(value: u64, factor_permyriad: u64) -> u64 {
-    let scaled = u128::from(value) * u128::from(factor_permyriad)
-        / u128::from(TRUST_SCORE_BASIS_POINTS);
+    let scaled =
+        u128::from(value) * u128::from(factor_permyriad) / u128::from(TRUST_SCORE_BASIS_POINTS);
     let capped = scaled.min(u128::from(TRUST_SCORE_BASIS_POINTS));
     u64::try_from(capped).unwrap_or(TRUST_SCORE_BASIS_POINTS)
 }
@@ -69,20 +70,23 @@ const MAX_MODEL_VERIFIER_COUNT: u32 = 64;
 pub struct AiModelId(pub [u8; 32]);
 
 impl AiModelId {
-    pub fn new(id: [u8; 32]) -> Self {
+    #[must_use]
+    pub const fn new(id: [u8; 32]) -> Self {
         Self(id)
     }
 
     /// Compute canonical model id given owner address and model hash/preimage bytes.
+    #[must_use]
     pub fn of(owner: &Address, model_hash: &[u8; 32], version: u32) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_MODEL_V1");
         hasher.update(owner.as_bytes());
         hasher.update(model_hash);
         hasher.update(version.to_le_bytes());
-        AiModelId(hasher.finalize().into())
+        Self(hasher.finalize().into())
     }
 
+    #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
@@ -104,10 +108,12 @@ impl crate::core::map_keys::MapKey for AiModelId {
 pub struct AiRequestId(pub [u8; 32]);
 
 impl AiRequestId {
-    pub fn new(id: [u8; 32]) -> Self {
+    #[must_use]
+    pub const fn new(id: [u8; 32]) -> Self {
         Self(id)
     }
 
+    #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
@@ -139,6 +145,11 @@ impl TryFrom<Vec<u8>> for BoundedBytes {
 }
 
 impl BoundedBytes {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn try_new(bytes: Vec<u8>) -> Result<Self, String> {
         if bytes.len() > MAX_INFERENCE_REF_BYTES {
             return Err(format!(
@@ -150,18 +161,22 @@ impl BoundedBytes {
         Ok(Self(bytes))
     }
 
-    pub fn empty() -> Self {
+    #[must_use]
+    pub const fn empty() -> Self {
         Self(Vec::new())
     }
 
-    pub fn len(&self) -> usize {
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
@@ -191,10 +206,10 @@ pub struct AiModelSpec {
     /// Default false = attestation-only (mainnet v1 compatible).
     #[serde(default)]
     pub require_execution_proof: bool,
-    /// BudZKVM guest program hash when execution class is registered.
+    /// `BudZKVM` guest program hash when execution class is registered.
     #[serde(default)]
     pub execution_program_hash: Option<[u8; 32]>,
-    /// Whitelisted execution class id (1 = FixedPointMlpV1). 0 = none.
+    /// Whitelisted execution class id (1 = `FixedPointMlpV1`). 0 = none.
     #[serde(default)]
     pub execution_class: u8,
     /// Digest of the model's weights and biases, as produced by
@@ -250,6 +265,11 @@ pub struct AiModelSpec {
 }
 
 impl AiModelSpec {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), String> {
         if self.min_verifier_count == 0 {
             return Err("min_verifier_count must be >= 1".into());
@@ -315,6 +335,7 @@ impl AiModelSpec {
         Ok(())
     }
 
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_SPEC_LEAF_V1");
@@ -451,6 +472,7 @@ impl AiInferenceRequest {
     /// The domain tag moves with it. Adding a field under the old tag would
     /// let a V1 id and a V2 id collide across different meanings, which is
     /// the failure the tag exists to prevent.
+    #[must_use]
     pub fn calculate_id(&self) -> AiRequestId {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_REQUEST_ID_V3");
@@ -481,10 +503,12 @@ impl AiInferenceRequest {
         AiRequestId(hasher.finalize().into())
     }
 
+    #[must_use]
     pub fn verify_id(&self) -> bool {
         self.request_id == self.calculate_id()
     }
 
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_REQUEST_LEAF_V1");
@@ -494,7 +518,7 @@ impl AiInferenceRequest {
     }
 }
 
-/// AI inference result submitted by an active bonded AI inference layer operator (RoleId 8).
+/// AI inference result submitted by an active bonded AI inference layer operator (`RoleId` 8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiInferenceResult {
     pub request_id: AiRequestId,
@@ -527,6 +551,8 @@ impl AiInferenceResult {
     /// Anyone wiring this into verification must add `chain_id` to the
     /// Preimage first, or the inner signature will be replayable between
     /// Networks in a way the outer one is not.
+    /// Convenience: exposed for envelope-verified AI result digest inspection once `chain_id` is folded in.
+    #[must_use]
     pub fn calculate_signing_hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_RESULT_SIG_V1");
@@ -539,12 +565,14 @@ impl AiInferenceResult {
         hasher.finalize().into()
     }
 
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_RESULT_LEAF_V1");
         hasher.update(self.request_id.0);
         hasher.update(self.verifier.as_bytes());
         hasher.update(self.output_commitment);
+        hasher.update((self.output_ref.len() as u64).to_le_bytes());
         hasher.update(self.output_ref.as_slice());
         hasher.update(self.result_nonce.to_le_bytes());
         hasher.update(self.submitted_at_block.to_le_bytes());
@@ -609,7 +637,7 @@ pub struct AiVerifierStakeInfo {
 /// Paradigm shift needed for Agentic Economy.
 ///
 /// The proof binds three things:
-/// 1. **Model identity** - `model_id` is embedded in the ZKVM program_hash
+/// 1. **Model identity** - `model_id` is embedded in the ZKVM `program_hash`
 /// 2. **Input commitment** - `input_commitment` is a public input to the proof
 /// 3. **Output commitment** - `output_commitment` is derived from the proof
 ///
@@ -621,20 +649,20 @@ pub struct AiVerifierStakeInfo {
 /// research and integration task."
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiExecutionProof {
-    /// The model that produced this inference. The ZKVM program_hash must
+    /// The model that produced this inference. The ZKVM `program_hash` must
     /// Match this model's registered `model_hash` - this is the cryptographic
     /// Binding between the proof and the model.
     pub model_id: AiModelId,
     /// The input commitment that was the preimage to this proof.
-    /// This must match the AiInferenceRequest's `input_commitment`.
+    /// This must match the `AiInferenceRequest`'s `input_commitment`.
     pub input_commitment: [u8; 32],
     /// The output commitment derived from the proof execution.
-    /// This must match the AiInferenceResult's `output_commitment`.
+    /// This must match the `AiInferenceResult`'s `output_commitment`.
     pub output_commitment: [u8; 32],
     /// The ZKVM program hash - keccak256 of the model's bytecode.
     /// This binds the proof to a specific model implementation.
     pub program_hash: [u8; 32],
-    /// The STARK proof envelope bytes produced by BudZKVM.
+    /// The STARK proof envelope bytes produced by `BudZKVM`.
     /// Contains the actual mathematical proof that can be verified.
     pub proof_bytes: Vec<u8>,
     /// Number of execution steps in the ZKVM trace.
@@ -743,7 +771,8 @@ impl AiExecutionPublicInputs {
 impl AiExecutionProof {
     /// Verify that this proof's commitments match the given request and result.
     /// This is a structural check - cryptographic verification happens in
-    /// ZkVmExecutor::verify_proof.
+    /// `ZkVmExecutor::verify_proof`.
+    #[must_use]
     pub fn commitments_match(
         &self,
         request: &AiInferenceRequest,
@@ -755,6 +784,7 @@ impl AiExecutionProof {
     }
 
     /// Calculate domain-separated hash of this proof for state root inclusion.
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_EXEC_PROOF_V2");
@@ -790,13 +820,16 @@ impl AiExecutionProof {
             }
             None => hasher.update([0u8]),
         }
-        // Note: proof_bytes is NOT hashed (too large, and the
-        // Program_hash + commitments already uniquely identify the proof).
+        // Bind the exact proof envelope digest and byte length so two nodes holding
+        // divergent proof_bytes for the same header never share a state root.
+        hasher.update((self.proof_bytes.len() as u64).to_le_bytes());
+        let proof_digest: [u8; 32] = Sha256::digest(&self.proof_bytes).into();
+        hasher.update(proof_digest);
         hasher.finalize().into()
     }
 }
 
-/// Verifier Quality of Service (QoS) reputation.
+/// Verifier Quality of Service (`QoS`) reputation.
 ///
 /// In the Agentic Economy paradigm, verifier stake is not just a slashing
 /// Deposit - it's also a service quality guarantee. Agents selecting verifiers
@@ -816,15 +849,16 @@ pub struct AiVerifierQos {
     /// Number of equivocation events (slashing events).
     pub equivocation_count: u64,
     /// Average response time in blocks (request submission to result submission).
-    /// Computed as sum_of_response_blocks / total_results_submitted.
+    /// Computed as `sum_of_response_blocks` / `total_results_submitted`.
     pub avg_response_blocks: u64,
     /// Last block at which this verifier submitted a result.
     pub last_active_block: u64,
 }
 
 impl AiVerifierQos {
-    /// Create a new QoS record with zero metrics.
-    pub fn new(verifier: Address) -> Self {
+    /// Create a new `QoS` record with zero metrics.
+    #[must_use]
+    pub const fn new(verifier: Address) -> Self {
         Self {
             verifier,
             total_results_submitted: 0,
@@ -853,12 +887,12 @@ impl AiVerifierQos {
     }
 
     /// Record participation in a successful finalization.
-    pub fn record_finalization(&mut self) {
+    pub const fn record_finalization(&mut self) {
         self.successful_finalizations = self.successful_finalizations.saturating_add(1);
     }
 
     /// Record an equivocation event (slashing).
-    pub fn record_equivocation(&mut self) {
+    pub const fn record_equivocation(&mut self) {
         self.equivocation_count = self.equivocation_count.saturating_add(1);
     }
 
@@ -875,10 +909,8 @@ impl AiVerifierQos {
         if self.total_results_submitted == 0 {
             return 0;
         }
-        let finalization_rate = permyriad_of_ratio(
-            self.successful_finalizations,
-            self.total_results_submitted,
-        );
+        let finalization_rate =
+            permyriad_of_ratio(self.successful_finalizations, self.total_results_submitted);
         let penalty = self
             .equivocation_count
             .saturating_mul(VERIFIER_EQUIVOCATION_PENALTY_PERMYRIAD)
@@ -896,6 +928,7 @@ impl AiVerifierQos {
     /// - Finalization rate (successful / total)
     /// - Equivocation penalty
     /// - Response time efficiency
+    #[must_use]
     pub fn reliability_score(&self) -> f64 {
         if self.total_results_submitted == 0 {
             return 0.0;
@@ -907,6 +940,7 @@ impl AiVerifierQos {
     }
 
     /// Calculate domain-separated hash for state root inclusion.
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_VERIFIER_QOS_V1");
@@ -935,12 +969,15 @@ pub struct AiInferenceOutcome {
 }
 
 impl AiInferenceOutcome {
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_OUTCOME_LEAF_V1");
         hasher.update(self.request_id.0);
         hasher.update(self.output_commitment);
+        hasher.update((self.output_ref.len() as u64).to_le_bytes());
         hasher.update(self.output_ref.as_slice());
+        hasher.update((self.agreeing_verifiers.len() as u64).to_le_bytes());
         for verifier in &self.agreeing_verifiers {
             hasher.update(verifier.as_bytes());
         }
@@ -963,7 +1000,7 @@ impl AiInferenceOutcome {
 /// or with humans." This type enables:
 ///
 /// 1. **Inference-linked payments** - agent pays for inference results
-///    (request_id binds the payment to a specific AI inference outcome)
+///    (`request_id` binds the payment to a specific AI inference outcome)
 /// 2. **Autonomous agent payments** - agent-to-agent value transfer without
 ///    Human intervention (the foundation of Agentic Economy)
 /// 3. **Escrow-gated** - payments can be escrowed until a condition is met
@@ -973,7 +1010,7 @@ impl AiInferenceOutcome {
 /// Amount, sender loses amount + fee) or it fails (no state change).
 ///
 /// Future: ZKVM verification gate - payment only releases if an
-/// AiExecutionProof is attached and verified (trustless settlement).
+/// `AiExecutionProof` is attached and verified (trustless settlement).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAgentPayment {
     /// Unique payment identifier.
@@ -988,7 +1025,7 @@ pub struct AiAgentPayment {
     /// If set, payment is escrowed until the outcome is finalized.
     pub request_id: Option<AiRequestId>,
     /// Optional: Require execution proof for payment release.
-    /// If true, the recipient must attach an AiExecutionProof before
+    /// If true, the recipient must attach an `AiExecutionProof` before
     /// The escrowed payment is released - this is the "trustless" path.
     pub require_proof: bool,
     /// Block when this payment was submitted.
@@ -1000,6 +1037,7 @@ pub struct AiAgentPayment {
 
 impl AiAgentPayment {
     /// Calculate domain-separated hash for state root inclusion.
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_AGENT_PAYMENT_V1");
@@ -1020,12 +1058,14 @@ impl AiAgentPayment {
     }
 
     /// Check if this payment is escrowed (linked to a request).
-    pub fn is_escrowed(&self) -> bool {
+    #[must_use]
+    pub const fn is_escrowed(&self) -> bool {
         self.request_id.is_some()
     }
 
     /// Check if this payment has expired.
-    pub fn is_expired(&self, current_block: u64) -> bool {
+    #[must_use]
+    pub const fn is_expired(&self, current_block: u64) -> bool {
         current_block > self.expiry_block
     }
 }
@@ -1064,7 +1104,8 @@ pub struct AiAgentReputation {
 
 impl AiAgentReputation {
     /// Create a new reputation record.
-    pub fn new(agent: Address) -> Self {
+    #[must_use]
+    pub const fn new(agent: Address) -> Self {
         Self {
             agent,
             payments_completed: 0,
@@ -1098,7 +1139,7 @@ impl AiAgentReputation {
     }
 
     /// Update activity tracking.
-    pub(crate) fn update_activity(&mut self, current_block: u64) {
+    pub(crate) const fn update_activity(&mut self, current_block: u64) {
         if self.first_active_block == 0 {
             self.first_active_block = current_block;
         }
@@ -1155,6 +1196,7 @@ impl AiAgentReputation {
     /// [`Self::trust_score_permyriad`]. The state root hashes the integer
     /// counters only. Factors in payment reliability, inference quality, and
     /// equivocation rate.
+    #[must_use]
     pub fn trust_score(&self) -> f64 {
         let total_payments = self
             .payments_completed
@@ -1184,6 +1226,7 @@ impl AiAgentReputation {
     }
 
     /// Calculate domain-separated hash for state root inclusion.
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -1214,7 +1257,7 @@ pub enum AiPaymentEscrowStatus {
 }
 
 /// Immutable settlement receipt kept after a payment leaves the live escrow map.
-/// Prevents payment_id reuse and preserves audit/root inclusion.
+/// Prevents `payment_id` reuse and preserves audit/root inclusion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAgentPaymentSettlement {
     pub payment_id: [u8; 32],
@@ -1232,6 +1275,7 @@ pub struct AiAgentPaymentSettlement {
 
 impl AiPaymentEscrowStatus {
     /// Stable tag used by state leaves and public settlement receipts.
+    #[must_use]
     pub const fn tag(&self) -> u8 {
         match self {
             Self::Pending => 0,
@@ -1243,7 +1287,8 @@ impl AiPaymentEscrowStatus {
 }
 
 impl AiAgentPaymentSettlement {
-    pub fn from_payment(
+    #[must_use]
+    pub const fn from_payment(
         payment: &AiAgentPayment,
         settled_at_block: u64,
         status: AiPaymentEscrowStatus,
@@ -1262,6 +1307,7 @@ impl AiAgentPaymentSettlement {
         }
     }
 
+    #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"BDLM_AI_AGENT_PAYMENT_SETTLEMENT_V1");
@@ -1455,11 +1501,7 @@ mod tests {
         );
         let mut m = valid_spec();
         m.modalities = crate::ai_inference::perception::ModalitySet::none();
-        assert_ne!(
-            base,
-            m.calculate_leaf(),
-            "modalities must change the leaf"
-        );
+        assert_ne!(base, m.calculate_leaf(), "modalities must change the leaf");
     }
 
     #[test]

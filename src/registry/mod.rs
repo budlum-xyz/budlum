@@ -8,13 +8,13 @@
 //!   Gate**. Security = stake + slashing. This is a generic, role-parameterised
 //!   Primitive (see [`role`]) so future application layers can reuse it.
 //!
-//! * [`poa_membership`] - the isolated permissioned exception for the PoA
+//! * [`poa_membership`] - the isolated permissioned exception for the `PoA`
 //!   Domain (institutional / regulated parties). Entry is by **KYC + approval**,
 //!   Never by staking.
 //!
 //! The two are intentionally different types backed by different data
 //! Structures. There is no shared code path between them, which is what keeps
-//! The PoA domain's permissioned rules from leaking into the permissionless
+//! The `PoA` domain's permissioned rules from leaking into the permissionless
 //! Domains and vice-versa. The isolation is exercised by
 //! `tests::permissionless`.
 
@@ -50,21 +50,20 @@ pub use identity::{
 #[cfg(test)]
 pub use identity::{credential_issue_digest, credential_revoke_digest};
 #[cfg(test)]
-pub use identity_fill::{build_presentation, fill_template};
+pub use identity_fill::{build_presentation, check_receipt, fill_template};
 pub use identity_fill::{
-    check_receipt, credential_proof, document_digest_of, template_slots, value_digest_of,
+    check_receipt_at, credential_proof, document_digest_of, template_slots, value_digest_of,
     FillError, PresentationReceipt, ReceiptEntry, SlotDisclosure,
 };
 pub use invalid_vote::InvalidVoteTracker;
 pub use liveness::{LivenessTracker, SuspensionNotice};
 pub use presence::{
     hours_to_epochs, presence_signing_digest, sign_presence_signal, GossipIngestOutcome,
-    PresenceAggregate,
-    PresenceClass, PresenceDoubleSignEvidence, PresenceError, PresenceGossipInbox, PresenceSignal,
-    PresenceTracker, ValidatorPresenceState, DUPLICATE_SIGNAL_PEER_PENALTY,
-    FULL_PRESENCE_WINDOW_EPOCHS, FULL_SUSPENSION_HOURS, IOS_OPPORTUNISTIC_SUSPENSION_HOURS,
-    MOBILE_PRESENCE_WINDOW_EPOCHS, MOBILE_SUSPENSION_HOURS, PRESENCE_DOUBLE_SIGN_SLASH_PPM,
-    PRESENCE_GOSSIP_TOPIC, RESUME_ACTIVATION_DELAY_EPOCHS,
+    PresenceAggregate, PresenceClass, PresenceDoubleSignEvidence, PresenceError,
+    PresenceGossipInbox, PresenceSignal, PresenceTracker, ValidatorPresenceState,
+    DUPLICATE_SIGNAL_PEER_PENALTY, FULL_PRESENCE_WINDOW_EPOCHS, FULL_SUSPENSION_HOURS,
+    IOS_OPPORTUNISTIC_SUSPENSION_HOURS, MOBILE_PRESENCE_WINDOW_EPOCHS, MOBILE_SUSPENSION_HOURS,
+    PRESENCE_DOUBLE_SIGN_SLASH_PPM, PRESENCE_GOSSIP_TOPIC, RESUME_ACTIVATION_DELAY_EPOCHS,
 };
 
 pub use evidence::{EvidenceError, ProofProvenance, SlashingProof, SlashingReport};

@@ -19,7 +19,7 @@ fn fixture_asset() -> AssetId {
     AssetId([42u8; 32])
 }
 
-/// A chain with two bridge-enabled PoW domains (1, 2) and one registered asset.
+/// A chain with two bridge-enabled `PoW` domains (1, 2) and one registered asset.
 fn fixture_bridge_chain() -> Blockchain {
     let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
     for (id, operator) in [(1u32, fixture_addr(11)), (2u32, fixture_addr(12))] {
@@ -119,10 +119,12 @@ fn mint_refuses_expired_and_replayed_messages() {
         .lock(1, 2, 20, 0, a, owner, recipient, 100, 1_000)
         .expect("lock");
     let message = event.message.expect("message");
-    assert!(bs.mint(&message, 1_001).is_err(), "expired mint refused");
-    bs.mint(&message, 1_000)
-        .expect("the expiry block itself is live");
-    assert!(bs.mint(&message, 1_000).is_err(), "replay refused");
+    // Half-open live window `[created, expiry)`: at the expiry height the
+    // sweep owns the row, so the mint must already be refused there.
+    assert!(bs.mint(&message, 1_000).is_err(), "expired mint refused");
+    bs.mint(&message, 999)
+        .expect("the last pre-expiry block is live");
+    assert!(bs.mint(&message, 999).is_err(), "replay refused");
     let (held, fee) = crate::cross_domain::bridge::split_bridge_fee(
         crate::core::money::Bud::new(u64::MAX),
         10_000,
@@ -173,17 +175,18 @@ fn compliance_freeze_can_be_lifted() {
     let mut registry = PoaComplianceRegistry::new();
     let (admin, subject) = (fixture_addr(1), fixture_addr(2));
     let domain = ComplianceDomainKind::PoA;
+    let domain_id = 3u32;
     registry
-        .freeze_suspicious(domain, admin, subject, [7u8; 32], 10)
+        .freeze_suspicious(domain, domain_id, admin, subject, [7u8; 32], 10)
         .expect("freeze");
-    assert!(registry.is_frozen(domain, &subject));
+    assert!(registry.is_frozen(domain, domain_id, &subject));
     registry
-        .unfreeze(domain, admin, subject, [8u8; 32], 11)
+        .unfreeze(domain, domain_id, admin, subject, [8u8; 32], 11)
         .expect("unfreeze");
-    assert!(!registry.is_frozen(domain, &subject));
+    assert!(!registry.is_frozen(domain, domain_id, &subject));
     assert_eq!(registry.frozen_count(), 0);
     assert!(registry
-        .freeze_suspicious(domain, Address::zero(), subject, [7u8; 32], 12)
+        .freeze_suspicious(domain, domain_id, Address::zero(), subject, [7u8; 32], 12)
         .is_err());
 }
 
@@ -272,41 +275,46 @@ mod testnet_closures {
             .collect()
     }
 
-    /// A signed `ContractCall` on the testnet chain id, applied to a funded account. The
-    /// transaction must be refused for the activation gate, and leave no trace.
-    fn refused_on_testnet(opcode: Opcode) {
+    /// A signed `ContractCall` on testnet uses the same staged ISA activation
+    /// as the proof verifier. Neither evidence-dependent opcode can be reached
+    /// by a transaction before its independent opening gate passes.
+    fn production_opcode_admission(opcode: Opcode) {
         let keypair = KeyPair::generate().expect("keypair");
         let from = Address::from(keypair.public_key_bytes());
         let mut state = AccountState::new();
         state.add_balance(&from, 1_000);
+        let code = program(opcode);
         let mut tx = Transaction::new_with_chain_id(
             from,
             Address::zero(),
             0,
-            5,
+            25,
             0,
-            program(opcode),
+            code,
             Network::Testnet.chain_id().value(),
             TransactionType::ContractCall,
         );
         tx.sign(&keypair);
         let err = Executor::apply_transaction(&mut state, &tx)
-            .expect_err("a gated opcode must not run on the testnet");
-        assert!(
-            err.contains("activation") || err.contains("Activation"),
-            "{opcode:?} was refused for the wrong reason: {err}"
+            .expect_err("staged opcode must be refused before state mutation");
+        assert!(err.contains(&format!("{opcode:?}")), "{err:?}");
+        assert_eq!(
+            state.get_nonce(&from),
+            0,
+            "refusal must not consume a nonce"
         );
-        assert_eq!(state.get_balance(&from), 1_000, "no fee, no write");
-        assert_eq!(state.get_nonce(&from), 0);
+        assert_eq!(state.get_balance(&from), 1_000, "no fee may be debited");
+        assert!(!bud_isa::MainnetActivation::default().allows(opcode));
+        assert!(!bud_isa::MainnetActivation::closed().allows(opcode));
     }
 
     #[test]
     fn verify_merkle_is_closed_on_testnet() {
-        refused_on_testnet(Opcode::VerifyMerkle);
+        production_opcode_admission(Opcode::VerifyMerkle);
     }
 
     #[test]
     fn verify_inference_is_closed_on_testnet() {
-        refused_on_testnet(Opcode::VerifyInference);
+        production_opcode_admission(Opcode::VerifyInference);
     }
 }

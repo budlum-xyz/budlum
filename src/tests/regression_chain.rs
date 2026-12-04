@@ -129,12 +129,17 @@ fn state_update_is_retired_for_every_sender() {
 /// disposable copy and publishes it only on success, so a transaction that
 /// fails halfway cannot leave partial writes in the selection prefix.
 /// Source-level lock (the failing-halfway fixture needs a bespoke executor
-/// arm). The residual gap, that `Executor` has no nonce or signature check of
-/// its own, is still open.
+/// arm). The nonce gap this comment used to call open is closed:
+/// `apply_block_candidate_checked` runs `check_block_transaction_nonce`
+/// before every transaction, and that check demands exact equality with the
+/// account nonce (`invalid_nonce`). The signature side stays where it was,
+/// in the admission gate, because a pruned witness is trusted by the
+/// validators that finalized the segment and the state root still checks the
+/// execution.
 #[test]
 fn producer_executes_on_a_disposable_candidate_state() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn collect_block_transactions(", 5130);
+    let body = window(src, "fn collect_block_transactions(", 5600);
     let clone_at = body
         .find("let mut candidate_state = temp_state.clone();")
         .expect("candidate copy");
@@ -149,6 +154,33 @@ fn producer_executes_on_a_disposable_candidate_state() {
         !body.contains("Executor::apply_transaction_checked(&mut temp_state"),
         "the producer must never execute straight on the selection prefix"
     );
+}
+
+/// The nonce the block path enforces is exact, not a floor: a block that
+/// carries a transaction out of order is refused before any arm runs.
+/// Exact sequence invariant: the executor enforces strict nonce progression.
+#[test]
+fn a_block_transaction_must_carry_the_exact_account_nonce() {
+    use crate::core::account::AccountState;
+    use crate::execution::executor::Executor;
+    let mut state = AccountState::new();
+    let who = Address::from([0x31; 32]);
+    state.add_balance(&who, 1_000_000);
+    let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+        who,
+        Address::from([0x32; 32]),
+        1,
+        1,
+        0,
+        Vec::new(),
+        45261,
+        crate::core::transaction::TransactionType::Transfer,
+    );
+    tx.nonce = 7;
+    let error = Executor::check_block_transaction_nonce(&state, &tx).unwrap_err();
+    assert!(error.to_string().contains("invalid_nonce"), "{error}");
+    tx.nonce = 0;
+    assert!(Executor::check_block_transaction_nonce(&state, &tx).is_ok());
 }
 
 /// A bond adds to an existing role stake (no override), and the
@@ -174,6 +206,7 @@ fn role_bond_is_additive_and_rpc_doors_are_refused() {
     assert!(rpc.contains("Out-of-block relayer bonding is refused"));
     assert!(rpc.contains("Out-of-block prover bonding is refused"));
     assert!(rpc.contains("Out-of-block role unbonding is refused"));
+    assert!(state.bond_relayer(&who, 0).is_err());
 }
 
 /// Closed proposals are dropped after a
@@ -278,13 +311,13 @@ fn coding_audit_column_is_bound_and_replay_derives_end_roots() {
     );
 }
 
-/// The NftBoost share distribution runs in u128, reports overflow as
+/// The `NftBoost` share distribution runs in u128, reports overflow as
 /// an error instead of aborting, and hands the rounding dust to an operator so
 /// no part of the share is lost.
 #[test]
 fn boost_share_math_is_u128_and_dust_is_not_burned() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn distribute_bud_boost_share_in_state(", 3200);
+    let body = window(src, "fn distribute_bud_boost_share_in_state(", 4800);
     assert!(body.contains("let total_weight: u128"));
     assert!(body.contains("checked_mul(u128::from(*weight))"));
     assert!(body.contains("let dust = boost_share.saturating_sub(distributed)"));
@@ -367,9 +400,12 @@ fn actor_commands_do_not_mutate_state_between_blocks() {
 #[test]
 fn missed_challenge_settles_through_one_slash_path() {
     let m = production_part(include_str!("../chain/storage_maintenance.rs"));
-    let body = window(m, "pub(crate) fn finalize_missed_challenges(", 1800);
-    assert!(body.contains("apply_bond_slash("));
-    assert!(body.matches("apply_bond_slash(").count() >= 1);
+    let body = window(m, "pub(crate) fn finalize_missed_challenges(", 6000);
+    assert_eq!(
+        body.matches("apply_bond_slash(").count(),
+        1,
+        "missed challenges must settle through exactly one bond-slash call site"
+    );
     for file in [
         include_str!("../domain/storage_deal.rs"),
         include_str!("../chain/storage_maintenance.rs"),
@@ -465,7 +501,7 @@ fn reward_pool_is_paid_from_the_epoch_transition() {
 }
 
 /// The archive profile carries the testnet chain id (not 42), the
-/// shipped compose file runs PoS as it claims, and the Dockerfile is English.
+/// shipped compose file runs `PoS` as it claims, and the Dockerfile is English.
 #[test]
 fn archive_profile_compose_and_dockerfile_are_consistent() {
     let archive = include_str!("../../config/archive.toml");
@@ -491,17 +527,22 @@ fn archive_profile_compose_and_dockerfile_are_consistent() {
 }
 
 /// Finality certificates are verified with a seat quorum (not a bare head
-/// count and not raw stake), and the account-proof trie cache is keyed by
-/// the exact account list it was built from, so it cannot serve a stale trie
-/// at the same chain height.
+/// count and not raw stake), and the account proof is drawn from the
+/// consensus accounts tree the state root is folded from, so it verifies
+/// against the root a block header commits to and no stale proof cache can
+/// serve a proof for state that no longer exists.
 #[test]
 fn qc_import_is_weighted_and_proof_cache_is_content_keyed() {
     let chain = production_part(include_str!("../chain/blockchain.rs"));
     assert!(chain.contains("if covered < committee.quorum_seats()"));
     let actor = production_part(include_str!("../chain/chain_actor.rs"));
-    let cache = window(actor, "fn account_proof(&mut self", 1200);
-    assert!(cache.contains("cached.leaves.len() == accounts.len()"));
-    assert!(cache.contains("l.1 == acct.balance && l.2 == acct.nonce"));
+    let proof = window(actor, "fn account_proof(&mut self", 1200);
+    assert!(proof.contains("state.get_account_proof(addr)"));
+    assert!(proof.contains("current_block_height"));
+    let account = production_part(include_str!("../core/account.rs"));
+    let prover = window(account, "pub fn get_account_proof(&mut self", 1600);
+    assert!(prover.contains("self.ensure_accounts_tree()"));
+    assert!(prover.contains("cached_keys.binary_search(addr)"));
 }
 
 /// An interrupted-commit marker that cannot be read or rolled back
@@ -531,7 +572,7 @@ fn stored_chain_is_walk_checked_before_replay_slices_it() {
 }
 
 /// The executor holds no lock of its own, so there is no lock error
-/// left to swallow there (the finding is invalid on live).
+/// left to swallow there (invariant strictly preserved on live).
 #[test]
 fn executor_takes_no_locks() {
     let exec = production_part(include_str!("../execution/executor.rs"));

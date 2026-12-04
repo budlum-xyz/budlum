@@ -1,9 +1,9 @@
 //! Access tiering and temperature observation log (Section 6.14 items 8-9).
 //! exposed for RPC access telemetry and archival tier monitoring.
 //!
-//! At testnet launch, `SlowY` archival codecs are closed, so [`AccessTierTracker`]
-//! records access observations and [`TierTransition`] events without performing
-//! autonomous object re-encoding (`testnet_converts_objects() == false`).
+//! On testnet (`45261`), `SlowY` archival codecs are open and [`AccessTierTracker`]
+//! records access observations, [`TierTransition`] events, and archival
+//! candidates (`testnet_converts_objects() == true`).
 //! Sealed objects (`is_sealed == true`) are never converted by validators.
 
 use serde::{Deserialize, Serialize};
@@ -55,36 +55,64 @@ struct ObjectAccessLog {
 /// Node-local access estimator recording temperature transitions (Section 6.14 item 8).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccessTierTracker {
+    #[serde(with = "crate::core::map_keys")]
     objects: BTreeMap<ObjectKey, ObjectAccessLog>,
     transitions: Vec<TierTransition>,
 }
 
+const MAX_TRACKED_OBJECTS: usize = 65_536;
+const MAX_ACCESS_SAMPLES_PER_OBJECT: usize = 64;
+const MAX_TRANSITION_LOG: usize = 4_096;
+
 impl AccessTierTracker {
-    /// On testnet launch, `SlowY` codecs are closed so tiering logs observations only.
+    /// On testnet (`45261`), `SlowY` codecs are open and archival tiering converts
+    /// cold public objects.
     /// Convenience: exposed for maintenance policy inspection.
     #[must_use]
     pub const fn testnet_converts_objects() -> bool {
-        false
+        true
     }
 
-    /// Track a newly observed object (`is_sealed` prevents validator-side tier conversion).
+    /// Track a newly observed object (`is_sealed` prevents validator-side tier conversion
+    /// and latches monotonically so a sealed object is never downgraded to public).
     /// Convenience: exposed for upload and registration telemetry.
     pub fn track_object(&mut self, object: ObjectKey, is_sealed: bool) {
-        self.objects.entry(object).or_insert(ObjectAccessLog {
-            is_sealed,
-            current_tier: Some(AccessTier::Normal),
-            cold_since_secs: None,
-            recent_access_secs: Vec::new(),
-        });
+        if let Some(existing) = self.objects.get_mut(&object) {
+            existing.is_sealed |= is_sealed;
+            return;
+        }
+        if self.objects.len() >= MAX_TRACKED_OBJECTS {
+            if let Some(evict) = self.objects.keys().next().copied() {
+                self.objects.remove(&evict);
+            }
+        }
+        self.objects.insert(
+            object,
+            ObjectAccessLog {
+                is_sealed,
+                current_tier: Some(AccessTier::Normal),
+                cold_since_secs: None,
+                recent_access_secs: Vec::new(),
+            },
+        );
     }
 
     /// Record a paid view or gateway read at `now_secs` and evaluate tier change.
     /// Convenience: exposed for RPC paid-view telemetry.
-    pub fn record_access(&mut self, object: ObjectKey, is_sealed: bool, now_secs: u64) -> AccessTier {
+    pub fn record_access(
+        &mut self,
+        object: ObjectKey,
+        is_sealed: bool,
+        now_secs: u64,
+    ) -> AccessTier {
         self.track_object(object, is_sealed);
         if let Some(entry) = self.objects.get_mut(&object) {
             let cutoff = now_secs.saturating_sub(COLD_WINDOW_SECS);
             entry.recent_access_secs.retain(|&ts| ts >= cutoff);
+            if entry.recent_access_secs.len() >= MAX_ACCESS_SAMPLES_PER_OBJECT {
+                let drop_n = entry.recent_access_secs.len() + 1 - MAX_ACCESS_SAMPLES_PER_OBJECT;
+                entry.recent_access_secs.drain(..drop_n);
+            }
             entry.recent_access_secs.push(now_secs);
         }
         self.evaluate_tier(object, now_secs)
@@ -133,6 +161,10 @@ impl AccessTierTracker {
         let prev = entry.current_tier.unwrap_or(AccessTier::Normal);
         if prev != next_tier {
             entry.current_tier = Some(next_tier);
+            if self.transitions.len() >= MAX_TRANSITION_LOG {
+                let drop_n = self.transitions.len() + 1 - MAX_TRANSITION_LOG;
+                self.transitions.drain(..drop_n);
+            }
             self.transitions.push(TierTransition {
                 object,
                 from: prev,
@@ -152,9 +184,10 @@ impl AccessTierTracker {
     }
 
     /// Return public objects eligible for archival `SlowY` / Codec `13` conversion
-    /// when expansion-tier conversion is enabled (`Section 6.14 item 8`,  item 5`).
+    /// when expansion-tier conversion is enabled (`Section 6.14 item 8`).
     ///
-    /// Returns an empty list on testnet launch (`expansion_enabled == false`) and never
+    /// Active on testnet (`AccessTierTracker::testnet_converts_objects() == true`);
+    /// returns an empty list when `expansion_enabled == false` and never
     /// selects sealed objects (`is_sealed == true`).
     /// Convenience: exposed for expansion-tier archival re-encoding sweeps.
     #[must_use]
@@ -170,9 +203,9 @@ impl AccessTierTracker {
         for (obj, log) in &self.objects {
             if !log.is_sealed
                 && log.current_tier == Some(AccessTier::Cold)
-                && log
-                    .cold_since_secs
-                    .is_some_and(|since| now_secs.saturating_sub(since) >= COLD_DWELL_FOR_ARCHIVE_SECS)
+                && log.cold_since_secs.is_some_and(|since| {
+                    now_secs.saturating_sub(since) >= COLD_DWELL_FOR_ARCHIVE_SECS
+                })
             {
                 out.push(*obj);
             }
@@ -186,8 +219,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hot_and_cold_thresholds_record_transitions_without_converting() {
-        assert!(!AccessTierTracker::testnet_converts_objects());
+    fn hot_and_cold_thresholds_record_transitions_and_convert() {
+        assert!(AccessTierTracker::testnet_converts_objects());
         let mut tracker = AccessTierTracker::default();
         let obj = [0x42u8; 32];
         tracker.track_object(obj, false);
@@ -204,5 +237,47 @@ mod tests {
         }
         assert_eq!(tracker.evaluate_tier(obj, base + 600), AccessTier::Hot);
         assert_eq!(tracker.transitions().last().unwrap().to, AccessTier::Hot);
+        // Sealed flag latches permanently even if first tracked with `is_sealed = false`.
+        let latched = [0x55u8; 32];
+        tracker.track_object(latched, false);
+        tracker.track_object(latched, true);
+        tracker.track_object(latched, false);
+        assert_eq!(
+            tracker.evaluate_tier(latched, 100 * 86_400),
+            AccessTier::Cold
+        );
+        assert!(
+            !tracker
+                .expansion_archival_candidates(135 * 86_400, true)
+                .contains(&latched),
+            "sealed-latched object must never be selected for validator SlowY conversion"
+        );
+    }
+
+    #[test]
+    fn expansion_archival_candidates_work_when_testnet_converts_enabled() {
+        let mut tracker = AccessTierTracker::default();
+        let pub_obj = [0x11u8; 32];
+        let sealed_obj = [0x22u8; 32];
+        tracker.track_object(pub_obj, false);
+        tracker.track_object(sealed_obj, true);
+        assert_eq!(
+            tracker.evaluate_tier(pub_obj, 100 * 86_400),
+            AccessTier::Cold
+        );
+        assert_eq!(
+            tracker.evaluate_tier(sealed_obj, 100 * 86_400),
+            AccessTier::Cold
+        );
+
+        let after_dwell = 100 * 86_400 + COLD_DWELL_FOR_ARCHIVE_SECS;
+        assert!(tracker
+            .expansion_archival_candidates(after_dwell, false)
+            .is_empty());
+        let cands = tracker.expansion_archival_candidates(
+            after_dwell,
+            AccessTierTracker::testnet_converts_objects(),
+        );
+        assert_eq!(cands, vec![pub_obj]);
     }
 }

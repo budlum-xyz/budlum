@@ -1,3 +1,6 @@
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
+
+use crate::aggregation::fees::ClaimSettlement;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::privacy_transfers_enabled;
@@ -78,20 +81,35 @@ fn privacy_closed_refusal(chain_id: u64, mainnet_message: &'static str) -> Budlu
     {
         BudlumError::validation(
             "privacy_testnet_closed",
-            "privacy transfers and note insertion are closed on testnet until ownership, value-conservation and membership proofs are wired",
+            "privacy transfers are gated off for this network profile",
         )
     } else {
         BudlumError::validation("privacy_mainnet_disabled", mainnet_message)
     }
 }
 
-/// Whether the on-chain AI inference layer may execute on this chain.
+/// The door a private transfer meets when it carries no zero-knowledge bundle.
 ///
-/// Proof binding, escrow accounting, verifier authority, registry-root checks,
-/// the per-request lottery and commit-reveal must all be present before the
-/// layer can open on a public network. Only devnet is open; unknown chain ids
-/// fail closed rather than inheriting another network's policy.
+/// The bundle is optional on the wire for transfers built before it was part
+/// of the transaction, but a chain where privacy transfers are enabled must
+/// never settle one: without it there is no ownership proof, no value
+/// conservation proof and no nullifier freshness proof, and the nullifier and
+/// output lists alone let a spender mint any amount. The refusal has its own
+/// code so an operator can tell "the wallet sent an old transfer" from "the
+/// proof itself was wrong", and so the tests can pin the door rather than the
+/// proof backend behind it.
+fn no_proof_bundle_refusal() -> BudlumError {
+    BudlumError::validation(
+        "private_transfer_no_proof_bundle",
+        "private transfer carries no zero-knowledge proof bundle; without it \
+         neither ownership, value conservation nor nullifier freshness can be \
+         verified",
+    )
+}
 
+/// Whether the on-chain AI inference layer may execute on this chain.
+/// Public networks remain closed until the lottery and commit-reveal
+/// mechanisms are wired to execution. Devnet remains available.
 fn ai_layer_enabled(chain_id: u64) -> bool {
     chain_id
         == crate::core::chain_config::Network::Devnet
@@ -103,7 +121,6 @@ fn ai_layer_enabled(chain_id: u64) -> bool {
 ///
 /// The Data Market (`AiOfferData` and `AiPurchaseData`) is an open application
 /// surface with its own grant, replay and payment rules; it is not gated here.
-
 fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
     match tx_type {
         TransactionType::AiModelRegister(_)
@@ -201,6 +218,20 @@ pub(crate) fn check_transaction_features(
 }
 
 impl Executor {
+    /// The refusal code of a content write. A reference the object registry
+    /// does not back is `bns_content_unknown`; a name the signer may not
+    /// write is `refused`.
+    fn bns_content_refusal(error: crate::bns::BnsBud3Error, refused: &'static str) -> BudlumError {
+        use crate::bns::BnsBud3Error;
+        let code = match error {
+            BnsBud3Error::UnknownObject
+            | BnsBud3Error::ContentIdMismatch
+            | BnsBud3Error::InvalidContentRef(_) => "bns_content_unknown",
+            _ => refused,
+        };
+        BudlumError::validation(code, error.to_string())
+    }
+
     fn checked_next_nonce(nonce: u64) -> BudlumResult<u64> {
         nonce.checked_add(1).ok_or_else(|| {
             BudlumError::validation(
@@ -208,6 +239,64 @@ impl Executor {
                 "transaction sender has exhausted the nonce space",
             )
         })
+    }
+
+    /// Active bond floor for `validator` on `chain_id`, honoring both Filiz
+    /// seat registration and `ValidatorClass::Full` directory records alongside
+    /// any governance-raised registry `min_stake`.
+    fn validator_active_floor(state: &AccountState, validator: &Address, chain_id: u64) -> u64 {
+        let is_full_seat = state
+            .get_validator(validator)
+            .is_some_and(|v| v.filiz.is_some())
+            || state
+                .validator_directory
+                .get(validator)
+                .is_some_and(|record| record.class.holds_seat());
+        if is_full_seat {
+            state.full_validator_stake_floor(chain_id)
+        } else {
+            state.validator_stake_floor(chain_id)
+        }
+    }
+
+    /// Validator's own slashable bond (aggregate stake minus delegated stake).
+    fn validator_self_bond(state: &AccountState, validator: &Address) -> u64 {
+        let aggregate = state.get_validator(validator).map_or(0, |v| v.stake);
+        aggregate.saturating_sub(state.registry.delegated_stake(validator))
+    }
+
+    /// Enforce both aggregate and self-bond floors after any stake or delegation
+    /// exit on `validator`, clamping snapshotted vote weight on active proposals
+    /// and mirroring the post-exit stake into the permissionless registry.
+    fn enforce_validator_exit_floor(
+        state: &mut AccountState,
+        validator: &Address,
+        chain_id: u64,
+    ) -> u64 {
+        let floor = Self::validator_active_floor(state, validator, chain_id);
+        let self_bond = Self::validator_self_bond(state, validator);
+        if let Some(entry) = state.get_validator_mut(validator) {
+            if entry.stake == 0 || entry.stake < floor || self_bond < floor {
+                entry.active = false;
+            }
+        }
+
+        let live_eligible_stake = state
+            .get_validator(validator)
+            .filter(|v| v.is_eligible(state.epoch_index))
+            .map_or(0, |v| v.stake);
+        for proposal in &mut state.governance.proposals {
+            if proposal.status == crate::core::governance::ProposalStatus::Active {
+                let snapshot = proposal.vote_weight_of(validator);
+                proposal.reduce_vote_weight(
+                    validator,
+                    snapshot.saturating_sub(snapshot.min(live_eligible_stake)),
+                );
+            }
+        }
+
+        state.sync_validator_registration_with_floor(validator, floor);
+        floor
     }
 
     /// Apply one transaction's state effect. Admission control is NOT here:
@@ -218,6 +307,57 @@ impl Executor {
     ///stated in full at `Blockchain::apply_block_effects`).
     pub fn apply_transaction(state: &mut AccountState, tx: &Transaction) -> Result<(), String> {
         Self::apply_transaction_checked(state, tx).map_err(|e| e.message().to_string())
+    }
+
+    /// Audit a zero-knowledge `ProofClass::Hiding` + `YK1..YK4` confidential
+    /// transfer witness bundle against `chain_id`.
+    ///
+    /// Convenience: exposed for direct confidential bundle validation callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudlumError`] if privacy transfers are closed on `chain_id`
+    /// or any STARK / predicate proof fails verification.
+    pub fn process_confidential_transfer_bundle(
+        sub: &crate::privacy::PrivateTransferSubmit,
+        bundle: &crate::privacy::ConfidentialTransferProofBundle,
+        chain_id: u64,
+    ) -> BudlumResult<()> {
+        if !privacy_transfers_enabled(chain_id) {
+            return Err(privacy_closed_refusal(
+                chain_id,
+                "private transfers are disabled on this chain",
+            ));
+        }
+        sub.verify_confidential_bundle(bundle, chain_id)
+            .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))
+    }
+
+    /// Unlock a `7-of-4` ML-DSA-65 threshold privacy escrow verified by
+    /// `PredicateKind::Yk6ThresholdQuorum` STARK execution.
+    ///
+    /// Convenience: exposed for threshold escrow unlock execution callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudlumError`] if privacy transfers are closed or threshold
+    /// signatures / STARK verification fail.
+    pub fn process_threshold_escrow_unlock(
+        escrow: &mut crate::privacy::ThresholdEscrow,
+        recipient: &Address,
+        shares: &[crate::privacy::EscrowUnlockShare],
+        quorum_proof: &bud_proof::predicates::PredicateProof,
+    ) -> BudlumResult<[u8; 32]> {
+        let chain_id = escrow.committee.chain_id;
+        if !privacy_transfers_enabled(chain_id) {
+            return Err(privacy_closed_refusal(
+                chain_id,
+                "threshold escrow unlock is disabled on this chain",
+            ));
+        }
+        escrow
+            .unlock(recipient, shares, quorum_proof)
+            .map_err(|e| BudlumError::validation("threshold_escrow_unlock", format!("{e:?}")))
     }
 
     /// Splits an escrowed AI request fee among the agreeing verifiers.
@@ -232,15 +372,32 @@ impl Executor {
         };
         let reward_per_verifier = max_fee / count;
         let remainder = max_fee % count;
+        // A later recipient can overflow after an earlier one has been paid.
+        // Aggregate duplicates and check every resulting balance before any
+        // write, so a refused transaction changes no account (G-4).
+        let mut payouts = std::collections::BTreeMap::<Address, u64>::new();
         for (i, verifier_addr) in verifiers.iter().enumerate() {
             let extra = u64::from((i as u64) < remainder);
             let reward = reward_per_verifier.checked_add(extra).ok_or_else(|| {
                 BudlumError::validation("balance_overflow", "AI verifier reward overflow")
             })?;
-            let acc = state.get_or_create(verifier_addr);
-            acc.balance = acc.balance.checked_add(reward).ok_or_else(|| {
+            let total = payouts.entry(*verifier_addr).or_default();
+            *total = total.checked_add(reward).ok_or_else(|| {
                 BudlumError::validation("balance_overflow", "AI verifier reward overflow")
             })?;
+        }
+        for (verifier_addr, reward) in &payouts {
+            state
+                .get_balance(verifier_addr)
+                .checked_add(*reward)
+                .ok_or_else(|| {
+                    BudlumError::validation("balance_overflow", "AI verifier reward overflow")
+                })?;
+        }
+        for (verifier_addr, reward) in payouts {
+            state
+                .try_add_balance(&verifier_addr, reward)
+                .map_err(|error| BudlumError::validation("balance_overflow", error))?;
         }
         Ok(())
     }
@@ -307,6 +464,14 @@ impl Executor {
             return Err(BudlumError::validation(
                 "burn_reserve_locked",
                 "Burn reserve is schedule-controlled and cannot originate transactions",
+            ));
+        }
+        if state.auth_program_hash(&tx.from).is_some()
+            && (tx.auth_claim.is_none() || !tx.claimed_shape_is_canonical())
+        {
+            return Err(BudlumError::validation(
+                "program_account_requires_auth_claim",
+                "Program account requires a canonical aggregated authorization claim",
             ));
         }
         // Every arm increments the sender nonce. Refuse exhaustion before any
@@ -444,20 +609,30 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
 
-                let min_stake = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                    .map_or(1, |network| network.min_stake());
+                let delegated_stake = state.registry.delegated_stake(&tx.from);
+                let min_stake = if delegated_stake > 0 {
+                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
+                } else {
+                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
+                        .map_or(1, |network| network.min_stake())
+                };
+                let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let validator = state.get_validator_mut(&tx.from);
 
                 if let Some(v) = validator {
                     v.stake = v.stake.checked_add(stake_amount).ok_or_else(|| {
                         BudlumError::validation("stake_overflow", "stake overflow")
                     })?;
-                    // `!v.jailed` is not decoration: a liveness-fault jail is
-                    // a timed ban that the admission gates read through
-                    // `is_eligible`, and `active` must not report a banned
-                    // validator as available. Left out, one 1-unit top-up
-                    // rewrote `active` while the term was still running.
-                    v.active = v.stake >= min_stake && v.is_consensus_ready() && !v.jailed;
+                    let new_self_bond = v.stake.saturating_sub(delegated_stake);
+                    // `!v.jailed && !liveness_suspended` is not decoration:
+                    // neither a timed jail nor a V-4 liveness suspension can
+                    // be lifted silently by a 1-unit stake top-up. Likewise,
+                    // delegated stake cannot shield a sub-floor self-bond.
+                    v.active = v.stake >= min_stake
+                        && new_self_bond >= min_stake
+                        && v.is_consensus_ready()
+                        && !v.jailed
+                        && !liveness_suspended;
                     if !v.active {
                         tracing::warn!(
                             validator = %tx.from,
@@ -473,7 +648,10 @@ impl Executor {
                     // registry; plain `add_validator` auto-registers.
                     state.add_validator_with_floor(tx.from, stake_amount, min_stake);
                     if let Some(v) = state.get_validator_mut(&tx.from) {
-                        v.active = v.stake >= min_stake && v.is_consensus_ready() && !v.jailed;
+                        v.active = v.stake >= min_stake
+                            && v.is_consensus_ready()
+                            && !v.jailed
+                            && !liveness_suspended;
                         if !v.active {
                             tracing::warn!(
                                 validator = %tx.from,
@@ -499,6 +677,16 @@ impl Executor {
                         format!("Delegation exceeds spendable balance: have {spendable}, need {total_cost}"),
                     ));
                 }
+                let delegation_floor =
+                    Self::validator_active_floor(state, validator, tx.chain_id);
+                if state.get_validator(validator).is_some()
+                    && Self::validator_self_bond(state, validator) < delegation_floor
+                {
+                    return Err(BudlumError::validation(
+                        "delegation_failed",
+                        "validator self bond is below the network delegation floor",
+                    ));
+                }
                 state
                     .delegate_to_validator(&tx.from, validator, tx.amount)
                     .map_err(|error| BudlumError::validation("delegation_failed", error))?;
@@ -518,6 +706,7 @@ impl Executor {
                 state
                     .begin_delegation_unbonding(&tx.from, validator, tx.amount)
                     .map_err(|error| BudlumError::validation("delegation_unbond_failed", error))?;
+                Self::enforce_validator_exit_floor(state, validator, tx.chain_id);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "delegation unbond fee underflow")
@@ -578,9 +767,20 @@ impl Executor {
                         "Redelegation requires a positive amount, zero recipient, and empty data",
                     ));
                 }
+                let target_floor =
+                    Self::validator_active_floor(state, to_validator, tx.chain_id);
+                if state.get_validator(to_validator).is_some()
+                    && Self::validator_self_bond(state, to_validator) < target_floor
+                {
+                    return Err(BudlumError::validation(
+                        "redelegation_failed",
+                        "target validator self bond is below the network delegation floor",
+                    ));
+                }
                 state
                     .redelegate_to_validator(&tx.from, from_validator, to_validator, tx.amount)
                     .map_err(|error| BudlumError::validation("redelegation_failed", error))?;
+                Self::enforce_validator_exit_floor(state, from_validator, tx.chain_id);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "redelegation fee underflow")
@@ -622,8 +822,14 @@ impl Executor {
                     .validate(tx.from, tx.chain_id)
                     .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
 
-                let min_stake = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                    .map_or(1, |network| network.min_stake());
+                let delegated_stake = state.registry.delegated_stake(&tx.from);
+                let min_stake = if delegated_stake > 0 {
+                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
+                } else {
+                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
+                        .map_or(1, |network| network.min_stake())
+                };
+                let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
                         "validator_not_bonded",
@@ -640,12 +846,16 @@ impl Executor {
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.pq_public_key = registration.pq_public_key.clone();
-                // Same jail rule as the stake paths: registering consensus
-                // keys does not lift a liveness-fault term early.
+                let self_bond = validator.stake.saturating_sub(delegated_stake);
+                // Same jail, suspension, and self-bond rule as the stake paths:
+                // registering consensus keys cannot lift a penalty or shield a
+                // sub-floor self-bond behind delegated stake.
                 validator.active = validator.stake >= min_stake
+                    && self_bond >= min_stake
                     && validator.is_consensus_ready()
                     && validator.verify_pop_is_valid(tx.chain_id)
-                    && !validator.jailed;
+                    && !validator.jailed
+                    && !liveness_suspended;
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -773,20 +983,19 @@ impl Executor {
                     ));
                 }
 
-                for proposal in state.governance.proposals.iter_mut() {
-                    if proposal.status == crate::core::governance::ProposalStatus::Active {
-                        proposal.reduce_vote_weight(&tx.from, tx.amount);
-                    }
-                }
+                let new_stake = current_stake
+                    .checked_sub(tx.amount)
+                    .ok_or_else(|| BudlumError::validation("stake_underflow", "stake underflow"))?;
 
                 if let Some(validator) = state.get_validator_mut(&tx.from) {
-                    validator.stake = validator.stake.checked_sub(tx.amount).ok_or_else(|| {
-                        BudlumError::validation("stake_underflow", "stake underflow")
-                    })?;
-                    if validator.stake == 0 {
-                        validator.active = false;
-                    }
+                    validator.stake = new_stake;
                 }
+
+                // Enforce both aggregate and self-bond floors across Filiz and
+                // ValidatorClass::Full directory seats, clamp snapshotted vote
+                // weight on open proposals, and sync the reduced bond into the
+                // permissionless registry.
+                Self::enforce_validator_exit_floor(state, &tx.from, tx.chain_id);
 
                 // The unbonding window is a governance parameter
                 // (`RegistryParams::unbonding_epochs`, whitelisted in
@@ -804,16 +1013,6 @@ impl Executor {
                         amount: tx.amount,
                         release_epoch: state.epoch_index.saturating_add(unbonding_epochs),
                     });
-
-                // Mirror the reduced stake into the permissionless registry.
-                // `Stake` calls this; `Unstake` did not, so the registry kept
-                // Showing the pre-unstake stake forever. `registry.is_active`
-                // Is what the liveness / invalid-vote slashing paths and the
-                // RPC member views consult, and `registry.root()` is hashed
-                // Into the state root, so the stale entry was consensus state.
-                let unstake_floor = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                    .map_or(1, |network| network.min_stake());
-                state.sync_validator_registration_with_floor(&tx.from, unstake_floor);
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -956,6 +1155,29 @@ impl Executor {
                 sender_acc.nonce = Self::checked_next_nonce(sender_acc.nonce)?;
             }
             TransactionType::ContractCall
+                if crate::execution::coordinator::is_uel_tx_payload(&tx.data) =>
+            {
+                let uel_tx = crate::execution::coordinator::UelTx::decode(&tx.data)
+                    .map_err(|e| BudlumError::validation("uel_tx_decode_failed", e))?;
+                if uel_tx.sender != tx.from {
+                    return Err(BudlumError::validation(
+                        "uel_sender_mismatch",
+                        "UEL envelope sender does not match transaction sender",
+                    ));
+                }
+                let mut coordinator = crate::execution::coordinator::ExecutionCoordinator::new();
+                let ctx = budlum_uel_abi::BlockContext {
+                    chain_id: tx.chain_id,
+                    height: state.current_block_height,
+                    timestamp_ms: state.current_block_unix_secs.saturating_mul(1_000),
+                };
+                state
+                    .execute_uel_block(&mut coordinator, ctx, tx.from, &[uel_tx])
+                    .map_err(|e| {
+                        BudlumError::validation("uel_block_execution_failed", format!("{e:?}"))
+                    })?;
+            }
+            TransactionType::ContractCall
                 if crate::execution::coordinator::stateful_contract::is_stateful_contract_payload(
                     &tx.data,
                 ) =>
@@ -967,7 +1189,9 @@ impl Executor {
                     ));
                 }
                 let policy =
-                    crate::execution::coordinator::deploy_policy::DeployPolicy::phase1_default();
+                    crate::execution::coordinator::deploy_policy::DeployPolicy::for_chain_id(
+                        tx.chain_id,
+                    );
                 crate::execution::coordinator::stateful_contract::execute_stateful_contract_tx(
                     tx, state, &policy,
                 )
@@ -983,7 +1207,10 @@ impl Executor {
                 // block height go into the context the syscalls read and the
                 // public inputs repeat, instead of the zeros a fresh VM holds.
                 let ctx = crate::execution::zkvm::TxContext::of(tx, state.current_block_height);
-                let receipt = ZkVmExecutor::execute_bytecode_vm_only(
+                // The block path runs the gated VM without the inline prover.
+                // Proofs belong to the `SubmitZkProof` settlement path; a
+                // validator must not allocate a STARK witness per contract call.
+                let receipt = ZkVmExecutor::execute_for_block(
                     &tx.data,
                     DEFAULT_CONTRACT_GAS_LIMIT,
                     ctx,
@@ -1103,70 +1330,246 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::BnsRegister => {
-                let (name, duration): (String, u64) = bincode::deserialize(&tx.data)
+            TransactionType::BnsCreateOffer => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_create_offer",
+                        "BNS create offer carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS create offer fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let req: crate::bns::CreateNameOffer = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
-                let cost = state.bns_registry.calculate_cost(&name, duration);
-                if tx.amount < cost {
+                match req.kind {
+                    crate::bns::OfferKind::Primary => {
+                        if !state.bns_registry.is_primary_seller(&tx.from) {
+                            if state.bns_registry.is_reserved_name(&req.name) {
+                                return Err(BudlumError::validation(
+                                    "bns_reserved_name",
+                                    "Reserved .bud label can only be listed by an authorized BNS primary seller",
+                                ));
+                            }
+                            return Err(BudlumError::validation(
+                                "bns_unauthorized_primary_seller",
+                                "Only authorized BNS primary sellers can open Primary offers",
+                            ));
+                        }
+                        if !state
+                            .bns_registry
+                            .is_available_for_primary(&req.name, state.epoch_index)
+                        {
+                            return Err(BudlumError::validation(
+                                "bns_offer_name_unavailable",
+                                "Name is already live or in grace and cannot be listed as Primary",
+                            ));
+                        }
+                    }
+                    crate::bns::OfferKind::Resale => {
+                        if !state.bns_registry.is_live_owned_by(
+                            &req.name,
+                            &tx.from,
+                            state.epoch_index,
+                        ) {
+                            return Err(BudlumError::validation(
+                                "bns_resale_not_live_owner",
+                                "Resale offer requires a live name owned by the seller",
+                            ));
+                        }
+                    }
+                }
+
+                state
+                    .marketplace
+                    .create_name_offer(tx.from, req, state.epoch_index)
+                    .map_err(|e| BudlumError::validation("bns_create_offer_failed", e))?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsCancelOffer => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_cancel_offer",
+                        "BNS cancel offer carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS cancel offer fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let offer_id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                state
+                    .marketplace
+                    .cancel_name_offer(offer_id, &tx.from)
+                    .map_err(|e| BudlumError::validation("bns_cancel_offer_failed", e))?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsBuyName => {
+                if tx.amount == 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_buy_name",
+                        "BNS buy name requires a positive payment and zero header recipient",
+                    ));
+                }
+                let offer_id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                let offer = state
+                    .marketplace
+                    .get_name_offer(offer_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BudlumError::validation("bns_offer_not_found", "BNS offer not found")
+                    })?;
+
+                if !offer.active || state.epoch_index >= offer.expires_at_epoch {
+                    return Err(BudlumError::validation(
+                        "bns_offer_inactive_or_expired",
+                        "BNS offer is closed or expired",
+                    ));
+                }
+
+                if tx.amount != offer.price_atoms {
                     return Err(BudlumError::validation(
                         "bns_insufficient_payment",
                         format!(
                             "Required: {cost}, provided: {amount}",
-                            cost = cost,
+                            cost = offer.price_atoms,
                             amount = tx.amount
                         ),
                     ));
                 }
 
-                // Vesting gate: the registration cost
-                // is a spend; the locked team-vesting portion cannot pay it.
-                // Read before the registry mutation and the mutable borrow.
-                let bns_total = tx
+                let total_need = tx
                     .fee
-                    .checked_add(cost)
+                    .checked_add(offer.price_atoms)
                     .ok_or_else(|| BudlumError::validation("bns_cost_overflow", "cost overflow"))?;
-                let bns_spendable = state.spendable_balance(&tx.from);
-                if bns_spendable < bns_total {
+                let spendable = state.spendable_balance(&tx.from);
+                if spendable < total_need {
                     return Err(BudlumError::validation(
                         "bns_vesting_locked",
                         format!(
-                            "BNS registration exceeds spendable balance: need {bns_total}, spendable {bns_spendable}"
+                            "BNS purchase exceeds spendable balance: need {total_need}, spendable {spendable}"
                         ),
                     ));
                 }
 
-                state
-                    .bns_registry
-                    .register(name, tx.from, state.epoch_index, duration)
-                    .map_err(|e| {
-                        BudlumError::validation("bns_registration_failed", e.to_string())
-                    })?;
+                if tx.from != offer.seller {
+                    state
+                        .get_balance(&offer.seller)
+                        .checked_add(offer.price_atoms)
+                        .ok_or_else(|| {
+                            BudlumError::validation(
+                                "balance_overflow",
+                                "Seller balance overflow on BNS purchase",
+                            )
+                        })?;
+                }
 
-                let sender = state.get_or_create(&tx.from);
-                // SECURITY H1 FIX: Only subtract exact cost
-                sender.balance = sender
+                // Settle name ownership atomically before touching offer state or balances:
+                // if the name was sold or expired in the meantime, fail closed here.
+                match offer.kind {
+                    crate::bns::OfferKind::Primary => {
+                        if !state
+                            .bns_registry
+                            .is_available_for_primary(&offer.name, state.epoch_index)
+                        {
+                            return Err(BudlumError::validation(
+                                "bns_name_unavailable",
+                                "Primary offer target name was already registered or is in grace",
+                            ));
+                        }
+                        state
+                            .bns_registry
+                            .register_primary_sale(
+                                &offer.seller,
+                                offer.name.clone(),
+                                tx.from,
+                                state.epoch_index,
+                                offer.duration,
+                            )
+                            .map_err(|e| {
+                                BudlumError::validation("bns_registration_failed", e.to_string())
+                            })?;
+                    }
+                    crate::bns::OfferKind::Resale => {
+                        if !state.bns_registry.is_live_owned_by(
+                            &offer.name,
+                            &offer.seller,
+                            state.epoch_index,
+                        ) {
+                            return Err(BudlumError::validation(
+                                "bns_resale_stale",
+                                "Resale offer target name was already transferred or has expired",
+                            ));
+                        }
+                        state
+                            .bns_registry
+                            .transfer(&offer.name, &offer.seller, tx.from, state.epoch_index)
+                            .map_err(|e| {
+                                BudlumError::validation("bns_transfer_failed", e.to_string())
+                            })?;
+                    }
+                }
+
+                state
+                    .marketplace
+                    .close_name_offer(offer_id)
+                    .map_err(|e| BudlumError::validation("bns_close_offer_failed", e))?;
+                state
+                    .marketplace
+                    .invalidate_resale_offers_for_name(&offer.name);
+
+                // Pay the seller from buyer's spendable balance (not burned).
+                let buyer = state.get_or_create(&tx.from);
+                buyer.balance = buyer
                     .balance
                     .checked_sub(tx.fee)
+                    .and_then(|b| b.checked_sub(offer.price_atoms))
                     .ok_or_else(|| {
                         BudlumError::validation(
                             "balance_underflow",
-                            "balance underflow on fee deduction",
-                        )
-                    })?
-                    .checked_sub(cost)
-                    .ok_or_else(|| {
-                        BudlumError::validation(
-                            "balance_underflow",
-                            "balance underflow on cost deduction",
+                            "balance underflow on BNS purchase",
                         )
                     })?;
-                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
-                // The registration cost is paid to no one.
-                state.record_destroyed(u128::from(cost));
+                buyer.nonce = Self::checked_next_nonce(buyer.nonce)?;
+
+                let seller = state.get_or_create(&offer.seller);
+                seller.balance = seller.balance.checked_add(offer.price_atoms).ok_or_else(|| {
+                    BudlumError::validation(
+                        "balance_overflow",
+                        "Seller balance overflow on BNS purchase",
+                    )
+                })?;
             }
             TransactionType::BnsRenew => {
-                let (name, duration): (String, u64) = bincode::deserialize(&tx.data)
+                let (name, duration): (String, u64) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
                 let cost = state.bns_registry.calculate_cost(&name, duration);
@@ -1220,7 +1623,7 @@ impl Executor {
                 state.record_destroyed(u128::from(cost));
             }
             TransactionType::BnsTransfer => {
-                let (name, new_owner): (String, Address) = bincode::deserialize(&tx.data)
+                let (name, new_owner): (String, Address) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
                 if tx.amount != 0 || tx.to != Address::zero() {
                     return Err(BudlumError::validation(
@@ -1243,6 +1646,7 @@ impl Executor {
                     .bns_registry
                     .transfer(&name, &tx.from, new_owner, state.epoch_index)
                     .map_err(|e| BudlumError::validation("bns_transfer_failed", e.to_string()))?;
+                state.marketplace.invalidate_resale_offers_for_name(&name);
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -1250,16 +1654,32 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::BnsSetContent => {
-                let (name, cid): (String, crate::storage::content_id::ContentId) =
-                    bincode::deserialize(&tx.data)
+            TransactionType::BnsSetAddress => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_address",
+                        "BNS set address carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set address fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (name, target, domain_id): (String, Option<Address>, Option<u32>) =
+                    crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
                 state
                     .bns_registry
-                    .set_content(&name, &tx.from, cid, state.epoch_index)
+                    .set_address(&name, &tx.from, target, domain_id, state.epoch_index)
                     .map_err(|e| {
-                        BudlumError::validation("bns_set_content_failed", e.to_string())
+                        BudlumError::validation("bns_set_address_failed", e.to_string())
                     })?;
 
                 let sender = state.get_or_create(&tx.from);
@@ -1268,9 +1688,135 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
+            TransactionType::BnsSetPrimary => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_primary",
+                        "BNS set primary name carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set primary name fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let primary: Option<String> = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                state
+                    .bns_registry
+                    .set_primary_name(&tx.from, primary, state.epoch_index)
+                    .map_err(|e| {
+                        BudlumError::validation("bns_set_primary_failed", e.to_string())
+                    })?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsSetRecords => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_records",
+                        "BNS set records carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set records fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (name, updates): (
+                    String,
+                    std::collections::BTreeMap<String, Option<String>>,
+                ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                state
+                    .bns_registry
+                    .set_records(&name, &tx.from, &updates, state.epoch_index)
+                    .map_err(|e| {
+                        BudlumError::validation("bns_set_records_failed", e.to_string())
+                    })?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsSetContent => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_content",
+                        "BNS set content carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set content fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (name, cref): (
+                    String,
+                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                // The record may only point at a B.U.D. 3.0 object the chain
+                // holds, under the content id the object carries. Clearing
+                // names nothing, so there is nothing to look up.
+                crate::bns::Bud3BnsResolver::set_bud3_content(
+                    &mut state.bns_registry,
+                    &state.bud3_registry,
+                    (&name, &tx.from),
+                    cref,
+                    state.epoch_index,
+                )
+                .map_err(|e| Self::bns_content_refusal(e, "bns_set_content_failed"))?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
             TransactionType::BnsRegisterSubdomain => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_subdomain",
+                        "BNS register subdomain carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS register subdomain fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
                 let (parent, label, sub_owner): (String, String, Address) =
-                    bincode::deserialize(&tx.data)
+                    crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
                 state
@@ -1284,9 +1830,115 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::BnsSetStorage => {
-                let (name, root, dom_id): (String, [u8; 32], u32) = bincode::deserialize(&tx.data)
+            TransactionType::BnsRemoveSubdomain => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_remove_subdomain",
+                        "BNS remove subdomain carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS remove subdomain fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (parent, label): (String, String) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                state
+                    .bns_registry
+                    .remove_subdomain(&parent, &label, &tx.from, state.epoch_index)
+                    .map_err(|e| {
+                        BudlumError::validation("bns_remove_subdomain_failed", e.to_string())
+                    })?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsSetSubdomainContent => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_subdomain_content",
+                        "BNS set subdomain content carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set subdomain content fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (parent, label, content): (
+                    String,
+                    String,
+                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                // Same rule as `BnsSetContent`: a record points only at a
+                // B.U.D. 3.0 object the chain holds.
+                state
+                    .bns_registry
+                    .set_subdomain_content(
+                        &parent,
+                        &label,
+                        &tx.from,
+                        &state.bud3_registry,
+                        content,
+                        state.epoch_index,
+                    )
+                    .map_err(|e| {
+                        Self::bns_content_refusal(e, "bns_set_subdomain_content_failed")
+                    })?;
+
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
+            TransactionType::BnsSetStorage => {
+                if tx.amount != 0 || tx.to != Address::zero() {
+                    return Err(BudlumError::validation(
+                        "bns_invalid_set_storage",
+                        "BNS set storage carries no header amount or recipient",
+                    ));
+                }
+                if state.spendable_balance(&tx.from) < tx.fee {
+                    return Err(BudlumError::validation(
+                        "bns_vesting_locked",
+                        format!(
+                            "BNS set storage fee exceeds spendable balance: need {}, spendable {}",
+                            tx.fee,
+                            state.spendable_balance(&tx.from)
+                        ),
+                    ));
+                }
+                let (name, root, dom_id): (String, [u8; 32], u32) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+
+                // A name may point only at a root this chain holds for the
+                // named domain: the one its last finalized commitment
+                // anchored. A root nobody finalized proves nothing to a
+                // reader, so it is refused here and not stored.
+                if state.external_roots.get(&dom_id) != Some(&root) {
+                    return Err(BudlumError::validation(
+                        "bns_storage_unknown",
+                        format!("domain {dom_id} has no finalized root equal to the one named"),
+                    ));
+                }
 
                 state
                     .bns_registry
@@ -1303,7 +1955,7 @@ impl Executor {
             }
             TransactionType::NftMint => {
                 let (cid, author): (crate::storage::content_id::ContentId, Option<String>) =
-                    bincode::deserialize(&tx.data)
+                    crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
                 // A duplicate id means the registry's counter disagrees with
@@ -1323,7 +1975,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::NftTransfer => {
-                let (id, to): (u64, Address) = bincode::deserialize(&tx.data)
+                let (id, to): (u64, Address) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
                 // Folder-lock rule: a membership is the token owner's claim
@@ -1348,10 +2000,27 @@ impl Executor {
                     ));
                 }
 
+                let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(id);
+                let has_bud3_ref = state
+                    .bud3_registry
+                    .can_transfer_nft_reference(&bud3_nft_id, &tx.from.0, &to.0)
+                    .map_err(|e| {
+                        BudlumError::validation("bud3_nft_transfer_refused", format!("{e:?}"))
+                    })?;
+
                 state
                     .nft_registry
                     .transfer(id, &tx.from, to)
                     .map_err(|e| BudlumError::validation("nft_transfer_failed", e.to_string()))?;
+
+                if has_bud3_ref {
+                    state
+                        .bud3_registry
+                        .transfer_nft_reference(&bud3_nft_id, &tx.from.0, &to.0)
+                        .map_err(|e| {
+                            BudlumError::validation("bud3_nft_transfer_failed", format!("{e:?}"))
+                        })?;
+                }
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -1360,7 +2029,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::NftBurn => {
-                let id: u64 = bincode::deserialize(&tx.data)
+                let id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
                 // The same lock burns enforce as transfers, for the same
@@ -1385,6 +2054,14 @@ impl Executor {
                     ));
                 }
 
+                let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(id);
+                let has_bud3_ref = state
+                    .bud3_registry
+                    .can_release_verified_nft_reference(&bud3_nft_id, &tx.from.0)
+                    .map_err(|e| {
+                        BudlumError::validation("bud3_nft_burn_refused", format!("{e:?}"))
+                    })?;
+
                 let cid = state
                     .nft_registry
                     .burn(id, &tx.from)
@@ -1395,6 +2072,15 @@ impl Executor {
                     state.vault.close_folder(id).map_err(|e| {
                         BudlumError::validation("vault_close_failed", e.to_string())
                     })?;
+                }
+
+                if has_bud3_ref {
+                    state
+                        .bud3_registry
+                        .release_verified_nft_reference(&bud3_nft_id, &tx.from.0, state.epoch_index)
+                        .map_err(|e| {
+                            BudlumError::validation("bud3_nft_burn_failed", format!("{e:?}"))
+                        })?;
                 }
 
                 // Constitution section 1: when an NFT is burned the data is physically deleted from B.U.D. storage.
@@ -1645,6 +2331,17 @@ impl Executor {
                 // Root to be present in the consensus-owned, finalized
                 // External-root registry. A relayer cannot create that
                 // Anchor by submitting this transaction.
+                if let crate::core::transaction::ExternalChain::Custom(custom_id) = res.chain {
+                    if custom_id == 0
+                        || crate::core::transaction::ExternalChain::from_domain_id(custom_id)
+                            .is_some()
+                    {
+                        return Err(BudlumError::validation(
+                            "relayer_reserved_custom_chain",
+                            "custom external chain id collides with a reserved canonical chain slot",
+                        ));
+                    }
+                }
                 let domain_id = res.chain.domain_id();
                 match state.external_roots.get(&domain_id) {
                     Some(finalized_root) if finalized_root == &res.external_state_root => {}
@@ -1870,10 +2567,90 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::AiOfferData { cid, price } => {
-                state
+                let current_block = state.current_block_height;
+                let policy = crate::tokenomics::pool_deposit::policy_of(
+                    crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+                );
+                let crate::tokenomics::pool_deposit::PoolDepositClass::OwnerRefundable {
+                    ttl_blocks,
+                } = policy.class
+                else {
+                    return Err(BudlumError::validation(
+                        "offer_pool_deposit",
+                        "a content listing is not shielded-class; refusing the wrong ledger",
+                    ));
+                };
+                // The TTL sweep: before a new listing may occupy a slot, up
+                // to 16 rows whose occupancy ended give their deposits back.
+                // A row comes back when its offer is gone or closed (the
+                // registry prunes closed offers lazily, so the refund rides
+                // the next listing), or when a live row outlived the table's
+                // TTL - and that eviction asks `ttl_sweep_permitted` first,
+                // so the day this registry's root stops being a flat row
+                // walk, the sweep stops with it. A pre-field row carries
+                // `created_at_block == 0`: its age is unknown, and a wrong
+                // eviction is not fail-closed, so it is never TTL-swept.
+                let offer_row_prefix = "content-offer:";
+                let mut reclaim: Vec<(String, Option<u64>)> = Vec::new();
+                for (key, _) in state.pool_deposit_rows.range(offer_row_prefix.to_string()..) {
+                    if !key.starts_with(offer_row_prefix) || reclaim.len() == 16 {
+                        break;
+                    }
+                    let Ok(id) = key[offer_row_prefix.len()..].parse::<u64>() else {
+                        continue;
+                    };
+                    match state.marketplace.get_offer(id) {
+                        None => reclaim.push((key.clone(), None)),
+                        Some(offer) if !offer.active => reclaim.push((key.clone(), Some(id))),
+                        Some(offer)
+                            if offer.created_at_block != 0
+                                && current_block.saturating_sub(offer.created_at_block)
+                                    > ttl_blocks
+                                && crate::tokenomics::pool_deposit::ttl_sweep_permitted(
+                                    policy.class,
+                                    crate::tokenomics::pool_deposit::RegistryRootShape::FlatRowSet,
+                                    crate::tokenomics::pool_deposit::RowLiveness::Live,
+                                ) =>
+                        {
+                            reclaim.push((key.clone(), Some(id)));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for (key, evicted_offer) in reclaim {
+                    if let Some(id) = evicted_offer {
+                        state.marketplace.offers.remove(&id);
+                    }
+                    state
+                        .release_pool_deposit_row(&key)
+                        .map_err(|e| BudlumError::validation("offer_pool_deposit", e))?;
+                }
+                let full_cost = policy.deposit.checked_add(tx.fee).ok_or_else(|| {
+                    BudlumError::validation(
+                        "offer_pool_deposit",
+                        "deposit + fee arithmetic overflow",
+                    )
+                })?;
+                if state.spendable_balance(&tx.from) < full_cost {
+                    return Err(BudlumError::validation(
+                        "offer_pool_deposit",
+                        "spendable balance cannot cover the listing deposit and the fee",
+                    ));
+                }
+                let id = state
                     .marketplace
-                    .create_offer(tx.from, *cid, *price)
+                    .create_offer(tx.from, *cid, *price, current_block)
                     .map_err(|e| BudlumError::validation("offer_invalid", e))?;
+                if let Err(e) = state.lock_pool_deposit_row(
+                    &format!("{offer_row_prefix}{id}"),
+                    &tx.from,
+                    policy.deposit,
+                ) {
+                    // Same-breath unwind: a listing that could not lock its
+                    // deposit must not stay live rent-free.
+                    state.marketplace.offers.remove(&id);
+                    return Err(BudlumError::validation("offer_pool_deposit", e));
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -2357,7 +3134,7 @@ impl Executor {
                 // again (`register_manifest` refuses content bound to another
                 // owner) and the gateway refused to serve it, so the seizure
                 // was permanent and permissionless.
-                match state.storage_registry.owner_of(&asset.manifest_id) {
+                match state.storage_registry.proven_owner_of(&asset.manifest_id) {
                     Some(recorded_owner) if recorded_owner == tx.from => {}
                     Some(_) => {
                         return Err(BudlumError::validation(
@@ -2366,9 +3143,19 @@ impl Executor {
                         ));
                     }
                     None => {
+                        if state
+                            .storage_registry
+                            .owner_of(&asset.manifest_id)
+                            .is_some_and(|recorded_owner| recorded_owner != tx.from)
+                        {
+                            return Err(BudlumError::validation(
+                                "pollen_asset_manifest_not_owned",
+                                "DataAsset content is owned by another account",
+                            ));
+                        }
                         return Err(BudlumError::validation(
                             "pollen_asset_manifest_unregistered",
-                            "DataAsset content id has no unambiguous registered owner; register the manifest first",
+                            "DataAsset content id has no unambiguous custody-proven owner; register the manifest and custody deal first",
                         ));
                     }
                 }
@@ -2652,10 +3439,53 @@ impl Executor {
                         "commitment is not a packed field element",
                     ));
                 }
+                // Occupying a slot in the shared note pool locks the
+                // single-table deposit (decision: shared-pool occupancy is
+                // priced as locked capital, never burned). The whole cost is
+                // refused up front so no partial mutation can strand money.
+                let policy: crate::tokenomics::pool_deposit::PoolDepositPolicy =
+                    crate::tokenomics::pool_deposit::policy_of(
+                        crate::tokenomics::pool_deposit::SharedPool::PrivacyNote,
+                    );
+                // The aggregate ledger is only for claims that ride
+                // rollovers; any other class must take the row ledger, so
+                // the class gates the path fail-closed.
+                let crate::tokenomics::pool_deposit::PoolDepositClass::ShieldedBalance =
+                    policy.class
+                else {
+                    return Err(BudlumError::validation(
+                        "privacy_note_deposit",
+                        "the note pool's table row is not shielded-class; refusing the wrong ledger",
+                    ));
+                };
+                let deposit = policy.deposit;
+                let full_cost = deposit.checked_add(tx.fee).ok_or_else(|| {
+                    BudlumError::validation(
+                        "privacy_note_deposit",
+                        "deposit + fee arithmetic overflow",
+                    )
+                })?;
+                if state.spendable_balance(&tx.from) < full_cost {
+                    return Err(BudlumError::validation(
+                        "privacy_note_deposit",
+                        "spendable balance cannot cover the pool deposit and the fee",
+                    ));
+                }
                 state
+                    .lock_pool_deposit(&tx.from, deposit)
+                    .map_err(|e| BudlumError::validation("privacy_note_deposit", e))?;
+                // A registry refusal releases the deposit in the same
+                // breath: a refused row must not strand the depositor's
+                // money in escrow.
+                if let Err(e) = state
                     .note_registry
-                    .insert_note(*commitment)
-                    .map_err(|e| BudlumError::validation("privacy_note_insert", e))?;
+                    .insert_note_for_owner(*commitment, tx.from)
+                {
+                    state.release_pool_deposit(&tx.from, deposit).map_err(|r| {
+                        BudlumError::validation("privacy_note_deposit_release", r)
+                    })?;
+                    return Err(BudlumError::validation("privacy_note_insert", e));
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -2666,11 +3496,16 @@ impl Executor {
                 if !privacy_transfers_enabled(tx.chain_id) {
                     return Err(privacy_closed_refusal(
                         tx.chain_id,
-                        "private transfers are disabled on mainnet until ownership, value-conservation, and membership proofs are wired",
+                        "private transfers require explicit mainnet activation sign-off",
                     ));
                 }
                 sub.validate_shape()
                     .map_err(|e| BudlumError::validation("private_transfer_shape", e))?;
+                // The digest is the only thing the authorization signature is
+                // asked to cover, so it has to be checked first: a signature
+                // that verifies over an inconsistent digest would authorize a
+                // transfer whose nullifiers and outputs are not the ones the
+                // sender saw.
                 if !sub.verify_digest_matches() {
                     return Err(BudlumError::validation(
                         "private_transfer_digest",
@@ -2752,15 +3587,49 @@ impl Executor {
                         "authorization_sig invalid for tx.from",
                     ));
                 }
-                state
+                // The bundle is checked last of the three doors, and before any
+                // note moves. Shape, digest and authorization are cheap and
+                // account-bound: a malformed or unsigned transfer is refused
+                // without ever reaching a STARK verifier. The bundle is the
+                // expensive, decisive gate, and it is what makes this a
+                // *transfer* rather than a spend tag the spender invented.
+                //
+                // It carries the ownership proof (this spender owns each note),
+                // the value conservation proof (outputs sum to inputs) and the
+                // nullifier freshness proof (each nullifier really derives from
+                // its note). Without it `apply_transfer_for_owner` can only
+                // check one thing: that `output_commitments.len()` equals
+                // `spent_commitments.len()`. That is a count, not an amount -
+                // three 1-atom notes can become three 1,000,000-atom notes and
+                // the registry has no way to see it. `verify_confidential_bundle`
+                // was written for exactly this check; its only caller used to be
+                // `process_confidential_transfer_bundle`, which nothing called.
+                let proof_bundle = sub.proof_bundle.as_ref().ok_or_else(no_proof_bundle_refusal)?;
+                sub.verify_confidential_bundle(proof_bundle, tx.chain_id)
+                    .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))?;
+                let displaced = state
                     .note_registry
-                    .apply_transfer_with_proofs(
+                    .apply_transfer_for_owner(
+                        &tx.from,
                         &sub.spent_commitments,
                         &sub.nullifiers,
                         &sub.output_commitments,
                         &sub.nullifier_proofs,
                     )
                     .map_err(|e| BudlumError::validation("private_transfer_apply", e))?;
+                // The 1-for-1 rollover re-records every output under the
+                // spender, so each displaced depositor's occupancy claim
+                // rides along instead of being refunded - a refund here
+                // would leave the fresh output rows holding slots with
+                // nothing locked behind them. A row recorded before the
+                // deposit era carries no claim and moves nothing.
+                let note_deposit = crate::tokenomics::pool_deposit::policy_of(
+                    crate::tokenomics::pool_deposit::SharedPool::PrivacyNote,
+                )
+                .deposit;
+                for displaced_owner in &displaced {
+                    state.move_pool_deposit_claim(displaced_owner, &tx.from, note_deposit);
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -2879,6 +3748,42 @@ impl Executor {
                             "public inputs and proof disagree on gas_used",
                         ));
                     }
+                    // Bind non-zero initial-memory & Poseidon output-log commitments
+                    // plus attaching transaction identity (`sender`, `nonce`,
+                    // `block_height`) so a STARK proof cannot be replayed across
+                    // transactions or requests.
+                    if claimed_inputs.initial_state_root == [0u8; 32] {
+                        return Err(BudlumError::validation(
+                            "ai_exec_empty_initial_state",
+                            "public inputs initial_state_root must commit to seeded model memory",
+                        ));
+                    }
+                    if claimed_inputs.event_digest == [0u8; 32] {
+                        return Err(BudlumError::validation(
+                            "ai_exec_empty_event_digest",
+                            "public inputs event_digest must commit to logged guest outputs",
+                        ));
+                    }
+                    let expected_sender =
+                        crate::execution::zkvm::address_to_four_words(&tx.from)[0];
+                    if claimed_inputs.sender != expected_sender {
+                        return Err(BudlumError::validation(
+                            "ai_exec_sender_mismatch",
+                            "public inputs sender is not bound to attaching tx.from",
+                        ));
+                    }
+                    if claimed_inputs.nonce != tx.nonce {
+                        return Err(BudlumError::validation(
+                            "ai_exec_nonce_mismatch",
+                            "public inputs nonce is not bound to attaching tx.nonce",
+                        ));
+                    }
+                    if claimed_inputs.block_height < req.submitted_at_block {
+                        return Err(BudlumError::validation(
+                            "ai_exec_block_height_mismatch",
+                            "public inputs block_height precedes the inference request",
+                        ));
+                    }
                     let expected_inputs = claimed_inputs.to_execution_inputs();
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
@@ -2899,12 +3804,17 @@ impl Executor {
                         model.as_ref(),
                         Some((program, inputs)),
                     ),
-                    None => crate::ai::execution::verify_execution_proof_structural_with_model(
-                        proof,
-                        &req,
-                        &res,
-                        model.as_ref(),
-                    ),
+                    None => match model.as_ref() {
+                        Some(spec) => crate::ai::execution::verify_execution_proof_structural_with_model(
+                            proof,
+                            &req,
+                            &res,
+                            Some(spec),
+                        ),
+                        None => crate::ai::execution::verify_execution_proof_structural(
+                            proof, &req, &res,
+                        ),
+                    },
                 };
                 if !report.is_structurally_valid() {
                     return Err(BudlumError::validation(
@@ -3106,18 +4016,83 @@ impl Executor {
                 // tested at full depth for the sender-binding rules, the
                 // recovery quorum arithmetic, and every registry gate.
                 // Two things the door itself owes, and nothing more:
-                // identity writes commit state, they never move value -
+                // identity writes commit state, they never carry an amount -
                 if tx.amount != 0 {
                     return Err(BudlumError::validation(
                         "identity_amount_must_be_zero",
                         "an identity transaction commits state; an unspent amount would be silently burned",
                     ));
                 }
+                // Occupying a registry row locks the single-table deposit
+                // behind that exact row; a successful revoke closes its row
+                // and refunds whoever locked it, exactly once. A row with
+                // no record (pre-deposit era) refunds nothing. The row
+                // ledger is only for owner-refundable classes: the class
+                // gates the path, so a table edit that flipped a row to
+                // shielded would refuse here instead of stranding money.
+                let owner_refundable_deposit = |pool: crate::tokenomics::pool_deposit::SharedPool|
+                 -> Result<u64, BudlumError> {
+                    let policy: crate::tokenomics::pool_deposit::PoolDepositPolicy =
+                        crate::tokenomics::pool_deposit::policy_of(pool);
+                    match policy.class {
+                        crate::tokenomics::pool_deposit::PoolDepositClass::OwnerRefundable {
+                            ..
+                        } => Ok(policy.deposit),
+                        crate::tokenomics::pool_deposit::PoolDepositClass::ShieldedBalance => {
+                            Err(BudlumError::validation(
+                                "identity_pool_deposit",
+                                "an identity row is not shielded-class; refusing the wrong ledger",
+                            ))
+                        }
+                    }
+                };
+                let deposit_plan: Option<(String, u64)> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Register { record } => Some((
+                        format!("identity-record:{}", hex::encode(record.subject.as_bytes())),
+                        owner_refundable_deposit(
+                            crate::tokenomics::pool_deposit::SharedPool::IdentityRecord,
+                        )?,
+                    )),
+                    crate::registry::identity::IdentityTx::Issue { credential, .. } => Some((
+                        format!(
+                            "identity-credential:{}",
+                            hex::encode(crate::registry::identity::credential_id(credential))
+                        ),
+                        owner_refundable_deposit(
+                            crate::tokenomics::pool_deposit::SharedPool::IssuedCredential,
+                        )?,
+                    )),
+                    _ => None,
+                };
+                let refund_key: Option<String> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Revoke { credential } => Some(format!(
+                        "identity-credential:{}",
+                        hex::encode(crate::registry::identity::credential_id(credential))
+                    )),
+                    _ => None,
+                };
+                if let Some((key, amount)) = &deposit_plan {
+                    let full_cost = amount.checked_add(tx.fee).ok_or_else(|| {
+                        BudlumError::validation(
+                            "identity_pool_deposit",
+                            "deposit + fee arithmetic overflow",
+                        )
+                    })?;
+                    if state.spendable_balance(&tx.from) < full_cost {
+                        return Err(BudlumError::validation(
+                            "identity_pool_deposit",
+                            "spendable balance cannot cover the row deposit and the fee",
+                        ));
+                    }
+                    state
+                        .lock_pool_deposit_row(key, &tx.from, *amount)
+                        .map_err(|e| BudlumError::validation("identity_pool_deposit", e))?;
+                }
                 // - and the domain is read from state, where the node's own
                 // engine put it, never from the transaction: a caller
                 // declaring "this is PoA" would be manufacturing write
                 // authority for the master registry.
-                crate::registry::identity::execute_identity_tx_in(
+                if let Err(e) = crate::registry::identity::execute_identity_tx_in(
                     &state.scheme_registry,
                     &mut state.identity,
                     &tx.from,
@@ -3125,8 +4100,25 @@ impl Executor {
                     &state.execution_domain,
                     state.epoch_index,
                     tx.chain_id,
-                )
-                .map_err(|e| BudlumError::validation("identity_tx_failed", e.to_string()))?;
+                ) {
+                    // A registry refusal releases the freshly locked
+                    // deposit in the same breath: a refused row must not
+                    // strand the depositor's money.
+                    if let Some((key, _)) = &deposit_plan {
+                        state.release_pool_deposit_row(key).map_err(|r| {
+                            BudlumError::validation("identity_pool_deposit_release", r)
+                        })?;
+                    }
+                    return Err(BudlumError::validation(
+                        "identity_tx_failed",
+                        e.to_string(),
+                    ));
+                }
+                if let Some(key) = &refund_key {
+                    state
+                        .release_pool_deposit_row(key)
+                        .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3206,7 +4198,7 @@ impl Executor {
                         let floor = network.map_or(1, |n| n.class_floor(registration.class));
                         state
                             .validator_directory
-                            .register(registration, tx.amount, floor, epoch)
+                            .register_verified(registration, tx.amount, floor, epoch, tx.chain_id)
                             .map_err(refuse)?;
                         if let Some(seat) = &registration.seat {
                             if let Err(message) = state.install_full_validator(
@@ -3268,10 +4260,56 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
+            TransactionType::VerifyStark(stmt) => {
+                // Phase 5 split-STARK verification carries zero transfer amount;
+                // `Claim::Poly` provenance and Stage 2 (`verify_algebra`) are
+                // enforced against `AirRegistry` during block aggregation checks,
+                // while network eligibility and canonical field/aux bounds are
+                // enforced directly here as defense in depth.
+                if matches!(
+                    crate::core::chain_config::Network::from_chain_id(tx.chain_id),
+                    Some(
+                        crate::core::chain_config::Network::Mainnet
+                            | crate::core::chain_config::Network::Testnet
+                    )
+                ) {
+                    return Err(BudlumError::validation(
+                        "verify_stark_network_disabled",
+                        "VerifyStark is disabled on Mainnet and Testnet while aggregation mode On is closed",
+                    ));
+                }
+                if tx.amount != 0 {
+                    return Err(BudlumError::validation(
+                        "verify_stark_amount_nonzero",
+                        "a VerifyStark transaction carries no amount",
+                    ));
+                }
+                if tx.claim_refs.is_empty() {
+                    return Err(BudlumError::validation(
+                        "verify_stark_missing_claim_refs",
+                        "a VerifyStark transaction must reference its Claim::Poly digest",
+                    ));
+                }
+                crate::aggregation::air_registry::validate_verify_stark_envelope(stmt).map_err(
+                    |err| BudlumError::validation("verify_stark_invalid_envelope", err.to_string()),
+                )?;
+                if state.spendable_balance(&tx.from) < total_cost {
+                    return Err(BudlumError::validation(
+                        "insufficient_balance",
+                        format!("the fee exceeds the spendable balance: need {total_cost}"),
+                    ));
+                }
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(total_cost).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
             TransactionType::StorageV3(storage_tx) => {
-                // The storage door moves no value: the signed amount is zero
-                // and only the fee is charged. The registry refuses before it
-                // writes, so a refusal leaves the state as it was.
+                // StorageTx v3 carries zero explicit transfer amount; RegisterObject
+                // (when not deduplicated) and RenewObject additionally collect the
+                // deterministic B.U.D. 3.0 storage fee (95% Custody Endowment,
+                // 5% upload gateway / reward pool).
                 if tx.amount != 0 {
                     return Err(BudlumError::validation(
                         "storage_v3_amount_nonzero",
@@ -3284,19 +4322,410 @@ impl Executor {
                         format!("the fee exceeds the spendable balance: need {total_cost}"),
                     ));
                 }
+
+                use crate::storage::bud3::content_id::ContentIdKind;
+                use crate::storage::bud3::fees::{
+                    custody_endowment_account, renewal_fee_epochs, split_storage_fee,
+                    storage_fee_for_epochs, FeeParams, FeeRecord,
+                };
+                use crate::storage::bud3::registry::{Registered, ShareStatus};
+                use crate::storage::bud3::tx::{Applied, StorageTxV3};
+                use crate::tokenomics::reward_pool::reward_pool_account;
+
+                let pre_storage_fee = match storage_tx.as_ref() {
+                    StorageTxV3::RegisterObject {
+                        record,
+                        shares,
+                        lifetime_epochs,
+                    } => {
+                        let codec_ok = crate::storage::bud3::bof1::codec_is_registered(record.codec)
+                            && bud_codec::is_open(record.codec)
+                            && crate::storage::bud3::bof1::codec_is_open_on_testnet(record.codec);
+                        let sender_bytes = *tx.from.as_bytes();
+                        let share_confirmed = |e: &crate::storage::bud3::registry::ObjectEntry| {
+                            e.record.content_id.kind == ContentIdKind::Public
+                                && e.custody_confirmed
+                                && e.record.content_id == record.content_id
+                                && !e.shares.is_empty()
+                                && e.shares
+                                    .iter()
+                                    .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
+                        };
+                        let will_dedup = state
+                            .bud3_registry
+                            .object(&record.commitment)
+                            .is_some_and(|e| {
+                                share_confirmed(e)
+                                    || (e.owner == sender_bytes
+                                        && e.record.content_id.kind != ContentIdKind::Public)
+                                    || (e.owner != sender_bytes && {
+                                        let scoped = crate::storage::bud3::registry::Bud3Registry::claimant_scoped_key(
+                                            &record.commitment,
+                                            &sender_bytes,
+                                        );
+                                        !state.bud3_registry.is_tombstoned(&scoped)
+                                            && state.bud3_registry.replacement(&scoped).is_none()
+                                            && state.bud3_registry.object(&scoped).is_some_and(|own| {
+                                                share_confirmed(own)
+                                                    || own.record.content_id.kind
+                                                        != ContentIdKind::Public
+                                            })
+                                    })
+                            })
+                            || (record.content_id.kind == ContentIdKind::Public
+                                && state
+                                    .bud3_registry
+                                    .public_object(&record.content_id.digest)
+                                    .and_then(|k| state.bud3_registry.object(&k))
+                                    .is_some_and(share_confirmed));
+                        if !codec_ok || will_dedup || *lifetime_epochs == 0 {
+                            0
+                        } else {
+                            let fee_rec = FeeRecord::from_placed_shares(record, shares);
+                            storage_fee_for_epochs(
+                                fee_rec.user_physical_bytes,
+                                *lifetime_epochs,
+                                &FeeParams::TESTNET_DEFAULT,
+                            )
+                            .unwrap_or(0)
+                        }
+                    }
+                    StorageTxV3::ReplaceObject {
+                        old_object,
+                        new_record,
+                        new_shares,
+                        ..
+                    } => {
+                        // Match `Bud3Registry::replace_object`: replacement mints a fresh
+                        // `ObjectEndowment` covering `remaining_epochs`, so collect the
+                        // exact storage fee from the sender up front.
+                        let codec_ok =
+                            crate::storage::bud3::bof1::codec_is_registered(new_record.codec)
+                                && bud_codec::is_open(new_record.codec)
+                                && crate::storage::bud3::bof1::codec_is_open_on_testnet(
+                                    new_record.codec,
+                                );
+                        if !codec_ok {
+                            0
+                        } else if let Some(old_entry) = state.bud3_registry.object(old_object) {
+                            let epoch = state.epoch_index;
+                            let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
+                            let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
+                            let fee_rec = FeeRecord::from_placed_shares(new_record, new_shares);
+                            storage_fee_for_epochs(
+                                fee_rec.user_physical_bytes,
+                                remaining_epochs,
+                                &FeeParams::TESTNET_DEFAULT,
+                            )
+                            .unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    }
+                    StorageTxV3::RenewObject {
+                        object,
+                        extra_epochs,
+                    } => {
+                        if *extra_epochs == 0 {
+                            0
+                        } else if let Some((_, obj)) =
+                            state.bud3_registry.resolve_renewal_target(object)
+                        {
+                            if obj.endowment.fee_record.user_physical_bytes > 0 {
+                                renewal_fee_epochs(
+                                    obj.endowment.fee_record.user_physical_bytes,
+                                    *extra_epochs,
+                                    &FeeParams::TESTNET_DEFAULT,
+                                )
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    StorageTxV3::PayFallbackView {
+                        object,
+                        amount_atoms,
+                        ..
+                    } if *amount_atoms >= crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS
+                        && !state.bud3_registry.is_tombstoned(object)
+                        && state
+                            .bud3_registry
+                            .resolve_live_object(object)
+                            .is_some_and(|(_, o)| {
+                                o.record.content_id.kind == ContentIdKind::Public
+                            }) =>
+                    {
+                        *amount_atoms
+                    }
+                    _ => 0,
+                };
+
+                let required_total = total_cost.checked_add(pre_storage_fee).ok_or_else(|| {
+                    BudlumError::validation("storage_v3_fee_overflow", "storage fee overflow")
+                })?;
+                if state.spendable_balance(&tx.from) < required_total {
+                    return Err(BudlumError::validation(
+                        "insufficient_balance",
+                        format!(
+                            "the storage fee + tx fee exceeds the spendable balance: need {required_total}"
+                        ),
+                    ));
+                }
+                let endowment_acct = custody_endowment_account();
+                let gateway_acct = reward_pool_account();
+                if pre_storage_fee > 0 {
+                    let split = split_storage_fee(pre_storage_fee);
+                    state
+                        .get_balance(&endowment_acct)
+                        .checked_add(split.endowment_share)
+                        .ok_or_else(|| {
+                            BudlumError::validation(
+                                "balance_overflow",
+                                "custody endowment balance overflow",
+                            )
+                        })?;
+                    state
+                        .get_balance(&gateway_acct)
+                        .checked_add(split.gateway_share)
+                        .ok_or_else(|| {
+                            BudlumError::validation(
+                                "balance_overflow",
+                                "gateway reward pool balance overflow",
+                            )
+                        })?;
+                }
+
+                let mut validator_keys = std::collections::BTreeMap::new();
+                match storage_tx.as_ref() {
+                    StorageTxV3::RegisterObject { shares, .. } => {
+                        if shares.is_empty() {
+                            return Err(BudlumError::validation(
+                                "storage_v3_refused",
+                                "RegisterObject requires at least one consensus validator share holder",
+                            ));
+                        }
+                        for (_, share) in shares {
+                            let holder = Address::from(share.validator);
+                            let active_validator = state
+                                .get_validator(&holder)
+                                .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
+                            if !active_validator {
+                                return Err(BudlumError::validation(
+                                    "storage_v3_refused",
+                                    "RegisterObject share holder is not an active consensus validator",
+                                ));
+                            }
+                        }
+                    }
+                    StorageTxV3::CustodyAck { .. } => {
+                        let active_validator = state
+                            .get_validator(&tx.from)
+                            .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
+                        if !active_validator {
+                            return Err(BudlumError::validation(
+                                "storage_v3_refused",
+                                "CustodyAck signer is not an active consensus validator",
+                            ));
+                        }
+                    }
+                    StorageTxV3::ReplaceObject {
+                        attestations,
+                        new_shares,
+                        ..
+                    } => {
+                        for (_, share) in new_shares {
+                            let holder = Address::from(share.validator);
+                            let active_validator = state
+                                .get_validator(&holder)
+                                .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
+                            if !active_validator {
+                                return Err(BudlumError::validation(
+                                    "storage_v3_refused",
+                                    "ReplaceObject share holder is not an active consensus validator",
+                                ));
+                            }
+                        }
+                        for att in attestations {
+                            let v_addr = Address::from(att.validator);
+                            // Never fall back to `validator_directory` when a validator is
+                            // present in consensus state but slashed, jailed, or inactive.
+                            let key_opt = match state.get_validator(&v_addr) {
+                                Some(v) => {
+                                    if v.active && !v.slashed && !v.jailed && v.stake > 0 {
+                                        if v.pq_public_key.is_empty() {
+                                            state
+                                                .validator_directory
+                                                .get(&v_addr)
+                                                .filter(|r| !r.operator_key.is_empty())
+                                                .map(|r| r.operator_key.clone())
+                                        } else {
+                                            Some(v.pq_public_key.clone())
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => state
+                                    .validator_directory
+                                    .get(&v_addr)
+                                    .filter(|r| !r.operator_key.is_empty())
+                                    .map(|r| r.operator_key.clone()),
+                            };
+                            if let Some(pk) = key_opt {
+                                validator_keys.insert(att.validator, pk);
+                            }
+                        }
+                    }
+                    StorageTxV3::RecordRepair {
+                        object,
+                        segment,
+                        new_shares,
+                        ..
+                    } => {
+                        // Collect all active, unslashed, unjailed consensus Full validators
+                        // so `record_repair_with_validators` authenticates both the repairer
+                        // and every Full share recipient (not only attestation signers).
+                        let mut full_candidates = Vec::new();
+                        for (v_addr, v) in &state.validators {
+                            if !v.active || v.slashed || v.jailed || v.stake == 0 {
+                                continue;
+                            }
+                            if state
+                                .validator_directory
+                                .get(v_addr)
+                                .is_some_and(|r| r.class != crate::validators::ValidatorClass::Full)
+                            {
+                                continue;
+                            }
+                            let key = if !v.pq_public_key.is_empty() {
+                                v.pq_public_key.clone()
+                            } else if let Some(rec) = state.validator_directory.get(v_addr) {
+                                rec.operator_key.clone()
+                            } else {
+                                v_addr.as_bytes().to_vec()
+                            };
+                            validator_keys.insert(*v_addr.as_bytes(), key);
+                            full_candidates.push(crate::storage::bud3::placement::Candidate {
+                                validator: *v_addr.as_bytes(),
+                                account: *v_addr.as_bytes(),
+                                class: crate::storage::bud3::placement::Class::Full,
+                                stake: v.stake.max(1),
+                                free_quota_bytes: u64::MAX,
+                                network: None,
+                            });
+                        }
+                        if validator_keys.is_empty() {
+                            return Err(BudlumError::validation(
+                                "storage_v3_refused",
+                                "RecordRepair requires an active consensus Full validator set",
+                            ));
+                        }
+                        // Also check Mobile share recipients are registered active validators
+                        // (never fall back to `validator_directory` for a slashed/jailed/inactive validator).
+                        for s in new_shares {
+                            let recipient_addr = Address::from(s.validator);
+                            let active_validator = match state.get_validator(&recipient_addr) {
+                                Some(v) => v.active && !v.slashed && !v.jailed && v.stake > 0,
+                                None => state.validator_directory.get(&recipient_addr).is_some(),
+                            };
+                            if !active_validator {
+                                return Err(BudlumError::validation(
+                                    "storage_v3_refused",
+                                    "repair share recipient is not a registered active validator",
+                                ));
+                            }
+                        }
+                        // Enforce deterministic rendezvous repairer assignment
+                        // (handover rotates to the next ranked Full validator
+                        // every `REPAIR_HANDOVER_BLOCKS = 20` blocks).
+                        if let Some(assigned) = crate::storage::bud3::repair::assign_repairer(
+                            object,
+                            *segment,
+                            &full_candidates,
+                            state.current_block_height,
+                        ) {
+                            if *tx.from.as_bytes() != assigned {
+                                return Err(BudlumError::validation(
+                                    "storage_v3_refused",
+                                    "RecordRepair signer is not the assigned rendezvous repairer for this handover slot",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
                 let epoch = state.epoch_index;
-                crate::storage::bud3::tx::apply(
+                let mut verified_storage_tx = storage_tx.as_ref().clone();
+                if let StorageTxV3::ReplaceObject { proposer_stake, .. } = &mut verified_storage_tx {
+                    // Derive proposer stake from consensus validator state, never trusting caller input.
+                    *proposer_stake = state.get_validator(&tx.from).map_or(0, |v| v.stake);
+                }
+                let verified_nft_owner = match &verified_storage_tx {
+                    StorageTxV3::BindNft { nft, .. } => state
+                        .nft_registry
+                        .signer_owns_bud3_nft_id(&tx.from, nft)
+                        .then_some(*tx.from.as_bytes()),
+                    _ => None,
+                };
+                let applied = crate::storage::bud3::tx::apply_with_validators_and_nft_owner(
                     &mut state.bud3_registry,
                     *tx.from.as_bytes(),
-                    storage_tx.as_ref().clone(),
-                    epoch,
+                    verified_storage_tx,
+                    (tx.chain_id, epoch),
+                    &validator_keys,
+                    verified_nft_owner,
                 )
                 .map_err(|e| BudlumError::validation("storage_v3_refused", format!("{e:?}")))?;
+
+                let charged_storage_fee = match applied {
+                    Applied::Registered(Registered::Deduplicated(_)) => 0,
+                    Applied::Registered(Registered::New(_))
+                    | Applied::Replaced(_)
+                    | Applied::Renewed(_)
+                    | Applied::PaidFallbackView => pre_storage_fee,
+                    _ => 0,
+                };
+                let final_debit = total_cost.checked_add(charged_storage_fee).ok_or_else(|| {
+                    BudlumError::validation("storage_v3_fee_overflow", "storage fee overflow")
+                })?;
+
                 let sender = state.get_or_create(&tx.from);
-                sender.balance = sender.balance.checked_sub(total_cost).ok_or_else(|| {
+                sender.balance = sender.balance.checked_sub(final_debit).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+
+                if charged_storage_fee > 0 {
+                    let split = split_storage_fee(charged_storage_fee);
+                    if split.endowment_share > 0 {
+                        let end_acc = state.get_or_create(&endowment_acct);
+                        end_acc.balance = end_acc
+                            .balance
+                            .checked_add(split.endowment_share)
+                            .ok_or_else(|| {
+                                BudlumError::validation(
+                                    "balance_overflow",
+                                    "custody endowment balance overflow",
+                                )
+                            })?;
+                    }
+                    if split.gateway_share > 0 {
+                        let gw_acc = state.get_or_create(&gateway_acct);
+                        gw_acc.balance = gw_acc
+                            .balance
+                            .checked_add(split.gateway_share)
+                            .ok_or_else(|| {
+                                BudlumError::validation(
+                                    "balance_overflow",
+                                    "gateway reward pool balance overflow",
+                                )
+                            })?;
+                    }
+                }
             }
             TransactionType::RoleBond { role } => {
                 // The verifier family's production
@@ -3356,10 +4785,12 @@ impl Executor {
                          signature envelope must be empty",
                     ));
                 }
-                crate::cross_domain::message::register_cross_domain_on_state(state, message)
-                    .map_err(|e| {
-                        BudlumError::validation("cross_domain_message_failed", e.to_string())
-                    })?;
+                crate::cross_domain::message::register_relayed_cross_domain_on_state(
+                    state, message,
+                )
+                .map_err(|e| {
+                    BudlumError::validation("cross_domain_message_failed", e.to_string())
+                })?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3452,7 +4883,7 @@ impl Executor {
                             "Unknown bridge transfer".to_string(),
                         )
                     })?;
-                burn.verify_holder_authorization(holder, tx.chain_id)
+                burn.verify_holder_authorization_in(&state.scheme_registry, holder, tx.chain_id)
                     .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
                 // The refund window is a number of blocks past the burn, so
                 // its base is a height this chain has actually reached, not a
@@ -3775,6 +5206,14 @@ impl Executor {
         Ok(())
     }
 
+    /// Apply `transactions` to `state` for `block_producer`.
+    ///
+    /// A rejected block leaves `state` as it was; the effects never land.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable message describing the first refusal raised by
+    /// [`Self::apply_block_checked`].
     pub fn apply_block(
         state: &mut AccountState,
         transactions: &[Transaction],
@@ -3785,7 +5224,7 @@ impl Executor {
     }
 
     /// Enforce the candidate nonce even when pruned witnesses skip admission.
-    fn check_block_transaction_nonce(
+    pub(crate) fn check_block_transaction_nonce(
         state: &AccountState,
         tx: &Transaction,
     ) -> BudlumResult<()> {
@@ -3803,6 +5242,11 @@ impl Executor {
     /// Apply a whole block atomically. A rejected block leaves `state` exactly
     /// as it was before the call, including effects from transactions earlier
     /// in the same block.
+    /// # Errors
+    ///
+    /// Returns the first [`BudlumError`] raised by admission, execution, or a
+    /// block-level check. On error the input `state` is unchanged: all effects go to a
+    /// candidate clone that is committed only after the block validates.
     pub fn apply_block_checked(
         state: &mut AccountState,
         transactions: &[Transaction],
@@ -3824,12 +5268,36 @@ impl Executor {
         transactions: &[Transaction],
         block_producer: Option<&Address>,
     ) -> BudlumResult<()> {
+        Self::apply_block_candidate_with_claims(
+            state,
+            transactions,
+            block_producer,
+            &ClaimSettlement::default(),
+        )
+    }
+
+    /// Apply the transactions of a block whose claim fees are `claims`
+    /// (aggregation layer, directive section 7).
+    ///
+    /// A transaction whose fee does not cover the claims it pays for fails:
+    /// it is not executed and pays nothing. The claim fee of every other
+    /// paying transaction is taken out of its fee before the fee is burned
+    /// and split, and goes to the aggregators and the block producer.
+    pub(crate) fn apply_block_candidate_with_claims(
+        state: &mut AccountState,
+        transactions: &[Transaction],
+        block_producer: Option<&Address>,
+        claims: &ClaimSettlement,
+    ) -> BudlumResult<()> {
         Self::check_block_contract_gas(transactions)?;
-        for tx in transactions {
+        for (at, tx) in transactions.iter().enumerate() {
+            if claims.failed.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             Self::check_block_transaction_nonce(state, tx)?;
             Self::apply_transaction_checked(state, tx)?;
         }
-        Self::finalize_block_checked(state, transactions, block_producer)
+        Self::finalize_block_with_claims(state, transactions, block_producer, claims)
     }
 
     pub(crate) fn finalize_block_checked(
@@ -3837,11 +5305,64 @@ impl Executor {
         transactions: &[Transaction],
         block_producer: Option<&Address>,
     ) -> BudlumResult<()> {
+        Self::finalize_block_with_claims(
+            state,
+            transactions,
+            block_producer,
+            &ClaimSettlement::default(),
+        )
+    }
+
+    /// Pay the claim fees of a block: every aggregator its share, the block
+    /// producer the rest. Without a producer the rest is destroyed, as the
+    /// transaction fees of such a block are.
+    fn pay_claim_fees(
+        state: &mut AccountState,
+        block_producer: Option<&Address>,
+        claims: &ClaimSettlement,
+    ) -> BudlumResult<()> {
+        for (aggregator, amount) in &claims.payout.aggregators {
+            if *amount > 0 {
+                state
+                    .try_add_balance(aggregator, *amount)
+                    .map_err(|e| BudlumError::validation("aggregator_fee_overflow", &e))?;
+            }
+        }
+        if claims.payout.producer > 0 {
+            match block_producer {
+                Some(producer) => state
+                    .try_add_balance(producer, claims.payout.producer)
+                    .map_err(|e| BudlumError::validation("producer_fee_overflow", &e))?,
+                None => state.record_destroyed(u128::from(claims.payout.producer)),
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_block_with_claims(
+        state: &mut AccountState,
+        transactions: &[Transaction],
+        block_producer: Option<&Address>,
+        claims: &ClaimSettlement,
+    ) -> BudlumResult<()> {
+        // What is left of the fee of the transaction at `at` once its claim
+        // fees are taken out; `None` for a transaction that failed and paid
+        // nothing.
+        let protocol_fee = |at: usize, tx: &Transaction| -> BudlumResult<Option<u64>> {
+            if claims.failed.get(at).copied().unwrap_or(false) {
+                return Ok(None);
+            }
+            let claim_fee = claims.charged.get(at).copied().unwrap_or(0);
+            tx.fee.checked_sub(claim_fee).map(Some).ok_or_else(|| {
+                BudlumError::validation("claim_fee_underflow", "claim fee above the fee")
+            })
+        };
+        Self::pay_claim_fees(state, block_producer, claims)?;
         if let Some(producer) = block_producer {
             // Economic policy (2026-07-25): validators earn the protocol
             // portion of the flat transaction fee, less the configured
             // metabolic burn. A transaction that uses a registered, active
-            // Graft application (a payment, an intent, or a contract call
+            // AppBinding application (a payment, an intent, or a contract call
             // addressed to its mirror account) carries the configured
             // application share of the same post-burn amount to that
             // application. The recipient is read from state, never from the
@@ -3849,16 +5370,19 @@ impl Executor {
             // credits plus the burn conserve the sender's fee exactly.
             // `tokenomics.block_reward` is retained for snapshot/wire
             // compatibility but MUST NOT mint supply.
-            for tx in transactions {
-                let burn = state.tokenomics.metabolic_burn(tx.fee);
-                let distributable_fee = tx.fee.checked_sub(burn).ok_or_else(|| {
+            for (at, tx) in transactions.iter().enumerate() {
+                let Some(fee) = protocol_fee(at, tx)? else {
+                    continue;
+                };
+                let burn = state.tokenomics.metabolic_burn(fee);
+                let distributable_fee = fee.checked_sub(burn).ok_or_else(|| {
                     BudlumError::validation("fee_underflow", "fee below metabolic burn")
                 })?;
                 // The burn leaves supply: record it, or it reopens mint
                 // headroom under the cap.
                 state.record_destroyed(u128::from(burn));
                 let application_recipient =
-                    crate::settlement::graft::application_fee_recipient(state, tx);
+                    crate::settlement::app_binding::application_fee_recipient(state, tx);
                 let split = application_recipient.map_or(
                     crate::registry::ApplicationFeeSplit {
                         application: 0,
@@ -3890,9 +5414,13 @@ impl Executor {
         } else {
             // With no producer to credit, every fee the transactions paid is
             // destroyed.
-            let destroyed = transactions
+            let mut fees = Vec::with_capacity(transactions.len());
+            for (at, tx) in transactions.iter().enumerate() {
+                fees.push(protocol_fee(at, tx)?.unwrap_or(0));
+            }
+            let destroyed = fees
                 .iter()
-                .try_fold(0u128, |acc, tx| acc.checked_add(u128::from(tx.fee)))
+                .try_fold(0u128, |acc, fee| acc.checked_add(u128::from(*fee)))
                 .ok_or_else(|| {
                     BudlumError::validation(
                         "burned_supply_overflow",
@@ -3938,7 +5466,7 @@ impl Executor {
                     ));
                 }
                 crate::core::governance::GovernanceAction::SetEncryptionPolicy(policy) => {
-                    // P12-4: DAO parameter-only update. This cannot grant decrypt
+                    // DAO parameter-only update. This cannot grant decrypt
                     // Authority or bypass user-owned AccessGrant checks.
                     state
                         .marketplace
@@ -3946,7 +5474,7 @@ impl Executor {
                         .map_err(|e| BudlumError::validation("pollen_encryption_policy", e))?;
                 }
                 crate::core::governance::GovernanceAction::SetConstitutionParameter(parameter) => {
-                    // P12-10: Constitution Engine updates are bounded. Hard
+                    // Constitution Engine updates are bounded. Hard
                     // Guardrails (AI default-deny, no governance read override,
                     // Permissionless core, PoA isolation) fail closed in
                     // ConstitutionRegistry::set_parameter.
@@ -3976,6 +5504,123 @@ impl Executor {
                         hex::encode(justification_hash)
                     );
                 }
+                crate::core::governance::GovernanceAction::ResetConsensusDomainTip {
+                    domain_id,
+                    target_height,
+                    target_hash,
+                    justification_hash,
+                } => {
+                    state.pending_domain_tip_resets.push(
+                        crate::core::account::PendingDomainTipReset {
+                            domain_id,
+                            target_height,
+                            target_hash,
+                            justification_hash,
+                        },
+                    );
+                    tracing::info!(
+                        "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
+                        domain_id,
+                        target_height,
+                        hex::encode(target_hash),
+                        hex::encode(justification_hash)
+                    );
+                }
+                crate::core::governance::GovernanceAction::PinExternalAnchor {
+                    network,
+                    anchor,
+                    expected_previous,
+                    justification_hash,
+                } => {
+                    // The anchor is inside `external_intake_root`, so this arm is
+                    // the only production writer and every node reaches it with
+                    // the same inputs. The network name is a key in a consensus
+                    // map, so the bound proposal validation applies is enforced
+                    // again here: a write that reached state without it would be
+                    // a key nobody bounded.
+                    if network.len() > crate::core::governance::MAX_PINNED_NETWORK_BYTES {
+                        return Err(BudlumError::validation(
+                            "external_anchor_network_too_long",
+                            format!(
+                                "network name is {} bytes; the limit is {}",
+                                network.len(),
+                                crate::core::governance::MAX_PINNED_NETWORK_BYTES
+                            ),
+                        ));
+                    }
+                    // A vote that names the anchor it expected to find is
+                    // applied only if that is what is installed: a vote taken
+                    // against one sync committee or checkpoint must not land on
+                    // its successor, which is what an unbound "replace whatever
+                    // is there" would allow.
+                    let observed = state
+                        .settlement
+                        .external_intake
+                        .pinned_anchor_digest(anchor.family(), &network)
+                        .map_err(|e| BudlumError::validation("external_anchor_digest", e))?;
+                    if observed != expected_previous {
+                        return Err(BudlumError::validation(
+                            "external_anchor_retargeted",
+                            format!(
+                                "the {} anchor for network {network} is {} but the vote expected {}",
+                                anchor.family().as_str(),
+                                observed.map_or_else(|| "absent".to_string(), hex::encode),
+                                expected_previous.map_or_else(|| "absent".to_string(), hex::encode)
+                            ),
+                        ));
+                    }
+                    let family: crate::cross_domain::external::intake::AnchorFamily =
+                        anchor.family();
+                    state
+                        .settlement
+                        .external_intake
+                        .install_pinned_anchor(&network, anchor.clone());
+                    // Read back through the family-keyed view the adapters use,
+                    // not the bare map the install wrote. The two keyings agree
+                    // here because `family` came off the value that was
+                    // installed; a disagreement would mean the name is holding
+                    // one family's anchor where another family reads.
+                    let installed = state
+                        .settlement
+                        .external_intake
+                        .pinned_anchor(family, &network)
+                        .ok_or_else(|| {
+                            BudlumError::validation(
+                                "external_anchor_install_readback",
+                                format!(
+                                    "the {} anchor for network {network} did not install",
+                                    family.as_str()
+                                ),
+                            )
+                        })?;
+                    if installed != anchor {
+                        return Err(BudlumError::validation(
+                            "external_anchor_install_mismatch",
+                            format!(
+                                "the {} anchor installed for network {network} is not the one the vote named",
+                                family.as_str()
+                            ),
+                        ));
+                    }
+                    tracing::info!(
+                        "Installed external anchor: family={} network={} justification={}",
+                        family.as_str(),
+                        network,
+                        hex::encode(justification_hash)
+                    );
+                }
+                crate::core::governance::GovernanceAction::BnsSetPrimarySellers { sellers } => {
+                    state
+                        .bns_registry
+                        .set_primary_sellers(sellers)
+                        .map_err(|e| BudlumError::validation("bns_primary_sellers", e))?;
+                }
+                crate::core::governance::GovernanceAction::BnsSetBaseCost { base_cost } => {
+                    state
+                        .bns_registry
+                        .set_base_cost(base_cost)
+                        .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
+                }
                 crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
                 | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
                 | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }
@@ -4001,12 +5646,13 @@ impl Executor {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::chain_config::privacy_transfers_enabled;
     use super::{
         ai_execution_backend_allowed, ai_layer_enabled, check_ai_exec_dims,
+        check_transaction_features, is_ai_layer_exit, is_ai_layer_transaction,
     };
     use crate::core::account::AccountState;
     use crate::core::address::Address;
+    use crate::core::chain_config::privacy_transfers_enabled;
     use crate::core::transaction::{Transaction, TransactionType};
     use crate::execution::executor::Executor;
 
@@ -4175,8 +5821,8 @@ mod tests {
         state.add_balance(&who, 10);
         state.add_validator(who, 1_000);
         // The gate reads the jail's *remaining* term, not the bare flag: a
-        // jail whose term has run out is not a life sentence for the bond
-        // (that was the permanent-freeze finding). Arm a live term here.
+        // jail whose term has run out is not a permanent freeze for the bond.
+        // Arm a live term here.
         let live_until = state.epoch_index.saturating_add(1);
         if let Some(validator) = state.get_validator_mut(&who) {
             validator.jailed = true;
@@ -4398,10 +6044,7 @@ mod tests {
     #[test]
     fn no_executor_gate_reads_the_raw_sender_balance() {
         let src = include_str!("executor.rs");
-        let production = src
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap_or(src);
+        let production = src.split("#[cfg(test)]\nmod tests {").next().unwrap_or(src);
         assert!(
             !production.contains("get_balance(&tx.from) <"),
             "a fee or cost gate compares the raw balance; read `spendable_balance`"
@@ -4420,6 +6063,30 @@ mod tests {
         assert_eq!(state.get_balance(&vs[0]), 4);
         assert_eq!(state.get_balance(&vs[1]), 3);
         assert_eq!(state.get_balance(&vs[2]), 3);
+    }
+
+    #[test]
+    fn verifier_reward_overflow_refuses_without_partial_account_writes() {
+        let mut state = crate::core::account::AccountState::new();
+        let first = crate::core::address::Address::from([1u8; 32]);
+        let overflowing = crate::core::address::Address::from([2u8; 32]);
+        state.add_balance(&overflowing, u64::MAX);
+        let before = bincode::serialize(&state.accounts).unwrap();
+        assert!(
+            super::Executor::pay_agreeing_verifiers(&mut state, 2, &[first, overflowing],).is_err()
+        );
+        assert_eq!(bincode::serialize(&state.accounts).unwrap(), before);
+        assert_eq!(state.get_balance(&first), 0);
+        assert_eq!(state.get_balance(&overflowing), u64::MAX);
+
+        let duplicate = crate::core::address::Address::from([3u8; 32]);
+        state.add_balance(&duplicate, u64::MAX - 4);
+        let before = bincode::serialize(&state.accounts).unwrap();
+        assert!(
+            super::Executor::pay_agreeing_verifiers(&mut state, 6, &[duplicate, duplicate],)
+                .is_err()
+        );
+        assert_eq!(bincode::serialize(&state.accounts).unwrap(), before);
     }
 
     #[test]
@@ -4469,7 +6136,7 @@ mod tests {
         }
     }
 
-    /// The legacy privacy path is available only on the development network.
+    /// The legacy privacy path is available only on devnet.
     #[test]
     fn privacy_transfers_are_enabled_only_on_devnet() {
         let mainnet = crate::core::chain_config::Network::Mainnet
@@ -4483,7 +6150,7 @@ mod tests {
             .value();
 
         assert!(!privacy_transfers_enabled(mainnet), "mainnet must stay off");
-        assert!(!privacy_transfers_enabled(testnet), "testnet must stay off");
+        assert!(!privacy_transfers_enabled(testnet), "testnet stays closed");
         assert!(privacy_transfers_enabled(devnet), "devnet must stay on");
 
         for unclaimed in [1u64, 42, 1337, 45263, u64::MAX] {
@@ -4616,25 +6283,21 @@ mod tests {
         ]
     }
 
-    /// The privacy allowlist must not contain the public testnet.
-    /// Ownership, value conservation and membership proofs are unwired, so a
-    /// note on a network that carries value is an unbacked mint.
+    /// Privacy remains closed on public networks until proof verification is wired.
     #[test]
-    fn privacy_allowlist_excludes_testnet() {
+    fn privacy_allowlist_closes_testnet_and_mainnet() {
         let (mainnet, testnet, devnet) = boundary_chain_ids();
         assert!(!privacy_transfers_enabled(mainnet), "mainnet stays closed");
-        assert!(
-            !privacy_transfers_enabled(testnet),
-            ": testnet must leave the privacy allowlist until PTP-1 lands"
-        );
+        assert!(!privacy_transfers_enabled(testnet), "testnet stays closed");
         assert!(privacy_transfers_enabled(devnet), "devnet stays open");
     }
 
-    /// The card's named lock: a private transfer submitted on the testnet
-    /// chain id is refused, and the refusal moves no note and no balance.
+    /// Private transfer executes on devnet (`45262`), while mainnet (`45260`)
+    /// still refuses without moving a note or balance.
     #[test]
-    fn private_transfer_is_closed_on_testnet() {
-        let (_, testnet, _) = boundary_chain_ids();
+    fn private_transfer_is_open_on_devnet() {
+        let (mainnet, _, devnet) = boundary_chain_ids();
+        assert!(privacy_transfers_enabled(devnet));
         let who = Address::from([21u8; 32]);
         let mut state = AccountState::new();
         state.add_balance(&who, 1_000);
@@ -4647,56 +6310,112 @@ mod tests {
             output_commitments: vec![c_out],
             nullifier_proofs: vec![budlum_note_packing::hash_from_field(14)],
             authorization_sig: vec![0u8; 64],
-            public_digest: [0u8; 32],
+            // The digest must cover the nullifiers and outputs above, or the
+            // digest door refuses before the bundle door is reached and this
+            // test pins the wrong refusal. It used to be `[0u8; 32]`, which is
+            // exactly the mistake the digest check exists to catch.
+            public_digest: crate::privacy::PrivateTransferSubmit::compute_public_digest(
+                &[budlum_note_packing::hash_from_field(13)],
+                &[c_out],
+            ),
+            proof_bundle: None,
         };
-        let tx = Transaction::new_with_chain_id(
+        let tx_devnet = Transaction::new_with_chain_id(
             who,
             Address::zero(),
             0,
             100,
             0,
             vec![],
-            testnet,
-            TransactionType::PrivateTransferSubmit(sub),
+            devnet,
+            TransactionType::PrivateTransferSubmit(Box::new(sub.clone())),
         );
-        let err = Executor::apply_transaction_checked(&mut state, &tx)
-            .expect_err("a private transfer must be refused on testnet");
-        assert_eq!(err.code(), "privacy_testnet_closed");
+        // The doors run in a fixed order, cheapest and most account-bound
+        // first: shape, digest, authorization, bundle. On devnet - where
+        // privacy transfers are open - an unsigned placeholder therefore
+        // gets as far as the authorization door; the bundle door behind it is
+        // pinned by the seven `private_transfer_no_proof_bundle` assertions in
+        // `src/tests/privacy_ai_execution.rs`, which run on a chain where the
+        // transfer is open and the signature is real.
+        let err_devnet = Executor::apply_transaction_checked(&mut state, &tx_devnet)
+            .expect_err("a bundle-less placeholder must fail at a door, not the devnet gate");
+        assert_eq!(
+            err_devnet.code(),
+            "private_transfer_auth",
+            "a placeholder signature is what a bundle-less transfer meets first on devnet"
+        );
+
+        let tx_mainnet = Transaction::new_with_chain_id(
+            who,
+            Address::zero(),
+            0,
+            100,
+            0,
+            vec![],
+            mainnet,
+            TransactionType::PrivateTransferSubmit(Box::new(sub)),
+        );
+        let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
+            .expect_err("a private transfer must remain refused on mainnet");
+        assert_eq!(err.code(), "privacy_mainnet_disabled");
         assert!(state.note_registry.contains_commitment(&c_in), "G-4");
         assert!(!state.note_registry.contains_commitment(&c_out), "G-4");
         assert_eq!(state.get_balance(&who), 1_000, "G-4: no fee on a refusal");
     }
 
-    /// The card's named lock for the other privacy door: note insertion.
+    /// Note insertion is open on devnet (`45262`) and refused on mainnet (`45260`).
     #[test]
-    fn note_registry_is_closed_on_testnet() {
-        let (_, testnet, _) = boundary_chain_ids();
+    fn note_registry_is_open_on_devnet() {
+        let (mainnet, _, devnet) = boundary_chain_ids();
         let who = Address::from([22u8; 32]);
         let mut state = AccountState::new();
-        state.add_balance(&who, 1_000);
+        let deposit = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::PrivacyNote,
+        )
+        .deposit;
+        state.add_balance(&who, 1_000 + deposit);
         let c = budlum_note_packing::hash_from_field(42);
-        let tx = Transaction::new_with_chain_id(
+        let tx_devnet = Transaction::new_with_chain_id(
             who,
             Address::zero(),
             0,
             100,
             0,
             vec![],
-            testnet,
+            devnet,
             TransactionType::PrivacyNoteInsert(c),
         );
-        let err = Executor::apply_transaction_checked(&mut state, &tx)
-            .expect_err("note insertion must be refused on testnet");
-        assert_eq!(err.code(), "privacy_testnet_closed");
-        assert!(!state.note_registry.contains_commitment(&c), "G-4");
-        assert_eq!(state.get_balance(&who), 1_000, "G-4");
+        Executor::apply_transaction_checked(&mut state, &tx_devnet)
+            .expect("note insertion must succeed on devnet");
+        assert!(state.note_registry.contains_commitment(&c));
+        assert_eq!(
+            state.pool_deposit_escrow.get(&who).copied(),
+            Some(deposit),
+            "the live row locks the table deposit"
+        );
+
+        let c_main = budlum_note_packing::hash_from_field(43);
+        let tx_mainnet = Transaction::new_with_chain_id(
+            who,
+            Address::zero(),
+            0,
+            100,
+            1,
+            vec![],
+            mainnet,
+            TransactionType::PrivacyNoteInsert(c_main),
+        );
+        let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
+            .expect_err("note insertion must remain refused on mainnet");
+        assert_eq!(err.code(), "privacy_mainnet_disabled");
+        assert!(!state.note_registry.contains_commitment(&c_main), "G-4");
+        assert_eq!(state.get_balance(&who), 900, "G-4");
     }
 
-    ///  by closure: the execution-proof door is shut on testnet, and
-    /// the refusal happens before the arm can touch escrow or reputation.
+    /// AI execution proofs are open on devnet (`45262`) and gated on mainnet (`45260`).
     #[test]
-    fn ai_execution_proof_is_closed_on_testnet() {
-        let (_, testnet, _) = boundary_chain_ids();
+    fn ai_execution_proof_is_open_on_devnet() {
+        let (mainnet, _, devnet) = boundary_chain_ids();
         let who = Address::from([23u8; 32]);
         let mut state = AccountState::new();
         state.add_balance(&who, 1_000);
@@ -4711,35 +6430,49 @@ mod tests {
             weights_digest: None,
             public_inputs: None,
         };
-        let tx = Transaction::new_with_chain_id(
+        let tx_devnet = Transaction::new_with_chain_id(
             who,
             Address::zero(),
             0,
             100,
             0,
             vec![],
-            testnet,
+            devnet,
+            TransactionType::AiAttachExecutionProof {
+                request_id: crate::ai::types::AiRequestId::new([8u8; 32]),
+                proof: proof.clone(),
+            },
+        );
+        let err_devnet = Executor::apply_transaction_checked(&mut state, &tx_devnet)
+            .expect_err("unknown request must fail request lookup, not devnet closure");
+        assert_ne!(err_devnet.code(), "ai_layer_testnet_closed");
+
+        let tx_mainnet = Transaction::new_with_chain_id(
+            who,
+            Address::zero(),
+            0,
+            100,
+            0,
+            vec![],
+            mainnet,
             TransactionType::AiAttachExecutionProof {
                 request_id: crate::ai::types::AiRequestId::new([8u8; 32]),
                 proof,
             },
         );
-        let err = Executor::apply_transaction_checked(&mut state, &tx)
-            .expect_err("an AI execution proof must be refused on testnet");
+        let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
+            .expect_err("an AI execution proof must remain refused on mainnet");
         assert_eq!(err.code(), "ai_layer_testnet_closed");
         assert_eq!(state.get_balance(&who), 1_000, "G-4");
         assert_eq!(state.ai_registry.state_root(), [0u8; 32], "G-4");
     }
 
-    /// The named lock for the layer decision: with
-    /// ..062 open and no per-request lottery or commit-reveal, the
-    /// whole on-chain AI layer stays closed on testnet. Every door refuses
-    /// with one code, on testnet, mainnet and every unclaimed id alike.
+    /// AI inference entry is open on devnet; public networks remain closed.
     #[test]
-    fn ai_layer_is_closed_on_testnet() {
+    fn ai_layer_is_open_on_devnet() {
         let (mainnet, testnet, devnet) = boundary_chain_ids();
         assert!(ai_layer_enabled(devnet), "devnet keeps the layer open");
-        assert!(!ai_layer_enabled(testnet), "testnet stays closed");
+        assert!(!ai_layer_enabled(testnet), "testnet keeps the layer closed");
         assert!(!ai_layer_enabled(mainnet), "mainnet stays closed");
         for unclaimed in [1u64, 42, 1337, 45263, u64::MAX] {
             assert!(!ai_layer_enabled(unclaimed), "chain id {unclaimed}");
@@ -4748,10 +6481,6 @@ mod tests {
         let who = Address::from([24u8; 32]);
         for chain_id in [mainnet, testnet, 999_999] {
             for door in ai_layer_doors(who) {
-                // The exempt doors only settle state that predates the closure:
-                // six return value to its owner, the seventh slashes a proven
-                // equivocation. They are pinned by the bond-withdrawal and
-                // dispute-survival tests below.
                 if is_ai_layer_exit(&door) {
                     continue;
                 }
@@ -4783,6 +6512,9 @@ mod tests {
 
     #[test]
     fn generic_ai_roles_share_the_boundary_without_closing_exits() {
+        let mainnet = crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value();
         let testnet = crate::core::chain_config::Network::Testnet
             .chain_id()
             .value();
@@ -4794,6 +6526,12 @@ mod tests {
             crate::registry::role::roles::AI_OPERATOR.0,
         ] {
             let bond = TransactionType::RoleBond { role };
+            assert_eq!(
+                check_transaction_features(mainnet, &bond)
+                    .unwrap_err()
+                    .code(),
+                "ai_layer_testnet_closed"
+            );
             assert_eq!(
                 check_transaction_features(testnet, &bond)
                     .unwrap_err()
@@ -4807,18 +6545,20 @@ mod tests {
             ] {
                 assert!(is_ai_layer_transaction(&exit));
                 assert!(is_ai_layer_exit(&exit));
+                assert!(check_transaction_features(mainnet, &exit).is_ok());
                 assert!(check_transaction_features(testnet, &exit).is_ok());
             }
         }
         let ordinary = TransactionType::RoleBond {
             role: crate::registry::role::roles::VALIDATOR.0,
         };
+        assert!(check_transaction_features(mainnet, &ordinary).is_ok());
         assert!(check_transaction_features(testnet, &ordinary).is_ok());
     }
 
     #[test]
     fn data_market_is_not_closed_by_the_ai_layer_gate() {
-        let (_, testnet, _) = boundary_chain_ids();
+        let (mainnet, _, _) = boundary_chain_ids();
         let who = Address::from([26u8; 32]);
         for door in [
             TransactionType::AiOfferData {
@@ -4837,7 +6577,7 @@ mod tests {
                 100,
                 0,
                 vec![],
-                testnet,
+                mainnet,
                 door,
             );
             if let Err(err) = Executor::apply_transaction_checked(&mut state, &tx) {
@@ -4846,12 +6586,267 @@ mod tests {
         }
     }
 
+    use crate::pollen::offers;
+
+    /// The content-listing deposit economy, end to end through the door.
+    fn listing_tx(
+        who: Address,
+        nonce: u64,
+        chain_id: u64,
+        tag: &[u8],
+    ) -> crate::core::transaction::Transaction {
+        Transaction::new_with_chain_id(
+            who,
+            Address::zero(),
+            0,
+            100,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOfferData {
+                cid: crate::storage::content_id::ContentId::of(tag),
+                price: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn a_listing_locks_the_table_deposit_behind_a_row() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let policy = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+        );
+        let who = Address::from([31u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&who, policy.deposit * 3);
+        Executor::apply_transaction_checked(&mut state, &listing_tx(who, 0, mainnet, b"d-d"))
+            .expect("a funded listing enters");
+        assert_eq!(
+            state.pool_deposit_rows.get("content-offer:0"),
+            Some(&(who, policy.deposit)),
+            "the row records who locked exactly the table deposit"
+        );
+        assert_eq!(
+            state.get_balance(&who),
+            policy.deposit * 3 - policy.deposit - 100,
+            "the deposit left the balance alongside the fee"
+        );
+        assert_eq!(
+            state.pool_deposit_escrow.get(&who).copied(),
+            Some(policy.deposit),
+            "the deposit sits in escrow, not burned"
+        );
+        let offer = state.marketplace.get_offer(0).expect("live offer");
+        assert_eq!(offer.created_at_block, state.current_block_height);
+    }
+
+    #[test]
+    fn a_seller_who_cannot_cover_the_deposit_cannot_list() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let who = Address::from([32u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&who, 150);
+        let err =
+            Executor::apply_transaction_checked(&mut state, &listing_tx(who, 0, mainnet, b"d-d"))
+                .expect_err("fee money alone must not occupy a slot");
+        assert_eq!(err.code(), "offer_pool_deposit");
+        assert!(
+            state.marketplace.get_offer(0).is_none(),
+            "a refused listing must not stay in the registry"
+        );
+        assert!(state.pool_deposit_rows.is_empty());
+    }
+
+    #[test]
+    fn an_expired_listing_is_swept_and_refunded_by_the_next_listing() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let policy = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+        );
+        let crate::tokenomics::pool_deposit::PoolDepositClass::OwnerRefundable { ttl_blocks } =
+            policy.class
+        else {
+            panic!("content offers are owner-refundable");
+        };
+        let squatter = Address::from([33u8; 32]);
+        let newcomer = Address::from([34u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&squatter, policy.deposit * 2);
+        state.add_balance(&newcomer, policy.deposit * 2);
+        state.current_block_height = 1;
+        Executor::apply_transaction_checked(
+            &mut state,
+            &listing_tx(squatter, 0, mainnet, b"stale"),
+        )
+        .expect("the squatter lists");
+        state.current_block_height = 1 + ttl_blocks + 1;
+        Executor::apply_transaction_checked(
+            &mut state,
+            &listing_tx(newcomer, 0, mainnet, b"fresh"),
+        )
+        .expect("the newcomer lists");
+        assert!(
+            state.marketplace.get_offer(0).is_none(),
+            "the expired listing left the pool"
+        );
+        assert!(
+            !state.pool_deposit_rows.contains_key("content-offer:0"),
+            "the swept row is gone"
+        );
+        assert_eq!(
+            state.get_balance(&squatter),
+            policy.deposit * 2 - 100,
+            "the sweep returned the deposit; only the fee was spent"
+        );
+        assert_eq!(
+            state.pool_deposit_rows.get("content-offer:1"),
+            Some(&(newcomer, policy.deposit)),
+            "the newcomer's row is live"
+        );
+    }
+
+    #[test]
+    fn a_listing_of_unknown_age_is_never_ttl_swept() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let policy = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+        );
+        let elder = Address::from([35u8; 32]);
+        let newcomer = Address::from([36u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&elder, policy.deposit * 2);
+        state.add_balance(&newcomer, policy.deposit * 2);
+        state.marketplace.offers.insert(
+            5,
+            offers::DataOffer {
+                id: 5,
+                seller: elder,
+                cid: crate::storage::content_id::ContentId::of(b"pre-field"),
+                price: 1,
+                active: true,
+                created_at_block: 0,
+            },
+        );
+        state.marketplace.next_offer_id = 6;
+        state
+            .lock_pool_deposit_row("content-offer:5", &elder, policy.deposit)
+            .expect("the elder row carries a deposit");
+        state.current_block_height = u64::MAX / 2;
+        Executor::apply_transaction_checked(
+            &mut state,
+            &listing_tx(newcomer, 0, mainnet, b"fresh"),
+        )
+        .expect("the newcomer lists");
+        assert!(
+            state.marketplace.get_offer(5).is_some(),
+            "age-unknown rows are never evicted: a wrong eviction is not fail-closed"
+        );
+        assert_eq!(
+            state.pool_deposit_rows.get("content-offer:5"),
+            Some(&(elder, policy.deposit)),
+        );
+    }
+
+    #[test]
+    fn a_closed_listing_returns_its_deposit_on_the_next_sweep() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let policy = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+        );
+        let seller = Address::from([37u8; 32]);
+        let newcomer = Address::from([38u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&seller, policy.deposit * 2);
+        state.add_balance(&newcomer, policy.deposit * 2);
+        state.current_block_height = 1;
+        Executor::apply_transaction_checked(&mut state, &listing_tx(seller, 0, mainnet, b"sold"))
+            .expect("the seller lists");
+        state
+            .marketplace
+            .close_offer(0, &seller)
+            .expect("the seller closes");
+        state.current_block_height = 2;
+        Executor::apply_transaction_checked(
+            &mut state,
+            &listing_tx(newcomer, 0, mainnet, b"fresh"),
+        )
+        .expect("the newcomer lists");
+        assert!(
+            !state.pool_deposit_rows.contains_key("content-offer:0"),
+            "the closed row's deposit came back"
+        );
+        assert_eq!(
+            state.get_balance(&seller),
+            policy.deposit * 2 - 100,
+            "closing cost the seller only the listing fee"
+        );
+        assert!(
+            state.marketplace.get_offer(0).is_none(),
+            "the sweep finished the registry's lazy prune"
+        );
+    }
+
+    #[test]
+    fn the_sweep_reclaims_at_most_sixteen_rows_per_listing() {
+        let (mainnet, _, _) = boundary_chain_ids();
+        let policy = crate::tokenomics::pool_deposit::policy_of(
+            crate::tokenomics::pool_deposit::SharedPool::ContentOffer,
+        );
+        let elder = Address::from([39u8; 32]);
+        let newcomer = Address::from([40u8; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&elder, policy.deposit * 32);
+        state.add_balance(&newcomer, policy.deposit * 2);
+        for id in 0..20u64 {
+            state.marketplace.offers.insert(
+                id,
+                offers::DataOffer {
+                    id,
+                    seller: elder,
+                    cid: crate::storage::content_id::ContentId::of(&id.to_le_bytes()),
+                    price: 1,
+                    active: true,
+                    created_at_block: 1,
+                },
+            );
+            state
+                .lock_pool_deposit_row(&format!("content-offer:{id}"), &elder, policy.deposit)
+                .expect("each row carries a deposit");
+        }
+        state.marketplace.next_offer_id = 20;
+        let crate::tokenomics::pool_deposit::PoolDepositClass::OwnerRefundable { ttl_blocks } =
+            policy.class
+        else {
+            panic!("content offers are owner-refundable");
+        };
+        state.current_block_height = 1 + ttl_blocks + 1;
+        Executor::apply_transaction_checked(
+            &mut state,
+            &listing_tx(newcomer, 0, mainnet, b"fresh"),
+        )
+        .expect("the newcomer lists");
+        let remaining_elder_rows = state
+            .pool_deposit_rows
+            .keys()
+            .filter(|k| k.starts_with("content-offer:") && **k != format!("content-offer:{}", 20))
+            .count();
+        assert_eq!(
+            remaining_elder_rows, 4,
+            "exactly sixteen expired rows come back per listing"
+        );
+        assert_eq!(
+            state.pool_deposit_escrow.get(&elder).copied(),
+            Some(policy.deposit * 4),
+            "sixteen deposits returned, four still occupy"
+        );
+    }
+
     /// G-4 at the boundary itself: the guard runs before the liquidity probe,
     /// which creates the sender row. A refusal from an address that holds
     /// nothing must leave that address absent, not funded-with-zero.
     #[test]
     fn a_closed_ai_door_does_not_create_the_sender_account() {
-        let (_, testnet, _) = boundary_chain_ids();
+        let (mainnet, _, _) = boundary_chain_ids();
         let stranger = Address::from([25u8; 32]);
         let mut state = AccountState::new();
         let tx = Transaction::new_with_chain_id(
@@ -4861,7 +6856,7 @@ mod tests {
             1,
             0,
             vec![],
-            testnet,
+            mainnet,
             TransactionType::AiOperatorBond,
         );
         assert!(Executor::apply_transaction_checked(&mut state, &tx).is_err());
@@ -4934,8 +6929,9 @@ mod tests {
     /// operator withdraws the full bond unslashed through the open exit.
     #[test]
     fn a_dispute_survives_the_closure_on_testnet() {
-        let (_, testnet, _) = boundary_chain_ids();
+        let (mainnet, testnet, _) = boundary_chain_ids();
         assert!(!ai_layer_enabled(testnet));
+        assert!(!ai_layer_enabled(mainnet));
         let who = Address::from([28u8; 32]);
         let dispute = ai_layer_doors(who)
             .into_iter()
@@ -4948,7 +6944,7 @@ mod tests {
     }
 
     #[test]
-    fn blg_113_block_nonce_failures_are_atomic() {
+    fn block_nonce_failures_are_atomic() {
         use crate::core::transaction::DEFAULT_CHAIN_ID;
 
         let sender = Address::from([0x31; 32]);
@@ -4986,19 +6982,16 @@ mod tests {
         exhausted_state.add_balance(&sender, 100);
         exhausted_state.get_or_create(&sender).nonce = u64::MAX;
         let exhausted_root = exhausted_state.calculate_state_root();
-        let error = Executor::apply_block_checked(
-            &mut exhausted_state,
-            &[transfer(u64::MAX, 1)],
-            None,
-        )
-        .unwrap_err();
+        let error =
+            Executor::apply_block_checked(&mut exhausted_state, &[transfer(u64::MAX, 1)], None)
+                .unwrap_err();
         assert_eq!(error.code(), "nonce_exhausted");
         assert_eq!(exhausted_state.calculate_state_root(), exhausted_root);
         assert_eq!(exhausted_state.get_nonce(&sender), u64::MAX);
     }
 
     #[test]
-    fn blg_113_direct_execution_rejects_exhausted_nonce_before_mutation() {
+    fn direct_execution_rejects_exhausted_nonce_before_mutation() {
         use crate::core::transaction::DEFAULT_CHAIN_ID;
 
         let sender = Address::from([0x35; 32]);
@@ -5027,4 +7020,738 @@ mod tests {
         assert_eq!(state.get_nonce(&sender), u64::MAX);
     }
 
+    #[test]
+    fn ai_attach_execution_proof_is_gated_on_testnet() {
+        const { assert!(!crate::ai::FULL_AI_STARK_VERIFICATION_LIVE) };
+        let owner = Address::from([0x31; 32]);
+        let spec = crate::ai::execution::FixedPointMlpSpec {
+            dims: vec![2, 1],
+            weights: vec![2, 3],
+            biases: vec![1],
+        };
+        let model_id = crate::ai::types::AiModelId::of(&owner, &[0x51; 32], 1);
+        let mut registry = crate::ai::registry::AiRegistry::new();
+        let err = registry
+            .register_model(crate::ai::types::AiModelSpec {
+                model_id,
+                model_hash: [0x51; 32],
+                owner,
+                min_verifier_count: 1,
+                agreement_threshold: 1,
+                max_input_ref_bytes: 1024,
+                max_output_ref_bytes: 1024,
+                request_deadline_blocks: 100,
+                result_deadline_blocks: 100,
+                version: 1,
+                active: true,
+                require_execution_proof: true,
+                execution_program_hash: Some(
+                    crate::ai::execution::matmul_program_hash(&spec)
+                        .expect("Mlp guest program hash"),
+                ),
+                execution_class: 1,
+                execution_weights_digest: Some(crate::ai::execution::weights_digest(&spec)),
+                execution_dims: Some(spec.dims),
+                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
+            })
+            .expect_err("proof-required AI stays closed until the opening gates pass");
+        assert!(err.contains("not accepted until full AI STARK verification is live"));
+    }
+
+    #[test]
+    fn suspended_validator_cannot_lift_suspension_via_stake_or_key_registration() {
+        use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+        use crate::registry::RegistryParams;
+
+        let mut state = AccountState::new();
+        let validator = Address::from([0xE1; 32]);
+        let min_stake = crate::core::chain_config::Network::from_chain_id(DEFAULT_CHAIN_ID)
+            .map_or(1, |n| n.min_stake());
+        state.add_balance(&validator, min_stake.saturating_add(500_000));
+        state.add_validator(validator, min_stake);
+        if let Some(v) = state.get_validator_mut(&validator) {
+            v.vrf_public_key = vec![0xAA; 32];
+            v.bls_public_key = vec![0xBB; 48];
+            v.pq_public_key = vec![0xCC; 64];
+            v.pop_signature = vec![0xDD; 96];
+            assert!(v.is_consensus_ready());
+        }
+        let params = RegistryParams::default();
+        for epoch in 1..=params.liveness_max_missed_epochs {
+            let _ = state
+                .liveness
+                .record_epoch(epoch, &[validator], |_| false, &params);
+        }
+        assert!(state.liveness.is_suspended(&validator));
+        if let Some(v) = state.get_validator_mut(&validator) {
+            v.active = false;
+        }
+        let stake_tx = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::Stake,
+        );
+        Executor::apply_transaction_checked(&mut state, &stake_tx)
+            .expect("stake top-up succeeds without lifting liveness suspension");
+        assert!(
+            !state.get_validator(&validator).unwrap().active,
+            "1-unit Stake top-up must never lift a V-4 liveness suspension"
+        );
+        assert!(state.liveness.is_suspended(&validator));
+    }
+
+    #[test]
+    fn self_unstake_clamps_vote_weight_and_zero_stake_resume_stays_inactive() {
+        use crate::core::governance::{Proposal, ProposalType};
+        use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+        use crate::registry::RegistryParams;
+
+        let mut state = AccountState::new();
+        let validator = Address::from([0xE2; 32]);
+        let floor = crate::core::chain_config::Network::from_chain_id(DEFAULT_CHAIN_ID)
+            .map_or(1_000, |n| n.min_stake().max(1_000));
+        // Keep headroom above `min_stake` so the partial self-unstake below
+        // stays active while clamping its snapshotted vote weight.
+        let base_stake = floor.saturating_add(1_000);
+        let topup = 600;
+        state.add_balance(
+            &validator,
+            base_stake.saturating_add(topup).saturating_add(500_000),
+        );
+        state.add_validator(validator, base_stake);
+        if let Some(v) = state.get_validator_mut(&validator) {
+            v.vrf_public_key = vec![0xAA; 32];
+            v.bls_public_key = vec![0xBB; 48];
+            v.pq_public_key = vec![0xCC; 64];
+            v.pop_signature = vec![0xDD; 96];
+        }
+        state.sync_validator_registration_with_floor(&validator, base_stake);
+
+        // Cast an active governance vote at `base_stake`.
+        let mut proposal = Proposal::new(
+            1,
+            validator,
+            ProposalType::ParameterUpdate("unbonding_epochs".into(), "7".into()),
+            0,
+            100,
+        );
+        proposal
+            .add_vote(validator, base_stake, true, state.epoch_index)
+            .unwrap();
+        state.governance.proposals.push(proposal);
+
+        // Top up self-stake after voting, then unstake the post-vote top-up:
+        // snapshotted vote weight must remain `base_stake`, not drop by `topup`.
+        let add_tx = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            topup,
+            10,
+            0,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::Stake,
+        );
+        Executor::apply_transaction_checked(&mut state, &add_tx).unwrap();
+        let exit_topup = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            topup,
+            10,
+            1,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &exit_topup).unwrap();
+        assert_eq!(
+            state.governance.proposals[0].vote_weight_of(&validator),
+            base_stake
+        );
+
+        // Unstaking into the pre-vote bond reduces the snapshotted vote weight to live stake.
+        let exit_partial = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            400,
+            10,
+            2,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &exit_partial).unwrap();
+        assert_eq!(
+            state.governance.proposals[0].vote_weight_of(&validator),
+            base_stake - 400
+        );
+
+        // Suspend, unstake remaining self-stake to zero, request resume, advance epoch:
+        // zero-stake validator must stay inactive and carry zero vote weight.
+        let params = RegistryParams::default();
+        for ep in 1..=params.liveness_max_missed_epochs {
+            let _ = state
+                .liveness
+                .record_epoch(ep, &[validator], |_| false, &params);
+        }
+        if let Some(v) = state.get_validator_mut(&validator) {
+            v.active = false;
+        }
+        let exit_rest = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            base_stake - 400,
+            10,
+            3,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &exit_rest).unwrap();
+        assert_eq!(state.governance.proposals[0].vote_weight_of(&validator), 0);
+        state.liveness.request_resume(&validator, state.epoch_index);
+        state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+        state.advance_epoch(2_000, DEFAULT_CHAIN_ID);
+        assert!(
+            !state.get_validator(&validator).unwrap().active,
+            "zero-stake validator must not re-activate on ResumeValidator"
+        );
+    }
+
+    #[test]
+    fn nft_transfer_and_burn_sync_bud3_registry_ownership() {
+        use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+        use crate::socialfi::nft_folders::derive_bud3_nft_id;
+        use crate::storage::bud3::limits::{Bud3Limits, Profile};
+        use crate::storage::bud3::pipeline::prepare_public_upload;
+        use crate::storage::bud3::placement::{Class, Share};
+        use crate::storage::bud3::tx::StorageTxV3;
+        use crate::storage::content_id::ContentId;
+
+        let mut state = AccountState::new();
+        let alice = Address::from([0xA1; 32]);
+        let bob = Address::from([0xB2; 32]);
+        state.add_balance(&alice, 1_000_000_000);
+        state.add_balance(&bob, 1_000_000_000);
+        state.add_validator(Address::from([10u8; 32]), 1_000);
+        state.add_validator(Address::from([11u8; 32]), 1_000);
+
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let payload = b"nft ownership synced with bud3 registry".repeat(5);
+        let up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let key = up.record.commitment;
+        let legacy_cid = ContentId(up.record.content_id.digest);
+        let shares = vec![
+            (
+                0,
+                Share {
+                    validator: [10u8; 32],
+                    class: Class::Full,
+                    first_esi: 0,
+                    symbols: 4,
+                },
+            ),
+            (
+                0,
+                Share {
+                    validator: [11u8; 32],
+                    class: Class::Full,
+                    first_esi: 4,
+                    symbols: 4,
+                },
+            ),
+        ];
+
+        let reg_tx = Transaction::new_with_chain_id(
+            alice,
+            Address::zero(),
+            0,
+            10,
+            0,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::StorageV3(Box::new(StorageTxV3::RegisterObject {
+                record: up.record,
+                shares,
+                lifetime_epochs: 10,
+            })),
+        );
+        Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();
+        state.bud3_registry.ack(&key, &[10u8; 32]).unwrap();
+        state.bud3_registry.ack(&key, &[11u8; 32]).unwrap();
+
+        let mint_tx = Transaction::new_with_chain_id(
+            alice,
+            Address::zero(),
+            0,
+            10,
+            1,
+            bincode::serialize(&(legacy_cid, None::<String>)).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftMint,
+        );
+        Executor::apply_transaction_checked(&mut state, &mint_tx).unwrap();
+        let id = *state.nft_registry.nfts.keys().next().unwrap();
+        let bud3_nft_id = derive_bud3_nft_id(id);
+
+        let bind_tx = Transaction::new_with_chain_id(
+            alice,
+            Address::zero(),
+            0,
+            10,
+            2,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::StorageV3(Box::new(StorageTxV3::BindNft {
+                nft: bud3_nft_id,
+                object: key,
+            })),
+        );
+        Executor::apply_transaction_checked(&mut state, &bind_tx).unwrap();
+        assert_eq!(
+            state.bud3_registry.nft_binding(&bud3_nft_id),
+            Some((key, alice.0))
+        );
+
+        let transfer_tx = Transaction::new_with_chain_id(
+            alice,
+            Address::zero(),
+            0,
+            10,
+            3,
+            bincode::serialize(&(id, bob)).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftTransfer,
+        );
+        Executor::apply_transaction_checked(&mut state, &transfer_tx).unwrap();
+        assert_eq!(state.nft_registry.get_nft(id).unwrap().owner, bob);
+        assert_eq!(
+            state.bud3_registry.nft_binding(&bud3_nft_id),
+            Some((key, bob.0))
+        );
+        assert_eq!(state.bud3_registry.object(&key).unwrap().owner, bob.0);
+
+        let alice_stale_burn = Transaction::new_with_chain_id(
+            alice,
+            Address::zero(),
+            0,
+            10,
+            4,
+            bincode::serialize(&id).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftBurn,
+        );
+        assert!(Executor::apply_transaction_checked(&mut state, &alice_stale_burn).is_err());
+
+        let bob_burn = Transaction::new_with_chain_id(
+            bob,
+            Address::zero(),
+            0,
+            10,
+            0,
+            bincode::serialize(&id).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftBurn,
+        );
+        Executor::apply_transaction_checked(&mut state, &bob_burn).unwrap();
+        assert!(state.nft_registry.get_nft(id).is_none());
+        assert!(state.bud3_registry.nft_binding(&bud3_nft_id).is_none());
+        assert!(state.bud3_registry.object(&key).is_none());
+        assert!(state.bud3_registry.is_tombstoned(&key));
+    }
+
+    #[test]
+    fn unstake_below_network_floor_deactivates_validator_in_ledger_and_registry() {
+        let mut state = AccountState::new();
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let floor = network.min_stake_full();
+        let val = Address::from([0x77u8; 32]);
+        state.add_balance(&val, 1_000);
+        state.add_validator_with_floor(val, floor, floor);
+        if let Some(entry) = state.get_validator_mut(&val) {
+            entry.filiz = Some(crate::consensus::filiz::FilizRegistration::default());
+            entry.active = true;
+        }
+        let unstake = Transaction::new_with_chain_id(
+            val,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &unstake)
+            .expect("self-unstake of 1 atto succeeds");
+        let after = state.get_validator(&val).expect("validator entry kept");
+        assert_eq!(after.stake, floor - 1);
+        assert!(
+            !after.active,
+            "full-seat validator below min_stake_full must be marked inactive"
+        );
+        assert!(
+            !after.is_eligible(state.epoch_index),
+            "underbonded full-seat validator must leave the eligible consensus set"
+        );
+        assert_eq!(
+            state
+                .registry
+                .get(&val, crate::registry::roles::VALIDATOR)
+                .map(|record| record.stake),
+            Some(floor - 1),
+            "permissionless registry keeps the remaining slashable stake synced"
+        );
+    }
+
+    #[test]
+    fn non_full_validator_self_unstake_below_network_floor_deactivates() {
+        let mut state = AccountState::new();
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let floor = network.min_stake();
+        let val = Address::from([0x78u8; 32]);
+        state.add_balance(&val, 1_000);
+        state.add_validator_with_floor(val, floor, floor);
+        let unstake = Transaction::new_with_chain_id(
+            val,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &unstake)
+            .expect("partial self-unstake succeeds");
+        let after = state.get_validator(&val).expect("validator retained");
+        assert_eq!(after.stake, floor - 1);
+        assert!(
+            !after.active,
+            "non-full validator below network.min_stake() must be deactivated"
+        );
+        assert!(
+            !after.is_eligible(state.epoch_index),
+            "underbonded non-full validator must leave the eligible set"
+        );
+    }
+
+    #[test]
+    fn non_full_validator_self_unstake_below_governance_floor_deactivates() {
+        let mut state = AccountState::new();
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let raised_floor = network.min_stake().saturating_add(500);
+        let mut params = *state.registry.params();
+        params.min_stake = raised_floor;
+        state.registry.set_params(params);
+        let val = Address::from([0x79u8; 32]);
+        state.add_balance(&val, 1_000);
+        state.add_validator_with_floor(val, raised_floor, raised_floor);
+        let unstake = Transaction::new_with_chain_id(
+            val,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Unstake,
+        );
+        Executor::apply_transaction_checked(&mut state, &unstake)
+            .expect("partial self-unstake succeeds");
+        let after = state.get_validator(&val).expect("validator retained");
+        assert_eq!(after.stake, raised_floor - 1);
+        assert!(
+            !after.active,
+            "validator below governance-raised registry min_stake must be deactivated"
+        );
+    }
+
+    #[test]
+    fn delegation_shield_and_exit_cannot_leave_underbonded_active_validator_on_live_networks() {
+        for network in [
+            crate::core::chain_config::Network::Testnet,
+            crate::core::chain_config::Network::Mainnet,
+        ] {
+            let chain_id = network.chain_id().value();
+            let floor = network.min_stake();
+
+            // Path A: confederate delegates `floor`, validator unstakes own self-bond
+            // down to 1 atom while aggregate stake stays above `floor`, then confederate
+            // undelegates `floor`. Neither step may leave an active consensus seat or
+            // duty-lane membership backed by sub-floor self-bond.
+            let mut state = AccountState::new();
+            let val = Address::from([0x81u8; 32]);
+            let peer = Address::from([0x82u8; 32]);
+            let confederate = Address::from([0x83u8; 32]);
+            state.add_balance(&val, 10_000);
+            state.add_balance(&confederate, floor.saturating_mul(3));
+            state.add_validator_with_floor(val, floor, floor);
+            state.add_validator_with_floor(peer, floor, floor);
+
+            let delegate = Transaction::new_with_chain_id(
+                confederate,
+                Address::zero(),
+                floor,
+                10,
+                0,
+                Vec::new(),
+                chain_id,
+                TransactionType::Delegate { validator: val },
+            );
+            Executor::apply_transaction_checked(&mut state, &delegate)
+                .expect("confederate delegation to full-floor validator succeeds");
+
+            let drain_self = Transaction::new_with_chain_id(
+                val,
+                Address::zero(),
+                floor - 1,
+                10,
+                0,
+                Vec::new(),
+                chain_id,
+                TransactionType::Unstake,
+            );
+            Executor::apply_transaction_checked(&mut state, &drain_self)
+                .expect("self-unstake executes");
+            let after_self_drain = state.get_validator(&val).expect("validator retained");
+            assert!(
+                !after_self_drain.active,
+                "validator with 1-atom self-bond below {network:?} floor must deactivate even when delegated stake shields aggregate stake"
+            );
+            assert!(
+                !state.duty_lane_signers_for_chain(chain_id).contains(&val),
+                "self-bond-drained validator must lose zero-fee duty-lane admission on {network:?}"
+            );
+
+            // A 1-atom Stake top-up must NOT reactivate the validator while its
+            // self-bond (2 atoms) remains below the live network floor even though
+            // aggregate stake (`floor + 2`) exceeds `floor`.
+            let dust_topup = Transaction::new_with_chain_id(
+                val,
+                Address::zero(),
+                1,
+                10,
+                1,
+                Vec::new(),
+                chain_id,
+                TransactionType::Stake,
+            );
+            Executor::apply_transaction_checked(&mut state, &dust_topup)
+                .expect("dust stake top-up executes");
+            assert!(
+                !state.get_validator(&val).expect("validator retained").active,
+                "1-atom stake top-up must not reactivate sub-floor self-bond behind delegation on {network:?}"
+            );
+
+            // Also verify direct Undelegate and Redelegate exits when a validator's
+            // aggregate stake drops below the network floor (e.g. after a governance
+            // floor increase or delegated exit).
+            let undelegate = Transaction::new_with_chain_id(
+                confederate,
+                Address::zero(),
+                floor,
+                10,
+                1,
+                Vec::new(),
+                chain_id,
+                TransactionType::Undelegate { validator: val },
+            );
+            Executor::apply_transaction_checked(&mut state, &undelegate)
+                .expect("confederate undelegation succeeds");
+            let after_undelegate = state.get_validator(&val).expect("validator retained");
+            assert_eq!(after_undelegate.stake, 2);
+            assert!(!after_undelegate.active);
+
+            // Path B: governance raises min_stake above `peer`'s self-bond while `peer`
+            // holds delegation; Undelegate and Redelegate dropping `peer` below the floor
+            // must immediately deactivate `peer` and zero its open governance vote weight.
+            let mut state_b = AccountState::new();
+            state_b.add_balance(&confederate, floor.saturating_mul(3));
+            state_b.add_validator_with_floor(val, floor, floor);
+            state_b.add_validator_with_floor(peer, floor.saturating_mul(2), floor);
+            let del_b = Transaction::new_with_chain_id(
+                confederate,
+                Address::zero(),
+                floor,
+                10,
+                0,
+                Vec::new(),
+                chain_id,
+                TransactionType::Delegate { validator: val },
+            );
+            Executor::apply_transaction_checked(&mut state_b, &del_b)
+                .expect("initial delegation succeeds");
+            let mut raised = *state_b.registry.params();
+            raised.min_stake = floor.saturating_add(500);
+            state_b.registry.set_params(raised);
+            let redel = Transaction::new_with_chain_id(
+                confederate,
+                Address::zero(),
+                floor,
+                10,
+                1,
+                Vec::new(),
+                chain_id,
+                TransactionType::Redelegate {
+                    from_validator: val,
+                    to_validator: peer,
+                },
+            );
+            Executor::apply_transaction_checked(&mut state_b, &redel)
+                .expect("redelegation to well-bonded peer succeeds");
+            let val_after_redel = state_b.get_validator(&val).expect("source retained");
+            assert!(
+                !val_after_redel.active,
+                "redelegation dropping source validator below floor on {network:?} must deactivate source"
+            );
+            assert!(
+                !state_b.duty_lane_signers_for_chain(chain_id).contains(&val),
+                "deactivated source validator must leave duty lane on {network:?}"
+            );
+
+            // A validator whose self-bond sits below the network floor must refuse fresh delegations.
+            let low_self_delegate = Transaction::new_with_chain_id(
+                confederate,
+                Address::zero(),
+                1_000,
+                10,
+                2,
+                Vec::new(),
+                chain_id,
+                TransactionType::Delegate { validator: val },
+            );
+            assert!(
+                Executor::apply_transaction_checked(&mut state_b, &low_self_delegate).is_err(),
+                "underbonded validator must refuse fresh delegation on {network:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unbonded_or_slashed_directory_owner_excluded_from_duty_lane() {
+        use crate::validators::{
+            LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
+        };
+
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let consensus: std::sync::Arc<dyn crate::consensus::ConsensusEngine> =
+            std::sync::Arc::new(crate::consensus::pos::PoSEngine::new(
+                crate::consensus::pos::PoSConfig::default(),
+                None,
+            ));
+        let mut chain = crate::chain::blockchain::Blockchain::new(consensus, None, chain_id, None);
+        let full_floor = network.min_stake_full();
+        let mobile_floor = network.min_stake_mobile();
+
+        let unbonded_full = Address::from([0x81u8; 32]);
+        let slashed_mobile = Address::from([0x82u8; 32]);
+        let live_mobile = Address::from([0x83u8; 32]);
+
+        chain
+            .state
+            .validator_directory
+            .register(
+                &ValidatorRegistration {
+                    owner: unbonded_full,
+                    class: ValidatorClass::Full,
+                    operator_key: vec![0x11; 32],
+                    bls_key: vec![0x22; 96],
+                    bls_pop: vec![0x33; 48],
+                    seat: Some(SeatFields {
+                        vrf_key: vec![0x44; 32],
+                        pq_vote_key: vec![0x55; 32],
+                        leader_commitment: LeaderCommitment {
+                            commitment: [0x66; 32],
+                            length: 10,
+                        },
+                    }),
+                    custody_quota_bytes: 1_000_000,
+                    relay_offer: None,
+                    gateway_offer: None,
+                    peer_id: [0x11; 32],
+                },
+                full_floor,
+                full_floor,
+                0,
+            )
+            .expect("register full record");
+        chain
+            .state
+            .validator_directory
+            .register(
+                &ValidatorRegistration {
+                    owner: slashed_mobile,
+                    class: ValidatorClass::Mobile,
+                    operator_key: vec![0x12; 32],
+                    bls_key: vec![0x23; 96],
+                    bls_pop: vec![0x34; 48],
+                    seat: None,
+                    custody_quota_bytes: 1_000_000,
+                    relay_offer: None,
+                    gateway_offer: None,
+                    peer_id: [0x12; 32],
+                },
+                mobile_floor,
+                mobile_floor,
+                0,
+            )
+            .expect("register slashed mobile record");
+        chain
+            .state
+            .add_validator_with_floor(slashed_mobile, full_floor, full_floor);
+        if let Some(v) = chain.state.get_validator_mut(&slashed_mobile) {
+            v.slashed = true;
+        }
+        chain
+            .state
+            .validator_directory
+            .register(
+                &ValidatorRegistration {
+                    owner: live_mobile,
+                    class: ValidatorClass::Mobile,
+                    operator_key: vec![0x13; 32],
+                    bls_key: vec![0x24; 96],
+                    bls_pop: vec![0x35; 48],
+                    seat: None,
+                    custody_quota_bytes: 1_000_000,
+                    relay_offer: None,
+                    gateway_offer: None,
+                    peer_id: [0x13; 32],
+                },
+                mobile_floor,
+                mobile_floor,
+                0,
+            )
+            .expect("register live mobile record");
+
+        let signers = chain.duty_validator_snapshot_for_test();
+        assert!(
+            !signers.contains(&unbonded_full),
+            "Full directory record without active consensus seat must not get zero-fee duty lane"
+        );
+        assert!(
+            !signers.contains(&slashed_mobile),
+            "slashed owner must be stripped from zero-fee duty lane"
+        );
+        assert!(
+            signers.contains(&live_mobile),
+            "bonded unslashed mobile validator remains eligible for duty lane"
+        );
+    }
 }

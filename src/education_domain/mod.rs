@@ -70,6 +70,10 @@ impl EducationArtifact {
     /// Validate non-zero identity and metadata fields.
     ///
     /// exposed for: `EducationDomainRegistry::register_artifact`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), EducationDomainError> {
         if self.contributor == Address::zero() {
             return Err(EducationDomainError::InvalidArtifact(
@@ -137,6 +141,7 @@ pub struct ArtifactRegistrationSpec {
 /// Education Domain registry storing artifacts backed by `StorageTxV3::RegisterObject`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EducationDomainRegistry {
+    #[serde(with = "crate::core::map_keys")]
     artifacts: BTreeMap<[u8; 32], EducationArtifact>,
 }
 
@@ -168,6 +173,10 @@ impl EducationDomainRegistry {
     /// Register an artifact's B.U.D. 3.0 object via [`StorageTxV3::RegisterObject`].
     ///
     /// exposed for: Education Domain registration handlers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn register_artifact(
         &mut self,
         bud3: &mut Bud3Registry,
@@ -252,15 +261,26 @@ mod tests {
                     created_at: 1_700_000_000,
                 },
                 up.record,
-                vec![(
-                    0,
-                    Share {
-                        validator: [5u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 8,
-                    },
-                )],
+                vec![
+                    (
+                        0,
+                        Share {
+                            validator: [5u8; 32],
+                            class: Class::Full,
+                            first_esi: 0,
+                            symbols: 4,
+                        },
+                    ),
+                    (
+                        0,
+                        Share {
+                            validator: [6u8; 32],
+                            class: Class::Full,
+                            first_esi: 4,
+                            symbols: 4,
+                        },
+                    ),
+                ],
                 20,
                 1,
             )

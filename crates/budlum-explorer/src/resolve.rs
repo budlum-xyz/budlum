@@ -400,6 +400,7 @@ mod tests {
             owner: [1u8; 32],
             storage_root: None,
             content_id: Some(id),
+            content_binding: Some([0x5C; 32]),
             is_expired: false,
         };
         if proven {
@@ -572,6 +573,7 @@ mod tests {
             owner: [1u8; 32],
             storage_root: None,
             content_id: Some(ContentId([3u8; 32])),
+            content_binding: Some([0x5C; 32]),
             is_expired: true,
         };
         let r = Resolver {
@@ -596,6 +598,7 @@ mod tests {
             owner: [1u8; 32],
             storage_root: Some(id.0),
             content_id: None,
+            content_binding: None,
             is_expired: false,
         };
         let entries = vec![bns_proof::RegistryEntry {
@@ -626,8 +629,8 @@ mod tests {
 
     #[test]
     fn ens_arweave_ns_32b_tx_id_renders_with_honest_badge() {
-        // EIP-1577 `arweave-ns` codec 0xb29910 as unsigned varint: 0x90 0xb2 0x2c
-        let mut ch = vec![0x90, 0xb2, 0x2c];
+        // EIP-1577 `arweave-ns` codec 0xb29910 as unsigned varint: 0x90 0xb2 0xca 0x05
+        let mut ch = vec![0x90, 0xb2, 0xca, 0x05];
         let tx_id = [0x55u8; 32];
         ch.extend_from_slice(&tx_id);
         let key = hex::encode(tx_id);

@@ -77,6 +77,13 @@ pub enum StorageProviderError {
         manifest_id: ContentId,
         content_id: ContentId,
     },
+    /// The bytes hash to the listed shard id but their measured length does
+    /// not equal the size the deal will price and challenge.
+    ShardSizeMismatch {
+        content_id: ContentId,
+        listed: u64,
+        measured: u64,
+    },
     /// The answer came after the challenge's deadline. The chain refuses the
     /// same answer, so the provider does not pretend it settled.
     DeadlineElapsed {
@@ -224,10 +231,19 @@ impl StorageProvider for InMemoryStorageProvider {
         // The receipt below binds `manifest_id` to `content_id`. Without this
         // check any bytes earned a receipt against any manifest, and the
         // attestation said nothing.
-        if manifest.shard(&content_id).is_none() {
+        let Some(shard) = manifest.shard(&content_id) else {
             return Err(StorageProviderError::NotAShard {
                 manifest_id: manifest.manifest_id,
                 content_id,
+            });
+        };
+        let measured = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let listed = u64::from(shard.size);
+        if measured != listed {
+            return Err(StorageProviderError::ShardSizeMismatch {
+                content_id,
+                listed,
+                measured,
             });
         }
         self.chunks.insert(content_id, bytes.to_vec());
@@ -425,6 +441,27 @@ mod tests {
         assert_eq!(receipt.provider_commitment, expected);
     }
 
+    #[test]
+    fn a_provider_refuses_bytes_shorter_than_the_manifest_prices() {
+        let (mut manifest, bytes) = manifest_and_bytes();
+        manifest.shards[0].size = manifest.shards[0].size.saturating_add(1);
+        manifest.total_size = manifest.total_size.saturating_add(1);
+        manifest.content_size = manifest.content_size.saturating_add(1);
+        let mut provider = InMemoryStorageProvider::new();
+        let error = provider
+            .put(&manifest, &bytes)
+            .expect_err("a receipt must attest the measured shard length");
+        assert_eq!(
+            error,
+            StorageProviderError::ShardSizeMismatch {
+                content_id: ContentId::of(&bytes),
+                listed: bytes.len() as u64 + 1,
+                measured: bytes.len() as u64,
+            }
+        );
+        assert!(!provider.contains(&ContentId::of(&bytes)));
+    }
+
     /// Every transport shape the pipe can emit is refused from a body slot,
     /// and the packed container that they are all derived from is accepted.
     #[test]
@@ -514,7 +551,7 @@ mod tests {
         assert_eq!(result.outcome, ChallengeOutcome::Answered);
     }
 
-    /// The finding: `put` handed out a receipt binding any bytes to any
+    /// Manifest shard invariant: `put` requires bytes to belong to the
     /// manifest. Bytes that are not a shard of the manifest are refused, and
     /// nothing is stored for them.
     #[test]
@@ -579,10 +616,9 @@ mod tests {
         assert_eq!(err, StorageProviderError::ProofRangeMismatch);
     }
 
-    /// The finding this binding exists for: a plain content hash is the same
-    /// for every operator holding the same bytes, so any of them can answer a
-    /// challenge addressed to another. Two operators, one shard, one copy
-    /// between them, N payments.
+    /// Operator binding invariant: a plain content hash alone could be identical
+    /// for every operator holding the same bytes. The proof binding ensures that
+    /// challenges are strictly tied to operator-specific storage custody.
     #[test]
     fn two_operators_holding_the_same_bytes_produce_different_answers() {
         let bytes = b"the same shard, stored twice";

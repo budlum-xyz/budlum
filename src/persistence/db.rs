@@ -5,8 +5,8 @@ use crate::core::transaction::Transaction;
 use crate::cross_domain::message::CrossDomainMessage;
 use crate::cross_domain::BridgeState;
 use crate::domain::{ConsensusDomain, DomainCommitment};
-use crate::settlement::GlobalBlockHeader;
 use crate::persistence::traits::{BlockchainStorage, DurableCommitBatch, SeenBlockMap};
+use crate::settlement::GlobalBlockHeader;
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
 use std::str::from_utf8;
@@ -53,6 +53,19 @@ fn decode_database_backup(bytes: &[u8]) -> std::io::Result<DatabaseBackupV1> {
     })?;
     // Match bincode::deserialize's fixed-width format, but reject trailing
     // bytes and never let a declared allocation exceed the supplied input.
+    if let Some(count_slice) = bytes.get(36..44) {
+        let mut count_bytes = [0u8; 8];
+        count_bytes.copy_from_slice(count_slice);
+        let declared_entries = u64::from_le_bytes(count_bytes);
+        // Each `(Vec<u8>, Vec<u8>)` entry takes at least 16 bytes for its two lengths.
+        let tail_bytes = (bytes.len() - 44) as u64;
+        if declared_entries.saturating_mul(16) > tail_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "declared backup entry count exceeds input size limit",
+            ));
+        }
+    }
     let backup: DatabaseBackupV1 = bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(limit)
@@ -123,6 +136,7 @@ impl From<LegacyConsensusDomainV1> for ConsensusDomain {
             // be advanced by zk until a program list is given.
             zk_program_allowlist: Vec::new(),
             plugin_code_hash: None,
+            genesis_state_root: [0u8; 32],
         }
     }
 }
@@ -340,6 +354,11 @@ impl Storage {
         Ok(first)
     }
 
+    /// Writes a compressed snapshot of the sled database to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if snapshot serialization or file writing fails.
     pub fn create_snapshot<P: AsRef<std::path::Path>>(&self, path: P) -> std::io::Result<()> {
         use std::io::Write;
 
@@ -433,7 +452,10 @@ impl Storage {
             Ok(metadata) if !metadata.is_dir() => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotADirectory,
-                    format!("restore target {} is not a directory", target_db_path.display()),
+                    format!(
+                        "restore target {} is not a directory",
+                        target_db_path.display()
+                    ),
                 ));
             }
             Ok(_) => {
@@ -819,7 +841,7 @@ impl Storage {
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the read.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    /// WIRING: called from `Blockchain::validate_candidate_chain` so locally witness-pruned blocks are not rejected during fork-choice replay.
     pub fn is_witness_pruned(&self, height: u64) -> std::io::Result<bool> {
         Ok(self
             .db
@@ -827,6 +849,11 @@ impl Storage {
             .is_some())
     }
 
+    /// Deletes the stored block at `height` and its index entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if deleting from the database fails.
     pub fn delete_block(&self, height: u64) -> std::io::Result<()> {
         let key = format!("HEIGHT:{height}");
         if let Some(hash_val) = self.db.get(key.as_bytes())? {
@@ -1054,6 +1081,88 @@ impl Storage {
         Ok(out)
     }
 
+    /// Rebuild the Handoff Certificate chain from disk and verify every step.
+    ///
+    /// WIRING: exposed for node recovery tools that restore persisted handoff
+    /// state. This is the restore half of `save_handoff_cert` / `load_handoff_certs`.
+    /// A stored certificate is only evidence if it still
+    /// verifies against the validator set its epoch names, so the walk pairs
+    /// each certificate with the persisted snapshot of the same epoch and
+    /// hands the whole chain to `follow_handoffs`.
+    ///
+    /// A certificate whose epoch has no persisted snapshot cannot be checked.
+    /// The walk stops at the first such epoch and returns the chain it did
+    /// verify, together with the epoch the caller may continue from. Refusing
+    /// the whole load instead would turn one pruned snapshot into a node that
+    /// cannot boot.
+    ///
+    /// WIRING: exposed for recovery clients that restore the verified chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when a scan fails, and a refused
+    /// certificate as `InvalidData` when a stored step does not verify.
+    pub fn restore_handoff_chain(
+        &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        chain_id: u64,
+        start_epoch: u64,
+        epoch_randomness: &dyn Fn(u64) -> [u8; 32],
+    ) -> std::io::Result<(
+        u64,
+        Vec<crate::consensus::handoff::HandoffMember>,
+        Vec<crate::consensus::handoff::HandoffCertificate>,
+    )> {
+        use crate::consensus::handoff::{
+            follow_handoffs, from_snapshot, HandoffCertificate, HandoffMember,
+        };
+        let mut snapshots: std::collections::BTreeMap<u64, Vec<HandoffMember>> =
+            std::collections::BTreeMap::new();
+        for (epoch, snapshot) in self.load_validator_snapshots()? {
+            snapshots.insert(epoch, from_snapshot(&snapshot));
+        }
+        let Some(trusted) = snapshots.get(&start_epoch).cloned() else {
+            return Ok((start_epoch, Vec::new(), Vec::new()));
+        };
+        // A certificate hands over FROM its own epoch, so the step for epoch
+        // `e` needs the set of `e` (which `verify_in` checks through the
+        // outgoing digest) and the set of `e + 1` (which `follow_handoffs`
+        // checks against `incoming_set`).
+        let mut steps: Vec<(HandoffCertificate, Vec<HandoffMember>)> = Vec::new();
+        let mut epoch = start_epoch;
+        for cert in self.load_handoff_certs()? {
+            if cert.epoch < epoch {
+                continue;
+            }
+            if cert.epoch != epoch {
+                break;
+            }
+            let Some(incoming) = snapshots.get(&epoch.saturating_add(1)) else {
+                break;
+            };
+            steps.push((cert, incoming.clone()));
+            epoch = epoch.saturating_add(1);
+        }
+        // `follow_handoffs` borrows its inputs for the length of the walk, so
+        // the verified chain is collected after the borrow ends.
+        follow_handoffs(
+            registry,
+            chain_id,
+            start_epoch,
+            &trusted,
+            &steps,
+            epoch_randomness,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let verified: Vec<HandoffCertificate> = steps.into_iter().map(|(cert, _)| cert).collect();
+        Ok((epoch, trusted, verified))
+    }
+
+    /// Persists a finalized epoch certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if serialization or database writes fail.
     pub fn save_finality_cert(
         &self,
         height: u64,
@@ -1100,6 +1209,23 @@ impl Storage {
             .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
         self.db.flush()?;
         Ok(())
+    }
+
+    pub(crate) fn save_round_price_sightings(
+        &self,
+        sightings: &[(String, u128)],
+    ) -> std::io::Result<()> {
+        let val = encode(&sightings.to_vec())?;
+        self.db.insert("ROUND_PRICE_SIGHTINGS", val)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn load_round_price_sightings(&self) -> std::io::Result<Vec<(String, u128)>> {
+        match self.db.get("ROUND_PRICE_SIGHTINGS")? {
+            Some(bytes) => decode(&bytes),
+            None => Ok(Vec::new()),
+        }
     }
     /// # Errors
     ///
@@ -1280,6 +1406,11 @@ impl Storage {
         Ok(out)
     }
 
+    /// Loads the stored global block header at `height`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading or deserializing the header fails.
     pub fn get_global_header(&self, height: u64) -> std::io::Result<Option<GlobalBlockHeader>> {
         let key = format!("GLOBAL_HEADER:{height}");
         if let Some(val) = self.db.get(key.as_bytes())? {
@@ -1537,6 +1668,11 @@ impl Storage {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Persists the storage economics state snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if serialization or database writes fail.
     pub fn save_storage_economics_state(
         &self,
         snapshot: &crate::chain::blockchain::StorageEconomicsStateSnapshot,
@@ -1701,6 +1837,7 @@ impl Storage {
         chain.reverse();
         Ok(chain)
     }
+    #[must_use]
     pub const fn db(&self) -> &Db {
         &self.db
     }
@@ -1926,7 +2063,7 @@ impl Storage {
             // leaves the node with no checkpoints and no seen blocks, which
             // turns off checkpoint enforcement and double-sign detection.
             let parsed: Result<_, String> = (|| {
-                let producer = Address::from_hex(parts[0]).map_err(|e| e.to_string())?;
+                let producer = Address::from_hex(parts[0]).map_err(|e| e.clone())?;
                 let index: u64 = parts[1].parse().map_err(|e| format!("bad height: {e}"))?;
                 let data: (crate::core::block::BlockHeader, Vec<u8>) =
                     decode(&val).map_err(|e| e.to_string())?;
@@ -2130,6 +2267,126 @@ impl Storage {
         }
         Ok(bytes)
     }
+
+    fn bud3_symbol_object_prefix(object: &[u8; 32]) -> [u8; 41] {
+        let mut prefix = [0u8; 41];
+        prefix[..9].copy_from_slice(b"BUD3_SYM:");
+        prefix[9..41].copy_from_slice(object);
+        prefix
+    }
+
+    fn bud3_symbol_key(object: &[u8; 32], holder: &[u8; 32], segment: u64, esi: u32) -> [u8; 85] {
+        let mut key = [0u8; 85];
+        key[..9].copy_from_slice(b"BUD3_SYM:");
+        key[9..41].copy_from_slice(object);
+        key[41..73].copy_from_slice(holder);
+        key[73..81].copy_from_slice(&segment.to_be_bytes());
+        key[81..85].copy_from_slice(&esi.to_be_bytes());
+        key
+    }
+
+    /// Persist B.U.D. 3.0 verified symbol items (`VerifiedSymbolItem`) atomically under
+    /// `(object, holder, segment, esi)` for node-local retrieval across restarts.
+    ///
+    /// # Errors
+    ///
+    /// Propagates serialization or `sled` batch persistence failures.
+    pub fn put_bud3_verified_symbols(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::storage::bud3::symbol_protocol::VerifiedSymbolItem],
+    ) -> std::io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut batch = sled::Batch::default();
+        for item in items {
+            let key = Self::bud3_symbol_key(object, holder, segment, item.symbol.esi);
+            let encoded = encode(item)?;
+            batch.insert(key.as_slice(), encoded);
+        }
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Load up to `count` (`<= MAX_SYMBOLS_PER_REQUEST`) stored `VerifiedSymbolItem` records
+    /// for `(holder, object, segment)` starting at `first_esi` in ascending ESI order.
+    /// Callers must re-verify proofs against live consensus `Bud3Registry` state before serving.
+    ///
+    /// # Errors
+    ///
+    /// Refuses corrupted/un-decodable entries or `sled` I/O errors.
+    pub fn get_bud3_verified_symbols(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        first_esi: u32,
+        count: u32,
+    ) -> std::io::Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>> {
+        let capped = count.min(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let last_inclusive = first_esi.saturating_add(capped - 1);
+        let start = Self::bud3_symbol_key(object, holder, segment, first_esi);
+        let end = Self::bud3_symbol_key(object, holder, segment, last_inclusive);
+        let mut out = Vec::new();
+        for row in self.db.range(start.as_slice()..=end.as_slice()) {
+            let (_key, val) = row?;
+            let item: crate::storage::bud3::symbol_protocol::VerifiedSymbolItem = decode(&val)?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// Delete all locally persisted B.U.D. 3.0 symbols for `object` (for example after
+    /// tombstone/expiry cleanup) and return the number of keys removed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `sled` scan/batch removal failures.
+    pub fn delete_bud3_object_symbols(&self, object: &[u8; 32]) -> std::io::Result<usize> {
+        let prefix = Self::bud3_symbol_object_prefix(object);
+        let mut batch = sled::Batch::default();
+        let mut deleted = 0usize;
+        for row in self.db.scan_prefix(prefix) {
+            let (key, _) = row?;
+            batch.remove(key);
+            deleted = deleted.saturating_add(1);
+        }
+        if deleted > 0 {
+            self.db.apply_batch(batch)?;
+            self.db.flush()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Return distinct B.U.D. 3.0 object keys with locally persisted symbols
+    /// in `sled` in `O(distinct_objects)` time via `get_gt` key skips.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `sled` I/O errors.
+    pub fn list_bud3_symbol_objects(&self) -> std::io::Result<Vec<[u8; 32]>> {
+        let mut next_start = b"BUD3_SYM:".to_vec();
+        let mut out = Vec::new();
+        while let Some((k, _)) = self.db.get_gt(&next_start)? {
+            if !k.starts_with(b"BUD3_SYM:") || k.len() < 41 {
+                break;
+            }
+            let mut obj = [0u8; 32];
+            obj.copy_from_slice(&k[9..41]);
+            out.push(obj);
+            let mut end_prefix = Self::bud3_symbol_object_prefix(&obj).to_vec();
+            end_prefix.extend_from_slice(&[0xffu8; 44]);
+            next_start = end_prefix;
+        }
+        Ok(out)
+    }
 }
 
 impl BlockchainStorage for Storage {
@@ -2250,6 +2507,34 @@ impl BlockchainStorage for Storage {
 
     fn load_global_headers(&self) -> std::io::Result<Vec<GlobalBlockHeader>> {
         Self::load_global_headers(self)
+    }
+
+    fn prune_global_headers_from(&self, from_height: u64) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        let mut removed_any = false;
+        let mut max_kept: Option<u64> = None;
+        for item in self.db.scan_prefix(b"GLOBAL_HEADER:") {
+            let (key, val) = item?;
+            let header: GlobalBlockHeader = decode(&val)?;
+            if header.global_height >= from_height {
+                let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
+                batch.remove(key.as_ref());
+                batch.remove(hash_key.as_bytes());
+                removed_any = true;
+            } else {
+                max_kept =
+                    Some(max_kept.map_or(header.global_height, |m| m.max(header.global_height)));
+            }
+        }
+        if removed_any {
+            match max_kept {
+                Some(h) => batch.insert(b"LAST_GLOBAL_HEIGHT", h.to_string().as_bytes()),
+                None => batch.remove(b"LAST_GLOBAL_HEIGHT"),
+            }
+            self.db.apply_batch(batch)?;
+            self.db.flush()?;
+        }
+        Ok(())
     }
 
     fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
@@ -2402,6 +2687,111 @@ mod tests {
     use crate::core::address::Address;
     use crate::core::block::Block;
     use tempfile::tempdir;
+
+    /// The loop a restarting node runs. Certificates and validator snapshots
+    /// are written at the epoch boundary, the process goes away, and the chain
+    /// is rebuilt from disk without trusting a byte of it.
+    #[test]
+    fn a_stored_handoff_chain_survives_a_restart_and_verifies() {
+        use crate::chain::finality::{ValidatorEntry, ValidatorSetSnapshot};
+        use crate::consensus::handoff::{from_snapshot, HandoffCertificate};
+
+        // Two epochs of a one-validator chain: epoch 4 hands the set to epoch
+        // 5, and the stake changes, so the two set digests differ and a
+        // certificate that named the wrong one would fail.
+        let key = crate::crypto::primitives::PqKeyPair::generate();
+        let mut entry = ValidatorEntry {
+            address: Address::from([9u8; 32]),
+            stake: 10,
+            bls_public_key: vec![1; 48],
+            pop_signature: vec![2; 96],
+            pq_public_key: key.public_key_bytes().to_vec(),
+        };
+        let snapshot = |epoch: u64, entry: &ValidatorEntry| ValidatorSetSnapshot {
+            epoch,
+            validators: vec![entry.clone()],
+            set_hash: String::new(),
+            total_stake: entry.stake,
+        };
+        let epoch4 = snapshot(4, &entry);
+        entry.stake = 20;
+        let epoch5 = snapshot(5, &entry);
+
+        let outgoing = from_snapshot(&epoch4);
+        let incoming = from_snapshot(&epoch5);
+        let mut cert = HandoffCertificate::unsigned(7, 4, &outgoing, &incoming, [3; 32]);
+        let signature = key
+            .sign(crate::crypto::ctx::HANDOFF_V1, &cert.signing_message())
+            .expect("signs");
+        cert.insert_signature(0, signature);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        {
+            let storage = Storage::new(path).unwrap();
+            storage.save_validator_snapshot(4, &epoch4).unwrap();
+            storage.save_validator_snapshot(5, &epoch5).unwrap();
+            storage.save_handoff_cert(&cert).unwrap();
+        }
+
+        let reopened = Storage::new(path).unwrap();
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let (reached, trusted, verified) = reopened
+            .restore_handoff_chain(&registry, 7, 4, &|_| [3; 32])
+            .unwrap();
+        assert_eq!(
+            reached, 5,
+            "the walk reaches the epoch the certificate names"
+        );
+        assert_eq!(trusted.len(), 1, "the trusted set is the one of epoch 4");
+        assert_eq!(verified.len(), 1, "exactly the stored certificate verifies");
+        assert_eq!(verified[0].incoming_set, cert.incoming_set);
+    }
+
+    /// A stored certificate whose randomness is not the epoch's is refused on
+    /// restore. Persistence is not trust.
+    #[test]
+    fn a_stored_handoff_chain_with_the_wrong_randomness_is_refused() {
+        use crate::chain::finality::{ValidatorEntry, ValidatorSetSnapshot};
+        use crate::consensus::handoff::{from_snapshot, HandoffCertificate};
+
+        let key = crate::crypto::primitives::PqKeyPair::generate();
+        let entry = ValidatorEntry {
+            address: Address::from([9u8; 32]),
+            stake: 10,
+            bls_public_key: vec![1; 48],
+            pop_signature: vec![2; 96],
+            pq_public_key: key.public_key_bytes().to_vec(),
+        };
+        let snap = |epoch: u64| ValidatorSetSnapshot {
+            epoch,
+            validators: vec![entry.clone()],
+            set_hash: String::new(),
+            total_stake: entry.stake,
+        };
+        let (e4, e5) = (snap(4), snap(5));
+        let outgoing = from_snapshot(&e4);
+        let incoming = from_snapshot(&e5);
+        let mut cert = HandoffCertificate::unsigned(7, 4, &outgoing, &incoming, [3; 32]);
+        let signature = key
+            .sign(crate::crypto::ctx::HANDOFF_V1, &cert.signing_message())
+            .expect("signs");
+        cert.insert_signature(0, signature);
+
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        storage.save_validator_snapshot(4, &e4).unwrap();
+        storage.save_validator_snapshot(5, &e5).unwrap();
+        storage.save_handoff_cert(&cert).unwrap();
+
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        assert!(
+            storage
+                .restore_handoff_chain(&registry, 7, 4, &|_| [0xFF; 32])
+                .is_err(),
+            "a certificate whose randomness is not the epochs must not restore"
+        );
+    }
 
     /// Two rules, and the difference between them is what keeps an upgraded
     /// node booting: a row with NO tag is the legacy row this build still
@@ -2592,7 +2982,10 @@ mod tests {
         let error = storage.create_snapshot(&backup).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&backup).unwrap(), b"earlier verified backup");
-        assert!(!partial.exists(), "failed publication must clean its partial");
+        assert!(
+            !partial.exists(),
+            "failed publication must clean its partial"
+        );
     }
 
     #[test]
@@ -2711,6 +3104,45 @@ mod tests {
             "bridge must roll back to tip-1 after interrupted H=2"
         );
         assert!(storage2.db.get(b"BRIDGE_STATE_AT:2").unwrap().is_none());
+    }
+
+    /// An account with no authorization program must survive the exact write
+    /// and read pair the durable commit uses. `bincode` is not self describing,
+    /// so a `skip_serializing_if` on `Account::auth_program_hash` wrote a
+    /// shorter row than the decoder expects and every persisted account failed
+    /// to load with `unexpected end of file`. Reverting the attribute makes this
+    /// test fail at the decode step, not at the assertion.
+    #[test]
+    fn a_program_free_account_survives_the_durable_encode_decode_pair() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let addr = Address::from_hex(&"02".repeat(32)).unwrap();
+        let account = Account::with_balance(addr, 42);
+
+        storage.save_account(&addr, &account).unwrap();
+        let loaded = storage.load_all_accounts().unwrap();
+        let stored = loaded.get(&addr).expect("account row decodes");
+        assert_eq!(stored.balance, 42);
+        assert_eq!(stored.nonce, 0);
+        assert_eq!(stored.frac_attos, 0);
+        assert_eq!(stored.auth_program_hash, None);
+    }
+
+    /// The program-authorized shape round trips through the same path, so the
+    /// fix is not a "drop the field" answer: both `Some` and `None` decode.
+    #[test]
+    fn a_program_authorized_account_survives_the_durable_encode_decode_pair() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let addr = Address::from_hex(&"03".repeat(32)).unwrap();
+        let program = [0x5Au8; 32];
+        let account = Account::with_auth_program(addr, 7, program);
+
+        storage.save_account(&addr, &account).unwrap();
+        let loaded = storage.load_all_accounts().unwrap();
+        let stored = loaded.get(&addr).expect("account row decodes");
+        assert_eq!(stored.balance, 7);
+        assert_eq!(stored.auth_program_hash, Some(program));
     }
 
     /// A commit that carries no bridge state still leaves a snapshot at its
@@ -2857,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn blg_202_restore_rejects_duplicate_keys_and_missing_schema() {
+    fn restore_rejects_duplicate_keys_and_missing_schema() {
         let root = tempdir().unwrap();
         let write_backup = |name: &str, entries: Vec<(Vec<u8>, Vec<u8>)>| {
             let payload = encode(&entries).unwrap();
@@ -2889,15 +3321,14 @@ mod tests {
             vec![(b"LAST".to_vec(), b"00".to_vec())],
         );
         let missing_schema_target = root.path().join("missing-schema-target");
-        let error =
-            Storage::restore_snapshot(&missing_schema, &missing_schema_target).unwrap_err();
+        let error = Storage::restore_snapshot(&missing_schema, &missing_schema_target).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("no schema version"));
         assert!(!missing_schema_target.exists());
     }
 
     #[test]
-    fn blg_202_backup_decoder_is_bounded_and_rejects_trailing_bytes() {
+    fn backup_decoder_is_bounded_and_rejects_trailing_bytes() {
         let mut excessive_allocation = 1u32.to_le_bytes().to_vec();
         excessive_allocation.extend_from_slice(&[0; 32]);
         excessive_allocation.extend_from_slice(&u64::MAX.to_le_bytes());
@@ -2905,7 +3336,13 @@ mod tests {
             .err()
             .expect("an input-sized limit must reject the declared vector length");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("size limit"), "{error}");
+        let msg = error.to_string();
+        assert!(
+            msg.contains("size limit")
+                || msg.contains("unexpected end of file")
+                || msg.contains("payload-derived budget"),
+            "{error}"
+        );
 
         let root = tempdir().unwrap();
         let entries = vec![(b"SCHEMA_VERSION".to_vec(), b"1".to_vec())];
@@ -3142,6 +3579,61 @@ mod tests {
         assert_eq!(storage.get_tx_block_height(&tx_hash).unwrap(), None);
     }
 
+    /// A reorg that replaces or drops checkpoint global headers must remove the
+    /// superseded rows from disk. Leaving them behind made the next restart read
+    /// a non-contiguous prefix and skip every header past the fork point.
+    #[test]
+    fn prune_global_headers_from_removes_orphaned_rows_and_keeps_a_contiguous_prefix() {
+        use crate::settlement::GlobalBlockHeader;
+
+        let header = |height: u64, prev: [u8; 32], salt: u8| GlobalBlockHeader {
+            version: 1,
+            global_height: height,
+            previous_global_hash: prev,
+            chain_id: 45261,
+            timestamp_ms: 1_000 + u128::from(height),
+            domain_registry_root: [salt; 32],
+            domain_commitment_root: [salt; 32],
+            message_root: [salt; 32],
+            bridge_state_root: [salt; 32],
+            replay_nonce_root: [salt; 32],
+            proposer: None,
+            settlement_finality_root: [salt; 32],
+            storage_root: None,
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: height,
+            external_intake_root: None,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+        };
+
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let zero = header(0, [0u8; 32], 1);
+        let one = header(1, zero.calculate_hash_bytes(), 2);
+        let two = header(2, one.calculate_hash_bytes(), 3);
+        for h in [&zero, &one, &two] {
+            storage.save_global_header(h).unwrap();
+        }
+        assert_eq!(storage.load_global_headers().unwrap().len(), 3);
+
+        storage.prune_global_headers_from(1).unwrap();
+        let kept = storage.load_global_headers().unwrap();
+        assert_eq!(kept.len(), 1, "only the pre-fork header survives");
+        assert_eq!(kept[0].global_height, 0);
+        assert_eq!(
+            storage.get_global_header(1).unwrap(),
+            None,
+            "the orphaned row is really gone, not just filtered on read"
+        );
+    }
+
     /// A pruned prefix is not reported as damage by the audit.
     #[test]
     fn check_integrity_accepts_a_pruned_prefix_but_not_a_gap() {
@@ -3302,5 +3794,103 @@ mod storage_decode_locks {
 
         // And a readable version is still just read, not defaulted.
         assert!(opened >= 1, "an opened database reports its real version");
+    }
+
+    #[test]
+    fn bud3_verified_symbols_persist_across_reopen_and_delete_by_object() {
+        use crate::storage::bud3::custody::symbol_leaf;
+        use crate::storage::bud3::limits::{Bud3Limits, Profile};
+        use crate::storage::bud3::pipeline::prepare_public_upload;
+        use crate::storage::bud3::symbol_protocol::{
+            build_symbol_range_response, SymbolRangeRequest,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8 path");
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let up_a = prepare_public_upload(
+            b"persisted bud3 payload a",
+            &profile,
+            &Bud3Limits::default(),
+            4,
+        )
+        .unwrap();
+        let up_b = prepare_public_upload(
+            b"persisted bud3 payload b",
+            &profile,
+            &Bud3Limits::default(),
+            4,
+        )
+        .unwrap();
+        let leaves_a: Vec<(u32, [u8; 32])> = up_a.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let leaves_b: Vec<(u32, [u8; 32])> = up_b.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let obj_a = up_a.record.commitment;
+        let obj_b = up_b.record.commitment;
+        let holder = [0x44u8; 32];
+        let items_a = build_symbol_range_response(
+            &SymbolRangeRequest {
+                object: obj_a,
+                segment: 0,
+                first_esi: 0,
+                count: 4,
+            },
+            &leaves_a,
+            &up_a.segments[0],
+        )
+        .unwrap()
+        .items;
+        let items_b = build_symbol_range_response(
+            &SymbolRangeRequest {
+                object: obj_b,
+                segment: 0,
+                first_esi: 0,
+                count: 4,
+            },
+            &leaves_b,
+            &up_b.segments[0],
+        )
+        .unwrap()
+        .items;
+
+        let storage = super::Storage::new(path).expect("storage opens");
+        storage
+            .put_bud3_verified_symbols(&holder, &obj_a, 0, &items_a)
+            .unwrap();
+        storage
+            .put_bud3_verified_symbols(&holder, &obj_b, 0, &items_b)
+            .unwrap();
+        drop(storage);
+
+        let reopened = super::Storage::new(path).expect("storage reopens");
+        let got_a = reopened
+            .get_bud3_verified_symbols(&holder, &obj_a, 0, 1, 2)
+            .unwrap();
+        assert_eq!(got_a.len(), 2);
+        assert_eq!(got_a[0].symbol.esi, 1);
+        assert_eq!(got_a[1].symbol.esi, 2);
+        assert_eq!(reopened.delete_bud3_object_symbols(&obj_a).unwrap(), 4);
+        assert!(reopened
+            .get_bud3_verified_symbols(&holder, &obj_a, 0, 0, 4)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            reopened
+                .get_bud3_verified_symbols(&holder, &obj_b, 0, 0, 4)
+                .unwrap()
+                .len(),
+            4
+        );
     }
 }

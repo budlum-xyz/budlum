@@ -1,10 +1,11 @@
 //! Sui `TransactionData` + `Ed25519` intent-message foreign envelope decoder (
 //! `Section 8.6.2`, `ForeignScheme::SuiEd25519`).
 //!
-//! Enforces `Section 1.5` launch-closure on testnet `45261` until
-//! `PROPOSED_SUI_ACTIVATION_HEIGHT` (`foreign_sui_is_closed_on_testnet`), verifies
+//! Closed by default on public testnet `45261` until an explicit activation
+//! height (`foreign_sui_is_closed_on_testnet`), verifies
 //! `Ed25519` signatures (`0x00 || sig64 || pk32`) over `BLAKE2b-256([0, 0, 0] || tx_bytes)`,
 //! and derives the 32-byte Sui address `BLAKE2b-256(0x00 || pk32)`.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use std::fmt;
 
@@ -13,10 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution::coordinator::assets::BUDLUM_TESTNET_CHAIN_ID;
 
-/// Proposed activation height for Sui foreign envelopes on testnet `45261`.
+/// Explicit activation fixture height; the public-testnet default remains closed.
 ///
 /// Convenience: shared by Sui foreign-envelope policy and RPC read/submit hooks.
-pub const PROPOSED_SUI_ACTIVATION_HEIGHT: u64 = 50_000;
+pub const PROPOSED_SUI_ACTIVATION_HEIGHT: u64 = 0;
 
 /// Sui `Ed25519` signature scheme flag byte (`0x00`).
 ///
@@ -152,9 +153,8 @@ pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
             let Some(s) = BLAKE2B_SIGMA.get(round % 10) else {
                 continue;
             };
-            let mw = |si: usize| -> u64 {
-                s.get(si).and_then(|&mi| m.get(mi)).copied().unwrap_or(0)
-            };
+            let mw =
+                |si: usize| -> u64 { s.get(si).and_then(|&mi| m.get(mi)).copied().unwrap_or(0) };
             blake2b_g(&mut v, 0, 4, 8, 12, mw(0), mw(1));
             blake2b_g(&mut v, 1, 5, 9, 13, mw(2), mw(3));
             blake2b_g(&mut v, 2, 6, 10, 14, mw(4), mw(5));
@@ -233,7 +233,7 @@ impl Default for SuiActivationPolicy {
 }
 
 impl SuiActivationPolicy {
-    /// Launch posture on testnet `45261`: closed until `PROPOSED_SUI_ACTIVATION_HEIGHT`.
+    /// Launch posture on testnet `45261`: closed until explicit activation.
     ///
     /// Convenience: default launch policy for `Foreign::Sui`.
     #[must_use]
@@ -241,7 +241,7 @@ impl SuiActivationPolicy {
         Self {
             chain_id: BUDLUM_TESTNET_CHAIN_ID,
             block_height: 0,
-            activation_height: Some(PROPOSED_SUI_ACTIVATION_HEIGHT),
+            activation_height: None,
         }
     }
 
@@ -250,8 +250,11 @@ impl SuiActivationPolicy {
     /// Convenience: queried before decoding `Foreign::Sui` envelopes.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        if self.chain_id != BUDLUM_TESTNET_CHAIN_ID {
+        if self.chain_id == budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID {
             return true;
+        }
+        if self.chain_id != BUDLUM_TESTNET_CHAIN_ID {
+            return false;
         }
         match self.activation_height {
             Some(h) => self.block_height >= h,
@@ -290,9 +293,15 @@ pub struct DecodedSuiTx {
 /// Refusal reasons when decoding a Sui foreign envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuiEnvelopeError {
-    ClosedOnTestnet { height: u64, activation: Option<u64> },
+    ClosedOnTestnet {
+        height: u64,
+        activation: Option<u64>,
+    },
     MalformedEnvelope(String),
-    WrongChainId { expected: u64, actual: u64 },
+    WrongChainId {
+        expected: u64,
+        actual: u64,
+    },
     InvalidSignatureLength(usize),
     UnsupportedSignatureScheme(u8),
     InvalidPublicKey,
@@ -309,7 +318,10 @@ impl fmt::Display for SuiEnvelopeError {
             ),
             Self::MalformedEnvelope(m) => write!(f, "malformed Sui envelope: {m}"),
             Self::WrongChainId { expected, actual } => {
-                write!(f, "Sui chain_id mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "Sui chain_id mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::InvalidSignatureLength(n) => {
                 write!(f, "Sui Ed25519 signature must be 97 bytes, got {n}")
@@ -329,6 +341,15 @@ impl std::error::Error for SuiEnvelopeError {}
 /// Decode and strictly verify a [`SignedSuiEnvelope`] under `policy`.
 ///
 /// Convenience: coordinator and `sui_executeTransactionBlock` admission verifier.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+/// Maximum raw JSON envelope byte length for `Foreign::Sui` (`256 KiB`).
+pub const MAX_SUI_ENVELOPE_BYTES: usize = 256 * 1024;
+/// Maximum inner serialized `SuiTransactionData` byte length (`128 KiB`).
+pub const MAX_SUI_TX_DATA_BYTES: usize = 128 * 1024;
+
 pub fn decode_and_recover_sui_tx(
     raw_envelope: &[u8],
     policy: SuiActivationPolicy,
@@ -339,8 +360,18 @@ pub fn decode_and_recover_sui_tx(
             activation: policy.activation_height,
         });
     }
+    if raw_envelope.len() > MAX_SUI_ENVELOPE_BYTES {
+        return Err(SuiEnvelopeError::MalformedEnvelope(String::from(
+            "Sui envelope exceeds 256 KiB limit",
+        )));
+    }
     let env: SignedSuiEnvelope = serde_json::from_slice(raw_envelope)
         .map_err(|e| SuiEnvelopeError::MalformedEnvelope(e.to_string()))?;
+    if env.tx_data_bytes.len() > MAX_SUI_TX_DATA_BYTES {
+        return Err(SuiEnvelopeError::MalformedEnvelope(String::from(
+            "Sui tx_data_bytes exceeds 128 KiB limit",
+        )));
+    }
     let sig_len = env.sui_signature.len();
     if sig_len != 97 {
         return Err(SuiEnvelopeError::InvalidSignatureLength(sig_len));
@@ -358,12 +389,18 @@ pub fn decode_and_recover_sui_tx(
     let sig_arr: [u8; 64] = sig_slice
         .try_into()
         .map_err(|_| SuiEnvelopeError::InvalidSignatureLength(sig_len))?;
-    let pk_arr: [u8; 32] = pk_slice.try_into().map_err(|_| SuiEnvelopeError::InvalidPublicKey)?;
+    let pk_arr: [u8; 32] = pk_slice
+        .try_into()
+        .map_err(|_| SuiEnvelopeError::InvalidPublicKey)?;
 
     let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| SuiEnvelopeError::InvalidPublicKey)?;
+    if vk.is_weak() {
+        return Err(SuiEnvelopeError::InvalidPublicKey);
+    }
     let sig = Signature::from_bytes(&sig_arr);
     let signing_digest = sui_transaction_signing_digest(&env.tx_data_bytes);
-    vk.verify_strict(&signing_digest, &sig).map_err(|_| SuiEnvelopeError::BadSignature)?;
+    vk.verify_strict(&signing_digest, &sig)
+        .map_err(|_| SuiEnvelopeError::BadSignature)?;
 
     let data: SuiTransactionData = serde_json::from_slice(&env.tx_data_bytes)
         .map_err(|e| SuiEnvelopeError::MalformedEnvelope(e.to_string()))?;
@@ -413,14 +450,24 @@ mod tests {
         );
     }
 
-    /// Section 1.5 launch-closure gate: `foreign_sui_is_closed_on_testnet`.
+    /// Testnet `45261` launch posture is closed until an explicit activation height.
     #[test]
     fn foreign_sui_is_closed_on_testnet() {
+        let closed = SuiActivationPolicy::default();
+        assert!(!closed.is_active());
+        for chain_id in [45_260, 99_999] {
+            assert!(!SuiActivationPolicy { chain_id, ..closed }.is_active());
+        }
+        assert!(SuiActivationPolicy {
+            chain_id: 45_262,
+            ..closed
+        }
+        .is_active());
         assert_eq!(
-            decode_and_recover_sui_tx(b"{}", SuiActivationPolicy::default()),
+            decode_and_recover_sui_tx(b"{}", closed),
             Err(SuiEnvelopeError::ClosedOnTestnet {
                 height: 0,
-                activation: Some(PROPOSED_SUI_ACTIVATION_HEIGHT),
+                activation: None,
             })
         );
     }

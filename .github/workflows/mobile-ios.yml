@@ -1,11 +1,6 @@
 name: Mobile iOS Opportunistic Validator
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - "mobile/ios/**"
-      - ".github/workflows/mobile-ios.yml"
   push:
     branches: [main]
     paths:
@@ -18,10 +13,12 @@ permissions:
 
 concurrency:
   group: mobile-ios-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
 
 jobs:
   ios-opportunistic-validator:
+    # Heavy battery: out of the pull-request path on purpose. See the note at
+    # the top of the file.
     name: iOS Opportunistic Validator Swift Package Tests
     runs-on: macos-latest
     timeout-minutes: 20

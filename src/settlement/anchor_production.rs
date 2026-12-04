@@ -27,11 +27,11 @@
 //! 3. **Tests.** A self-test signs a probe under every signer and verifies it
 //!    against the ledger key before the first anchor is emitted.
 //!
-//! # VerifyMerkle
+//! # `VerifyMerkle`
 //!
-//! The anchor signature covers a local SHA3 Merkle root, and the VerifyMerkle
+//! The anchor signature covers a local SHA3 Merkle root, and the `VerifyMerkle`
 //! opcode does not run on that path. Only an anchor that carries a
-//! `stark_root` depends on the VerifyMerkle audit. Production mode therefore
+//! `stark_root` depends on the `VerifyMerkle` audit. Production mode therefore
 //! emits aggregate-root anchors without it and refuses a `stark_root` until an
 //! audit record is supplied ([`VerifyMerkleAudit`]).
 
@@ -138,7 +138,7 @@ pub fn verify_ceremony(
     .map_err(AnchorError::CommitteeQuorum)
 }
 
-/// The record of a third-party VerifyMerkle opcode audit. Without one, an
+/// The record of a third-party `VerifyMerkle` opcode audit. Without one, an
 /// anchor may not carry a `stark_root` in production.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyMerkleAudit {
@@ -207,7 +207,7 @@ pub struct ProductionInputs<'a> {
     pub ceremony: Option<&'a CeremonyRecord>,
     /// The cold wallet whose committee attests the ceremony.
     pub cold: &'a ColdWalletState,
-    /// The VerifyMerkle audit record, if any.
+    /// The `VerifyMerkle` audit record, if any.
     pub verifymerkle_audit: Option<VerifyMerkleAudit>,
 }
 
@@ -226,7 +226,7 @@ impl ProductionGrant {
         self.ledger_digest
     }
 
-    /// Whether anchors may carry a `stark_root` (a VerifyMerkle audit is on
+    /// Whether anchors may carry a `stark_root` (a `VerifyMerkle` audit is on
     /// record).
     #[must_use]
     pub fn stark_path_open(&self) -> bool {
@@ -466,12 +466,12 @@ pub struct CheckpointOutcome {
 /// written, under which mode, at which key epoch, with which keys, and the
 /// Root Seal state that follows it.
 ///
-/// The default is the GatedOff stub, so the trace takes the skipped arm and
+/// The default is the `GatedOff` stub, so the trace takes the skipped arm and
 /// nothing is written until a node configures its signers and a mode.
 pub struct AnchorEmission {
     /// Node-local anchor log path. The seal log sits next to it.
     pub log_path: std::path::PathBuf,
-    /// Enforcement mode (GatedOff skips; ProductionApproved needs its grant).
+    /// Enforcement mode (`GatedOff` skips; `ProductionApproved` needs its grant).
     pub mode: AnchorMode,
     /// The key epoch the emitted anchor is signed at.
     pub key_epoch: u32,
@@ -535,6 +535,7 @@ pub fn seal_log_path(anchor_log: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// The seed of the public development anchor key `index` of `chain_id`.
+#[cfg(feature = "wallet-ml-dsa")]
 fn devnet_seed(chain_id: u64, index: u8) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(b"BDLM_DEVNET_ANCHOR_KEY_V1");
@@ -544,6 +545,7 @@ fn devnet_seed(chain_id: u64, index: u8) -> [u8; 32] {
 }
 
 /// The seed of the public development seal key of `chain_id`, 96 bytes.
+#[cfg(feature = "wallet-ml-dsa")]
 fn devnet_seal_seed(chain_id: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     for block in 0u8..3 {
@@ -930,6 +932,7 @@ mod tests {
     fn cold_committee() -> ColdWalletState {
         ColdWalletState::new(ColdWalletPolicy {
             chain_id: DEVNET,
+            epoch_length_blocks: 100,
             max_value_per_settlement_atoms: 1000,
             max_value_per_epoch_atoms: 3000,
             min_height_advance: 1,

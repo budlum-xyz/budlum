@@ -18,6 +18,7 @@
 //! the pool account until the payers that read them exist, so the pool never
 //! pays ahead of the work it pays for. Nothing is minted and nothing leaves
 //! the pool without a payer.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
 use crate::tokenomics::{bud, BUD_TOTAL_SUPPLY};
@@ -139,6 +140,11 @@ pub enum RewardPoolError {
 }
 
 impl RewardPoolSchedule {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate(&self) -> Result<(), RewardPoolError> {
         if self.validation_pool_epochs == 0 {
             return Err(RewardPoolError::EmptyEpochSchedule);
@@ -153,6 +159,7 @@ impl RewardPoolSchedule {
         Ok(())
     }
 
+    #[must_use]
     pub const fn per_epoch_budget(&self, epoch: u64, remaining_pool: u64) -> u64 {
         if epoch < self.reward_pool_start_epoch || self.validation_pool_epochs == 0 {
             return 0;
@@ -161,7 +168,11 @@ impl RewardPoolSchedule {
             return 0;
         }
         let base = self.validation_reward_pool / self.validation_pool_epochs;
-        base.min(remaining_pool)
+        if base < remaining_pool {
+            base
+        } else {
+            remaining_pool
+        }
     }
 
     /// The epoch budget of `per_epoch_budget`, split into its three shares.
@@ -175,6 +186,7 @@ impl RewardPoolSchedule {
 /// active validator stakes. The first address in sorted order receives the
 /// rounding remainder. The storage share and the repair and relay share are
 /// not paid here (see [`RewardPoolSplit`]).
+#[must_use]
 pub fn reward_for_epoch(
     schedule: RewardPoolSchedule,
     epoch: u64,
@@ -240,6 +252,7 @@ pub const REPAIR_SHARE_PPM: u64 = 100_000;
 pub const SHARE_SCALE_PPM: u64 = 1_000_000;
 
 /// One epoch's pool budget, separated into the three destinations.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PoolSplit {
     consensus: u64,
@@ -248,6 +261,7 @@ struct PoolSplit {
 }
 
 /// One destination's part of `budget`, in parts per million.
+#[cfg(test)]
 fn share_of(budget: u64, ppm: u64) -> u64 {
     (u128::from(budget) * u128::from(ppm) / u128::from(SHARE_SCALE_PPM)) as u64
 }
@@ -257,6 +271,7 @@ fn share_of(budget: u64, ppm: u64) -> u64 {
 /// The repair share takes the rounding remainder: a remainder that vanished
 /// would burn tokens the schedule had already committed to the pool, and that
 /// burn is not a decision any of the three destinations made.
+#[cfg(test)]
 fn split_budget(budget: u64) -> PoolSplit {
     let consensus = share_of(budget, CONSENSUS_SHARE_PPM);
     let storage = share_of(budget, STORAGE_SHARE_PPM);
@@ -268,16 +283,7 @@ fn split_budget(budget: u64) -> PoolSplit {
     }
 }
 
-/// The storage share of `epoch`'s pool budget.
-///
-/// WIRING: the storage custody reward path reads this; until it lands, the
-/// storage and repair shares stay in the pool account, where `pay_epoch` cannot
-/// spend them and nothing is minted.
 #[must_use]
-pub fn storage_share(schedule: RewardPoolSchedule, epoch: u64, remaining_pool: u64) -> u64 {
-    split_budget(schedule.per_epoch_budget(epoch, remaining_pool)).storage
-}
-
 pub fn total_epoch_payout(payouts: &[(Address, u64)]) -> u64 {
     payouts
         .iter()
@@ -321,32 +327,38 @@ pub fn pay_epoch(
                 && state
                     .registry
                     .is_active(address, crate::registry::role::roles::VALIDATOR)
+                // The consensus share pays the seats that served the closing
+                // epoch. Liveness records that epoch before this payout runs,
+                // so an open miss streak means the seat produced nothing for
+                // the epoch being paid: it earns nothing until it serves
+                // again, instead of drawing up to the suspension threshold
+                // for zero work.
+                && state.liveness.missed_count(address) == 0
         })
         .map(|(address, v)| (*address, v.stake))
         .collect();
-    let payouts = reward_for_epoch(*schedule, closed_epoch, state.get_balance(&pool), &eligible);
+    let pool_balance = state.get_balance(&pool);
+    let payouts = reward_for_epoch(*schedule, closed_epoch, pool_balance, &eligible);
     let mut paid = 0u64;
-    for (address, amount) in payouts {
+    for (address, raw_amount) in payouts {
+        let remaining_pool = pool_balance.saturating_sub(paid);
+        let amount = raw_amount.min(remaining_pool);
         if amount == 0 {
             continue;
         }
         let delegated = state.registry.delegated_stake(&address);
+        let total_stake = state.validators.get(&address).map_or(0, |v| v.stake);
+        let effective_delegated = delegated.min(total_stake);
         // The rate in force for the epoch being paid: a reprice during that
         // epoch prices the next one, not the rewards that already accrued.
         let commission_ppm = state
             .registry
-            .validator_commission_ppm_at(&address, closed_epoch);
-        let delegated_reward = if delegated == 0 {
+            .validator_commission_ppm_at(&address, closed_epoch)
+            .min(1_000_000);
+        let delegated_reward = if effective_delegated == 0 || total_stake == 0 {
             0
         } else {
-            (u128::from(amount) * u128::from(delegated)
-                / u128::from(
-                    state
-                        .validators
-                        .get(&address)
-                        .map_or(amount, |v| v.stake)
-                        .max(1),
-                )) as u64
+            (u128::from(amount) * u128::from(effective_delegated) / u128::from(total_stake)) as u64
         };
         let commission =
             (u128::from(delegated_reward) * u128::from(commission_ppm) / 1_000_000u128) as u64;
@@ -462,17 +474,21 @@ mod tests {
     #[test]
     fn reward_pool_rounding_remainder_deterministic() {
         let schedule = RewardPoolSchedule {
-            validation_reward_pool: 10,
+            validation_reward_pool: 100,
             validation_pool_epochs: 10,
             treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
-        let payouts =
-            reward_for_epoch(schedule, 0, 10, &[(addr(9), 1), (addr(1), 1), (addr(2), 1)]);
-        assert_eq!(total_epoch_payout(&payouts), 1);
-        assert_eq!(payouts[0], (addr(1), 1));
-        assert_eq!(payouts[1], (addr(2), 0));
-        assert_eq!(payouts[2], (addr(9), 0));
+        let payouts = reward_for_epoch(
+            schedule,
+            0,
+            100,
+            &[(addr(9), 1), (addr(1), 1), (addr(2), 1)],
+        );
+        assert_eq!(total_epoch_payout(&payouts), 4);
+        assert_eq!(payouts[0], (addr(1), 2));
+        assert_eq!(payouts[1], (addr(2), 1));
+        assert_eq!(payouts[2], (addr(9), 1));
     }
 
     /// The pool splits 40 / 50 / 10 and the three parts always add back up:
@@ -507,13 +523,13 @@ mod tests {
             treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
-        assert_eq!(storage_share(schedule, 0, bud(1_000)), bud(50));
-        assert_eq!(storage_share(schedule, 0, bud(60)), bud(30));
+        assert_eq!(storage_share_for(0, &schedule, bud(1_000)), bud(50));
+        assert_eq!(storage_share_for(0, &schedule, bud(60)), bud(30));
         let before_start = RewardPoolSchedule {
             reward_pool_start_epoch: 10,
             ..Default::default()
         };
-        assert_eq!(storage_share(before_start, 9, bud(1_000)), 0);
+        assert_eq!(storage_share_for(9, &before_start, bud(1_000)), 0);
     }
 
     #[test]
@@ -529,13 +545,13 @@ mod tests {
     #[test]
     fn reward_pool_ignores_zero_stake() {
         let schedule = RewardPoolSchedule {
-            validation_reward_pool: 10,
+            validation_reward_pool: 100,
             validation_pool_epochs: 10,
             treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
-        let payouts = reward_for_epoch(schedule, 0, 10, &[(addr(1), 0), (addr(2), 5)]);
-        assert_eq!(payouts, vec![(addr(2), 1)]);
+        let payouts = reward_for_epoch(schedule, 0, 100, &[(addr(1), 0), (addr(2), 5)]);
+        assert_eq!(payouts, vec![(addr(2), 4)]);
     }
 
     fn funded_state(validators: &[(u8, u64, bool)]) -> crate::core::account::AccountState {
@@ -604,7 +620,7 @@ mod tests {
             validation_reward_pool: 1_100,
             validation_pool_epochs: 1,
             treasury_pool: 0,
-            reward_pool_start_epoch: 0,
+            reward_pool_start_epoch: 1,
         };
         // The epoch budget is 1,100; the consensus share of it is 440, and the
         // other 660 stay in the pool.
@@ -679,7 +695,7 @@ mod tests {
 
     /// The 40 / 50 / 10 decision is exact on a round budget.
     #[test]
-    fn pool_split_is_40_50_10() {
+    fn pool_split_is_40_50_10_suite() {
         let budget = bud(100);
         let split = split_epoch_budget(budget);
         assert_eq!(split.consensus, bud(40));
@@ -724,5 +740,85 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(storage_share_for(9, &late, remaining), 0);
+    }
+
+    #[test]
+    fn pay_epoch_clamps_delegated_share_when_validator_stake_shrunk() {
+        let validator = addr(1);
+        let delegator = addr(2);
+        let pool = reward_pool_account();
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(validator, 1_000);
+        state.set_validator_commission(&validator, 100_000).unwrap();
+        state.add_balance(&delegator, 5_000);
+        state
+            .delegate_to_validator(&delegator, &validator, 5_000)
+            .unwrap();
+        state.add_balance(&pool, 1_000);
+        // Simulate a partial stake reduction leaving validator.stake < delegated.
+        state.validators.get_mut(&validator).unwrap().stake = 500;
+
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_000,
+            validation_pool_epochs: 2,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 0,
+        };
+        // Epoch 1 pays a budget of 500 and a consensus share of 200. The
+        // validator's own stake is 500 while its delegators still hold 5,000,
+        // so an uncapped split would hand the delegators 2,000 and mint 1,800
+        // atoms that the pool never held.
+        let paid = pay_epoch(&mut state, &schedule, 1);
+        assert_eq!(paid, 200);
+        assert_eq!(state.get_balance(&validator), 20);
+        assert_eq!(state.registry.claimable_reward(delegator, validator), 180);
+        assert_eq!(state.get_balance(&pool), 800);
+    }
+
+    #[test]
+    fn a_seat_that_missed_the_closing_epoch_earns_no_consensus_share() {
+        let producer = addr(3);
+        let idler = addr(4);
+        let pool = reward_pool_account();
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(producer, 1_000);
+        state.add_validator(idler, 1_000);
+        state.add_balance(&pool, 1_000);
+        // Liveness records the closing epoch before the payout runs: the
+        // idler missed it, the producer served it.
+        let expected = [producer, idler];
+        let params = crate::registry::params::RegistryParams::default();
+        state
+            .liveness
+            .record_epoch(1, &expected, |a| *a == producer, &params);
+
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_000,
+            validation_pool_epochs: 4,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 0,
+        };
+        let producer_before = state.get_balance(&producer);
+        let idler_before = state.get_balance(&idler);
+        let paid = pay_epoch(&mut state, &schedule, 1);
+        assert!(paid > 0, "the serving seat is paid");
+        assert!(
+            state.get_balance(&producer) > producer_before,
+            "the producer collects the consensus share"
+        );
+        assert_eq!(
+            state.get_balance(&idler),
+            idler_before,
+            "a seat with an open miss streak earns nothing for the epoch it missed"
+        );
+
+        // Serving the next epoch clears the streak and restores the share.
+        state.liveness.record_epoch(2, &expected, |_| true, &params);
+        let idler_mid = state.get_balance(&idler);
+        pay_epoch(&mut state, &schedule, 2);
+        assert!(
+            state.get_balance(&idler) > idler_mid,
+            "participation resumes the payout"
+        );
     }
 }

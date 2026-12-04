@@ -9,7 +9,7 @@
 //!    adapter name `"ai-inference-threshold"`; the runtime arm constructed the
 //!    storage adapter, whose name is `"storage-attestation-v1"`, and then
 //!    compared the two. Dead wiring: registrable, never finalizable.
-//! 2. **PoA authority sets were unbound.** Both count-weighted branches took
+//! 2. **`PoA` authority sets were unbound.** Both count-weighted branches took
 //!    the authority list from inside the proof and sized the quorum from it,
 //!    while every stake-weighted branch bound its set to
 //!    `domain.validator_set_hash`.
@@ -133,6 +133,7 @@ mod poa_authority_binding {
             pow_parameters: None,
             zk_program_allowlist: Vec::new(),
             plugin_code_hash: None,
+            genesis_state_root: [0u8; 32],
         }
     }
 
@@ -155,7 +156,7 @@ mod poa_authority_binding {
         }
     }
 
-    /// Sign the PoA commitment binding message with each key.
+    /// Sign the `PoA` commitment binding message with each key.
     fn poa_proof(
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
