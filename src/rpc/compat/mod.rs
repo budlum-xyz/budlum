@@ -2,16 +2,19 @@
 //! - Ethereum JSON-RPC (`127.0.0.1:18547`)
 //! - Solana JSON-RPC (`127.0.0.1:18548`)
 //! - Aptos REST (`127.0.0.1:18549`)
-//! - CometBFT RPC & Cosmos LCD (`127.0.0.1:18550` / `127.0.0.1:18551`)
+//! - `CometBFT` RPC & Cosmos LCD (`127.0.0.1:18550` / `127.0.0.1:18551`)
 //!
 //! Every gateway follows the `method_class.rs` discipline: each method's listener
 //! and effect are declared in a single table, and no method mutates consensus
 //! state outside block execution.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 pub mod aptos;
 pub mod cosmos;
 pub mod ethereum;
 pub mod solana;
+pub mod starknet;
+pub mod sui;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,11 +56,7 @@ pub struct CompatMethodClass {
 
 impl CompatMethodClass {
     #[must_use]
-    pub const fn new(
-        name: &'static str,
-        listener: CompatListener,
-        effect: CompatEffect,
-    ) -> Self {
+    pub const fn new(name: &'static str, listener: CompatListener, effect: CompatEffect) -> Self {
         Self {
             name,
             listener,
@@ -219,10 +218,17 @@ pub struct PeerQuotaTracker {
 }
 
 impl PeerQuotaTracker {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn record_and_check(&mut self, peer: &str, max_per_window: u32) -> Result<(), String> {
         let entry = self.counts.entry(peer.to_string()).or_insert(0);
         if *entry >= max_per_window {
-            return Err(format!("peer `{peer}` exceeded RPC window quota ({max_per_window})"));
+            return Err(format!(
+                "peer `{peer}` exceeded RPC window quota ({max_per_window})"
+            ));
         }
         *entry = entry.saturating_add(1);
         Ok(())

@@ -5,21 +5,20 @@
 //! `sui_getLatestCheckpointSequenceNumber`, `sui_getObject`, `suix_getBalance`,
 //! `suix_getAllBalances`) against `AccountState` without mutating consensus state,
 //! and enforces `Section 1.5` launch-closure on `45261` until activation.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::core::account::AccountState;
-use crate::execution::coordinator::accounts::{derive_foreign_account, ForeignScheme};
-use crate::execution::coordinator::bud_unit::account_total_attos;
-use crate::execution::coordinator::foreign::sui::{
-    decode_and_recover_sui_tx, SuiActivationPolicy, PROPOSED_SUI_ACTIVATION_HEIGHT,
-};
-use crate::execution::coordinator::universal_call::resolve_ee_identity;
+use crate::execution::coordinator::alias::{derive_foreign_account, ForeignScheme};
+use crate::execution::coordinator::foreign::sui::{decode_and_recover_sui_tx, SuiActivationPolicy};
 
 /// `1 MIST = 10^9 attoBUD`.
 const ATTO_PER_MIST: u128 = 1_000_000_000;
+/// Maximum Sui RPC request envelope size (1 MiB).
+pub const MAX_SUI_RPC_REQUEST_BYTES: usize = 1 << 20;
 
 /// Canonical Sui coin type string representing native BUD on Sui RPC.
 ///
@@ -74,20 +73,12 @@ fn parse_sui_hex32(raw: &str) -> Option<[u8; 32]> {
 }
 
 fn mist_balance_of(state: &AccountState, sui_addr: &[u8; 32]) -> u64 {
-    let id = budlum_uel_abi::EeIdentity {
-        ee: EeId::MOVE_SUI,
-        id: sui_addr.to_vec(),
-    };
-    let bud_addr = resolve_ee_identity(state, &id)
-        .ok()
-        .or_else(|| derive_foreign_account(ForeignScheme::SuiEd25519, sui_addr).ok());
-    let Some(addr) = bud_addr else {
+    let _ = EeId::MOVE_SUI;
+    let addr = derive_foreign_account(ForeignScheme::SuiEd25519, sui_addr);
+    let Some(acct) = state.accounts.get(&addr) else {
         return 0;
     };
-    let Some(acct) = state.get_account(&addr) else {
-        return 0;
-    };
-    let attos = account_total_attos(acct.balance, acct.frac_attos).unwrap_or(0);
+    let attos = acct.checked_total_attos().unwrap_or(0);
     u64::try_from(attos / ATTO_PER_MIST).unwrap_or(u64::MAX)
 }
 
@@ -104,6 +95,14 @@ pub fn handle_sui_rpc(
             req.id,
             -32050,
             "Move (Sui) RPC is closed on testnet before activation height",
+        );
+    }
+    // strict JSON-RPC 2.0 version enforcement.
+    if req.jsonrpc != "2.0" {
+        return SuiRpcResponse::err(
+            req.id,
+            -32600,
+            &format!("Sui RPC requires jsonrpc \"2.0\", got {:?}", req.jsonrpc),
         );
     }
     match req.method.as_str() {
@@ -189,7 +188,7 @@ mod tests {
     use crate::execution::coordinator::assets::BUDLUM_TESTNET_CHAIN_ID;
 
     #[test]
-    fn sui_rpc_is_closed_on_testnet_before_activation_and_reads_mist_once_active() {
+    fn sui_rpc_is_closed_on_testnet() {
         let mut state = AccountState::new();
         let closed = handle_sui_rpc(
             &state,
@@ -204,17 +203,16 @@ mod tests {
         assert!(closed.error.is_some());
 
         let sui_addr = [0x55u8; 32];
-        let bud_addr = derive_foreign_account(ForeignScheme::SuiEd25519, &sui_addr).unwrap();
+        let bud_addr = derive_foreign_account(ForeignScheme::SuiEd25519, &sui_addr);
         state.add_balance(&bud_addr, 7); // 7 atoms = 7_000 MIST (1 atom = 10^12 attos = 10^3 MIST)
 
-        let active = SuiActivationPolicy {
-            chain_id: BUDLUM_TESTNET_CHAIN_ID,
-            block_height: PROPOSED_SUI_ACTIVATION_HEIGHT,
-            activation_height: Some(PROPOSED_SUI_ACTIVATION_HEIGHT),
-        };
         let bal = handle_sui_rpc(
             &state,
-            active,
+            SuiActivationPolicy {
+                chain_id: BUDLUM_TESTNET_CHAIN_ID,
+                block_height: 100,
+                activation_height: Some(100),
+            },
             SuiRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: json!(2),
@@ -223,5 +221,58 @@ mod tests {
             },
         );
         assert_eq!(bal.result.unwrap()["totalBalance"].as_str(), Some("7000"));
+    }
+
+    #[test]
+    fn sui_rpc_rejects_wrong_jsonrpc_version() {
+        let state = AccountState::new();
+        let policy = SuiActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        let resp = handle_sui_rpc(
+            &state,
+            policy,
+            SuiRpcRequest {
+                jsonrpc: "1.0".into(),
+                id: json!(1),
+                method: "sui_getChainIdentifier".into(),
+                params: vec![],
+            },
+        );
+        assert!(resp.result.is_none() && !resp.error.is_none());
+        assert!(resp.error.is_some());
+        assert!(resp.error.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("2.0"));
+    }
+
+    #[test]
+    fn sui_rpc_rejects_missing_jsonrpc_version() {
+        let state = AccountState::new();
+        let policy = SuiActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        let resp = handle_sui_rpc(
+            &state,
+            policy,
+            SuiRpcRequest {
+                jsonrpc: "".into(),
+                id: json!(1),
+                method: "sui_getChainIdentifier".into(),
+                params: vec![],
+            },
+        );
+        assert!(resp.result.is_none() && !resp.error.is_none());
+        assert!(resp.error.is_some());
+    }
+
+    #[test]
+    fn max_sui_rpc_request_bytes_is_bounded() {
+        assert_eq!(MAX_SUI_RPC_REQUEST_BYTES, 1 << 20);
     }
 }

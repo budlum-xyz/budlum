@@ -4,6 +4,8 @@
 //! `starknet_blockNumber`, `starknet_getNonce`, `starknet_getStorageAt`,
 //! `starknet_getClassHashAt`) without mutating consensus state, and enforces
 //! `Section 1.5` launch-closure on testnet `45261` until activation.
+//! WIRING: unwired - Starknet JSON-RPC HTTP listener remains closed until Section 1.5 Cairo activation.
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,10 +13,12 @@ use serde_json::{json, Value};
 use crate::core::account::AccountState;
 use crate::execution::coordinator::assets::BUDLUM_TESTNET_CHAIN_ID;
 
-/// Proposed activation height for Cairo/Starknet on testnet `45261`.
+/// Explicit activation fixture height; the public-testnet default remains closed.
 ///
-/// Convenience: shared by Starknet RPC policy and launch-closure checks.
-pub const PROPOSED_CAIRO_ACTIVATION_HEIGHT: u64 = 55_000;
+/// Convenience: shared by Starknet RPC policy and activation checks.
+pub const PROPOSED_CAIRO_ACTIVATION_HEIGHT: u64 = 0;
+/// Maximum Starknet RPC request envelope size (1 MiB).
+pub const MAX_STARKNET_RPC_REQUEST_BYTES: usize = 1 << 20;
 
 /// Starknet JSON-RPC specification version supported by this gateway.
 ///
@@ -38,7 +42,7 @@ impl Default for StarknetActivationPolicy {
 }
 
 impl StarknetActivationPolicy {
-    /// Default launch posture on testnet `45261`: closed until `PROPOSED_CAIRO_ACTIVATION_HEIGHT`.
+    /// Default launch posture on testnet `45261`: closed until explicit activation.
     ///
     /// Convenience: default policy for Starknet RPC handlers.
     #[must_use]
@@ -46,7 +50,7 @@ impl StarknetActivationPolicy {
         Self {
             chain_id: BUDLUM_TESTNET_CHAIN_ID,
             block_height: 0,
-            activation_height: Some(PROPOSED_CAIRO_ACTIVATION_HEIGHT),
+            activation_height: None,
         }
     }
 
@@ -55,8 +59,11 @@ impl StarknetActivationPolicy {
     /// Convenience: queried before serving Starknet JSON-RPC requests.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        if self.chain_id != BUDLUM_TESTNET_CHAIN_ID {
+        if self.chain_id == budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID {
             return true;
+        }
+        if self.chain_id != BUDLUM_TESTNET_CHAIN_ID {
+            return false;
         }
         match self.activation_height {
             Some(h) => self.block_height >= h,
@@ -136,6 +143,17 @@ pub fn handle_starknet_rpc(
             "Cairo (Starknet) RPC is closed on testnet before activation height",
         );
     }
+    // strict JSON-RPC 2.0 version enforcement.
+    if req.jsonrpc != "2.0" {
+        return StarknetRpcResponse::err(
+            req.id,
+            -32600,
+            &format!(
+                "Starknet RPC requires jsonrpc \"2.0\", got {:?}",
+                req.jsonrpc
+            ),
+        );
+    }
     match req.method.as_str() {
         "starknet_specVersion" => StarknetRpcResponse::ok(req.id, json!(STARKNET_SPEC_VERSION)),
         "starknet_chainId" => {
@@ -144,6 +162,21 @@ pub fn handle_starknet_rpc(
         }
         "starknet_blockNumber" => StarknetRpcResponse::ok(req.id, json!(policy.block_height)),
         "starknet_getNonce" => {
+            // block_id validation: must be present and valid.
+            if let Some(block_id) = req.params.first() {
+                let valid = match block_id {
+                    Value::String(s) => {
+                        s == "latest" || s == "pending" || parse_felt_hex(s).is_some()
+                    }
+                    Value::Object(obj) => {
+                        obj.contains_key("block_number") || obj.contains_key("block_hash")
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return StarknetRpcResponse::err(req.id, -32602, "invalid block_id");
+                }
+            }
             let Some(addr_str) = req.params.get(1).and_then(Value::as_str) else {
                 return StarknetRpcResponse::err(req.id, -32602, "missing contract_address");
             };
@@ -182,11 +215,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starknet_rpc_is_closed_on_testnet_before_activation_and_serves_reads_once_active() {
+    fn starknet_rpc_is_closed_on_testnet() {
         let state = AccountState::new();
+        let launch = StarknetActivationPolicy::default();
+        assert!(!launch.is_active());
+        for chain_id in [45_260, 99_999] {
+            assert!(!StarknetActivationPolicy { chain_id, ..launch }.is_active());
+        }
+        assert!(StarknetActivationPolicy {
+            chain_id: 45_262,
+            ..launch
+        }
+        .is_active());
         let closed = handle_starknet_rpc(
             &state,
-            StarknetActivationPolicy::default(),
+            launch,
             StarknetRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: json!(1),
@@ -196,14 +239,13 @@ mod tests {
         );
         assert!(closed.error.is_some());
 
-        let active = StarknetActivationPolicy {
-            chain_id: BUDLUM_TESTNET_CHAIN_ID,
-            block_height: PROPOSED_CAIRO_ACTIVATION_HEIGHT,
-            activation_height: Some(PROPOSED_CAIRO_ACTIVATION_HEIGHT),
-        };
         let spec = handle_starknet_rpc(
             &state,
-            active,
+            StarknetActivationPolicy {
+                chain_id: BUDLUM_TESTNET_CHAIN_ID,
+                block_height: 100,
+                activation_height: Some(100),
+            },
             StarknetRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: json!(2),
@@ -212,5 +254,62 @@ mod tests {
             },
         );
         assert_eq!(spec.result.unwrap().as_str(), Some("0.7.1"));
+    }
+
+    #[test]
+    fn starknet_rpc_rejects_wrong_jsonrpc_version() {
+        let state = AccountState::new();
+        let policy = StarknetActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        let resp = handle_starknet_rpc(
+            &state,
+            policy,
+            StarknetRpcRequest {
+                jsonrpc: "1.0".into(),
+                id: json!(1),
+                method: "starknet_specVersion".into(),
+                params: vec![],
+            },
+        );
+        assert!(resp.result.is_none() && !resp.error.is_none());
+        assert!(resp.error.is_some());
+        assert!(resp.error.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("2.0"));
+    }
+
+    #[test]
+    fn starknet_rpc_rejects_invalid_block_id() {
+        let state = AccountState::new();
+        let policy = StarknetActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        let resp = handle_starknet_rpc(
+            &state,
+            policy,
+            StarknetRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(1),
+                method: "starknet_getNonce".into(),
+                params: vec![json!(42), json!("0x1234")],
+            },
+        );
+        assert!(resp.result.is_none() && !resp.error.is_none());
+        assert!(resp.error.is_some());
+        assert!(resp.error.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("block_id"));
+    }
+
+    #[test]
+    fn max_starknet_rpc_request_bytes_is_bounded() {
+        assert_eq!(MAX_STARKNET_RPC_REQUEST_BYTES, 1 << 20);
     }
 }
