@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Network and foreground validator custody permissions only. -->
-    <!-- REQUEST_IGNORE_BATTERY_OPTIMIZATIONS is deliberately NOT declared (Section 7.9.11). -->
+    <!-- Battery optimization exemption permissions are deliberately omitted (Section 7.9.11). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -14,17 +14,20 @@
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="@string/app_name"
         android:supportsRtl="true">
 
+        <!-- The testnet custody screens. The Garden app (invites, messages,
+             posts, images) that used to launch from this manifest was
+             removed: it now ships as a separate release artifact, outside
+             this repository. This activity is not currently declared as a
+             launcher (no MAIN/LAUNCHER intent-filter); deciding the app's
+             entry point now that Garden is gone is a separate, deliberate
+             product decision, not made by this removal. -->
         <activity
             android:name=".ui.MainActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:exported="false" />
 
         <service
             android:name=".service.ValidatorService"
