@@ -1,23 +1,22 @@
-//! The CosmWasm and Cosmos SDK family.
+//! The `CosmWasm` and Cosmos SDK family.
 //!
 //! * Addresses are 20-byte accounts or 32-byte contract addresses, shown in
 //!   bech32 under the charter's prefix (`wasm`, `osmo`, `neutron`, ...).
 //! * A fungible class is a CW20 contract; a unique class is a CW721
 //!   contract and each asset is its `token_id` string.
-//! * The endpoint is a CosmWasm contract. Its events are `wasm-` events
+//! * The endpoint is a `CosmWasm` contract. Its events are `wasm-` events
 //!   with string attributes; the event type is in `topics[0]`. The parser is
 //!   strict: every attribute is known, none repeats, and
 //!   `_contract_address` (when present) is the emitter.
-//! * The app hash in the CometBFT header commits the contract store, so the
+//! * The app hash in the `CometBFT` header commits the contract store, so the
 //!   class slice is read with an ICS-23 proof (`AccountAndStorageProof`).
 //! * The upgrade authority is the contract's migrate admin.
 //!
 //! WIRING: the block executor reaches this module through the
 //! `SettlementTx::ObjectLayer(Box<ObjectLayerTx>)` door, and RPC reads it
-//! through `bud_getCharter`, `bud_getAssetClass`, `bud_getAsset` and the
-//! other object-layer read methods. Both land in a later step; until then
-//! the state is held by `SettlementRegistries::object_layer` and closed on
-//! the testnet by `ACTIVATION`.
+//! through `bud_getCharter`, `bud_getAssetClass`, `bud_getAsset`, and the
+//! other object-layer read methods (all active from genesis on testnet
+//! `45261` and devnet `45262`).
 
 use crate::core::address::Address;
 use crate::cross_domain::external::spec::{FinalityKind, TimeUnit};
@@ -173,6 +172,10 @@ impl FamilyProfile for CosmWasmFamily {
             AssetKind::Fungible => "cw20",
             AssetKind::Unique => "cw721",
         }
+    }
+
+    fn home_key_scheme(&self) -> crate::object_layer::tx::HomeKeyScheme {
+        crate::object_layer::tx::HomeKeyScheme::CosmosSecp256k1
     }
 
     fn finality(&self) -> FamilyFinality {
