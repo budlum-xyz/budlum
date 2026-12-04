@@ -10,6 +10,7 @@
 //! (a dead socket, a missed deadline, a protocol violation) is a
 //! [`TransportError`]: the non-deterministic class, on which the coordinator
 //! must not write anything.
+//! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
 
 use crate::frame::{read_frame, write_frame, FrameError, ABI_VERSION};
 pub use crate::host::panic_digest;
@@ -207,7 +208,55 @@ fn identity_arg(value: Option<pb::Identity>) -> Result<EeIdentity, HostError> {
         .map_err(|e: WireError| HostError::Invalid(e.to_string()))
 }
 
-fn answer_host_request(access: &mut HostAccess<'_>, request: pb::HostRequest) -> pb::HostResponse {
+fn ee_namespace_allowed(ee: EeId, ns: &Namespace, key: &[u8], is_write: bool) -> bool {
+    let s = ns.as_str();
+    if s == "mock/state" {
+        return true;
+    }
+    if !is_write && s == "ee/alias" {
+        return matches!(
+            ee,
+            EeId::BUDZERO
+                | EeId::EVM
+                | EeId::WASM
+                | EeId::SVM
+                | EeId::MOVE
+                | EeId::MOVE_SUI
+                | EeId::CAIRO
+                | EeId::NEAR_WASM
+                | EeId::POLKAVM
+                | EeId::TVM
+                | EeId::UTXO
+                | EeId::PLUTUS
+                | EeId::RV32
+        );
+    }
+    if s == "uel/assets" {
+        return ee == EeId::EVM && key.starts_with(b"uol:");
+    }
+    match ee {
+        EeId::BUDZERO => s.starts_with("ee/budzero/"),
+        EeId::EVM => s.starts_with("ee/evm/"),
+        EeId::WASM => s.starts_with("ee/wasm/"),
+        EeId::SVM => s.starts_with("ee/svm/"),
+        EeId::MOVE => s.starts_with("ee/move/"),
+        EeId::MOVE_SUI => s.starts_with("ee/sui/"),
+        EeId::CAIRO => s.starts_with("ee/cairo/"),
+        EeId::NEAR_WASM => s.starts_with("ee/near/"),
+        EeId::POLKAVM => s.starts_with("ee/polkavm/"),
+        EeId::TVM => s.starts_with("ee/tvm/"),
+        EeId::UTXO => s.starts_with("ee/utxo/"),
+        EeId::PLUTUS => s.starts_with("ee/plutus/"),
+        EeId::RV32 => s.starts_with("ee/rv32/"),
+        _ => false,
+    }
+}
+
+fn answer_host_request(
+    caller_ee: EeId,
+    access: &mut HostAccess<'_>,
+    request: pb::HostRequest,
+) -> pb::HostResponse {
     use pb::host_request::Op;
     let Some(op) = request.op else {
         return host_error(&HostError::Invalid("empty host request".into()));
@@ -217,6 +266,13 @@ fn answer_host_request(access: &mut HostAccess<'_>, request: pb::HostRequest) ->
         Op::Read(read) => Namespace::new(&read.namespace)
             .map_err(|e| HostError::Invalid(e.to_string()))
             .and_then(|ns| {
+                if !ee_namespace_allowed(caller_ee, &ns, &read.key, false) {
+                    return Err(HostError::Denied(format!(
+                        "EE 0x{:02x} may not read namespace {}",
+                        caller_ee.0,
+                        ns.as_str()
+                    )));
+                }
                 let reader: &dyn HostRead = match access {
                     HostAccess::Full(host) => &**host,
                     HostAccess::ReadOnly(host) => *host,
@@ -246,19 +302,42 @@ fn answer_host_request(access: &mut HostAccess<'_>, request: pb::HostRequest) ->
                 Op::Write(write) => Namespace::new(&write.namespace)
                     .map_err(|e| HostError::Invalid(e.to_string()))
                     .and_then(|ns| {
+                        if !ee_namespace_allowed(caller_ee, &ns, &write.key, true) {
+                            return Err(HostError::Denied(format!(
+                                "EE 0x{:02x} may not write namespace {}",
+                                caller_ee.0,
+                                ns.as_str()
+                            )));
+                        }
                         let value = write.has_value.then_some(write.value.as_slice());
                         host.write(&ns, &write.key, value)
                     })
                     .map(|()| host_ok()),
                 Op::UniversalCall(call) => UniversalCall::try_from(call)
                     .map_err(|e| HostError::Invalid(e.to_string()))
-                    .and_then(|call| host.universal_call(call))
+                    .and_then(|call| {
+                        if call.from.ee != caller_ee {
+                            return Err(HostError::Denied(format!(
+                                "EE 0x{:02x} may not forge UniversalCall from EE 0x{:02x}",
+                                caller_ee.0, call.from.ee.0
+                            )));
+                        }
+                        host.universal_call(call)
+                    })
                     .map(|result| pb::HostResponse {
                         result: Some(pb::host_response::Result::Universal((&result).into())),
                     }),
                 Op::EmitLog(log) => EeLog::try_from(log)
                     .map_err(|e| HostError::Invalid(e.to_string()))
-                    .and_then(|log| host.emit_log(log))
+                    .and_then(|log| {
+                        if log.emitter.ee != caller_ee {
+                            return Err(HostError::Denied(format!(
+                                "EE 0x{:02x} may not emit logs as EE 0x{:02x}",
+                                caller_ee.0, log.emitter.ee.0
+                            )));
+                        }
+                        host.emit_log(log)
+                    })
                     .map(|()| host_ok()),
                 Op::Charge(charge) => host
                     .charge(charge.bgu)
@@ -270,12 +349,39 @@ fn answer_host_request(access: &mut HostAccess<'_>, request: pb::HostRequest) ->
                     let amount = transfer.attos.map(BudAmount::from);
                     match (parts, amount) {
                         (Ok((from, to)), Some(amount)) => {
+                            if from.ee != caller_ee || to.ee != caller_ee {
+                                return pb::HostResponse {
+                                    result: Some(pb::host_response::Result::Error(
+                                        (&HostError::Denied(format!(
+                                            "EE 0x{:02x} may only transfer BUD within its own EE",
+                                            caller_ee.0
+                                        )))
+                                            .into(),
+                                    )),
+                                };
+                            }
                             host.bud_transfer(&from, &to, amount.0).map(|()| host_ok())
                         }
                         (Err(e), _) => Err(e),
                         (_, None) => Err(HostError::Invalid("missing amount".into())),
                     }
                 }
+                Op::Checkpoint(cp) => match pb::CheckpointOp::try_from(cp.op) {
+                    Ok(pb::CheckpointOp::Begin) => {
+                        host.checkpoint_begin().map(|id| pb::HostResponse {
+                            result: Some(pb::host_response::Result::CheckpointId(id)),
+                        })
+                    }
+                    Ok(pb::CheckpointOp::Commit) => {
+                        host.checkpoint_commit(cp.id).map(|()| host_ok())
+                    }
+                    Ok(pb::CheckpointOp::Rollback) => {
+                        host.checkpoint_rollback(cp.id).map(|()| host_ok())
+                    }
+                    Ok(pb::CheckpointOp::Unspecified) | Err(_) => {
+                        Err(HostError::Invalid("invalid checkpoint op".into()))
+                    }
+                },
                 Op::Read(_) | Op::BudBalance(_) => Err(HostError::Invalid("unreachable".into())),
             }
         }
@@ -430,6 +536,7 @@ impl EeClient {
         mut access: Option<HostAccess<'_>>,
         deadline: Instant,
     ) -> Result<pb::envelope::Body, TransportError> {
+        let expected_ee = self.expected;
         let result = (|| {
             let stream = self
                 .stream
@@ -453,7 +560,7 @@ impl EeClient {
                 match frame.body {
                     Some(pb::envelope::Body::HostRequest(request)) => {
                         let response = match access.as_mut() {
-                            Some(access) => answer_host_request(access, request),
+                            Some(access) => answer_host_request(expected_ee, access, request),
                             None => {
                                 host_error(&HostError::Denied("this request has no host".into()))
                             }
@@ -622,10 +729,16 @@ impl RemoteHost<'_> {
             pb::host_request::Op::BudBalance(_) => {
                 pb::host_response::Result::Balance(pb::Amount::default())
             }
+            pb::host_request::Op::Checkpoint(cp)
+                if pb::CheckpointOp::try_from(cp.op) == Ok(pb::CheckpointOp::Begin) =>
+            {
+                pb::host_response::Result::CheckpointId(0)
+            }
             pb::host_request::Op::Write(_)
             | pb::host_request::Op::EmitLog(_)
             | pb::host_request::Op::Charge(_)
-            | pb::host_request::Op::BudTransfer(_) => {
+            | pb::host_request::Op::BudTransfer(_)
+            | pb::host_request::Op::Checkpoint(_) => {
                 pb::host_response::Result::Ok(pb::HostEmpty::default())
             }
         };
@@ -758,6 +871,34 @@ impl HostApi for RemoteHost<'_> {
             from: Some(from.into()),
             to: Some(to.into()),
             attos: Some(BudAmount(attos).into()),
+        }))
+    }
+
+    fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+        let response = self.call(pb::host_request::Op::Checkpoint(pb::HostCheckpoint {
+            op: pb::CheckpointOp::Begin as i32,
+            id: 0,
+        }))?;
+        match response.result {
+            Some(pb::host_response::Result::CheckpointId(id)) => Ok(id),
+            Some(pb::host_response::Result::Error(e)) => Err(e
+                .try_into()
+                .unwrap_or_else(|e: WireError| HostError::Invalid(e.to_string()))),
+            _ => Err(HostError::Invalid("unexpected host response".into())),
+        }
+    }
+
+    fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
+        self.expect_ok(pb::host_request::Op::Checkpoint(pb::HostCheckpoint {
+            op: pb::CheckpointOp::Commit as i32,
+            id,
+        }))
+    }
+
+    fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
+        self.expect_ok(pb::host_request::Op::Checkpoint(pb::HostCheckpoint {
+            op: pb::CheckpointOp::Rollback as i32,
+            id,
         }))
     }
 }
@@ -971,5 +1112,110 @@ pub fn serve_connection(
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod caller_identity_tests {
+    use super::*;
+    use crate::{BudAmount, EeIdentity, EeLog, HostError, Namespace, OutOfGas};
+
+    struct DenyAllHost;
+    impl HostRead for DenyAllHost {
+        fn read(&self, _: &Namespace, _: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+            Ok(None)
+        }
+        fn bud_balance(&self, _: &EeIdentity) -> Result<BudAmount, HostError> {
+            Ok(BudAmount(0))
+        }
+    }
+    impl HostApi for DenyAllHost {
+        fn write(&mut self, _: &Namespace, _: &[u8], _: Option<&[u8]>) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn universal_call(&mut self, _: UniversalCall) -> Result<UniversalResult, HostError> {
+            panic!("spoofed universal_call reached host");
+        }
+        fn emit_log(&mut self, _: EeLog) -> Result<(), HostError> {
+            panic!("spoofed emit_log reached host");
+        }
+        fn charge(&mut self, _: u64) -> Result<(), OutOfGas> {
+            Ok(())
+        }
+        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+            Ok(0)
+        }
+        fn checkpoint_commit(&mut self, _: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn checkpoint_rollback(&mut self, _: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn bud_transfer(
+            &mut self,
+            _: &EeIdentity,
+            _: &EeIdentity,
+            _: u128,
+        ) -> Result<(), HostError> {
+            panic!("spoofed bud_transfer reached host");
+        }
+    }
+
+    #[test]
+    fn answer_host_request_refuses_cross_ee_caller_impersonation() {
+        let mut host = DenyAllHost;
+        let mut access = HostAccess::Full(&mut host);
+        let spoofed = EeIdentity {
+            ee: EeId::EVM,
+            id: vec![0xAA; 20],
+        };
+        let to = EeIdentity {
+            ee: EeId::WASM,
+            id: vec![0xBB; 32],
+        };
+        let xfer = pb::HostRequest {
+            op: Some(pb::host_request::Op::BudTransfer(pb::HostTransfer {
+                from: Some((&spoofed).into()),
+                to: Some((&to).into()),
+                attos: Some(BudAmount(1).into()),
+            })),
+        };
+        assert!(matches!(
+            answer_host_request(EeId::WASM, &mut access, xfer).result,
+            Some(pb::host_response::Result::Error(_))
+        ));
+
+        let log = EeLog {
+            emitter: spoofed.clone(),
+            topics: vec![vec![0u8; 32]],
+            data: vec![1],
+        };
+        let emit = pb::HostRequest {
+            op: Some(pb::host_request::Op::EmitLog((&log).into())),
+        };
+        assert!(matches!(
+            answer_host_request(EeId::WASM, &mut access, emit).result,
+            Some(pb::host_response::Result::Error(_))
+        ));
+
+        let ucall = UniversalCall {
+            from: spoofed,
+            to_ee: EeId::SVM,
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: vec![0xCC; 32],
+            },
+            input: vec![],
+            value: BudAmount(0),
+            gas_limit: 1000,
+            is_static: false,
+        };
+        let uc = pb::HostRequest {
+            op: Some(pb::host_request::Op::UniversalCall((&ucall).into())),
+        };
+        assert!(matches!(
+            answer_host_request(EeId::WASM, &mut access, uc).result,
+            Some(pb::host_response::Result::Error(_))
+        ));
     }
 }
