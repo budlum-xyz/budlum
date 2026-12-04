@@ -37,6 +37,7 @@ use crate::crypto::scheme::SchemeStatusRegistry;
 use sha3::{Digest, Sha3_256};
 
 /// The domain tag of the bundle root.
+///
 /// exposed for: the bundle door - `bud_sendTxBundle` and `bud tx bundle` both
 /// speak a root under this tag, so it stays a named constant instead of a
 /// literal copied into three files.
@@ -442,7 +443,10 @@ mod tests {
         let reg = SchemeStatusRegistry::genesis();
 
         let mut bloated = bundle(&acct, 2);
-        bloated.witness.authorization_signatures.push(vec![0xAA; 64]);
+        bloated
+            .witness
+            .authorization_signatures
+            .push((vec![0xBB; 32], vec![0xAA; 64]));
         assert!(matches!(
             bloated.verify_in(&reg),
             Err(BundleError::Signature(_))

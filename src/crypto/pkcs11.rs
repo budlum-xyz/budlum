@@ -1,3 +1,5 @@
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
+
 use crate::crypto::primitives::{BlsKeypair, CryptoError, PqKeyPair};
 use crate::crypto::signer::ConsensusSigner;
 use std::sync::Mutex;
@@ -28,11 +30,11 @@ pub trait HsmPqKey: Send + Sync {
 }
 
 pub struct Pkcs11Signer {
-    /// Read by [`Self::connection_info`] (F12): no dead-code allow here.
+    /// Read by [`Self::connection_info`]: no dead-code allow here.
     module_path: String,
-    /// Read by [`Self::connection_info`] (F12).
+    /// Read by [`Self::connection_info`].
     slot_id: u64,
-    /// Read by [`Self::connection_info`] (F12).
+    /// Read by [`Self::connection_info`].
     token_pin_env: String,
     /// Label that picks the consensus key when the slot holds more than one Ed25519 pair.
     key_label: Option<String>,
@@ -43,7 +45,7 @@ pub struct Pkcs11Signer {
     bls_mechanism: Option<u64>,
     pq_mechanism: Option<u64>,
     strict_vendor_native: bool,
-    /// HSM-held BLS public key, read from the slot's PUBLIC_KEY object
+    /// HSM-held BLS public key, read from the slot's `PUBLIC_KEY` object
     /// `None` when the slot carries no such object.
     bls_public_key_bytes: Option<Vec<u8>>,
     /// HSM-held PQ public key, read the same way.
@@ -74,6 +76,11 @@ struct Pkcs11Inner {
 }
 
 impl Pkcs11Signer {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn new(
         module_path: String,
         slot_id: u64,
@@ -89,9 +96,13 @@ impl Pkcs11Signer {
     /// mechanisms and any vendor failure is fail-closed by
     /// [`Self::require_vendor_native_signing`].
     ///
-    /// F12: there is no software fallback left to load, so this is the same
+    /// There is no software fallback left to load, so this is the same
     /// extractable-free session as [`Self::new`]; the two names are kept
     /// because callers use both and the semantics each name promises.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn new_without_software_fallback(
         module_path: String,
         slot_id: u64,
@@ -101,7 +112,7 @@ impl Pkcs11Signer {
         Self::connect(module_path, slot_id, token_pin_env, key_label)
     }
 
-    /// The HSM connection identity this signer is bound to (F12). Logged at
+    /// The HSM connection identity this signer is bound to. Logged at
     /// startup so an operator can confirm which module and slot answered.
     pub fn connection_info(&self) -> String {
         format!(
@@ -201,7 +212,7 @@ impl Pkcs11Signer {
         })
     }
 
-    /// Read the PUBLIC_KEY object carrying `label`, exactly one.
+    /// Read the `PUBLIC_KEY` object carrying `label`, exactly one.
     ///
     /// Zero objects is `None` - the slot may legitimately hold only the Ed25519
     /// identity. More than one is refused: announcing one consensus key while
@@ -246,6 +257,10 @@ impl Pkcs11Signer {
     /// With both sides present they must match byte for byte; with only the
     /// expectation present it becomes the announced key and the vendor
     /// binding test in [`Self::with_vendor_mechanisms`] proves the pairing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn with_expected_consensus_public_keys(
         mut self,
         bls_public_key: Option<Vec<u8>>,
@@ -311,23 +326,19 @@ impl Pkcs11Signer {
     /// bind the vendor BLS signing mechanism to a named token object.
     ///
     /// The vendor BLS path used to sign through the compiled-in
-    /// [`BLS_DATA_LABEL`] whatever the operator's `pkcs11_key_label` said, so
+    /// `BLS_DATA_LABEL` whatever the operator's `pkcs11_key_label` said, so
     /// the startup binding test could prove a pairing between the announced key
     /// and one object while the node signed with another. Setting the label here
     /// makes the object the operator selected the object that signs.
     ///
     /// Without this call the compiled-in label is used, which is what every
     /// existing deployment does; the difference is that the choice is now
-    /// recorded on the signer and can be read back
-    /// ([`Self::bls_key_label`]) and tested.
+    /// recorded on the signer and can be read back (`bls_key_label`) and tested.
     /// # Errors
     ///
     /// [`CryptoError::KeyGeneration`] when the label is empty or whitespace.
     /// An explicit invalid label never falls back to the compiled-in object.
-    pub fn with_bls_key_label(
-        mut self,
-        label: impl Into<String>,
-    ) -> Result<Self, CryptoError> {
+    pub fn with_bls_key_label(mut self, label: impl Into<String>) -> Result<Self, CryptoError> {
         let label = label.into();
         let kept = Self::bls_label_after_setting(Some(&label)).ok_or_else(|| {
             CryptoError::KeyGeneration(
@@ -342,6 +353,7 @@ impl Pkcs11Signer {
     /// opened the standard PQ key, as recorded on this signer. `None` means the
     /// compiled-in default is in force.
     #[must_use]
+    /// Convenience: exposed for PKCS#11 HSM operator ceremony CLI.
     pub fn key_labels(&self) -> (Option<&str>, Option<&str>) {
         (
             self.bls_key_label.as_deref(),
@@ -350,7 +362,7 @@ impl Pkcs11Signer {
     }
 
     /// Set vendor-native BLS/PQ mechanism IDs.
-    /// Cryptoki 0.12 uses Mechanism::VendorDefined for hardware-native signing.
+    /// Cryptoki 0.12 uses `Mechanism::VendorDefined` for hardware-native signing.
     pub fn with_vendor_mechanisms(
         mut self,
         bls_mech: Option<String>,
@@ -392,20 +404,23 @@ impl Pkcs11Signer {
     /// Announcing one BLS key and signing with another is a consensus fault
     /// with no recovery, so the pairing is proven once at startup against a
     /// fixed message instead of at the first checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn verify_consensus_key_bindings(&self) -> Result<(), CryptoError> {
         const BINDING_MSG: &[u8] = b"BUDLUM_HSM_CONSENSUS_KEY_BINDING_V1";
         // , the second half: a vendor mechanism signs through whichever
         // object carries the label the signer names. When the operator set a
         // key label and the mechanism is configured, the two must be the same
         // binding or the startup test below would prove a pairing between the
-        // announced key and an object nobody selected. That is exactly the
-        // finding: the label was applied after the constructor had already
-        // bound a key, so the proof covered a different key than the one the
-        // node would sign with. Fail closed, and say which side is missing.
+        // announced key and an object nobody selected. Binding invariant: the
+        // label must be applied during construction so the proof covers the exact
+        // key that the node signs with. Fail closed, and say which side is missing.
         // The label that opened the standard PQ key is recorded by
         // `with_standard_pq_key`, so this can only fire if a future path opens
         // the key without going through it. Checked here rather than trusted,
-        // because "no label" is exactly the state the finding describes.
+        // because an unlabelled key fails closed.
         Self::check_standard_key_is_labelled(
             self.standard_pq_key.is_some(),
             self.standard_pq_label.as_deref(),
@@ -474,7 +489,7 @@ impl Pkcs11Signer {
 
     /// Require vendor-native BLS/PQ signing and fail closed on any fallback.
     #[must_use]
-    pub fn require_vendor_native_signing(mut self) -> Self {
+    pub const fn require_vendor_native_signing(mut self) -> Self {
         self.strict_vendor_native = true;
         self
     }
@@ -588,6 +603,11 @@ impl Pkcs11Signer {
         }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn store_bls_key(&self, _keypair: &BlsKeypair) -> Result<(), CryptoError> {
         // HIGH (CWE-922, 2026-08-17): storing a plaintext BLS key in a
         // DATA object is refused in EVERY mode. Hardware custody means
@@ -601,6 +621,11 @@ impl Pkcs11Signer {
         ))
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn store_pq_key(&self, _keypair: &PqKeyPair) -> Result<(), CryptoError> {
         // HIGH (CWE-922, 2026-08-17): the same reasoning - a PQ secret
         // cannot be stored as a DATA object; hardware custody is
@@ -654,6 +679,7 @@ impl Pkcs11Signer {
     /// The slot must hold exactly one Ed25519 key. The older behaviour guessed with
     /// `objects[0]`, so with several keys the identity a node announced and the key it
     /// signed with could differ.
+    #[cfg(test)]
     fn require_single_key(kind: &str, count: usize) -> Result<(), String> {
         Self::require_exactly_one(kind, count, None)
     }
@@ -793,20 +819,20 @@ impl Pkcs11VendorCapabilities {
     /// vendor mechanism. Still requires external audit before mainnet
     /// "non-extractable" claims.
     #[must_use]
-    pub fn vendor_native_signing_configured(&self) -> bool {
+    pub const fn vendor_native_signing_configured(&self) -> bool {
         self.bls_vendor_mechanism.is_some()
             && (self.pq_vendor_mechanism.is_some() || self.pq_standard_mechanism)
     }
 
     /// True when BLS can be signed (vendor path OR software fallback material).
     #[must_use]
-    pub fn bls_signing_available(&self) -> bool {
+    pub const fn bls_signing_available(&self) -> bool {
         self.bls_vendor_mechanism.is_some() || self.bls_software_fallback_present
     }
 
     /// True when PQ can be signed (vendor path OR software fallback material).
     #[must_use]
-    pub fn pq_signing_available(&self) -> bool {
+    pub const fn pq_signing_available(&self) -> bool {
         self.pq_vendor_mechanism.is_some()
             || self.pq_standard_mechanism
             || self.pq_software_fallback_present
@@ -829,7 +855,7 @@ impl Pkcs11Signer {
     }
 
     /// Parse + validate a vendor mechanism id string (hex `0x…` or decimal).
-    /// Rejects zero and values below the conventional CKM_VENDOR_DEFINED base
+    /// Rejects zero and values below the conventional `CKM_VENDOR_DEFINED` base
     /// (`0x80000000`) so misconfigured low IDs fail closed before session use.
     pub fn validate_vendor_mechanism_id(raw: &str) -> Result<u64, CryptoError> {
         let id = Self::parse_mechanism(raw).ok_or_else(|| {
@@ -907,7 +933,7 @@ impl ConsensusSigner for Pkcs11Signer {
                                 "vendor-native BLS signing required, fallback forbidden: {e}"
                             )));
                         }
-                        tracing::warn!("Vendor BLS sign failed ({e}), sw fallback")
+                        tracing::warn!("Vendor BLS sign failed ({e}), sw fallback");
                     }
                 }
             } else if self.strict_vendor_native {
@@ -1007,10 +1033,14 @@ mod tests {
     fn a_slot_with_more_than_one_key_is_refused_not_guessed() {
         assert!(Pkcs11Signer::require_single_key("private", 1).is_ok());
         let none = Pkcs11Signer::require_single_key("private", 0).unwrap_err();
-        assert!(none.contains("No Ed25519 private key found"), "{none}");
+        assert!(
+            none.contains("No Ed25519 private key") && none.contains("found in HSM"),
+            "{none}"
+        );
         let many = Pkcs11Signer::require_single_key("public", 3).unwrap_err();
         assert!(
-            many.starts_with("3 Ed25519 public keys found in HSM slot")
+            many.starts_with("3 Ed25519 public key")
+                && many.contains("found in HSM slot")
                 && many.contains("refusing to guess")
                 && many.contains("key label"),
             "the refusal must count the keys and name the remedy, got: {many}"
@@ -1101,9 +1131,9 @@ mod tests {
 /// Known vendor-defined mechanism ID ranges for supported HSMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pkcs11Vendor {
-    /// YubiHSM 2: vendor mechanisms in 0x8000_0000..0x8000_FFFF range.
+    /// `YubiHSM` 2: vendor mechanisms in `0x8000_0000..0x8000_FFFF` range.
     YubiHsm2,
-    /// Generic PKCS#11 vendor-defined range (CKM_VENDOR_DEFINED = 0x8000_0000).
+    /// Generic PKCS#11 vendor-defined range (`CKM_VENDOR_DEFINED` = `0x8000_0000`).
     Generic,
 }
 
@@ -1112,7 +1142,7 @@ pub enum Pkcs11Vendor {
 pub struct Pkcs11VendorCapability {
     /// Vendor identifier.
     pub vendor: Pkcs11Vendor,
-    /// Mechanism ID (must be >= CKM_VENDOR_DEFINED = 0x8000_0000).
+    /// Mechanism ID (must be >= `CKM_VENDOR_DEFINED` = `0x8000_0000`).
     pub mechanism_id: u64,
     /// Human-readable name.
     pub name: String,
@@ -1120,12 +1150,12 @@ pub struct Pkcs11VendorCapability {
     pub mainnet_allowed: bool,
 }
 
-/// CKM_VENDOR_DEFINED constant from PKCS#11 spec.
+/// `CKM_VENDOR_DEFINED` constant from PKCS#11 spec.
 pub const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
 
-/// Known YubiHSM 2 vendor mechanism IDs for BLS signing.
+/// Known `YubiHSM` 2 vendor mechanism IDs for BLS signing.
 pub const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
-/// Known YubiHSM 2 vendor mechanism IDs for PQ (Dilithium) signing.
+/// Known `YubiHSM` 2 vendor mechanism IDs for PQ (Dilithium) signing.
 pub const YUBIHSM2_CKM_PQ_SIGN: u64 = 0x8000_0002;
 
 impl Pkcs11VendorCapability {
@@ -1164,7 +1194,7 @@ impl Pkcs11VendorCapability {
     }
 }
 
-/// Build the default set of known vendor capabilities for YubiHSM 2.
+/// Build the default set of known vendor capabilities for `YubiHSM` 2.
 pub fn yubihsm2_default_capabilities() -> Vec<Pkcs11VendorCapability> {
     vec![
         Pkcs11VendorCapability {
@@ -1190,7 +1220,7 @@ pub fn yubihsm2_default_capabilities() -> Vec<Pkcs11VendorCapability> {
 /// `mainnet_allowed` was false. `main.rs` checked only that the id parsed and
 /// sat at or above `CKM_VENDOR_DEFINED`, so a mechanism the table explicitly
 /// marks as not-for-mainnet was accepted, and so was one outside the vendor's
-/// own documented range: `validate_mechanism_id` refuses a YubiHSM2 id above
+/// own documented range: `validate_mechanism_id` refuses a `YubiHSM2` id above
 /// `0x8000_FFFF` and nothing asked it.
 ///
 /// The rule, as decided: an id the table knows is governed by the table's
@@ -1338,8 +1368,8 @@ mod vendor_tests {
 
     /// A mechanism outside the vendor's documented range is refused.
     ///
-    /// `validate_mechanism_id` refuses a YubiHSM2 id above `0x8000_FFFF` and
-    /// nothing asked it. Above that range the id is not a YubiHSM2 mechanism
+    /// `validate_mechanism_id` refuses a `YubiHSM2` id above `0x8000_FFFF` and
+    /// nothing asked it. Above that range the id is not a `YubiHSM2` mechanism
     /// at all, so what the token does with it is undefined.
     #[test]
     fn a_mechanism_outside_the_vendor_range_is_refused() {
@@ -1499,8 +1529,7 @@ mod vendor_tests {
         let empty = Pkcs11Signer::bls_label_after_setting(Some(""));
         assert_eq!(Pkcs11Signer::bls_label_after_setting(Some("  \t")), None);
         assert_eq!(
-            empty,
-            None,
+            empty, None,
             "an empty label must not replace the compiled-in default"
         );
 
@@ -1562,16 +1591,16 @@ use crate::crypto::scheme::SchemeId;
 /// SLH-DSA-SHAKE-256s (Root Seal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HsmPqAlgorithm {
-    /// CKK_ML_DSA with CKP_ML_DSA_65: the validator key.
+    /// `CKK_ML_DSA` with `CKP_ML_DSA_65`: the validator key.
     MlDsa65,
-    /// CKK_ML_DSA with CKP_ML_DSA_87.
+    /// `CKK_ML_DSA` with `CKP_ML_DSA_87`.
     MlDsa87,
-    /// CKK_SLH_DSA with CKP_SLH_DSA_SHAKE_256S.
+    /// `CKK_SLH_DSA` with `CKP_SLH_DSA_SHAKE_256S`.
     SlhDsaShake256s,
 }
 
 impl HsmPqAlgorithm {
-    fn scheme(self) -> SchemeId {
+    const fn scheme(self) -> SchemeId {
         match self {
             Self::MlDsa65 => SchemeId::ML_DSA_65,
             Self::MlDsa87 => SchemeId::ML_DSA_87,
@@ -1579,7 +1608,7 @@ impl HsmPqAlgorithm {
         }
     }
 
-    fn key_type(self) -> KeyType {
+    const fn key_type(self) -> KeyType {
         match self {
             Self::MlDsa65 | Self::MlDsa87 => KeyType::ML_DSA,
             Self::SlhDsaShake256s => KeyType::SLH_DSA,
@@ -1594,7 +1623,7 @@ impl HsmPqAlgorithm {
         }
     }
 
-    fn keygen_mechanism(self) -> Mechanism<'static> {
+    const fn keygen_mechanism(self) -> Mechanism<'static> {
         match self {
             Self::MlDsa65 | Self::MlDsa87 => Mechanism::MlDsaKeyPairGen,
             Self::SlhDsaShake256s => Mechanism::SlhDsaKeyPairGen,

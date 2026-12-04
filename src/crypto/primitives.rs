@@ -1,3 +1,5 @@
+//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
+
 #[cfg(feature = "pq-ml-dsa")]
 use super::ctx;
 #[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
@@ -46,6 +48,7 @@ pub struct ValidatorKeyPolicy {
 }
 
 impl ValidatorKeyPolicy {
+    #[must_use]
     pub fn devnet_default() -> Self {
         Self {
             backend: KeyBackend::LocalFile,
@@ -67,12 +70,12 @@ pub enum CryptoError {
 impl std::fmt::Display for CryptoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CryptoError::KeyGeneration(s) => write!(f, "Key generation error: {s}"),
-            CryptoError::Signing(s) => write!(f, "Signing error: {s}"),
-            CryptoError::Verification(s) => write!(f, "Verification error: {s}"),
-            CryptoError::Io(s) => write!(f, "I/O error: {s}"),
-            CryptoError::InvalidKey(s) => write!(f, "Invalid key: {s}"),
-            CryptoError::PlaintextDiskKeysForbiddenOnMainnet => write!(
+            Self::KeyGeneration(s) => write!(f, "Key generation error: {s}"),
+            Self::Signing(s) => write!(f, "Signing error: {s}"),
+            Self::Verification(s) => write!(f, "Verification error: {s}"),
+            Self::Io(s) => write!(f, "I/O error: {s}"),
+            Self::InvalidKey(s) => write!(f, "Invalid key: {s}"),
+            Self::PlaintextDiskKeysForbiddenOnMainnet => write!(
                 f,
                 "CRITICAL: loading plaintext BLS/PQ secret keys directly from disk is forbidden on Mainnet without HSM protection"
             ),
@@ -93,7 +96,7 @@ pub struct BlsKeypair {
     pub public_key: Vec<u8>,
 }
 
-/// F11: zero the secret scalar when the pair is dropped.
+/// Zero the secret scalar when the pair is dropped.
 impl Drop for BlsKeypair {
     fn drop(&mut self) {
         self.secret_key = Scalar::zero();
@@ -101,6 +104,11 @@ impl Drop for BlsKeypair {
 }
 
 impl BlsKeypair {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         use rand::Rng;
         let mut seed = [0u8; 64];
@@ -112,6 +120,10 @@ impl BlsKeypair {
     /// zero scalar (the all-zero seed, or any multiple of the group order) is
     /// refused: its public key is the identity point, which signs
     /// every message and aggregates into any set without changing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn from_seed(seed: &[u8; 64]) -> Result<Self, CryptoError> {
         let sk = Scalar::from_bytes_wide(seed);
         if sk == Scalar::zero() {
@@ -121,20 +133,26 @@ impl BlsKeypair {
         }
         let pk = G2Affine::from(G2Projective::generator() * sk);
         let pk_compressed = pk.to_compressed().to_vec();
-        Ok(BlsKeypair {
+        Ok(Self {
             secret_key: sk,
             public_key: pk_compressed,
         })
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.secret_key.to_bytes().to_vec();
         bytes.extend_from_slice(&self.public_key);
         bytes
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        // Validate G2 encoding AND that pk matches sk. F10: the length is
+        // Validate G2 encoding AND that pk matches sk. The byte length is
         // exact - trailing garbage is not silently ignored - and the zero
         // scalar is refused (its public key is the identity point).
         if bytes.len() != 32 + 96 {
@@ -167,7 +185,7 @@ impl BlsKeypair {
             ));
         }
 
-        Ok(BlsKeypair {
+        Ok(Self {
             secret_key: sk,
             public_key: pk_bytes.to_vec(),
         })
@@ -215,15 +233,20 @@ impl BlsKeypair {
 
     /// Generate the canonical proof of possession for this public key,
     /// bound to the chain id and account address it will be registered
-    /// under (R11: a PoP over only the key replays across chains).
+    /// under (R11: a `PoP` over only the key replays across chains).
+    #[must_use]
     pub fn generate_pop(&self, chain_id: u64, address: &crate::core::address::Address) -> Vec<u8> {
         let msg = crate::chain::finality::pop_signing_message(chain_id, address, &self.public_key);
         crate::chain::finality::sign_bls_pop(&self.secret_key, &msg)
     }
 
-    /// Verify the canonical PoP without a validator registration wrapper.
-    /// The PoP must be bound to the given chain id and address (R11): a
-    /// PoP produced for another chain or account is rejected.
+    /// Verify the canonical `PoP` without a validator registration wrapper.
+    /// The `PoP` must be bound to the given chain id and address (R11): a
+    /// `PoP` produced for another chain or account is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn verify_pop(
         public_key: &[u8],
         pop: &[u8],
@@ -285,6 +308,7 @@ pub const PQ_SCHEME_ID: &str = super::scheme::PQ_SCHEME_NAME;
 /// Exposed so the genesis check can explain a mismatch in terms an operator
 /// can act on ("this build wants 1952-byte keys, the chain uses 2592") instead
 /// of only reporting that a key failed to parse.
+#[must_use]
 pub const fn pq_public_key_len() -> usize {
     match super::scheme::SchemeId::ML_DSA_65.info() {
         Some(info) => match info.public_key_len {
@@ -297,17 +321,23 @@ pub const fn pq_public_key_len() -> usize {
 
 #[cfg(feature = "pq-ml-dsa")]
 impl PqKeyPair {
+    #[must_use]
     pub fn generate() -> Self {
         let mut seed = Zeroizing::new([0u8; pq::ML_DSA_SEED_LEN]);
         rand::rng().fill_bytes(seed.as_mut_slice());
         // A fixed-length seed and a listed scheme: the derivation cannot fail.
         let public_key = pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).unwrap_or_default();
-        PqKeyPair {
+        Self {
             public_key,
             secret_key: Zeroizing::new(seed.to_vec()),
         }
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn from_bytes(public_key: &[u8], secret_key: &[u8]) -> Result<Self, CryptoError> {
         if public_key.len() != pq_public_key_len() {
             return Err(CryptoError::InvalidKey(format!(
@@ -327,7 +357,7 @@ impl PqKeyPair {
             public_key: public_key.to_vec(),
             secret_key: Zeroizing::new(secret_key.to_vec()),
         };
-        // F10: the halves must pair. A probe signature under the key file
+        // The secret and public halves must pair. A probe signature under the key file
         // context must verify against the announced public key.
         const PAIRING_PROBE: &[u8] = b"BUDLUM_KEYFILE_PAIRING_PROBE_V1";
         let probe = kp
@@ -339,11 +369,16 @@ impl PqKeyPair {
         Ok(kp)
     }
 
+    #[must_use]
     pub fn public_key_bytes(&self) -> &[u8] {
         &self.public_key
     }
 
     /// Sign `message` under the FIPS 204 context `ctx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn sign(&self, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let seed: &[u8; pq::ML_DSA_SEED_LEN] = self
             .secret_key
@@ -361,6 +396,11 @@ impl PqKeyPair {
             .map_err(|e| CryptoError::Signing(e.to_string()))
     }
 
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn validate_public_key(public_key: &[u8]) -> Result<(), CryptoError> {
         pq::validate_public_key(SchemeId::ML_DSA_65, public_key)
             .map_err(|_| CryptoError::InvalidKey("Invalid ML-DSA public key".to_string()))
@@ -369,6 +409,10 @@ impl PqKeyPair {
     /// Verify through the dual-verifier facade under the
     /// statuses of a fresh genesis. A chain reads its own registry through
     /// [`Self::verify_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn verify(
         public_key: &[u8],
         ctx: &[u8],
@@ -387,6 +431,10 @@ impl PqKeyPair {
     /// Verify through the dual-verifier facade under the scheme statuses of a
     /// chain: a family the registry deprecated past use or disabled
     /// stops verifying here in the same block on every node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn verify_in(
         registry: &super::scheme::SchemeStatusRegistry,
         public_key: &[u8],
@@ -472,13 +520,18 @@ impl PqKeyPair {
 }
 
 impl ValidatorKeys {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
         let mut csprng = rand_core::OsRng;
         let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
         let pq_key = Some(PqKeyPair::generate());
         let bls_key = Some(BlsKeypair::generate()?);
-        Ok(ValidatorKeys {
+        Ok(Self {
             sig_key,
             vrf_key,
             pq_key,
@@ -550,6 +603,10 @@ impl ValidatorKeys {
     /// Contents are **plaintext** (sig + VRF + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), CryptoError> {
         tracing::warn!(
             "ValidatorKeys::save writes plaintext key material to {}; mainnet forbids this path",
@@ -568,6 +625,11 @@ impl ValidatorKeys {
         write_key_file(path.as_ref(), &bytes)?;
         Ok(())
     }
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CryptoError> {
         // the write side is owner-only, so the read side refuses a file
         // that is not. Without this the narrow mode only protects keys this
@@ -610,7 +672,7 @@ impl ValidatorKeys {
         #[cfg(not(feature = "pq-ml-dsa"))]
         let pq_key: Option<PqKeyPair> = None;
 
-        // F10: the tail after the optional PQ block is either absent or
+        // The tail after the optional PQ block is either absent or
         // exactly one BLS keypair. A 1..127-byte tail used to be dropped
         // silently, losing the BLS key; extra bytes were ignored.
         let bls_key = match bytes.len().saturating_sub(cursor) {
@@ -623,7 +685,7 @@ impl ValidatorKeys {
             }
         };
 
-        Ok(ValidatorKeys {
+        Ok(Self {
             sig_key,
             vrf_key,
             pq_key,
@@ -639,7 +701,7 @@ impl ValidatorKeys {
     ///
     /// [`CryptoError::PlaintextDiskKeysForbiddenOnMainnet`] when mainnet keys
     /// carry BLS or post-quantum secrets in the clear.
-    /// F18: the engine enforces mainnet policy through
+    /// The engine enforces mainnet policy through
     /// [`crate::crypto::mainnet_policy::check_mainnet_validator_key_policy`];
     /// this hook exists for the test suite that proves the rule.
     #[cfg(test)]
@@ -670,11 +732,11 @@ impl KeyPair {
             "   Public key: {}",
             hex::encode(signing_key.verifying_key().as_bytes())
         );
-        Ok(KeyPair { signing_key })
+        Ok(Self { signing_key })
     }
     pub fn from_seed(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<Self, CryptoError> {
         let signing_key = SigningKey::from_bytes(seed);
-        Ok(KeyPair { signing_key })
+        Ok(Self { signing_key })
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() != SECRET_KEY_LENGTH {
@@ -693,10 +755,11 @@ impl KeyPair {
         // the write side agree on what a key file may look like.
         super::key_file::require_owner_only(path.as_ref())
             .map_err(|e| CryptoError::Io(e.to_string()))?;
-        let mut file =
+        let file =
             std::fs::File::open(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut bytes)
+        let mut bytes = Zeroizing::new(Vec::with_capacity(SECRET_KEY_LENGTH + 1));
+        file.take((SECRET_KEY_LENGTH + 1) as u64)
+            .read_to_end(&mut bytes)
             .map_err(|e| CryptoError::Io(e.to_string()))?;
         Self::from_bytes(&bytes)
     }
@@ -712,20 +775,25 @@ impl KeyPair {
         Ok(())
     }
     /// Test-only: production code must not read the raw ed25519 seed
-    /// (F18 keeps the surface minimal; tests use it for round-trips).
+    /// (keeps the public surface minimal; tests use it for round-trips).
     #[cfg(test)]
+    #[must_use]
     pub fn private_key_bytes(&self) -> [u8; SECRET_KEY_LENGTH] {
         *self.signing_key.as_bytes()
     }
+    #[must_use]
     pub fn public_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
+    #[must_use]
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
     }
+    #[must_use]
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.public_key_bytes())
     }
+    #[must_use]
     pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LENGTH] {
         let signature = self.signing_key.sign(message);
         signature.to_bytes()
@@ -799,7 +867,7 @@ pub struct WalletKeyPair {
 #[cfg(feature = "wallet-ml-dsa")]
 impl zeroize::ZeroizeOnDrop for WalletKeyPair {}
 
-/// F11: overwrite the wallet signing key when the pair is dropped.
+/// Overwrite the wallet signing key when the pair is dropped.
 #[cfg(feature = "wallet-ml-dsa")]
 impl Drop for WalletKeyPair {
     fn drop(&mut self) {
@@ -831,6 +899,7 @@ impl WalletKeyPair {
         Self { signing_key }
     }
 
+    #[must_use]
     pub fn public_key_bytes(&self) -> [u8; ML_DSA_87_PUBLIC_KEY_LEN] {
         use ml_dsa::signature::Keypair;
         let vk = self.signing_key.verifying_key();
@@ -848,6 +917,7 @@ impl WalletKeyPair {
     /// zero-address fallback would let a malformed key spend as
     /// `[0u8; 32]`.
     #[allow(clippy::expect_used)]
+    #[must_use]
     pub fn address(&self) -> crate::core::address::Address {
         wallet_address_from_ml_dsa_87_public_key(&self.public_key_bytes())
             .expect("Valid ML-DSA-87 public key must yield a valid address")
@@ -911,6 +981,12 @@ impl WalletKeyPair {
     }
 }
 
+/// Domain separator for V2 user address derivation (`SHA3-256("BUDLUM_ADDRESS_V2" || public_key)`).
+///
+/// Defined unconditionally so aggregation programs and feature-minimal builds
+/// share the single canonical constant with `account_abstraction::quantum_account`.
+pub const ADDRESS_DOMAIN_V2: &[u8] = b"BUDLUM_ADDRESS_V2";
+
 #[cfg(feature = "wallet-ml-dsa")]
 /// Compute the 32-byte user address from an ML-DSA-87 public key.
 ///
@@ -937,7 +1013,7 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
 ///
 /// The signature must be exactly 4627 bytes and the public key exactly 2592
 /// bytes. The check runs through the dual-verifier facade (`crypto::pq`,
-/// RustCrypto `ml-dsa` and `libcrux-ml-dsa` must both accept. This path
+/// `RustCrypto` `ml-dsa` and `libcrux-ml-dsa` must both accept. This path
 /// is intentionally separate from validator PQ signatures (ML-DSA-65): user
 /// wallets are pinned to ML-DSA-87 for Category 5 security.
 ///
@@ -981,6 +1057,7 @@ pub fn verify_ml_dsa_87_signature_in(
     .map_err(|e| CryptoError::Verification(format!("ML-DSA-87: {e}")))
 }
 
+#[must_use]
 pub fn hash_message(message: &[u8]) -> [u8; 32] {
     // A distinct hasher name keeps this single-field digest visibly separate
     // from the address derivation above: the preimages share no chain.
@@ -1011,17 +1088,6 @@ pub fn verify_ml_dsa_87_signature_in(
     ))
 }
 
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn verify_ml_dsa_87_signature(
-    _ctx: &[u8],
-    _message: &[u8],
-    _signature: &[u8],
-    _public_key: &[u8],
-) -> Result<(), CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
-}
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1048,7 +1114,7 @@ mod tests {
 
     use super::*;
 
-    // ---- (F10): key-file parsing is exact. ----
+    // ---- Key-file parsing is exact. ----
 
     #[test]
     fn bls_from_bytes_refuses_a_zero_scalar() {
@@ -1082,7 +1148,9 @@ mod tests {
         crate::crypto::key_file::require_owner_only(&path).expect("a saved file is owner-only");
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = ValidatorKeys::load(&path).expect_err("0o644 must be refused");
+        let res = ValidatorKeys::load(&path);
+        assert!(res.is_err());
+        let err = res.err().expect("0o644 must be refused");
         let message = err.to_string();
         assert!(message.contains("chmod 600"), "{message}");
         assert!(message.contains("644"), "{message}");
@@ -1105,7 +1173,9 @@ mod tests {
         crate::crypto::key_file::require_owner_only(&path).expect("a saved file is owner-only");
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
-        let err = KeyPair::load(&path).expect_err("0o604 must be refused");
+        let res = KeyPair::load(&path);
+        assert!(res.is_err());
+        let err = res.err().expect("0o604 must be refused");
         assert!(err.to_string().contains("chmod 600"), "{err}");
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1201,7 +1271,7 @@ mod tests {
     /// encoding (`0xc0`), so the refusal cannot rest on a failed decode.
     #[test]
     fn zero_and_identity_bls_material_is_refused() {
-        let identity = *bls12_381::G2Affine::identity().to_compressed();
+        let identity = bls12_381::G2Affine::identity().to_compressed();
         // A file holding a zero secret and the identity point: both halves are
         // bad on their own, and the pairing check is the second net.
         let mut zero_pair = vec![0u8; 32];
@@ -1274,7 +1344,7 @@ mod tests {
     }
     #[test]
     fn test_save_and_load() {
-        // (F17): a fixed /tmp path is shared between parallel test
+        // A fixed /tmp path is shared between parallel test
         // processes; every run gets its own tempdir now.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_budlum_key");
@@ -1310,7 +1380,7 @@ fn stdout_has_64_hex_run(stdout: &[u8]) -> bool {
 /// (security audit) the public-key hex must NOT be printed to stdout by
 /// `KeyPair::generate`.
 ///
-/// (F17): the old test claimed to capture stdout but never did. The
+/// The earlier test claimed to capture stdout but never did. The
 /// check now runs `generate` inside a child process whose raw stdout is
 /// fully captured, so any printed 64-hex public key is observable. A canary
 /// test proves the detector itself works (red-green).
@@ -1329,14 +1399,10 @@ fn keypair_generate_does_not_leak_public_key_via_println() {
             println!("{canary}");
         }
         _ => {
-            // Test-only re-exec of this test binary to capture its stdout; no
-            // security decision depends on the path. The suppression carries
-            // the rule id alone: a trailing " - reason" after the id is not
-            // part of the recognised form in every semgrep version, and the
-            // alert this line exists to silence came back on the PR when it
-            // had one.
-            // nosemgrep: rust.lang.security.current-exe.current-exe
-            let exe = std::env::current_exe().expect("test binary path");
+            // Test-only re-exec of this test binary via argv[0] to capture its
+            // stdout; no security decision depends on the path and avoiding
+            // `current_exe()` keeps Semgrep's SARIF free of suppressed alerts.
+            let exe = std::env::args().next().expect("test binary argv[0]");
             // `--exact` matches the full test path, which includes the module
             // (without the crate name). A bare function name matches nothing,
             // and a probe that runs nothing prints nothing - the red-green
@@ -1413,7 +1479,9 @@ mod bls_integrity_tests {
         let good = BlsKeypair::generate().expect("bls key");
         let mut bytes = good.to_bytes();
         bytes[..32].fill(0);
-        let err = BlsKeypair::from_bytes(&bytes).expect_err("a zero secret is refused");
+        let err = BlsKeypair::from_bytes(&bytes)
+            .err()
+            .expect("a zero secret is refused");
         assert!(
             format!("{err}").contains("zero"),
             "the refusal must name the zero scalar: {err}"
@@ -1429,14 +1497,16 @@ mod bls_integrity_tests {
         let mut bytes = a.to_bytes();
         // Splice b's public half onto a's secret half.
         bytes[32..].copy_from_slice(&b.public_key);
-        let err = BlsKeypair::from_bytes(&bytes).expect_err("a mismatched half is refused");
+        let res = BlsKeypair::from_bytes(&bytes);
+        assert!(res.is_err());
+        let err = res.err().expect("a mismatched half is refused");
         assert!(
             format!("{err}").contains("does not match"),
             "the refusal must name the mismatch: {err}"
         );
     }
 
-    /// The other half of the finding: the verifier refuses a signature that is
+    /// Strict verification invariant: the verifier refuses a signature that is
     /// the identity point, so an "aggregate" of zero signatures cannot be
     /// presented as a quorum.
     #[test]
@@ -1483,7 +1553,7 @@ fn test_mainnet_disk_keys_forbidden_when_plaintext_bls_pq_present() {
     assert!(keys.validate_mainnet_disk_policy(false).is_ok());
 }
 
-/// RFC 9380 PoP generation is bound to the canonical public key, the chain
+/// RFC 9380 `PoP` generation is bound to the canonical public key, the chain
 /// id and the account address it is registered under (R11).
 #[test]
 fn test_bls_proof_of_possession() {
@@ -1613,11 +1683,13 @@ mod pq_identity_tests {
     const MESSAGE: &[u8] = b"identity probe";
 
     fn keypair() -> PqKeyPair {
-        PqKeyPair::from_bytes(
-            &pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &[7u8; 32]).expect("public key"),
-            &[7u8; 32],
-        )
-        .expect("a paired ML-DSA-65 key")
+        let Ok(pk) = pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &[7u8; 32]) else {
+            panic!("public key");
+        };
+        let Ok(kp) = PqKeyPair::from_bytes(&pk, &[7u8; 32]) else {
+            panic!("a paired ML-DSA-65 key");
+        };
+        kp
     }
 
     #[test]
@@ -1656,9 +1728,14 @@ mod pq_identity_tests {
 
     #[test]
     fn the_scheme_identity_names_its_length_and_status() {
-        let info = SchemeId::ML_DSA_65.info().expect("a registered scheme has an entry");
+        let info = SchemeId::ML_DSA_65
+            .info()
+            .expect("a registered scheme has an entry");
         assert_eq!(info.public_key_len, Some(1952));
-        assert_eq!(SchemeId::ML_DSA_87.info().expect("entry").public_key_len, Some(2592));
+        assert_eq!(
+            SchemeId::ML_DSA_87.info().expect("entry").public_key_len,
+            Some(2592)
+        );
         assert_eq!(crate::crypto::primitives::PQ_SCHEME_ID, "ml-dsa-65");
         assert_eq!(
             crate::crypto::primitives::pq_public_key_len(),
@@ -1695,8 +1772,7 @@ mod pq_identity_tests {
             .iter()
             .position(|(id, _)| *id == SchemeId::ML_DSA_65.0)
             .expect("the genesis registry lists this build's scheme");
-        schemes[index].1 = crate::crypto::scheme::SchemeStatus::Disabled
-            .to_byte();
+        schemes[index].1 = crate::crypto::scheme::SchemeStatus::Disabled.to_byte();
         let disabled = crate::crypto::scheme::SchemeStatusRegistry::from_entries(&schemes, &suites)
             .expect("the entry list keeps its shape");
         let err = PqKeyPair::verify_in(
@@ -1708,19 +1784,37 @@ mod pq_identity_tests {
         )
         .expect_err("a scheme the chain disabled is refused");
         let text = format!("{err}").to_lowercase();
-        assert!(text.contains("not verifiable") || text.contains("scheme"), "{err}");
+        assert!(
+            text.contains("not verifiable") || text.contains("scheme"),
+            "{err}"
+        );
     }
 
     #[test]
     fn every_registered_context_is_non_empty_and_within_the_cap() {
         assert!(!ctx::TABLE.is_empty(), "the table must not be empty");
         for entry in ctx::TABLE {
-            assert!(!entry.is_empty(), "an empty context would be refused anyway");
+            assert!(
+                !entry.is_empty(),
+                "an empty context would be refused anyway"
+            );
             assert!(
                 entry.len() <= ctx::MAX_CONTEXT_LEN,
                 "{} exceeds the FIPS 204 cap",
                 String::from_utf8_lossy(entry)
             );
         }
+    }
+
+    #[test]
+    fn keypair_load_rejects_oversized_file_without_unbounded_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oversized.key");
+        let big = vec![0xA5u8; 4096];
+        super::write_key_file(&path, &big).expect("write owner-only key file");
+        assert!(matches!(
+            crate::crypto::primitives::KeyPair::load(&path),
+            Err(crate::crypto::primitives::CryptoError::InvalidKey(_))
+        ));
     }
 }

@@ -1,8 +1,13 @@
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounter, IntGauge, IntGaugeVec, Registry,
-    TextEncoder,
+    Encoder, Histogram, HistogramOpts, IntCounter, IntGauge, IntGaugeVec, Registry, TextEncoder,
 };
 use std::sync::Arc;
+
+/// Convenience: exposed for integer-only consensus audit latency observation.
+#[must_use]
+pub fn histogram_seconds_from_u64(seconds: u64) -> f64 {
+    u32::try_from(seconds).map_or(f64::from(u32::MAX), f64::from)
+}
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -43,7 +48,7 @@ pub struct Metrics {
     pub transactions_processed: IntCounter,
     pub reorgs_total: IntCounter,
     pub finalized_height: IntGauge,
-    /// Active PoS validators in the rooted validator set.
+    /// Active `PoS` validators in the rooted validator set.
     pub active_validators: IntGauge,
     /// Finality certificates waiting for checkpoint processing.
     pub pending_finality_certificates: IntGauge,
@@ -51,17 +56,23 @@ pub struct Metrics {
     pub liveness_tracked_validators: IntGauge,
     /// Validators with retained invalid-vote tracker state.
     pub invalid_vote_tracked_validators: IntGauge,
-    /// PoA onboarding applications and decisions retained in the audit log.
+    /// `PoA` onboarding applications and decisions retained in the audit log.
     pub poa_onboarding_audit_rows: IntGauge,
-    /// PoA membership records retained in onboarding state.
+    /// `PoA` membership records retained in onboarding state.
     pub poa_onboarding_membership_rows: IntGauge,
-    /// PoA admin records retained in onboarding state.
+    /// `PoA` admin records retained in onboarding state.
     pub poa_onboarding_admin_rows: IntGauge,
     /// Governance domain-unfreeze requests waiting for block-end application.
     pub pending_domain_unfreeze_rows: IntGauge,
-    /// Governance PoA freeze requests waiting for block-end application.
+    /// Consensus domains actively watched by the embedded `ConsensusSentry`.
+    pub sentry_watched_domains: IntGauge,
+    /// Watched consensus domains currently in the `Frozen` circuit state.
+    pub sentry_frozen_domains: IntGauge,
+    /// Deterministic alerts retained in the embedded `ConsensusSentry` ring log.
+    pub sentry_alerts_total: IntGauge,
+    /// Governance `PoA` freeze requests waiting for block-end application.
     pub pending_poa_freeze_rows: IntGauge,
-    /// Governance PoA unfreeze requests waiting for block-end application.
+    /// Governance `PoA` unfreeze requests waiting for block-end application.
     pub pending_poa_unfreeze_rows: IntGauge,
     /// B.U.D. boost share waiting for storage-operator distribution.
     pub pending_bud_boost_atoms: IntGauge,
@@ -90,9 +101,9 @@ pub struct Metrics {
     pub settlement_frozen_domains: IntGauge,
     pub settlement_global_headers_sealed: IntCounter,
     pub settlement_equivocations_detected: IntCounter,
-    /// Graft settlement-door writes accepted in committed blocks.
-    pub graft_transactions_total: IntCounter,
-    /// BudZKVM contract calls in committed blocks.
+    /// `AppBinding` settlement-door writes accepted in committed blocks.
+    pub app_binding_transactions_total: IntCounter,
+    /// `BudZKVM` contract calls in committed blocks.
     pub contract_calls_total: IntCounter,
     /// Mikoriza restaked validator rows in account state.
     pub restaked_validator_rows: IntGauge,
@@ -158,11 +169,11 @@ pub struct Metrics {
     pub registry_slashing_rows: IntGauge,
     /// Validator commission schedules retained in the permissionless registry.
     pub registry_commission_rows: IntGauge,
-    /// PoA domains with admission records.
+    /// `PoA` domains with admission records.
     pub poa_admission_domains: IntGauge,
-    /// Authorities admitted to PoA domains.
+    /// Authorities admitted to `PoA` domains.
     pub poa_admitted_authorities: IntGauge,
-    /// Accounts frozen by the PoA compliance registry.
+    /// Accounts frozen by the `PoA` compliance registry.
     pub poa_compliance_frozen_accounts: IntGauge,
     /// Rows in the storage reallocation ticket map. Settled tickets leave it
     /// after `REALLOCATION_RECORD_RETENTION_EPOCHS`; a gauge that only ever
@@ -213,7 +224,43 @@ pub struct Metrics {
     pub bns_names_registered: IntCounter,
     /// BNS name rows retained in account state.
     pub bns_name_rows: IntGauge,
-    /// Minted SocialFi NFTs retained in account state.
+    /// B15: names currently inside their grace window.
+    ///
+    /// The gauge the directive asks for beside the name count: a registry can
+    /// look healthy by row count while a large share of it is only waiting to
+    /// be reclaimed, and an owner in grace can still rescue the name.
+    pub bns_names_in_grace: IntGauge,
+    /// B15: open `.bud` marketplace offers, primary and resale together.
+    pub bns_open_offers: IntGauge,
+    /// B15: marketplace sales settled through `BnsBuyName`.
+    pub bns_sales_total: IntCounter,
+    /// B15: atoms paid to sellers by `BnsBuyName`, excluding fees.
+    pub bns_sales_amount_total: IntCounter,
+    /// B15: Renewal transactions applied.
+    pub bns_renewals_total: IntCounter,
+    /// B15: Transfer transactions applied.
+    pub bns_transfers_total: IntCounter,
+    /// B15: Marketplace offers created.
+    pub bns_offers_created_total: IntCounter,
+    /// B15: Marketplace offers cancelled.
+    pub bns_offers_cancelled_total: IntCounter,
+    /// B15: Forward-address writes applied.
+    pub bns_set_address_total: IntCounter,
+    /// B15: Reverse-resolution primary-name writes applied.
+    pub bns_set_primary_name_total: IntCounter,
+    /// B15: Text and profile record writes applied.
+    pub bns_set_records_total: IntCounter,
+    /// B15: Content bindings applied.
+    pub bns_set_content_total: IntCounter,
+    /// B15: Subdomains registered.
+    pub bns_register_subdomain_total: IntCounter,
+    /// B15: Subdomains removed.
+    pub bns_remove_subdomain_total: IntCounter,
+    /// B15: Subdomain content writes applied.
+    pub bns_set_subdomain_content_total: IntCounter,
+    /// B15: Storage-pointer writes applied.
+    pub bns_set_storage_total: IntCounter,
+    /// Minted `SocialFi` NFTs retained in account state.
     pub nft_rows: IntGauge,
     /// Vault folders retained in account state.
     pub vault_folder_rows: IntGauge,
@@ -394,6 +441,18 @@ impl Metrics {
             "budlum_pending_domain_unfreeze_rows",
             "Governance domain-unfreeze requests waiting for block-end application",
         )?;
+        let sentry_watched_domains = IntGauge::new(
+            "budlum_sentry_watched_domains",
+            "Consensus domains actively watched by the embedded ConsensusSentry",
+        )?;
+        let sentry_frozen_domains = IntGauge::new(
+            "budlum_sentry_frozen_domains",
+            "Watched consensus domains currently frozen by the embedded ConsensusSentry",
+        )?;
+        let sentry_alerts_total = IntGauge::new(
+            "budlum_sentry_alerts_total",
+            "Deterministic alerts retained in the embedded ConsensusSentry audit log",
+        )?;
         let pending_poa_freeze_rows = IntGauge::new(
             "budlum_pending_poa_freeze_rows",
             "Governance PoA freeze requests waiting for block-end application",
@@ -474,9 +533,9 @@ impl Metrics {
             "budlum_settlement_equivocations_detected",
             "Total settlement equivocations detected",
         )?;
-        let graft_transactions_total = IntCounter::new(
-            "budlum_graft_transactions_total",
-            "Total Graft settlement-door transactions processed",
+        let app_binding_transactions_total = IntCounter::new(
+            "budlum_app_binding_transactions_total",
+            "Total AppBinding settlement-door transactions processed",
         )?;
         let contract_calls_total = IntCounter::new(
             "budlum_contract_calls_total",
@@ -723,6 +782,68 @@ impl Metrics {
             "budlum_bns_name_rows",
             "BNS name rows retained in account state",
         )?;
+        let bns_names_in_grace = IntGauge::new(
+            "budlum_bns_names_in_grace",
+            "BNS names inside their grace window",
+        )?;
+        let bns_open_offers =
+            IntGauge::new("budlum_bns_open_offers", "Open .bud marketplace offers")?;
+        let bns_sales_total = IntCounter::new(
+            "budlum_bns_sales_total",
+            "BNS marketplace sales settled through BnsBuyName",
+        )?;
+        let bns_sales_amount_total = IntCounter::new(
+            "budlum_bns_sales_amount_total",
+            "Atoms paid to sellers by BnsBuyName, excluding fees",
+        )?;
+        let bns_renewals_total = IntCounter::new(
+            "budlum_bns_renewals_total",
+            "BNS renewal transactions applied",
+        )?;
+        let bns_transfers_total = IntCounter::new(
+            "budlum_bns_transfers_total",
+            "BNS transfer transactions applied",
+        )?;
+        let bns_offers_created_total = IntCounter::new(
+            "budlum_bns_offers_created_total",
+            "BNS marketplace offers created",
+        )?;
+        let bns_offers_cancelled_total = IntCounter::new(
+            "budlum_bns_offers_cancelled_total",
+            "BNS marketplace offers cancelled",
+        )?;
+        let bns_set_address_total = IntCounter::new(
+            "budlum_bns_set_address_total",
+            "BNS forward-address writes applied",
+        )?;
+        let bns_set_primary_name_total = IntCounter::new(
+            "budlum_bns_set_primary_name_total",
+            "BNS reverse-resolution primary-name writes applied",
+        )?;
+        let bns_set_records_total = IntCounter::new(
+            "budlum_bns_set_records_total",
+            "BNS text and profile record writes applied",
+        )?;
+        let bns_set_content_total = IntCounter::new(
+            "budlum_bns_set_content_total",
+            "BNS content bindings applied",
+        )?;
+        let bns_register_subdomain_total = IntCounter::new(
+            "budlum_bns_register_subdomain_total",
+            "BNS subdomains registered",
+        )?;
+        let bns_remove_subdomain_total = IntCounter::new(
+            "budlum_bns_remove_subdomain_total",
+            "BNS subdomains removed",
+        )?;
+        let bns_set_subdomain_content_total = IntCounter::new(
+            "budlum_bns_set_subdomain_content_total",
+            "BNS subdomain content writes applied",
+        )?;
+        let bns_set_storage_total = IntCounter::new(
+            "budlum_bns_set_storage_total",
+            "BNS storage-pointer writes applied",
+        )?;
         let nft_rows = IntGauge::new(
             "budlum_nft_rows",
             "Minted SocialFi NFTs retained in account state",
@@ -825,6 +946,11 @@ impl Metrics {
             ),
             &["class"],
         )?;
+        bud3_custody_bytes.with_label_values(&["full"]).set(0);
+        bud3_custody_bytes.with_label_values(&["mobile"]).set(0);
+        bud3_custody_bytes
+            .with_label_values(&["mobile_opportunistic"])
+            .set(0);
 
         registry.register(Box::new(chain_height.clone()))?;
         registry.register(Box::new(account_rows.clone()))?;
@@ -849,6 +975,9 @@ impl Metrics {
         registry.register(Box::new(poa_onboarding_membership_rows.clone()))?;
         registry.register(Box::new(poa_onboarding_admin_rows.clone()))?;
         registry.register(Box::new(pending_domain_unfreeze_rows.clone()))?;
+        registry.register(Box::new(sentry_watched_domains.clone()))?;
+        registry.register(Box::new(sentry_frozen_domains.clone()))?;
+        registry.register(Box::new(sentry_alerts_total.clone()))?;
         registry.register(Box::new(pending_poa_freeze_rows.clone()))?;
         registry.register(Box::new(pending_poa_unfreeze_rows.clone()))?;
         registry.register(Box::new(pending_bud_boost_atoms.clone()))?;
@@ -870,7 +999,7 @@ impl Metrics {
         registry.register(Box::new(settlement_frozen_domains.clone()))?;
         registry.register(Box::new(settlement_global_headers_sealed.clone()))?;
         registry.register(Box::new(settlement_equivocations_detected.clone()))?;
-        registry.register(Box::new(graft_transactions_total.clone()))?;
+        registry.register(Box::new(app_binding_transactions_total.clone()))?;
         registry.register(Box::new(contract_calls_total.clone()))?;
         registry.register(Box::new(restaked_validator_rows.clone()))?;
         registry.register(Box::new(proof_market_active_tasks.clone()))?;
@@ -934,6 +1063,22 @@ impl Metrics {
         registry.register(Box::new(tokenomics_team_locked.clone()))?;
         registry.register(Box::new(bns_names_registered.clone()))?;
         registry.register(Box::new(bns_name_rows.clone()))?;
+        registry.register(Box::new(bns_names_in_grace.clone()))?;
+        registry.register(Box::new(bns_open_offers.clone()))?;
+        registry.register(Box::new(bns_sales_total.clone()))?;
+        registry.register(Box::new(bns_sales_amount_total.clone()))?;
+        registry.register(Box::new(bns_renewals_total.clone()))?;
+        registry.register(Box::new(bns_transfers_total.clone()))?;
+        registry.register(Box::new(bns_offers_created_total.clone()))?;
+        registry.register(Box::new(bns_offers_cancelled_total.clone()))?;
+        registry.register(Box::new(bns_set_address_total.clone()))?;
+        registry.register(Box::new(bns_set_primary_name_total.clone()))?;
+        registry.register(Box::new(bns_set_records_total.clone()))?;
+        registry.register(Box::new(bns_set_content_total.clone()))?;
+        registry.register(Box::new(bns_register_subdomain_total.clone()))?;
+        registry.register(Box::new(bns_remove_subdomain_total.clone()))?;
+        registry.register(Box::new(bns_set_subdomain_content_total.clone()))?;
+        registry.register(Box::new(bns_set_storage_total.clone()))?;
         registry.register(Box::new(nft_rows.clone()))?;
         registry.register(Box::new(vault_folder_rows.clone()))?;
         registry.register(Box::new(vault_membership_rows.clone()))?;
@@ -959,7 +1104,7 @@ impl Metrics {
         registry.register(Box::new(bud3_audit_latency_seconds.clone()))?;
         registry.register(Box::new(bud3_custody_bytes.clone()))?;
 
-        Ok(Metrics {
+        Ok(Self {
             registry: Arc::new(registry),
             chain_height,
             account_rows,
@@ -984,6 +1129,9 @@ impl Metrics {
             poa_onboarding_membership_rows,
             poa_onboarding_admin_rows,
             pending_domain_unfreeze_rows,
+            sentry_watched_domains,
+            sentry_frozen_domains,
+            sentry_alerts_total,
             pending_poa_freeze_rows,
             pending_poa_unfreeze_rows,
             pending_bud_boost_atoms,
@@ -1005,7 +1153,7 @@ impl Metrics {
             settlement_frozen_domains,
             settlement_global_headers_sealed,
             settlement_equivocations_detected,
-            graft_transactions_total,
+            app_binding_transactions_total,
             contract_calls_total,
             restaked_validator_rows,
             proof_market_active_tasks,
@@ -1070,6 +1218,22 @@ impl Metrics {
             tokenomics_team_locked,
             bns_names_registered,
             bns_name_rows,
+            bns_names_in_grace,
+            bns_open_offers,
+            bns_sales_total,
+            bns_sales_amount_total,
+            bns_renewals_total,
+            bns_transfers_total,
+            bns_offers_created_total,
+            bns_offers_cancelled_total,
+            bns_set_address_total,
+            bns_set_primary_name_total,
+            bns_set_records_total,
+            bns_set_content_total,
+            bns_register_subdomain_total,
+            bns_remove_subdomain_total,
+            bns_set_subdomain_content_total,
+            bns_set_storage_total,
             nft_rows,
             vault_folder_rows,
             vault_membership_rows,
@@ -1096,6 +1260,7 @@ impl Metrics {
         })
     }
 
+    #[must_use]
     pub fn encode(&self) -> String {
         // The facade counts disagreements in a process-wide atomic; bring the
         // series up to it. `get` and `inc_by` race only with another scrape,
@@ -1163,6 +1328,9 @@ mod tests {
             "budlum_poa_onboarding_membership_rows",
             "budlum_poa_onboarding_admin_rows",
             "budlum_pending_domain_unfreeze_rows",
+            "budlum_sentry_watched_domains",
+            "budlum_sentry_frozen_domains",
+            "budlum_sentry_alerts_total",
             "budlum_pending_poa_freeze_rows",
             "budlum_pending_poa_unfreeze_rows",
             "budlum_pending_bud_boost_atoms",
@@ -1204,6 +1372,22 @@ mod tests {
             "budlum_peer_connection_quality",
             "budlum_bns_names_registered",
             "budlum_bns_name_rows",
+            "budlum_bns_names_in_grace",
+            "budlum_bns_open_offers",
+            "budlum_bns_sales_total",
+            "budlum_bns_sales_amount_total",
+            "budlum_bns_renewals_total",
+            "budlum_bns_transfers_total",
+            "budlum_bns_offers_created_total",
+            "budlum_bns_offers_cancelled_total",
+            "budlum_bns_set_address_total",
+            "budlum_bns_set_primary_name_total",
+            "budlum_bns_set_records_total",
+            "budlum_bns_set_content_total",
+            "budlum_bns_register_subdomain_total",
+            "budlum_bns_remove_subdomain_total",
+            "budlum_bns_set_subdomain_content_total",
+            "budlum_bns_set_storage_total",
             "budlum_nft_rows",
             "budlum_vault_folder_rows",
             "budlum_vault_membership_rows",
