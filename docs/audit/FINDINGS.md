@@ -53,6 +53,12 @@ is no longer true moves to **closed** with its evidence.
 | The wallet's private-transfer digest has one output element where the circuit needs four | high | feature closed | `tx_private_transfer_submit_is_closed_on_testnet`, `tx_privacy_note_insert_is_closed_on_testnet` |
 | The NFT boost protocol share was deposited to an account no one controls instead of being destroyed | medium | closed | `nft_boost_protocol_share_is_destroyed_not_deposited` |
 
+## Storage
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| A long-term sealed object could be sealed under the field-native profile, whose cipher rests on an algebraic hash | medium | closed | `a_long_term_object_is_never_sealed_or_opened_under_the_field_native_profile` (`src/storage/bud3/seal.rs`): the profile is accepted only for a consented compute grant, when sealing and when opening |
+
 ## Launch matrix and the tree
 
 | Finding | Severity | State | Evidence |

@@ -181,6 +181,9 @@ pub enum SealBud3Error {
     Budget(MeterError),
     /// BOF-1 header error.
     Bof1(Bof1Error),
+    /// The field-native profile was asked to seal, or to open, an object kept
+    /// for the long term.
+    ProfileNotForArchive,
 }
 
 impl From<MeterError> for SealBud3Error {
@@ -675,12 +678,27 @@ fn open_sealed_object_field_native(
     out
 }
 
+/// Whether `profile` may seal an object of `visibility`.
+///
+/// The field-native profile rests on an algebraic hash (Poseidon2 over
+/// Goldilocks) so that a proof can compute over the ciphertext. That
+/// assumption is accepted for an object sealed for a bounded compute grant
+/// (`Consented`), never for an object kept for the long term: a `Sealed`
+/// object is an archive, and an archive is sealed under AEAD.
+const fn profile_allows(profile: CipherProfile, visibility: ObjectVisibility) -> bool {
+    match profile {
+        CipherProfile::Aead => true,
+        CipherProfile::FieldNative => matches!(visibility, ObjectVisibility::Consented),
+    }
+}
+
 /// Seal `content` under either [`CipherProfile::Aead`] or [`CipherProfile::FieldNative`]
 /// and return the sealed BOF-1 [`Object`] alongside its committed [`SealedObjectManifest`].
 ///
 /// # Errors
 ///
-/// Returns [`SealBud3Error`] if sealing fails or `visibility` claims `Public`.
+/// Returns [`SealBud3Error`] if sealing fails, `visibility` claims `Public`, or
+/// the field-native profile is asked to seal a long-term (`Sealed`) object.
 pub fn seal_object_with_profile(
     content: &[u8],
     content_key: &ContentKey,
@@ -691,6 +709,9 @@ pub fn seal_object_with_profile(
 ) -> Result<(Object, SealedObjectManifest), SealBud3Error> {
     if visibility == ObjectVisibility::Public {
         return Err(SealBud3Error::ManifestMismatch);
+    }
+    if !profile_allows(cipher_profile, visibility) {
+        return Err(SealBud3Error::ProfileNotForArchive);
     }
     let (object, hash_suite) = match cipher_profile {
         CipherProfile::Aead => (seal_object(content, content_key, object_salt)?, 1u8),
@@ -727,6 +748,9 @@ pub fn open_sealed_object_with_profile(
     content_key: &ContentKey,
     meter: &mut Meter,
 ) -> Result<Vec<u8>, SealBud3Error> {
+    if !profile_allows(manifest.cipher_profile, manifest.visibility) {
+        return Err(SealBud3Error::ProfileNotForArchive);
+    }
     let expected_suite = match manifest.cipher_profile {
         CipherProfile::Aead => 1u8,
         CipherProfile::FieldNative => 2u8,
@@ -1010,6 +1034,59 @@ mod tests {
             }
             assert!(open_sealed_object_with_profile(&obj, &manifest, &key, &mut meter).is_err());
         }
+    }
+
+    #[test]
+    fn a_long_term_object_is_never_sealed_or_opened_under_the_field_native_profile() {
+        let key = ContentKey([0x5au8; 32]);
+        let owner_secret = [0x5bu8; 32];
+        let payload = b"an archive kept for the long term";
+        let salt = [0x5cu8; SEAL_SALT_LEN];
+
+        assert_eq!(
+            seal_object_with_profile(
+                payload,
+                &key,
+                &owner_secret,
+                ObjectVisibility::Sealed,
+                CipherProfile::FieldNative,
+                salt,
+            )
+            .map(|_| ()),
+            Err(SealBud3Error::ProfileNotForArchive)
+        );
+        let (archive, archive_manifest) = seal_object_with_profile(
+            payload,
+            &key,
+            &owner_secret,
+            ObjectVisibility::Sealed,
+            CipherProfile::Aead,
+            salt,
+        )
+        .expect("an archive seals under AEAD");
+        let mut meter = Meter::for_object(1 << 20);
+        assert_eq!(
+            open_sealed_object_with_profile(&archive, &archive_manifest, &key, &mut meter)
+                .expect("an AEAD archive opens"),
+            payload
+        );
+
+        // A compute-grant object sealed field-native cannot be relabelled as an archive.
+        let (object, mut manifest) = seal_object_with_profile(
+            payload,
+            &key,
+            &owner_secret,
+            ObjectVisibility::Consented,
+            CipherProfile::FieldNative,
+            salt,
+        )
+        .expect("a consented object seals field-native");
+        manifest.visibility = ObjectVisibility::Sealed;
+        let mut meter = Meter::for_object(1 << 20);
+        assert_eq!(
+            open_sealed_object_with_profile(&object, &manifest, &key, &mut meter),
+            Err(SealBud3Error::ProfileNotForArchive)
+        );
     }
 
     #[test]
