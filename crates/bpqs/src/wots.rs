@@ -1,225 +1,210 @@
-//! Winternitz core, in the shape every hash-based signature's reference
+//! WOTS+ of FIPS 205 section 5 with the SHAKE-256 instantiation of
+//! section 11.1, and the hash functions it is built from.
 //!
-//! WIRING: `chain_step`, `digits_of` and `vk_compress` are the auditable
-//! primitives of the chain math; the signing surface composes them, and the
-//! anchor family integration (research line F2, bar item 2) completes the
-//! production call chain.
-//! implementation carries. Message encoding: the digest (its first
-//! `P::N` bytes; lanes are 32-byte wide with the tail zeroed) becomes
-//! `P::LEN1` base-16 digits (nibbles, high nibble first); a checksum over
-//! the digits fills `P::LEN2` more digits, so a forger that needs to raise
-//! one digit must lower another - which the one-way chains refuse.
-//!
-//! Sign step for digit value `d`: chain segment starting at step `d`.
-//! Verify step: continue the segment to the chain end and compare.
-//!
-//! Width discipline: every lane is a 32-byte value whose meaningful prefix
-//! is `P::N` bytes; all hashes read exactly that prefix and zero-fill the
-//! rest, so `w=16` chains of level-3 lanes stay canonically padded.
+//! The functions are the standard's `F`, `H`, `T_l` and `PRF`. The only
+//! difference from SLH-DSA is the secret fed to `PRF`: SLH-DSA uses one
+//! `SK.seed` for every leaf, BPQS-2 uses the leaf's own seed from the
+//! forward-secure chain (`seed.rs`). With the leaf seed set to `SK.seed` the
+//! functions here are SLH-DSA's, and the cross test in `tests.rs` holds the
+//! crate to that.
 
-use alloc::vec::Vec;
+use crate::adrs::{Adrs, WOTS_HASH, WOTS_PK, WOTS_PRF};
+use crate::params::{LEN, LEN1, LEN2, LG_W, N, W};
+use crate::shake::shake256_32;
 
-use crate::domains;
-use crate::hash::BpqsHash;
-use crate::params::BpqsParams;
-
-fn lane<P: BpqsParams>(x: &[u8; 32]) -> [u8; 32] {
-    // Canonicalize to the meaningful `P::N`-byte prefix without panicking in
-    // debug builds when untrusted or fuzzed segments carry non-zero tail bytes
-    //. `sign::verify_at_height` rejects non-canonical padding up
-    // front in both debug and release builds via `check_canonical`.
-    let mut out = [0u8; 32];
-    out[..P::N].copy_from_slice(&x[..P::N]);
-    out
+/// The public seed of one key together with the running permutation count.
+pub(crate) struct Ctx<'a> {
+    pk_seed: &'a [u8; N],
+    pub(crate) perms: u64,
 }
 
-/// Expand the per-epoch seed into the `P::LEN` secret chain roots (the epoch
-/// secret key material).
-pub fn epoch_secret_chains<H: BpqsHash, P: BpqsParams>(epoch_seed: &[u8; 32]) -> [[u8; 32]; 256] {
-    // Production parameter rows have LEN <= 96 (L5 67, L3 51); the flat
-    // buffer is indexed so the function is panic-free.
-    let mut out = [[0u8; 32]; 256];
-    for (i, slot) in out.iter_mut().take(P::LEN).enumerate() {
-        let wide = H::digest32(
-            domains::WOTS_CHAIN_SEED,
-            &[epoch_seed, &(i as u32).to_le_bytes()],
-        );
-        slot[..P::N].copy_from_slice(&wide[..P::N]);
-        debug_assert!(slot[P::N..].iter().all(|b| *b == 0));
+impl<'a> Ctx<'a> {
+    pub(crate) fn new(pk_seed: &'a [u8; N]) -> Self {
+        Self { pk_seed, perms: 0 }
+    }
+
+    /// `F(PK.seed, ADRS, M1) = SHAKE256(PK.seed || ADRS || M1, 8n)`.
+    pub(crate) fn f(&mut self, adrs: &Adrs, m: &[u8; N]) -> [u8; N] {
+        shake256_32(&[self.pk_seed, adrs.bytes(), m], &mut self.perms)
+    }
+
+    /// `H(PK.seed, ADRS, M2) = SHAKE256(PK.seed || ADRS || M2, 8n)`.
+    pub(crate) fn h(&mut self, adrs: &Adrs, left: &[u8; N], right: &[u8; N]) -> [u8; N] {
+        shake256_32(&[self.pk_seed, adrs.bytes(), left, right], &mut self.perms)
+    }
+
+    /// `T_l(PK.seed, ADRS, M_l) = SHAKE256(PK.seed || ADRS || M_l, 8n)`.
+    fn t_len(&mut self, adrs: &Adrs, heads: &[[u8; N]]) -> [u8; N] {
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(heads.len() + 2);
+        parts.push(self.pk_seed);
+        parts.push(adrs.bytes());
+        for head in heads {
+            parts.push(head);
+        }
+        shake256_32(&parts, &mut self.perms)
+    }
+
+    /// `PRF(PK.seed, SK.seed, ADRS) = SHAKE256(PK.seed || ADRS || SK.seed, 8n)`.
+    pub(crate) fn prf(&mut self, adrs: &Adrs, seed: &[u8; N]) -> [u8; N] {
+        shake256_32(&[self.pk_seed, adrs.bytes(), seed], &mut self.perms)
+    }
+
+    /// `chain(X, i, s, PK.seed, ADRS)`.
+    fn chain(&mut self, x: [u8; N], start: u32, steps: u32, adrs: &mut Adrs) -> [u8; N] {
+        let mut tmp = x;
+        for j in start..start + steps {
+            adrs.set_hash(j);
+            tmp = self.f(adrs, &tmp);
+        }
+        tmp
+    }
+
+    fn chain_secret(&mut self, seed: &[u8; N], adrs: &Adrs, chain: u32) -> [u8; N] {
+        let mut sk_adrs = *adrs;
+        sk_adrs.set_type_and_clear(WOTS_PRF);
+        sk_adrs.set_key_pair(adrs.key_pair());
+        sk_adrs.set_chain(chain);
+        self.prf(&sk_adrs, seed)
+    }
+
+    fn compress(&mut self, adrs: &Adrs, heads: &[[u8; N]]) -> [u8; N] {
+        let mut pk_adrs = *adrs;
+        pk_adrs.set_type_and_clear(WOTS_PK);
+        pk_adrs.set_key_pair(adrs.key_pair());
+        self.t_len(&pk_adrs, heads)
+    }
+
+    /// `wots_pkGen`: the compressed public key of the one-time key at
+    /// `adrs` (type `WOTS_HASH`, key pair set).
+    pub(crate) fn pk_gen(&mut self, seed: &[u8; N], adrs: &Adrs) -> [u8; N] {
+        let mut heads = [[0u8; N]; LEN];
+        let mut chain_adrs = *adrs;
+        for (i, head) in heads.iter_mut().enumerate() {
+            let chain = i as u32;
+            let sk = self.chain_secret(seed, adrs, chain);
+            chain_adrs.set_chain(chain);
+            *head = self.chain(sk, 0, W - 1, &mut chain_adrs);
+        }
+        self.compress(adrs, &heads)
+    }
+
+    /// `wots_sign` over already computed digits.
+    pub(crate) fn sign(
+        &mut self,
+        digits: &[u32; LEN],
+        seed: &[u8; N],
+        adrs: &Adrs,
+    ) -> [[u8; N]; LEN] {
+        let mut sig = [[0u8; N]; LEN];
+        let mut chain_adrs = *adrs;
+        for (i, slot) in sig.iter_mut().enumerate() {
+            let chain = i as u32;
+            let sk = self.chain_secret(seed, adrs, chain);
+            chain_adrs.set_chain(chain);
+            *slot = self.chain(sk, 0, digits[i], &mut chain_adrs);
+        }
+        sig
+    }
+
+    /// `wots_pkFromSig` over already computed digits.
+    pub(crate) fn pk_from_sig(
+        &mut self,
+        sig: &[[u8; N]; LEN],
+        digits: &[u32; LEN],
+        adrs: &Adrs,
+    ) -> [u8; N] {
+        let mut heads = [[0u8; N]; LEN];
+        let mut chain_adrs = *adrs;
+        for (i, head) in heads.iter_mut().enumerate() {
+            chain_adrs.set_chain(i as u32);
+            *head = self.chain(sig[i], digits[i], W - 1 - digits[i], &mut chain_adrs);
+        }
+        self.compress(adrs, &heads)
+    }
+}
+
+/// `base_2b(X, b, out_len)` of FIPS 205 algorithm 4.
+pub(crate) fn base_2b(x: &[u8], b: u32, out_len: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut input = 0usize;
+    let mut bits = 0u32;
+    let mut total = 0u64;
+    let mask = (1u64 << b) - 1;
+    for _ in 0..out_len {
+        while bits < b {
+            total = (total << 8) | u64::from(x.get(input).copied().unwrap_or(0));
+            input += 1;
+            bits += 8;
+        }
+        bits -= b;
+        out.push(u32::try_from((total >> bits) & mask).unwrap_or(0));
     }
     out
 }
 
-/// One step of a chain: hash the lane's meaningful prefix with the chain id
-/// and the step's absolute position.
-///
-/// The step index is bound so a digest computed for position `k` can never
-/// be replayed as position `j`: the chain is a position-indexed sequence,
-/// not a repeated application of one unlabelled compression.
-pub fn chain_step<H: BpqsHash, P: BpqsParams>(x: &[u8; 32], chain: u32, step: u32) -> [u8; 32] {
-    let lane = lane::<P>(x);
-    let wide = H::digest32(
-        domains::WOTS_CHAIN_STEP,
-        &[&lane[..P::N], &chain.to_le_bytes(), &step.to_le_bytes()],
-    );
-    let mut out = [0u8; 32];
-    out[..P::N].copy_from_slice(&wide[..P::N]);
+/// Message digits followed by checksum digits, the way `wots_sign` of FIPS
+/// 205 computes them, for any Winternitz shape. The production shape is
+/// [`digits`]; the general form exists so the domination count can run on
+/// parameters small enough to enumerate.
+pub(crate) fn digits_with(msg: &[u8], lg_w: u32, len1: usize, len2: usize) -> Vec<u32> {
+    let w = 1u64 << lg_w;
+    let mut out = base_2b(msg, lg_w, len1);
+    let mut csum: u64 = out.iter().map(|d| w - 1 - u64::from(*d)).sum();
+    let len2_bits = len2 as u32 * lg_w;
+    csum <<= (8 - (len2_bits % 8)) % 8;
+    let csum_bytes = len2_bits.div_ceil(8) as usize;
+    let be = csum.to_be_bytes();
+    out.extend(base_2b(&be[8 - csum_bytes..], lg_w, len2));
     out
 }
 
-fn chain_repeat<H: BpqsHash, P: BpqsParams>(
-    x: &[u8; 32],
-    steps: usize,
-    chain: u32,
-    start_step: u32,
-) -> [u8; 32] {
-    let mut cur = lane::<P>(x);
-    for k in 0..steps {
-        cur = chain_step::<H, P>(&cur, chain, start_step.saturating_add(k as u32));
-    }
-    cur
-}
-
-fn chain_walk<H: BpqsHash, P: BpqsParams>(
-    x: &[u8; 32],
-    steps: usize,
-    chain: u32,
-    start_step: u32,
-) -> [u8; 32] {
-    chain_repeat::<H, P>(x, steps, chain, start_step)
-}
-
-/// Message digest -> digits (message nibbles + checksum nibbles).
-pub fn digits_of<P: BpqsParams>(msg: &[u8; 32]) -> [u8; 256] {
-    let mut digits = [0u8; 256];
-    let mut cursor = 0usize;
-    for byte in msg[..P::N].iter().take(P::N) {
-        digits[cursor] = byte >> 4;
-        digits[cursor + 1] = byte & 0x0f;
-        cursor += 2;
-    }
-    debug_assert_eq!(cursor, P::LEN1);
-    let mut checksum: u32 = 0;
-    for d in digits.iter().take(P::LEN1) {
-        checksum += P::WIN - 1 - *d as u32;
-    }
-    for i in 0..P::LEN2 {
-        let shift = 4 * (P::LEN2 - 1 - i);
-        digits[cursor + i] = ((checksum >> shift) & 0x0f) as u8;
-    }
-    digits
-}
-
-/// Compress chain heads into the single epoch verification digest (the Merkle
-/// leaf's committed value).
-pub fn vk_compress<H: BpqsHash, P: BpqsParams>(heads: &[[u8; 32]; 256]) -> [u8; 32] {
-    let mut concat = Vec::with_capacity(P::LEN * P::N);
-    for h in heads.iter().take(P::LEN) {
-        concat.extend_from_slice(&h[..P::N]);
-    }
-    let wide = H::digest32(domains::WOTS_VK_COMPRESS, &[&concat]);
-    let mut out = [0u8; 32];
-    out[..P::N].copy_from_slice(&wide[..P::N]);
+/// The 67 digits of a 32-byte message digest.
+pub(crate) fn digits(msg: &[u8; N]) -> [u32; LEN] {
+    let v = digits_with(msg, LG_W, LEN1, LEN2);
+    let mut out = [0u32; LEN];
+    out.copy_from_slice(&v);
     out
 }
 
-/// The verification digest of the epoch key: every chain walked to its end.
-pub fn vk_of_chains<H: BpqsHash, P: BpqsParams>(chains: &[[u8; 32]; 256]) -> [u8; 32] {
-    let mut heads = [[0u8; 32]; 256];
-    for (i, head) in heads.iter_mut().take(P::LEN).enumerate() {
-        *head = chain_walk::<H, P>(&chains[i], P::WIN as usize - 1, i as u32, 0);
-    }
-    vk_compress::<H, P>(&heads)
-}
-
-/// Sign the bound message with the epoch chains: the signature segment of
-/// chain `i` starts at digit `d_i`.
-pub fn sign_chains<H: BpqsHash, P: BpqsParams>(
-    chains: &[[u8; 32]; 256],
-    msg_digest: &[u8; 32],
-) -> [[u8; 32]; 256] {
-    let digits = digits_of::<P>(msg_digest);
-    let mut seg = [[0u8; 32]; 256];
-    for (i, part) in seg.iter_mut().take(P::LEN).enumerate() {
-        *part = chain_walk::<H, P>(&chains[i], digits[i] as usize, i as u32, 0);
-    }
-    seg
-}
-
-/// Rebuild the epoch verification digest from a signature: every chain
-/// segment is continued by `w - 1 - d_i` steps to the head, then compressed.
-/// Refusal class: the rebuilt digest not matching the Merkle leaf's
-/// committed value becomes `BadAuthPath` at the caller (chain verification
-/// shows up as a leaf mismatch upstream).
-pub fn verify_chains<H: BpqsHash, P: BpqsParams>(
-    sig_chains: &[[u8; 32]; 256],
-    msg_digest: &[u8; 32],
-) -> [u8; 32] {
-    let digits = digits_of::<P>(msg_digest);
-    let mut heads = [[0u8; 32]; 256];
-    for (i, head) in heads.iter_mut().take(P::LEN).enumerate() {
-        let remaining = (P::WIN as usize - 1) - digits[i] as usize;
-        *head = chain_walk::<H, P>(&sig_chains[i], remaining, i as u32, digits[i] as u32);
-    }
-    vk_compress::<H, P>(&heads)
+/// The address of the one-time key at `leaf` of the tree at `base`.
+pub(crate) fn leaf_adrs(base: &Adrs, leaf: u32) -> Adrs {
+    let mut adrs = *base;
+    adrs.set_type_and_clear(WOTS_HASH);
+    adrs.set_key_pair(leaf);
+    adrs
 }
 
 #[cfg(test)]
 mod wots_tests {
     use super::*;
-    use crate::hash::Sha3_256Hash;
-    use crate::params::ParamsTestFast;
 
-    type P = ParamsTestFast;
-
-    fn test_chains() -> [[u8; 32]; 256] {
-        epoch_secret_chains::<Sha3_256Hash, P>(&[9u8; 32])
+    #[test]
+    fn base_2b_reads_nibbles_high_first() {
+        assert_eq!(base_2b(&[0xAB, 0xCD], 4, 4), vec![0xA, 0xB, 0xC, 0xD]);
+        assert_eq!(base_2b(&[0b1110_0100], 2, 4), vec![3, 2, 1, 0]);
     }
 
     #[test]
-    fn sign_then_verify_roundtrips() {
-        let chains = test_chains();
-        let msg = [0xAB; 32];
-        let sig = sign_chains::<Sha3_256Hash, P>(&chains, &msg);
-        let rebuilt = verify_chains::<Sha3_256Hash, P>(&sig, &msg);
-        let expected = vk_of_chains::<Sha3_256Hash, P>(&chains);
-        assert_eq!(rebuilt, expected);
+    fn checksum_of_the_zero_message_is_the_maximum() {
+        let d = digits(&[0u8; N]);
+        // csum = 64 * 15 = 960 = 0x3C0, shifted by 4 = 0x3C00 -> digits 3, 12, 0.
+        assert_eq!(&d[64..], &[3, 12, 0]);
+        let d = digits(&[0xFFu8; N]);
+        assert_eq!(&d[64..], &[0, 0, 0]);
     }
 
     #[test]
-    fn a_tampered_segment_breaks_the_digest() {
-        let chains = test_chains();
-        let msg = [0x11; 32];
-        let mut sig = sign_chains::<Sha3_256Hash, P>(&chains, &msg);
-        sig[3][0] ^= 0x01;
-        let rebuilt = verify_chains::<Sha3_256Hash, P>(&sig, &msg);
-        let expected = vk_of_chains::<Sha3_256Hash, P>(&chains);
-        assert_ne!(
-            rebuilt, expected,
-            "tampered chain segment must change the vk digest"
-        );
-    }
-
-    #[test]
-    fn a_different_message_refuses() {
-        let chains = test_chains();
-        let sig = sign_chains::<Sha3_256Hash, P>(&chains, &[0x22; 32]);
-        let rebuilt = verify_chains::<Sha3_256Hash, P>(&sig, &[0x33; 32]);
-        let expected = vk_of_chains::<Sha3_256Hash, P>(&chains);
-        assert_ne!(rebuilt, expected);
-    }
-
-    #[test]
-    fn checksum_digits_are_present() {
-        let d = digits_of::<P>(&[0xFF; 32]);
-        assert!(d[..P::LEN1].iter().all(|x| *x == 15));
-        assert!(d[P::LEN1..P::LEN].iter().all(|x| *x == 0));
-    }
-
-    #[test]
-    fn lanes_are_canonically_padded_after_every_walk() {
-        let chains = test_chains();
-        let head = chain_walk::<Sha3_256Hash, P>(&chains[0], 3, 0, 0);
-        assert!(head[P::N..].iter().all(|b| *b == 0));
+    fn a_signature_walks_back_to_the_public_key() {
+        let pk_seed = [7u8; N];
+        let seed = [9u8; N];
+        let mut ctx = Ctx::new(&pk_seed);
+        let base = Adrs::new(0, Adrs::tree_address(1, 0xFF04));
+        let adrs = leaf_adrs(&base, 5);
+        let pk = ctx.pk_gen(&seed, &adrs);
+        let d = digits(&[0x5Au8; N]);
+        let sig = ctx.sign(&d, &seed, &adrs);
+        assert_eq!(ctx.pk_from_sig(&sig, &d, &adrs), pk);
+        let other = digits(&[0x5Bu8; N]);
+        assert_ne!(ctx.pk_from_sig(&sig, &other, &adrs), pk);
     }
 }

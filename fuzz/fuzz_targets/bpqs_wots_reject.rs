@@ -1,69 +1,74 @@
-//! Fuzz harness for the BPQS research line's Winternitz verify path
-//! (milestone M2 wiring: the crates/bpqs reference implementation reached
-//! the repo fuzz workspace, per the F2 pre-registration experiment plan).
+//! Fuzz harness for the BPQS-2 verify path (crates/bpqs).
 //!
-//! What the fuzzer explores: an honest signature chain-set built from a
-//! fuzzed seed/message pair, then bit damage applied across the revealed
-//! chain segments. The two properties under test:
+//! What the fuzzer explores: an honest signature over a fuzzed message at a
+//! fuzzed leaf of one fixed small key, then fuzz-driven damage to its wire
+//! bytes. Two properties:
 //!
-//! 1. Honesty property (regression canary): the unmutated signature must
-//!    always walk back to the committed verification digest. A failure here
-//!    is a construction bug, not a fuzz finding.
-//! 2. Refusal-safety property: mutated chain material must never panic or
-//!    overflow (the fuzz profile enables overflow checks, so a wrap inside
-//!    chain walking or nibble arithmetic reports as a finding). Acceptance
-//!    of mutated material is NOT asserted impossible on purpose: at w=16 a
-//!    mutated segment can legitimately converge to a head by chance, and the
-//!    meaningful-prefix discipline (P::N lanes) is the only contract the
-//!    harness may soundly check - which the crate battery already pins by
-//!    construction tests. The fuzzer's job here is crash/Poison hunting.
+//! 1. Honesty: the undamaged signature verifies. A failure is a
+//!    construction bug, not a fuzz finding.
+//! 2. Refusal: any damaged wire form that differs from the honest one is
+//!    refused, without a panic or an arithmetic wrap (the fuzz profile turns
+//!    on overflow checks). Accepting a changed signature would be a second
+//!    preimage of SHAKE-256, so the harness may assert it never happens.
 //!
-//! Cost note: one iteration is two chain-set builds (~9k digests); the
-//! 60-second quick budget therefore explores thousands of cases, which is
-//! enough for the shallow-wrap surface this harness guards. Long coverage
-//! lives in fuzz-nightly (4h).
+//! A third input mode feeds raw bytes straight into the decoder and the
+//! verifier: nothing may panic on arbitrary input.
 
 #![no_main]
 
-use budlum_bpqs::params::ParamsTestFast;
-use budlum_bpqs::wots::{epoch_secret_chains, sign_chains, verify_chains, vk_of_chains};
-use budlum_bpqs::Sha3_256Hash;
+use std::sync::OnceLock;
+
+use budlum_bpqs::{verify_bytes, EraKey, MemoryStore, Profile, PublicKey, Signer};
 use libfuzzer_sys::fuzz_target;
 
-const LEN: usize = 67; // ParamsTestFast::LEN, pinned for the mutation walk
+const CTX: &[u8] = b"BDLM/LDF_VOTE/V1";
+
+fn profile() -> Profile {
+    Profile::test_only(4).expect("small fuzz profile")
+}
+
+fn key_bytes() -> &'static (Vec<u8>, PublicKey, Vec<u8>) {
+    static KEY: OnceLock<(Vec<u8>, PublicKey, Vec<u8>)> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let key = EraKey::generate(profile(), &[0x5A; 32], 0);
+        let pk = key.public_key();
+        (key.tree_bytes(), pk, key.chain().to_bytes().to_vec())
+    })
+}
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() < 65 {
+    if data.len() < 34 {
         return;
     }
-    let selector = data[0];
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&data[1..33]);
+    let (tree, pk, chain) = key_bytes();
     let mut msg = [0u8; 32];
-    msg.copy_from_slice(&data[33..65]);
+    msg.copy_from_slice(&data[1..33]);
+    let leaf = 4 + u32::from(data[33] % 12);
 
-    let secret = epoch_secret_chains::<Sha3_256Hash, ParamsTestFast>(&seed);
-    let vk = vk_of_chains::<Sha3_256Hash, ParamsTestFast>(&secret);
-    let mut sig = sign_chains::<Sha3_256Hash, ParamsTestFast>(&secret, &msg);
-
-    // Property 1: honesty canary, checked BEFORE any mutation applies.
-    let rebuilt = verify_chains::<Sha3_256Hash, ParamsTestFast>(&sig, &msg);
-    assert_eq!(rebuilt, vk, "honest BPQS signature must always verify");
-
-    // Property 2: apply fuzz-driven bit damage across the revealed segments
-    // (including the zero tail beyond LEN, which the crate treats as padding
-    // and canonicalizes by construction), then feed it back. Any panic,
-    // debug assertion, or arithmetic wrap inside the walk is the finding.
-    for (k, b) in data[65..].iter().enumerate() {
-        if *b == 0 {
-            continue;
-        }
-        let lane = (selector as usize + k) % LEN;
-        let byte = ((k / 256) + selector as usize) % 32;
-        sig[lane][byte] ^= *b;
-        if k >= LEN * 32 {
-            break; // ~2KB of sparse damage per case is plenty for this walk
-        }
+    if data[0] & 1 == 1 {
+        // Raw decoder and verifier: nothing may panic.
+        let _ = verify_bytes(profile(), pk, 0, leaf, CTX, &msg, &data[34..]);
+        return;
     }
-    let _ = verify_chains::<Sha3_256Hash, ParamsTestFast>(&sig, &msg);
+
+    let chain = budlum_bpqs::SeedChain::from_bytes(chain).expect("stored chain");
+    let key = EraKey::from_parts(profile(), 0, *pk, tree, chain).expect("stored key");
+    let mut signer = Signer::open(key, MemoryStore::default(), None).expect("fresh store");
+    let honest = signer.sign(leaf, CTX, &msg).expect("honest signature").to_bytes();
+    assert!(
+        verify_bytes(profile(), pk, 0, leaf, CTX, &msg, &honest).is_ok(),
+        "an honest BPQS-2 signature must verify"
+    );
+
+    let mut damaged = honest.clone();
+    for (k, b) in data[34..].iter().enumerate() {
+        let at = (k * 131 + usize::from(*b)) % damaged.len();
+        damaged[at] ^= *b;
+    }
+    if damaged != honest {
+        assert!(
+            verify_bytes(profile(), pk, 0, leaf, CTX, &msg, &damaged).is_err(),
+            "a changed BPQS-2 signature must be refused"
+        );
+    }
 });

@@ -1,74 +1,98 @@
-//! Error taxonomy. Every failure is irrefutable by construction: the
-//! verifier returns an error, never a panic; the production deny-lints
-//! (`unwrap_used`, `expect_used`) are honoured inside this crate too.
+//! Errors. Every refusal is typed, so a caller can tell a malformed
+//! signature from a leaf that does not match the map.
 
 use core::fmt;
 
-/// Every way a BPQS operation can refuse.
+/// Why a BPQS-2 operation refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BpqsError {
-    /// The caller asked for more than `q_max` signatures inside one epoch.
-    /// Few-time relaxation has a hard ceiling; breaching it is a protocol
-    /// fault, not a key compromise - the error is surfaced, never silently
-    /// absorbed.
-    QuotaExceeded {
-        /// Epoch index in which the over-quota request was made.
-        epoch: u32,
-        /// The per-epoch call count the caller reported.
-        attempted: u32,
+pub enum Error {
+    /// The scheme id names no BPQS-2 profile.
+    UnknownProfile(u16),
+    /// The byte string has the wrong length for the profile.
+    WrongLength {
+        /// Length the profile requires.
+        expected: usize,
+        /// Length that was supplied.
+        got: usize,
     },
-    /// The signature was minted for a different epoch than the verifier
-    /// derived from the chain height. This is the self-timestamping refusal:
-    /// shifting an old signature forward (or a future one back) is rejected.
-    EpochMismatch {
-        /// Epoch the verifier computed from the chain height context.
+    /// The signature carries a different era than the context expects.
+    WrongEra {
+        /// Era the verifier expected.
         expected: u32,
-        /// Epoch carried inside the signature.
-        in_signature: u32,
+        /// Era in the signature.
+        got: u32,
     },
-    /// The epoch window is zero: dividing a height by zero is meaningless,
-    /// and an operator that config-gated this must be told loudly.
-    BadEpochWindow,
-    /// The Merkle authentication path does not rebuild the committed root.
-    BadAuthPath,
-    /// The Winternitz chain heads do not rebuild the verification digest.
-    BadChain,
-    /// A signer built from the root seed alone tried to mint before its
-    /// durable per-epoch quota state was supplied. Minting is refused rather
-    /// than assuming an empty quota: a restarted device that assumed zero
-    /// would draw one-time Winternitz keys it has already published.
-    QuotaStateUnknown,
-    /// Input shape violation (wrong buffer length, truncated signature).
-    Malformed(&'static str),
+    /// The signature carries a different leaf than the leaf map assigns.
+    WrongLeaf {
+        /// Leaf the map assigns.
+        expected: u32,
+        /// Leaf in the signature.
+        got: u32,
+    },
+    /// The leaf is outside the tree.
+    LeafOutOfRange(u64),
+    /// The recomputed root differs from the public key.
+    BadSignature,
+    /// The context string is longer than 255 bytes.
+    ContextTooLong(usize),
+    /// The leaf was already used for a different message. Signing refuses.
+    LeafAlreadyUsed {
+        /// Era of the used leaf.
+        era: u32,
+        /// The used leaf.
+        leaf: u32,
+    },
+    /// The leaf is below the forward-secure ratchet: its seed was deleted.
+    SeedErased(u32),
+    /// The key store is behind the chain: a restored backup or a second
+    /// signer. Starting would risk signing a used leaf twice.
+    StoreBehindChain {
+        /// Highest leaf the local store has recorded.
+        local: Option<u32>,
+        /// Highest leaf the chain has seen used.
+        chain: u32,
+    },
+    /// The freshly produced signature did not verify (fault injection).
+    SelfCheckFailed,
+    /// The durable store could not be written or read.
+    Store(String),
+    /// A leaf-map input was out of range (height below the era start,
+    /// attempt above 1, counter past the era).
+    LeafMap(&'static str),
 }
 
-impl fmt::Display for BpqsError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BpqsError::QuotaExceeded { epoch, attempted } => write!(
-                f,
-                "epoch {epoch}: signature call #{attempted} exceeds the few-time ceiling"
-            ),
-            BpqsError::EpochMismatch {
-                expected,
-                in_signature,
-            } => write!(
-                f,
-                "self-timestamp refusal: verifier epoch {expected}, signature epoch {in_signature}"
-            ),
-            BpqsError::BadEpochWindow => {
-                write!(f, "epoch window is zero; height derivation is undefined")
+            Error::UnknownProfile(id) => write!(f, "scheme id {id:#06x} is no BPQS-2 profile"),
+            Error::WrongLength { expected, got } => {
+                write!(f, "wrong length: expected {expected} bytes, got {got}")
             }
-            BpqsError::BadAuthPath => write!(f, "merkle authentication path refused"),
-            BpqsError::BadChain => write!(f, "winternitz chain verification refused"),
-            BpqsError::QuotaStateUnknown => write!(
+            Error::WrongEra { expected, got } => {
+                write!(f, "wrong era: expected {expected}, got {got}")
+            }
+            Error::WrongLeaf { expected, got } => {
+                write!(f, "wrong leaf: expected {expected}, got {got}")
+            }
+            Error::LeafOutOfRange(l) => write!(f, "leaf {l} is outside the tree"),
+            Error::BadSignature => write!(f, "signature does not verify"),
+            Error::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
+            Error::LeafAlreadyUsed { era, leaf } => {
+                write!(
+                    f,
+                    "leaf {leaf} of era {era} already signed a different message"
+                )
+            }
+            Error::SeedErased(l) => write!(f, "seed of leaf {l} was erased by the ratchet"),
+            Error::StoreBehindChain { local, chain } => write!(
                 f,
-                "signing refused: the durable per-epoch quota state has not been supplied \
-                 (use `resume` for a device that has minted, or `fresh_device` for one that has not)"
+                "key store high-water {local:?} is behind the chain's last used leaf {chain}"
             ),
-            BpqsError::Malformed(what) => write!(f, "malformed input: {what}"),
+            Error::SelfCheckFailed => write!(f, "fresh signature failed its own verification"),
+            Error::Store(e) => write!(f, "key store: {e}"),
+            Error::LeafMap(why) => write!(f, "leaf map: {why}"),
         }
     }
 }
 
-impl core::error::Error for BpqsError {}
+impl std::error::Error for Error {}

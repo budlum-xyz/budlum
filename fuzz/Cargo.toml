@@ -31,9 +31,8 @@ bud-proof = { path = "../budzero/bud-proof" }
 bud-compiler = { path = "../budzero/bud-compiler" }
 bud-isa = { path = "../budzero/bud-isa" }
 bud-vm = { path = "../budzero/bud-vm" }
-# BPQS research line (crates/bpqs): M2 landed the fuzz-harness item of the
-# F2 pre-registration. The crate stays research-gated in the root package;
-# here it fuzzes its own verify walk, which the root never links.
+# BPQS-2 (crates/bpqs): the hash-based signature of the signing lane and of
+# account device keys. The harness fuzzes its decoder and verify walk.
 budlum-bpqs = { path = "../crates/bpqs" }
 # The worker-socket frame codec reads bytes from a peer process.
 budlum-uel-abi = { path = "../crates/uel-abi" }

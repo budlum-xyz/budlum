@@ -1,279 +1,409 @@
-//! Crate-level battery: cross-parameter self-consistency, wire-size contract,
-//! refusal semantics that span modules, and the L3 row's code path. The
-//! per-module unit tests live next to the modules; this file asserts the
-//! behavior of the composition.
-//!
-//! KAT freeze: the battery below feeds frozen vectors into one digest; any
-//! construction drift (chain padding, domain bytes, packaging, tree shape)
-//! shows up as a digest change the reviewer diffs. The frozen constant is
-//! carried plainly so "regenerate & paste" is a deliberate, reviewable edit.
+//! The obligations of the design record: the cross test against SLH-DSA,
+//! the refusals, the exhaustive domination count and the sign-once
+//! scenarios (crash, torn write, restored backup, fault injection).
 
-use crate::domains;
-use crate::epoch::{epoch_of, prf_epoch_seed, EpochWindow};
-use crate::error::BpqsError;
-use crate::hash::{BpqsHash, Sha3_256Hash};
-use crate::params::{BpqsParams, ParamsL3, ParamsL5, ParamsTestFast};
-use crate::sign::{keygen_root, verify_at_height, BpqsSigner, BpqsVerifierLog};
-use crate::wots;
-use sha3::{Digest, Sha3_256};
+use slh_dsa::{Shake256s, SigningKey};
 
-type H = Sha3_256Hash;
+use crate::adrs::Adrs;
+use crate::leaf_map;
+use crate::params::{Profile, LEN, N};
+use crate::shake::shake256_into;
+use crate::signature::{verify, verify_bytes, verify_counting, Signature};
+use crate::signer::{verify_handover, verify_ownership, EraKey, FileStore, MemoryStore, Signer};
+use crate::wots::{digits, digits_with, leaf_adrs, Ctx};
+use crate::xmss::{root_from_leaf, Tree};
+use crate::{Error, SignOnceStore};
 
-/// A small-tree row sharing the L3 lane width: exercises the N=24 code path
-/// at test cost (the canonical L3 row's T_LOG2=16 is ceremony-scale).
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ParamsFastL3;
+const SK_SEED: [u8; N] = [0x11; N];
+const SK_PRF: [u8; N] = [0x22; N];
+const PK_SEED: [u8; N] = [0x33; N];
 
-impl BpqsParams for ParamsFastL3 {
-    const N: usize = 24;
-    const WIN: u32 = 16;
-    const LEN1: usize = 48;
-    const LEN2: usize = 3;
-    const LEN: usize = 51;
-    const T_LOG2: usize = 4;
-    const NAME: &'static str = "bpqs-fast-l3-test-only";
+fn slh_tree_address(tree: u64) -> [u8; 12] {
+    let mut t = [0u8; 12];
+    t[4..].copy_from_slice(&tree.to_be_bytes());
+    t
+}
+
+/// With every leaf seed set to `SK.seed`, the tree builder of BPQS-2 at
+/// height 8 and layer address 7 is the top XMSS tree of
+/// SLH-DSA-SHAKE-256s, so its root is `PK.root` of the SLH-DSA key.
+#[test]
+fn tree_builder_reproduces_the_slh_dsa_shake_256s_public_root() {
+    let sk = SigningKey::<Shake256s>::slh_keygen_internal(&SK_SEED, &SK_PRF, &PK_SEED);
+    let vk: &slh_dsa::VerifyingKey<Shake256s> = sk.as_ref();
+    let vk_bytes = vk.to_bytes();
+    assert_eq!(&vk_bytes[..N], &PK_SEED);
+    let mut ctx = Ctx::new(&PK_SEED);
+    let tree = Tree::build(&mut ctx, &Adrs::new(7, [0u8; 12]), 8, |_| SK_SEED);
+    assert_eq!(&vk_bytes[N..], &tree.root());
+}
+
+/// The top-layer XMSS signature inside an SLH-DSA-SHAKE-256s signature
+/// verifies through the BPQS-2 WOTS+ and path code to `PK.root`.
+#[test]
+fn slh_dsa_top_layer_signature_verifies_through_the_bpqs2_path() {
+    let sk = SigningKey::<Shake256s>::slh_keygen_internal(&SK_SEED, &SK_PRF, &PK_SEED);
+    let vk: &slh_dsa::VerifyingKey<Shake256s> = sk.as_ref();
+    let vk_bytes = vk.to_bytes();
+    let pk_root: [u8; N] = vk_bytes[N..].try_into().expect("32 bytes");
+    let message = b"cross test message";
+    let opt_rand = [0x44u8; N];
+    let sig = sk.slh_sign_internal(&[message], Some(&opt_rand)).to_bytes();
+    assert_eq!(sig.len(), 29_792);
+
+    // H_msg(R, PK.seed, PK.root, M) = SHAKE256(R || PK.seed || PK.root || M, 8m), m = 47.
+    let r = &sig[..N];
+    let mut digest = [0u8; 47];
+    shake256_into(&[r, &PK_SEED, &pk_root, message], &mut digest);
+    let mut idx = [0u8; 8];
+    idx[1..].copy_from_slice(&digest[39..46]);
+    let idx_tree = u64::from_be_bytes(idx);
+    let layer6_tree = idx_tree >> 48;
+    let top_leaf = u32::try_from(layer6_tree & 0xff).expect("eight bits");
+
+    // The message the top layer signs is the root of the layer-6 tree.
+    let mut ctx = Ctx::new(&PK_SEED);
+    let layer6 = Tree::build(
+        &mut ctx,
+        &Adrs::new(6, slh_tree_address(layer6_tree)),
+        8,
+        |_| SK_SEED,
+    );
+    let top_msg = layer6.root();
+
+    let xmss = &sig[sig.len() - (LEN + 8) * N..];
+    let mut chains = [[0u8; N]; LEN];
+    for (i, c) in chains.iter_mut().enumerate() {
+        c.copy_from_slice(&xmss[i * N..(i + 1) * N]);
+    }
+    let auth: Vec<[u8; N]> = (0..8)
+        .map(|k| {
+            let mut n = [0u8; N];
+            n.copy_from_slice(&xmss[(LEN + k) * N..(LEN + k + 1) * N]);
+            n
+        })
+        .collect();
+    let base = Adrs::new(7, [0u8; 12]);
+    let leaf_node = ctx.pk_from_sig(&chains, &digits(&top_msg), &leaf_adrs(&base, top_leaf));
+    assert_eq!(
+        root_from_leaf(&mut ctx, &base, top_leaf, leaf_node, &auth),
+        pk_root
+    );
+}
+
+fn small() -> Profile {
+    Profile::test_only(5).expect("small profile")
+}
+
+fn signer(era: u32) -> Signer<MemoryStore> {
+    let key = EraKey::generate(small(), &[0x55; N], era);
+    Signer::open(key, MemoryStore::default(), None).expect("fresh store")
 }
 
 #[test]
-fn l3_code_path_roundtrips() {
-    let mut signer = BpqsSigner::<ParamsFastL3, H>::fresh_device([7u8; 32], EpochWindow(4))
-        .unwrap_or_else(|e| panic!("l3 keygen: {e}"));
-    let sig = signer
-        .sign_at_height(9, b"anchor")
-        .unwrap_or_else(|e| panic!("l3 sign: {e}"));
-    verify_at_height::<H, ParamsFastL3>(signer.public(), 9, b"anchor", &sig)
-        .unwrap_or_else(|e| panic!("l3 verify: {e}"));
+fn sign_and_verify_round_trip_at_the_mapped_leaf() {
+    let mut s = signer(3);
+    let pk = s.key().public_key();
+    let msg = [0xA5u8; N];
+    let leaf = leaf_map::validator_proposal(small(), 10, 9, 0).expect("in era");
+    let sig = s.sign(leaf, b"BDLM/LDF_PROPOSAL/V1", &msg).expect("signs");
+    assert_eq!(sig.to_bytes().len(), small().signature_len());
+    verify(small(), &pk, 3, leaf, b"BDLM/LDF_PROPOSAL/V1", &msg, &sig).expect("verifies");
+    verify_bytes(
+        small(),
+        &pk,
+        3,
+        leaf,
+        b"BDLM/LDF_PROPOSAL/V1",
+        &msg,
+        &sig.to_bytes(),
+    )
+    .expect("wire form verifies");
 }
 
 #[test]
-fn signature_wire_size_matches_the_cost_model() {
-    // The sketch must count every serialized field -
-    // epoch 4 + randomizer 16 + LEN*32 chains + T_LOG2*32 path. The old
-    // formula omitted the randomizer (2660) and disagreed with
-    // SECURITY-ARGUMENT.md's 2676.
-    let bytes = 4 + 16 + ParamsL5::LEN * 32 + ParamsL5::T_LOG2 * 32;
-    assert_eq!(bytes, 2676, "L5 wire sketch drifted");
-    assert!(bytes < 3200, "research-doc claim: sig stays ≈2.7-3.2 KB");
-    let bytes_l3 = 4 + 16 + ParamsL3::LEN * 32 + ParamsL3::T_LOG2 * 32;
-    assert_eq!(bytes_l3, 2164);
-}
-
-#[test]
-fn quota_violation_is_epoch_scoped_not_window_scoped() {
-    let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device([1u8; 32], EpochWindow(2))
-        .unwrap_or_else(|e| panic!("keygen: {e}"));
-    // One mint inside epoch 1 (heights 2,3 share it), then refusal there,
-    // then epoch 2 (height 4) signs again: the quota binds the epoch,
-    // not the call history (one-time posture since 2026-09-22).
-    signer
-        .sign_at_height(2, b"x")
-        .unwrap_or_else(|e| panic!("{e}"));
+fn verify_refuses_wrong_leaf_era_context_message_and_flipped_bytes() {
+    let mut s = signer(1);
+    let pk = s.key().public_key();
+    let msg = [7u8; N];
+    let ctx = b"BDLM/LDF_VOTE/V1";
+    let sig = s.sign(6, ctx, &msg).expect("signs");
+    assert_eq!(
+        verify(small(), &pk, 1, 7, ctx, &msg, &sig),
+        Err(Error::WrongLeaf {
+            expected: 7,
+            got: 6
+        })
+    );
+    assert_eq!(
+        verify(small(), &pk, 2, 6, ctx, &msg, &sig),
+        Err(Error::WrongEra {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        verify(small(), &pk, 1, 6, b"BDLM/LDF_LOCK/V1", &msg, &sig),
+        Err(Error::BadSignature)
+    );
+    assert_eq!(
+        verify(small(), &pk, 1, 6, ctx, &[8u8; N], &sig),
+        Err(Error::BadSignature)
+    );
+    // One byte of every region flipped.
+    let wire = sig.to_bytes();
+    for at in [8usize, 40, 40 + 31 * N, wire.len() - 1] {
+        let mut bad = wire.clone();
+        bad[at] ^= 0x01;
+        assert!(
+            verify_bytes(small(), &pk, 1, 6, ctx, &msg, &bad).is_err(),
+            "flip at {at}"
+        );
+    }
+    // A cut path is a length error, never a parse of something shorter.
     assert!(matches!(
-        signer.sign_at_height(3, b"x"),
-        Err(BpqsError::QuotaExceeded { epoch: 1, .. })
+        Signature::from_bytes(small(), &wire[..wire.len() - N]),
+        Err(Error::WrongLength { .. })
     ));
-    signer
-        .sign_at_height(4, b"x")
-        .unwrap_or_else(|e| panic!("epoch flip must reset the quota view: {e}"));
+    let mut short = sig.clone();
+    short.auth_path.pop();
+    assert!(matches!(
+        verify(small(), &pk, 1, 6, ctx, &msg, &short),
+        Err(Error::WrongLength { .. })
+    ));
 }
 
+/// Advancing one chain by a step is what a forger can do with a used
+/// signature: it turns the signature into one on a message whose digit is
+/// one higher. The checksum of that message is lower in at least one
+/// checksum digit, which would need a step back along a one-way chain, so
+/// the forged signature recomputes another key.
 #[test]
-fn keygen_root_wrapper_equals_full_signer_public() {
-    let a = keygen_root::<H, ParamsTestFast>([5u8; 32], EpochWindow(2))
-        .unwrap_or_else(|e| panic!("wrapper keygen: {e}"));
-    let b = BpqsSigner::<ParamsTestFast, H>::fresh_device([5u8; 32], EpochWindow(2))
-        .unwrap_or_else(|e| panic!("signer keygen: {e}"));
-    assert_eq!(a, b.public().clone());
+fn a_digit_raised_with_its_honest_checksum_does_not_verify() {
+    let pk_seed = [9u8; N];
+    let seed = [10u8; N];
+    let mut ctx = Ctx::new(&pk_seed);
+    let base = Adrs::new(0, Adrs::tree_address(0, 0xFF05));
+    let adrs = leaf_adrs(&base, 4);
+    let pk = ctx.pk_gen(&seed, &adrs);
+    let msg = [0x10u8; N];
+    let d = digits(&msg);
+    let mut sig = ctx.sign(&d, &seed, &adrs);
+    let mut raised = msg;
+    raised[0] = 0x20;
+    let d2 = digits(&raised);
+    assert_eq!(d2[0], d[0] + 1);
+    assert!(d2[64..].iter().zip(&d[64..]).any(|(a, b)| a < b));
+    let mut step = adrs;
+    step.set_chain(0);
+    step.set_hash(d[0]);
+    sig[0] = ctx.f(&step, &sig[0]);
+    assert_ne!(ctx.pk_from_sig(&sig, &d2, &adrs), pk);
 }
 
+/// Exhaustive count on parameters small enough to enumerate: with the FIPS
+/// 205 checksum, no digit vector dominates another, so no single signature
+/// yields a forgery on any other message by walking chains forward.
 #[test]
-fn epoch_chain_derivation_is_message_independent() {
-    // Two signatures from the same epoch key have the same Merkle leaf;
-    // only the message-bound Winternitz segments differ. This pins the
-    // structural claim the few-time relaxation rests on.
-    let seed = prf_epoch_seed::<H>(&[3u8; 32], 5);
-    let chains = wots::epoch_secret_chains::<H, ParamsTestFast>(&seed);
-    let vk = wots::vk_of_chains::<H, ParamsTestFast>(&chains);
-    for msg in [&b"one"[..], &b"two"[..]] {
-        let bound = Sha3_256Hash::digest32(domains::MESSAGE_BIND_V1, &[&[0u8; 16], msg]);
-        let sig = wots::sign_chains::<H, ParamsTestFast>(&chains, &bound);
-        let rebuilt = wots::verify_chains::<H, ParamsTestFast>(&sig, &bound);
-        assert_eq!(rebuilt, vk, "any message must rebuild the same leaf");
-    }
-}
-
-/// Machine-lane test: the canonical L5 ceremony (65536 epoch keys, ~minutes
-/// in a debug profile). Not part of `cargo test`; run explicitly with
-/// `cargo test -p budlum-bpqs --release -- --ignored full_size_ceremony_l5`.
-#[test]
-#[ignore = "ceremony-scale keygen; run in release on a machine lane"]
-fn full_size_ceremony_l5() {
-    let mut signer = BpqsSigner::<ParamsL5, H>::fresh_device([0xA5u8; 32], EpochWindow(4096))
-        .unwrap_or_else(|e| panic!("l5 ceremony: {e}"));
-    let sig = signer
-        .sign_at_height(1_000_000, b"anchor")
-        .unwrap_or_else(|e| panic!("l5 sign: {e}"));
-    verify_at_height::<H, ParamsL5>(signer.public(), 1_000_000, b"anchor", &sig)
-        .unwrap_or_else(|e| panic!("l5 verify: {e}"));
-}
-
-/// KAT freeze: sign fixed (seed, window, height, msg) tuples on both fast
-/// rows, verify each, then digest the meaningful wire bytes. Frozen on
-/// 2026-09-19 with the M1 battery's first green run.
-#[test]
-fn kat_freeze_digest_is_stable() {
-    let mut kat_hasher = Sha3_256::new();
-    for (seed_byte, window, height, msg) in [
-        (0x01u8, 2u64, 5u64, b"alpha" as &[u8]),
-        (0x02, 2, 7, b"beta"),
-        (0x03, 4, 9, b"gamma"),
-        (0x04, 4, 12, b"delta"),
-    ] {
-        let seed = [seed_byte; 32];
-        let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device(seed, EpochWindow(window))
-            .unwrap_or_else(|e| panic!("kat keygen: {e}"));
-        let sig = signer
-            .sign_at_height(height, msg)
-            .unwrap_or_else(|e| panic!("kat sign: {e}"));
-        verify_at_height::<H, ParamsTestFast>(signer.public(), height, msg, &sig)
-            .unwrap_or_else(|e| panic!("kat verify: {e}"));
-        kat_hasher.update(sig.epoch.to_le_bytes());
-        kat_hasher.update(sig.randomizer);
-        for lane in sig.chains[..ParamsTestFast::LEN].iter() {
-            kat_hasher.update(lane);
+fn no_signature_dominates_another_message_exhaustive_count() {
+    for (lg_w, len1, len2, msg_bytes) in [(2u32, 4usize, 2usize, 1usize), (4, 3, 2, 2)] {
+        let total = 1usize << (lg_w as usize * len1);
+        let vectors: Vec<Vec<u32>> = (0..total)
+            .map(|m| {
+                let shifted = m << (msg_bytes * 8 - lg_w as usize * len1);
+                let be = (shifted as u32).to_be_bytes();
+                digits_with(&be[4 - msg_bytes..], lg_w, len1, len2)
+            })
+            .collect();
+        let mut dominated = 0u64;
+        for (i, a) in vectors.iter().enumerate() {
+            for (j, b) in vectors.iter().enumerate() {
+                if i != j && a.iter().zip(b).all(|(x, y)| x >= y) {
+                    dominated += 1;
+                }
+            }
         }
-        for lane in sig.path[..ParamsTestFast::T_LOG2].iter() {
-            kat_hasher.update(lane);
-        }
-        kat_hasher.update(signer.public().root);
-        kat_hasher.update([window as u8, height as u8]);
+        assert_eq!(dominated, 0, "lg_w={lg_w} len1={len1}");
     }
-    let mut l3 = BpqsSigner::<ParamsFastL3, H>::fresh_device([9u8; 32], EpochWindow(4))
-        .unwrap_or_else(|e| panic!("kat l3 keygen: {e}"));
-    let sig3 = l3
-        .sign_at_height(10, b"omega")
-        .unwrap_or_else(|e| panic!("kat l3 sign: {e}"));
-    verify_at_height::<H, ParamsFastL3>(l3.public(), 10, b"omega", &sig3)
-        .unwrap_or_else(|e| panic!("kat l3 verify: {e}"));
-    kat_hasher.update(l3.public().root);
-    kat_hasher.update(sig3.epoch.to_le_bytes());
-    kat_hasher.update(sig3.randomizer);
+}
 
-    let out: [u8; 32] = kat_hasher.finalize().into();
+#[test]
+fn sign_once_returns_the_stored_signature_and_refuses_a_second_message() {
+    let mut s = signer(0);
+    let a = s.sign(9, b"ctx", &[1u8; N]).expect("first");
+    let again = s.sign(9, b"ctx", &[1u8; N]).expect("same message");
+    assert_eq!(a, again);
     assert_eq!(
-        out, EXPECTED_KAT_DIGEST,
-        "KAT freeze drifted - investigate, never update blindly"
+        s.sign(9, b"ctx", &[2u8; N]),
+        Err(Error::LeafAlreadyUsed { era: 0, leaf: 9 })
+    );
+    assert_eq!(
+        s.sign(9, b"other", &[1u8; N]),
+        Err(Error::LeafAlreadyUsed { era: 0, leaf: 9 })
     );
 }
 
 #[test]
-fn bpqs_l3_noncanonical_lane_never_panics_and_verify_refuses() {
-    let mut signer = BpqsSigner::<ParamsFastL3, H>::fresh_device([0x31; 32], EpochWindow(4))
-        .unwrap_or_else(|e| panic!("l3 keygen: {e}"));
-    let mut sig = signer
-        .sign_at_height(8, b"one-time-signing-l3")
-        .unwrap_or_else(|e| panic!("l3 sign: {e}"));
-    // Corrupt non-meaningful tail padding (bytes 24..32 at N=24) across every
-    // used chain segment so even a `digits[i] == 15` (`remaining == 0`) lane
-    // exercises `wots::lane::<ParamsFastL3>`.
-    for lane in sig.chains.iter_mut().take(ParamsFastL3::LEN) {
-        lane[24] = 0xAA;
-        lane[31] = 0x55;
+fn file_store_survives_a_crash_drops_a_torn_tail_and_detects_a_restored_backup() {
+    let dir = std::env::temp_dir().join(format!("bpqs2-store-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("journal");
+    let _ = std::fs::remove_file(&path);
+    let backup = dir.join("journal.bak");
+
+    let key = || EraKey::generate(small(), &[0x66; N], 0);
+    {
+        let store = FileStore::open(&path).expect("open");
+        let mut s = Signer::open(key(), store, None).expect("fresh");
+        s.sign(4, b"ctx", &[1u8; N]).expect("leaf 4");
+        std::fs::copy(&path, &backup).expect("backup after leaf 4");
+        s.sign(8, b"ctx", &[2u8; N]).expect("leaf 8");
+        // The process dies here: the signer is dropped without any shutdown.
     }
-    // Direct WOTS walk must never trip a debug assertion on untrusted bytes.
-    let _ = wots::verify_chains::<H, ParamsFastL3>(&sig.chains, &[0xFF; 32]);
-    // Public signature verification must refuse non-canonical lane padding in
-    // both debug and release builds.
-    let err = verify_at_height::<H, ParamsFastL3>(signer.public(), 8, b"one-time-signing-l3", &sig)
-        .expect_err("non-zero L3 lane padding must be refused");
-    assert_eq!(
-        err,
-        BpqsError::Malformed("non-zero padding in a signature lane")
-    );
-}
-
-#[test]
-fn bpqs_stateful_verifier_refuses_second_signature_in_same_epoch() {
-    let mut signer_a = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
-        .unwrap_or_else(|e| panic!("keygen a: {e}"));
-    // Simulate a compromised or rolled-back cold device producing a second
-    // valid one-time signature in epoch 0 from the same root seed.
-    let mut signer_b = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
-        .unwrap_or_else(|e| panic!("keygen b: {e}"));
-    let sig1 = signer_a
-        .sign_at_height(1, b"anchor-msg-1")
-        .unwrap_or_else(|e| panic!("sign 1: {e}"));
-    let sig2 = signer_b
-        .sign_at_height(2, b"anchor-msg-2")
-        .unwrap_or_else(|e| panic!("sign 2: {e}"));
-
-    let mut log = BpqsVerifierLog::new_allow_test_params();
-    log.accept_at_height::<H, ParamsTestFast>(signer_a.public(), 1, b"anchor-msg-1", &sig1)
-        .expect("first signature in epoch 0 must verify and record");
-    let err = log
-        .accept_at_height::<H, ParamsTestFast>(signer_a.public(), 2, b"anchor-msg-2", &sig2)
-        .expect_err("second signature in epoch 0 for the same key must fail closed");
-    assert_eq!(
-        err,
-        BpqsError::QuotaExceeded {
-            epoch: 0,
-            attempted: 2,
-        }
-    );
-}
-
-#[test]
-fn bpqs_epoch_overflow_and_test_params_refused_in_production() {
-    let window = EpochWindow(8);
-    let overflow_height = (u64::from(u32::MAX) + 1) * window.0;
-    assert_eq!(
-        epoch_of(overflow_height, window),
-        Err(BpqsError::Malformed(
-            "epoch does not fit the tree's u32 headroom"
-        ))
-    );
-    const {
-        assert!(ParamsL5::IS_PRODUCTION);
-        assert!(ParamsL3::IS_PRODUCTION);
-        assert!(!ParamsTestFast::IS_PRODUCTION);
-        assert!(!ParamsFastL3::IS_PRODUCTION);
+    {
+        let store = FileStore::open(&path).expect("reopen");
+        let mut s = Signer::open(key(), store, Some(8)).expect("store knows leaf 8");
+        assert_eq!(
+            s.sign(8, b"ctx", &[3u8; N]),
+            Err(Error::LeafAlreadyUsed { era: 0, leaf: 8 })
+        );
     }
-
-    let mut test_signer = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x52; 32], window)
-        .unwrap_or_else(|e| panic!("keygen: {e}"));
-    let sig = test_signer
-        .sign_at_height(0, b"test-row")
-        .unwrap_or_else(|e| panic!("sign: {e}"));
-    let mut prod_log = BpqsVerifierLog::new_production();
-    let err = prod_log
-        .accept_at_height::<H, ParamsTestFast>(test_signer.public(), 0, b"test-row", &sig)
-        .expect_err("production verifier log must refuse ParamsTestFast");
-    assert_eq!(
-        err,
-        BpqsError::Malformed("non-production BPQS parameter row refused by production verifier")
-    );
+    // A torn tail (the write died after a partial record) is dropped.
+    {
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes.extend_from_slice(&[0u8; 20]);
+        std::fs::write(&path, &bytes).expect("write torn tail");
+        let store = FileStore::open(&path).expect("torn tail tolerated");
+        assert_eq!(store.high_water(0).expect("read"), Some(8));
+    }
+    // The backup does not know leaf 8, which the chain has seen used.
+    let restored = FileStore::open(&backup).expect("open backup");
+    assert!(matches!(
+        Signer::open(key(), restored, Some(8)),
+        Err(Error::StoreBehindChain {
+            local: Some(4),
+            chain: 8
+        })
+    ));
+    let empty = FileStore::open(&dir.join("never-written")).expect("empty");
+    assert!(matches!(
+        Signer::open(key(), empty, Some(0)),
+        Err(Error::StoreBehindChain {
+            local: None,
+            chain: 0
+        })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn bpqs_wire_size_includes_randomizer_at_l5_and_l3() {
-    let l5_bytes = 4 + 16 + ParamsL5::LEN * 32 + ParamsL5::T_LOG2 * 32;
-    let l3_bytes = 4 + 16 + ParamsL3::LEN * 32 + ParamsL3::T_LOG2 * 32;
-    assert_eq!(l5_bytes, 2676);
-    assert_eq!(l3_bytes, 2164);
+fn a_faulty_signature_is_never_released_or_stored() {
+    let mut s = signer(0);
+    let good = s.sign(5, b"ctx", &[1u8; N]).expect("good");
+    let mut bad = good.clone();
+    bad.leaf = 6;
+    bad.chains[3][0] ^= 1;
+    assert_eq!(
+        s.release_for_test(bad, b"ctx", &[1u8; N]),
+        Err(Error::SelfCheckFailed)
+    );
+    // Leaf 6 is still free: the faulty signature was not recorded.
+    s.sign(6, b"ctx", &[9u8; N]).expect("leaf 6 still free");
 }
 
-/// The frozen digest of the KAT battery. Frozen 2026-09-19, commit marking
-/// the M1 battery green; an editor who changes it must say why in the commit
-/// message (the test prints the live value, so forgery is visible in CI).
-const EXPECTED_KAT_DIGEST: [u8; 32] = [
-    169, 239, 64, 79, 241, 21, 27, 52, 16, 246, 253, 195, 121, 55, 240, 103, 245, 119, 132, 243,
-    142, 76, 243, 28, 38, 0, 160, 211, 186, 223, 154, 246,
-];
-// Re-frozen 2026-09-22 for the bar-1 wire change (randomizer field +
-// MESSAGE_BIND_V1): the migration is justified in the commit message of the
-// implementation; the hasher now also absorbs sig.randomizer.
-// Re-frozen 2026-10-19 for: every WOTS chain step now binds its
-// absolute step index into the preimage (see `wots::chain_step`), so every
-// chain digest, public root and signature moved; kat/bpqs-kat-v1.txt and
-// KAT_ROWS were regenerated in the same change.
+#[test]
+fn the_ratchet_makes_old_leaves_unsignable() {
+    let mut s = signer(0);
+    s.advance_ratchet(12);
+    assert_eq!(s.sign(11, b"ctx", &[1u8; N]), Err(Error::SeedErased(11)));
+    s.sign(12, b"ctx", &[1u8; N]).expect("at the ratchet");
+    s.sign(20, b"ctx", &[1u8; N]).expect("above the ratchet");
+}
+
+#[test]
+fn ownership_proof_and_handover_use_the_management_leaves() {
+    let mut old = signer(0);
+    let next = EraKey::generate(small(), &crate::next_era_master(&[0x55; N], 0), 1);
+    let next_pk = next.public_key();
+    let old_pk = old.key().public_key();
+    let proof = old.ownership_proof().expect("leaf 0");
+    assert_eq!(proof.leaf, leaf_map::OWNERSHIP_LEAF);
+    verify_ownership(small(), 0, &old_pk, &proof).expect("ownership verifies");
+    assert!(verify_ownership(small(), 0, &next_pk, &proof).is_err());
+    let auth = old
+        .authorise_handover(small(), 1, &next_pk, 640)
+        .expect("leaf 1");
+    assert_eq!(auth.leaf, leaf_map::HANDOVER_LEAF);
+    verify_handover(small(), 0, &old_pk, small(), 1, &next_pk, 640, &auth).expect("handover");
+    assert!(verify_handover(small(), 0, &old_pk, small(), 1, &next_pk, 641, &auth).is_err());
+}
+
+#[test]
+fn era_key_round_trips_through_its_stored_parts() {
+    let key = EraKey::generate(small(), &[0x77; N], 2);
+    let back = EraKey::from_parts(
+        small(),
+        2,
+        key.public_key(),
+        &key.tree_bytes(),
+        crate::SeedChain::from_bytes(&key.chain().to_bytes()).expect("chain"),
+    )
+    .expect("parts match");
+    assert_eq!(back.public_key(), key.public_key());
+    let other = EraKey::generate(small(), &[0x78; N], 2);
+    assert!(EraKey::from_parts(
+        small(),
+        2,
+        other.public_key(),
+        &key.tree_bytes(),
+        crate::SeedChain::from_bytes(&key.chain().to_bytes()).expect("chain"),
+    )
+    .is_err());
+}
+
+/// The verification cost the design record reports: about 546 Keccak
+/// permutations at height 24. Measured here at height 5 and lifted by the
+/// 19 extra path levels (one permutation each).
+#[test]
+fn verification_cost_matches_the_design_record() {
+    let mut s = signer(0);
+    let pk = s.key().public_key();
+    let mut total = 0u64;
+    let samples = 24u32;
+    for leaf in 4..4 + samples {
+        let msg = [leaf as u8; N];
+        let sig = s.sign(leaf, b"ctx", &msg).expect("signs");
+        total += verify_counting(small(), &pk, 0, leaf, b"ctx", &msg, &sig).expect("verifies");
+    }
+    let mean_h24 = total / u64::from(samples) + (24 - 5);
+    assert!((450..=650).contains(&mean_h24), "mean {mean_h24}");
+}
+
+/// Frozen output: a change to any building block changes this digest.
+#[test]
+fn kat_signature_digest_is_frozen() {
+    let mut s = signer(0);
+    let sig = s.sign(4, b"BDLM/LDF_VOTE/V1", &[0u8; N]).expect("signs");
+    let mut out = [0u8; N];
+    shake256_into(&[&sig.to_bytes()], &mut out);
+    let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, KAT_DIGEST);
+}
+
+const KAT_DIGEST: &str = "7196be825232df508a1c7e6d2a1086f769cd7c3976cc28596c64bbfdb2e5e2a7";
+
+/// The account default profile at full size: 4 096 leaves, first and last
+/// mapped leaves. Run in release by the crate's CI job.
+#[test]
+#[ignore = "full tree keygen; run in release"]
+fn account_profile_h12_full_keygen() {
+    let key = EraKey::generate(Profile::H12, &[0x99; N], 0);
+    let pk = key.public_key();
+    let mut s = Signer::open(key, MemoryStore::default(), None).expect("fresh");
+    for counter in [0u64, 2_045] {
+        let leaf = leaf_map::account_device(Profile::H12, counter, 0, 1).expect("in era");
+        let sig = s.sign(leaf, b"BDLM/TX/V9", &[3u8; N]).expect("signs");
+        assert_eq!(sig.to_bytes().len(), 2_568);
+        verify(Profile::H12, &pk, 0, leaf, b"BDLM/TX/V9", &[3u8; N], &sig).expect("verifies");
+    }
+}

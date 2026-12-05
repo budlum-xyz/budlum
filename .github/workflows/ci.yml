@@ -337,11 +337,11 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # Crates/bpqs was a package no workflow tested - the
-    # fuzz target and a cargo-hack check were not a test gate. The research
-    # line's KAT freeze, its quota counter and its verifier refusals all live
-    # here, and a silent break in them is exactly what a gate exists for.
-    name: Budlum-BPQS (research crate gate)
+    # crates/bpqs carries BPQS-2: the cross test against SLH-DSA, the KAT
+    # freeze, the leaf map, the sign-once store scenarios and the verifier
+    # refusals all live here, and a silent break in them is exactly what a
+    # gate exists for.
+    name: BPQS-2 (signature crate gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -370,9 +370,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --manifest-path crates/bpqs/Cargo.toml --verbose 2>&1 | tee /tmp/bpqstests.log
-      - name: Ceremony-scale keygen (release, ignored test)
+      - name: Account profile full-size keygen (release, ignored test)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored full_size_ceremony_l5
+        run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored account_profile_h12_full_keygen
   budlum-quality:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for

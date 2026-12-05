@@ -18,11 +18,6 @@ pq-ml-dsa = []
 # User/wallet ML-DSA-87 signatures are always required (FIPS 204 Category 5).
 wallet-ml-dsa = []
 p2p-mdns = ["libp2p/mdns"]
-# F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
-# Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
-# production `BudlumBpqsReserved` slot stays fail-closed until the four
-# promotion-bar items land; nothing in the default build links this crate.
-bpqs-research = ["dep:budlum-bpqs"]
 # Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
 # plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
 # and it only builds when somebody turns this on by hand. Cargo warns about a
@@ -196,8 +191,9 @@ bud-codec = { path = "crates/bud-codec" }
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
-# In-tree, feature-gated (2026-09-19 user decision: no separate repository).
-budlum-bpqs = { path = "crates/bpqs", optional = true }
+# BPQS-2: the hash-based signature of the signing lane (proposals, votes,
+# ownership proofs, era handovers) and of account device keys.
+budlum-bpqs = { path = "crates/bpqs" }
 
 [build-dependencies]
 prost-build = "0.14.3"

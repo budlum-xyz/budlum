@@ -46,8 +46,6 @@ pub use anchor_ledger::{
 pub use anchor_production::{
     enforce_production, AnchorEmission, CeremonyRecord, ProductionGrant, VerifyMerkleAudit,
 };
-#[cfg(feature = "bpqs-research")]
-pub use budlum_bpqs as bpqs_research;
 pub use liquidation_proof::{
     build_reserve_inclusion_proof, build_reserve_state_root, execute_liquidation,
     execute_proven_cross_domain_liquidation, prove_position_health, reserve_observation_leaf,
