@@ -140,6 +140,7 @@ impl SettlementRegistries {
             && intake.quorum.rounds.is_empty()
             && intake.pinned_ethereum_committees.is_empty()
             && intake.pinned_bitcoin_anchors.is_empty()
+            && intake.pinned_bitcoin_timestamps.is_empty()
             && intake.pinned_tendermint_anchors.is_empty()
             && intake.pinned_da_committees.is_empty()
             && intake.pinned_hotstuff_committees.is_empty()

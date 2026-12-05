@@ -387,7 +387,8 @@ impl FinalityGuarantee {
                     0
                 },
             },
-            AdapterSpec::BitcoinSpv { anchor, .. } => Self {
+            AdapterSpec::BitcoinSpv { anchor, .. }
+            | AdapterSpec::BitcoinSpvTimestamped { anchor, .. } => Self {
                 reversibility: FinalityReversibility::ProbabilisticWork {
                     confirmations: if anchor.is_some() {
                         crate::cross_domain::external::bitcoin_spv::REQUIRED_DEPTH
@@ -3348,7 +3349,7 @@ mod external_backing_tests {
     #[test]
     fn an_unpinned_appended_spec_declares_no_finality() {
         use crate::cross_domain::external::AdapterSpec;
-        let cases: [(&str, AdapterSpec); 7] = [
+        let cases: [(&str, AdapterSpec); 8] = [
             (
                 "solana",
                 AdapterSpec::SolanaTowerBft {
@@ -3396,6 +3397,14 @@ mod external_backing_tests {
                 AdapterSpec::StarkValidityRollup {
                     network: "starknet".into(),
                     pinned: None,
+                },
+            ),
+            (
+                "bitcoin-timestamped",
+                AdapterSpec::BitcoinSpvTimestamped {
+                    network: "bitcoin".into(),
+                    anchor: None,
+                    timestamps: None,
                 },
             ),
         ];

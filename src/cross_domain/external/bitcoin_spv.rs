@@ -97,6 +97,41 @@ pub const REQUIRED_DEPTH: u64 = 6;
 /// Maximum seconds a header may be ahead of the policy clock.
 pub const MAX_FUTURE_SECONDS: u64 = 2 * 60 * 60;
 
+/// The timestamps a pinned checkpoint needs to verify past its own
+/// difficulty epoch, pinned by governance next to the checkpoint.
+///
+/// A checkpoint alone serves one 2016-block epoch: the next retarget needs the
+/// timestamp of the epoch's first block, and BIP-113 needs the eleven
+/// timestamps ending at the checkpoint before the first header is checked.
+/// Neither is in `PinnedBitcoinAnchor`, and neither may come from the
+/// registrant: a forged epoch start moves the retarget target by up to four
+/// times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedBitcoinTimestamps {
+    /// Timestamp of block `(anchor.height / 2016) * 2016`.
+    pub epoch_start_timestamp: u32,
+    /// The eleven block timestamps ending at the checkpoint block, oldest
+    /// first; the last one is the checkpoint's own.
+    pub prior_timestamps: [u32; MTP_WINDOW_LEN],
+}
+
+impl PinnedBitcoinTimestamps {
+    /// A pin with a zero timestamp is not a measurement.
+    ///
+    /// # Errors
+    ///
+    /// Names the zero field.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.epoch_start_timestamp == 0 {
+            return Err("the pinned Bitcoin epoch start timestamp is zero".into());
+        }
+        if self.prior_timestamps.contains(&0) {
+            return Err("a pinned Bitcoin prior timestamp is zero".into());
+        }
+        Ok(())
+    }
+}
+
 /// The checkpoint the adapter is pinned to. `block_hash` is in Bitcoin's
 /// internal byte order (the raw `SHA256d` output, not the reversed display
 /// hex). Stored with the registration, reconstructed on restart, and never
@@ -901,6 +936,22 @@ impl BitcoinSpvAdapter {
         let [.., anchor_ts] = prior_timestamps;
         self.anchor_timestamp = Some(anchor_ts);
         self
+    }
+
+    /// Pin both timestamp sets a governance-pinned registration carries.
+    ///
+    /// WIRING: `AdapterSpec::BitcoinSpvTimestamped` builds through this.
+    #[must_use]
+    pub const fn with_pinned_timestamps(self, timestamps: PinnedBitcoinTimestamps) -> Self {
+        self.with_epoch_start_timestamp(timestamps.epoch_start_timestamp)
+            .with_prior_timestamps(timestamps.prior_timestamps)
+    }
+
+    /// The timestamps this adapter verifies with: epoch start and the eleven
+    /// prior timestamps. Exposed for the registration tests.
+    #[must_use]
+    pub const fn pinned_timestamps(&self) -> (Option<u32>, Option<[u32; MTP_WINDOW_LEN]>) {
+        (self.epoch_start_timestamp, self.prior_timestamps)
     }
 
     /// Pin the cumulative 256-bit `nChainWork` already accrued at `anchor`.

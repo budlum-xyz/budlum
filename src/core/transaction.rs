@@ -6025,6 +6025,36 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 None => put_u8(out, 0),
             }
         }
+        // Tag 21: the checkpoint of tag 2 and its pinned timestamps. Both
+        // reach the preimage whole: a relay that could change the epoch
+        // start would be choosing the retarget target of the evidence.
+        AdapterSpec::BitcoinSpvTimestamped {
+            network,
+            anchor,
+            timestamps,
+        } => {
+            put_u8(out, 21);
+            put_string(out, network);
+            match anchor {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    put_u64(out, pin.height);
+                    put_fixed(out, &pin.block_hash);
+                    put_u32(out, pin.bits);
+                }
+                None => put_u8(out, 0),
+            }
+            match timestamps {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    put_u32(out, pin.epoch_start_timestamp);
+                    for timestamp in pin.prior_timestamps {
+                        put_u32(out, timestamp);
+                    }
+                }
+                None => put_u8(out, 0),
+            }
+        }
     }
 }
 
@@ -8545,7 +8575,7 @@ mod recovery_tests {
     #[test]
     fn appended_adapter_specs_have_distinct_append_only_signing_bytes() {
         use crate::cross_domain::external::AdapterSpec;
-        let cases: [(u8, AdapterSpec); 11] = [
+        let cases: [(u8, AdapterSpec); 12] = [
             (
                 10,
                 AdapterSpec::SolanaTowerBft {
@@ -8623,6 +8653,14 @@ mod recovery_tests {
                     pinned: None,
                 },
             ),
+            (
+                21,
+                AdapterSpec::BitcoinSpvTimestamped {
+                    network: "bitcoin".into(),
+                    anchor: None,
+                    timestamps: None,
+                },
+            ),
         ];
         let mut encoded = Vec::with_capacity(cases.len());
         for (tag, spec) in cases {
@@ -8637,7 +8675,7 @@ mod recovery_tests {
         let unique: std::collections::BTreeSet<Vec<u8>> = encoded.into_iter().collect();
         assert_eq!(
             unique.len(),
-            11,
+            12,
             "every appended family must have distinct canonical signing bytes"
         );
     }

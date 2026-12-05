@@ -35,7 +35,9 @@
 
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::cross_domain::external::bitcoin_spv::{BitcoinSpvAdapter, PinnedBitcoinAnchor};
+use crate::cross_domain::external::bitcoin_spv::{
+    BitcoinSpvAdapter, PinnedBitcoinAnchor, PinnedBitcoinTimestamps,
+};
 use crate::cross_domain::external::ethereum::{BlsVerifier, EthereumSyncAdapter};
 use crate::cross_domain::external::intake_guard::{IntakeGuard, IntakeGuardError};
 use crate::cross_domain::external::intake_quorum::{
@@ -348,6 +350,32 @@ pub enum AdapterSpec {
         pinned:
             Option<crate::cross_domain::external::stark_validity_rollup::PinnedStarkRollupConfig>,
     },
+    /// Bitcoin SPV pinned to a checkpoint and to the timestamps that let it
+    /// verify past its own difficulty epoch (`encode_adapter_spec` tag `21`).
+    /// APPENDED LAST, for the bincode reason given at `BitcoinSpv`. Both pins
+    /// must equal the governance-pinned values for `network`; either one
+    /// missing is the closed admission state.
+    BitcoinSpvTimestamped {
+        network: String,
+        #[serde(default)]
+        anchor: Option<PinnedBitcoinAnchor>,
+        #[serde(default)]
+        timestamps: Option<PinnedBitcoinTimestamps>,
+    },
+}
+
+/// The adapter a `BitcoinSpvTimestamped` spec builds: the checkpoint, and
+/// the pinned timestamps when the spec carries them.
+fn bitcoin_spv_timestamped(
+    network: &str,
+    anchor: Option<&PinnedBitcoinAnchor>,
+    timestamps: Option<&PinnedBitcoinTimestamps>,
+) -> BitcoinSpvAdapter {
+    let adapter = BitcoinSpvAdapter::new(network, anchor.cloned());
+    match timestamps {
+        Some(timestamps) => adapter.with_pinned_timestamps(*timestamps),
+        None => adapter,
+    }
 }
 
 impl AdapterSpec {
@@ -376,7 +404,8 @@ impl AdapterSpec {
             | Self::NearDoomslugBft { network, .. }
             | Self::ChainKeyNiDkg { network, .. }
             | Self::HeterogeneousMultiProver { network, .. }
-            | Self::StarkValidityRollup { network, .. } => network,
+            | Self::StarkValidityRollup { network, .. }
+            | Self::BitcoinSpvTimestamped { network, .. } => network,
         }
     }
 
@@ -415,6 +444,15 @@ impl AdapterSpec {
             ),
             Self::BitcoinSpv { network, anchor } => box_with_golden(
                 || BitcoinSpvAdapter::new(network, anchor.clone()),
+                golden,
+                BitcoinSpvAdapter::with_golden,
+            ),
+            Self::BitcoinSpvTimestamped {
+                network,
+                anchor,
+                timestamps,
+            } => box_with_golden(
+                || bitcoin_spv_timestamped(network, anchor.as_ref(), timestamps.as_ref()),
                 golden,
                 BitcoinSpvAdapter::with_golden,
             ),
@@ -749,6 +787,11 @@ pub struct IntakeState {
     /// tombstone ledger, folded into [`Self::state_digest`].
     #[serde(default)]
     pub guard: IntakeGuard,
+    /// Governance-pinned Bitcoin checkpoint timestamps keyed by external
+    /// network, read by `BitcoinSpvTimestamped` registrations. Inside
+    /// [`Self::state_digest`] like every other pin map.
+    #[serde(default)]
+    pub pinned_bitcoin_timestamps: std::collections::BTreeMap<String, PinnedBitcoinTimestamps>,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -777,6 +820,8 @@ pub enum AnchorFamily {
     Ghostdag,
     /// Leaderless asynchronous BFT (`HoneyBadgerBFT`) epoch committee.
     HoneyBadger,
+    /// The epoch-start and BIP-113 timestamps of a Bitcoin checkpoint.
+    BitcoinTimestamps,
 }
 
 impl AnchorFamily {
@@ -792,6 +837,7 @@ impl AnchorFamily {
             Self::PoWSuccinct => "pow-succinct",
             Self::Ghostdag => "ghostdag",
             Self::HoneyBadger => "honeybadger",
+            Self::BitcoinTimestamps => "bitcoin-timestamps",
         }
     }
 }
@@ -821,6 +867,8 @@ pub enum PinnedExternalAnchor {
     Ghostdag(crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor),
     /// Epoch committee for a leaderless asynchronous `HoneyBadgerBFT` domain.
     HoneyBadger(crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee),
+    /// Timestamps for a Bitcoin checkpoint pinned under the same network.
+    BitcoinTimestamps(PinnedBitcoinTimestamps),
 }
 
 impl PinnedExternalAnchor {
@@ -836,6 +884,7 @@ impl PinnedExternalAnchor {
             Self::Nipopow(_) => AnchorFamily::PoWSuccinct,
             Self::Ghostdag(_) => AnchorFamily::Ghostdag,
             Self::HoneyBadger(_) => AnchorFamily::HoneyBadger,
+            Self::BitcoinTimestamps(_) => AnchorFamily::BitcoinTimestamps,
         }
     }
 
@@ -942,6 +991,7 @@ impl PinnedExternalAnchor {
                 // cannot certify a single epoch.
                 committee.validate().map_err(|e| e.to_string())?;
             }
+            Self::BitcoinTimestamps(timestamps) => timestamps.validate()?,
         }
         Ok(())
     }
@@ -1740,6 +1790,36 @@ impl IntakeState {
         Ok(())
     }
 
+    /// Installs or updates the consensus-pinned Bitcoin checkpoint
+    /// timestamps for `network`. WIRING: genesis/test initializer; the
+    /// production door is `GovernanceAction::PinExternalAnchor` ->
+    /// [`Self::install_pinned_anchor`].
+    pub fn pin_bitcoin_timestamps(
+        &mut self,
+        network: impl Into<String>,
+        timestamps: PinnedBitcoinTimestamps,
+    ) {
+        self.pinned_bitcoin_timestamps
+            .insert(network.into(), timestamps);
+    }
+
+    /// Installs the Bitcoin checkpoint timestamps for `network` only if none
+    /// of them is zero.
+    ///
+    /// # Errors
+    ///
+    /// The pin's own verdict, naming the zero field.
+    fn install_bitcoin_timestamps(
+        &mut self,
+        network: impl Into<String>,
+        timestamps: PinnedBitcoinTimestamps,
+    ) -> Result<(), String> {
+        timestamps.validate()?;
+        self.pinned_bitcoin_timestamps
+            .insert(network.into(), timestamps);
+        Ok(())
+    }
+
     /// Installs or replaces a family's trust anchor for `network`.
     ///
     /// The consensus door: `GovernanceAction::PinExternalAnchor` in block
@@ -1801,6 +1881,15 @@ impl IntakeState {
                     );
                 }
             }
+            PinnedExternalAnchor::BitcoinTimestamps(timestamps) => {
+                if let Err(err) = self.install_bitcoin_timestamps(network, timestamps) {
+                    tracing::error!(
+                        network,
+                        %err,
+                        "refused to install malformed Bitcoin timestamp pin"
+                    );
+                }
+            }
         }
     }
 
@@ -1857,6 +1946,11 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::HoneyBadger),
+            AnchorFamily::BitcoinTimestamps => self
+                .pinned_bitcoin_timestamps
+                .get(network)
+                .copied()
+                .map(PinnedExternalAnchor::BitcoinTimestamps),
         }
     }
 
@@ -1955,6 +2049,28 @@ impl IntakeState {
                 return Err(IntakeError::CommitteeNotPinned);
             };
             if anchor.as_ref() != Some(pinned) {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
+        }
+        // BitcoinSpvTimestamped admission requires the governance-pinned
+        // checkpoint and the governance-pinned timestamps for `network`, both
+        // echoed exactly: a registrant-chosen epoch start would choose the
+        // retarget target its own headers must meet.
+        if let AdapterSpec::BitcoinSpvTimestamped {
+            network,
+            anchor,
+            timestamps,
+        } = &spec
+        {
+            let (Some(pinned_anchor), Some(pinned_timestamps)) = (
+                self.pinned_bitcoin_anchors.get(network),
+                self.pinned_bitcoin_timestamps.get(network),
+            ) else {
+                return Err(IntakeError::CommitteeNotPinned);
+            };
+            if anchor.as_ref() != Some(pinned_anchor)
+                || timestamps.as_ref() != Some(pinned_timestamps)
+            {
                 return Err(IntakeError::CommitteeNotPinned);
             }
         }
@@ -4315,6 +4431,137 @@ mod tests {
                 .round_of(&key, evidence.declared_height)
                 .is_none(),
             "no policy, no round"
+        );
+    }
+
+    fn bitcoin_pins() -> (PinnedBitcoinAnchor, PinnedBitcoinTimestamps) {
+        (
+            PinnedBitcoinAnchor {
+                height: 870_000,
+                block_hash: [0x42; 32],
+                bits: 0x1703_1abe,
+            },
+            PinnedBitcoinTimestamps {
+                epoch_start_timestamp: 1_730_000_000,
+                prior_timestamps: [1_730_400_000;
+                    crate::cross_domain::external::bitcoin_spv::MTP_WINDOW_LEN],
+            },
+        )
+    }
+
+    fn register_bitcoin_timestamped(
+        state: &mut IntakeState,
+        anchor: Option<PinnedBitcoinAnchor>,
+        timestamps: Option<PinnedBitcoinTimestamps>,
+    ) -> Result<DomainKey, IntakeError> {
+        let spec = AdapterSpec::BitcoinSpvTimestamped {
+            network: "bitcoin".to_string(),
+            anchor,
+            timestamps,
+        };
+        let golden = golden_for(&spec);
+        let versions = versions_for(&spec);
+        state.register_domain(
+            RegistrationRequest {
+                spec,
+                policy: VerificationPolicy::strict(1_000),
+                economics: IntakeState::conservative_economics(1_000_000),
+                versions,
+                bond_atoms: economics_bond(),
+                poster: addr(9),
+                golden,
+            },
+            None,
+        )
+    }
+
+    /// The timestamped Bitcoin registration admits nothing a registrant
+    /// chose: the checkpoint and the timestamps must both be the pinned ones.
+    #[test]
+    fn timestamped_bitcoin_registration_needs_both_governance_pins() {
+        let (anchor, timestamps) = bitcoin_pins();
+        let mut state = IntakeState::new();
+        let refused = |result: Result<DomainKey, IntakeError>| {
+            assert!(
+                matches!(result, Err(IntakeError::CommitteeNotPinned)),
+                "got: {result:?}"
+            );
+        };
+
+        refused(register_bitcoin_timestamped(
+            &mut state,
+            Some(anchor.clone()),
+            Some(timestamps),
+        ));
+        state.pin_bitcoin_anchor("bitcoin", anchor.clone());
+        refused(register_bitcoin_timestamped(
+            &mut state,
+            Some(anchor.clone()),
+            Some(timestamps),
+        ));
+        state.pin_bitcoin_timestamps("bitcoin", timestamps);
+        refused(register_bitcoin_timestamped(
+            &mut state,
+            Some(anchor.clone()),
+            None,
+        ));
+        let mut forged = timestamps;
+        forged.epoch_start_timestamp -= 1_209_600;
+        refused(register_bitcoin_timestamped(
+            &mut state,
+            Some(anchor.clone()),
+            Some(forged),
+        ));
+        refused(register_bitcoin_timestamped(
+            &mut state,
+            None,
+            Some(timestamps),
+        ));
+        assert!(state.entries.is_empty(), "no refused spec was stored");
+    }
+
+    #[test]
+    fn timestamped_bitcoin_spec_builds_with_its_pinned_timestamps() {
+        let (anchor, timestamps) = bitcoin_pins();
+        let adapter = bitcoin_spv_timestamped("bitcoin", Some(&anchor), Some(&timestamps));
+        assert_eq!(
+            adapter.pinned_timestamps(),
+            (
+                Some(timestamps.epoch_start_timestamp),
+                Some(timestamps.prior_timestamps)
+            )
+        );
+        let bare = bitcoin_spv_timestamped("bitcoin", Some(&anchor), None);
+        assert_eq!(bare.pinned_timestamps(), (None, None));
+    }
+
+    #[test]
+    fn bitcoin_timestamps_are_pinned_only_through_a_valid_governance_value() {
+        let (_, timestamps) = bitcoin_pins();
+        let mut state = IntakeState::new();
+        let mut zero = timestamps;
+        zero.prior_timestamps[3] = 0;
+        state.install_pinned_anchor("bitcoin", PinnedExternalAnchor::BitcoinTimestamps(zero));
+        assert_eq!(
+            state.pinned_anchor(AnchorFamily::BitcoinTimestamps, "bitcoin"),
+            None
+        );
+        state.install_pinned_anchor(
+            "bitcoin",
+            PinnedExternalAnchor::BitcoinTimestamps(timestamps),
+        );
+        assert_eq!(
+            state.pinned_anchor(AnchorFamily::BitcoinTimestamps, "bitcoin"),
+            Some(PinnedExternalAnchor::BitcoinTimestamps(timestamps))
+        );
+        let before = state.state_digest().unwrap();
+        let mut moved = timestamps;
+        moved.epoch_start_timestamp += 1;
+        state.install_pinned_anchor("bitcoin", PinnedExternalAnchor::BitcoinTimestamps(moved));
+        assert_ne!(
+            state.state_digest().unwrap(),
+            before,
+            "the pin is in the digest"
         );
     }
 

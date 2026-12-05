@@ -164,9 +164,14 @@ pub struct PinnedTendermintAnchor {
 
 /// CometBFT's `ValidatorSet.Hash()`, recomputed from the set.
 ///
-/// The rule, from `types/validator.go` and `crypto/merkle`: each validator is a
-/// `SimpleValidator{pub_key, voting_power}` protobuf, leaves are ordered by
-/// address, and the tree is RFC-6962. Using the chain's own rule rather than a
+/// The rule, from `types/validator_set.go`, `types/validator.go` and
+/// `crypto/merkle`: each validator is a `SimpleValidator{pub_key,
+/// voting_power}` protobuf, leaves are in the set's own order
+/// (`ValidatorsByVotingPower`: voting power descending, then address
+/// ascending), and the tree is RFC-6962. A set of equal powers hides the
+/// order, because the tie-break alone is the address order; a real set with
+/// unequal powers does not, and the 180-validator `cosmoshub-4` vector under
+/// `tests/vectors/cosmos/` pins it. Using the chain's own rule rather than a
 /// Budlum-specific digest matters twice over: the value is the one the header
 /// commits to in `validators_hash`, so an operator can pin it straight off any
 /// explorer, and the adapter can check the set against the header instead of
@@ -174,7 +179,11 @@ pub struct PinnedTendermintAnchor {
 #[must_use]
 pub fn validator_set_hash(validators: &[TendermintValidator]) -> [u8; 32] {
     let mut ordered: Vec<TendermintValidator> = validators.to_vec();
-    ordered.sort_by_key(|v| v.address);
+    ordered.sort_by(|a, b| {
+        b.voting_power
+            .cmp(&a.voting_power)
+            .then_with(|| a.address.cmp(&b.address))
+    });
     let leaves: Vec<Vec<u8>> = ordered.iter().map(simple_validator_bytes).collect();
     merkle_root(&leaves)
 }
@@ -3015,6 +3024,64 @@ mod tests {
             }
             other => panic!("expected a consensus-rule refusal, got {other:?}"),
         }
+    }
+
+    /// The full `cosmoshub-4` validator set at height 34194000: 180
+    /// validators, 180 distinct voting powers, and the header's own
+    /// `validators_hash`. The file lists the set in address order, so the
+    /// canonical order is this function's work, not the fixture's.
+    const COSMOSHUB_SET_JSON: &str =
+        include_str!("../../../tests/vectors/cosmos/cosmoshub-4-34194000-validator-set.json");
+
+    fn hex_array<const N: usize>(text: &str) -> [u8; N] {
+        let bytes = hex::decode(text).expect("vector hex decodes");
+        bytes.try_into().expect("vector field has its fixed width")
+    }
+
+    fn cosmoshub_set() -> (Vec<TendermintValidator>, [u8; 32], [u8; 32]) {
+        let doc: serde_json::Value =
+            serde_json::from_str(COSMOSHUB_SET_JSON).expect("vector parses");
+        let field = |name: &str| doc[name].as_str().expect("vector field is a string");
+        let validators = doc["validators"]
+            .as_array()
+            .expect("vector carries validators")
+            .iter()
+            .map(|row| TendermintValidator {
+                address: hex_array(row["address"].as_str().expect("address")),
+                public_key: hex_array(row["public_key"].as_str().expect("public key")),
+                voting_power: row["voting_power"].as_u64().expect("voting power"),
+            })
+            .collect();
+        (
+            validators,
+            hex_array(field("validators_hash")),
+            hex_array(field("address_ordered_root")),
+        )
+    }
+
+    #[test]
+    fn a_real_cosmos_hub_set_hashes_to_its_header_commitment() {
+        let (mut validators, header_hash, address_ordered_root) = cosmoshub_set();
+        assert_eq!(validators.len(), 180);
+        for validator in &validators {
+            let digest = Sha256::digest(validator.public_key);
+            assert_eq!(validator.address[..], digest[..ADDRESS_LEN]);
+        }
+        assert_eq!(validator_set_hash(&validators), header_hash);
+        // The address-only order is a different root: the one this function
+        // must never produce for a set of unequal powers.
+        assert_ne!(address_ordered_root, header_hash);
+        validators.reverse();
+        assert_eq!(validator_set_hash(&validators), header_hash);
+        validators.swap(0, 179);
+        assert_eq!(validator_set_hash(&validators), header_hash);
+    }
+
+    #[test]
+    fn a_single_voting_power_change_moves_the_root() {
+        let (mut validators, header_hash, _) = cosmoshub_set();
+        validators[0].voting_power += 1;
+        assert_ne!(validator_set_hash(&validators), header_hash);
     }
 
     #[test]
