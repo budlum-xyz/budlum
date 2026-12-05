@@ -19,7 +19,7 @@ fn check(root: &Path) -> Result<String, String> {
     let manifest = read_rel(root, "mobile/android/app/src/main/AndroidManifest.xml")?;
     if manifest.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") {
         return Err(String::from(
-            "`AndroidManifest.xml` must never declare `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (Section 7.9.11)",
+            "`AndroidManifest.xml` must never declare `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`",
         ));
     }
     for required in [
@@ -27,11 +27,39 @@ fn check(root: &Path) -> Result<String, String> {
         "android:foregroundServiceType=\"specialUse\"",
         "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
         "android:allowBackup=\"false\"",
+        "android.intent.category.LAUNCHER",
     ] {
         if !manifest.contains(required) {
             return Err(format!(
                 "`AndroidManifest.xml` missing required declaration `{required}`"
             ));
+        }
+    }
+
+    // The application layer that once lived in a `garden` package is a
+    // separate product; a source file that still names it cannot compile.
+    let kotlin_root = root.join("mobile/android/app/src");
+    if kotlin_root.is_dir() {
+        let mut stack = vec![kotlin_root];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "kt") {
+                    let body = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+                    if body.contains("network.budlum.validator.garden") {
+                        return Err(format!(
+                            "`{}` references the removed `network.budlum.validator.garden` package",
+                            path.display()
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -144,7 +172,7 @@ pub fn self_test() -> Result<String, String> {
             std::fs::write(&p, body).map_err(|e| e.to_string())
         };
 
-        let clean_manifest = "<manifest><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SPECIAL_USE\"/><application android:allowBackup=\"false\"><service android:foregroundServiceType=\"specialUse\"><property android:name=\"android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\"/></service></application></manifest>";
+        let clean_manifest = "<manifest><uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SPECIAL_USE\"/><application android:allowBackup=\"false\"><activity><intent-filter><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter></activity><service android:foregroundServiceType=\"specialUse\"><property android:name=\"android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\"/></service></application></manifest>";
         let clean_gradle =
             "minSdk = 29\ntargetSdk = 36\nndkVersion = \"27.2.12479018\"\nincludeInApk = false\n";
         let clean_fdroid = "ndk: 27.2.12479018\n";
@@ -197,9 +225,36 @@ pub fn self_test() -> Result<String, String> {
                 "negative canary 2 passed despite banned Firebase SDK",
             ));
         }
+        put("mobile/android/app/build.gradle.kts", clean_gradle)?;
+
+        // Negative canary 3: a manifest without a launcher activity must be rejected.
+        put(
+            "mobile/android/app/src/main/AndroidManifest.xml",
+            &clean_manifest.replace("android.intent.category.LAUNCHER", "DEFAULT"),
+        )?;
+        if check(&dir).is_ok() {
+            return Err(String::from(
+                "negative canary 3 passed despite a manifest with no launcher activity",
+            ));
+        }
+        put(
+            "mobile/android/app/src/main/AndroidManifest.xml",
+            clean_manifest,
+        )?;
+
+        // Negative canary 4: a Kotlin source naming the removed package must be rejected.
+        put(
+            "mobile/android/app/src/main/java/Stale.kt",
+            "import network.budlum.validator.garden.GardenTheme\n",
+        )?;
+        if check(&dir).is_ok() {
+            return Err(String::from(
+                "negative canary 4 passed despite a reference to the removed garden package",
+            ));
+        }
 
         Ok(String::from(
-            "mobile-validator-apps canary OK: positive tree passed; 2 negative fixtures rejected.",
+            "mobile-validator-apps canary OK: positive tree passed; 4 negative fixtures rejected.",
         ))
     })();
     let _ = std::fs::remove_dir_all(&dir);
