@@ -49,12 +49,11 @@ permissions:
 
 concurrency:
   group: ddc-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   compile-with:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
+    # Heavy battery: kept off the pull-request path; see the triggers above.
     name: Stage 1 (${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -171,8 +170,7 @@ jobs:
           retention-days: 7
 
   compare:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
+    # Heavy battery: kept off the pull-request path; see the triggers above.
     name: Stage 2 compare (bit-for-bit on canonical values)
     runs-on: ubuntu-latest
     needs: compile-with

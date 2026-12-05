@@ -2,47 +2,21 @@ name: CI
 
 on:
   push:
-    # The stacked branches (testnet-quantum, testnet) are validated by the
-    # pull_request event below. A push trigger on them ran every job twice per
-    # commit under two concurrency groups (`refs/heads/<branch>` and
-    # `refs/pull/<n>/merge`), which doubled the queue and starved the runners.
+    # Pull requests are validated by the pull_request event below; a push
+    # trigger on their heads would run every job twice per commit.
     branches: [main]
   pull_request:
-    # Run on the normal protected bases and on stacked continuation bases.
-    branches: [main, consensus-of-consensuses, testnet-50, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims, agg-phase-2, agg/phase-2-sig-claims, agg/phase-3-recursion-stark, agg/phase-4-program-claims, audit-2026-11-16, audit-testnet-2026-11, budlum, budlum-4-you, budlum-osv-coverage-agent, budlum-unification, budlum-universal, diag-rehearsal-a, diag-rehearsal-b, ortak-teslim]
-  # A manual run on a snapshot ref (a branch or a tag that names one commit).
-  # Its concurrency group is the snapshot ref, so a push to a stacked branch
-  # cannot cancel it, and a head gets one complete result.
+    # The trigger list has one source: `.github/ci-trigger-branches.txt`.
+    branches: [main]
+  # A manual run on a ref (a branch or a tag that names one commit).
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # A new run of the group supersedes the one in progress; a re-run does not.
-  # Re-running an older head's run used to land in the same group and cancel
-  # the current head's run before its library test finished (measured
-  # 2026-11-23: a re-run queued at 08:20 cancelled nine jobs of the head's run,
-  # then the run). A re-run (attempt 2 and later) now waits for the group.
-  #
-  # The integration line is exempt. A pull request into `testnet` or
-  # `ortak-teslim` is the one place a complete verdict is required, and a push
-  # to its head arrives faster than the suite runs: measured on
-  # `arena/ajan-teslim` on 2026-11-24, six pushes landed between 08:22 and
-  # 08:38 (one every 2.7 minutes) and 72 of the 74 check runs on the head ended
-  # `cancelled`. Cancelling a working branch's run costs nothing that is not
-  # re-measured by the next push; cancelling the integration head's run costs
-  # the verdict the branch exists to produce.
-  #
-  # `testnet-50` and `consensus-of-consensuses` are exempt for the same reason,
-  # measured on the Garden branch on 2026-11-27: of the last 100 runs on it, 59
-  # ended `cancelled`, and the last 40 CI runs carried only 4 distinct heads in
-  # 51 minutes (one every 13 minutes). On the head sampled at 22:50 the counters
-  # read 86 queued, 6 in progress, 2 skipped and 1 success, so the suite never
-  # produced a table to read. A queued run costs wall clock; a cancelled one
-  # costs the measurement, and these two branches exist to produce one.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.run_attempt == '1' &&
-    github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' &&
-    github.base_ref != 'testnet-50' &&
-    github.base_ref != 'consensus-of-consensuses' }}
+  # A new run of the group supersedes the one in progress; a re-run (attempt 2
+  # and later) waits for the group, so re-running an older head cannot cancel
+  # the current head's run. Runs on the default branch are never cancelled.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.run_attempt == '1' }}
 
 permissions:
   contents: read
@@ -325,6 +299,20 @@ jobs:
           set -euo pipefail
           cargo test --locked --features agg-native-backend --test agg_devnet -- --nocapture 2>&1 | tee /tmp/agg-devnet.log
           grep -Eq 'a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes \.\.\. ok' /tmp/agg-devnet.log
+      # Every integration test file directly under `tests/`, in one build. The
+      # list is read from the tree, so a new file runs the day it lands. The
+      # directory targets (`churn`, `rehearsal`, `agg_devnet`) carry their own
+      # jobs and features. The grep refuses a run that executed no test.
+      - name: Integration test targets
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          targets=()
+          for f in tests/*.rs; do
+            targets+=(--test "$(basename "$f" .rs)")
+          done
+          cargo test --locked "${targets[@]}" 2>&1 | tee /tmp/integration-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/integration-tests.log
   budlum-bpqs:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -551,37 +539,68 @@ jobs:
         # step stayed green. Measured 2026-08-28 and pinned here so the gap
         # cannot reopen.
         run: cargo fmt --manifest-path kani/Cargo.toml --all -- --check
-  budlum:
-    name: Budlum Core
+  ci-required:
+    # The one context branch protection requires. It needs every other job in
+    # this workflow, so a red, cancelled or missing job anywhere in the battery
+    # keeps the merge closed; a new job joins by being added to `needs`, and the
+    # gate `ci-required-covers-every-job` refuses a job left out.
+    #
+    # `!cancelled()` runs it after a failure, so the failure is reported here,
+    # and lets a cancelled run end. The gate `ci-jobs-end-on-cancel` holds the
+    # rule.
+    name: CI required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # `always()` also holds after a cancel. A push that cancelled the run of the
-    # commit before it left this job queued behind a full pool, the old run
-    # stayed open, and the run for the new commit waited as `pending` with no
-    # jobs. `!cancelled()` still runs the job after a failure and lets a
-    # cancelled run end. The gate `ci-jobs-end-on-cancel` holds the rule.
     if: ${{ !cancelled() }}
     needs:
       - budlum-pq-build
       - budlum-pq-crypto
       - budlum-pq-aa
       - budlum-lib-test
+      - budlum-bpqs
       - budlum-quality
+      - gates
+      - budzero
+      - pq-core
+      - wallet-core-gate
+      - mobile-core
+      - mobile-core-targets
+      - mobile-ffi
+      - budlum-explorer
+      - standalone-crates
+      - poa-isolation
+      - dependency-audit
+      - cargo-deny
+      - license-compliance
+      - fuzz-quick
+      - secret-scan
+      - timing-safe
+      - docker-security
+      - coverage
+      - repo-lint
+      - budlum-types
     steps:
-      - name: Require every core split
+      - name: Require every job
         env:
-          PQ_BUILD: ${{ needs.budlum-pq-build.result }}
-          PQ_CRYPTO: ${{ needs.budlum-pq-crypto.result }}
-          PQ_AA: ${{ needs.budlum-pq-aa.result }}
-          LIB_TEST: ${{ needs.budlum-lib-test.result }}
-          QUALITY: ${{ needs.budlum-quality.result }}
+          RESULTS: ${{ toJSON(needs) }}
+          BOT: ${{ github.actor == 'dependabot[bot]' }}
         run: |
-          for result in "$PQ_BUILD" "$PQ_CRYPTO" "$PQ_AA" "$LIB_TEST" "$QUALITY"; do
-            if [ "$result" != success ]; then
-              echo "::error::Budlum Core split result: $result"
-              exit 1
-            fi
-          done
+          set -euo pipefail
+          # A dependency-bot pull request skips the heavy jobs by their own
+          # condition; every other run must see every job succeed.
+          count=$(printf '%s' "$RESULTS" | jq 'length')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no job results reached the aggregator"
+            exit 1
+          fi
+          failed=0
+          while read -r job result; do
+            if [ "$result" = success ]; then continue; fi
+            if [ "$result" = skipped ] && [ "$BOT" = true ]; then continue; fi
+            echo "::error::$job: $result"
+            failed=1
+          done < <(printf '%s' "$RESULTS" | jq -r 'to_entries[] | "\(.key) \(.value.result)"')
+          exit "$failed"
   gates:
     name: Gates (a suite that cannot run is not a protection)
     runs-on: ubuntu-latest
@@ -714,7 +733,7 @@ jobs:
           printf '::notice::gates-workspace clippy: %s warning/error headline line(s), first 8 shown with their locations\n' "$(grep -cE '^(warning|error)(\[|:)' "$tmp")"
           rm -f "$tmp"
 
-      - name: Test log for the badge gate (the verdict lives in budlum)
+      - name: Test log for the badge gate (the verdict lives in budlum-lib-test)
         # A log producer, so it must run whatever else is red: the badge gate reads
         # this file, and if a neighbouring failure skipped it the badge gate would
         # report "no log" - a tooling artefact dressed up as a content finding.
@@ -724,7 +743,7 @@ jobs:
         # Two different things were hiding behind one flag, so they are now
         # separated by hand.
         #
-        #   * The suite's VERDICT genuinely belongs to the `budlum` job. A red
+        #   * The suite's VERDICT genuinely belongs to the `budlum-lib-test` job. A red
         #     copy of another job's red teaches nothing, so a non-zero exit from
         #     `cargo test` is recorded as an annotation here, not as a failure.
         #   * The LOG is this step's own product, and its absence is a tooling
@@ -742,7 +761,7 @@ jobs:
             exit 1
           fi
           if [ "$status" -ne 0 ]; then
-            echo "::notice::cargo test --lib exited $status here; the verdict on the suite belongs to the budlum job, this copy only produces the log the badge gate reads."
+            echo "::notice::cargo test --lib exited $status here; the verdict on the suite belongs to the budlum-lib-test job, this copy only produces the log the badge gate reads."
           fi
           exit 0
       - name: Badge canary (independent of the log)
@@ -798,7 +817,8 @@ jobs:
             poa-compliance \
             governance-invariants \
             bns-gate \
-            gateway-gate; do
+            gateway-gate \
+            workflow-integrity; do
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           for g in \
@@ -842,7 +862,8 @@ jobs:
             poa-compliance \
             governance-invariants \
             bns-gate \
-            gateway-gate; do
+            gateway-gate \
+            workflow-integrity; do
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" /tmp/libtests.log 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           exit "$rc"

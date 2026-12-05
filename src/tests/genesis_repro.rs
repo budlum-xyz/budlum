@@ -1,7 +1,7 @@
 //! (2026-07-21 - from the task list item "CI hardening")
 //! **The genesis reproducibility probe (CI expansion, item 1).**
 //!
-//! Background: the `Genesis Reproducibility (Item 1)` job in
+//! Background: the `Genesis Reproducibility` job in
 //! `.github/workflows/determinism.yml` (`genesis_hash_deterministic`)
 //! compares the `GENESIS_HASH=<hex>` line of a test with that name across two
 //! clean builds. Until the hardening, the job was comparing an empty hash with

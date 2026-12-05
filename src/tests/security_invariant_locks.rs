@@ -1,25 +1,12 @@
-//! Permanent regression locks for lane-D security invariants that were found already
-//! fixed, with the fix in the tree and sealed by tests.
+//! Permanent regression locks for security invariants whose fix is in the
+//! tree, sealed by tests so they cannot silently reopen.
 //!
-//! The live verification walks 68 ledger rows and
-//! reaches a status for each by reading the tree. Six of them came back
-//! `closed - previously fixed` and one `closed by removal`: the code was
-//! already right when this pass arrived, but nothing failed if it stopped
-//! being right. An invariant closed by reading is an invariant one careless edit away
-//! from being open again, so each of those six gets a test here.
-//!
-//! Two rows are deliberately absent, because they are already pinned and
-//! duplicating a lock weakens it:
-//!
-//!   first entry. Pinned by `the_total_is_read_not_the_first_file` in
-//!   `xtask/gates/src/gates/coverage.rs`, next to the code it protects.
-//!   by `forwarded_headers_are_ignored_without_a_trusted_proxy` in
-//!   `security_invariant_tests.rs` and by the extraction test in `src/rpc/server.rs`.
-//!
-//! Most of these tests read a file rather than call a function, and that is the
-//! point: the property under lock lives in a configuration file or in the shape
-//! the exception - it is a behavioural lock, because a signature property is
-//! only real if it can be observed through the signer.
+//! An invariant that is only known to hold because someone read the code is
+//! one careless edit away from being broken again; each test here makes the
+//! property fail loudly instead. Most of them read a file rather than call a
+//! function, because the property under lock lives in a configuration file or
+//! in the shape of the tree. The signature test is behavioural: a signature
+//! property is only real if it can be observed through the signer.
 
 #[cfg(test)]
 mod tests {

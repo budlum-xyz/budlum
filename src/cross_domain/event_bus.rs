@@ -15,7 +15,7 @@
 //!
 //! WIRING: held as `SettlementRegistries::event_bus` in
 //! `src/settlement/registries.rs`, folded into the settlement state root when
-//! non-empty, and verified by `tests/k7g_universal_event_bus_tests.rs`.
+//! non-empty, and verified by `tests/event_bus.rs`.
 
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;

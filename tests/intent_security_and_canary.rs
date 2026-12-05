@@ -72,7 +72,7 @@ fn tripped_canary_book(id: CanaryId) -> CanaryBook {
 }
 
 #[test]
-fn k4j_oj3_intent_id_binds_chain_id_and_refuses_testnet_to_mainnet_replay() {
+fn intent_id_binds_chain_id_and_refuses_testnet_to_mainnet_replay() {
     let owner = Address::from([0x11; 32]);
     let emitter = Address::from([0x22; 32]);
     let target_domain = ExternalChain::Ethereum.domain_id();
@@ -148,7 +148,7 @@ fn k4j_oj3_intent_id_binds_chain_id_and_refuses_testnet_to_mainnet_replay() {
 }
 
 #[test]
-fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without_slashing() {
+fn frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without_slashing() {
     let owner = Address::from([0x11; 32]);
     let solver = Address::from([0x33; 32]);
     let emitter = Address::from([0x22; 32]);
@@ -312,7 +312,7 @@ fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without
 }
 
 #[test]
-fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_settling() {
+fn quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_settling() {
     let owner = Address::from([0x11; 32]);
     let emitter = Address::from([0x22; 32]);
     let chain_id = Network::Testnet.chain_id().value();

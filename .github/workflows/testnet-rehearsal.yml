@@ -9,7 +9,7 @@ name: Testnet Rehearsal
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   # Heavy battery. It runs on pull requests to `main` (the PR that merges the
   # stack) and to `testnet` (the branch the product is proven on), on the
   # schedule and on demand.
@@ -27,14 +27,14 @@ on:
   # because the list swap replaces one base branch with another instead of
   # adding a trigger.
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet]
+    branches: [main]
   schedule:
     - cron: "17 8 * * *" # daily 08:17 UTC, outside the long heavy windows
   workflow_dispatch:
 
 concurrency:
   group: testnet-rehearsal-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

@@ -114,6 +114,7 @@ const ALLOWED_FILES: &[&str] = &[
 /// and it is deliberately narrow - only the Turkish locale of the browser,
 /// never a source tree.
 const ALLOWED_DIRS: &[&str] = &[
+    "crates/ai-inference/crates/ai-knowledge/l10n/tr-TR/",
     "crates/budlum-explorer/browser/l10n/tr-TR/",
     "mobile/android/app/src/main/res/values-tr/",
 ];

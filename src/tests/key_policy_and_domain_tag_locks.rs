@@ -1,4 +1,4 @@
-//! Hardening Protocol H4 regression locks.
+//! Regression locks for validator key policy and signature domain tags.
 //! Marker: REGRESSION - do not delete without replacing coverage.
 
 #[cfg(test)]

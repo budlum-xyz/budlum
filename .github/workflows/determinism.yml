@@ -1,53 +1,31 @@
 name: Determinism
 
+# Heavy battery: five jobs including clean rebuilds and a two-hour macOS
+# digest. It runs on pushes to `main`, weekly, and on demand; it is kept off
+# the pull-request path so the shared runner pool stays inside the budget that
+# `ci-pull-request-fanout-is-budgeted` pins. The weekly run catches
+# runner-image or toolchain drift with no commit in front of it.
 on:
-  pull_request:
-    # `main` is the delivery branch: a pull request into it pays the full
-    # battery, same as the other promised branches in
-    # `.github/workflows/ci-full-battery-branches.txt`.
-    branches: [main, consensus-of-consensuses]
   workflow_dispatch:
   push:
     branches: [main]
-  # Heavy battery. It runs on pull requests into a promised branch, on the
-  # schedule, on demand (the evidence-window owner dispatches it on the wave
-  # head), and on pushes to `main`. The fan-out budget gate
-  # `ci-pull-request-fanout-is-budgeted` still pins the shared runner pool's
-  # total size.
-  # Section 16.2 put this workflow on pull requests; the fan-out budget moved
-  # that evidence to dispatched runs per evidence window and the periodic run.
-  # The periodic half catches runner-image or toolchain drift with no commit in
-  # front of it. It is staggered weekly because this file launches five jobs,
-  # including clean rebuilds; daily fan-out was starving live PR gates.
   schedule:
     - cron: "23 0 * * 4" # Thursday 00:23 UTC
 
 concurrency:
   group: determinism-${{ github.ref }}
-  # The digest jobs spend about two hours on a macOS runner, so a run that is
-  # cancelled two hours in produces nothing and has to start over. Measured on
-  # 2026-11-27: the macOS digest of pull request 215 was cancelled after two and
-  # a half hours, its re-run was cancelled by the next head before it finished,
-  # and the determinism runs on the Garden branch were cancelled head after head
-  # all evening. Branches whose pull requests exist to produce a verdict are
-  # therefore exempt: `testnet`, `ortak-teslim`, `testnet-50` and
-  # `consensus-of-consensuses`. A queued run costs wall clock; a cancelled one
-  # costs the measurement.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' &&
-    github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' &&
-    github.base_ref != 'testnet-50' &&
-    github.base_ref != 'consensus-of-consensuses' }}
+  # The digest jobs spend about two hours on a macOS runner; runs on the
+  # default branch are never cancelled so every head of it gets a verdict.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   genesis-reproducibility:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
-    # CI Expansion item 1: genesis reproducibility check.
+    # Genesis reproducibility check.
     # Build twice, it must produce the same genesis hash.
-    name: Genesis Reproducibility (item 1)
+    name: Genesis Reproducibility
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -106,9 +84,7 @@ jobs:
           echo "OK: Genesis hashes match."
 
   cross-platform-determinism:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
-    # CI Expansion item 2: cross-platform determinism matrix.
+    # Cross-platform determinism matrix.
     #
     # Hardening (2026-07-21):
     #   * Windows was added to the matrix (before: Ubuntu + macOS only - the
@@ -122,7 +98,7 @@ jobs:
     #     `consensus-digest-compare` job subjects the three platforms' digests to
     #     BYTE EQUALITY. On divergence it is a FAIL (the requirement:
     #     "is the consensus output byte for byte identical").
-    name: Cross-Platform Digest (${{ matrix.os }}) (item 2)
+    name: Cross-Platform Digest (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -218,9 +194,7 @@ jobs:
           retention-days: 30
 
   consensus-digest-compare:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
-    # The complement of item 2: the three platform digests must be byte-equal.
+    # The complement of the digest matrix: the three platform digests must be byte-equal.
     name: Consensus Digest Compare (Linux = macOS = Windows)
     needs: cross-platform-determinism
     runs-on: ubuntu-latest
@@ -259,8 +233,6 @@ jobs:
           echo "OK: the consensus output is BYTE-EQUAL on all three platforms."
 
   pq-vector-determinism:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     # the ML-DSA and SLH-DSA vectors (NIST ACVP, Wycheproof, the explicit bug
     # vectors) give every vector the same verdict on every platform. The wallet crate
     # mounts the node's own PQ source files (`crates/wallet-core/src/crypto.rs`), so
@@ -330,8 +302,6 @@ jobs:
           retention-days: 30
 
   pq-digest-compare:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     # The complement of pq-vector-determinism: the four platform digests are byte-equal.
     name: PQ Digest Compare (x86_64 = native = aarch64 = wasm32)
     needs: pq-vector-determinism

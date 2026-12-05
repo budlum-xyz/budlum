@@ -2,34 +2,16 @@
 //!
 //! # The failure these tests pin
 //!
-//! Measured on 2026-11-27 against the live repository: a pull request whose
-//! base is `consensus-of-consensuses` produced 112 check runs; the pull
-//! request one step below it in the same stack, whose base is `testnet-50`,
-//! produced 106, and eight of the jobs it did show were reported `skipped`:
-//!
-//! * `Auditable + Audit (binary SBOM + CVE)`
-//! * `Dead Deps (machete + shear)`
-//! * `Binary Size (rapor)`
-//! * `Config Lint (taplo)`
-//! * `Kani Proofs (bond arithmetic)`
-//! * `Udeps: the unused dependency gate`
-//! * `Geiger: unsafe visibility (the first-party 0 evidence layer)`
-//! * `Semver Check (item 5: public API breakage gate)`
-//!
-//! The cause is a job-level condition of the form
-//! `contains(fromJSON('["main","consensus-of-consensuses"]'),
-//! github.event.pull_request.base.ref)`. In a stacked pull request the
-//! `branches:` filter is evaluated against the root of the stack, so the
-//! workflow starts; the job-level condition then sees the *immediate* base and
-//! skips. GitHub reports a skipped job as a passing check, and `testnet-50`
-//! carries no required status check at all, so the delivery branch looks gated
-//! and is not.
+//! A job-level condition of the form
+//! `contains(fromJSON('["main"]'), github.event.pull_request.base.ref)` skips
+//! the job for every base it does not list. GitHub reports a skipped job as a
+//! passing check, so a branch the condition leaves out looks gated and is not.
 //!
 //! `ci-trigger-coverage` cannot see this: it reads triggers, not job
 //! conditions, so a branch it calls covered can still receive a strictly
-//! weaker battery than the branch above it in the stack. The gate that can see
-//! it is `ci-full-battery-parity`; these tests pin the finding itself to the
-//! repository state so the fix cannot silently regress.
+//! weaker battery. The gate that can see it is `ci-full-battery-parity`; these
+//! tests pin the property to the repository state so it cannot silently
+//! regress.
 //!
 //! The tests read repository files only.
 
@@ -48,7 +30,7 @@ fn read(rel: &str) -> String {
 
 /// The branches promised the full battery, as the repository writes them.
 fn promised_branches() -> Vec<String> {
-    read(".github/workflows/ci-full-battery-branches.txt")
+    read(".github/ci-full-battery-branches.txt")
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -90,32 +72,27 @@ fn base_ref_allowlists() -> Vec<(String, String)> {
     out
 }
 
-/// The promise exists, is non-empty, and names the live delivery chain.
+/// The promise exists, is non-empty, and names the default branch.
 ///
 /// An empty promise reads as full coverage; that is the shape of the failure
 /// this family exists for.
 #[test]
-fn the_full_battery_promise_names_the_live_delivery_chain() {
+fn the_full_battery_promise_names_the_default_branch() {
     let branches = promised_branches();
     assert!(
         !branches.is_empty(),
         "ci-full-battery-branches.txt names no branch; an empty promise cannot be violated and \
          so measures nothing"
     );
-    for required in ["main", "consensus-of-consensuses", "testnet-50"] {
-        assert!(
-            branches.iter().any(|b| b == required),
-            "{required} is a live delivery base (an open pull request targets it) but is not \
-             promised the full battery; branches promised: {branches:?}"
-        );
-    }
+    assert!(
+        branches.iter().any(|b| b == "main"),
+        "main is the delivery base but is not promised the full battery; branches promised: \
+         {branches:?}"
+    );
 }
 
 /// Every job-level base-ref allowlist admits every promised branch.
 ///
-/// Red when written: `extra-tooling.yml` (five jobs), `supply-chain-extra.yml`
-/// (two jobs) and `semver.yml` (one job) admitted `main` and
-/// `consensus-of-consensuses` only.
 #[test]
 fn no_promised_branch_is_skipped_by_a_job_condition() {
     let promised = promised_branches();
@@ -195,7 +172,7 @@ fn every_workflow_with_a_base_ref_allowlist_triggers_for_the_promised_branches()
 /// gate at all.
 #[test]
 fn the_promise_is_a_subset_of_the_trigger_claim() {
-    let claimed: Vec<String> = read(".github/workflows/ci-trigger-branches.txt")
+    let claimed: Vec<String> = read(".github/ci-trigger-branches.txt")
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))

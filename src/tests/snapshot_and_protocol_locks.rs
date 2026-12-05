@@ -1,4 +1,4 @@
-//! Hardening Protocol H5 to H7 (+ H8 prep) regression locks.
+//! Regression locks for state snapshots and the network message protocol.
 //! Marker: REGRESSION - do not delete without replacing coverage.
 
 #[cfg(test)]

@@ -10,19 +10,18 @@ on:
   pull_request:
     # `main` is the delivery branch: a pull request into it pays the full
     # battery, same as the other promised branches in
-    # `.github/workflows/ci-full-battery-branches.txt`.
-    branches: [main, consensus-of-consensuses]
+    # `.github/ci-full-battery-branches.txt`.
+    branches: [main]
   workflow_dispatch:
   push:
     branches: [main]
-  # Heavy battery. It runs on pull requests into a promised branch, on demand
-  # (the evidence-window owner dispatches it on the wave head), and on pushes
-  # to `main`. The fan-out budget gate `ci-pull-request-fanout-is-budgeted`
+  # Heavy battery. It runs on pull requests into a promised branch, on demand,
+  # and on pushes to `main`. The fan-out budget gate `ci-pull-request-fanout-is-budgeted`
   # still pins the shared runner pool's total size.
 
 concurrency:
   group: pkcs11-pq-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -33,8 +32,6 @@ env:
 
 jobs:
   kryoptic-pq-token:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: Software token with PKCS#11 3.2 (kryoptic)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

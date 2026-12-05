@@ -24,7 +24,7 @@ fn addr(byte: u8) -> Address {
 }
 
 #[test]
-fn k4g_og2_proven_twap_reference_warns_only_when_solver_quote_deviates_above_threshold() {
+fn proven_twap_reference_warns_only_when_solver_quote_deviates_above_threshold() {
     // 3 epochs of proven AMM reserves at exact 2.000 price (reserve_y / reserve_x = 2.0 -> 2e18).
     let observations = vec![
         AmmReserveSnapshot {
@@ -88,7 +88,7 @@ fn k4g_og2_proven_twap_reference_warns_only_when_solver_quote_deviates_above_thr
 }
 
 #[test]
-fn k4g_og6_solver_concentration_report_alerts_when_single_solver_exceeds_share_threshold() {
+fn solver_concentration_report_alerts_when_single_solver_exceeds_share_threshold() {
     let mut reg = RelayerPolicyRegistry::default();
     let empty = reg.get_solver_concentration_report(DEFAULT_SOLVER_CONCENTRATION_WARN_BPS);
     assert_eq!(empty.total_executed_settlements, 0);

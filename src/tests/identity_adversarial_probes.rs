@@ -1,4 +1,4 @@
-//! Adversarial probes over the identity slice this branch carries.
+//! Adversarial probes over the identity disclosure and template filler.
 //!
 //! The slice arrived as a port, so it gets what any carried code gets: an
 //! adversary, not a reader. Every probe below is a refusal the slice *claims*
@@ -637,37 +637,39 @@ fn disclosure(slot: &str, value: &str) -> SlotDisclosure {
 }
 
 #[test]
-fn a_template_may_be_written_in_turkish() {
+fn a_template_may_contain_non_ascii_text() {
     // The ported parser walked the template one BYTE at a time and then asked
     // `str::get(cursor..)`, which answers `None` from inside a multi-byte
     // character. Every template containing a non-ASCII character was
-    // therefore refused as malformed. In a product whose users write Turkish
-    // that is not an edge case, it is the ordinary case - and the refusal
-    // named the wrong cause, so nothing pointed at the real one.
-    let template = "İsim: {{ad}}\nDoğum: {{dogum_tarihi}}";
-    let slots = template_slots(template).expect("a Turkish template is not malformed");
+    // therefore refused as malformed. For users who write in any language
+    // other than English that is not an edge case, it is the ordinary case.
+    let template = "Pr\u{E9}nom: {{name}}\nN\u{E9} le: {{birth_date}}";
+    let slots = template_slots(template).expect("a non-ASCII template is not malformed");
     assert_eq!(
         slots,
-        vec!["ad".to_string(), "dogum_tarihi".to_string()],
+        vec!["name".to_string(), "birth_date".to_string()],
         "the slot list must not depend on the template's alphabet"
     );
 
     let filled = fill_template(
         template,
         &[
-            disclosure("ad", "Ayşe Yılmaz"),
-            disclosure("dogum_tarihi", "1990-01-01"),
+            disclosure("name", "Zo\u{EB} \u{D1}\u{FA}\u{F1}ez"),
+            disclosure("birth_date", "1990-01-01"),
         ],
     )
     .expect("the fill must not depend on the template's alphabet either");
-    assert_eq!(filled, "İsim: Ayşe Yılmaz\nDoğum: 1990-01-01");
+    assert_eq!(
+        filled,
+        "Pr\u{E9}nom: Zo\u{EB} \u{D1}\u{FA}\u{F1}ez\nN\u{E9} le: 1990-01-01"
+    );
 }
 
 #[test]
 fn multibyte_values_survive_and_the_grammar_refusals_still_bite() {
     // Values as well as templates: a multi-byte value must land intact.
-    let filled = fill_template("ad: {{ad}}", &[disclosure("ad", "ğüşöçİ🎉")]).unwrap();
-    assert_eq!(filled, "ad: ğüşöçİ🎉");
+    let filled = fill_template("ad: {{ad}}", &[disclosure("ad", "\u{E9}\u{F1}\u{65E5}\u{672C}\u{1F389}")]).unwrap();
+    assert_eq!(filled, "ad: \u{E9}\u{F1}\u{65E5}\u{672C}\u{1F389}");
 
     // The rewrite tightened the walk; it must not have loosened the grammar.
     assert!(

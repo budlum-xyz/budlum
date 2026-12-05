@@ -1,4 +1,4 @@
-//! Hardening Protocol H2 regression locks.
+//! Regression locks for registry, governance and peer-manager invariants.
 //! Marker: REGRESSION - do not delete without replacing coverage.
 
 #[cfg(test)]

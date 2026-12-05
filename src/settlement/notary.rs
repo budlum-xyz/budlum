@@ -15,7 +15,7 @@
 //! closed until the production anchor grant is enabled.
 //!
 //! WIRING: called directly by `src/bin/bud.rs` (`bud notary anchor` and
-//! `bud notary verify`) and verified by `tests/k7d_quantum_safe_notary_tests.rs`.
+//! `bud notary verify`) and verified by `tests/notary.rs`.
 
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};

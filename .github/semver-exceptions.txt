@@ -1,7 +1,7 @@
 # SEMVER EXCEPTIONS - the budlum-core public API breakage exception list (step 1, 2026-07-21)
 #
 # This list must stay EMPTY; an empty list = the cargo-semver-checks gate runs
-# fully fail-closed (item 5: public API breakage detection -> FAIL).
+# fully fail-closed (public API breakage detection fails the build).
 #
 # Exception rules (the same discipline as deny.toml [advisories]):
 #   * Each line carries a single accepted breakage and MUST contain a justification.

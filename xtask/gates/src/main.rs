@@ -228,6 +228,7 @@ mod gates {
     pub mod wallet_core_gate;
     pub mod wallet_node_address_agree;
     pub mod wire_fields_are_signed;
+    pub mod workflow_integrity;
     pub mod workflow_red_keeps_its_words;
     pub mod workflow_trigger_promises;
     pub mod workflows_cover_every_workspace;
@@ -544,6 +545,14 @@ const GATES: &[Gate] = &[
         run: gates::ci_fanout_budget::run,
         run_args: Some(gates::ci_fanout_budget::run_args),
         self_test: gates::ci_fanout_budget::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "workflow-integrity",
+        replaces: None,
+        run: gates::workflow_integrity::run,
+        run_args: None,
+        self_test: gates::workflow_integrity::self_test,
         run_log: None,
     },
     Gate {

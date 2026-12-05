@@ -3,20 +3,16 @@
 //!
 //! # The failure this closes
 //!
-//! Branch protection on `consensus-of-consensuses` required a context named
-//! `merge-block-default-branch`. Measured 2026-11-27 over every branch of the
-//! repository: thirty-nine workflow files, and not one job named
-//! `merge-block-default-branch`. A required check that nothing reports is not a
-//! protection; it is a permanent "Expected - Waiting for status to be
-//! reported", which is what the delivery pull request #215 showed with seventy
-//! -nine green checks beside it.
+//! A required status context that no job produces is not a protection; it is
+//! a permanent "Expected - Waiting for status to be reported" beside a page of
+//! green checks.
 //!
-//! The reason nobody noticed is structural. The required contexts live in the
-//! repository's *settings*, the producing jobs live in its *tree*, and nothing
-//! read both. Renaming a job, or deleting the workflow that carried it, quietly
-//! converts a required check into a check that will never arrive. This gate
-//! reads both, and the only thing it adds to the tree is the claim file that
-//! says what the settings currently require.
+//! The required contexts live in the repository's *settings*, the producing
+//! jobs live in its *tree*, and nothing else reads both. Renaming a job, or
+//! deleting the workflow that carried it, quietly converts a required check
+//! into a check that will never arrive. This gate reads both, and the only
+//! thing it adds to the tree is the claim file that says what the settings
+//! currently require.
 //!
 //! # What this gate decides
 //!

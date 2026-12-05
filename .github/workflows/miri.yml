@@ -4,13 +4,12 @@ on:
   pull_request:
     # `main` is the delivery branch: a pull request into it pays the full
     # battery, same as the other promised branches in
-    # `.github/workflows/ci-full-battery-branches.txt`.
-    branches: [main, consensus-of-consensuses]
+    # `.github/ci-full-battery-branches.txt`.
+    branches: [main]
   push:
     branches: [main]
   # Heavy battery. It runs on pull requests into a promised branch, on the
-  # schedule, on demand (the evidence-window owner dispatches it on the wave
-  # head), and on pushes to `main`. The fan-out budget gate
+  # schedule, on demand, and on pushes to `main`. The fan-out budget gate
   # `ci-pull-request-fanout-is-budgeted` still pins the shared runner pool's
   # total size.
   workflow_dispatch:
@@ -20,16 +19,14 @@ on:
 
 concurrency:
   group: miri-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   miri-crypto:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
-    # CI Expansion item 4: Miri undefined behavior inspection.
+    # Miri undefined behavior inspection.
     # It looks for UB in the crypto and budzero modules.
     #
     # Hardening (2026-07-21): nightly is now DATE-PINNED (nightly-2026-07-19).
@@ -40,7 +37,7 @@ jobs:
     # Note: src/ and budzero carry `#![forbid(unsafe_code)]` and a clean 0-unsafe
     # base; this gate is an early warning for UB surfacing through the
     # dependency chain and for MIR-level errors.
-    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19) (item 4)
+    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19)
     runs-on: ubuntu-latest
     # Raising this number is not what fixes the storage step, and the two
     # previous attempts to fix it that way are why the measurement is written
@@ -348,8 +345,6 @@ jobs:
           done
 
   asan:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     # An alternative to cargo-careful. With the pinned nightly the 0.4.7 tool
 # cannot build a sysroot (std moved `panic_unwind` behind `dep:` while the tool
     # as a feature). Moving nightly to suit the tool would mean giving up the

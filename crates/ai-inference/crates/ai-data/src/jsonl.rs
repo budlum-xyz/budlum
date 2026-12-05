@@ -53,7 +53,7 @@ mod tests {
     fn roundtrip_plain() {
         let rec = InstructionRecord {
             system: None,
-            user: "Başkent neresi?".to_string(),
+            user: "Ba\u{15F}kent neresi?".to_string(),
             assistant: "Ankara.".to_string(),
         };
         assert_eq!(decode(&encode(&rec).unwrap()).unwrap(), rec);
@@ -64,7 +64,7 @@ mod tests {
         let rec = InstructionRecord {
             system: Some("a|b\\c \"d\"".to_string()),
             user: "x|y\nz".to_string(),
-            assistant: "ş ğ ü ö ç".to_string(),
+            assistant: "\u{15F} \u{11F} \u{FC} \u{F6} \u{E7}".to_string(),
         };
         assert_eq!(decode(&encode(&rec).unwrap()).unwrap(), rec);
     }

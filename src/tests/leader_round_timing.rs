@@ -1,4 +1,4 @@
-//! Lane A regression coverage for leader-round timing and retired state updates.
+//! Regression coverage for leader-round timing and retired state updates.
 //! These tests establish four-node consensus state progression and timing determinism.
 
 use crate::consensus::{

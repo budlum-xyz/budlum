@@ -1,0 +1,11 @@
+# Branches a pull request can target that must be covered by a full-gate
+# `pull_request:` trigger. One name per line; `#` starts a comment.
+#
+# This list is the single source of the pull-request trigger lists in
+# `.github/workflows`. The `ci-trigger-coverage` gate reads it together with
+# the workflows and fails when a branch here is not named by a workflow that
+# runs `budlum-gates --all`.
+#
+# Only the default branch and release branches belong here. A release branch
+# is added when it is cut, in the same change that names it in the triggers.
+main

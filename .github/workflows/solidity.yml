@@ -1,18 +1,18 @@
-name: Solidity
+name: Contracts
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
-  # On demand, for issue 203: the external-domain contract compile must be
-  # startable on a blocked head without pushing to it. Same per-ref
-  # concurrency group as the event runs, so no extra queue lane.
+    branches: [main]
+  # On demand: the contract compile can be started on a blocked head without
+  # pushing to it. Same per-ref concurrency group as the event runs, so no
+  # extra queue lane.
   workflow_dispatch:
 
 concurrency:
   group: solidity-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -121,3 +121,68 @@ jobs:
           from=$(cast rpc --rpc-url http://127.0.0.1:8546 eth_accounts | tr -d '[]"' | cut -d, -f1)
           forge create --root contracts --offline app_binding/AppBindingExecutor.sol:AppBindingExecutor \
             --rpc-url http://127.0.0.1:8546 --unlocked --from "$from" --broadcast
+
+  non-evm-contracts:
+    # The CosmWasm, SVM and Move settlement endpoints and verifiers, on every
+    # pull request: unit tests, the deployable CosmWasm binary and its digest,
+    # and the Move package compile. The standalone crates carry no lockfile
+    # (`contract-lockfiles.yml` resolves one on demand), so these builds are
+    # not `--locked`.
+    name: Non-EVM contracts (CosmWasm, SVM, Move)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            contracts/object-layer/cosmwasm
+            contracts/object-layer/svm
+          shared-key: non-evm-contracts
+      - name: CosmWasm unit tests
+        run: cargo test --manifest-path contracts/object-layer/cosmwasm/Cargo.toml
+      - name: CosmWasm deployable binary and digest
+        env:
+          RUSTFLAGS: "-C link-arg=-s"
+        run: |
+          set -euo pipefail
+          cargo build --release --lib --target wasm32-unknown-unknown \
+            --manifest-path contracts/object-layer/cosmwasm/Cargo.toml
+          wasm=contracts/object-layer/cosmwasm/target/wasm32-unknown-unknown/release/budlum_settlement_endpoint_cw.wasm
+          test -s "$wasm"
+          for entry in instantiate execute; do
+            if ! grep -aq "$entry" "$wasm"; then
+              echo "::error::the CosmWasm binary does not export \`$entry\`"
+              exit 1
+            fi
+          done
+          echo "CosmWasm endpoint: $(sha256sum "$wasm" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: SVM unit tests
+        run: cargo test --manifest-path contracts/object-layer/svm/Cargo.toml
+      - name: SVM program builds
+        run: cargo build --release --manifest-path contracts/object-layer/svm/Cargo.toml
+      - name: Install Aptos CLI 9.6.0 (sha256 pinned)
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/aptos.zip \
+            https://github.com/aptos-labs/aptos-core/releases/download/aptos-cli-v9.6.0/aptos-cli-9.6.0-Ubuntu-24.04-x86_64.zip
+          echo "be21e3f47588560fb309aea1362f93ce2b12c5e88be3d074822a9a7c816a2546  /tmp/aptos.zip" \
+            | sha256sum -c -
+          unzip -q /tmp/aptos.zip -d /tmp/aptos
+          sudo install -m 0755 /tmp/aptos/aptos /usr/local/bin/aptos
+          aptos --version
+      - name: Move package compiles
+        run: |
+          set -euo pipefail
+          aptos move compile \
+            --package-dir contracts/object-layer/move \
+            --named-addresses budlum=0xb0d1

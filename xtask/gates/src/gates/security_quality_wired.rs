@@ -7,7 +7,7 @@
 //! integration fragile: dropping an `upload-sarif` category, reverting the
 //! Dependency Submission endpoint URL, removing Cobertura coverage upload,
 //! reverting the runtime container image back to an OS-advisory-laden base, or
-//! omitting `consensus-of-consensuses` from a PR gate's `pull_request` branch
+//! omitting the default branch from a PR gate's `pull_request` branch
 //! filter all leave `cargo test` green while silently blinding GitHub's
 //! Security & Quality surfaces.
 //!
@@ -29,9 +29,9 @@
 //!   5. `ops/Dockerfile` runs its final stage on a digest-pinned Chainguard
 //!      Wolfi base (`cgr.dev/chainguard/wolfi-base@sha256:`) under numeric
 //!      non-root `USER 1000`.
-//!   6. Every PR security/quality gate workflow includes
-//!      `consensus-of-consensuses` in its `pull_request` branch list when it
-//!      filters `pull_request` by `branches:`.
+//!   6. Every PR security/quality gate workflow includes the default branch
+//!      (`main`) in its `pull_request` branch list when it filters
+//!      `pull_request` by `branches:`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -55,8 +55,11 @@ const REQUIRED_SARIF_CATEGORIES: &[&str] = &[
     "trivy-image",
 ];
 
+/// The branch every PR security and quality workflow must cover.
+const DEFAULT_BRANCH: &str = "main";
+
 /// PR security and quality workflows that filter `pull_request` by branch and
-/// must cover `consensus-of-consensuses` alongside `main`.
+/// must cover the default branch.
 const REQUIRED_PR_BRANCH_WORKFLOWS: &[&str] = &[
     "audit-guard.yml",
     "benchmark.yml",
@@ -64,7 +67,6 @@ const REQUIRED_PR_BRANCH_WORKFLOWS: &[&str] = &[
     "ci.yml",
     "code-scanning-sarif.yml",
     "dependency-review.yml",
-    "determinism.yml",
     "docker-smoke.yml",
     "extra-tooling.yml",
     "grype.yml",
@@ -318,6 +320,21 @@ fn check_dockerfile_hardening(snap: &RepoSnapshot, findings: &mut Vec<String>) {
     }
 }
 
+/// True when a trigger line names `branch` as a whole list entry, in either
+/// the flow form (`branches: [main, release]`) or the block form (`- main`).
+fn line_names_branch(trimmed: &str, branch: &str) -> bool {
+    let list = if let Some(rest) = trimmed.strip_prefix("branches:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("- ") {
+        rest
+    } else {
+        return false;
+    };
+    list.split(|c: char| c == '[' || c == ']' || c == ',')
+        .map(|entry| entry.trim().trim_matches(|c| c == '"' || c == '\''))
+        .any(|entry| entry == branch)
+}
+
 fn workflow_pr_has_branch(content: &str, branch: &str) -> bool {
     let mut in_on = false;
     let mut in_pr = false;
@@ -344,7 +361,7 @@ fn workflow_pr_has_branch(content: &str, branch: &str) -> bool {
             pr_indent = indent;
             continue;
         }
-        if in_pr && trimmed.contains(branch) {
+        if in_pr && line_names_branch(trimmed, branch) {
             return true;
         }
     }
@@ -359,17 +376,17 @@ fn check_pr_branch_coverage(snap: &RepoSnapshot, findings: &mut Vec<String>) {
             ));
             continue;
         };
-        if !workflow_pr_has_branch(content, "consensus-of-consensuses") {
+        if !workflow_pr_has_branch(content, DEFAULT_BRANCH) {
             findings.push(format!(
-                "{wf}: `pull_request` trigger does not include `consensus-of-consensuses`"
+                "{wf}: `pull_request` trigger does not include `{DEFAULT_BRANCH}`"
             ));
         }
     }
     for wf in OPTIONAL_PR_BRANCH_WORKFLOWS {
         if let Some(content) = snap.workflows.get(*wf) {
-            if !workflow_pr_has_branch(content, "consensus-of-consensuses") {
+            if !workflow_pr_has_branch(content, DEFAULT_BRANCH) {
                 findings.push(format!(
-                    "{wf}: `pull_request` trigger does not include `consensus-of-consensuses`"
+                    "{wf}: `pull_request` trigger does not include `{DEFAULT_BRANCH}`"
                 ));
             }
         }
@@ -420,13 +437,13 @@ pub fn self_test() -> Result<String, String> {
     for wf in REQUIRED_PR_BRANCH_WORKFLOWS {
         workflows.insert(
             (*wf).to_string(),
-            "name: gate\non:\n  pull_request:\n    branches: [main, consensus-of-consensuses]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            "name: gate\non:\n  pull_request:\n    branches: [main]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
                 .to_string(),
         );
     }
 
     let mut sarif_steps = String::from(
-        "name: sarif\non:\n  pull_request:\n    branches: [main, consensus-of-consensuses]\npermissions:\n  contents: read\n  security-events: write\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: github/codeql-action/analyze@",
+        "name: sarif\non:\n  pull_request:\n    branches: [main]\npermissions:\n  contents: read\n  security-events: write\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: github/codeql-action/analyze@",
     );
     sarif_steps.push_str(sha);
     sarif_steps.push_str("\n      - uses: zizmorcore/zizmor-action@");
@@ -442,7 +459,7 @@ pub fn self_test() -> Result<String, String> {
     workflows.insert("code-scanning-sarif.yml".to_string(), sarif_steps);
 
     let ci_yml = format!(
-        "name: CI\non:\n  pull_request:\n    branches: [main, consensus-of-consensuses]\njobs:\n  cov:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/upload-code-coverage@{sha}\n  gates:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cargo run --release --manifest-path xtask/gates/Cargo.toml -- security-quality-tools-are-wired --self-test\n          cargo run --release --manifest-path xtask/gates/Cargo.toml -- security-quality-tools-are-wired\n"
+        "name: CI\non:\n  pull_request:\n    branches: [main]\njobs:\n  cov:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/upload-code-coverage@{sha}\n  gates:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cargo run --release --manifest-path xtask/gates/Cargo.toml -- security-quality-tools-are-wired --self-test\n          cargo run --release --manifest-path xtask/gates/Cargo.toml -- security-quality-tools-are-wired\n"
     );
     workflows.insert("ci.yml".to_string(), ci_yml);
 
@@ -516,10 +533,10 @@ pub fn self_test() -> Result<String, String> {
         return Err("self-test tamper 5 (non-Wolfi runtime image) passed".to_string());
     }
 
-    // Tamper 6: omit `consensus-of-consensuses` from `extra-tooling.yml`.
+    // Tamper 6: point `extra-tooling.yml` at a branch other than the default.
     let mut t6 = clean;
     if let Some(w) = t6.workflows.get_mut("extra-tooling.yml") {
-        *w = w.replace(", consensus-of-consensuses", "");
+        *w = w.replace("branches: [main]", "branches: [develop]");
     }
     if evaluate(&t6).is_empty() {
         return Err("self-test tamper 6 (missing PR branch coverage) passed".to_string());

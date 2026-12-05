@@ -9,9 +9,4 @@
 # Why it is a file and not a condition in the workflow: the workflow that runs
 # the gate is what the protected branch requires, so the rule it applies has to
 # be reviewable as a diff, not as an expression inside the thing being gated.
-#
-# Measured 2026-11-27: branch protection on `consensus-of-consensuses` required
-# the context `merge-block-default-branch` and no workflow produced it, so the
-# delivery pull request sat blocked with every other check green. The gate that
-# produces it now reads this file.
-fix/security-and-quality
+claude/direktif-md-ci-validation-9rveim

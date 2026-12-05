@@ -18,7 +18,7 @@ on:
   # trigger limited to this file, a change to it proves itself in the same
   # push that makes it, and no other push pays for it.
   push:
-    branches: [main, consensus-of-consensuses, testnet-50, garden]
+    branches: [main]
     paths:
       - ".github/workflows/air-mutants-nightly.yml"
   workflow_dispatch:

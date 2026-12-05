@@ -1,5 +1,5 @@
 #[cfg(test)]
-pub mod audit_lane_a;
+pub mod leader_round_timing;
 #[cfg(test)]
 pub mod bench_performance;
 #[cfg(test)]
@@ -84,11 +84,11 @@ pub mod hard_prune;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
-pub mod hardening_h2_locks;
+pub mod registry_governance_peer_locks;
 #[cfg(test)]
-pub mod hardening_h4_locks;
+pub mod key_policy_and_domain_tag_locks;
 #[cfg(test)]
-pub mod hardening_h5_h7_locks;
+pub mod snapshot_and_protocol_locks;
 #[cfg(test)]
 pub mod hardening_locks;
 #[cfg(test)]
@@ -124,7 +124,7 @@ pub mod poisoned_lock_locks;
 #[cfg(test)]
 pub mod pollen_ai_data_rights;
 #[cfg(test)]
-pub mod ported_slice_redteam;
+pub mod identity_adversarial_probes;
 #[cfg(test)]
 pub mod pow_light_client;
 pub mod privacy_ai_execution;
@@ -256,7 +256,7 @@ pub mod bud3_replace;
 
 // Lane-D configuration, backup-drill and vote-domain regression locks.
 #[cfg(test)]
-pub mod audit_lane_d_locks;
+pub mod security_invariant_locks;
 
 #[cfg(test)]
 pub mod bridge_safety;

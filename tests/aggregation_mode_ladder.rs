@@ -33,7 +33,7 @@ fn some<T>(opt: Option<T>, msg: &str) -> T {
 }
 
 #[test]
-fn k2d_td1_testnet_and_mainnet_refuse_agg_mode_on_when_ladder_conditions_not_met() {
+fn testnet_and_mainnet_refuse_agg_mode_on_when_ladder_conditions_not_met() {
     let mainnet_id = Network::Mainnet.chain_id().value();
     let testnet_id = Network::Testnet.chain_id().value();
     let registry = SchemeStatusRegistry::genesis();
@@ -101,7 +101,7 @@ fn k2d_td1_testnet_and_mainnet_refuse_agg_mode_on_when_ladder_conditions_not_met
 }
 
 #[test]
-fn k2d_td1_testnet_accepts_agg_mode_on_at_activation_height_when_rung4_conditions_hold() {
+fn testnet_accepts_agg_mode_on_at_activation_height_when_rung4_conditions_hold() {
     let testnet_id = Network::Testnet.chain_id().value();
     let domain = some(claim_domain(testnet_id), "testnet claim domain");
     let registry = SchemeStatusRegistry::genesis();

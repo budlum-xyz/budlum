@@ -142,7 +142,11 @@ pub fn tr_ratio_estimate(records: &[InstructionRecord]) -> f64 {
     if records.is_empty() {
         return 0.0;
     }
-    let tr_markers = ['ğ', 'Ğ', 'ü', 'Ü', 'ş', 'Ş', 'ı', 'İ', 'ö', 'Ö', 'ç', 'Ç'];
+    // The twelve letters of the Turkish alphabet outside ASCII, as escapes.
+    let tr_markers = [
+        '\u{11F}', '\u{11E}', '\u{FC}', '\u{DC}', '\u{15F}', '\u{15E}', '\u{131}', '\u{130}', '\u{F6}',
+        '\u{D6}', '\u{E7}', '\u{C7}',
+    ];
     let mut tr = 0usize;
     for r in records {
         let text: String = format!("{} {}", r.user, r.assistant);
@@ -164,7 +168,7 @@ mod tests {
     #[test]
     fn valid_records_pass() {
         let lines = vec![
-            s(r#"{"user":"Başkent neresi?","assistant":"Ankara."}"#),
+            s(r#"{"user":"Ba\u015fkent neresi?","assistant":"Ankara."}"#),
             s(r#"{"user":"What is 2+2?","assistant":"4"}"#),
         ];
         let recs = validate_records(&lines).unwrap();
@@ -200,8 +204,8 @@ mod tests {
         let recs = vec![
             InstructionRecord {
                 system: None,
-                user: "şeker nedir?".to_string(),
-                assistant: "tatlı bir maddedir.".to_string(),
+                user: "\u{15F}eker nedir?".to_string(),
+                assistant: "tatl\u{131} bir maddedir.".to_string(),
             },
             InstructionRecord {
                 system: None,

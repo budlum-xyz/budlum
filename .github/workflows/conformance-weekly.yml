@@ -1,8 +1,8 @@
-name: Conformance Nightly
+name: Conformance Weekly
 
-# Execute compatibility suites and compile the standalone settlement endpoint
-# workspaces so cross-environment interfaces are checked by CI. The full two-arch
-# battery is weekly; relevant main PRs still run it through the path filter below.
+# Execute the compatibility suites on two architectures and compare their
+# execution roots byte for byte. Weekly and on demand; the settlement endpoint
+# contracts are built and tested on every pull request by `solidity.yml`.
 
 on:
   schedule:
@@ -10,16 +10,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: conformance-nightly-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  group: conformance-weekly-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   uel-conformance:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: UEL Conformance & Calibration (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -87,8 +85,6 @@ jobs:
           retention-days: 30
 
   uel-cross-arch-root-compare:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: UEL Cross-Arch Root Compare (x86_64 = aarch64)
     needs: uel-conformance
     runs-on: ubuntu-24.04
@@ -122,8 +118,6 @@ jobs:
           echo "OK: UEL execution_root is byte-for-byte identical on x86_64 and aarch64."
 
   cosmwasm-endpoint:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: CosmWasm settlement endpoint compiles
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -160,8 +154,6 @@ jobs:
           done
 
   svm-endpoint:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: SVM settlement endpoint compiles
     runs-on: ubuntu-latest
     timeout-minutes: 30
