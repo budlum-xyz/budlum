@@ -379,31 +379,20 @@ impl ConsensusAccountProof {
     /// Verify both the accounts-subtree Merkle proof and the canonical opening
     /// that binds `self.root` into a finalized block header's `state_root`.
     ///
-    /// In `state_root_body`, the accounts root occupies the fixed byte slice
-    /// `[10..42]` immediately after `"v2"` (2 bytes) and `epoch_index` (8 LE
-    /// bytes), followed by `opening.suffix`. Forging a different `accountsRoot`
-    /// for a finalized `expected_state_root` therefore requires a SHA-256
-    /// second preimage.
+    /// The state root body is `H(accounts root || module_tree_root)`
+    /// ([`AccountState::body_from_roots`]), so forging a different
+    /// `accountsRoot` for a finalized `expected_state_root` requires a
+    /// SHA-256 second preimage.
     #[must_use]
     pub fn verify_against_state_root(
         &self,
         opening: &StateRootAccountsOpening,
         expected_state_root: &[u8; 32],
     ) -> bool {
-        use sha2::{Digest, Sha256};
-
         if !self.verify_self_consistent() {
             return false;
         }
-        if opening.suffix.len() > MAX_STATE_ROOT_OPENING_SUFFIX_BYTES {
-            return false;
-        }
-        let mut body_hasher = Sha256::new();
-        body_hasher.update(b"v2");
-        body_hasher.update(opening.epoch_index.to_le_bytes());
-        body_hasher.update(self.root);
-        body_hasher.update(&opening.suffix);
-        let body: [u8; 32] = body_hasher.finalize().into();
+        let body = AccountState::body_from_roots(&self.root, &opening.module_tree_root);
         if body != opening.state_root_body {
             return false;
         }
@@ -412,32 +401,15 @@ impl ConsensusAccountProof {
     }
 }
 
-/// Upper bound on `StateRootAccountsOpening::suffix` accepted by light clients.
-const MAX_STATE_ROOT_OPENING_SUFFIX_BYTES: usize = 1024 * 1024;
-
 /// Deterministic opening tying an `accountsRoot` to a block header's
-/// `state_root` without altering consensus hashing.
+/// `state_root`: the Module Root Tree root beside it, the body they hash to,
+/// and the global header summary the body is folded with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateRootAccountsOpening {
-    pub epoch_index: u64,
-    pub suffix: Vec<u8>,
+    pub module_tree_root: [u8; 32],
     pub state_root_body: [u8; 32],
     pub global_header_summary: [u8; 32],
     pub state_root: [u8; 32],
-}
-
-enum StateRootSink<'a> {
-    Hasher(&'a mut sha2::Sha256),
-    Buf(&'a mut Vec<u8>),
-}
-
-impl StateRootSink<'_> {
-    fn update(&mut self, bytes: impl AsRef<[u8]>) {
-        match self {
-            Self::Hasher(h) => sha2::Digest::update(*h, bytes),
-            Self::Buf(buf) => buf.extend_from_slice(bytes.as_ref()),
-        }
-    }
 }
 /// Stand-in bytes hashed when a state-root input cannot be serialized.
 ///
@@ -6070,58 +6042,85 @@ impl AccountState {
     }
 
     pub fn state_root_body(&mut self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
+        let accounts_root_bytes = self.consensus_accounts_root();
+        Self::body_from_roots(&accounts_root_bytes, &self.module_tree_root())
+    }
 
+    /// The accounts-subtree root the state root body binds.
+    fn consensus_accounts_root(&mut self) -> [u8; 32] {
         self.ensure_accounts_tree();
-        let accounts_root_bytes = if self.cached_tree.is_empty() {
+        if self.cached_tree.is_empty() {
             [0u8; 32]
         } else {
             self.cached_tree.last().map_or([0u8; 32], |row| row[0])
-        };
+        }
+    }
 
-        let mut final_hasher = Sha256::new();
-        final_hasher.update(b"v2");
-        final_hasher.update(self.epoch_index.to_le_bytes());
-        final_hasher.update(accounts_root_bytes);
-        self.write_state_root_suffix(&mut StateRootSink::Hasher(&mut final_hasher));
-        final_hasher.finalize().into()
+    /// The state root body: `H(accounts root || module_tree_root)`.
+    #[must_use]
+    pub fn body_from_roots(accounts_root: &[u8; 32], module_tree_root: &[u8; 32]) -> [u8; 32] {
+        crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_STATE_ROOT_BODY_V2",
+            accounts_root,
+            module_tree_root,
+        ])
+    }
+
+    /// What the LDF state contributes to the next global header.
+    #[must_use]
+    pub fn ldf_header_view(&self) -> crate::settlement::global_block::LdfHeaderView {
+        self.settlement.ldf.header_view()
+    }
+
+    /// The Module Root Tree root of this state
+    /// ([`crate::core::module_tree`]).
+    #[must_use]
+    pub fn module_tree_root(&self) -> [u8; 32] {
+        self.module_tree().root()
+    }
+
+    /// One module's root proven against [`Self::module_tree_root`].
+    #[must_use]
+    pub fn prove_module(&self, tag: &str) -> Option<crate::core::module_tree::ModuleInclusion> {
+        let tree = self.module_tree();
+        Some(crate::core::module_tree::ModuleInclusion {
+            tag: tag.to_string(),
+            module_root: tree.get(tag.as_bytes())?,
+            proof: tree.prove(tag.as_bytes())?,
+        })
     }
 
     /// Produce the canonical opening that connects the current consensus
     /// `accounts_root` to [`Self::calculate_state_root`].
     pub fn get_state_root_accounts_opening(&mut self) -> StateRootAccountsOpening {
-        use sha2::{Digest, Sha256};
-
-        self.ensure_accounts_tree();
-        let accounts_root_bytes = if self.cached_tree.is_empty() {
-            [0u8; 32]
-        } else {
-            self.cached_tree.last().map_or([0u8; 32], |row| row[0])
-        };
-        let mut suffix = Vec::with_capacity(512);
-        self.write_state_root_suffix(&mut StateRootSink::Buf(&mut suffix));
-
-        let mut final_hasher = Sha256::new();
-        final_hasher.update(b"v2");
-        final_hasher.update(self.epoch_index.to_le_bytes());
-        final_hasher.update(accounts_root_bytes);
-        final_hasher.update(&suffix);
-        let state_root_body: [u8; 32] = final_hasher.finalize().into();
+        let accounts_root_bytes = self.consensus_accounts_root();
+        let module_tree_root = self.module_tree_root();
+        let state_root_body = Self::body_from_roots(&accounts_root_bytes, &module_tree_root);
         let global_header_summary = self.global_header_summary;
         let state_root = Self::root_from_opening(&state_root_body, &global_header_summary);
         StateRootAccountsOpening {
-            epoch_index: self.epoch_index,
-            suffix,
+            module_tree_root,
             state_root_body,
             global_header_summary,
             state_root,
         }
     }
 
-    fn write_state_root_suffix(&self, final_hasher: &mut StateRootSink<'_>) {
+    /// Every module root of this state under its leaf tag: the Module Root
+    /// Tree ([`crate::core::module_tree`]). Each module answers with one
+    /// 32-byte root; a module that holds nothing contributes its own empty
+    /// root, so the leaf set does not depend on which modules are in use and
+    /// a light client can prove an empty module as well as a full one.
+    #[must_use]
+    pub fn module_tree(&self) -> crate::core::module_tree::ModuleTree {
+        use crate::core::hash::hash_fields_bytes;
         use sha2::{Digest, Sha256};
 
-        // ConsensusStateV2 Root Hashing
+        let encoded =
+            |tag: &[u8], value: Vec<u8>| -> [u8; 32] { hash_fields_bytes(&[tag, &value]) };
+
+        // ConsensusStateV2: the validator set, the unbonding queue and the
+        // scalar economics fold into one leaf.
         let mut validator_hashes = Vec::new();
         for (addr, val) in &self.validators {
             let mut h = Sha256::new();
@@ -6134,11 +6133,10 @@ impl AccountState {
             h.update(val.last_proposed_block.unwrap_or(0).to_le_bytes());
             h.update(val.votes_for.to_le_bytes());
             h.update(val.votes_against.to_le_bytes());
-            // Length-prefixed. This is the state root two nodes compare to
-            // decide they are on the same chain, and the raw concatenation it
-            // used to build let a restored snapshot reproduce an honest root
-            // while carrying a validator with its PoP folded into its BLS key.
-            // See `crate::crypto::key_set_preimage`.
+            // Length-prefixed: a raw concatenation would let a restored
+            // snapshot reproduce an honest root while carrying a validator
+            // with its PoP folded into its BLS key. See
+            // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha2(
                 &mut h,
                 Some(&val.vrf_public_key),
@@ -6146,14 +6144,10 @@ impl AccountState {
                 &val.pop_signature,
                 &val.pq_public_key,
             );
-            // Only once it is non-zero, so a chain without shared security keeps its
-            // pinned roots.
             if val.restaked_weight != 0 {
                 h.update(b"restaked_weight_v1");
                 h.update(val.restaked_weight.to_le_bytes());
             }
-            // Same rule: only a validator that registered a HCLE Chain adds
-            // the field, length-prefixed.
             if let Some(hcle) = &val.hcle {
                 let encoded = bincode::serialize(hcle).unwrap_or_default();
                 h.update(b"hcle_v1");
@@ -6162,15 +6156,11 @@ impl AccountState {
             }
             validator_hashes.push(h.finalize());
         }
-        let validators_root = if validator_hashes.is_empty() {
-            [0u8; 32]
-        } else {
-            let mut combined = Sha256::new();
-            for hash in validator_hashes {
-                combined.update(hash);
-            }
-            combined.finalize().into()
-        };
+        let mut validators = Sha256::new();
+        for hash in validator_hashes {
+            validators.update(hash);
+        }
+        let validators_root: [u8; 32] = validators.finalize().into();
 
         let mut unbonding_entries = self.unbonding_queue.clone();
         unbonding_entries.sort_by(|a, b| {
@@ -6179,193 +6169,106 @@ impl AccountState {
                 .cmp(&b.address.0)
                 .then(a.release_epoch.cmp(&b.release_epoch))
         });
-        let mut unbonding_hashes = Vec::new();
+        let mut unbonding = Sha256::new();
         for entry in unbonding_entries {
             let mut h = Sha256::new();
             h.update(entry.address.0);
             h.update(entry.amount.to_le_bytes());
             h.update(entry.release_epoch.to_le_bytes());
-            unbonding_hashes.push(h.finalize());
+            unbonding.update(h.finalize());
         }
-        let unbonding_root = if unbonding_hashes.is_empty() {
-            [0u8; 32]
-        } else {
-            let mut combined = Sha256::new();
-            for hash in unbonding_hashes {
-                combined.update(hash);
-            }
-            combined.finalize().into()
-        };
+        let unbonding_root: [u8; 32] = unbonding.finalize().into();
 
-        final_hasher.update(validators_root);
-        final_hasher.update(unbonding_root);
-        final_hasher.update(self.base_fee.to_le_bytes());
-        final_hasher.update(self.tokenomics.block_reward.to_le_bytes());
-        final_hasher.update(b"tokenomics_v1");
-        final_hasher.update(
-            bincode::serialize(&self.tokenomics)
-                .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
+        let bin = |v: Result<Vec<u8>, bincode::Error>| -> Vec<u8> {
+            v.unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec())
+        };
+        let consensus = hash_fields_bytes(&[
+            b"consensus_v1",
+            &self.epoch_index.to_le_bytes(),
+            &validators_root,
+            &unbonding_root,
+            &self.base_fee.to_le_bytes(),
+            &self.tokenomics.block_reward.to_le_bytes(),
+            &bin(bincode::serialize(&self.tokenomics)),
+            &bin(bincode::serialize(&self.timed_burn)),
+            &self.burned_total.to_le_bytes(),
+            &bin(bincode::serialize(&self.burn_reserve_address)),
+            &bin(bincode::serialize(&self.team_vesting)),
+        ]);
+
+        let mut tree = crate::core::module_tree::KeyedMerkle::new(
+            crate::core::module_tree::MODULE_TREE_DOMAIN,
         );
-        final_hasher.update(b"timed_burn_v1");
-        final_hasher.update(
-            bincode::serialize(&self.timed_burn)
-                .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
+        tree.insert("consensus_v1", consensus);
+        tree.insert("bridge_v1", self.bridge_root);
+        tree.insert("message_v1", self.message_root);
+        tree.insert("settlement_window_v1", self.settlement_root);
+        tree.insert("ai_v1", self.ai_registry.state_root());
+        tree.insert("note_v1", self.note_registry.state_root());
+        tree.insert("proof_market_v1", self.proof_market.root());
+        tree.insert("unification_v1", self.unification.state_root());
+        tree.insert("bns_v1", self.bns_registry.root());
+        tree.insert("socialfi_v1", self.nft_registry.root());
+        tree.insert("identity_v1", self.identity.root());
+        tree.insert("vault_v1", self.vault.root());
+        tree.insert("quantum_accounts_v1", self.quantum_accounts.root());
+        tree.insert("scheme_registry_v1", self.scheme_registry.commitment());
+        tree.insert("pollen_v1", self.marketplace.root());
+        tree.insert("hub_v1", self.budlumxyz.root());
+        tree.insert("registry_v1", self.registry.root());
+        tree.insert("liveness_v1", self.liveness.root());
+        tree.insert("invalid_votes_v1", self.invalid_votes.root());
+        tree.insert("poa_admission_v1", self.poa_onboarding.root());
+        tree.insert("poa_compliance_v1", self.poa_compliance.root());
+        tree.insert("validator_directory_v1", self.validator_directory.root());
+        tree.insert("bud_v1", self.bud.state_root());
+        tree.insert("uel_execution_v1", self.execution_state.execution_root());
+        tree.insert(
+            "external_roots_v1",
+            encoded(
+                b"external_roots_v1",
+                bin(bincode::serialize(&self.external_roots)),
+            ),
         );
-        if self.burned_total != 0 {
-            final_hasher.update(b"burned_total_v1");
-            final_hasher.update(self.burned_total.to_le_bytes());
-        }
-        final_hasher.update(b"burn_reserve_v1");
-        final_hasher.update(
-            bincode::serialize(&self.burn_reserve_address)
-                .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
+        tree.insert(
+            "external_bond_escrow_v1",
+            encoded(
+                b"external_bond_escrow_v1",
+                bin(bincode::serialize(&self.external_bond_escrow)),
+            ),
         );
-        final_hasher.update(b"team_vesting_v1");
-        final_hasher.update(
-            bincode::serialize(&self.team_vesting)
-                .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
+        tree.insert(
+            "pool_deposit_escrow_v1",
+            encoded(
+                b"pool_deposit_escrow_v1",
+                bin(bincode::serialize(&self.pool_deposit_escrow)),
+            ),
         );
-        final_hasher.update(self.bridge_root);
-        final_hasher.update(self.message_root);
-        final_hasher.update(self.settlement_root);
-        if !self.ai_registry.is_empty() {
-            final_hasher.update(b"ai_v1");
-            final_hasher.update(self.ai_registry.state_root());
-        }
-        if !self.note_registry.is_empty() {
-            final_hasher.update(b"note_v1");
-            final_hasher.update(self.note_registry.state_root());
-        }
-        // Gated on non-empty like its neighbours, so a chain that has never
-        // opened a proof task sees no root change from this field existing.
-        if !self.proof_market.is_empty() {
-            final_hasher.update(b"proof_market_v1");
-            final_hasher.update(self.proof_market.root());
-        }
-        if !self.unification.is_empty() {
-            final_hasher.update(b"unification_v1");
-            final_hasher.update(self.unification.state_root());
-        }
-        if !self.bns_registry.is_empty() {
-            final_hasher.update(b"bns_v1");
-            final_hasher.update(self.bns_registry.root());
-        }
-        if !self.nft_registry.is_empty() {
-            final_hasher.update(b"socialfi_v1");
-            final_hasher.update(self.nft_registry.root());
-        }
-        if !self.identity.is_empty() {
-            final_hasher.update(b"identity_v1");
-            final_hasher.update(self.identity.root());
-        }
-        if !self.vault.is_empty() {
-            final_hasher.update(b"vault_v1");
-            final_hasher.update(self.vault.root());
-        }
-        // Gated on non-empty like its neighbours: a chain that never opened
-        // account abstraction sees no root change from this field existing.
-        if !self.quantum_accounts.is_empty() {
-            final_hasher.update(b"quantum_accounts_v1");
-            final_hasher.update(self.quantum_accounts.root());
-        }
-        // The scheme registry folds in once any status has moved from genesis
-        // (a chain that never moved one keeps its root byte-exact).
-        if !self.scheme_registry.is_genesis() {
-            final_hasher.update(b"scheme_registry_v1");
-            final_hasher.update(self.scheme_registry.commitment());
-        }
-        final_hasher.update(b"pollen_v1");
-        final_hasher.update(self.marketplace.root());
-        if !self.budlumxyz.is_empty() {
-            final_hasher.update(b"hub_v1");
-            final_hasher.update(self.budlumxyz.root());
-        }
-        if self.registry.has_non_default_state() {
-            final_hasher.update(b"registry_v1");
-            final_hasher.update(self.registry.root());
-        }
-        if !self.liveness.is_empty() {
-            final_hasher.update(b"liveness_v1");
-            final_hasher.update(self.liveness.root());
-        }
-        if !self.invalid_votes.is_empty() {
-            final_hasher.update(b"invalid_votes_v1");
-            final_hasher.update(self.invalid_votes.root());
-        }
-        let poa_admission_root = self.poa_onboarding.root();
-        if poa_admission_root != crate::registry::poa_onboarding::PoAOnboarding::new().root() {
-            final_hasher.update(b"poa_admission_v1");
-            final_hasher.update(poa_admission_root);
-        }
-        let poa_compliance_root = self.poa_compliance.root();
-        if poa_compliance_root != crate::registry::PoaComplianceRegistry::new().root() {
-            final_hasher.update(b"poa_compliance_v1");
-            final_hasher.update(poa_compliance_root);
-        }
-        if !self.validator_directory.is_empty() {
-            final_hasher.update(b"validator_directory_v1");
-            final_hasher.update(self.validator_directory.root());
-        }
-        if !self.bud.is_empty() {
-            final_hasher.update(b"bud_v1");
-            final_hasher.update(self.bud.state_root());
-        }
-        if !self.execution_state.is_empty() {
-            final_hasher.update(b"uel_execution_v1");
-            final_hasher.update(self.execution_state.execution_root());
-        }
-        if !self.external_roots.is_empty() {
-            final_hasher.update(b"external_roots_v1");
-            final_hasher.update(
-                bincode::serialize(&self.external_roots)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        if !self.external_bond_escrow.is_empty() {
-            final_hasher.update(b"external_bond_escrow_v1");
-            final_hasher.update(
-                bincode::serialize(&self.external_bond_escrow)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        if !self.pool_deposit_escrow.is_empty() {
-            final_hasher.update(b"pool_deposit_escrow_v1");
-            final_hasher.update(
-                bincode::serialize(&self.pool_deposit_escrow)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        if !self.pool_deposit_rows.is_empty() {
-            final_hasher.update(b"pool_deposit_rows_v1");
-            final_hasher.update(
-                bincode::serialize(&self.pool_deposit_rows)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        if !self.settlement.is_empty() {
-            final_hasher.update(b"settlement_v1");
-            final_hasher.update(self.settlement.root());
-        }
-        if self.governance.has_non_default_state() {
-            final_hasher.update(b"governance_v1");
-            final_hasher.update(self.governance.root());
-        }
-        final_hasher.update([0u8; 32]);
-        if !self.pending_domain_unfreezes.is_empty() {
-            final_hasher.update(b"domain_unfreeze_v1");
-            final_hasher.update(
-                bincode::serialize(&self.pending_domain_unfreezes)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        if !self.pending_domain_tip_resets.is_empty() {
-            final_hasher.update(b"domain_tip_reset_v1");
-            final_hasher.update(
-                bincode::serialize(&self.pending_domain_tip_resets)
-                    .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec()),
-            );
-        }
-        final_hasher.update(b"gov_disabled");
+        tree.insert(
+            "pool_deposit_rows_v1",
+            encoded(
+                b"pool_deposit_rows_v1",
+                bin(bincode::serialize(&self.pool_deposit_rows)),
+            ),
+        );
+        tree.insert("settlement_v1", self.settlement.root());
+        tree.insert("ldf_v1", self.settlement.ldf.root());
+        tree.insert("governance_v1", self.governance.root());
+        tree.insert(
+            "domain_unfreeze_v1",
+            encoded(
+                b"domain_unfreeze_v1",
+                bin(bincode::serialize(&self.pending_domain_unfreezes)),
+            ),
+        );
+        tree.insert(
+            "domain_tip_reset_v1",
+            encoded(
+                b"domain_tip_reset_v1",
+                bin(bincode::serialize(&self.pending_domain_tip_resets)),
+            ),
+        );
+        tree
     }
     pub fn clear_dirty(&mut self) {
         self.dirty_accounts.clear();
@@ -6801,13 +6704,13 @@ mod tests {
         assert!(!forged_proof.verify_against_state_root(&forged_opening, &finalized_root));
 
         // Mutating any component of the opening is rejected.
-        let mut bad_epoch = opening.clone();
-        bad_epoch.epoch_index = 43;
-        assert!(!present.verify_against_state_root(&bad_epoch, &finalized_root));
+        let mut bad_modules = opening.clone();
+        bad_modules.module_tree_root = [0x5A; 32];
+        assert!(!present.verify_against_state_root(&bad_modules, &finalized_root));
 
-        let mut bad_suffix = opening;
-        bad_suffix.suffix.push(0);
-        assert!(!present.verify_against_state_root(&bad_suffix, &finalized_root));
+        let mut bad_body = opening;
+        bad_body.state_root_body = [0x5C; 32];
+        assert!(!present.verify_against_state_root(&bad_body, &finalized_root));
 
         let mut bad_summary = checkpoint_opening;
         bad_summary.global_header_summary = [0x5B; 32];

@@ -33,6 +33,7 @@ pub mod education_domain;
 pub mod error;
 pub mod execution;
 pub mod explorer_evidence;
+pub mod ldf;
 pub mod light_client;
 pub mod mempool;
 pub mod network;

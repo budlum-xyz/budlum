@@ -2166,7 +2166,14 @@ impl Blockchain {
             merkle_root(&Self::settlement_finality_window_for(preceding, chain_id));
         if crate::chain::finality::is_checkpoint_height_for_chain(block.index, chain_id) {
             let header = Self::checkpoint_global_header(state, block, chain_id);
-            state.settlement.global_headers.push(header);
+            if let Err(e) = state.settlement.global_headers.push(header) {
+                // Built from this state onto its own latest header, so a
+                // refusal is a bug in the builder, not peer input.
+                tracing::error!(
+                    "checkpoint {} built a header that cannot chain: {e:?}",
+                    block.index
+                );
+            }
         }
         state.global_header_summary = state
             .settlement
@@ -2185,8 +2192,9 @@ impl Blockchain {
         chain_id: u64,
     ) -> GlobalBlockHeader {
         let previous = state.settlement.global_headers.latest();
+        let v12 = crate::settlement::global_block::V12Roots::from_state(state, previous);
         GlobalBlockHeader {
-            version: 2,
+            version: crate::settlement::global_block::GLOBAL_HEADER_VERSION,
             global_height: previous.map_or(0, |h| h.global_height.saturating_add(1)),
             previous_global_hash: previous
                 .map_or([0u8; 32], GlobalBlockHeader::calculate_hash_bytes),
@@ -2199,7 +2207,6 @@ impl Blockchain {
             replay_nonce_root: state.bridge_state.replay_root(),
             proposer: block.producer,
             settlement_finality_root: state.settlement_root,
-            storage_root: None,
             ai_root: if state.ai_registry.is_empty() {
                 None
             } else {
@@ -2211,15 +2218,7 @@ impl Blockchain {
                 Some(state.identity.root())
             },
             checkpoint_height: block.index,
-            external_intake_root: if state.settlement.has_external_intake() {
-                // Three states, not two: an intake that cannot be encoded is
-                // not an absent intake (B-10108 #1/#2).
-                crate::settlement::registries::SettlementRegistries::intake_root_for_header(
-                    state.settlement.external_intake_digest(),
-                )
-            } else {
-                None
-            },
+            external_intake_root: state.settlement.external_intake_header_root(),
             app_binding_root: if state.settlement.app_binding.is_empty() {
                 None
             } else {
@@ -2246,6 +2245,16 @@ impl Blockchain {
                 .settlement
                 .universal_finality_certificate(block.index)
                 .map(|cert| cert.certificate_digest),
+            bud_root: v12.bud_root,
+            module_tree_root: v12.module_tree_root,
+            ldf_root: v12.ldf_root,
+            prev_ldf_root: v12.prev_ldf_root,
+            final_height: v12.final_height.min(block.index),
+            finality_policy_id: v12.finality_policy_id,
+            lane_set_roots: v12.lane_set_roots,
+            deep_lock_digest: v12.deep_lock_digest,
+            echo_root: v12.echo_root,
+            sidecar_hash: v12.sidecar_hash,
         }
     }
 
@@ -2706,8 +2715,10 @@ impl Blockchain {
             merkle_root(&settlement_window)
         };
 
+        let v12 = crate::settlement::global_block::V12Roots::from_state(&self.state, previous);
+        let checkpoint_height = self.chain.last().map_or(0, |b| b.index);
         GlobalBlockHeader {
-            version: 2,
+            version: crate::settlement::global_block::GLOBAL_HEADER_VERSION,
             global_height,
             previous_global_hash,
             chain_id: self.chain_id,
@@ -2719,7 +2730,6 @@ impl Blockchain {
             replay_nonce_root: self.state.bridge_state.replay_root(),
             proposer,
             settlement_finality_root,
-            storage_root: None,
             // Anchor AI Inference Layer into global settlement.
             // When AiRegistry has any state, its root is committed here;
             // When empty, None ensures no bloat. This fulfills Paradigma
@@ -2744,15 +2754,7 @@ impl Blockchain {
                 Some(self.state.identity.root())
             },
             checkpoint_height: self.chain.last().map_or(0, |b| b.index),
-            external_intake_root: if self.state.settlement.has_external_intake() {
-                // Three states, not two: an intake that cannot be encoded is
-                // not an absent intake (B-10108 #1/#2).
-                crate::settlement::registries::SettlementRegistries::intake_root_for_header(
-                    self.state.settlement.external_intake_digest(),
-                )
-            } else {
-                None
-            },
+            external_intake_root: self.state.settlement.external_intake_header_root(),
             app_binding_root: if self.state.settlement.app_binding.is_empty() {
                 None
             } else {
@@ -2779,6 +2781,16 @@ impl Blockchain {
                 .state
                 .settlement
                 .finality_certificate_root(self.chain.last().map_or(0, |b| b.index)),
+            bud_root: v12.bud_root,
+            module_tree_root: v12.module_tree_root,
+            ldf_root: v12.ldf_root,
+            prev_ldf_root: v12.prev_ldf_root,
+            final_height: v12.final_height.min(checkpoint_height),
+            finality_policy_id: v12.finality_policy_id,
+            lane_set_roots: v12.lane_set_roots,
+            deep_lock_digest: v12.deep_lock_digest,
+            echo_root: v12.echo_root,
+            sidecar_hash: v12.sidecar_hash,
         }
     }
 

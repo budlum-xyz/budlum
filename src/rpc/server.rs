@@ -1572,9 +1572,6 @@ impl RpcServer {
                    "replayNonceRoot": Self::bytes32_to_0x(h.replay_nonce_root),
                    "proposer": h.proposer.map(|p| p.to_string()),
                    "settlementFinalityRoot": Self::bytes32_to_0x(h.settlement_finality_root),
-        // B.U.D.: storage_root anchoring - null when no
-        // Storage proofs in this block, 0x-prefixed hex when present.
-                   "storageRoot": h.storage_root.map(Self::bytes32_to_0x),
         // The two roots the fold gained after this list was written.
         // A view that hides a field the consensus hash commits is a
         // view callers reason on with half the truth; the header is
@@ -1593,6 +1590,19 @@ impl RpcServer {
                    "provenHeight": Self::to_hex(h.proven_height),
                    "ulpDomainsRoot": h.ulp_domains_root.map(Self::bytes32_to_0x),
                    "finalityCertificateRoot": h.finality_certificate_root.map(Self::bytes32_to_0x),
+                   "budRoot": Self::bytes32_to_0x(h.bud_root),
+                   "moduleTreeRoot": Self::bytes32_to_0x(h.module_tree_root),
+                   "ldfRoot": Self::bytes32_to_0x(h.ldf_root),
+                   "prevLdfRoot": Self::bytes32_to_0x(h.prev_ldf_root),
+                   "finalHeight": Self::to_hex(h.final_height),
+                   "finalityPolicyId": h.finality_policy_id,
+                   "laneSetRoots": {
+                       "laneA": Self::bytes32_to_0x(h.lane_set_roots.lane_a),
+                       "laneB": Self::bytes32_to_0x(h.lane_set_roots.lane_b),
+                   },
+                   "deepLockDigest": Self::bytes32_to_0x(h.deep_lock_digest),
+                   "echoRoot": Self::bytes32_to_0x(h.echo_root),
+                   "sidecarHash": Self::bytes32_to_0x(h.sidecar_hash),
                })
     }
 
@@ -1608,7 +1618,13 @@ impl RpcServer {
             "bridgeStateRoot" => Some(h.bridge_state_root),
             "replayNonceRoot" => Some(h.replay_nonce_root),
             "settlementFinalityRoot" => Some(h.settlement_finality_root),
-            "storageRoot" => h.storage_root,
+            "budRoot" => Some(h.bud_root),
+            "moduleTreeRoot" => Some(h.module_tree_root),
+            "ldfRoot" => Some(h.ldf_root),
+            "prevLdfRoot" => Some(h.prev_ldf_root),
+            "deepLockDigest" => Some(h.deep_lock_digest),
+            "echoRoot" => Some(h.echo_root),
+            "sidecarHash" => Some(h.sidecar_hash),
             "aiRoot" => h.ai_root,
             "identityRoot" => h.identity_root,
             "externalIntakeRoot" => h.external_intake_root,
@@ -1665,14 +1681,13 @@ impl RpcServer {
         serde_json::json!({
             // Light-client verification chain:
             // 1. Verify leaf/absence proof against `accountsRoot`.
-            // 2. Compute `body = SHA256("v2" || epochIndex_le || accountsRoot || stateRootSuffix)`
+            // 2. Compute `body = H("BDLM_STATE_ROOT_BODY_V2", accountsRoot, moduleTreeRoot)`
             //    and confirm `body == stateRootBody`.
             // 3. Verify `AccountState::root_from_opening(body, globalHeaderSummary)` equals the
             //    finalized block header's `state_root` at `blockHeight`.
             "stateRoot": Self::bytes32_to_0x(opening.state_root),
             "stateRootBody": Self::bytes32_to_0x(opening.state_root_body),
-            "epochIndex": Self::to_hex(opening.epoch_index),
-            "stateRootSuffix": format!("0x{}", hex::encode(&opening.suffix)),
+            "moduleTreeRoot": Self::bytes32_to_0x(opening.module_tree_root),
             "globalHeaderSummary": Self::bytes32_to_0x(opening.global_header_summary),
             "accountsRoot": Self::bytes32_to_0x(bundle.root),
             "blockHeight": Self::to_hex(height),

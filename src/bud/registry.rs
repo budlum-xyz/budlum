@@ -59,6 +59,177 @@ const MAX_PAID_VIEWS_PER_PAYER_OBJECT: usize = 8;
 /// The state-root tag. V2 commits every serialized field and exact index.
 pub const REGISTRY_TAG: &[u8] = b"BDLM_BUD_REGISTRY_V1";
 
+/// Domain tag of the keyed tree the registry root is.
+pub const BUD_ROOT_TREE_DOMAIN: &[u8] = b"BDLM_BUD_ROOT_TREE_V1";
+
+fn object_leaf_key(key: &ObjectKey) -> Vec<u8> {
+    let mut k = b"obj/".to_vec();
+    k.extend_from_slice(key);
+    k
+}
+
+/// The digest of what an object record says: owner, content identity,
+/// commitment, profile, codec, symbol roots and paid-through epoch. A light
+/// client recomputes it from the record it was handed.
+#[must_use]
+pub fn object_record_digest(
+    key: &ObjectKey,
+    owner: &Address,
+    record: &ObjectRecord,
+    expires_at: u64,
+) -> [u8; 32] {
+    let content_kind = match record.content_id.kind {
+        ContentIdKind::Public => 0u8,
+        ContentIdKind::Sealed => 1u8,
+    };
+    let profile = record.profile;
+    let mut roots = Vec::with_capacity(record.symbol_roots.len() * 32);
+    for root in &record.symbol_roots {
+        roots.extend_from_slice(root);
+    }
+    hash_fields_bytes(&[
+        b"BDLM_BUD_OBJECT_RECORD_V1",
+        key,
+        owner,
+        &[content_kind],
+        &record.content_id.digest,
+        &record.content_id.len.to_le_bytes(),
+        &record.object_len.to_le_bytes(),
+        &record.commitment,
+        &profile.id.to_le_bytes(),
+        &[profile.qr_version],
+        &profile.symbol_size.to_le_bytes(),
+        &profile.fps.to_le_bytes(),
+        &profile.k_max.to_le_bytes(),
+        &record.codec.to_le_bytes(),
+        &record.symbols_per_segment.to_le_bytes(),
+        &(record.symbol_roots.len() as u64).to_le_bytes(),
+        &roots,
+        &expires_at.to_le_bytes(),
+    ])
+}
+
+/// The digest of an object's custody state: references, endowment, roots,
+/// ESI counters and shares.
+fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
+    let mut acc = hash_fields_bytes(&[b"BDLM_BUD_OBJECT_STATE_V1", b"empty"]);
+    let mut fold = |fields: &[&[u8]]| {
+        let mut all: Vec<&[u8]> = vec![b"BDLM_BUD_OBJECT_STATE_V1", &acc];
+        all.extend_from_slice(fields);
+        acc = hash_fields_bytes(&all);
+    };
+    fold(&[
+        b"endowment",
+        &(o.references.len() as u64).to_le_bytes(),
+        &o.endowment.fee_record.user_physical_bytes.to_le_bytes(),
+        &o.endowment
+            .fee_record
+            .decentralization_physical_bytes
+            .to_le_bytes(),
+        &o.endowment.total_deposited.to_le_bytes(),
+        &o.endowment.remaining_balance.to_le_bytes(),
+        &o.endowment.gateway_paid.to_le_bytes(),
+        &o.endowment.forfeited_to_security_pool.to_le_bytes(),
+    ]);
+    for r in &o.roots {
+        fold(&[
+            b"root",
+            &r.segment.to_le_bytes(),
+            &r.root,
+            &r.first_esi.to_le_bytes(),
+            &r.count.to_le_bytes(),
+        ]);
+        if r.settled {
+            fold(&[
+                b"root_settled",
+                &r.segment.to_le_bytes(),
+                &r.first_esi.to_le_bytes(),
+            ]);
+        }
+    }
+    for n in &o.next_esi {
+        fold(&[b"next", &n.to_le_bytes()]);
+    }
+    for nft in &o.references {
+        fold(&[b"ref", nft]);
+    }
+    for s in &o.shares {
+        let status = [u8::from(s.status == ShareStatus::Confirmed)];
+        let class = match s.share.class {
+            Class::Full => 0u8,
+            Class::Mobile => 1u8,
+        };
+        let (audit_present, audit_segment, audit_position, audit_sub_block, audit_last) = s
+            .open_audit
+            .map_or((0u8, 0u64, 0u64, 0u64, 0u64), |(a, last)| {
+                (1, a.segment, a.position, a.sub_block, last)
+            });
+        fold(&[
+            b"share",
+            &s.segment.to_le_bytes(),
+            &s.share.validator,
+            &[class],
+            &s.share.first_esi.to_le_bytes(),
+            &s.share.symbols.to_le_bytes(),
+            &status,
+            &[audit_present],
+            &audit_segment.to_le_bytes(),
+            &audit_position.to_le_bytes(),
+            &audit_sub_block.to_le_bytes(),
+            &audit_last.to_le_bytes(),
+            &s.passes.to_le_bytes(),
+            &s.misses.to_le_bytes(),
+            &s.consecutive_misses.to_le_bytes(),
+            &[u8::from(s.lost)],
+            &(s.root as u64).to_le_bytes(),
+            &s.assigned_epoch.to_le_bytes(),
+        ]);
+    }
+    acc
+}
+
+/// One object's leaf of the registry root.
+fn object_leaf(key: &ObjectKey, o: &ObjectEntry) -> [u8; 32] {
+    hash_fields_bytes(&[
+        b"BDLM_BUD_OBJECT_LEAF_V1",
+        &object_record_digest(key, &o.owner, &o.record, o.expires_at),
+        &object_state_digest(o),
+    ])
+}
+
+/// An object record proven against a `bud_root`
+/// ([`BudRegistry::prove_object`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BudObjectInclusion {
+    pub key: ObjectKey,
+    pub owner: Address,
+    pub record: ObjectRecord,
+    pub expires_at: u64,
+    /// The digest of the object's custody state, carried rather than opened.
+    pub state_digest: [u8; 32],
+    pub proof: crate::core::module_tree::KeyedMerkleProof,
+}
+
+impl BudObjectInclusion {
+    /// Check the record against `bud_root`, for example the one a finalized
+    /// global header V12 carries.
+    #[must_use]
+    pub fn verify(&self, bud_root: &[u8; 32]) -> bool {
+        let leaf = hash_fields_bytes(&[
+            b"BDLM_BUD_OBJECT_LEAF_V1",
+            &object_record_digest(&self.key, &self.owner, &self.record, self.expires_at),
+            &self.state_digest,
+        ]);
+        crate::core::module_tree::verify_keyed(
+            BUD_ROOT_TREE_DOMAIN,
+            bud_root,
+            &object_leaf_key(&self.key),
+            &leaf,
+            &self.proof,
+        )
+    }
+}
+
 /// An object is named by its commitment.
 pub type ObjectKey = [u8; 32];
 /// A validator or account address.
@@ -3530,105 +3701,45 @@ impl BudRegistry {
     /// The registry state root over every serialized field, in deterministic order.
     #[must_use]
     pub fn state_root(&self) -> [u8; 32] {
+        self.root_tree().root()
+    }
+
+    /// The registry root as a keyed tree: one leaf per object
+    /// (`obj/<key>`, [`object_leaf`]) and one leaf (`sections`) over every
+    /// other index. An object record is therefore proven against `bud_root`
+    /// with a logarithmic path ([`Self::prove_object`]).
+    fn root_tree(&self) -> crate::core::module_tree::KeyedMerkle {
+        let mut tree = crate::core::module_tree::KeyedMerkle::new(BUD_ROOT_TREE_DOMAIN);
+        for (k, o) in &self.objects {
+            tree.insert(object_leaf_key(k), object_leaf(k, o));
+        }
+        tree.insert(b"sections".to_vec(), self.sections_digest());
+        tree
+    }
+
+    /// An object record proven against the registry root, for a light
+    /// client that holds a finalized global header's `bud_root`.
+    #[must_use]
+    pub fn prove_object(&self, key: &ObjectKey) -> Option<BudObjectInclusion> {
+        let o = self.objects.get(key)?;
+        let proof = self.root_tree().prove(&object_leaf_key(key))?;
+        Some(BudObjectInclusion {
+            key: *key,
+            owner: o.owner,
+            record: o.record.clone(),
+            expires_at: o.expires_at,
+            state_digest: object_state_digest(o),
+            proof,
+        })
+    }
+
+    fn sections_digest(&self) -> [u8; 32] {
         let mut acc = hash_fields_bytes(&[REGISTRY_TAG, b"empty"]);
         let mut fold = |fields: &[&[u8]]| {
             let mut all: Vec<&[u8]> = vec![REGISTRY_TAG, &acc];
             all.extend_from_slice(fields);
             acc = hash_fields_bytes(&all);
         };
-        for (k, o) in &self.objects {
-            let content_kind = match o.record.content_id.kind {
-                ContentIdKind::Public => 0u8,
-                ContentIdKind::Sealed => 1u8,
-            };
-            let profile = o.record.profile;
-            fold(&[
-                b"obj",
-                k,
-                &o.owner,
-                &[content_kind],
-                &o.record.content_id.digest,
-                &o.record.content_id.len.to_le_bytes(),
-                &o.record.object_len.to_le_bytes(),
-                &o.record.commitment,
-                &profile.id.to_le_bytes(),
-                &[profile.qr_version],
-                &profile.symbol_size.to_le_bytes(),
-                &profile.fps.to_le_bytes(),
-                &profile.k_max.to_le_bytes(),
-                &o.record.codec.to_le_bytes(),
-                &o.record.symbols_per_segment.to_le_bytes(),
-                &(o.record.symbol_roots.len() as u64).to_le_bytes(),
-                &o.expires_at.to_le_bytes(),
-                &(o.references.len() as u64).to_le_bytes(),
-                &o.endowment.fee_record.user_physical_bytes.to_le_bytes(),
-                &o.endowment
-                    .fee_record
-                    .decentralization_physical_bytes
-                    .to_le_bytes(),
-                &o.endowment.total_deposited.to_le_bytes(),
-                &o.endowment.remaining_balance.to_le_bytes(),
-                &o.endowment.gateway_paid.to_le_bytes(),
-                &o.endowment.forfeited_to_security_pool.to_le_bytes(),
-            ]);
-            for root in &o.record.symbol_roots {
-                fold(&[b"record_root", root]);
-            }
-            for r in &o.roots {
-                fold(&[
-                    b"root",
-                    &r.segment.to_le_bytes(),
-                    &r.root,
-                    &r.first_esi.to_le_bytes(),
-                    &r.count.to_le_bytes(),
-                ]);
-                if r.settled {
-                    fold(&[
-                        b"root_settled",
-                        &r.segment.to_le_bytes(),
-                        &r.first_esi.to_le_bytes(),
-                    ]);
-                }
-            }
-            for n in &o.next_esi {
-                fold(&[b"next", &n.to_le_bytes()]);
-            }
-            for nft in &o.references {
-                fold(&[b"ref", nft]);
-            }
-            for s in &o.shares {
-                let status = [u8::from(s.status == ShareStatus::Confirmed)];
-                let class = match s.share.class {
-                    Class::Full => 0u8,
-                    Class::Mobile => 1u8,
-                };
-                let (audit_present, audit_segment, audit_position, audit_sub_block, audit_last) = s
-                    .open_audit
-                    .map_or((0u8, 0u64, 0u64, 0u64, 0u64), |(a, last)| {
-                        (1, a.segment, a.position, a.sub_block, last)
-                    });
-                fold(&[
-                    b"share",
-                    &s.segment.to_le_bytes(),
-                    &s.share.validator,
-                    &[class],
-                    &s.share.first_esi.to_le_bytes(),
-                    &s.share.symbols.to_le_bytes(),
-                    &status,
-                    &[audit_present],
-                    &audit_segment.to_le_bytes(),
-                    &audit_position.to_le_bytes(),
-                    &audit_sub_block.to_le_bytes(),
-                    &audit_last.to_le_bytes(),
-                    &s.passes.to_le_bytes(),
-                    &s.misses.to_le_bytes(),
-                    &s.consecutive_misses.to_le_bytes(),
-                    &[u8::from(s.lost)],
-                    &(s.root as u64).to_le_bytes(),
-                    &s.assigned_epoch.to_le_bytes(),
-                ]);
-            }
-        }
         // The exact index is consensus state after snapshot restoration. The
         // node-local Bloom filter that accelerates it is deliberately excluded.
         for (digest, keys) in self.public_index.iter() {

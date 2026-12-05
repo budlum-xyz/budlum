@@ -2874,6 +2874,38 @@ impl IntakeState {
         Ok(hash_fields_bytes(&[b"BDLM_EXTERNAL_INTAKE_V1", &bytes]))
     }
 
+    /// The ordered keyed Merkle root the global header carries: one leaf per
+    /// registered domain, keyed `domain/<key>`, over its intake entry and its
+    /// registry record, and one leaf `state` over the whole intake digest, so
+    /// a light client opens one domain with a logarithmic path while the root
+    /// still binds every byte of the intake.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's message when the state cannot be encoded.
+    pub fn keyed_root(&self) -> Result<[u8; 32], String> {
+        let mut tree = crate::core::module_tree::KeyedMerkle::new(
+            crate::core::module_tree::EXTERNAL_INTAKE_TREE_DOMAIN,
+        );
+        for (key, entry) in &self.entries {
+            let entry_bytes = bincode::serialize(entry).map_err(|e| e.to_string())?;
+            let record_bytes = bincode::serialize(&self.registry.domain(key).map(|r| &r.record))
+                .map_err(|e| e.to_string())?;
+            let mut leaf_key = b"domain/".to_vec();
+            leaf_key.extend_from_slice(&key.0);
+            tree.insert(
+                leaf_key,
+                hash_fields_bytes(&[
+                    b"BDLM_EXTERNAL_INTAKE_DOMAIN_V1",
+                    &entry_bytes,
+                    &record_bytes,
+                ]),
+            );
+        }
+        tree.insert(b"state".to_vec(), self.state_digest()?);
+        Ok(tree.root())
+    }
+
     /// Constructs the node's production BLS verifier. One function, so the
     /// call sites (chain actor, RPC) cannot end up with two different pairing
     /// configurations for the same chain.

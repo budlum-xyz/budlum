@@ -287,4 +287,6 @@ pub mod rpc_admin_wallet_identity_coverage;
 
 // Property, invariant, and refutation coverage for Universal Finality certificates and bounds.
 #[cfg(test)]
+pub mod header_v12_module_tree;
+#[cfg(test)]
 pub mod universal_finality_properties;

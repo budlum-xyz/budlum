@@ -10,6 +10,7 @@ pub mod governance;
 pub mod hash;
 pub mod map_keys;
 pub mod metrics;
+pub mod module_tree;
 pub mod money;
 pub mod transaction;
 pub mod tx_bundle;

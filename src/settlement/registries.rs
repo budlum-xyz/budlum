@@ -67,6 +67,12 @@ pub struct SettlementRegistries {
     /// The finality checkpoint headers: built by the transition of
     /// every checkpoint block from the state at its end.
     pub global_headers: GlobalHeaderWindow,
+    /// LDF: the dual-lane finality state (certificates, `final_height`,
+    /// deep lock, echoes, lane sets). Snapshotted with the registries; its
+    /// root is its own `ldf_v1` leaf of the Module Root Tree, not part of
+    /// [`Self::root`].
+    #[serde(default)]
+    pub ldf: crate::ldf::LdfState,
     /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
@@ -182,6 +188,18 @@ impl SettlementRegistries {
     #[must_use]
     pub fn intake_root_for_header(digest: Result<[u8; 32], String>) -> Option<[u8; 32]> {
         Some(digest.unwrap_or_else(|_| unencodable_marker()))
+    }
+
+    /// The external-intake root the global header carries: `None` with no
+    /// intake, otherwise the ordered keyed Merkle root of the intake
+    /// ([`IntakeState::keyed_root`]), or the unencodable marker when the
+    /// intake cannot be encoded.
+    #[must_use]
+    pub fn external_intake_header_root(&self) -> Option<[u8; 32]> {
+        if !self.has_external_intake() {
+            return None;
+        }
+        Self::intake_root_for_header(self.external_intake.keyed_root())
     }
 
     /// The fold of every registry's own root under one tag. A registry whose

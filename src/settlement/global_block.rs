@@ -3,37 +3,22 @@ use crate::core::hash::{hash_fields_bytes, presence_tagged};
 use crate::domain::types::Hash32;
 use serde::{Deserialize, Serialize};
 
-/// Global settlement block header - anchors all domain roots, bridge state,
-/// And (as / B.U.D.) the aggregated storage proof root.
+/// Global settlement block header, version 12.
 ///
-/// **B.U.D. (vision):** `storage_root` is `Some(hash)` when the
-/// Block contains at least one verified `StorageProofResponse` from the
-/// B.U.D. storage domain operators; `None` when no storage proofs were
-/// Submitted in this block. This field is committed to the same hash chain
-/// As all other roots, guaranteeing that storage attestation history is
-/// Tamper-evident at the global settlement layer.
+/// Every node builds the header inside the transition of each finality
+/// checkpoint block from the state at the end of that block, so every node
+/// produces the same bytes; the state root commits its hash through
+/// `global_header_summary`.
 ///
-/// **Backward compatibility:** the domain-separation tag is
-/// `BDLM_GLOBAL_BLOCK_V11`. V2 separated pre- and post-storage-root headers,
-/// V3 added `ai_root`, V4 encodes each optional root behind a presence byte
-/// so `None` and `Some([0; 32])` hash differently, and V5 added
-/// `identity_root`. Old serialized headers (without the fields) still
-/// deserialize with the optional roots `None` thanks to `#[serde(default)]`.
-/// V4->V5 follows the same pre-launch rule as V3->V4: there is no launched
-/// global-chain state to migrate, so the bump itself is the activation and
-/// one hash domain covers everything from the hub genesis forward.
-///
-/// V6: the header is a consensus object. Every node
-/// builds it inside the transition of each finality checkpoint block from the
-/// state at the end of that block, so every node produces the same bytes; the
-/// state root commits its hash through `global_header_summary`, and the
-/// finality certificate of the checkpoint covers the block that commits the
-/// state root. V6 adds the checkpoint height and the external intake root.
-///
-/// V7: the `AppBinding` registry root
-/// and the delegation root join the header, each presence-tagged. The
-/// testnet starts from a new genesis, so the bump is the activation; the
-/// mainnet activation-height scheme is 's.
+/// V12 starts with the new testnet genesis, so there is no V11 decoder and no
+/// migration: a V11 header does not deserialize (no field defaults) and does
+/// not hash under the V12 tag. V12 removes the legacy `storage_root` and
+/// appends, at fixed width, `bud_root`, `module_tree_root`, `ldf_root`,
+/// `prev_ldf_root`, `final_height`, `finality_policy_id`, `lane_set_roots`,
+/// `deep_lock_digest`, `echo_root` and `sidecar_hash`. The external intake
+/// root is an ordered keyed Merkle root
+/// ([`crate::core::module_tree::EXTERNAL_INTAKE_TREE_DOMAIN`]), so a light
+/// client opens one external domain without the whole intake.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobalBlockHeader {
     pub version: u16,
@@ -49,19 +34,6 @@ pub struct GlobalBlockHeader {
     pub proposer: Option<Address>,
     pub settlement_finality_root: Hash32,
 
-    /// B.U.D. - Aggregated Merkle root of all verified
-    /// `StorageProofResponse`s included in this block.
-    ///
-    /// `None`: no storage proofs were submitted or verified.
-    /// `Some(root)`: at least one proof was verified; `root` is computed
-    /// Via `poseidon4_hash` (or `hash_fields_bytes` with domain tag
-    /// `BDLM_STORAGE_PROOF_V1`) over the proof set.
-    ///
-    /// See vision and `src/domain/finality_adapter.rs` for the
-    /// `StorageAttestationFinalityAdapter` that feeds into this field.
-    #[serde(default)]
-    pub storage_root: Option<Hash32>,
-
     /// AI Inference Settlement Root.
     ///
     /// Merkle root of all finalized `AiInferenceOutcome`s in this block.
@@ -76,7 +48,6 @@ pub struct GlobalBlockHeader {
     ///
     /// Domain separation: `BDLM_AI_SETTLEMENT_V1` tag prevents collision
     /// With any other root in this header.
-    #[serde(default)]
     pub ai_root: Option<Hash32>,
 
     /// Identity master-registry root (identity architecture note Q2: reuse the roots,
@@ -91,41 +62,34 @@ pub struct GlobalBlockHeader {
     /// state root commits under `identity_v1`, re-expressed at the
     /// settlement layer so a verification-only domain can check a credential
     /// against the finalized root without re-executing authority blocks.
-    #[serde(default)]
     pub identity_root: Option<Hash32>,
 
     /// The height of the finality checkpoint block whose transition built
     /// this header (V6).
-    #[serde(default)]
     pub checkpoint_height: u64,
 
-    /// The external-domain intake digest (V6), when the intake holds any
-    /// record: the registrations, prover bonds, quorum rounds and accepted
-    /// attestations a light client checks external finality against.
-    #[serde(default)]
+    /// The external-domain intake root, when the intake holds any record: an
+    /// ordered keyed Merkle root with one leaf per registered domain (its
+    /// entry and registry record) and one leaf for the rest of the intake
+    /// state ([`crate::cross_domain::external::intake::IntakeState::keyed_root`]).
     pub external_intake_root: Option<Hash32>,
 
     /// The `AppBinding` registry root (V7), when the registry holds any row:
     /// applications, the payment window, open intents. A payment proof opens
     /// it ([`crate::settlement::app_binding::AppBindingRootOpening`]).
-    #[serde(default)]
     pub app_binding_root: Option<Hash32>,
 
     /// The delegation root (V7), when any delegation, exit or commission
     /// exists: [`crate::registry::PermissionlessRegistry::delegation_root`].
-    #[serde(default)]
     pub delegation_root: Option<Hash32>,
 
     /// Object Layer commitment root (V8), presence-tagged.
-    #[serde(default)]
     pub object_layer_root: Option<Hash32>,
 
     /// Proof-claim registry root (V8), presence-tagged.
-    #[serde(default)]
     pub proof_root: Option<Hash32>,
 
     /// Highest checkpoint height with a recorded settlement proof claim (V8).
-    #[serde(default)]
     pub proven_height: u64,
 
     /// Canonical `ULP-1` binary `Poseidon` Merkle root over active finalized
@@ -134,7 +98,6 @@ pub struct GlobalBlockHeader {
     /// `None` when no active external domain holds a finalized commitment;
     /// `Some(root)` anchors [`crate::light_client::LightClient::verify_multi_hop_light_route`]
     /// directly to consensus state without requiring out-of-band root pinning.
-    #[serde(default)]
     pub ulp_domains_root: Option<Hash32>,
 
     /// Canonical Keccak-256 digest of the checkpoint
@@ -144,8 +107,143 @@ pub struct GlobalBlockHeader {
     /// `None` when no consensus domain is registered; `Some(digest)` anchors
     /// three-bucket (`established`, `pending`, `refuted`) Merkle inclusion
     /// proofs directly to the finalized global header.
-    #[serde(default)]
     pub finality_certificate_root: Option<Hash32>,
+
+    /// The B.U.D. registry root (V12, mandatory).
+    pub bud_root: Hash32,
+
+    /// The Module Root Tree root (V12): every module root of the state under
+    /// its tag ([`crate::core::module_tree`]).
+    pub module_tree_root: Hash32,
+
+    /// Merkle root of the LDF certificates and epoch proof records in the
+    /// window (V12).
+    pub ldf_root: Hash32,
+
+    /// The previous header's `ldf_root` (V12): the chain of LDF windows.
+    pub prev_ldf_root: Hash32,
+
+    /// The highest checkpoint finalized by LDF on both lanes (V12). It never
+    /// decreases; a header whose `final_height` goes back is refused.
+    pub final_height: u64,
+
+    /// The finality policy applied (V12), so a threshold cannot be lowered
+    /// silently.
+    pub finality_policy_id: u32,
+
+    /// The current set roots of lane A and lane B (V12).
+    pub lane_set_roots: LaneSetRoots,
+
+    /// Digest of the latest deep lock (V12).
+    pub deep_lock_digest: Hash32,
+
+    /// Merkle root of the echo attestations in the window (V12): the grade.
+    pub echo_root: Hash32,
+
+    /// Commitment to the sidecar carried beside the header (V12): large
+    /// proofs, signature openings and witnesses travel in one sidecar format.
+    pub sidecar_hash: Hash32,
+}
+
+/// The global header version this tree builds and accepts.
+pub const GLOBAL_HEADER_VERSION: u16 = 12;
+
+/// The current set roots of the two local lanes: lane A (the stake lane) and
+/// lane B (the work lane).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaneSetRoots {
+    pub lane_a: Hash32,
+    pub lane_b: Hash32,
+}
+
+/// Why a header cannot follow its predecessor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderChainError {
+    /// The header is not version [`GLOBAL_HEADER_VERSION`].
+    Version(u16),
+    /// `global_height` is not the predecessor's plus one.
+    Height { expected: u64, got: u64 },
+    /// `previous_global_hash` is not the predecessor's hash.
+    PreviousHash,
+    /// `prev_ldf_root` is not the predecessor's `ldf_root`.
+    PrevLdfRoot,
+    /// `final_height` went back.
+    FinalHeightRegressed { previous: u64, got: u64 },
+    /// `final_height` is above the checkpoint that built the header.
+    FinalHeightAhead { checkpoint: u64, got: u64 },
+    /// The finality policy changed without a governance decision.
+    PolicyChanged { previous: u32, got: u32 },
+}
+
+/// The finality policy this tree applies: LDF over the two local lanes, each
+/// lane at two thirds of its weight (see `crate::ldf`). A header whose policy
+/// differs from its predecessor's is refused ([`HeaderChainError::PolicyChanged`]).
+pub const FINALITY_POLICY_ID: u32 = 1;
+
+/// Domain tag of the LDF window root carried in the header.
+pub const LDF_WINDOW_DOMAIN: &[u8] = b"BDLM_LDF_WINDOW_V1";
+
+/// Domain tag of the echo attestation root carried in the header.
+pub const ECHO_WINDOW_DOMAIN: &[u8] = b"BDLM_ECHO_WINDOW_V1";
+
+/// Domain tag of a lane set root.
+pub const LANE_SET_DOMAIN: &[u8] = b"BDLM_LANE_SET_V1";
+
+/// Domain tag of the sidecar commitment.
+pub const SIDECAR_DOMAIN: &[u8] = b"BDLM_SIDECAR_V1";
+
+/// The V12 roots of one header, read from the state that builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V12Roots {
+    pub bud_root: Hash32,
+    pub module_tree_root: Hash32,
+    pub ldf_root: Hash32,
+    pub prev_ldf_root: Hash32,
+    pub final_height: u64,
+    pub finality_policy_id: u32,
+    pub lane_set_roots: LaneSetRoots,
+    pub deep_lock_digest: Hash32,
+    pub echo_root: Hash32,
+    pub sidecar_hash: Hash32,
+}
+
+impl V12Roots {
+    /// Read the V12 roots from `state`, chained onto `previous`.
+    #[must_use]
+    pub fn from_state(
+        state: &crate::core::account::AccountState,
+        previous: Option<&GlobalBlockHeader>,
+    ) -> Self {
+        let view = state.ldf_header_view();
+        Self {
+            bud_root: state.bud.state_root(),
+            module_tree_root: state.module_tree_root(),
+            ldf_root: view.ldf_root,
+            prev_ldf_root: previous.map_or_else(
+                || crate::core::module_tree::empty_root(LDF_WINDOW_DOMAIN),
+                |p| p.ldf_root,
+            ),
+            // Monotone by construction: never below the predecessor's.
+            final_height: previous
+                .map_or(view.final_height, |p| p.final_height.max(view.final_height)),
+            finality_policy_id: FINALITY_POLICY_ID,
+            lane_set_roots: view.lane_set_roots,
+            deep_lock_digest: view.deep_lock_digest,
+            echo_root: view.echo_root,
+            sidecar_hash: view.sidecar_hash,
+        }
+    }
+}
+
+/// What the LDF state contributes to a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LdfHeaderView {
+    pub ldf_root: Hash32,
+    pub final_height: u64,
+    pub lane_set_roots: LaneSetRoots,
+    pub deep_lock_digest: Hash32,
+    pub echo_root: Hash32,
+    pub sidecar_hash: Hash32,
 }
 
 /// How many checkpoint headers the account state keeps. Older headers stay
@@ -180,11 +278,18 @@ impl GlobalHeaderWindow {
     }
 
     /// Append a header, dropping the oldest past the window.
-    pub fn push(&mut self, header: GlobalBlockHeader) {
+    ///
+    /// # Errors
+    ///
+    /// [`HeaderChainError`] when the header cannot follow the latest one; the
+    /// window is unchanged.
+    pub fn push(&mut self, header: GlobalBlockHeader) -> Result<(), HeaderChainError> {
+        header.check_successor(self.latest())?;
         self.headers.insert(header.global_height, header);
         while self.headers.len() > GLOBAL_HEADER_WINDOW {
             self.headers.pop_first();
         }
+        Ok(())
     }
 
     #[must_use]
@@ -210,6 +315,52 @@ impl GlobalHeaderWindow {
 }
 
 impl GlobalBlockHeader {
+    /// Check that `self` may follow `previous` (`None` for the first header).
+    ///
+    /// # Errors
+    ///
+    /// The first rule the header breaks.
+    pub fn check_successor(&self, previous: Option<&Self>) -> Result<(), HeaderChainError> {
+        if self.version != GLOBAL_HEADER_VERSION {
+            return Err(HeaderChainError::Version(self.version));
+        }
+        if self.final_height > self.checkpoint_height {
+            return Err(HeaderChainError::FinalHeightAhead {
+                checkpoint: self.checkpoint_height,
+                got: self.final_height,
+            });
+        }
+        let Some(prev) = previous else {
+            return Ok(());
+        };
+        let expected = prev.global_height.saturating_add(1);
+        if self.global_height != expected {
+            return Err(HeaderChainError::Height {
+                expected,
+                got: self.global_height,
+            });
+        }
+        if self.previous_global_hash != prev.calculate_hash_bytes() {
+            return Err(HeaderChainError::PreviousHash);
+        }
+        if self.prev_ldf_root != prev.ldf_root {
+            return Err(HeaderChainError::PrevLdfRoot);
+        }
+        if self.final_height < prev.final_height {
+            return Err(HeaderChainError::FinalHeightRegressed {
+                previous: prev.final_height,
+                got: self.final_height,
+            });
+        }
+        if self.finality_policy_id != prev.finality_policy_id {
+            return Err(HeaderChainError::PolicyChanged {
+                previous: prev.finality_policy_id,
+                got: self.finality_policy_id,
+            });
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn calculate_hash_bytes(&self) -> Hash32 {
         let proposer = self
@@ -217,19 +368,8 @@ impl GlobalBlockHeader {
             .map(|address| address.as_bytes().to_vec())
             .unwrap_or_default();
 
-        // Both optional roots are presence-tagged. `None` and `Some(zeros)`
-        // used to fold into the same 32 zero bytes, so two distinct headers
-        // hashed identically; the tag byte keeps them apart and the domain
-        // tag moved to V4 so no V3 hash can be replayed as a V4 one.
-        //
-        // Hash-format activation policy: see
-        // `BlockHeader::calculate_hash_bytes` (src/core/block.rs) - V4 is
-        // the only hash domain from the hub genesis onward; there is no
-        // pre-launch global-chain state to migrate. `version` below is the
-        // settlement protocol version, NOT a hash-format discriminator; a
-        // post-launch hash change must introduce its own persisted format
-        // version and activation height rather than overloading it.
-        let storage_root_bytes = presence_tagged(self.storage_root);
+        // Optional roots are presence-tagged, so `None` and `Some(zeros)`
+        // never hash alike. The V12 fields are fixed-width and appended.
         let ai_root_bytes = presence_tagged(self.ai_root);
         let identity_root_bytes = presence_tagged(self.identity_root);
         let external_intake_root_bytes = presence_tagged(self.external_intake_root);
@@ -241,7 +381,7 @@ impl GlobalBlockHeader {
         let finality_certificate_root_bytes = presence_tagged(self.finality_certificate_root);
 
         hash_fields_bytes(&[
-            b"BDLM_GLOBAL_BLOCK_V11",
+            b"BDLM_GLOBAL_BLOCK_V12",
             &self.version.to_le_bytes(),
             &self.global_height.to_le_bytes(),
             &self.previous_global_hash,
@@ -254,7 +394,6 @@ impl GlobalBlockHeader {
             &self.replay_nonce_root,
             &proposer,
             &self.settlement_finality_root,
-            &storage_root_bytes,
             &ai_root_bytes,
             &identity_root_bytes,
             &self.checkpoint_height.to_le_bytes(),
@@ -266,6 +405,17 @@ impl GlobalBlockHeader {
             &self.proven_height.to_le_bytes(),
             &ulp_domains_root_bytes,
             &finality_certificate_root_bytes,
+            &self.bud_root,
+            &self.module_tree_root,
+            &self.ldf_root,
+            &self.prev_ldf_root,
+            &self.final_height.to_le_bytes(),
+            &self.finality_policy_id.to_le_bytes(),
+            &self.lane_set_roots.lane_a,
+            &self.lane_set_roots.lane_b,
+            &self.deep_lock_digest,
+            &self.echo_root,
+            &self.sidecar_hash,
         ])
     }
 
@@ -293,7 +443,7 @@ mod tests {
 
     fn sample_header() -> GlobalBlockHeader {
         GlobalBlockHeader {
-            version: 1,
+            version: GLOBAL_HEADER_VERSION,
             global_height: 0,
             previous_global_hash: [0u8; 32],
             chain_id: 1,
@@ -305,10 +455,9 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
-            checkpoint_height: 0,
+            checkpoint_height: 10,
             external_intake_root: None,
             app_binding_root: None,
             delegation_root: None,
@@ -317,251 +466,176 @@ mod tests {
             proven_height: 0,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [7u8; 32],
+            module_tree_root: [8u8; 32],
+            ldf_root: [9u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: 1,
+            lane_set_roots: LaneSetRoots {
+                lane_a: [10u8; 32],
+                lane_b: [11u8; 32],
+            },
+            deep_lock_digest: [0u8; 32],
+            echo_root: [12u8; 32],
+            sidecar_hash: [13u8; 32],
         }
     }
 
-    #[test]
-    fn storage_root_none_and_some_produce_different_hashes() {
-        let mut h_none = sample_header();
-        let mut h_some = sample_header();
-        h_some.storage_root = Some([42u8; 32]);
-
-        // Two headers identical except storage_root MUST hash differently.
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "storage_root=None and storage_root=Some(...) must produce different global hashes"
-        );
-
-        // Changing storage_root value also changes hash.
-        h_none.storage_root = Some([99u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "different storage_root values must produce different hashes"
-        );
+    fn successor(prev: &GlobalBlockHeader) -> GlobalBlockHeader {
+        let mut next = prev.clone();
+        next.global_height = prev.global_height + 1;
+        next.previous_global_hash = prev.calculate_hash_bytes();
+        next.prev_ldf_root = prev.ldf_root;
+        next.checkpoint_height = prev.checkpoint_height + 10;
+        next.ldf_root = [0x21; 32];
+        next
     }
 
     #[test]
-    fn storage_root_default_deserializes_as_none() {
-        // Simulate an old V1 header (bincode-serialized) that has no storage_root field.
-        // Use a real header, serialize it, then strip the storage_root and deserialize.
-        let h = sample_header();
-        let mut json_val: serde_json::Value = serde_json::to_value(&h).expect("serialize");
-        // Remove the storage_root field to simulate old format
-        if let Some(obj) = json_val.as_object_mut() {
-            obj.remove("storage_root");
+    fn every_v12_field_moves_the_hash() {
+        let base = sample_header();
+        let h = base.calculate_hash_bytes();
+        let mutations: Vec<fn(&mut GlobalBlockHeader)> = vec![
+            |x| x.bud_root = [0xA0; 32],
+            |x| x.module_tree_root = [0xA1; 32],
+            |x| x.ldf_root = [0xA2; 32],
+            |x| x.prev_ldf_root = [0xA3; 32],
+            |x| x.final_height = 5,
+            |x| x.finality_policy_id = 2,
+            |x| x.lane_set_roots.lane_a = [0xA4; 32],
+            |x| x.lane_set_roots.lane_b = [0xA5; 32],
+            |x| x.deep_lock_digest = [0xA6; 32],
+            |x| x.echo_root = [0xA7; 32],
+            |x| x.sidecar_hash = [0xA8; 32],
+        ];
+        for m in mutations {
+            let mut x = base.clone();
+            m(&mut x);
+            assert_ne!(x.calculate_hash_bytes(), h);
         }
-        let decoded: GlobalBlockHeader = serde_json::from_value(json_val)
-            .expect("old header without storage_root should deserialize");
-        assert_eq!(decoded.storage_root, None);
-    }
-
-    #[test]
-    fn storage_root_round_trip_serde() {
-        let mut h = sample_header();
-        h.storage_root = Some([77u8; 32]);
-
-        let json = serde_json::to_string(&h).expect("serialize");
-        let decoded: GlobalBlockHeader = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded.storage_root, Some([77u8; 32]));
-        assert_eq!(decoded.calculate_hash_bytes(), h.calculate_hash_bytes());
-    }
-
-    // AI settlement root tests
-
-    #[test]
-    fn ai_root_none_and_some_produce_different_hashes() {
-        let mut h_none = sample_header();
-        let mut h_some = sample_header();
-        h_some.ai_root = Some([42u8; 32]);
-
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "ai_root=None and ai_root=Some(...) must produce different global hashes"
-        );
-
-        h_none.ai_root = Some([99u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "different ai_root values must produce different hashes"
-        );
-    }
-
-    #[test]
-    fn ai_root_default_deserializes_as_none() {
-        let h = sample_header();
-        let mut json_val: serde_json::Value = serde_json::to_value(&h).expect("serialize");
-        if let Some(obj) = json_val.as_object_mut() {
-            obj.remove("ai_root");
-        }
-        let decoded: GlobalBlockHeader = serde_json::from_value(json_val)
-            .expect("old header without ai_root should deserialize");
-        assert_eq!(decoded.ai_root, None);
-    }
-
-    #[test]
-    fn ai_root_round_trip_serde() {
-        let mut h = sample_header();
-        h.ai_root = Some([88u8; 32]);
-
-        let json = serde_json::to_string(&h).expect("serialize");
-        let decoded: GlobalBlockHeader = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded.ai_root, Some([88u8; 32]));
-        assert_eq!(decoded.calculate_hash_bytes(), h.calculate_hash_bytes());
-    }
-
-    #[test]
-    fn identity_root_none_and_some_produce_different_hashes() {
-        let mut h_none = sample_header();
-        let mut h_some = sample_header();
-        h_some.identity_root = Some([42u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "identity_root=None and Some(...) must produce different global hashes"
-        );
-        h_none.identity_root = Some([99u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "different identity_root values must produce different hashes"
-        );
-    }
-
-    #[test]
-    fn identity_root_default_deserializes_as_none() {
-        let h = sample_header();
-        let mut json_val: serde_json::Value = serde_json::to_value(&h).expect("serialize");
-        if let Some(obj) = json_val.as_object_mut() {
-            obj.remove("identity_root");
-        }
-        let decoded: GlobalBlockHeader = serde_json::from_value(json_val)
-            .expect("a header predating the field must load it as None");
-        assert_eq!(decoded.identity_root, None);
-    }
-
-    #[test]
-    fn identity_root_round_trip_serde() {
-        let mut h = sample_header();
-        h.identity_root = Some([123u8; 32]);
-        let json = serde_json::to_string(&h).expect("serialize");
-        let decoded: GlobalBlockHeader = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded.identity_root, Some([123u8; 32]));
-        assert_eq!(decoded.calculate_hash_bytes(), h.calculate_hash_bytes());
     }
 
     #[test]
     fn absent_and_zero_roots_do_not_collide() {
-        // `None` and `Some([0; 32])` are different headers and must not
-        // share a hash, for either optional root.
         let none = sample_header();
-        let mut zero_storage = sample_header();
-        zero_storage.storage_root = Some([0u8; 32]);
-        let mut zero_ai = sample_header();
-        zero_ai.ai_root = Some([0u8; 32]);
-        let mut zero_identity = sample_header();
-        zero_identity.identity_root = Some([0u8; 32]);
-        assert_ne!(
-            none.calculate_hash_bytes(),
-            zero_storage.calculate_hash_bytes()
+        let mut zero = sample_header();
+        zero.ai_root = Some([0u8; 32]);
+        assert_ne!(none.calculate_hash_bytes(), zero.calculate_hash_bytes());
+    }
+
+    #[test]
+    fn the_header_has_no_storage_root_and_no_v11_decoder() {
+        let json = serde_json::to_value(sample_header()).unwrap();
+        assert!(json.get("storage_root").is_none());
+        assert!(json.get("bud_root").is_some());
+        // A V11-shaped header (no V12 fields) does not decode: no defaults.
+        let mut v11 = json.as_object().unwrap().clone();
+        for k in [
+            "bud_root",
+            "module_tree_root",
+            "ldf_root",
+            "prev_ldf_root",
+            "final_height",
+            "finality_policy_id",
+            "lane_set_roots",
+            "deep_lock_digest",
+            "echo_root",
+            "sidecar_hash",
+        ] {
+            v11.remove(k);
+        }
+        v11.insert("storage_root".into(), serde_json::Value::Null);
+        assert!(
+            serde_json::from_value::<GlobalBlockHeader>(serde_json::Value::Object(v11)).is_err()
         );
-        assert_ne!(none.calculate_hash_bytes(), zero_ai.calculate_hash_bytes());
-        assert_ne!(
-            zero_storage.calculate_hash_bytes(),
-            zero_ai.calculate_hash_bytes()
+        let round: GlobalBlockHeader = serde_json::from_value(json).unwrap();
+        assert_eq!(round, sample_header());
+    }
+
+    #[test]
+    fn a_successor_chains_heights_hashes_and_ldf_roots() {
+        let first = sample_header();
+        assert_eq!(first.check_successor(None), Ok(()));
+        let next = successor(&first);
+        assert_eq!(next.check_successor(Some(&first)), Ok(()));
+
+        let mut bad = next.clone();
+        bad.prev_ldf_root = [0xFF; 32];
+        assert_eq!(
+            bad.check_successor(Some(&first)),
+            Err(HeaderChainError::PrevLdfRoot)
         );
-        // The new root plays by the same rule, and every pair stays apart.
-        assert_ne!(
-            none.calculate_hash_bytes(),
-            zero_identity.calculate_hash_bytes()
+
+        let mut bad = next.clone();
+        bad.previous_global_hash = [0xFF; 32];
+        assert_eq!(
+            bad.check_successor(Some(&first)),
+            Err(HeaderChainError::PreviousHash)
         );
-        assert_ne!(
-            zero_ai.calculate_hash_bytes(),
-            zero_identity.calculate_hash_bytes()
-        );
-        assert_ne!(
-            zero_storage.calculate_hash_bytes(),
-            zero_identity.calculate_hash_bytes()
-        );
-        let mut zero_ulp = sample_header();
-        zero_ulp.ulp_domains_root = Some([0u8; 32]);
-        assert_ne!(none.calculate_hash_bytes(), zero_ulp.calculate_hash_bytes());
-        assert_ne!(
-            zero_identity.calculate_hash_bytes(),
-            zero_ulp.calculate_hash_bytes()
+
+        let mut bad = next.clone();
+        bad.global_height = 7;
+        assert!(matches!(
+            bad.check_successor(Some(&first)),
+            Err(HeaderChainError::Height { .. })
+        ));
+
+        let mut bad = next.clone();
+        bad.version = 11;
+        assert_eq!(
+            bad.check_successor(Some(&first)),
+            Err(HeaderChainError::Version(11))
         );
     }
 
     #[test]
-    fn ulp_domains_root_none_some_and_serde_round_trip() {
-        let mut h_none = sample_header();
-        let mut h_some = sample_header();
-        h_some.ulp_domains_root = Some([0x5Au8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "ulp_domains_root=None and Some(...) must produce distinct header hashes"
-        );
-        h_none.ulp_domains_root = Some([0xA5u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes(),
-            "distinct ulp_domains_root values must produce distinct header hashes"
-        );
-
-        let mut legacy_val: serde_json::Value =
-            serde_json::to_value(&h_some).expect("serialize header");
-        if let Some(obj) = legacy_val.as_object_mut() {
-            obj.remove("ulp_domains_root");
-        }
-        let decoded_legacy: GlobalBlockHeader =
-            serde_json::from_value(legacy_val).expect("legacy header without ulp_domains_root");
-        assert_eq!(decoded_legacy.ulp_domains_root, None);
-
-        let encoded = serde_json::to_string(&h_some).expect("encode json");
-        let decoded: GlobalBlockHeader = serde_json::from_str(&encoded).expect("decode json");
-        assert_eq!(decoded.ulp_domains_root, Some([0x5Au8; 32]));
+    fn final_height_never_goes_back_and_never_runs_ahead() {
+        let mut first = sample_header();
+        first.final_height = 10;
+        let mut next = successor(&first);
+        next.final_height = 9;
         assert_eq!(
-            decoded.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes()
+            next.check_successor(Some(&first)),
+            Err(HeaderChainError::FinalHeightRegressed {
+                previous: 10,
+                got: 9
+            })
+        );
+        next.final_height = next.checkpoint_height + 1;
+        assert!(matches!(
+            next.check_successor(Some(&first)),
+            Err(HeaderChainError::FinalHeightAhead { .. })
+        ));
+        next.final_height = 10;
+        assert_eq!(next.check_successor(Some(&first)), Ok(()));
+    }
+
+    #[test]
+    fn the_policy_cannot_change_silently() {
+        let first = sample_header();
+        let mut next = successor(&first);
+        next.finality_policy_id = 2;
+        assert_eq!(
+            next.check_successor(Some(&first)),
+            Err(HeaderChainError::PolicyChanged {
+                previous: 1,
+                got: 2
+            })
         );
     }
 
     #[test]
-    fn finality_certificate_root_none_some_zero_and_serde_round_trip() {
-        let mut h_none = sample_header();
-        let mut h_zero = sample_header();
-        h_zero.finality_certificate_root = Some([0u8; 32]);
-        assert_ne!(
-            h_none.calculate_hash_bytes(),
-            h_zero.calculate_hash_bytes(),
-            "finality_certificate_root=None and Some([0;32]) must remain distinct"
-        );
-
-        let mut h_some = sample_header();
-        h_some.finality_certificate_root = Some([0x7Cu8; 32]);
-        assert_ne!(h_zero.calculate_hash_bytes(), h_some.calculate_hash_bytes());
-        h_none.finality_certificate_root = Some([0xC7u8; 32]);
-        assert_ne!(h_none.calculate_hash_bytes(), h_some.calculate_hash_bytes());
-
-        let mut legacy_val: serde_json::Value =
-            serde_json::to_value(&h_some).expect("serialize header");
-        if let Some(obj) = legacy_val.as_object_mut() {
-            obj.remove("finality_certificate_root");
-        }
-        let decoded_legacy: GlobalBlockHeader = serde_json::from_value(legacy_val)
-            .expect("legacy header without finality_certificate_root");
-        assert_eq!(decoded_legacy.finality_certificate_root, None);
-
-        let encoded = serde_json::to_string(&h_some).expect("encode json");
-        let decoded: GlobalBlockHeader = serde_json::from_str(&encoded).expect("decode json");
-        assert_eq!(decoded.finality_certificate_root, Some([0x7Cu8; 32]));
-        assert_eq!(
-            decoded.calculate_hash_bytes(),
-            h_some.calculate_hash_bytes()
-        );
+    fn the_window_refuses_a_header_that_does_not_follow() {
+        let mut window = GlobalHeaderWindow::default();
+        let first = sample_header();
+        window.push(first.clone()).unwrap();
+        let mut bad = successor(&first);
+        bad.final_height = 0;
+        bad.prev_ldf_root = [0xEE; 32];
+        assert!(window.push(bad).is_err());
+        assert_eq!(window.latest(), Some(&first));
+        window.push(successor(&first)).unwrap();
+        assert_eq!(window.latest().map(|h| h.global_height), Some(1));
     }
 }
