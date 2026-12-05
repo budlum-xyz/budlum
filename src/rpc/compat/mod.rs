@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 pub const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 /// JSON-RPC 2.0 standard error code: Invalid params.
 pub const JSONRPC_INVALID_PARAMS: i32 = -32602;
+/// JSON-RPC 2.0 standard error code: Internal error (a state read failed).
+pub const JSONRPC_INTERNAL_ERROR: i32 = -32603;
 /// JSON-RPC error code: Operator listener required.
 pub const JSONRPC_OPERATOR_REQUIRED: i32 = -32001;
 /// JSON-RPC error code: Resource / filter / rate quota exceeded (EIP-1474 `-32005`).

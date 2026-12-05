@@ -115,7 +115,8 @@ mod tests {
         let vk = ed25519_dalek::VerifyingKey::from(&signing_key);
         let mut pk = [0u8; 32];
         pk.copy_from_slice(vk.as_bytes());
-        snap.sign_manifest(&signing_key, pk);
+        snap.sign_manifest(&signing_key, pk)
+            .expect("the fixture snapshot signs");
         // Verify_authentic uses calculate_digest for sig; snapshot_hash from from_state.
         assert!(snap.verify_authentic(Some(&[pk])).is_ok());
         assert_eq!(

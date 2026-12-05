@@ -430,3 +430,65 @@ fn solana_unimplemented_methods_never_return_invented_success() {
         -32602
     );
 }
+
+/// A question about execution this surface cannot run is refused, never
+/// answered with a fixed value that a client would take as a result.
+#[test]
+fn eth_execution_questions_are_refused_not_answered() {
+    let mut gw = EthereumCompatGateway::new(EthereumCompatConfig::default());
+    let state = AccountState::new();
+    let call = serde_json::json!([{"to": "0x0000000000000000000000000000000000000001", "data": "0x"}, "latest"]);
+    for (method, native) in [
+        ("eth_call", "bud_txPrecheck"),
+        ("eth_estimateGas", "bud_estimateGas"),
+        ("eth_createAccessList", "bud_txPrecheck"),
+    ] {
+        let resp = gw.handle_request(
+            CompatListener::Public,
+            "127.0.0.1",
+            100,
+            &rpc_req(method, call.clone()),
+            &state,
+        );
+        assert!(resp.result.is_none(), "{method} returned a fixed answer");
+        let err = resp.error.expect("refused");
+        assert_eq!(
+            err.code,
+            crate::rpc::compat::ethereum::EE_UNAVAILABLE,
+            "{method}"
+        );
+        assert!(err.message.contains(method), "{method}: {}", err.message);
+        assert!(err.message.contains(native), "{method}: {}", err.message);
+    }
+}
+
+/// An absent slot and absent code are zero and empty; that is the only
+/// default these reads may produce.
+#[test]
+fn eth_state_reads_of_absent_entries_are_zero_and_empty() {
+    let mut gw = EthereumCompatGateway::new(EthereumCompatConfig::default());
+    let state = AccountState::new();
+    let addr = "0x00000000000000000000000000000000000000aa";
+    let code = gw.handle_request(
+        CompatListener::Public,
+        "127.0.0.1",
+        100,
+        &rpc_req("eth_getCode", serde_json::json!([addr, "latest"])),
+        &state,
+    );
+    assert_eq!(code.result.expect("code").as_str(), Some("0x"));
+    let slot = gw.handle_request(
+        CompatListener::Public,
+        "127.0.0.1",
+        100,
+        &rpc_req(
+            "eth_getStorageAt",
+            serde_json::json!([addr, format!("0x{}", "00".repeat(32)), "latest"]),
+        ),
+        &state,
+    );
+    assert_eq!(
+        slot.result.expect("slot").as_str().map(str::len),
+        Some(2 + 64)
+    );
+}

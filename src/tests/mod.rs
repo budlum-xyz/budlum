@@ -1,6 +1,4 @@
 #[cfg(test)]
-pub mod leader_round_timing;
-#[cfg(test)]
 pub mod bench_performance;
 #[cfg(test)]
 pub mod block_door_harness;
@@ -12,6 +10,8 @@ pub mod bridge_lifecycle;
 pub mod conformance_locks;
 #[cfg(test)]
 pub mod global_header_sequence;
+#[cfg(test)]
+pub mod leader_round_timing;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
 // production/validation and atomic cross-shard transfers.
@@ -84,21 +84,19 @@ pub mod hard_prune;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
-pub mod registry_governance_peer_locks;
-#[cfg(test)]
-pub mod key_policy_and_domain_tag_locks;
-#[cfg(test)]
-pub mod snapshot_and_protocol_locks;
-#[cfg(test)]
 pub mod hardening_locks;
 #[cfg(test)]
 pub mod hash_input_serialize_locks;
+#[cfg(test)]
+pub mod identity_adversarial_probes;
 #[cfg(test)]
 pub mod identity_tx_door;
 #[cfg(test)]
 pub mod intake_root_honesty;
 #[cfg(test)]
 pub mod integration;
+#[cfg(test)]
+pub mod key_policy_and_domain_tag_locks;
 #[cfg(test)]
 pub mod liveness_consensus;
 #[cfg(test)]
@@ -124,8 +122,6 @@ pub mod poisoned_lock_locks;
 #[cfg(test)]
 pub mod pollen_ai_data_rights;
 #[cfg(test)]
-pub mod identity_adversarial_probes;
-#[cfg(test)]
 pub mod pow_light_client;
 pub mod privacy_ai_execution;
 pub mod private_transfer_fee_market;
@@ -139,6 +135,8 @@ pub mod prover;
 pub mod qcblob_quorum;
 #[cfg(test)]
 pub mod real_chain_fixtures;
+#[cfg(test)]
+pub mod registry_governance_peer_locks;
 #[cfg(test)]
 pub mod regression_lock;
 #[cfg(test)]
@@ -159,6 +157,8 @@ pub mod settlement_prod;
 #[cfg(test)]
 pub mod sharding_e2e;
 pub mod slashing_matrix;
+#[cfg(test)]
+pub mod snapshot_and_protocol_locks;
 #[cfg(test)]
 pub mod snapshot_chaos;
 #[cfg(test)]

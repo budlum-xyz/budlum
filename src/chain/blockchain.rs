@@ -7102,9 +7102,10 @@ impl Blockchain {
                     finalized_hash: self.finalized_hash.clone(),
                     finality_certificates: certs,
                 };
-                let v2_snapshot =
-                    crate::chain::snapshot::StateSnapshotV2::from_state(&self.state, params);
-                if let Err(e) = pruning_manager.save_snapshot_v2(&v2_snapshot) {
+                let saved =
+                    crate::chain::snapshot::StateSnapshotV2::try_from_state(&self.state, params)
+                        .and_then(|v2_snapshot| pruning_manager.save_snapshot_v2(&v2_snapshot));
+                if let Err(e) = saved {
                     warn!("Failed to save V2 snapshot at height {height}: {e}");
                 } else {
                     info!(
@@ -7931,10 +7932,10 @@ impl Blockchain {
             finalized_hash: finalized_hash.clone(),
             finality_certificates: certs,
         };
-        let v2 = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
+        let v2 = crate::chain::snapshot::StateSnapshotV2::try_from_state(&state, params)?;
 
         // Encode V2 to JSON bytes; receivers try V2 first, V1 as fallback
-        let v2_bytes = v2.to_bytes();
+        let v2_bytes = v2.try_to_bytes()?;
 
         // Wrap as V1-compatible bytes (serde ignores unknown fields on V1 parse)
         let mut snapshot = crate::chain::snapshot::StateSnapshot::from_state(
@@ -12842,7 +12843,9 @@ mod tests {
         let mut snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let signer = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, signer);
+        snapshot
+            .sign_manifest(&signing_key, signer)
+            .expect("the fixture snapshot signs");
         let trusted_other = [[8u8; 32]];
 
         let err = Blockchain::require_signed_startup_snapshot(chain_id, &snapshot, &trusted_other)

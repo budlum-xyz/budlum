@@ -668,7 +668,11 @@ fn a_template_may_contain_non_ascii_text() {
 #[test]
 fn multibyte_values_survive_and_the_grammar_refusals_still_bite() {
     // Values as well as templates: a multi-byte value must land intact.
-    let filled = fill_template("ad: {{ad}}", &[disclosure("ad", "\u{E9}\u{F1}\u{65E5}\u{672C}\u{1F389}")]).unwrap();
+    let filled = fill_template(
+        "ad: {{ad}}",
+        &[disclosure("ad", "\u{E9}\u{F1}\u{65E5}\u{672C}\u{1F389}")],
+    )
+    .unwrap();
     assert_eq!(filled, "ad: \u{E9}\u{F1}\u{65E5}\u{672C}\u{1F389}");
 
     // The rewrite tightened the walk; it must not have loosened the grammar.

@@ -17,8 +17,9 @@ use crate::execution::coordinator::foreign::ForeignTx;
 use crate::execution::coordinator::state::{NS_EVM_ACCOUNT, NS_EVM_CODE, NS_EVM_STORAGE};
 use crate::rpc::compat::{
     CompatEffect, CompatListener, CompatMethodClass, EthereumCompatConfig, JsonRpcRequest,
-    JsonRpcResponse, PeerQuotaTracker, JSONRPC_INVALID_PARAMS, JSONRPC_LIMIT_EXCEEDED,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_OPERATOR_REQUIRED, JSONRPC_TX_REJECTED,
+    JsonRpcResponse, PeerQuotaTracker, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
+    JSONRPC_LIMIT_EXCEEDED, JSONRPC_METHOD_NOT_FOUND, JSONRPC_OPERATOR_REQUIRED,
+    JSONRPC_TX_REJECTED,
 };
 use std::collections::BTreeMap;
 
@@ -413,24 +414,13 @@ impl EthereumCompatGateway {
                 let Some(addr20) = parse_param_addr20(&req.params, 0) else {
                     return JsonRpcResponse::err(id, JSONRPC_INVALID_PARAMS, "bad 20-byte address");
                 };
-                let by_hash = state
-                    .execution_state
-                    .read(NS_EVM_ACCOUNT, &addr20)
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_slice::<EvmAccountRecord>(&raw).ok())
-                    .and_then(|rec| rec.code_hash)
-                    .and_then(|ch| hex::decode(ch).ok())
-                    .and_then(|key| state.execution_state.read(NS_EVM_CODE, &key).ok().flatten());
-                let code = by_hash.unwrap_or_else(|| {
-                    state
-                        .execution_state
-                        .read(NS_EVM_CODE, &addr20)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                });
-                JsonRpcResponse::ok(id, serde_json::json!(format!("0x{}", hex::encode(code))))
+                match read_evm_code(state, &addr20) {
+                    Ok(code) => JsonRpcResponse::ok(
+                        id,
+                        serde_json::json!(format!("0x{}", hex::encode(code))),
+                    ),
+                    Err(msg) => JsonRpcResponse::err(id, JSONRPC_INTERNAL_ERROR, msg),
+                }
             }
             "eth_getStorageAt" => {
                 let (Some(addr20), Some(slot32)) = (
@@ -446,19 +436,37 @@ impl EthereumCompatGateway {
                 if let Some(s) = key.get_mut(20..52) {
                     s.copy_from_slice(&slot32);
                 }
-                let val = state
-                    .execution_state
-                    .read(NS_EVM_STORAGE, &key)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| vec![0u8; 32]);
-                JsonRpcResponse::ok(id, serde_json::json!(format!("0x{}", hex::encode(val))))
+                // An absent slot is zero by definition; a failed read is not.
+                match state.execution_state.read(NS_EVM_STORAGE, &key) {
+                    Ok(val) => {
+                        let val = val.unwrap_or_else(|| vec![0u8; 32]);
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::json!(format!("0x{}", hex::encode(val))),
+                        )
+                    }
+                    Err(e) => JsonRpcResponse::err(
+                        id,
+                        JSONRPC_INTERNAL_ERROR,
+                        format!("eth_getStorageAt: state read failed: {e}"),
+                    ),
+                }
             }
-            "eth_call" => JsonRpcResponse::ok(id, serde_json::json!("0x")),
-            "eth_estimateGas" => JsonRpcResponse::ok(id, serde_json::json!("0x5208")),
-            "eth_createAccessList" => JsonRpcResponse::ok(
+            // These answer a question about execution this surface cannot run.
+            // A fixed answer would look like a result to the client, so each
+            // is refused and names the native method that does answer it.
+            "eth_call" | "eth_createAccessList" => JsonRpcResponse::err(
                 id,
-                serde_json::json!({ "accessList": [], "gasUsed": "0x5208" }),
+                EE_UNAVAILABLE,
+                format!(
+                    "{}: EVM execution environment is not available on this RPC surface; use bud_txPrecheck",
+                    req.method
+                ),
+            ),
+            "eth_estimateGas" => JsonRpcResponse::err(
+                id,
+                EE_UNAVAILABLE,
+                "eth_estimateGas: EVM execution environment is not available on this RPC surface; use bud_estimateGas",
             ),
             "eth_sendRawTransaction" => {
                 let Some(raw_hex) = req.params.get(0).and_then(serde_json::Value::as_str) else {
@@ -721,6 +729,35 @@ fn parse_filter_range(params: &serde_json::Value, head: u64) -> (u64, u64) {
     let from_b = parse_hex_u64(obj.get("fromBlock"), head);
     let to_b = parse_hex_u64(obj.get("toBlock"), head);
     (from_b, to_b)
+}
+
+/// The deployed code of `addr20`: through the account's code hash when the
+/// account carries one, otherwise the code stored under the address. An
+/// absent account or code is empty code; a failed read or an undecodable
+/// account record is an error, never empty code.
+fn read_evm_code(state: &AccountState, addr20: &[u8; 20]) -> Result<Vec<u8>, String> {
+    let exec = &state.execution_state;
+    let account = exec
+        .read(NS_EVM_ACCOUNT, addr20)
+        .map_err(|e| format!("eth_getCode: account read failed: {e}"))?;
+    if let Some(raw) = account {
+        let rec = serde_json::from_slice::<EvmAccountRecord>(&raw)
+            .map_err(|e| format!("eth_getCode: account record is malformed: {e}"))?;
+        if let Some(code_hash) = rec.code_hash {
+            let key = hex::decode(&code_hash)
+                .map_err(|e| format!("eth_getCode: code hash is not hex: {e}"))?;
+            if let Some(code) = exec
+                .read(NS_EVM_CODE, &key)
+                .map_err(|e| format!("eth_getCode: code read failed: {e}"))?
+            {
+                return Ok(code);
+            }
+        }
+    }
+    Ok(exec
+        .read(NS_EVM_CODE, addr20)
+        .map_err(|e| format!("eth_getCode: code read failed: {e}"))?
+        .unwrap_or_default())
 }
 
 /// Refusal code when the EVM execution environment is unavailable on a read-only surface.
