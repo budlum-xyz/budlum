@@ -6,7 +6,7 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
-use crate::storage::content_id::ContentId;
+use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1132,7 +1132,7 @@ impl MarketplaceRegistry {
             hasher.update(b"offer");
             hasher.update(id.to_le_bytes());
             hasher.update(offer.seller.0);
-            hasher.update(offer.cid.0);
+            hasher.update(offer.cid.digest);
             hasher.update(offer.price.to_le_bytes());
             hasher.update([u8::from(offer.active)]);
             // Folded only when known: a pre-field row carries 0, adds no
@@ -1456,7 +1456,7 @@ mod tests {
     fn root_changes_when_data_asset_or_grant_changes() {
         let mut registry = MarketplaceRegistry::new();
         let root0 = registry.root();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let root1 = registry.root();
         assert_ne!(root0, root1);
@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn ai_read_ref_without_grant_is_default_deny() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let reference = AiDataInputRef {
             asset_id: asset.asset_id,
@@ -1501,7 +1501,7 @@ mod tests {
     #[test]
     fn ai_read_ref_with_valid_grant_consumes_once() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let grant_id = registry
             .create_access_grant(signed_grant(&asset, addr(2), 1))
@@ -1535,7 +1535,7 @@ mod tests {
             DataOffer {
                 id: 3,
                 seller: addr(1),
-                cid: ContentId::of(b"x"),
+                cid: ContentId::public(b"x"),
                 price: 9,
                 active: true,
                 created_at_block: 0,
@@ -1548,7 +1548,7 @@ mod tests {
         hasher.update(b"offer");
         hasher.update(3u64.to_le_bytes());
         hasher.update(addr(1).0);
-        hasher.update(ContentId::of(b"x").0);
+        hasher.update(ContentId::public(b"x").digest);
         hasher.update(9u64.to_le_bytes());
         hasher.update([1u8]);
         hasher.update(b"protected_content");
@@ -1574,7 +1574,7 @@ mod tests {
         let offer = DataOffer {
             id: 1,
             seller: addr(1),
-            cid: ContentId::of(b"x"),
+            cid: ContentId::public(b"x"),
             price: 5,
             active: true,
             created_at_block: 77,
@@ -1592,7 +1592,7 @@ mod tests {
     fn create_offer_records_the_listing_block() {
         let mut registry = MarketplaceRegistry::new();
         let id = registry
-            .create_offer(addr(2), ContentId::of(b"y"), 5, 42)
+            .create_offer(addr(2), ContentId::public(b"y"), 5, 42)
             .expect("listing");
         let offer = registry.get_offer(id).expect("live offer");
         assert_eq!(offer.created_at_block, 42);
@@ -1603,24 +1603,24 @@ mod tests {
         let mut reg = MarketplaceRegistry::new();
         let seller = addr(3);
         assert!(
-            reg.create_offer(seller, ContentId::of(b"unbuyable"), u64::MAX, 7)
+            reg.create_offer(seller, ContentId::public(b"unbuyable"), u64::MAX, 7)
                 .is_err(),
             "a u64::MAX price makes purchase arithmetic overflow and pins an unbuyable slot"
         );
         for n in 0..256u32 {
-            reg.create_offer(seller, ContentId::of(&n.to_le_bytes()), 100, 7)
+            reg.create_offer(seller, ContentId::public(&n.to_le_bytes()), 100, 7)
                 .expect("a seller within the live ceiling lists freely");
         }
         assert!(
-            reg.create_offer(seller, ContentId::of(b"one-too-many"), 100, 7)
+            reg.create_offer(seller, ContentId::public(b"one-too-many"), 100, 7)
                 .is_err(),
             "the live ceiling refuses the next listing"
         );
         reg.close_offer(0, &seller).expect("the seller closes one");
-        reg.create_offer(seller, ContentId::of(b"after-close"), 100, 8)
+        reg.create_offer(seller, ContentId::public(b"after-close"), 100, 8)
             .expect("a closed listing frees its ceiling slot");
         let other = addr(9);
-        reg.create_offer(other, ContentId::of(b"independent"), 100, 7)
+        reg.create_offer(other, ContentId::public(b"independent"), 100, 7)
             .expect("another seller is untouched by the first one's ceiling");
     }
 
@@ -1633,7 +1633,7 @@ mod tests {
                 DataOffer {
                     id: i,
                     seller: addr(1),
-                    cid: ContentId::of(b"x"),
+                    cid: ContentId::public(b"x"),
                     price: 1,
                     active: true,
                     created_at_block: 7,
@@ -1642,11 +1642,11 @@ mod tests {
         }
         registry.next_offer_id = MAX_OFFERS as u64;
         assert!(registry
-            .create_offer(addr(2), ContentId::of(b"y"), 5, 7)
+            .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .is_err());
         registry.close_offer(0, &addr(1)).unwrap();
         registry
-            .create_offer(addr(2), ContentId::of(b"y"), 5, 7)
+            .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .unwrap();
         assert_eq!(registry.offers.len(), MAX_OFFERS);
     }
@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn ai_read_ref_rejects_revoked_grant() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let mut grant = signed_grant(&asset, addr(2), 3);
         grant.status = AccessGrantStatus::Revoked;
@@ -1672,7 +1672,7 @@ mod tests {
     #[test]
     fn sale_authorization_requires_matching_asset_owner() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let mut authorization = signed_sale_authorization(&asset);
         authorization.seller = addr(9);
@@ -1694,7 +1694,7 @@ mod tests {
     #[test]
     fn sale_authorization_issues_grant_and_purchase_receipt() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let authorization_id = registry
             .create_sale_authorization(signed_sale_authorization(&asset))
@@ -1763,7 +1763,7 @@ mod tests {
     #[test]
     fn dao_duration_ceiling_binds_the_marketplace_purchase_path_too() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let authorization_id = registry
             .create_sale_authorization(signed_sale_authorization(&asset))
@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn sale_authorization_grant_limit_is_enforced() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let authorization_id = registry
             .create_sale_authorization(signed_sale_authorization_with_limit(&asset, 1))
@@ -1916,7 +1916,7 @@ mod tests {
     #[test]
     fn sale_purchase_requires_payment_commitment_and_bounded_expiry() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let authorization_id = registry
             .create_sale_authorization(signed_sale_authorization(&asset))
@@ -2018,10 +2018,10 @@ mod tests {
     #[test]
     fn binding_requires_the_asset_manifest_and_its_owner() {
         let mut registry = MarketplaceRegistry::new();
-        let manifest = ContentId::of(b"asset");
+        let manifest = ContentId::public(b"asset");
         let asset = DataAsset::new(addr(1), manifest, [1u8; 32], true);
         let asset_id = registry.register_data_asset(asset).unwrap();
-        let other = ContentId::of(b"someone else's content");
+        let other = ContentId::public(b"someone else's content");
         assert!(registry
             .bind_content_to_asset(other, asset_id, addr(1))
             .is_err());
@@ -2038,7 +2038,7 @@ mod tests {
     #[test]
     fn bound_content_needs_a_live_grant_for_the_reader() {
         let mut registry = MarketplaceRegistry::new();
-        let manifest = ContentId::of(b"asset");
+        let manifest = ContentId::public(b"asset");
         let asset = DataAsset::new(addr(1), manifest, [1u8; 32], true);
         let asset_id = registry.register_data_asset(asset.clone()).unwrap();
         registry
@@ -2047,7 +2047,7 @@ mod tests {
         let grant_id = registry
             .create_access_grant(signed_grant(&asset, addr(2), 1))
             .unwrap();
-        let free = ContentId::of(b"free content");
+        let free = ContentId::public(b"free content");
         assert!(registry
             .authorize_content_read(&free, &addr(3), None, 15)
             .is_ok());
@@ -2073,7 +2073,7 @@ mod tests {
     #[test]
     fn declared_foreign_asset_without_reference_is_denied() {
         let mut registry = MarketplaceRegistry::new();
-        let asset = DataAsset::new(addr(1), ContentId::of(b"asset"), [1u8; 32], true);
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let err = registry
             .validate_ai_declared_asset(b"opaque", &asset.asset_id, &addr(2))
@@ -2114,7 +2114,7 @@ mod tests {
         let mut reg = MarketplaceRegistry::new();
         let first = Address::from([1u8; 32]);
         let second = Address::from([2u8; 32]);
-        let cid = crate::storage::content_id::ContentId([0xAB; 32]);
+        let cid = crate::storage::bud3::ContentId::from_public_digest([0xAB; 32], 0);
 
         let id = reg
             .create_offer(first, cid, 100, 7)
@@ -2141,7 +2141,7 @@ mod tests {
     fn consecutive_offers_still_work() {
         let mut reg = MarketplaceRegistry::new();
         let seller = Address::from([3u8; 32]);
-        let cid = crate::storage::content_id::ContentId([0xCD; 32]);
+        let cid = crate::storage::bud3::ContentId::from_public_digest([0xCD; 32], 0);
 
         let a = reg.create_offer(seller, cid, 10, 7).expect("first offer");
         let b = reg.create_offer(seller, cid, 20, 7).expect("second offer");
@@ -2155,7 +2155,7 @@ mod tests {
         let buyer = addr(2);
         let stranger = addr(3);
         let bud3_cid = crate::storage::bud3::content_id::ContentId::public(b"market-dataset-v3");
-        let manifest_id = ContentId(bud3_cid.digest);
+        let manifest_id = ContentId::from_public_digest(bud3_cid.digest, 0);
         let asset = DataAsset::new(seller, manifest_id, [0x55; 32], true);
         let asset_id = reg.register_data_asset(asset.clone()).unwrap();
         reg.bind_content_to_asset(manifest_id, asset_id, seller)
@@ -2192,7 +2192,7 @@ mod tests {
     fn offer_counter_saturates_and_encryption_policy_cap_holds() {
         let mut reg = MarketplaceRegistry::new();
         let seller = addr(1);
-        let cid = ContentId([0xEE; 32]);
+        let cid = ContentId::from_public_digest([0xEE; 32], 0);
         reg.next_offer_id = u64::MAX;
         let id = reg.create_offer(seller, cid, 50, 7).unwrap();
         assert_eq!(id, u64::MAX);
@@ -2212,7 +2212,7 @@ mod tests {
     fn the_last_offer_id_is_issued_once_and_never_reused() {
         let mut reg = MarketplaceRegistry::new();
         let seller = addr(1);
-        let cid = ContentId([0x7A; 32]);
+        let cid = ContentId::from_public_digest([0x7A; 32], 0);
         reg.next_offer_id = u64::MAX;
         assert_eq!(reg.create_offer(seller, cid, 10, 1), Ok(u64::MAX));
         // The counter is saturated, so a second mint at the same id is refused
@@ -2228,7 +2228,7 @@ mod tests {
         let mut reg = MarketplaceRegistry::default();
         let owner = addr(1);
         let stranger = addr(2);
-        let cid = ContentId::of(b"owned bytes");
+        let cid = ContentId::public(b"owned bytes");
         let asset = DataAsset::new(owner, cid, [0x10; 32], false);
         let asset_id = asset.asset_id;
         reg.register_data_asset(asset).unwrap();
@@ -2248,7 +2248,7 @@ mod tests {
         assert!(reg.create_offer(stranger, cid, 100, 7).is_err());
         reg.create_offer(owner, cid, 150, 7).unwrap();
         // Unregistered content stays open to anyone, exactly as before.
-        reg.create_offer(stranger, ContentId::of(b"nobody registered this"), 5, 7)
+        reg.create_offer(stranger, ContentId::public(b"nobody registered this"), 5, 7)
             .unwrap();
     }
 
@@ -2286,20 +2286,20 @@ mod tests {
 
         // Data-offer table bounds per-seller live occupancy and refuses overflow prices.
         assert!(
-            reg.create_offer(seller, ContentId::of(b"unbuyable"), u64::MAX, 1)
+            reg.create_offer(seller, ContentId::public(b"unbuyable"), u64::MAX, 1)
                 .is_err(),
             "u64::MAX price makes purchase arithmetic overflow and permanently pins the slot"
         );
         for n in 0..256u32 {
-            reg.create_offer(seller, ContentId::of(&n.to_le_bytes()), 100, 1)
+            reg.create_offer(seller, ContentId::public(&n.to_le_bytes()), 100, 1)
                 .expect("seller within 256 live data offers");
         }
         assert!(
-            reg.create_offer(seller, ContentId::of(b"257th-offer"), 100, 1)
+            reg.create_offer(seller, ContentId::public(b"257th-offer"), 100, 1)
                 .is_err(),
             "seller exceeding 256 live data offers must be refused"
         );
-        reg.create_offer(other, ContentId::of(b"other-seller-offer"), 100, 1)
+        reg.create_offer(other, ContentId::public(b"other-seller-offer"), 100, 1)
             .expect("independent seller remains able to list");
     }
 }

@@ -22,7 +22,7 @@
 //! the old bytes stops matching. The golden test below pins the exact digest
 //! of one frame so such a bump fails the build instead of the commitments.
 
-use crate::storage::qr_matrix::{QrMatrix, QrMatrixError, MODULE_PX, QUIET_ZONE};
+use super::matrix::{QrMatrix, QrMatrixError, MODULE_PX, QUIET_ZONE};
 
 /// PNG encode errors.
 #[derive(Debug, Clone, PartialEq, Eq)]

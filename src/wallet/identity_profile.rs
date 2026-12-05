@@ -23,7 +23,8 @@ use crate::core::address::Address;
 use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::registry::params::{MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES};
 use crate::storage::bud3::content_ref::ContentRef;
-use crate::storage::{ContentId, ContentManifest};
+use crate::storage::bud3::pipeline::ObjectRecord;
+use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -99,7 +100,7 @@ impl EvidenceCard {
 pub struct PassportManifestSummary {
     pub manifest_id: String,
     pub found: bool,
-    pub shard_count: Option<u32>,
+    pub segment_count: Option<u32>,
     pub total_size: Option<u64>,
 }
 
@@ -385,7 +386,7 @@ pub fn build_passport_proof_bundle(
             hasher.update([1]);
             update_str(&mut hasher, &m.manifest_id);
             hasher.update([u8::from(m.found)]);
-            match m.shard_count {
+            match m.segment_count {
                 Some(sc) => {
                     hasher.update([1]);
                     hasher.update(sc.to_le_bytes());
@@ -460,7 +461,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn content_hex(id: &ContentId) -> String {
-    format!("0x{}", hex::encode(id.0))
+    format!("0x{}", hex::encode(id.digest))
 }
 
 fn owned_by(address: &Address, asset: &DataAsset) -> bool {
@@ -471,7 +472,7 @@ fn owned_by(address: &Address, asset: &DataAsset) -> bool {
 pub fn build_passport_profile(
     name: String,
     resolved: Option<BnsResolved>,
-    manifest: Option<ContentManifest>,
+    object: Option<ObjectRecord>,
     data_assets: &[DataAsset],
     access_grants: &[AccessGrant],
     sale_authorizations: &[SaleAuthorization],
@@ -479,7 +480,7 @@ pub fn build_passport_profile(
     build_identity_profile_verified(
         name,
         resolved,
-        manifest,
+        object,
         data_assets,
         access_grants,
         sale_authorizations,
@@ -494,7 +495,7 @@ pub fn build_passport_profile(
 pub fn build_identity_profile_verified(
     name: String,
     resolved: Option<BnsResolved>,
-    manifest: Option<ContentManifest>,
+    object: Option<ObjectRecord>,
     data_assets: &[DataAsset],
     access_grants: &[AccessGrant],
     sale_authorizations: &[SaleAuthorization],
@@ -542,9 +543,12 @@ pub fn build_identity_profile_verified(
     };
 
     let owner = resolved.owner;
-    let content_id = resolved.content.map(|c| ContentId(c.content_id.digest));
+    let content_id = resolved
+        .content
+        .map(|c| ContentId::from_public_digest(c.content_id.digest, 0));
     let storage_root = resolved.storage_root;
-    let manifest_id = content_id.or_else(|| storage_root.map(ContentId));
+    let manifest_id =
+        content_id.or_else(|| storage_root.map(|root| ContentId::from_public_digest(root, 0)));
 
     let assets_owned = data_assets
         .iter()
@@ -574,18 +578,18 @@ pub fn build_identity_profile_verified(
         .count();
 
     let manifest_summary = manifest_id.map(|id| {
-        if let Some(ref manifest) = manifest {
+        if let Some(ref record) = object {
             PassportManifestSummary {
                 manifest_id: content_hex(&id),
                 found: true,
-                shard_count: Some(manifest.shard_count),
-                total_size: Some(manifest.total_size),
+                segment_count: Some(u32::try_from(record.symbol_roots.len()).unwrap_or(u32::MAX)),
+                total_size: Some(record.object_len),
             }
         } else {
             PassportManifestSummary {
                 manifest_id: content_hex(&id),
                 found: false,
-                shard_count: None,
+                segment_count: None,
                 total_size: None,
             }
         }
@@ -623,13 +627,13 @@ pub fn build_identity_profile_verified(
     }
     // Serving bytes is not proof: the name has to be proven, and the bytes
     // have to be the manifest the profile's commitment names.
-    let manifest_root_matches = match (&manifest_summary, &manifest) {
-        (Some(summary), Some(m)) => content_hex(&m.manifest_id) == summary.manifest_id,
+    let manifest_root_matches = match (&manifest_summary, &object) {
+        (Some(summary), Some(m)) => content_hex(&m.content_id) == summary.manifest_id,
         _ => false,
     };
     evidence.push(EvidenceCard {
         subject: "manifest".into(),
-        status: match (&manifest_summary, &manifest) {
+        status: match (&manifest_summary, &object) {
             (Some(_), Some(_))
                 if bns_status == EvidenceStatus::Verified && manifest_root_matches =>
             {
@@ -640,14 +644,14 @@ pub fn build_identity_profile_verified(
         },
         source: "B.U.D. manifest registry".into(),
         root: manifest_summary.as_ref().map(|m| m.manifest_id.clone()),
-        warning: if manifest.is_some() && !manifest_root_matches {
+        warning: if object.is_some() && !manifest_root_matches {
             Some(
                 "Manifest bytes served by this node do not match the commitment this profile publishes"
                     .into(),
             )
-        } else if manifest.is_some() && bns_status != EvidenceStatus::Verified {
+        } else if object.is_some() && bns_status != EvidenceStatus::Verified {
             Some("Manifest bytes are available but the name's BNS evidence is not verified".into())
-        } else if manifest_summary.is_some() && manifest.is_none() {
+        } else if manifest_summary.is_some() && object.is_none() {
             Some(
                 "Manifest commitment exists but full manifest bytes are not available in this node"
                     .into(),
@@ -1112,7 +1116,7 @@ mod tests {
     #[test]
     fn profile_counts_pollen_without_exposing_plaintext() {
         let owner = addr(1);
-        let manifest_id = ContentId::of(b"site");
+        let manifest_id = ContentId::public(b"site");
         let resolved = BnsResolved {
             name: "ayaz.bud".into(),
             owner,
@@ -1222,7 +1226,7 @@ mod tests {
     #[test]
     fn proof_bundle_binds_all_profile_fields_and_ignores_revoked_assets() {
         let owner = addr(3);
-        let cid = ContentId::of(b"doc");
+        let cid = ContentId::public(b"doc");
         let resolved = BnsResolved {
             name: "doc.bud".into(),
             owner,
@@ -1264,7 +1268,7 @@ mod tests {
     #[test]
     fn bundle_commits_all_fields_and_excludes_revoked_lineage() {
         let owner = addr(9);
-        let cid = ContentId::of(b"site-v2");
+        let cid = ContentId::public(b"site-v2");
         let resolved = BnsResolved {
             name: "alice.bud".into(),
             owner,
@@ -1651,22 +1655,27 @@ mod tests {
         let mut reg = BnsRegistry::new();
         reg.register("anchor.bud".to_string(), owner, 10, 100)
             .unwrap();
-        let matching_manifest =
-            ContentManifest::from_shards(vec![crate::storage::manifest::ShardRef::from_bytes(
-                0,
-                b"anchored-manifest",
-            )])
-            .unwrap();
-        let wrong_manifest =
-            ContentManifest::from_shards(vec![crate::storage::manifest::ShardRef::from_bytes(
-                0,
-                b"other-manifest",
-            )])
-            .unwrap();
+        let record = |payload: &[u8]| ObjectRecord {
+            content_id: ContentId::public(payload),
+            object_len: u64::try_from(payload.len()).unwrap(),
+            commitment: [0x5A; 32],
+            profile: crate::storage::bud3::limits::Profile {
+                id: 0,
+                qr_version: 40,
+                symbol_size: 128,
+                fps: 10,
+                k_max: 16,
+            },
+            codec: 0,
+            symbols_per_segment: 12,
+            symbol_roots: vec![[0x5B; 32]],
+        };
+        let matching_manifest = record(b"anchored-manifest");
+        let wrong_manifest = record(b"other-manifest");
         reg.set_storage(
             "anchor.bud",
             owner,
-            *matching_manifest.manifest_id.as_bytes(),
+            *matching_manifest.content_id.as_bytes(),
             5,
             11,
         )

@@ -385,18 +385,6 @@ pub struct NodeConfig {
     #[arg(long)]
     pub features_archive_mode: bool,
 
-    // Storage Node Config (B.U.D.). Both booleans take a value
-    // (`--storage-enabled=false`); as bare flags with a `true` default
-    // neither could be switched off from the command line.
-    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
-    pub storage_enabled: bool,
-
-    #[arg(long, default_value = "3")]
-    pub storage_replication_factor: usize,
-
-    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
-    pub storage_mandatory_sharding: bool,
-
     /// `[anchor]` section: the PQ anchor emission of this node.
     #[arg(skip)]
     pub anchor: AnchorSection,
@@ -513,9 +501,6 @@ impl Default for NodeConfig {
             features_pruning: false,
             features_verify_merkle: false,
             features_archive_mode: false,
-            storage_enabled: true,
-            storage_replication_factor: 3,
-            storage_mandatory_sharding: true,
             anchor: AnchorSection::default(),
         }
     }
@@ -753,7 +738,6 @@ pub struct FeaturesSection {
     pub verify_merkle: Option<bool>,
     /// Mobile mode (lightweight P2P/sharding)
     pub mobile_mode: Option<bool>,
-    pub storage: Option<bool>,
     /// Archive node: full block history retained even when pruning runs.
     pub archive_mode: Option<bool>,
 }
@@ -1154,9 +1138,6 @@ impl NodeConfig {
             }
             if let Some(mobile) = features.mobile_mode {
                 self.mobile_mode = mobile;
-            }
-            if let Some(storage) = features.storage {
-                self.storage_enabled = storage;
             }
         }
 
@@ -1988,22 +1969,13 @@ mod tests {
             Some(("fe80::1".to_string(), 30303))
         );
     }
-    /// `--storage-enabled=false` and `--mobile-charging=false` must reach the
-    /// config; as `SetTrue` flags the false value was rejected outright.
+    /// `--mobile-charging=false` must reach the config; as a `SetTrue` flag
+    /// the false value was rejected outright.
     #[test]
     fn boolean_options_can_be_switched_off() {
-        let cfg = NodeConfig::parse_from([
-            "budlum",
-            "--storage-enabled=false",
-            "--storage-mandatory-sharding=false",
-            "--mobile-charging=false",
-        ]);
-        assert!(!cfg.storage_enabled);
-        assert!(!cfg.storage_mandatory_sharding);
+        let cfg = NodeConfig::parse_from(["budlum", "--mobile-charging=false"]);
         assert!(!cfg.mobile_charging);
         let default = NodeConfig::parse_from(["budlum"]);
-        assert!(default.storage_enabled);
-        assert!(default.storage_mandatory_sharding);
         assert!(default.mobile_charging);
     }
 

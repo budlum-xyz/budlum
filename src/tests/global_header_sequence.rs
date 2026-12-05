@@ -31,7 +31,7 @@ fn header_hashes(chain: &Blockchain) -> Vec<[u8; 32]> {
 /// Produce `blocks` blocks on `producer` and import each into `followers`.
 fn run(producer: &mut Blockchain, followers: &mut [Blockchain], blocks: usize) {
     for _ in 0..blocks {
-        let (block, _) = producer
+        let block = producer
             .produce_block(Address::from([0x11; 32]))
             .expect("a block is produced");
         for follower in followers.iter_mut() {

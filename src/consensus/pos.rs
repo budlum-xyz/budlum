@@ -165,7 +165,10 @@ impl PoSEngine {
     /// Produce with `chain` once its commitment is registered and active.
     /// Until then the engine keeps the VRF path.
     #[must_use]
-    pub fn with_hcle_chain(mut self, chain: crate::consensus::hash_chain_election::HcleChain) -> Self {
+    pub fn with_hcle_chain(
+        mut self,
+        chain: crate::consensus::hash_chain_election::HcleChain,
+    ) -> Self {
         self.hcle_chain = Some(Arc::new(chain));
         self
     }

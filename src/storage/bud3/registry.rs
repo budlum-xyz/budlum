@@ -2058,6 +2058,65 @@ impl Bud3Registry {
         self.public_index.candidates(public_digest)
     }
 
+    /// Who registered the content behind `content`, when that answer is
+    /// unambiguous: every live custody-confirmed object standing for the
+    /// content's public digest (or registered under the digest as its
+    /// commitment) has the same owner. `None` when no confirmed object
+    /// stands for it; `Some(Err(()))` when two owners claim it.
+    #[must_use]
+    pub fn confirmed_owner_of_content(&self, content: &ContentId) -> Option<Result<Address, ()>> {
+        let mut owner: Option<Address> = None;
+        let direct = std::iter::once(&content.digest);
+        for key in direct.chain(self.public_index.candidates(&content.digest).iter()) {
+            let Some(entry) = self.objects.get(key) else {
+                continue;
+            };
+            if !entry.custody_confirmed || entry.record.content_id.digest != content.digest {
+                continue;
+            }
+            match owner {
+                None => owner = Some(entry.owner),
+                Some(seen) if seen == entry.owner => {}
+                Some(_) => return Some(Err(())),
+            }
+        }
+        owner.map(Ok)
+    }
+
+    /// Test door: record `record` under `owner` as an object whose custody is
+    /// already confirmed, and admit a public object to the dedup index. It
+    /// skips placement and fees, so it exists only in test builds.
+    #[cfg(test)]
+    pub(crate) fn insert_confirmed_object_for_test(
+        &mut self,
+        owner: Address,
+        record: ObjectRecord,
+        expires_at: u64,
+    ) -> ObjectKey {
+        let key = record.commitment;
+        let public =
+            (record.content_id.kind == ContentIdKind::Public).then_some(record.content_id.digest);
+        self.objects.insert(
+            key,
+            ObjectEntry {
+                record,
+                owner,
+                references: BTreeSet::new(),
+                expires_at,
+                shares: Vec::new(),
+                roots: Vec::new(),
+                next_esi: Vec::new(),
+                endowment: ObjectEndowment::default(),
+                custody_confirmed: true,
+                repair_covers: BTreeMap::new(),
+            },
+        );
+        if let Some(digest) = public {
+            self.admit_public_candidate(digest, key);
+        }
+        key
+    }
+
     /// Whether `key` has been deleted and recorded in the tombstone map.
     /// Convenience: exposed for deletion verification and RPC inspection.
     #[must_use]

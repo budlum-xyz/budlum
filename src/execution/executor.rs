@@ -1954,7 +1954,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::NftMint => {
-                let (cid, author): (crate::storage::content_id::ContentId, Option<String>) =
+                let (cid, author): (crate::storage::bud3::ContentId, Option<String>) =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
@@ -2107,17 +2107,10 @@ impl Executor {
                         ),
                     ));
                 }
-                let bud_share = amount.checked_mul(4).ok_or_else(|| {
-                    BudlumError::validation("share_overflow", "bud_share overflow")
-                })? / 100;
                 let creator_share = amount.checked_mul(16).ok_or_else(|| {
                     BudlumError::validation("share_overflow", "creator_share overflow")
                 })? / 100;
                 let protocol_share = amount
-                    .checked_sub(bud_share)
-                    .ok_or_else(|| {
-                        BudlumError::validation("share_underflow", "bud_share exceeds amount")
-                    })?
                     .checked_sub(creator_share)
                     .ok_or_else(|| {
                         BudlumError::validation(
@@ -2165,24 +2158,12 @@ impl Executor {
                     BudlumError::validation("balance_overflow", "NFT boost creator share overflow")
                 })?;
 
-                // F4 (Constitution): route 4% B.U.D. share to storage operator pool.
-                // Distributed by blockchain after block commit via distribute_bud_boost_share.
-                state.pending_bud_boost_share = state
-                    .pending_bud_boost_share
-                    .checked_add(bud_share)
-                    .ok_or_else(|| {
-                        BudlumError::validation(
-                            "pending_share_overflow",
-                            "pending bud boost share overflow",
-                        )
-                    })?;
-
-                // F4 treasury_pool (Q-X4 config_driven): 80% protocol share goes to burn_reserve (treasury) if set,
+                // The 84% protocol share goes to burn_reserve (treasury) if set,
                 // Otherwise implicit burn (honest fallback). This makes Treasury/Burn explicit per Constitution
                 // Analysis: "Implicit burn" is CORRECT - the booster's
                 // Balance was already reduced by `amount`, and only `creator_share`
-                // + `bud_share` are credited elsewhere. The remaining `protocol_share`
-                // (80%) is effectively burned because it leaves no account balance.
+                // is credited elsewhere. The remaining `protocol_share`
+                // (84%) is effectively burned because it leaves no account balance.
                 // This is equivalent to deducting from booster and not crediting
                 // Anyone - circulating_supply strictly decreases. No fix needed.
                 if protocol_share > 0 {
@@ -2202,7 +2183,7 @@ impl Executor {
                             nft_id = %nft_id,
                             protocol_treasury = %treasury_addr,
                             protocol_fee = %protocol_share,
-                            "SocialFi: Protocol treasury credited (80%)"
+                            "SocialFi: Protocol treasury credited (84%)"
                         );
                     } else {
                         tracing::info!(
@@ -2213,7 +2194,7 @@ impl Executor {
                     }
                 }
 
-                tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, bud_share = %bud_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");
+                tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");
             }
             TransactionType::NftUpdateLight { nft_id, delta_mcd } => {
                 // Real luminance update with ownership check.
@@ -2977,7 +2958,7 @@ impl Executor {
                         // Tier 1 because letting the NFT path refuse a block would
                         // roll back a finalized inference result.
                         let output_bytes = res.output_ref.as_slice().to_vec();
-                        let content_id = crate::storage::content_id::ContentId::of(&output_bytes);
+                        let content_id = crate::storage::bud3::ContentId::public(&output_bytes);
                         if let Err(e) = crate::ai_inference::social::ai_output_to_nft(
                             &mut state.nft_registry,
                             requester,
@@ -3134,8 +3115,11 @@ impl Executor {
                 // again (`register_manifest` refuses content bound to another
                 // owner) and the gateway refused to serve it, so the seizure
                 // was permanent and permissionless.
-                match state.storage_registry.proven_owner_of(&asset.manifest_id) {
-                    Some(recorded_owner) if recorded_owner == tx.from => {}
+                match state
+                    .bud3_registry
+                    .confirmed_owner_of_content(&asset.manifest_id)
+                {
+                    Some(Ok(recorded_owner)) if recorded_owner == tx.from.0 => {}
                     Some(_) => {
                         return Err(BudlumError::validation(
                             "pollen_asset_manifest_not_owned",
@@ -3143,19 +3127,9 @@ impl Executor {
                         ));
                     }
                     None => {
-                        if state
-                            .storage_registry
-                            .owner_of(&asset.manifest_id)
-                            .is_some_and(|recorded_owner| recorded_owner != tx.from)
-                        {
-                            return Err(BudlumError::validation(
-                                "pollen_asset_manifest_not_owned",
-                                "DataAsset content is owned by another account",
-                            ));
-                        }
                         return Err(BudlumError::validation(
                             "pollen_asset_manifest_unregistered",
-                            "DataAsset content id has no unambiguous custody-proven owner; register the manifest and custody deal first",
+                            "DataAsset content id has no custody-confirmed B.U.D. object; register the object first",
                         ));
                     }
                 }
@@ -3169,9 +3143,6 @@ impl Executor {
                     .marketplace
                     .bind_content_to_asset(asset_manifest_id, asset_id, asset_owner)
                     .map_err(|e| BudlumError::validation("pollen_asset_bind_failed", e))?;
-                state
-                    .storage_registry
-                    .retract_plaintext_manifest_for_owner(&asset_manifest_id, &tx.from);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -4500,7 +4471,16 @@ impl Executor {
 
                 let mut validator_keys = std::collections::BTreeMap::new();
                 match storage_tx.as_ref() {
-                    StorageTxV3::RegisterObject { shares, .. } => {
+                    StorageTxV3::RegisterObject { record, shares, .. } => {
+                        // Content bound to a Pollen asset is sold, so it must
+                        // never enter the public class where anyone holding
+                        // its digest could confirm it or fetch it unpaid.
+                        if record.content_id.kind == ContentIdKind::Public {
+                            state
+                                .marketplace
+                                .check_content_may_be_public(&record.content_id)
+                                .map_err(|e| BudlumError::validation("storage_v3_refused", e))?;
+                        }
                         if shares.is_empty() {
                             return Err(BudlumError::validation(
                                 "storage_v3_refused",
@@ -4956,41 +4936,6 @@ impl Executor {
                     message.sender,
                 )
                 .map_err(|e| BudlumError::validation("cross_domain_message_failed", e))?;
-                let sender = state.get_or_create(&tx.from);
-                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
-                    BudlumError::validation("balance_underflow", "balance underflow")
-                })?;
-                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
-            }
-            TransactionType::Storage(storage_tx) => {
-                // One arm delegating to the tested body
-                // (`domain::execute_storage_tx`), which runs every check
-                // before it writes. A storage write records commitments; it
-                // moves no value, so a carried amount is refused rather than
-                // silently burned.
-                if tx.amount != 0 {
-                    return Err(BudlumError::validation(
-                        "storage_amount_must_be_zero",
-                        "a storage transaction records commitments; it cannot carry value",
-                    ));
-                }
-                if state.spendable_balance(&tx.from) < tx.fee {
-                    return Err(BudlumError::validation(
-                        "insufficient_balance_for_fee",
-                        "insufficient balance for the storage transaction fee",
-                    ));
-                }
-                // The nonce is read before the epilogue below advances it:
-                // an operator's consent to a deal-open is bound to it, so
-                // the consent is spent by this transaction.
-                let ctx = crate::domain::StorageTxContext {
-                    sender: tx.from,
-                    nonce: state.get_nonce(&tx.from),
-                    chain_id: tx.chain_id,
-                    fee: tx.fee,
-                };
-                crate::domain::execute_storage_tx(state, &ctx, storage_tx)
-                    .map_err(|e| BudlumError::validation("storage_tx_failed", e.to_string()))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -6562,7 +6507,7 @@ mod tests {
         let who = Address::from([26u8; 32]);
         for door in [
             TransactionType::AiOfferData {
-                cid: crate::storage::content_id::ContentId::of(b"ai-data"),
+                cid: crate::storage::bud3::ContentId::public(b"ai-data"),
                 price: 1,
             },
             TransactionType::AiPurchaseData { offer_id: 1 },
@@ -6604,7 +6549,7 @@ mod tests {
             vec![],
             chain_id,
             TransactionType::AiOfferData {
-                cid: crate::storage::content_id::ContentId::of(tag),
+                cid: crate::storage::bud3::ContentId::public(tag),
                 price: 1,
             },
         )
@@ -6721,7 +6666,7 @@ mod tests {
             offers::DataOffer {
                 id: 5,
                 seller: elder,
-                cid: crate::storage::content_id::ContentId::of(b"pre-field"),
+                cid: crate::storage::bud3::ContentId::public(b"pre-field"),
                 price: 1,
                 active: true,
                 created_at_block: 0,
@@ -6803,7 +6748,7 @@ mod tests {
                 offers::DataOffer {
                     id,
                     seller: elder,
-                    cid: crate::storage::content_id::ContentId::of(&id.to_le_bytes()),
+                    cid: crate::storage::bud3::ContentId::public(&id.to_le_bytes()),
                     price: 1,
                     active: true,
                     created_at_block: 1,
@@ -7231,7 +7176,7 @@ mod tests {
         use crate::storage::bud3::pipeline::prepare_public_upload;
         use crate::storage::bud3::placement::{Class, Share};
         use crate::storage::bud3::tx::StorageTxV3;
-        use crate::storage::content_id::ContentId;
+        use crate::storage::bud3::ContentId;
 
         let mut state = AccountState::new();
         let alice = Address::from([0xA1; 32]);
@@ -7251,7 +7196,7 @@ mod tests {
         let payload = b"nft ownership synced with bud3 registry".repeat(5);
         let up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 8).unwrap();
         let key = up.record.commitment;
-        let legacy_cid = ContentId(up.record.content_id.digest);
+        let legacy_cid = ContentId::from_public_digest(up.record.content_id.digest, 0);
         let shares = vec![
             (
                 0,

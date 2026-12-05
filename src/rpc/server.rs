@@ -7,8 +7,7 @@ use crate::network::node::NodeClient;
 use crate::rpc::compat::aptos::{self, AptosGateway};
 use crate::rpc::compat::ethereum::opening as ethereum;
 use crate::rpc::compat::solana;
-use crate::storage::content_id::ContentId;
-use crate::storage::{emit_hook, NopThreeHook, ThreeEventHook, ThreeHookEvent, ThreeHookKind};
+use crate::storage::bud3::ContentId;
 use bincode;
 use futures::future::BoxFuture;
 use hex;
@@ -682,15 +681,40 @@ async fn serve_plain_connection<S, B, P>(
     let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
 }
 
+/// Every content identity a BNS record names: the storage root, the content
+/// id and the object commitment, deduplicated. A Pollen guard checks each,
+/// so a record carrying two different identities cannot pick the
+/// unprotected one.
+fn pollen_guard_ids(
+    resolved: &crate::bns::types::BnsResolved,
+) -> Vec<crate::storage::bud3::ContentId> {
+    let mut ids = Vec::with_capacity(3);
+    let mut push = |id: crate::storage::bud3::ContentId| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    if let Some(root) = resolved.storage_root {
+        push(crate::storage::bud3::ContentId::from_public_digest(root, 0));
+    }
+    if let Some(content) = resolved.content {
+        push(crate::storage::bud3::ContentId::from_public_digest(
+            content.content_id.digest,
+            0,
+        ));
+        push(crate::storage::bud3::ContentId::from_public_digest(
+            content.object_commitment,
+            0,
+        ));
+    }
+    ids
+}
+
 pub struct RpcServer {
     chain: ChainHandle,
     node: NodeClient,
     security: RpcSecurityConfig,
     mode: RpcMode,
-    /// Bounded, expiring reveal-session table (G4). Frames of a Three object
-    /// are served through sessions opened by `bud_storageOpenReveal`, never
-    /// as raw handle-passing.
-    reveal_gateway: Arc<Mutex<crate::storage::RevealGateway>>,
     /// Bounded node-local replay tracker for G8 `bud_storageGetContent` paid view receipts.
     consumed_paid_views: Arc<Mutex<ConsumedPaidViews>>,
     /// Bounded, expiring, per-peer filter table of the Ethereum gateway
@@ -990,8 +1014,27 @@ impl SolanaListener {
 }
 
 impl RpcServer {
+    /// Refuse a name whose record names any content the data market sells.
+    /// Every identity the record carries is checked, so a record with two
+    /// different identities cannot pick the unprotected one.
+    async fn refuse_if_pollen_protected(
+        &self,
+        resolved: Option<&crate::bns::types::BnsResolved>,
+    ) -> Result<(), ErrorObjectOwned> {
+        for cid in resolved.map(pollen_guard_ids).unwrap_or_default() {
+            if self.chain.pollen_asset_for_content(cid).await.is_some() {
+                return Err(ErrorObjectOwned::owned(
+                    -32603,
+                    "Content is Pollen-protected; an AccessGrant is required",
+                    None::<()>,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the data market has listed this content id for sale.
-    async fn content_is_listed(&self, content: crate::storage::ContentId) -> bool {
+    async fn content_is_listed(&self, content: crate::storage::bud3::ContentId) -> bool {
         self.chain.pollen_asset_for_content(content).await.is_some()
     }
 
@@ -1002,7 +1045,6 @@ impl RpcServer {
             node,
             security: RpcSecurityConfig::default(),
             mode: RpcMode::Public,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
             consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
@@ -1024,7 +1066,6 @@ impl RpcServer {
             node,
             security,
             mode: RpcMode::Public,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
             consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
@@ -1047,7 +1088,6 @@ impl RpcServer {
             node,
             security,
             mode,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
             consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
@@ -2406,205 +2446,11 @@ fn parse_placement_shares(val: &serde_json::Value) -> Vec<(u64, u8, u32, u32, [u
     shares
 }
 
-/// Parses a signed grant authorisation: `{"ownerPublicKey": "0x…", "signature":
-/// "0x…"}`, the public key being the FIPS 204 ML-DSA-87 key of the account whose
-/// word the mutation is. The address the key derives to is the only identity the
-/// registry believes: `issuer` and `caller` used to be strings a caller typed,
-/// which let anybody mint or revoke grants on somebody else's content.
-/// Map a grant authorisation failure onto a JSON-RPC error code.
-///
-/// A node built without the wallet verifier cannot check a grant signature at
-/// all. That is an operator problem and gets the internal-error code, so a
-/// client does not retry it with a different key; every other refusal is about
-/// what the caller supplied and gets the invalid-params code.
-fn grant_auth_error(e: crate::storage::GrantAuthError) -> ErrorObjectOwned {
-    let code = match e {
-        crate::storage::GrantAuthError::VerifierUnavailable => -32603,
-        crate::storage::GrantAuthError::BadSignature
-        | crate::storage::GrantAuthError::WrongOwner => -32602,
-    };
-    ErrorObjectOwned::owned(code, e.to_string(), None::<()>)
-}
-
-fn parse_grant_auth(
-    v: Option<&serde_json::Value>,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    parse_signed_key_object(v, "authorization", "ownerPublicKey")
-}
-
-/// Parses a viewer's reveal claim: `{"viewerPublicKey": "0x…", "signature":
-/// "0x…", "issuedAt": n}`. The same shape as a grant authorisation, under the
-/// name of the role that signs it: the key is the viewer's, and a client that
-/// sends the owner's key under `ownerPublicKey` here is told which field is
-/// missing instead of getting a signature refusal it cannot explain.
-fn parse_view_claim(
-    claim: &serde_json::Value,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    parse_signed_key_object(Some(claim), "viewerClaim", "viewerPublicKey")
-}
-
-/// The shared reader behind [`parse_grant_auth`] and [`parse_view_claim`]: a
-/// JSON object carrying an ML-DSA-87 public key under `key_field` and a
-/// `signature`, both hex. `label` names the object in every refusal.
-fn parse_signed_key_object(
-    v: Option<&serde_json::Value>,
-    label: &str,
-    key_field: &str,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    let Some(v) = v.filter(|v| v.is_object()) else {
-        return Err(ErrorObjectOwned::owned(
-            -32602,
-            format!("{label} object required: {key_field} + signature"),
-            None::<()>,
-        ));
-    };
-    let al = |k: &str| -> Result<Vec<u8>, ErrorObjectOwned> {
-        let ham = v
-            .get(k)
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    format!("{label}.{k} must be a hex string"),
-                    None::<()>,
-                )
-            })?;
-        hex::decode(ham.strip_prefix("0x").unwrap_or(ham))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("{label}.{k}: {e}"), None::<()>))
-    };
-    let owner_key: [u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN] =
-        al(key_field)?.try_into().map_err(|_| {
-            ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "{label}.{key_field} must be {} bytes",
-                    crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN
-                ),
-                None::<()>,
-            )
-        })?;
-    let signature = al("signature")?;
-    Ok(crate::storage::GrantAuthorization {
-        owner_key,
-        signature,
-    })
-}
-
-/// Check a viewer's signed claim to open a reveal session and return the
-/// address it speaks for.
-///
-/// The claim is `{viewerPublicKey, signature, issuedAt}` in the same shape as
-/// a grant authorisation (the viewer signs with its own wallet key). The
-/// address is derived from the key, the signature is checked over
-/// [`crate::storage::view_claim_digest`] of this exact request, and a claim
-/// older than [`crate::storage::VIEW_CLAIM_MAX_AGE_SECS`] is refused. A
-/// claim dated in the future is refused too, so a
-/// caller cannot pre-sign claims that come alive later.
-/// The `owner` field of a reveal request against the owner the chain
-/// recorded for the content. A recorded owner that is somebody else is
-/// refused by name; content with no recorded owner is left to the grant
-/// lookup, which opens nothing sealed for it.
-fn check_claimed_owner(
-    recorded: Option<Address>,
-    claimed: &Address,
-) -> Result<(), ErrorObjectOwned> {
-    match recorded {
-        Some(recorded) if recorded != *claimed => Err(ErrorObjectOwned::owned(
-            -32006,
-            "reveal: owner is not the recorded owner of this content",
-            None::<()>,
-        )),
-        _ => Ok(()),
-    }
-}
-
-fn verify_view_claim(
-    claim: &serde_json::Value,
-    content_id: &crate::storage::ContentId,
-    key_id: &[u8; 32],
-    owner: &Address,
-    packed: &[u8],
-    now: u64,
-) -> Result<Address, ErrorObjectOwned> {
-    let auth = parse_view_claim(claim)?;
-    let issued_at = claim
-        .get("issuedAt")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            ErrorObjectOwned::owned(
-                -32602,
-                "viewerClaim.issuedAt must be unix seconds",
-                None::<()>,
-            )
-        })?;
-    let max_age = crate::storage::VIEW_CLAIM_MAX_AGE_SECS;
-    if issued_at > now || issued_at.saturating_add(max_age) < now {
-        return Err(ErrorObjectOwned::owned(
-            -32602,
-            format!(
-                "viewerClaim.issuedAt {issued_at} is in the future or more than {max_age} s older than {now}"
-            ),
-            None::<()>,
-        ));
-    }
-    let viewer = auth.derived_owner().map_err(grant_auth_error)?;
-    let payload_commitment = crate::storage::payload_commitment(packed);
-    let digest = crate::storage::view_claim_digest(
-        content_id,
-        &viewer,
-        key_id,
-        owner,
-        &payload_commitment,
-        issued_at,
-    );
-    auth.verify(&digest, &viewer).map_err(grant_auth_error)?;
-    Ok(viewer)
-}
-
-/// Map a reveal-gateway refusal to a JSON-RPC error. Each refusal kind gets
-/// its own code so a client can tell "you asked too much" (invalid params)
-/// from "the table is full" (resource) from "your session is gone" (lookup)
-/// without parsing prose.
-fn reveal_gateway_rpc_error(e: crate::storage::RevealGatewayError) -> ErrorObjectOwned {
-    use crate::storage::RevealGatewayError;
-    match e {
-        RevealGatewayError::AskTooLarge { count, max } => ErrorObjectOwned::owned(
-            -32602,
-            format!("reveal: asked {count} frames, ceiling is {max}"),
-            None::<()>,
-        ),
-        RevealGatewayError::UnknownSession(id) => {
-            ErrorObjectOwned::owned(-32001, format!("reveal: unknown session {id}"), None::<()>)
-        }
-        RevealGatewayError::Expired { id } => {
-            ErrorObjectOwned::owned(-32002, format!("reveal: session {id} expired"), None::<()>)
-        }
-        RevealGatewayError::SessionLimit { max } => ErrorObjectOwned::owned(
-            -32003,
-            format!("reveal: session table full ({max})"),
-            None::<()>,
-        ),
-        RevealGatewayError::Revoked { id } => ErrorObjectOwned::owned(
-            -32005,
-            format!("reveal: session {id} grant revoked"),
-            None::<()>,
-        ),
-        RevealGatewayError::PackedTooLarge { len, max } => ErrorObjectOwned::owned(
-            -32602,
-            format!("reveal: packed {len} bytes, per-session cap {max}"),
-            None::<()>,
-        ),
-        RevealGatewayError::PinnedBudget { needed, max } => ErrorObjectOwned::owned(
-            -32003,
-            format!("reveal: pinned-byte budget full ({needed} more over {max})"),
-            None::<()>,
-        ),
-        RevealGatewayError::Reveal(_) => ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>),
-    }
-}
-
 fn parse_content_id(hex_str: &str) -> Result<ContentId, ErrorObjectOwned> {
-    Ok(ContentId(parse_hex32_field(hex_str, "ContentId")?))
+    Ok(ContentId::from_public_digest(
+        parse_hex32_field(hex_str, "ContentId")?,
+        0,
+    ))
 }
 
 /// The refusal every byte-serving door answers for data-market-listed content.
@@ -2620,32 +2466,6 @@ fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::pollen::AssetId, ErrorO
     Ok(crate::pollen::AssetId(parse_hex32_field(
         hex_str, "AssetId",
     )?))
-}
-
-/// One view-grant row as a client reads it. `live` is the registry's own answer
-/// for this moment, so a revoked row still appears with its history instead of
-/// vanishing from the listing that explains why a viewer was refused.
-fn view_grant_json(g: &crate::storage::ViewGrant) -> serde_json::Value {
-    serde_json::json!({
-        "grantId": g.grant_id,
-        "contentId": format!("0x{}", hex::encode(g.content_id.0)),
-        "issuer": g.issuer.to_hex(),
-        "grantee": g.grantee.map(|a| a.to_hex()),
-        "keyId": format!("0x{}", hex::encode(g.key_id)),
-        "policy": format!("{:?}", g.policy),
-        "openedEpoch": g.opened_epoch,
-        "revokedEpoch": g.revoked_epoch,
-        "live": g.is_live(),
-    })
-}
-
-/// Hand one Three event to the sink this node was started with.
-///
-/// A trait object rather than a concrete type, so a gateway's sink and a headless
-/// node's discarding one share a call site: the revoke path cannot end up
-/// reporting to a sink only one of them has.
-fn fire_three_event(sink: &mut dyn ThreeEventHook, event: ThreeHookEvent) {
-    emit_hook(sink, event);
 }
 
 impl RpcServer {
@@ -5061,430 +4881,6 @@ impl BudlumApiServer for RpcServer {
     // This surface keeps temporary grant and reveal operations. Legacy
     // manifest, deal, challenge, and encoding RPCs are not registered.
 
-    async fn storage_issue_view_grant(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        grantee: Option<String>,
-        key_id: String,
-        policy: String,
-        opened_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        // Refuse at the boundary when this node cannot check ML-DSA-87 at all:
-        // that is an operator fault, and a client must not be told to fix a key
-        // it did get right. The registry derives the same address again; this
-        // pre-flight only chooses the error code.
-        auth.derived_owner().map_err(grant_auth_error)?;
-        let grantee = match grantee {
-            None => None,
-            Some(g) if g.is_empty() => None,
-            Some(g) => Some(
-                Address::from_hex(g.strip_prefix("0x").unwrap_or(&g)).map_err(|e| {
-                    ErrorObjectOwned::owned(-32602, format!("grantee: {e}"), None::<()>)
-                })?,
-            ),
-        };
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let policy = match policy.to_ascii_lowercase().as_str() {
-            "owneronly" | "owner_only" | "owner" => crate::storage::ViewPolicy::OwnerOnly,
-            "namedgrantee" | "named_grantee" | "named" | "dm" => {
-                crate::storage::ViewPolicy::NamedGrantee
-            }
-            "publickeyid" | "public_key_id" | "public" => crate::storage::ViewPolicy::PublicKeyId,
-            other => {
-                return Err(ErrorObjectOwned::owned(
-                    -32602,
-                    format!("unknown view policy {other}"),
-                    None::<()>,
-                ));
-            }
-        };
-        let grant_id = self
-            .chain
-            .issue_view_grant(content_id, auth, grantee, key_id, policy, opened_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        Ok(serde_json::json!({ "grantId": grant_id }))
-    }
-
-    async fn storage_revoke_view_grant(
-        &self,
-        grant_id: u64,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        // Refuse at the boundary when this node cannot check ML-DSA-87 at all:
-        // that is an operator fault, and a client must not be told to fix a key
-        // it did get right. The registry derives the same address again; this
-        // pre-flight only chooses the error code - and names the actor the revoke
-        // event is filed under, so a sink sees who spoke rather than a caller's
-        // claim about it.
-        let actor = auth.derived_owner().map_err(grant_auth_error)?;
-        // No gateway state moves before the chain has accepted the revoke:
-        // an unauthorised attempt reaches this boundary, is refused at
-        // `revoke_view_grant` below, and must not perturb what in-flight
-        // frame and open calls read. A revoke that does land drops this
-        // content's sessions after the chain call, and the reveal paths ask
-        // the chain again before they emit.
-        let revoked = self
-            .chain
-            .revoke_view_grant(grant_id, auth, at_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        // The frame path asks the chain again before every emit, but it asks
-        // without the gateway lock and applies the answer under it. A revoke
-        // that landed between those two steps was served once more on the
-        // stale `true`. Dropping this content's grant-backed sessions here,
-        // once the chain has revoked, leaves a racing frame call nothing to
-        // emit from. After the revoke, not before: an unauthorised revoke
-        // attempt must not be able to close other viewers' sessions.
-        {
-            let mut gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            gw.drop_sessions_for_content(&revoked.content_id);
-        }
-        // A revoke that only reaches the ledger leaves every product surface
-        // holding the session key it was promised. The hook is where that word is
-        // passed on: a headless node discards it, a gateway installs its own
-        // sink, and neither choice can change what a block commits.
-        fire_three_event(
-            &mut NopThreeHook,
-            ThreeHookEvent {
-                kind: ThreeHookKind::GrantRevoked,
-                content_id: revoked.content_id,
-                actor,
-                epoch: at_epoch,
-                grant_id: Some(grant_id),
-            },
-        );
-        Ok(serde_json::json!({
-            "revoked": true,
-            "grantId": grant_id,
-            "contentId": format!("0x{}", hex::encode(revoked.content_id.0)),
-        }))
-    }
-
-    async fn storage_social_delete(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        let content_id = parse_content_id(&content_id)?;
-        // Same boundary rule as revoke: when this node cannot check the
-        // signature at all, that is an operator fault, not a client key fault.
-        let _actor = auth.derived_owner().map_err(grant_auth_error)?;
-        let outcome = self
-            .chain
-            .social_delete(content_id, auth, at_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        Ok(serde_json::json!({
-            "grantsRevoked": outcome.grants_revoked,
-            "keyRotated": outcome.key_rotated,
-        }))
-    }
-
-    async fn storage_list_view_grants(
-        &self,
-        content_id: String,
-        live_only: bool,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let (rows, live) = self
-            .chain
-            .view_grants(content_id)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        let kept: Vec<serde_json::Value> = rows
-            .iter()
-            .filter(|g| !live_only || g.is_live())
-            .map(view_grant_json)
-            .collect();
-        Ok(serde_json::json!({
-            "grants": kept,
-            "liveCount": live,
-            "count": kept.len(),
-        }))
-    }
-
-    async fn storage_may_view(
-        &self,
-        content_id: String,
-        viewer: String,
-        key_id: String,
-        owner: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let viewer = Address::from_hex(viewer.strip_prefix("0x").unwrap_or(&viewer))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("viewer: {e}"), None::<()>))?;
-        let owner = Address::from_hex(owner.strip_prefix("0x").unwrap_or(&owner))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("owner: {e}"), None::<()>))?;
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let allowed = self
-            .chain
-            .may_view_content(content_id, viewer, key_id, owner)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        Ok(serde_json::json!({ "allowed": allowed }))
-    }
-
-    async fn storage_open_reveal(
-        &self,
-        content_id: String,
-        recipe: serde_json::Value,
-        full_public: Option<serde_json::Value>,
-        packed: String,
-        viewer_claim: serde_json::Value,
-        owner: String,
-        key_id: String,
-        meter_budget: Option<u64>,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let recipe: crate::storage::ThreeRecipe = serde_json::from_value(recipe)
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("recipe: {e}"), None::<()>))?;
-        let full_public: Option<crate::storage::ThreeRecipePublic> = match full_public {
-            None => None,
-            Some(v) => Some(serde_json::from_value(v).map_err(|e| {
-                ErrorObjectOwned::owned(-32602, format!("fullPublic: {e}"), None::<()>)
-            })?),
-        };
-        let packed = hex::decode(packed.strip_prefix("0x").unwrap_or(&packed))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("packed: {e}"), None::<()>))?;
-        // The session keeps a padded copy of these bytes for its whole TTL:
-        // the per-session cap is enforced before any signature or chain work.
-        if packed.len() > crate::storage::reveal_gateway::MAX_REVEAL_PACKED_BYTES {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "packed: {} bytes exceeds the per-session cap {}",
-                    packed.len(),
-                    crate::storage::reveal_gateway::MAX_REVEAL_PACKED_BYTES
-                ),
-                None::<()>,
-            ));
-        }
-        let owner = Address::from_hex(owner.strip_prefix("0x").unwrap_or(&owner))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("owner: {e}"), None::<()>))?;
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-
-        // The viewer is whoever signed the claim, never a field. Before this,
-        // `viewer` was a string the caller typed, so any caller could name a
-        // grantee and have this node build frames for content it holds no
-        // grant on. The derived address is what the grant lookup asks about.
-        let viewer = verify_view_claim(&viewer_claim, &content_id, &key_id, &owner, &packed, now)?;
-
-        // `owner` is a claim in the request; the chain holds who owns this
-        // content. A claim naming another address is refused here by name.
-        // The registry's `may_view` refuses it too, but silently, as a
-        // `false` grant, so a caller naming itself owner of somebody else's
-        // sealed content saw a generic refusal and an honest owner with a
-        // typo in the field saw the same one. Content with no recorded
-        // owner keeps the registry's answer: no grant, sealed refused.
-        let recorded = self
-            .chain
-            .confidential_owner(content_id)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        check_claimed_owner(recorded, &owner)?;
-
-        // The grant decision is the chain's; the gateway re-enforces it on the
-        // sealed path, but the authority that owns the registry answers it.
-        // Read the revoke generation first: a revoke that starts while this
-        // question is in flight invalidates the answer, and the comparison
-        // under the gateway lock below refuses the open instead of admitting
-        // a session on a pre-revoke `true`.
-        let generation = {
-            let gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            gw.revoke_generation()
-        };
-        let grant_allows = self
-            .chain
-            .may_view_content(content_id, viewer, key_id, owner)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-
-        let req = crate::storage::RevealRequest {
-            recipe,
-            full_public,
-            packed,
-            content_id,
-            viewer,
-            owner,
-            key_id,
-            meter_budget,
-        };
-        {
-            let mut gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            if gw.revoke_generation() != generation {
-                return Err(ErrorObjectOwned::owned(
-                    -32003,
-                    "reveal: a revoke started while the grant was being checked; retry the call",
-                    None::<()>,
-                ));
-            }
-            // Reclaim TTL-dead rows before admission so a burst of opens
-            // cannot be wedged by corpses, then refuse fast at the cap with
-            // its own code instead of paying for an open that admission
-            // would refuse.
-            gw.sweep(now);
-            if gw.session_count() >= crate::storage::MAX_REVEAL_SESSIONS {
-                return Err(ErrorObjectOwned::owned(
-                    -32003,
-                    format!(
-                        "reveal: session table full ({})",
-                        crate::storage::MAX_REVEAL_SESSIONS
-                    ),
-                    None::<()>,
-                ));
-            }
-        }
-        // The emitter builds a whole one-shot pass to check the stream pin.
-        // That runs off the async workers and outside the gateway lock, so
-        // frame serving, close and revoke of other viewers do not wait on it.
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::storage::RevealGateway::prepare_prechecked(req, grant_allows)
-        })
-        .await
-        .map_err(|_| ErrorObjectOwned::owned(-32603, "reveal open task failed", None::<()>))?
-        .map_err(reveal_gateway_rpc_error)?;
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        // A revoke may have started while the pass was built: ask again.
-        if gw.revoke_generation() != generation {
-            return Err(ErrorObjectOwned::owned(
-                -32003,
-                "reveal: a revoke started while the grant was being checked; retry the call",
-                None::<()>,
-            ));
-        }
-        let session_id = gw
-            .open_prepared(prepared, now)
-            .map_err(reveal_gateway_rpc_error)?;
-        let commit = gw
-            .stream_commitment(session_id)
-            .map_err(reveal_gateway_rpc_error)?;
-        Ok(serde_json::json!({
-            "sessionId": session_id,
-            "streamCommitment": format!("0x{}", hex::encode(commit)),
-            "expiresAt": now.saturating_add(crate::storage::REVEAL_SESSION_TTL_SECS),
-            "frameBudget": meter_budget
-                .unwrap_or(crate::storage::DEFAULT_REVEAL_BUDGET_FRAMES),
-            "activeSessions": gw.session_count(),
-        }))
-    }
-
-    async fn storage_reveal_frames(
-        &self,
-        session_id: u64,
-        seq_start: u32,
-        count: u32,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // The gateway enforces the ceiling too; answering before touching
-        // the table keeps a malformed ask off the shared lock entirely.
-        if count > crate::storage::MAX_FRAMES_PER_CALL {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "reveal: asked {count} frames, ceiling is {}",
-                    crate::storage::MAX_FRAMES_PER_CALL
-                ),
-                None::<()>,
-            ));
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        // The grant is asked again on every frame call. A session was checked
-        // once at open and then served until its TTL, so a grant revoked on
-        // chain kept serving frames for up to the whole TTL. The scope is
-        // read under the lock, the chain is asked without it, and the answer
-        // is applied under the lock again; a session closed in between is
-        // reported as unknown, which is what it is.
-        let (scope, generation, session): (
-            Option<crate::storage::GrantScope>,
-            u64,
-            std::sync::Arc<crate::storage::RevealSession>,
-        ) = {
-            let gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            let scope = gw
-                .grant_scope(session_id)
-                .map_err(reveal_gateway_rpc_error)?;
-            // The session is taken OUT of the table here so the stream-pin
-            // check below can run with the lock released. That check is the
-            // only part of serving a frame that scales with the stream: a
-            // recipe pinning a frame fold makes it build the whole one-shot
-            // carousel pass. Run under the table lock, one caller's first frame
-            // stalls every other viewer for the length of an encode (CWE-407).
-            // The session is an `Arc`, so `emit_frames` still re-checks it -
-            // expiry, grant and budget - on the way back.
-            (
-                scope,
-                gw.revoke_generation(),
-                gw.session_handle(session_id)
-                    .map_err(reveal_gateway_rpc_error)?,
-            )
-        };
-        // Outside the lock. The answer is remembered on the session, so the
-        // emit below never repeats it.
-        session
-            .verify_stream_pin()
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
-        let grant_allows = match scope {
-            None => true,
-            Some(scope) => self
-                .chain
-                .may_view_content(scope.content_id, scope.viewer, scope.key_id, scope.owner)
-                .await
-                .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?,
-        };
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        // A revoke that started while the chain was being asked invalidates
-        // the answer above: the session may already be dropped and the grant
-        // it reports may be the pre-revoke one. Refuse the stale answer and
-        // make the caller retry against the new state instead of emitting
-        // frames on it.
-        if gw.revoke_generation() != generation {
-            return Err(ErrorObjectOwned::owned(
-                -32003,
-                "reveal: a revoke started while the grant was being checked; retry the call",
-                None::<()>,
-            ));
-        }
-        let (frames, fold) = gw
-            .emit_frames(session_id, seq_start, count, now, grant_allows)
-            .map_err(reveal_gateway_rpc_error)?;
-        let frames_hex: Vec<String> = frames.iter().map(hex::encode).collect();
-        Ok(serde_json::json!({
-            "frames": frames_hex,
-            "fold": format!("0x{}", hex::encode(fold)),
-        }))
-    }
-
-    async fn storage_close_reveal(&self, session_id: u64) -> Result<bool, ErrorObjectOwned> {
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        Ok(gw.close(session_id))
-    }
-
     async fn bns_resolve(&self, name: String) -> Result<Option<String>, ErrorObjectOwned> {
         let addr = self.chain.bns_resolve(name).await;
         Ok(addr.map(|a| Self::to_0x_hash(a.to_hex())))
@@ -5527,11 +4923,7 @@ impl BudlumApiServer for RpcServer {
         // such content answers its reference and never its bytes.
         let mut needs_grant = false;
         let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
+        for cid in resolved.as_ref().map(pollen_guard_ids).unwrap_or_default() {
             // Ask Pollen directly rather than through `content_is_listed`: the
             // endpoint gate is a source-shape check, and a read path that hides
             // the market lookup one call deeper is the shape it cannot see. The
@@ -7218,7 +6610,7 @@ impl BudlumApiServer for RpcServer {
             Ok(serde_json::json!({
                 "id": nft.id,
                 "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                 "minted_at": nft.minted_at_epoch,
                 "author": nft.author_name,
                 "author_bud_name": author_bud_name,
@@ -7265,7 +6657,7 @@ impl BudlumApiServer for RpcServer {
             .map(|((nft, bud3_nft_id), bud3)| {
                 serde_json::json!({
                     "id": nft.id,
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
                     "author": nft.author_name,
                     "author_bud_name": author_bud_name,
@@ -7305,7 +6697,7 @@ impl BudlumApiServer for RpcServer {
                 serde_json::json!({
                     "id": nft.id,
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
                     "author": nft.author_name,
                     "author_bud_name": author_bud_name,
@@ -7341,7 +6733,7 @@ impl BudlumApiServer for RpcServer {
         }
         let mut cid_arr = [0u8; 32];
         cid_arr.copy_from_slice(&cid_bytes);
-        let cid_obj = crate::storage::content_id::ContentId(cid_arr);
+        let cid_obj = crate::storage::bud3::ContentId::from_public_digest(cid_arr, 0);
 
         let data = bincode::serialize(&(cid_obj, author_name.clone()))
             .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
@@ -7980,75 +7372,28 @@ impl BudlumApiServer for RpcServer {
         // every identity the record names (content_id and storage_root);
         // a record with two different values cannot pick the unprotected one.
         let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
-            if self.chain.pollen_asset_for_content(cid).await.is_some() {
+        self.refuse_if_pollen_protected(resolved.as_ref()).await?;
+        // The name's content is read through the B.U.D. view: the chain
+        // actor resolves the record and rebuilds the object from the symbols
+        // this node can reach.
+        let data = match self.chain.bns_resolve_content(name.clone()).await {
+            None => {
                 return Err(ErrorObjectOwned::owned(
-                    -32603,
-                    "Content is Pollen-protected; an AccessGrant is required",
+                    -32000,
+                    "Gateway resolution failed: the name serves no content",
                     None::<()>,
-                ));
+                ))
             }
-        }
-        let gateway = crate::storage::content_gateway::BudGateway::new(
-            self.chain.clone(),
-            Some(self.node.clone()),
-            None,
-        );
-        let data = gateway.fetch_name_content(&name).await.map_err(|e| {
-            ErrorObjectOwned::owned(
-                -32000,
-                format!("Gateway resolution failed: {e}"),
-                None::<()>,
-            )
-        })?;
+            Some((_, Err(e))) => {
+                return Err(ErrorObjectOwned::owned(
+                    -32000,
+                    format!("Gateway resolution failed: {e}"),
+                    None::<()>,
+                ))
+            }
+            Some((_, Ok(bytes))) => bytes,
+        };
         Ok(hex::encode(data))
-    }
-
-    async fn gateway_render_content(
-        &self,
-        name: String,
-        format: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // The same Pollen check. Asking for a format cannot be a way around
-        // the access rules: protected content stays protected in whatever
-        // format it is requested.
-        let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
-            if self.chain.pollen_asset_for_content(cid).await.is_some() {
-                return Err(ErrorObjectOwned::owned(
-                    -32603,
-                    "Content is Pollen-protected; an AccessGrant is required",
-                    None::<()>,
-                ));
-            }
-        }
-        let parsed = parse_render_format(&format).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Invalid render format: {e}"), None::<()>)
-        })?;
-        let gateway = crate::storage::content_gateway::BudGateway::new(
-            self.chain.clone(),
-            Some(self.node.clone()),
-            None,
-        );
-        let (bytes, id) = gateway
-            .render_name_content(&name, &parsed)
-            .await
-            .map_err(|e| {
-                ErrorObjectOwned::owned(-32000, format!("Render failed: {e}"), None::<()>)
-            })?;
-        Ok(serde_json::json!({
-            "bytes": hex::encode(bytes),
-            "renderId": hex::encode(id),
-            "format": format,
-        }))
     }
 
     async fn passport_get_profile(
@@ -8089,13 +7434,11 @@ impl BudlumApiServer for RpcServer {
                 bns_proof,
                 reverse_primary_name,
             };
-            let manifest_id = resolved.as_ref().and_then(|r| {
-                r.content
-                    .map(|c| crate::storage::ContentId(c.content_id.digest))
-                    .or(r.storage_root.map(crate::storage::ContentId))
-            });
-            let manifest = if let Some(id) = manifest_id {
-                self.chain.get_storage_manifest(id).await
+            let object_key = resolved
+                .as_ref()
+                .and_then(|r| r.content.map(|c| c.object_commitment));
+            let object = if let Some(key) = object_key {
+                self.chain.bud3_object_record(key).await
             } else {
                 None
             };
@@ -8105,7 +7448,7 @@ impl BudlumApiServer for RpcServer {
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
-                manifest,
+                object,
                 &data_assets,
                 &access_grants,
                 &sale_authorizations,
@@ -8157,13 +7500,11 @@ impl BudlumApiServer for RpcServer {
                 bns_proof,
                 reverse_primary_name,
             };
-            let manifest_id = resolved.as_ref().and_then(|r| {
-                r.content
-                    .map(|c| crate::storage::ContentId(c.content_id.digest))
-                    .or(r.storage_root.map(crate::storage::ContentId))
-            });
-            let manifest = if let Some(id) = manifest_id {
-                self.chain.get_storage_manifest(id).await
+            let object_key = resolved
+                .as_ref()
+                .and_then(|r| r.content.map(|c| c.object_commitment));
+            let object = if let Some(key) = object_key {
+                self.chain.bud3_object_record(key).await
             } else {
                 None
             };
@@ -8173,7 +7514,7 @@ impl BudlumApiServer for RpcServer {
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
-                manifest,
+                object,
                 &data_assets,
                 &access_grants,
                 &sale_authorizations,
@@ -8480,7 +7821,7 @@ impl BudlumApiServer for RpcServer {
                 })?;
                 Some(crate::ai_inference::perception::PerceptionRequest {
                     asset_id: crate::pollen::AssetId(aid),
-                    content_id: crate::storage::content_id::ContentId(cid),
+                    content_id: crate::storage::bud3::ContentId::from_public_digest(cid, 0),
                     kind,
                     declared_units: u,
                 })
@@ -9418,7 +8759,9 @@ impl BudlumApiServer for RpcServer {
         // grant, and the public web gateway serves over this method. Listed
         // content therefore never leaves through here.
         if self
-            .content_is_listed(crate::storage::ContentId(object))
+            .content_is_listed(crate::storage::bud3::ContentId::from_public_digest(
+                object, 0,
+            ))
             .await
         {
             return Err(listed_content_grant_required());
@@ -9479,7 +8822,7 @@ impl BudlumApiServer for RpcServer {
         // the digest is only known once the bytes exist, so it is checked
         // here, before the receipt is burned or anything is returned.
         if self
-            .content_is_listed(crate::storage::ContentId::of(&bytes))
+            .content_is_listed(crate::storage::bud3::ContentId::public(&bytes))
             .await
         {
             return Err(listed_content_grant_required());
@@ -9632,7 +8975,7 @@ impl BudlumApiServer for RpcServer {
                         serde_json::json!({
                             "id": nft.id,
                             "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                            "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                            "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                             "minted_at": nft.minted_at_epoch,
                             "author": nft.author_name,
                         }),
@@ -9644,7 +8987,7 @@ impl BudlumApiServer for RpcServer {
                     "nft_id": hex::encode(bud3_nft),
                     "socialfi_id": id,
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
                     "author": nft.author_name,
                 });
@@ -10527,39 +9870,6 @@ impl BudlumApiServer for RpcServer {
         _config: Option<serde_json::Value>,
     ) -> jsonrpsee::core::SubscriptionResult {
         solana::subscriptions::reject_svm(pending, "programSubscribe", "bud_getAccountProof").await
-    }
-}
-
-/// Turn the on-the-wire format string into a `RenderFormat`.
-///
-/// Accepted forms: `svg`, `png:<side>`, `frame:<index>`.
-///
-/// An unknown format is **rejected**, never defaulted. Falling back would
-/// return a different object under the identity of the one that was asked
-/// for: the format is part of the commitment, so handing SVG to someone who
-/// meant `png` and typed `pngg` is the wrong answer.
-///
-/// `QrStream` is deliberately absent. It is a transport representation, not a
-/// way of reading; asking for it over RPC would mean nothing.
-///
-/// # Errors
-///
-/// When the format is unrecognised, or a numeric parameter cannot be parsed.
-fn parse_render_format(format: &str) -> Result<crate::storage::render::RenderFormat, String> {
-    use crate::storage::render::RenderFormat;
-    match format.split_once(':') {
-        None if format == "svg" => Ok(RenderFormat::Svg),
-        Some(("png", size)) => size
-            .parse::<u16>()
-            .map(|size| RenderFormat::Png { size })
-            .map_err(|_| format!("png size is not a number: {size}")),
-        Some(("frame", frame)) => frame
-            .parse::<u16>()
-            .map(|frame| RenderFormat::VideoFrame { frame })
-            .map_err(|_| format!("frame index is not a number: {frame}")),
-        _ => Err(format!(
-            "unknown render format '{format}'; expected svg, png:<size> or frame:<index>"
-        )),
     }
 }
 
@@ -11845,236 +11155,7 @@ mod client_identity_tests {
 }
 
 #[cfg(test)]
-mod render_format_tests {
-    use super::parse_render_format;
-    use crate::storage::render::RenderFormat;
-
-    /// Three formats are recognised, and their parameters are carried through.
-    #[test]
-    fn the_three_read_formats_parse() {
-        assert_eq!(parse_render_format("svg"), Ok(RenderFormat::Svg));
-        assert_eq!(
-            parse_render_format("png:256"),
-            Ok(RenderFormat::Png { size: 256 })
-        );
-        assert_eq!(
-            parse_render_format("frame:17"),
-            Ok(RenderFormat::VideoFrame { frame: 17 })
-        );
-    }
-
-    /// An unknown format is rejected, not defaulted.
-    ///
-    /// Falling back would return a different object under the identity of the
-    /// one that was asked for. The format is part of the commitment
-    /// (section 72): handing SVG to someone who meant `png` and typed `pngg`
-    /// is a wrong answer, not leniency.
-    #[test]
-    fn an_unknown_format_is_refused_not_defaulted() {
-        for bad in ["", "pngg", "webp", "SVG", "svg:1", "png", "frame"] {
-            assert!(
-                parse_render_format(bad).is_err(),
-                "'{bad}' is not a format and must be rejected"
-            );
-        }
-    }
-
-    /// An unparsable numeric parameter is an error, not a zero.
-    #[test]
-    fn a_bad_number_is_an_error() {
-        assert!(parse_render_format("png:large").is_err());
-        assert!(parse_render_format("png:-1").is_err());
-        // A u16 overflow is an error too: clamping quietly would produce a
-        // different object.
-        assert!(parse_render_format("png:70000").is_err());
-        assert!(parse_render_format("frame:abc").is_err());
-    }
-
-    /// `QrStream` cannot be requested over RPC.
-    ///
-    /// It is a transport representation, not a way of reading.
-    #[test]
-    fn the_transport_frame_is_not_a_read_format() {
-        assert!(parse_render_format("qrstream:0").is_err());
-        assert!(parse_render_format("qr:0:256").is_err());
-    }
-}
-
-#[cfg(test)]
-mod view_claim_tests {
-    use super::{check_claimed_owner, parse_grant_auth, verify_view_claim};
-    use crate::core::address::Address;
-    use crate::storage::ContentId;
-
-    const NOW: u64 = 1_800_000_000;
-
-    fn parts() -> (ContentId, [u8; 32], Address, Vec<u8>) {
-        (
-            ContentId([7u8; 32]),
-            [3u8; 32],
-            Address::from([4u8; 32]),
-            b"packed-bytes".to_vec(),
-        )
-    }
-
-    /// The `owner` field is checked against the chain's record before the
-    /// grant lookup. A request naming another address as owner of recorded
-    /// content is refused by name; the recorded owner passes; content with no
-    /// record is left to the grant lookup rather than refused here.
-    #[test]
-    fn the_claimed_owner_must_be_the_recorded_owner() {
-        let recorded = Address::from([4u8; 32]);
-        let stranger = Address::from([5u8; 32]);
-        let err = check_claimed_owner(Some(recorded), &stranger).unwrap_err();
-        assert_eq!(err.code(), -32006, "{err:?}");
-        assert!(err.message().contains("recorded owner"), "{err:?}");
-        assert!(check_claimed_owner(Some(recorded), &recorded).is_ok());
-        assert!(check_claimed_owner(None, &stranger).is_ok());
-    }
-
-    /// A claim without a key or a signature is refused before any crypto.
-    #[test]
-    fn a_bare_viewer_address_is_not_a_claim() {
-        let (content, key, owner, packed) = parts();
-        let claim =
-            serde_json::json!("0x0202020202020202020202020202020202020202020202020202020202020202");
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-        assert!(err.message().contains("viewerClaim"), "{err:?}");
-    }
-
-    /// The claim's key field is the viewer's, by name. A claim that carries
-    /// the grant field `ownerPublicKey` instead is refused with the field the
-    /// viewer has to send, not with a signature error.
-    #[test]
-    fn a_view_claim_names_the_viewer_key_field() {
-        let (content, key, owner, packed) = parts();
-        let claim = serde_json::json!({
-            "ownerPublicKey": "0x00",
-            "signature": "0x00",
-            "issuedAt": NOW,
-        });
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-        assert!(
-            err.message().contains("viewerClaim.viewerPublicKey"),
-            "{err:?}"
-        );
-        let grant_err = parse_grant_auth(Some(&serde_json::json!({
-            "viewerPublicKey": "0x00",
-            "signature": "0x00",
-        })))
-        .unwrap_err();
-        assert!(
-            grant_err.message().contains("authorization.ownerPublicKey"),
-            "{grant_err:?}"
-        );
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
-    fn signed_claim(
-        kp: &crate::crypto::primitives::WalletKeyPair,
-        content: &ContentId,
-        key: &[u8; 32],
-        owner: &Address,
-        packed: &[u8],
-        issued_at: u64,
-    ) -> serde_json::Value {
-        let digest = crate::storage::view_claim_digest(
-            content,
-            &kp.address(),
-            key,
-            owner,
-            &crate::storage::payload_commitment(packed),
-            issued_at,
-        );
-        serde_json::json!({
-            "viewerPublicKey": format!("0x{}", hex::encode(kp.public_key_bytes())),
-            "signature": format!("0x{}", hex::encode(kp.sign(crate::crypto::ctx::STORAGE_V2, &digest))),
-            "issuedAt": issued_at,
-        })
-    }
-
-    /// The viewer is the address the signing key derives to, and nothing else.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn the_viewer_is_whoever_signed() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let claim = signed_claim(&kp, &content, &key, &owner, &packed, NOW);
-        let viewer = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW)
-            .expect("a claim signed by the viewer's own key is accepted");
-        assert_eq!(viewer, kp.address());
-    }
-
-    /// A claim signed for one object, key, owner or payload opens no other.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_claim_is_bound_to_the_request_it_was_signed_for() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let claim = signed_claim(&kp, &content, &key, &owner, &packed, NOW);
-        let other_content = ContentId([8u8; 32]);
-        let other_key = [9u8; 32];
-        let other_owner = Address::from([5u8; 32]);
-        let other_packed = b"other-bytes".to_vec();
-        for (c, k, o, p) in [
-            (&other_content, &key, &owner, &packed),
-            (&content, &other_key, &owner, &packed),
-            (&content, &key, &other_owner, &packed),
-            (&content, &key, &owner, &other_packed),
-        ] {
-            let err = verify_view_claim(&claim, c, k, o, p, NOW).unwrap_err();
-            assert_eq!(err.code(), -32602, "{err:?}");
-        }
-    }
-
-    /// A stranger's key cannot speak for a grantee: the address is derived,
-    /// so the only way to be the grantee is to hold the grantee's key.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_stranger_cannot_name_the_grantee() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let grantee = WalletKeyPair::generate();
-        let stranger = WalletKeyPair::generate();
-        // The stranger signs the grantee's digest with its own key: the
-        // signature verifies under the stranger's key, but the key derives to
-        // the stranger, so the request is about the stranger, not the grantee.
-        let digest = crate::storage::view_claim_digest(
-            &content,
-            &grantee.address(),
-            &key,
-            &owner,
-            &crate::storage::payload_commitment(&packed),
-            NOW,
-        );
-        let claim = serde_json::json!({
-            "viewerPublicKey": format!("0x{}", hex::encode(stranger.public_key_bytes())),
-            "signature": format!("0x{}", hex::encode(stranger.sign(crate::crypto::ctx::STORAGE_V2, &digest))),
-            "issuedAt": NOW,
-        });
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-    }
-
-    /// A captured claim dies with the session window, and future claims are invalid.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_claim_outside_the_window_is_refused() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let max = crate::storage::VIEW_CLAIM_MAX_AGE_SECS;
-        let stale = signed_claim(&kp, &content, &key, &owner, &packed, NOW - max - 1);
-        assert!(verify_view_claim(&stale, &content, &key, &owner, &packed, NOW).is_err());
-        let future = signed_claim(&kp, &content, &key, &owner, &packed, NOW + 1);
-        assert!(verify_view_claim(&future, &content, &key, &owner, &packed, NOW).is_err());
-        let edge = signed_claim(&kp, &content, &key, &owner, &packed, NOW - max);
-        assert!(verify_view_claim(&edge, &content, &key, &owner, &packed, NOW).is_ok());
-    }
+mod rate_limit_tests {
 
     #[test]
     fn ipv6_slash64_and_v4_mapped_addresses_share_one_rate_bucket() {

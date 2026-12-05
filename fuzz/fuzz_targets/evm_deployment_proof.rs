@@ -102,5 +102,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = verify_account(&nodes, &state_root, &contract);
     let _ = verify_storage(&nodes, &state_root, &transactions_root);
     let _ = check_code(tail, &receipts_root);
-    let _ = dependency_report(tail);
+    let _ = dependency_report(contract, tail, &[contract]);
 });

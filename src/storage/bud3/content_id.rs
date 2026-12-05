@@ -71,6 +71,13 @@ impl crate::core::map_keys::MapKey for ContentId {
     }
 }
 
+impl core::fmt::Display for ContentId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::core::map_keys::MapKey;
+        f.write_str(&self.to_key_string())
+    }
+}
+
 impl ContentId {
     /// The id of public content held in memory.
     #[must_use]
@@ -86,6 +93,39 @@ impl ContentId {
         let mut h = SealedHasher::new(key);
         h.update(content);
         h.finish()
+    }
+
+    /// A public id known only by its digest and length: a reference produced
+    /// elsewhere (an app manifest, an AI data offer, a SocialFi post) whose
+    /// bytes this node does not hold.
+    #[must_use]
+    pub const fn from_public_digest(digest: [u8; 32], len: u64) -> Self {
+        Self {
+            kind: ContentIdKind::Public,
+            digest,
+            len,
+        }
+    }
+
+    /// The 32-byte digest of the id.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    /// The canonical 41-byte encoding: a kind byte (0 public, 1 sealed), the
+    /// digest and the little-endian length. Every field of the id is in it,
+    /// so a preimage that carries these bytes commits the whole id.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> [u8; 41] {
+        let mut out = [0u8; 41];
+        out[0] = match self.kind {
+            ContentIdKind::Public => 0,
+            ContentIdKind::Sealed => 1,
+        };
+        out[1..33].copy_from_slice(&self.digest);
+        out[33..].copy_from_slice(&self.len.to_le_bytes());
+        out
     }
 
     /// Whether `content` is the content this public id names. A sealed id

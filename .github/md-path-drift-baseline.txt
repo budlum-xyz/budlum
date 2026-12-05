@@ -34,9 +34,6 @@ docs/pq/README.md: INVENTORY.md
 docs/pq/README.md: STATUS.md
 ops/BACKUP_AND_RESTORE.md: relayer-pending.json
 src/pollen/README.md: src/pollen/marketplace.rs
-src/storage/README.md: scripts/check-bud-e2e.sh
-src/storage/README.md: scripts/check-coding-audit-samples-the-relationship.sh
-src/storage/README.md: scripts/check-content-encryption-is-declared-and-bound.sh
 tests/vectors/pq/README.md: ML-DSA-keyGen-FIPS204/internalProjection.json
 tests/vectors/pq/README.md: ML-DSA-sigGen-FIPS204/internalProjection.json
 tests/vectors/pq/README.md: ML-DSA-sigVer-FIPS204/internalProjection.json

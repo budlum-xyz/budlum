@@ -287,44 +287,6 @@ fn invalid_signature_spam_proof_is_authenticated_and_bound() {
     }
 }
 
-/// A coding-audit answer is checked against the
-/// column the registry drew (`audit.column`) and the manifest's column
-/// commitment, never against a column the answerer names. The replay half:
-/// reload derives the end-of-block roots and compares the whole state root.
-#[test]
-fn coding_audit_column_is_bound_and_replay_derives_end_roots() {
-    let storage = production_part(include_str!("../domain/storage_deal.rs"));
-    let body = window(storage, "pub fn verify_coding_audit(", 4500);
-    assert!(body.contains("verify_column_proof("));
-    assert!(body.contains("audit.column"));
-    assert!(body.contains("CodingAuditColumnProofRejected"));
-    let chain = production_part(include_str!("../chain/blockchain.rs"));
-    let at = chain
-        .find("Reorg persistence state root mismatch")
-        .expect("reorg persistence compares the whole state root");
-    let derive = chain[..at]
-        .rfind("apply_block_end_roots(")
-        .expect("end roots derived before the comparison");
-    assert!(
-        at - derive < 900,
-        "the end roots are derived right before the root comparison"
-    );
-}
-
-/// The `NftBoost` share distribution runs in u128, reports overflow as
-/// an error instead of aborting, and hands the rounding dust to an operator so
-/// no part of the share is lost.
-#[test]
-fn boost_share_math_is_u128_and_dust_is_not_burned() {
-    let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn distribute_bud_boost_share_in_state(", 4800);
-    assert!(body.contains("let total_weight: u128"));
-    assert!(body.contains("checked_mul(u128::from(*weight))"));
-    assert!(body.contains("let dust = boost_share.saturating_sub(distributed)"));
-    assert!(body.contains("try_add_balance(&first_operator, dust)"));
-    assert!(!body.contains(".sum::<u64>()"), "no unchecked u64 sum");
-}
-
 /// Gossipsub holds a message until the application verdict, so an
 /// honest validator's relay is never banned on a pre-validation guess.
 #[test]
@@ -392,27 +354,6 @@ fn actor_commands_do_not_mutate_state_between_blocks() {
     let credit = window(chain, "pub fn credit_development_account(", 1600);
     assert!(credit.contains("self.mainnet_chain_id()"));
     assert!(credit.contains("self.devnet_chain_id()"));
-}
-
-/// A missed storage challenge settles through
-/// the one `apply_bond_slash` path, and the replayable-signature domain tag the
-/// ledger names is no longer in the tree.
-#[test]
-fn missed_challenge_settles_through_one_slash_path() {
-    let m = production_part(include_str!("../chain/storage_maintenance.rs"));
-    let body = window(m, "pub(crate) fn finalize_missed_challenges(", 6000);
-    assert_eq!(
-        body.matches("apply_bond_slash(").count(),
-        1,
-        "missed challenges must settle through exactly one bond-slash call site"
-    );
-    for file in [
-        include_str!("../domain/storage_deal.rs"),
-        include_str!("../chain/storage_maintenance.rs"),
-        include_str!("../execution/executor.rs"),
-    ] {
-        assert!(!file.contains("BUD_OPEN_DEAL_V1"));
-    }
 }
 
 /// Every node derives the same

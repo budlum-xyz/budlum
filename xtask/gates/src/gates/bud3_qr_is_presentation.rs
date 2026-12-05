@@ -68,7 +68,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
 
     let video_raw = read_rel(root, "src/storage/bud3/video.rs")?;
-    let qr_raw = read_rel(root, "src/storage/bud3/qr.rs")?;
+    let qr_raw = read_rel(root, "src/storage/bud3/qr/mod.rs")?;
     let video_prod = strip_line_comments(strip_cfg_test(&video_raw));
     let qr_prod = strip_line_comments(strip_cfg_test(&qr_raw));
 
@@ -87,7 +87,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     for token in ["frame_to_png", "png_to_frame", "render_optical_seconds"] {
         if !qr_prod.contains(token) {
             problems.push(format!(
-                "`src/storage/bud3/qr.rs` is missing optical presentation function `{token}`."
+                "`src/storage/bud3/qr/mod.rs` is missing optical presentation function `{token}`."
             ));
         }
     }
@@ -149,7 +149,7 @@ pub fn render_optical_seconds() {}
         put("src/storage/bud3/bof1.rs", "pub struct Object;\n")?;
         put("src/storage/bud3/video.rs", clean_video)?;
         put("src/storage/bud3/registry.rs", "pub struct Bud3Registry;\n")?;
-        put("src/storage/bud3/qr.rs", clean_qr)?;
+        put("src/storage/bud3/qr/mod.rs", clean_qr)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         // Canary 1: PNG / QR presentation symbol in video.rs must fail.

@@ -14,9 +14,14 @@ use super::bof1::Object;
 use super::frame::{frames_for_object_bytes, Bud3Frame, FrameWireError};
 use super::limits::{OpticalProfile, Profile};
 use super::meter::Meter;
-use crate::storage::qr_matrix::{QrMatrix, QrMatrixError, THREE_QR_EC};
-use crate::storage::qr_png::{frame_to_qr_png, QrPngError};
-use crate::storage::qr_video::{png_to_optical_frame, QrVideoError};
+pub mod encode;
+pub mod matrix;
+pub mod optical;
+pub mod png;
+
+use matrix::{QrMatrix, QrMatrixError, THREE_QR_EC};
+use optical::{png_to_optical_frame, OpticalError};
+use png::{frame_to_qr_png, QrPngError};
 
 /// One second of ephemeral QR-PNG optical presentation frames (`fps` frames max).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +42,7 @@ pub enum Bud3QrError {
     /// PNG rasterization error.
     Png(QrPngError),
     /// Optical QR decode error.
-    OpticalDecode(QrVideoError),
+    OpticalDecode(OpticalError),
     /// Invalid P1 optical profile envelope.
     InvalidOpticalProfile,
 }
@@ -60,8 +65,8 @@ impl From<QrPngError> for Bud3QrError {
     }
 }
 
-impl From<QrVideoError> for Bud3QrError {
-    fn from(e: QrVideoError) -> Self {
+impl From<OpticalError> for Bud3QrError {
+    fn from(e: OpticalError) -> Self {
         Self::OpticalDecode(e)
     }
 }

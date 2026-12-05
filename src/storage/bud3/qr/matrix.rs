@@ -10,7 +10,7 @@
 
 use qrcode::types::EcLevel;
 
-use super::qr_encode::{self, EncodedMatrix, QrError};
+use super::encode::{self as qr_encode, EncodedMatrix, QrError};
 
 /// Lab-default: EC level L (fountain handles erasure; QR ECC handles damage).
 pub const THREE_QR_EC: EcLevel = EcLevel::L;

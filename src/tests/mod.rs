@@ -37,8 +37,6 @@ pub mod bns_expanded;
 #[cfg(test)]
 pub mod bridge_negatives;
 #[cfg(test)]
-pub mod bud_e2e;
-#[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]
 pub mod chain_id_registry_locks;
@@ -80,8 +78,6 @@ pub mod fork_choice_locks;
 #[cfg(test)]
 pub mod genesis_repro;
 #[cfg(test)]
-pub mod hard_prune;
-#[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
 pub mod hardening_h2_locks;
@@ -104,13 +100,11 @@ pub mod liveness_consensus;
 #[cfg(test)]
 pub mod load_test;
 #[cfg(test)]
-pub mod manifest_commitment_locks;
 pub mod mempool_dos_locks;
 pub mod migration_v2;
 #[cfg(test)]
 pub mod multi_consensus_locks;
 pub mod network_hardening_locks;
-pub mod operator_kill_chaos;
 #[cfg(test)]
 pub mod permissionless;
 #[cfg(test)]
@@ -162,11 +156,7 @@ pub mod slashing_matrix;
 #[cfg(test)]
 pub mod snapshot_chaos;
 #[cfg(test)]
-pub mod socialfi;
-#[cfg(test)]
 pub mod state_recovery;
-#[cfg(test)]
-pub mod storage_tx_door;
 #[cfg(test)]
 pub mod target_700;
 #[cfg(test)]

@@ -10,12 +10,12 @@ fn fresh_chain() -> Blockchain {
 #[test]
 fn applying_a_block_sets_the_block_clock() {
     let mut bc = fresh_chain();
-    let (block, _) = bc.produce_block(Address::from([0x11; 32])).unwrap();
+    let block = bc.produce_block(Address::from([0x11; 32])).unwrap();
     assert_eq!(
         bc.state.current_block_unix_secs,
         u64::try_from(block.timestamp / 1_000).unwrap()
     );
-    let (block2, _) = bc.produce_block(Address::from([0x11; 32])).unwrap();
+    let block2 = bc.produce_block(Address::from([0x11; 32])).unwrap();
     assert_eq!(
         bc.state.current_block_unix_secs,
         u64::try_from(block2.timestamp / 1_000).unwrap()
@@ -37,7 +37,7 @@ fn produced_timestamp_keeps_the_slot_formula() {
     let index = bc.chain.len() as u64;
     let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(bc.chain_id);
     let planned = bc.genesis_time + u128::from(index) * u128::from(slot_ms);
-    let (block, _) = bc.produce_block(Address::from([0x22; 32])).unwrap();
+    let block = bc.produce_block(Address::from([0x22; 32])).unwrap();
     assert_eq!(block.timestamp, planned);
     assert_eq!(
         bc.state.current_block_unix_secs,

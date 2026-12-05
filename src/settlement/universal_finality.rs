@@ -211,7 +211,6 @@ impl FinalityGuarantee {
                     | ConsensusKind::Dag
                     | ConsensusKind::Poh
                     | ConsensusKind::Pospace
-                    | ConsensusKind::StorageAttestation(_)
                     | ConsensusKind::AiInference
             );
         Self::with_attestation(
@@ -264,7 +263,6 @@ impl FinalityGuarantee {
             | ConsensusKind::Dag
             | ConsensusKind::Poh
             | ConsensusKind::Pospace
-            | ConsensusKind::StorageAttestation(_)
             | ConsensusKind::AiInference => Self {
                 reversibility: FinalityReversibility::DeterministicQuorum,
                 quantum_posture: quorum_q,

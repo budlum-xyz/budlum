@@ -493,11 +493,10 @@ pub fn execute_shared_security_tx(
             domain_key,
             registrar,
         } => {
-            let domain = state
-                .settlement
-                .domains
-                .get(*domain_key)
-                .ok_or_else(|| refused("shared security registrar names an unregistered domain"))?;
+            let domain =
+                state.settlement.domains.get(*domain_key).ok_or_else(|| {
+                    refused("shared security registrar names an unregistered domain")
+                })?;
             if domain.status != crate::domain::types::DomainStatus::Active {
                 return Err(refused(
                     "shared-security registrar names an inactive domain",
@@ -546,7 +545,9 @@ fn observe(
         return Err(refused("shared security allocation names no validator"));
     }
     if allocation.bls_public_key.len() != BLS_PUBLIC_KEY_BYTES {
-        return Err(refused("shared security allocation BLS key has the wrong length"));
+        return Err(refused(
+            "shared security allocation BLS key has the wrong length",
+        ));
     }
     let domain = state
         .settlement
@@ -571,7 +572,9 @@ fn observe(
         .cloned()
         .ok_or_else(|| refused("the domain has no shared security registrar"))?;
     if evidence.chain.domain_id() != domain_key {
-        return Err(refused("shared security evidence comes from another domain"));
+        return Err(refused(
+            "shared security evidence comes from another domain",
+        ));
     }
     let attested_on = source.external_chain();
     if evidence.chain != attested_on {
@@ -649,7 +652,9 @@ fn observe(
     let op_key = source.operator_map_key(&allocation.eth_operator);
     let registry = &mut state.settlement.shared_security;
     if registry.used_messages.contains(&message_id) {
-        return Err(refused("shared security allocation event has already been used"));
+        return Err(refused(
+            "shared security allocation event has already been used",
+        ));
     }
     if registry.used_messages.len() >= MAX_USED_ALLOCATION_MESSAGES {
         return Err(refused("shared security replay set is full"));

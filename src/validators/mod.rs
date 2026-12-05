@@ -173,7 +173,8 @@ impl SeatFields {
             },
         )?;
         if self.leader_commitment.length == 0
-            || self.leader_commitment.length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
+            || self.leader_commitment.length
+                > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
         {
             return Err(ValidatorError::new(
                 "validator_seat_leader_commitment",

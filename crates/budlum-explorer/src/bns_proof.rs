@@ -2,7 +2,7 @@
 //!
 //! # Content addressing does not solve this
 //!
-//! A node that answers `ayaz.bud` with an attacker's manifest identity shows a
+//! A node that answers `ayaz.bud` with an attacker's content identity shows a
 //! page that is **verified and wrong**: the bytes are consistent with their
 //! hash, but that hash does not belong to the name that was asked for. Byte
 //! verification says nothing here, because what is wrong is not the bytes, it

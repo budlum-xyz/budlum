@@ -579,23 +579,6 @@ mod rpc_tests {
     }
 
     #[tokio::test]
-    async fn social_delete_is_refused_outside_a_block() {
-        let (_server, bc) = setup().await;
-        let auth = crate::storage::GrantAuthorization {
-            owner_key: [0u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
-            signature: Vec::new(),
-        };
-        let err = bc
-            .social_delete(crate::storage::ContentId::of(b"x"), auth, 1)
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("state-root") && err.contains("bud_sendRawTransaction"),
-            "the refusal must name the diverging root and the door that does work, got: {err}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_rpc_block_methods() {
         let (server, bc) = setup().await;
         let block_number = server.block_number().await.unwrap();
@@ -1359,103 +1342,6 @@ mod rpc_tests {
         );
     }
 
-    ///  lock, grant rows. The three grant writes change state-root
-    /// bearing rows, so every call is refused and the refusal names the
-    /// transaction door. Nothing is written, and the read side still answers.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[tokio::test]
-    async fn view_grant_writes_refuse_and_name_their_transaction_door() {
-        let (server, _chain) = setup().await;
-        let key = crate::crypto::primitives::WalletKeyPair::generate().public_key_bytes();
-        let auth = serde_json::json!({
-            "ownerPublicKey": format!("0x{}", hex::encode(key)),
-            "signature": "0x",
-        });
-        let content_id = format!("0x{}", "11".repeat(32));
-        let key_id = format!("0x{}", "22".repeat(32));
-
-        let issued = server
-            .storage_issue_view_grant(
-                content_id.clone(),
-                Some(auth.clone()),
-                None,
-                key_id.clone(),
-                "public".to_string(),
-                1,
-            )
-            .await
-            .expect_err("issuing a grant is a block transaction");
-        assert_eq!(issued.code(), -32602);
-        let revoked = server
-            .storage_revoke_view_grant(0, Some(auth.clone()), 1)
-            .await
-            .expect_err("revoking a grant is a block transaction");
-        let deleted = server
-            .storage_social_delete(content_id.clone(), Some(auth), 1)
-            .await
-            .expect_err("a social delete is a block transaction");
-
-        for (err, door) in [
-            (issued, "StorageTx::IssueViewGrant"),
-            (revoked, "StorageTx::RevokeViewGrant"),
-            (deleted, "StorageTx::SocialDelete"),
-        ] {
-            assert!(
-                err.message().contains(door) && err.message().contains("bud_sendRawTransaction"),
-                "the refusal must name {door} and the door that carries it, got: {}",
-                err.message()
-            );
-        }
-
-        let listing = server
-            .storage_list_view_grants(content_id, true)
-            .await
-            .unwrap();
-        assert_eq!(
-            listing["count"],
-            serde_json::json!(0),
-            "a refused write registers nothing"
-        );
-        assert_eq!(
-            server
-                .storage_list_view_grants("0xshort".to_string(), true)
-                .await
-                .unwrap_err()
-                .code(),
-            -32602,
-            "a malformed content id is a client error"
-        );
-        let viewer = format!("0x{}", hex::encode([7u8; 32]));
-        let owner = format!("0x{}", hex::encode([8u8; 32]));
-        let answer = server
-            .storage_may_view(
-                format!("0x{}", "11".repeat(32)),
-                viewer,
-                key_id.clone(),
-                owner.clone(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            answer.get("allowed").is_some(),
-            "a read that cannot answer is an error, not a silent default: {answer}"
-        );
-        assert_eq!(
-            server
-                .storage_may_view(
-                    format!("0x{}", "11".repeat(32)),
-                    "not-an-address".to_string(),
-                    key_id,
-                    owner,
-                )
-                .await
-                .unwrap_err()
-                .code(),
-            -32602,
-            "a viewer that cannot be parsed is refused by name"
-        );
-    }
-
     /// . The bridge and relayer reads answer on an empty chain and
     /// refuse a malformed id instead of answering `null`: absence is a claim,
     /// and a caller cannot tell it from a typo it should fix.
@@ -2084,7 +1970,7 @@ mod rpc_tests {
             VerifiedSymbolItem,
         };
         use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::content_id::ContentId;
+        use crate::storage::bud3::ContentId;
 
         let profile = Profile {
             id: 0,
@@ -2150,7 +2036,7 @@ mod rpc_tests {
             .nft_registry
             .mint(
                 alice,
-                ContentId(pub_up.record.content_id.digest),
+                ContentId::from_public_digest(pub_up.record.content_id.digest, 0),
                 0,
                 Some("Alice".to_string()),
             )
@@ -2186,7 +2072,7 @@ mod rpc_tests {
         let listed_owner = alice;
         let listed_asset = DataAsset::new(
             listed_owner,
-            crate::storage::ContentId([0x77u8; 32]),
+            crate::storage::bud3::ContentId::from_public_digest([0x77u8; 32], 0),
             [0x66; 32],
             false,
         );
@@ -2199,7 +2085,7 @@ mod rpc_tests {
             .marketplace
             .protected_content
             .bind(
-                crate::storage::ContentId([0x77u8; 32]),
+                crate::storage::bud3::ContentId::from_public_digest([0x77u8; 32], 0),
                 listed_asset_id,
                 listed_owner,
                 listed_owner,
@@ -2477,7 +2363,7 @@ mod rpc_tests {
             VerifiedSymbolItem,
         };
         use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::content_id::ContentId;
+        use crate::storage::bud3::ContentId;
 
         let profile = Profile {
             id: 0,
@@ -2539,7 +2425,7 @@ mod rpc_tests {
             .nft_registry
             .mint(
                 alice,
-                ContentId(sealed_up.record.content_id.digest),
+                ContentId::from_public_digest(sealed_up.record.content_id.digest, 0),
                 10,
                 Some("AliceSealed".to_string()),
             )
@@ -3084,13 +2970,13 @@ mod rpc_tests {
     async fn data_market_prepare_purchase_ok_and_refused() {
         use crate::crypto::primitives::KeyPair;
         use crate::pollen::{MarketplaceRegistry, SaleAuthorization, Signature64};
-        use crate::storage::ContentId;
+        use crate::storage::bud3::ContentId;
 
         let seller_keys = KeyPair::from_seed(&[0x41; 32]).unwrap();
         let seller = Address::from(seller_keys.public_key_bytes());
         let buyer_keys = KeyPair::from_seed(&[0x42; 32]).unwrap();
         let buyer = Address::from(buyer_keys.public_key_bytes());
-        let asset = DataAsset::new(seller, ContentId::of(b"rpc sale"), [0x51; 32], true);
+        let asset = DataAsset::new(seller, ContentId::public(b"rpc sale"), [0x51; 32], true);
         let mut authorization =
             SaleAuthorization::new_unsigned(asset.asset_id, seller, 7, 0, 1_000, 2, [0x52; 32]);
         authorization.seller_signature =
@@ -4390,7 +4276,7 @@ mod rpc_tests {
         tokio::spawn(async move { remote_actor.run().await });
 
         let port = free_loopback().await.port();
-        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, None, None).unwrap();
+        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, false).unwrap();
         let remote_pm = remote_node.peer_manager.clone();
         remote_node
             .listen_multiaddr(&format!("/ip4/127.0.0.1/tcp/{port}"))
@@ -4590,7 +4476,7 @@ mod rpc_tests {
         tokio::spawn(async move { remote_actor.run().await });
 
         let port = free_loopback().await.port();
-        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, None, None).unwrap();
+        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, false).unwrap();
         let remote_pm = remote_node.peer_manager.clone();
         remote_node
             .listen_multiaddr(&format!("/ip4/127.0.0.1/tcp/{port}"))

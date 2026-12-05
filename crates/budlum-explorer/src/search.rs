@@ -122,12 +122,12 @@ pub fn run<V: ChainView>(view: &V, query: &Query) -> SearchResult {
         Query::BudAddress(address) => account_hit(view, address),
         Query::ContentId(id) => openable(
             format!("bud://0x{}", hex::encode(id)),
-            "B.U.D. content manifest id: verified once its manifest and shards are fetched",
+            "B.U.D. content id: verified once its bytes are fetched and hashed",
             Claim::new(
                 "bud-content",
                 Strength::RpcClaimOnly,
-                "the content id was classified, but no manifest or shard bytes have been \
-                 fetched yet",
+                "the content id was classified, but its bytes have not been fetched \
+                 yet",
             ),
         ),
         Query::EvmAddress(address) => evm_hit(address),

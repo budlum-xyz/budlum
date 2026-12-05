@@ -269,28 +269,6 @@ enum Command {
         #[arg(long, required = true)]
         local_asset: String,
     },
-    /// Print the digest a storage operator signs to accept a deal, after
-    /// measuring the shard bytes it will be challenged for.
-    DealConsentDigest {
-        /// The chain the deal opens on.
-        #[arg(long, required = true)]
-        chain_id: u64,
-        /// The account that pays for the deal (hex).
-        #[arg(long, required = true)]
-        payer: String,
-        /// The payer's account nonce the deal transaction will carry.
-        #[arg(long, required = true)]
-        nonce: u64,
-        /// JSON file holding the deal body.
-        #[arg(long, required = true)]
-        deal: std::path::PathBuf,
-        /// JSON file holding the content manifest the deal names.
-        #[arg(long, required = true)]
-        manifest: std::path::PathBuf,
-        /// File holding the exact shard bytes.
-        #[arg(long, required = true)]
-        shard: std::path::PathBuf,
-    },
     /// Print and check one epoch's 40 / 50 / 10 security-pool split.
     RewardPool {
         /// Epoch whose calendar budget is split.
@@ -2069,8 +2047,12 @@ fn run_validator_hcle(
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
     let seed = budlum_core::consensus::hash_chain_election::read_seed_file(seed_file)?;
     let chain_id = node_chain_id(rpc_url)?;
-    let chain = budlum_core::consensus::hash_chain_election::chain_for_network(keys.address().0, seed, chain_id)
-        .map_err(|e| format!("HCLE chain: {e:?}"))?;
+    let chain = budlum_core::consensus::hash_chain_election::chain_for_network(
+        keys.address().0,
+        seed,
+        chain_id,
+    )
+    .map_err(|e| format!("HCLE chain: {e:?}"))?;
     let sent = send_signed(
         rpc_url,
         &keys,
@@ -4434,30 +4416,6 @@ fn run_bridge_asset_id(domain: u32, local_asset: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_deal_consent_digest(
-    chain_id: u64,
-    payer: &str,
-    nonce: u64,
-    deal: &std::path::Path,
-    manifest: &std::path::Path,
-    shard: &std::path::Path,
-) -> Result<(), String> {
-    let read = |path: &std::path::Path| {
-        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
-    };
-    let payer = parse_address(payer.strip_prefix("0x").unwrap_or(payer))?;
-    let digest = budlum_core::domain::operator_open_deal_consent_digest(
-        chain_id,
-        &payer,
-        nonce,
-        &read(deal)?,
-        &read(manifest)?,
-        &read(shard)?,
-    )?;
-    println!("deal consent digest: 0x{}", hex::encode(digest));
-    Ok(())
-}
-
 fn run_reward_pool(epoch: u64) -> Result<(), String> {
     use budlum_core::tokenomics::reward_pool::{
         split_epoch_budget, storage_share, storage_share_for, RewardPoolSchedule, RewardPoolSplit,
@@ -4844,14 +4802,6 @@ fn main() {
             domain,
             local_asset,
         } => run_bridge_asset_id(*domain, local_asset),
-        Command::DealConsentDigest {
-            chain_id,
-            payer,
-            nonce,
-            deal,
-            manifest,
-            shard,
-        } => run_deal_consent_digest(*chain_id, payer, *nonce, deal, manifest, shard),
         Command::RewardPool { epoch } => run_reward_pool(*epoch),
         Command::Notary { action } => run_notary(action),
         Command::EventBus { action } => run_event_bus(action),

@@ -1609,7 +1609,7 @@ fn reject_unregistered_set_for_bridge(
 /// `ceil(3 * 2 / 3) = 2` is met, so the commitment finalizes. Every
 /// stake-weighted adapter here already binds its validator set to
 /// `domain.validator_set_hash` (`PoSFinalityAdapter`, `BftFinalityAdapter`,
-/// and both certificate branches of `StorageAttestationFinalityAdapter`); the
+/// and both certificate branches of `AttestationQuorumFinality`); the
 /// two count-weighted `PoA` branches were the ones that did not.
 ///
 /// A domain with a zero `validator_set_hash` has no registered set to compare
@@ -1933,7 +1933,7 @@ fn verify_bft_cert(
       // string to the snapshot's and never re-derives either, so a proof
       // whose set hash parses to nothing would otherwise name its own
       // validator set and sign with it. The PoS adapter and both branches
-      // of the storage attestation adapter already refuse here; this was
+      // of the attestation quorum adapter already refuse here; this was
       // the one remaining fall-through.
     let decoded_set_hash = hex::decode(&validator_snapshot.set_hash)
         .ok()
@@ -2087,12 +2087,15 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
     }
 }
 
+/// The attester-quorum check shared by attestation domains: a registered
+/// authority set (PoA, Ed25519 retired by the registry) or a registered
+/// stake set (PoS or BFT certificate) signed this commitment.
 #[derive(Debug, Clone, Default)]
-pub struct StorageAttestationFinalityAdapter;
+pub(crate) struct AttestationQuorumFinality;
 
-impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
+impl DomainFinalityAdapter for AttestationQuorumFinality {
     fn adapter_name(&self) -> &'static str {
-        crate::domain::types::STORAGE_ATTESTATION_ADAPTER
+        crate::domain::types::AI_INFERENCE_ADAPTER
     }
 
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
@@ -2143,12 +2146,12 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation Ed25519 scheme is retired by registry".into(),
+                        "Attestation quorum Ed25519 scheme is retired by registry".into(),
                     ));
                 }
                 if authorities.is_empty() || signatures.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Empty storage attestation signatures".into(),
+                        "Empty attestation quorum signatures".into(),
                     ));
                 }
                 let authority_set: std::collections::BTreeSet<crate::core::address::Address> =
@@ -2159,7 +2162,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 if let Some(rejected) = reject_unregistered_poa_authorities(
                     domain,
                     &authority_set,
-                    "Storage attestation",
+                    "Attestation quorum",
                 )? {
                     return Ok(rejected);
                 }
@@ -2168,7 +2171,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 for sig in signatures {
                     if !authority_set.contains(&sig.authority) {
                         return Ok(FinalityStatus::Rejected(
-                            "Storage attestation signature from unlisted authority".into(),
+                            "Attestation quorum signature from unlisted authority".into(),
                         ));
                     }
                     if crate::crypto::primitives::verify_signature(
@@ -2179,7 +2182,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .is_err()
                     {
                         return Ok(FinalityStatus::Rejected(
-                            "Storage attestation signature verification failed".into(),
+                            "Attestation quorum signature verification failed".into(),
                         ));
                     }
                     valid_signers.insert(sig.authority);
@@ -2200,7 +2203,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BLS12-381 scheme is retired by registry".into(),
+                        "Attestation quorum BLS12-381 scheme is retired by registry".into(),
                     ));
                 }
                 // Real PoS verification - same checks as
@@ -2208,35 +2211,35 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 // Checked agg_sig_bls.is_empty and height/hash match, which
                 // Allowed a fake agg_sig_bls to pass if height/hash matched.
                 if let Some(rejected) =
-                    reject_unregistered_set_for_bridge(domain, "Storage attestation PoS")
+                    reject_unregistered_set_for_bridge(domain, "Attestation quorum PoS")
                 {
                     return Ok(rejected);
                 }
                 if validator_snapshot.validators.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS validator set is empty".into(),
+                        "Attestation quorum PoS validator set is empty".into(),
                     ));
                 }
                 if cert.chain_id != domain.domain_chain_id {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation PoS cert chain id {} does not match domain {} chain id {}",
+                        "Attestation quorum PoS cert chain id {} does not match domain {} chain id {}",
                         cert.chain_id, domain.id, domain.domain_chain_id
                     )));
                 }
                 if cert.checkpoint_height != commitment.domain_height {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert height mismatch".into(),
+                        "Attestation quorum PoS cert height mismatch".into(),
                     ));
                 }
                 let commitment_hash = hex::encode(commitment.domain_block_hash);
                 if cert.checkpoint_hash != commitment_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert hash mismatch".into(),
+                        "Attestation quorum PoS cert hash mismatch".into(),
                     ));
                 }
                 if validator_snapshot.set_hash != cert.set_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert set hash does not match validator snapshot"
+                        "Attestation quorum PoS cert set hash does not match validator snapshot"
                             .into(),
                     ));
                 } // A set hash that cannot be decoded is a refusal, not a step
@@ -2248,7 +2251,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .filter(|bytes| bytes.len() == 32)
                     .ok_or_else(|| {
                         FinalityError(format!(
-                            "storage attestation PoS finality proof validator set hash is not 32 bytes of hex: {:?}",
+                            "attestation quorum PoS finality proof validator set hash is not 32 bytes of hex: {:?}",
                             validator_snapshot.set_hash
                         ))
                     })?;
@@ -2256,27 +2259,25 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 snapshot_set_hash.copy_from_slice(&decoded_set_hash);
                 if let Err(e) = validator_snapshot.validate_metadata() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation PoS validator snapshot metadata invalid: {e}"
+                        "Attestation quorum PoS validator snapshot metadata invalid: {e}"
                     )));
                 }
                 if domain.validator_set_hash != [0u8; 32]
                     && snapshot_set_hash != domain.validator_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS validator snapshot does not match registered domain set".into(),
+                        "Attestation quorum PoS validator snapshot does not match registered domain set".into(),
                     ));
                 }
                 if commitment.validator_set_hash != [0u8; 32]
                     && commitment.validator_set_hash != snapshot_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS commitment validator set does not match finality proof".into(),
+                        "Attestation quorum PoS commitment validator set does not match finality proof".into(),
                     ));
                 }
                 cert.verify(validator_snapshot).map_err(|e| {
-                    FinalityError(format!(
-                        "Invalid storage attestation PoS finality cert: {e}"
-                    ))
+                    FinalityError(format!("Invalid attestation quorum PoS finality cert: {e}"))
                 })?;
                 Ok(FinalityStatus::Finalized)
             }
@@ -2288,47 +2289,47 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT BLS12-381 scheme is retired by registry".into(),
+                        "Attestation quorum BFT BLS12-381 scheme is retired by registry".into(),
                     ));
                 }
                 // Real BFT verification - same checks as
                 // BftFinalityAdapter (lines 665-730). Previously this branch only
                 // Checked agg_sig_bls.is_empty and height/hash match.
                 if let Some(rejected) =
-                    reject_unregistered_set_for_bridge(domain, "Storage attestation BFT")
+                    reject_unregistered_set_for_bridge(domain, "Attestation quorum BFT")
                 {
                     return Ok(rejected);
                 }
                 if validator_snapshot.validators.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT validator set is empty".into(),
+                        "Attestation quorum BFT validator set is empty".into(),
                     ));
                 }
                 if *commit_hash != commitment.domain_block_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT commit hash does not match commitment".into(),
+                        "Attestation quorum BFT commit hash does not match commitment".into(),
                     ));
                 }
                 if cert.chain_id != domain.domain_chain_id {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation BFT cert chain id {} does not match domain {} chain id {}",
+                        "Attestation quorum BFT cert chain id {} does not match domain {} chain id {}",
                         cert.chain_id, domain.id, domain.domain_chain_id
                     )));
                 }
                 if cert.checkpoint_height != commitment.domain_height {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert height mismatch".into(),
+                        "Attestation quorum BFT cert height mismatch".into(),
                     ));
                 }
                 let commitment_hash = hex::encode(commitment.domain_block_hash);
                 if cert.checkpoint_hash != commitment_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert hash mismatch".into(),
+                        "Attestation quorum BFT cert hash mismatch".into(),
                     ));
                 }
                 if validator_snapshot.set_hash != cert.set_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert set hash does not match validator snapshot"
+                        "Attestation quorum BFT cert set hash does not match validator snapshot"
                             .into(),
                     ));
                 } // A set hash that cannot be decoded is a refusal, not a step
@@ -2340,7 +2341,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .filter(|bytes| bytes.len() == 32)
                     .ok_or_else(|| {
                         FinalityError(format!(
-                            "storage attestation BFT finality proof validator set hash is not 32 bytes of hex: {:?}",
+                            "attestation quorum BFT finality proof validator set hash is not 32 bytes of hex: {:?}",
                             validator_snapshot.set_hash
                         ))
                     })?;
@@ -2348,32 +2349,30 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 snapshot_set_hash.copy_from_slice(&decoded_set_hash);
                 if let Err(e) = validator_snapshot.validate_metadata() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation BFT validator snapshot metadata invalid: {e}"
+                        "Attestation quorum BFT validator snapshot metadata invalid: {e}"
                     )));
                 }
                 if domain.validator_set_hash != [0u8; 32]
                     && snapshot_set_hash != domain.validator_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT validator snapshot does not match registered domain set".into(),
+                        "Attestation quorum BFT validator snapshot does not match registered domain set".into(),
                     ));
                 }
                 if commitment.validator_set_hash != [0u8; 32]
                     && commitment.validator_set_hash != snapshot_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT commitment validator set does not match finality proof".into(),
+                        "Attestation quorum BFT commitment validator set does not match finality proof".into(),
                     ));
                 }
                 cert.verify(validator_snapshot).map_err(|e| {
-                    FinalityError(format!(
-                        "Invalid storage attestation BFT finality cert: {e}"
-                    ))
+                    FinalityError(format!("Invalid attestation quorum BFT finality cert: {e}"))
                 })?;
                 Ok(FinalityStatus::Finalized)
             }
             _ => Ok(FinalityStatus::Rejected(
-                "Unsupported or unverified storage attestation proof format".into(),
+                "Unsupported or unverified attestation quorum proof format".into(),
             )),
         }
     }
@@ -2387,8 +2386,8 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
 /// question is the same one every other attestation domain answers: did
 /// enough registered attesters sign *this* commitment.
 ///
-/// This exists as its own type rather than reusing
-/// [`StorageAttestationFinalityAdapter`] because of the name. Registration
+/// This exists as its own type rather than reusing a shared attestation
+/// adapter because of the name. Registration
 /// requires `finality_adapter == "ai-inference-threshold"`
 /// (`blockchain.rs`), and the runtime path re-checks the selected adapter's
 /// `adapter_name()` against that same field. Pointing the `AiInference` arm at
@@ -2404,7 +2403,6 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
 /// PoA                record=poa-authority-quorum   runtime=poa-authority-quorum   OK
 /// Bft                record=bft-quorum-commit      runtime=bft-quorum-commit      OK
 /// Zk                 record=zk-proof-verification  runtime=zk-proof-verification  OK
-/// StorageAttestation record=storage-attestation-v1 runtime=storage-attestation-v1 OK
 /// AiInference        record=ai-inference-threshold runtime=storage-attestation-v1 DISAGREES
 /// ```
 ///
@@ -2419,7 +2417,7 @@ impl DomainFinalityAdapter for AiInferenceFinalityAdapter {
     }
 
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
-        StorageAttestationFinalityAdapter.observed_schemes(proof)
+        AttestationQuorumFinality.observed_schemes(proof)
     }
 
     fn verify_finality(
@@ -2443,7 +2441,7 @@ impl DomainFinalityAdapter for AiInferenceFinalityAdapter {
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        StorageAttestationFinalityAdapter.verify_finality_in(registry, domain, commitment, proof)
+        AttestationQuorumFinality.verify_finality_in(registry, domain, commitment, proof)
     }
 }
 
@@ -5015,30 +5013,28 @@ mod tests {
         );
     }
 
-    /// The two certificate branches of the storage-attestation adapter carry
+    /// The two certificate branches of the attestation-quorum check carry
     /// The same silent fall-through as
     /// `pos_finality_refuses_a_set_hash_it_cannot_decode`: the checks that bind
     /// The proof's validator set to the registered one sit inside a
     /// `hex::decode(..).len() == 32` guard with no else, and the string arrives
     /// Inside the proof.
     #[test]
-    fn storage_attestation_refuses_a_set_hash_it_cannot_decode() {
+    fn attestation_quorum_refuses_a_set_hash_it_cannot_decode() {
         use crate::chain::finality::ValidatorEntry;
         use crate::crypto::primitives::KeyPair;
 
-        let adapter = StorageAttestationFinalityAdapter;
+        let adapter = AiInferenceFinalityAdapter;
         // Bridge off, for the same reason as the PoS twin above.
         let mut domain = default_domain(
             5,
-            ConsensusKind::StorageAttestation(crate::domain::StorageDomainParams::default()),
+            ConsensusKind::AiInference,
             45262,
-            crate::domain::types::STORAGE_ATTESTATION_ADAPTER,
+            crate::domain::types::AI_INFERENCE_ADAPTER,
             0,
         );
         domain.bridge_enabled = false;
-        let mut commitment = commitment(ConsensusKind::StorageAttestation(
-            crate::domain::StorageDomainParams::default(),
-        ));
+        let mut commitment = commitment(ConsensusKind::AiInference);
         commitment.domain_id = 5;
 
         let kp = KeyPair::generate().unwrap();
@@ -5075,10 +5071,10 @@ mod tests {
                     validator_snapshot: snapshot.clone(),
                 },
             )
-            .expect_err("storage attestation PoS must not fall through an undecodable set hash");
+            .expect_err("attestation quorum PoS must not fall through an undecodable set hash");
         assert!(
             err.0.contains("set hash"),
-            "storage attestation PoS branch fell through to: {}",
+            "attestation quorum PoS branch fell through to: {}",
             err.0
         );
 
@@ -5093,34 +5089,26 @@ mod tests {
                     validator_snapshot: snapshot,
                 },
             )
-            .expect_err("storage attestation BFT must not fall through an undecodable set hash");
+            .expect_err("attestation quorum BFT must not fall through an undecodable set hash");
         assert!(
             err.0.contains("set hash"),
-            "storage attestation BFT branch fell through to: {}",
+            "attestation quorum BFT branch fell through to: {}",
             err.0
         );
     }
 
     #[test]
-    fn test_storage_attestation_finality_enforces_cryptographic_signatures_and_quorum() {
+    fn attestation_quorum_finality_enforces_cryptographic_signatures_and_quorum() {
         use crate::crypto::primitives::KeyPair;
-        let adapter = StorageAttestationFinalityAdapter;
+        let adapter = AiInferenceFinalityAdapter;
         let mut domain = default_domain(
             5,
-            crate::domain::ConsensusKind::StorageAttestation(crate::domain::StorageDomainParams {
-                min_operator_bond: 100,
-                require_merkle_proof: false,
-                chunk_size: 1024,
-                challenge_interval: 10,
-                ..Default::default()
-            }),
+            crate::domain::ConsensusKind::AiInference,
             45262,
-            crate::domain::types::STORAGE_ATTESTATION_ADAPTER,
+            crate::domain::types::AI_INFERENCE_ADAPTER,
             0,
         );
-        let mut commitment = commitment(crate::domain::ConsensusKind::StorageAttestation(
-            crate::domain::StorageDomainParams::default(),
-        ));
+        let mut commitment = commitment(crate::domain::ConsensusKind::AiInference);
         commitment.domain_id = 5;
 
         assert!(matches!(
@@ -6418,7 +6406,7 @@ mod tests {
             FinalityStatus::Finalized
         );
 
-        // 4. StorageAttestation & AiInference accept composite PoAPq for mainnet finality.
+        // 4. AiInference accepts composite PoAPq for mainnet finality.
         let mut ai_domain = default_domain(
             34,
             ConsensusKind::AiInference,

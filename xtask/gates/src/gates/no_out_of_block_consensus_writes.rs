@@ -92,7 +92,6 @@ const CALLS: &[(&str, Class)] = &[
     ("pq_sealed_heights", Read),
     ("pq_stage_observation", NodeLocal),
     ("quantum_view", Read),
-    ("storage_economics_events", Read),
     ("try_reorg_suffix", BlockPath),
     ("get_transaction_receipt", Read),
     ("get_validator_set_hash", Read),
@@ -147,20 +146,15 @@ const READ_PREFIXES: &[&str] = &[
 ];
 
 /// Read methods whose names no prefix above covers, matched exactly: an
-/// identity record and credential lookup, a protected-content lookup, the
-/// coding-audit answer check (`&self`, it judges an answer and stores
-/// nothing), and the admission-fee quote (`&self`, it only computes a fee).
+/// identity record and credential lookup, a protected-content lookup, and
+/// the admission-fee quote (`&self`, it only computes a fee).
 const READ_NAMES: &[&str] = &[
     "record",
     "credential",
     "asset_for",
-    "verify_coding_audit",
     "delegations_for",
     "delegation_unbonding_for",
     "latest",
-    "deals_for_manifest",
-    "deals_for_shard",
-    "under_replicated_shards",
     // The fee floor is a pure `&self` calculation shared by admission and
     // `bud_estimateGas`. `chain_actor` answers `get_required_fee` with it;
     // reading the quote never writes consensus state.

@@ -43,7 +43,7 @@ fn mint_bud3_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8
         .nft_registry
         .mint(
             owner,
-            crate::storage::content_id::ContentId(key),
+            crate::storage::bud3::ContentId::from_public_digest(key, 0),
             state.epoch_index,
             None,
         )

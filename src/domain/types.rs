@@ -2,7 +2,6 @@ use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::finality_adapter::FinalityProof;
-use crate::domain::storage_params::StorageDomainParams;
 use serde::{Deserialize, Serialize};
 
 pub type DomainId = u32;
@@ -24,15 +23,6 @@ pub const POW_HEADER_CHAIN_ADAPTER: &str = "pow-header-chain-v1";
 /// at the committed header and must be at least that deep.
 pub const BITCOIN_SPV_ADAPTER: &str = "bitcoin-spv-v1";
 
-/// Canonical name of the storage-attestation domain finality adapter.
-///
-/// Set as the `ConsensusDomain::finality_adapter` value when registering a
-/// `StorageAttestation` domain. Distinct from the `PoW` header-chain adapter
-/// (`POW_HEADER_CHAIN_ADAPTER`) because storage finality is **not** the same
-/// Shape as bounded-PoW header finality (will introduce
-/// `StorageFinalityAdapter`, vision +).
-pub const STORAGE_ATTESTATION_ADAPTER: &str = "storage-attestation-v1";
-
 /// Set as the `ConsensusDomain::finality_adapter` value when registering an
 /// `AiInference` domain.
 ///
@@ -50,16 +40,6 @@ pub enum ConsensusKind {
     Bft,
     Zk,
     Custom(String),
-    /// B.U.D. Storage `ConsensusDomain`.
-    ///
-    /// Carries the bounded `StorageDomainParams` so the type system forces
-    /// Every consumer to handle the storage-specific limits. We use a new
-    /// Enum variant (not `Custom("StorageProofOfReplication")`) because the
-    /// Parameter bundle is part of the consensus surface plan
-    /// section 3.1: "do not invent a new hash function" and "do not invent a
-    /// new bridge protocol" - but it IS a new domain kind that needs its own
-    /// typing.
-    StorageAttestation(StorageDomainParams),
     /// AI Inference Consensus Domain (Paradigma).
     ///
     /// AI Inference operates as a first-class consensus domain in the
@@ -68,8 +48,7 @@ pub enum ConsensusKind {
     /// That are committed to the `GlobalBlockHeader.ai_root`.
     ///
     /// This is NOT a separate blockchain - it's an attestation domain
-    /// Within Budlum's multi-consensus architecture, analogous to
-    /// `StorageAttestation` for B.U.D. but for AI verification.
+    /// Within Budlum's multi-consensus architecture.
     AiInference,
     Dag,
     Poh,
@@ -84,25 +63,12 @@ impl ConsensusKind {
             Self::PoA => b"poa".to_vec(),
             Self::Bft => b"bft".to_vec(),
             Self::Zk => b"zk".to_vec(),
-            Self::StorageAttestation(params) => {
-                // Tag + parameters: distinct from any `Custom(...)` string so
-                // Downstream code that already pattern-matches on `as_bytes`
-                // Can recognize storage domains unambiguously.
-                let mut out = b"storage_attestation:".to_vec();
-                out.extend_from_slice(&crate::domain::storage_params::storage_params_bytes(params));
-                out
-            }
             Self::AiInference => b"ai_inference".to_vec(),
             Self::Dag => b"dag".to_vec(),
             Self::Poh => b"poh".to_vec(),
             Self::Pospace => b"pospace".to_vec(),
             Self::Custom(name) => format!("custom:{name}").into_bytes(),
         }
-    }
-
-    /// Convenience: is this a B.U.D. storage domain?
-    pub const fn is_storage(&self) -> bool {
-        matches!(self, Self::StorageAttestation(_))
     }
 
     /// Convenience: is this an AI Inference domain?

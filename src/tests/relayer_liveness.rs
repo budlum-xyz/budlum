@@ -251,28 +251,27 @@ fn a_relayed_message_must_carry_the_class_derived_for_its_source_domain() {
 #[test]
 fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
     use crate::crypto::facts::QuantumClass;
-    use crate::domain::storage_params::StorageDomainParams;
     use crate::domain::types::ConsensusKind;
     use crate::security::quantum_canary::{CanaryClaim, CanaryId};
 
     let mut bc = fresh_chain();
     let (_, relayer) = bonded_relayer(&mut bc);
-    let mut storage_dom = crate::domain::default_domain(
+    let mut attest_dom = crate::domain::default_domain(
         9,
-        ConsensusKind::StorageAttestation(StorageDomainParams::default()),
+        ConsensusKind::AiInference,
         9009,
-        "storage-attestation-v1",
+        crate::domain::types::AI_INFERENCE_ADAPTER,
         0,
     );
-    storage_dom.bridge_enabled = true;
-    storage_dom.operator_bond = 1_000_000;
+    attest_dom.bridge_enabled = true;
+    attest_dom.operator_bond = 1_000_000;
     bc.state
         .settlement
         .domains
-        .register(storage_dom)
-        .expect("register storage domain");
+        .register(attest_dom)
+        .expect("register attestation domain");
 
-    let build_from_storage = |nonce: u64, class: Option<QuantumClass>| {
+    let build_from_attest = |nonce: u64, class: Option<QuantumClass>| {
         CrossDomainMessage::new(CrossDomainMessageParams {
             source_domain: 9,
             target_domain: 2,
@@ -288,10 +287,10 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
         .with_source_quantum_class(class)
     };
 
-    // Unobserved StorageAttestation domain falls back to Classical, refusing None.
+    // An unobserved attestation domain falls back to Classical, refusing None.
     assert!(bc
         .state
-        .register_relayed_cross_domain_message(&relayer, &build_from_storage(1, None))
+        .register_relayed_cross_domain_message(&relayer, &build_from_attest(1, None))
         .is_err());
 
     // Activate Watch alarm (Ecc192): unanchored Classical intake is held.
@@ -308,7 +307,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
         .state
         .register_relayed_cross_domain_message(
             &relayer,
-            &build_from_storage(2, Some(QuantumClass::Classical)),
+            &build_from_attest(2, Some(QuantumClass::Classical)),
         )
         .expect_err("Watch must hold unanchored Classical domain intake");
     assert!(watch_err.contains("quantum alarm"), "{watch_err}");
@@ -327,7 +326,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
         .state
         .register_relayed_cross_domain_message(
             &relayer,
-            &build_from_storage(3, Some(QuantumClass::Classical)),
+            &build_from_attest(3, Some(QuantumClass::Classical)),
         )
         .expect_err("Restrict must refuse Classical domain intake");
     assert!(restrict_err.contains("quantum alarm"), "{restrict_err}");

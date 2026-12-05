@@ -762,12 +762,8 @@ jobs:
           rc=0
           for g in \
             paid-content-cannot-be-read-for-free \
-            generated-content-is-verifiable \
             bud3-module-claims-do-not-collide \
             bud3-proto-is-total \
-            qr-is-derivative-only \
-            three-is-recipe-only \
-            zero-storage-bytes-are-frozen \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -776,12 +772,8 @@ jobs:
             no-float-in-consensus-paths \
             workflows-cover-every-workspace \
             nightly-workflows-are-required \
-            repair-fires-on-loss \
             ai-inference-reads-but-does-not-generate \
             indexing-is-not-new \
-            derived-content-stays-byte-exact \
-            threshold-rates-share-one-scale \
-            a-derivation-cannot-outlive-its-master \
             reduction-claims-state-both-units \
             readme-definition-block-is-verbatim \
             readme-has-no-placeholders \
@@ -789,10 +781,8 @@ jobs:
             launch-matrix-tests-exist \
             domain-tags \
             serialize-map-keys-are-strings \
-            bud-e2e \
             economy-invariants \
             fork-choice \
-            storage-provider \
             node-classification \
             network-hardening \
             poa-compliance \
@@ -803,12 +793,8 @@ jobs:
           done
           for g in \
             paid-content-cannot-be-read-for-free \
-            generated-content-is-verifiable \
             bud3-module-claims-do-not-collide \
             bud3-proto-is-total \
-            qr-is-derivative-only \
-            three-is-recipe-only \
-            zero-storage-bytes-are-frozen \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -817,12 +803,8 @@ jobs:
             no-float-in-consensus-paths \
             workflows-cover-every-workspace \
             nightly-workflows-are-required \
-            repair-fires-on-loss \
             ai-inference-reads-but-does-not-generate \
             indexing-is-not-new \
-            derived-content-stays-byte-exact \
-            threshold-rates-share-one-scale \
-            a-derivation-cannot-outlive-its-master \
             reduction-claims-state-both-units \
             readme-definition-block-is-verbatim \
             readme-has-no-placeholders \
@@ -833,10 +815,8 @@ jobs:
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           for g in \
-            bud-e2e \
             economy-invariants \
             fork-choice \
-            storage-provider \
             node-classification \
             network-hardening \
             poa-compliance \
@@ -2021,12 +2001,6 @@ jobs:
       # printed here are measurements of a path that is provably equivalent.
       - name: Ratio rayon vs serial throughput
         run: cargo bench --bench ratio_rayon
-      # Erasure parity rows: serial loop against the pool dispatch above the
-      # window, plus the encode->verify reference roundtrip. The step dies
-      # (exit 2, no numbers) if the pool result differs by any byte, so the
-      # printed MB/s always describe an equal-output path.
-      - name: Erasure parity rows rayon vs serial throughput
-        run: cargo bench --bench erasure_rows
       # Aggregation Phase 0 baseline: post-quantum witness bytes and verify
       # time per scheme and per block of 100 and 1000 transfers. The harness
       # exits 2 without numbers if a signature it made does not verify or a
@@ -2595,16 +2569,6 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports
-      # B.U.D. storage cost `epochs * fee_per_epoch`, with no byte count in it,
-      # so a 1 KiB and a 16 MiB shard cost the same for the same duration. The
-      # client picks the size, so this was ordinary use rather than an attack.
-      # The size was never missing: `open_deal` already looks the shard up in
-      # the manifest to check membership, so `ShardRef.size` was in hand where
-      # the price was computed and simply went unread.
-      - name: is storage priced by size + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-is-priced-by-size --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-is-priced-by-size
       # Section 11.5 prices storage in **physical** bytes. The two numbers that
       # are easy to mistake for it are the content length the uploader started
       # from and the symbol count the fountain produced. Pricing either one
@@ -2624,18 +2588,10 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards
-      # Two entry points take a manifest an untrusted caller built.
-      # Registration (now the `StorageTx::RegisterManifest` door) ran
-      # `validate_untrusted`; `open_deal` ran
-      # `verify_id` and stopped, and it is the path that also takes the payer's
-      # money. `verify_id` proves the id derives from the fields present, not
-      # that they agree: `manifest_id` covers k and n, so three data shards
-      # with no parity declared (k=1, n=3) hashes consistently and reports a
-      # loss tolerance of two on an object that survives nothing.
-      - name: is an untrusted manifest fully checked + canary
+      # Evidence a caller supplies names where it came from, and every opcode
+      # carries a test that tries to forge its result.
+      - name: is evidence provenance checked + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- untrusted-manifests-are-fully-validated --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- untrusted-manifests-are-fully-validated
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- evidence-provenance-is-checked --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- evidence-provenance-is-checked
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- every-opcode-has-a-forgery-test --self-test
@@ -2721,17 +2677,6 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- forgery-tests-are-named --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- forgery-tests-are-named
-      # `src/storage/README.md` listed under maturity warnings that redundancy
-      # was replication and there was no parity shard concept. By then
-      # `ShardKind::Parity` existed, `ErasureScheme` was on the manifest and
-      # `erasure.rs` was a working Reed-Solomon coder with sixteen tests;
-      # docs/STORAGE.md now carries current construction status. The old pair
-      # gave one tree opposite answers. A caveat list is only useful while every
-      # entry on it is true.
-      - name: does the readme deny what the code owns + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-does-not-deny-shipped-code --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-does-not-deny-shipped-code
       # The licence is named in LICENSE.md, budzero/LICENSE, every Cargo.toml,
       # the README badge and docs/NOTICE. They once contradicted each other
       # (MIT in one file, Apache-2.0 in the next) and the python check that
@@ -2742,34 +2687,6 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- license-consistency --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- license-consistency
-      # Two storage rules with the same failure mode: the data exists, the
-      # tests pass, and nothing on the operator's path reads it. An operator
-      # that misses a challenge sits out six hours, and a mobile operator may
-      # hold a second copy but never the first. `mobile_self.rs` already
-      # showed how this ends: it held the rule that critical content needs a
-      # paid replica, had tests, and was never called by anything.
-      - name: are storage penalties applied + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-penalties-are-enforced --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-penalties-are-enforced
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- content-encryption-bound --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- content-encryption-bound
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- shard-placement-is-sticky-and-staked --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- shard-placement-is-sticky-and-staked
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- coding-audit-samples-the-relationship --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- coding-audit-samples-the-relationship
-      # The storage challenge verifier named three public inputs the AIR does
-      # not produce for the program it names, so it rejected every proof
-      # including a correct one, and the caller reads a rejection as a wrong
-      # answer and takes the operator's bond. Every test was green because
-      # every one of them passed `test-mock-proof`, which the production path
-      # short-circuits. Designing how the Merkle path reaches the verifier is
-      # a consensus-visible decision; until it is made, the penalty must not
-      # fire on a rejection the chain cannot justify.
-      - name: an unprovable path must not slash + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- uncheckable-proof-paths-do-not-slash --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- uncheckable-proof-paths-do-not-slash
       # B35: the fixed-point slash expression was written out at five call
       # sites across two workspaces, and the narrowing was not spelled the same
       # way in all of them. `as u64` truncated where the Kani mirror panicked,

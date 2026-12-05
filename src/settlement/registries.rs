@@ -509,7 +509,7 @@ fn ulp_domain_kind_for(
             "zk-validity-rollup" | "zkvm" => Some(UlpDomainKind::ZkValidityRollup),
             _ => None,
         },
-        ConsensusKind::StorageAttestation(_) | ConsensusKind::AiInference => None,
+        ConsensusKind::AiInference => None,
     }
 }
 

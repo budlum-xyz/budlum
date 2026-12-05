@@ -48,7 +48,7 @@
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::pollen::AssetId;
-use crate::storage::content_id::ContentId;
+use crate::storage::bud3::ContentId;
 use std::collections::BTreeMap;
 
 /// Why a read of protected content was refused.
@@ -294,7 +294,7 @@ impl ProtectedContent {
         let mut buf = Vec::with_capacity(8 + self.bindings.len() * 64);
         buf.extend_from_slice(&(self.bindings.len() as u64).to_le_bytes());
         for (manifest, asset) in &self.bindings {
-            buf.extend_from_slice(&manifest.0);
+            buf.extend_from_slice(&manifest.digest);
             buf.extend_from_slice(&asset.0);
         }
         hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V1", &buf])
@@ -306,7 +306,7 @@ mod tests {
     use super::*;
 
     fn mid(b: u8) -> ContentId {
-        ContentId([b; 32])
+        ContentId::from_public_digest([b; 32], 0)
     }
     fn aid(b: u8) -> AssetId {
         AssetId([b; 32])

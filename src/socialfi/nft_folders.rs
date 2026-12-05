@@ -162,7 +162,7 @@ impl NftFolderRegistry {
             return Err(SocialFiBud3Error::UnauthorizedSealedObject);
         }
 
-        let legacy_cid = crate::storage::content_id::ContentId(cid.digest);
+        let legacy_cid = crate::storage::bud3::ContentId::from_public_digest(cid.digest, 0);
         // Validate every NFT & B.U.D. 3.0 precondition before mutating `nft_reg`
         // so failed binds never leave orphaned NFTs minted in `nft_reg`.
         let candidate_id = nft_reg.next_id;

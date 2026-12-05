@@ -663,7 +663,7 @@ mod tests {
         let minted_id = nfts
             .mint(
                 alice,
-                crate::storage::content_id::ContentId([0xAA; 32]),
+                crate::storage::bud3::ContentId::from_public_digest([0xAA; 32], 0),
                 1,
                 None,
             )

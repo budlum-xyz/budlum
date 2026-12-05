@@ -874,7 +874,7 @@ mod integration_tests {
         for _ in 1..cp_height {
             let _ = bc.produce_block(validator_addr);
         }
-        let (block, _) = bc.produce_block(validator_addr).unwrap();
+        let block = bc.produce_block(validator_addr).unwrap();
         assert_eq!(block.index, cp_height);
         assert!(is_checkpoint_height_for_chain(block.index, 45262));
 
@@ -1741,8 +1741,7 @@ mod integration_tests {
             handle.clone(),
             libp2p::identity::Keypair::generate_ed25519(),
             true,
-            None,
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(mdns_on.mdns_enabled, cfg!(feature = "p2p-mdns"));
@@ -1751,8 +1750,7 @@ mod integration_tests {
             handle,
             libp2p::identity::Keypair::generate_ed25519(),
             false,
-            None,
-            None,
+            false,
         )
         .unwrap();
         assert!(!mdns_off.mdns_enabled);
@@ -1915,7 +1913,7 @@ mod integration_tests {
             "nothing is applied until a block is produced"
         );
 
-        let (block, _) = bc
+        let block = bc
             .produce_block(Address::from([0x77; 32]))
             .expect("a block is produced");
 

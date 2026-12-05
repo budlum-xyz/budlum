@@ -16,7 +16,6 @@ fn sample_account(nonce: u64) -> QuantumAccount {
         address: QuantumAccount::address_from_public_key(&pk),
         pq_public_key: pk,
         storage_root: [0u8; 32],
-        pact_root: [0u8; 32],
         guardian_root: QuantumAccount::guardian_root(&guardians),
         guardians,
         multisig_threshold: 2,

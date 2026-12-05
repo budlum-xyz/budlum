@@ -30,10 +30,7 @@ use crate::registry::role::roles;
 use crate::registry::PresentationReceipt;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
-use crate::storage::generated::{generate_content, ContentSource};
-use crate::storage::manifest::ShardRef;
-use crate::storage::render::{render_id, RenderFormat};
-use crate::storage::ContentId;
+use crate::storage::bud3::ContentId;
 use libp2p::PeerId;
 use serde_json::Value;
 use std::sync::Arc;
@@ -572,39 +569,9 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .try_mint_balance(&sender_addr, 50_000_000)
         .expect("fund composite account");
 
-    // Register a BNS name bound to a deterministic generated Avatar object so
-    // gateway fetch/render and identity profile/proof-bundle endpoints execute end-to-end.
-    let seed = vec![7u8; 32];
-    let source: ContentSource = serde_json::from_value(serde_json::json!({
-        "Generated": {
-            "generator": "Avatar",
-            "seed": seed,
-            "output_len": 1024u32,
-            "step_budget": 8000u64
-        }
-    }))
-    .expect("deserialize deterministic Avatar descriptor");
-    let ContentSource::Generated(ref avatar_spec) = source else {
-        panic!("expected Generated variant");
-    };
-    let expected_avatar = generate_content(avatar_spec).expect("run deterministic Avatar spec");
-    let shard = ShardRef::from_bytes(0, &expected_avatar);
-    let base_entry = serde_json::from_value(serde_json::json!({
-        "manifest_id": ContentId([0u8; 32]),
-        "total_size": expected_avatar.len() as u64,
-        "shard_count": 1u32,
-        "shards": [shard],
-    }))
-    .expect("deserialize base storage entry");
-    let mut tmp_map = std::mem::take(&mut bc.state.storage_registry.manifests);
-    tmp_map.insert(ContentId([0u8; 32]), base_entry);
-    let entry = tmp_map
-        .remove(&ContentId([0u8; 32]))
-        .expect("pop base entry")
-        .with_source(source);
-    let manifest_cid = entry.manifest_id;
-    tmp_map.insert(manifest_cid, entry);
-    bc.state.storage_registry.manifests = tmp_map;
+    // Register a BNS name bound to a content root so the gateway and the
+    // identity profile/proof-bundle endpoints execute end-to-end.
+    let manifest_cid = ContentId::public(b"studio content");
 
     bc.state
         .bns_registry
@@ -612,7 +579,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .expect("register studio.bud");
     bc.state
         .bns_registry
-        .set_storage("studio.bud", sender_addr, manifest_cid.0, 0, 0)
+        .set_storage("studio.bud", sender_addr, manifest_cid.digest, 0, 0)
         .expect("bind studio.bud to content root");
 
     let (server, chain) = spawn_rpc(bc, RpcMode::Operator);
@@ -624,36 +591,19 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .expect("account Merkle proof resolves funded sender");
     assert!(acct_proof.is_object());
 
-    // 2. bud_gatewayFetchContent & bud_gatewayRenderContent.
-    let fetched_hex = server
+    // 2. bud_gatewayFetchContent: a name whose record holds only a
+    // storage root serves no B.U.D. object, and an unknown name is refused.
+    let fetch_rootless = server
         .gateway_fetch_content("studio.bud".to_string())
         .await
-        .expect("gateway regenerates and verifies studio.bud bytes");
-    assert_eq!(fetched_hex, hex::encode(&expected_avatar));
+        .unwrap_err();
+    assert_eq!(fetch_rootless.code(), -32000);
 
     let fetch_missing = server
         .gateway_fetch_content("unregistered-name.bud".to_string())
         .await
         .unwrap_err();
     assert_eq!(fetch_missing.code(), -32000);
-
-    let rendered = server
-        .gateway_render_content("studio.bud".to_string(), "svg".to_string())
-        .await
-        .expect("gateway renders studio.bud into deterministic SVG");
-    let svg_bytes =
-        hex::decode(rendered["bytes"].as_str().expect("hex svg bytes")).expect("valid svg hex");
-    assert!(svg_bytes.starts_with(b"<svg"));
-    assert_eq!(
-        rendered["renderId"].as_str(),
-        Some(hex::encode(render_id(&RenderFormat::Svg, &svg_bytes)).as_str())
-    );
-
-    let render_bad_fmt = server
-        .gateway_render_content("studio.bud".to_string(), "bmp:64".to_string())
-        .await
-        .unwrap_err();
-    assert_eq!(render_bad_fmt.code(), -32602);
 
     // 3. bud_passportGetProfile & bud_passportGetProofBundle.
     let profile = server
@@ -681,7 +631,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
     assert_eq!(bundle_bad_name.code(), -32602);
 
     // 4. bud_marketPrepareOffer, bud_marketPreparePurchase, bud_hubPrepareRegister.
-    let cid_hex = format!("0x{}", hex::encode(manifest_cid.0));
+    let cid_hex = format!("0x{}", hex::encode(manifest_cid.digest));
     let offer_ok = server
         .market_prepare_offer(sender_hex.clone(), cid_hex.clone(), 2_500)
         .await

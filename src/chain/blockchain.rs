@@ -63,8 +63,6 @@ const MAX_PENDING_SLASHING_EVIDENCE: usize = 64;
 #[cfg(test)]
 pub const EPOCH_LENGTH: u64 = 10;
 
-pub use crate::domain::storage_deal::{StorageEconomicsEvent, StorageEconomicsEventKind};
-
 /// A committed checkpoint header and the material that ties it to a
 /// finalized block: the block's state root reopens, with the header
 /// hash as the summary, to `state_root`
@@ -296,16 +294,6 @@ pub struct Blockchain {
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
 
-/// The storage-economics ledger as it is persisted on its own row
-/// (`STORAGE_ECONOMICS_STATE`).
-///
-/// The same value the storage registry root folds, so a row written here and
-/// the live ledger cannot disagree about what was accounted. It carries the
-/// ledger's own serde shape: `encode`/`decode` above are the only readers and
-/// writers, and a row that does not decode as this shape is refused rather
-/// than patched.
-pub type StorageEconomicsStateSnapshot = crate::domain::storage_deal::StorageEconomicsLedger;
-
 impl Blockchain {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
@@ -448,8 +436,6 @@ impl Blockchain {
                 .set(i64::try_from(self.state.pending_poa_freezes.len()).unwrap_or(i64::MAX));
             m.pending_poa_unfreeze_rows
                 .set(i64::try_from(self.state.pending_poa_unfreezes.len()).unwrap_or(i64::MAX));
-            m.pending_bud_boost_atoms
-                .set(i64::try_from(self.state.pending_bud_boost_share).unwrap_or(i64::MAX));
             m.blocks_produced.inc();
             let head_height = self.chain.last().map_or(0, |block| block.index);
             let lag = head_height.saturating_sub(self.finalized_height);
@@ -486,20 +472,6 @@ impl Blockchain {
             );
             m.bridge_transfer_rows
                 .set(i64::try_from(self.state.bridge_state.transfer_count()).unwrap_or(i64::MAX));
-            m.storage_reallocation_rows.set(
-                i64::try_from(self.state.storage_registry.reallocation_ticket_count())
-                    .unwrap_or(i64::MAX),
-            );
-            m.storage_manifest_rows.set(
-                i64::try_from(self.state.storage_registry.manifest_count()).unwrap_or(i64::MAX),
-            );
-            m.storage_deal_rows
-                .set(i64::try_from(self.state.storage_registry.deal_count()).unwrap_or(i64::MAX));
-            m.storage_challenge_rows.set(
-                i64::try_from(self.state.storage_registry.challenge_count()).unwrap_or(i64::MAX),
-            );
-            m.storage_result_rows
-                .set(i64::try_from(self.state.storage_registry.result_count()).unwrap_or(i64::MAX));
             m.bns_name_rows
                 .set(i64::try_from(self.state.bns_registry.names().len()).unwrap_or(i64::MAX));
             // B15: the two gauges the directive names beside the row count.
@@ -1314,9 +1286,7 @@ impl Blockchain {
             // has already rebuilt them (or the snapshot carried them).
         }
 
-        // The stored-state load above runs AFTER the block-replay loop and
-        // replaces `storage_registry`, which `calculate_state_root` hashes
-        // live: whatever is loaded from disk must equal what the replay
+        // The stored-state load above runs AFTER the block-replay loop: whatever is loaded from disk must equal what the replay
         // produced, otherwise the node's own state root will not match the
         // tip it just replayed. `bridge_root` / `message_root` are cached
         // commitments, re-derived here from the replayed structures so the
@@ -2229,11 +2199,7 @@ impl Blockchain {
             replay_nonce_root: state.bridge_state.replay_root(),
             proposer: block.producer,
             settlement_finality_root: state.settlement_root,
-            storage_root: if state.storage_registry.is_empty() {
-                None
-            } else {
-                Some(state.storage_registry.root())
-            },
+            storage_root: None,
             ai_root: if state.ai_registry.is_empty() {
                 None
             } else {
@@ -2753,11 +2719,7 @@ impl Blockchain {
             replay_nonce_root: self.state.bridge_state.replay_root(),
             proposer,
             settlement_finality_root,
-            storage_root: if self.state.storage_registry.is_empty() {
-                None
-            } else {
-                Some(self.state.storage_registry.root())
-            },
+            storage_root: None,
             // Anchor AI Inference Layer into global settlement.
             // When AiRegistry has any state, its root is committed here;
             // When empty, None ensures no bloat. This fulfills Paradigma
@@ -3298,8 +3260,7 @@ impl Blockchain {
     /// decides a write. What is left is the universal-relayer enqueue, which
     /// lives in node-local bookkeeping with its own persistence, not in the
     /// state root. The executor leaves the event in `pending_bridge_burns` and
-    /// this drains it once the block is applied, the same handoff
-    /// `pending_bud_boost_share` uses.
+    /// this drains it once the block is applied.
     ///
     /// Runs on every node that applies the block, so two nodes with the same
     /// chain produce the same relay queue; a replayed block regenerates the
@@ -5578,47 +5539,6 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Pre-scan a block for `NftBurn` transactions and collect the associated
-    /// Content CIDs from the NFT registry (before the burn removes them).
-    /// Returns a list of `(ContentId, owner_address)` pairs for content that
-    /// should be pruned from the storage registry after block commit.
-    ///
-    /// The list is the authorisation point for every consumer of it: the
-    /// registry prune *and*, through the value both block paths return, the
-    /// node's physical delete worker. `NftMint` accepts an arbitrary content
-    /// id, so a burn proves nothing about the content it names and a cid is
-    /// collected only when the burning account is the manifest's claimant.
-    fn collect_nft_burn_cids_from_state(
-        state: &AccountState,
-        block: &Block,
-    ) -> Vec<(crate::storage::content_id::ContentId, Address)> {
-        let mut cids = Vec::new();
-        for tx in &block.transactions {
-            if let crate::core::transaction::TransactionType::NftBurn = tx.tx_type {
-                if let Ok(nft_id) = crate::network::bounded_bincode::decode_bounded_bincode::<u64>(
-                    &tx.data,
-                    crate::network::protocol::MAX_TX_SIZE,
-                ) {
-                    if let Some(nft) = state.nft_registry.get_nft(nft_id) {
-                        // Burning a token is not proof of owning the content
-                        // it names: `NftMint` accepts an arbitrary content id.
-                        // The ids collected here reach the node's physical
-                        // delete worker as well as the registry prune, so a
-                        // burn by anybody but the manifest claimant must
-                        // contribute no cid to either sink.
-                        if state
-                            .storage_registry
-                            .can_prune_on_nft_burn(&nft.content_id, &tx.from)
-                        {
-                            cids.push((nft.content_id, tx.from));
-                        }
-                    }
-                }
-            }
-        }
-        cids
-    }
-
     /// Deterministic AI-registry maintenance for one committed block height.
     ///
     /// Expired requests, results, refunded fee records and dispute-window
@@ -5663,58 +5583,6 @@ impl Blockchain {
         }
         let expired = state.ai_registry.expire_dispute_window(block_height);
         (pruned, expired)
-    }
-
-    /// Apply a block to a state deterministically.
-    ///
-    /// `preceding_chain` is the canonical chain *before* `block` (i.e. blocks
-    /// `0.block.index`). It is only read for epoch-close liveness observation,
-    /// Which needs to know which validators produced during the closing epoch.
-    /// Passing it keeps this function a pure `(state, block, history) -> state`
-    /// Map, which is what every replay path depends on.
-    ///
-    /// The precondition this function had and never stated: every
-    /// transaction it applies was already admitted through
-    /// `validate_transaction` (the sender's nonce equal to the account nonce
-    /// is one of its checks), at ingest, at the gates pointed at from
-    /// `blockchain.rs` and the mempool. `apply_transaction` bumps the nonce
-    /// with `saturating_add(1)` and does not re-check equality, so this
-    /// replay path equals the live path ONLY for blocks that passed those
-    /// gates - a block hand-crafted with wrong nonces (or a storage archive
-    /// written before the gates existed) would replay a different per-account
-    /// nonce order than the network would ever have accepted. That is a
-    /// given of the ingest contract, not a silent hope: callers feed stored
-    /// or freshly-validated blocks; nothing here re-admits. Making the
-    /// executor itself re-check would be a consensus-visible tightening of
-    /// replay for blocks whose bytes are already final - a fork risk on old
-    /// archives, refused deliberately; the invariant above is the load-bearing
-    /// statement, now written down.
-    // WIRING: shared deterministic storage-prune step invoked from `apply_block_effects`
-    // and exercised directly by `domain::storage_deal::tests`.
-    pub fn prune_storage_content_in_state(
-        state: &mut AccountState,
-        content_id: &crate::storage::ContentId,
-    ) -> Result<(), String> {
-        let epoch = state.epoch_index;
-        // The fee for epochs the deal will no longer serve goes back to
-        // the payer. Read before the prune; returns empty if `prune_content`
-        // refuses because an open challenge or coding audit is still active.
-        let fee_refunds = state.storage_registry.prune_fee_refunds(content_id, epoch);
-        let (_pruned, bond_returns) = state.storage_registry.prune_content(content_id, epoch);
-        for (operator, bond) in bond_returns {
-            if bond == 0 {
-                continue;
-            }
-            state
-                .try_add_balance(&operator, bond)
-                .map_err(|error| format!("storage bond return overflow for {operator}: {error}"))?;
-        }
-        for (payer, refund) in fee_refunds {
-            state
-                .try_add_balance(&payer, refund)
-                .map_err(|error| format!("storage fee refund overflow for {payer}: {error}"))?;
-        }
-        Ok(())
     }
 
     /// Spend the producer's HCLE link. Only a block that is
@@ -5778,7 +5646,6 @@ impl Blockchain {
             Some(base_state),
             block,
         )?;
-        let burn_cids = Self::collect_nft_burn_cids_from_state(base_state, block);
         let mut next_state = base_state.clone();
         next_state.current_block_height = block.index;
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
@@ -5796,39 +5663,6 @@ impl Blockchain {
         Self::apply_block_slashing_reports_in_state(&mut next_state, block)?;
         Self::apply_epoch_close_liveness(&mut next_state, block, preceding_chain);
         Self::apply_epoch_reward_pool(&mut next_state, block);
-        for (content_id, burner) in burn_cids {
-            // Burning an NFT is not proof of owning the content it names:
-            // `NftMint` accepts an arbitrary content id, so any funded account
-            // could mint a token over somebody else's id and burn it to drive
-            // this prune - which destroys the manifest and settles every deal
-            // on it, paying operator bonds and payer refunds. Only the account
-            // the manifest is registered to may destroy it. Content with no
-            // unambiguous owner (a legacy zero-owner manifest, or an id with
-            // two claims) is refused here and left to the scheduled
-            // `pending_prune_manifests` pass, which is not caller-driven.
-            if !next_state
-                .storage_registry
-                .can_prune_on_nft_burn(&content_id, &burner)
-            {
-                tracing::warn!(
-                    %content_id,
-                    %burner,
-                    "Refusing an NFT-burn-driven storage prune: the burner is not the unambiguous sole owner"
-                );
-                continue;
-            }
-            Self::prune_storage_content_in_state(&mut next_state, &content_id)?;
-        }
-        let previous_epoch = base_state.epoch_index;
-        Self::apply_coding_audit_epoch_step(
-            &mut next_state,
-            previous_epoch,
-            block.chain_id,
-            preceding_chain,
-        );
-        for content_id in next_state.storage_registry.pending_prune_manifests() {
-            Self::prune_storage_content_in_state(&mut next_state, &content_id)?;
-        }
         Self::apply_bridge_sweep_to_state(&mut next_state, block.index)?;
         // CWE-696: prune expired cross-domain message rows
         // inside `apply_block_effects` BEFORE `state_root` is computed so block
@@ -5875,14 +5709,9 @@ impl Blockchain {
                 &drained_tip_resets,
             );
         }
-        let boost_share = next_state.pending_bud_boost_share;
-        Self::distribute_bud_boost_share_in_state(&mut next_state, boost_share)?;
-        // B.U.D. storage maintenance and the AI registry eviction run here,
-        // inside the transition, so every path that applies the block (live,
-        // replay, reorg, rebuild) commits the same registry and balances
-        // under the state root. Both used to run in the chain actor after
-        // the commit.
-        crate::chain::storage_maintenance::apply(&mut next_state, block)?;
+        // The AI registry eviction runs here, inside the transition, so every
+        // path that applies the block (live, replay, reorg, rebuild) commits
+        // the same registry and balances under the state root.
         Self::apply_ai_registry_maintenance(&mut next_state, block.index);
         crate::settlement::app_binding::sweep_expired_intents(&mut next_state, block.index)
             .map_err(|e| e.to_string())?;
@@ -5930,60 +5759,6 @@ impl Blockchain {
         Ok((next_state, unfrozen))
     }
 
-    /// Coding audits for the block, after its transactions and the epoch
-    /// close. Overdue `Open` audits settle first, so a deal they free can be
-    /// audited again. Then, when the epoch advanced, the epoch's audit opens.
-    /// Then settled rows past the retention window leave.
-    ///
-    /// The epoch is `epoch_index`, the scale the in-block answer is checked
-    /// on, and the clock is the block timestamp. Nothing here reads a map in
-    /// hash order, the wall clock or local randomness, so a replay of the same
-    /// blocks opens and settles the same audits.
-    fn apply_coding_audit_epoch_step(
-        state: &mut AccountState,
-        previous_epoch: u64,
-        chain_id: u64,
-        preceding_chain: &[Block],
-    ) {
-        let epoch = state.epoch_index;
-        let now_secs = state.current_block_unix_secs;
-        state
-            .storage_registry
-            .finalize_missed_coding_audits(epoch, now_secs);
-        if epoch > previous_epoch {
-            // The seed decides which manifest, which deal and which parity
-            // symbol is audited, so it must not contain anything the block
-            // producer picks at signing time. `state.current_block_entropy`
-            // folds `vrf_output`, and only the PoS engine verifies that field:
-            // the PoA engine never looks at it and the PoW engine's only
-            // admission control is the difficulty target. A producer that is
-            // also a storage operator could therefore grind it offline - two
-            // hashes and a modulo per attempt - until the epoch's single audit
-            // landed on a shard it still holds. The hashes of the epoch that
-            // just closed are fixed before this block is assembled, so every
-            // producer's contribution is already committed and none of them
-            // can steer the draw.
-            let mut seed = crate::core::hash::hash_fields_bytes(&[
-                b"BDLM_STORAGE_CODING_AUDIT_EPOCH_HISTORY_V1",
-                &chain_id.to_le_bytes(),
-                &epoch.to_le_bytes(),
-            ]);
-            let epoch_length = crate::core::chain_config::epoch_len_for_chain_id(chain_id).max(1);
-            let first = epoch.saturating_sub(1).saturating_mul(epoch_length);
-            for block in preceding_chain.iter().filter(|block| block.index >= first) {
-                seed = crate::core::hash::hash_fields_bytes(&[
-                    b"BDLM_STORAGE_CODING_AUDIT_EPOCH_STEP_V1",
-                    &seed,
-                    block.hash.as_bytes(),
-                ]);
-            }
-            state
-                .storage_registry
-                .open_epoch_coding_audits(&seed, epoch);
-        }
-        state.storage_registry.sweep_settled_coding_audits(epoch);
-    }
-
     fn apply_bridge_sweep_to_state(
         state: &mut AccountState,
         current_height: u64,
@@ -6025,7 +5800,7 @@ impl Blockchain {
         }
     }
 
-    pub fn produce_block(&mut self, producer_address: Address) -> Option<(Block, Vec<[u8; 32]>)> {
+    pub fn produce_block(&mut self, producer_address: Address) -> Option<Block> {
         let _consensus_timer = self
             .metrics
             .as_ref()
@@ -6277,9 +6052,6 @@ impl Blockchain {
             return None;
         }
 
-        // F1 (Constitution): pre-scan NftBurn CIDs before state mutation.
-        let nft_burn_cids = Self::collect_nft_burn_cids_from_state(&self.state, &block);
-
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut committed_state, unfrozen_domains) = match Self::apply_block_effects_with_unfreezes(
             &self.state,
@@ -6444,7 +6216,7 @@ impl Blockchain {
         self.emit_chain_metrics();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
-        Some((block, nft_burn_cids.iter().map(|(cid, _)| cid.0).collect()))
+        Some(block)
     }
     pub fn mine_pending_transactions(&mut self, miner_address: Address) {
         self.produce_block(miner_address);
@@ -6645,7 +6417,7 @@ impl Blockchain {
                 .value()
     }
 
-    pub fn validate_and_add_block(&mut self, block: Block) -> Result<Vec<[u8; 32]>, String> {
+    pub fn validate_and_add_block(&mut self, block: Block) -> Result<(), String> {
         self.validate_and_add_block_with(block, false)
     }
 
@@ -6804,7 +6576,7 @@ impl Blockchain {
         &mut self,
         block: Block,
         witness_pruned: bool,
-    ) -> Result<Vec<[u8; 32]>, String> {
+    ) -> Result<(), String> {
         let _consensus_timer = self
             .metrics
             .as_ref()
@@ -6945,9 +6717,6 @@ impl Blockchain {
             }
         }
 
-        // F1 (Constitution): pre-scan NftBurn CIDs before state mutation.
-        let nft_burn_cids = Self::collect_nft_burn_cids_from_state(&self.state, &block);
-
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut commit_state, unfrozen_domains) = Self::apply_block_effects_with_unfreezes(
             &self.state,
@@ -7025,9 +6794,8 @@ impl Blockchain {
         // The relayer sweep runs at block end inside the state transition
         // (`SettlementRegistries::on_block_end`).
         // Bridge burns applied by this block: their relay requests are a
-        // node-local queue and are enqueued here, after the commit, exactly as
-        // `pending_bud_boost_share` is distributed. Nothing about the burn
-        // itself waits for this drain.
+        // node-local queue and are enqueued here, after the commit. Nothing
+        // about the burn itself waits for this drain.
         self.drain_pending_bridge_burns();
 
         self.record_validator_snapshot(self.state.epoch_index);
@@ -7139,7 +6907,7 @@ impl Blockchain {
         }
         self.emit_chain_metrics();
         self.emit_tx_processed(applied_tx_count);
-        Ok(nft_burn_cids.iter().map(|(cid, _)| cid.0).collect())
+        Ok(())
     }
 
     /// Validate the chain this node holds.
@@ -10030,254 +9798,6 @@ impl Blockchain {
         self.consensus.as_ref()
     }
 
-    // ─── B.U.D.: On-chain storage operations ────────────
-
-    /// Test harness only. Production opens go through the signed
-    /// `StorageTx::OpenDeal` door, which verifies the operator's
-    /// `operator_consent` before it reaches `deal_open::open_deal_escrowed`.
-    /// This helper places content with an operator the caller names and debits
-    /// that operator's bond, and it takes no consent, so it must not be
-    /// reachable from a production path.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_storage_deal_with_escrow(
-        &mut self,
-        domain_id: u32,
-        manifest: &crate::storage::ContentManifest,
-        shard_id: crate::storage::ContentId,
-        operator: Address,
-        payer: Address,
-        replica_index: u8,
-        start_epoch: u64,
-        end_epoch: u64,
-        economics: crate::domain::storage_deal::StorageEconomicsParams,
-        domain_params: &crate::domain::storage_params::StorageDomainParams,
-        merkle_proof: Option<Vec<u8>>,
-        storage_root: Option<crate::domain::Hash32>,
-    ) -> Result<u64, String> {
-        // The checks, the registry open and the debits live in `deal_open`,
-        // so the in-block path shares them. This wrapper adds the wall clock,
-        // the caller's bond floor and the persist.
-        let terms = crate::domain::deal_open::DealOpenTerms {
-            domain_id,
-            manifest,
-            shard_id,
-            operator,
-            replica_index,
-            start_epoch,
-            end_epoch,
-            economics,
-            merkle_proof,
-            storage_root,
-        };
-        // The manifest on this path comes from the RPC caller, so the
-        // authority rule the in-block path applies has to run here too. Deal
-        // rows are the only thing the registry derives durability, repair and
-        // operator standing from, and a payer that does not own the content
-        // must not be able to place one over it. A manifest that is not
-        // registered yet may only be registered by the account that names
-        // itself its owner.
-        let authority = self
-            .state
-            .storage_registry
-            .owner_of(&manifest.manifest_id)
-            .unwrap_or(manifest.owner);
-        if payer != authority {
-            return Err(format!(
-                "manifest {} belongs to {authority}, not to payer {payer}; refusing to open a deal over content the payer does not own",
-                manifest.manifest_id
-            ));
-        }
-        let now_unix_secs = self.current_unix_secs();
-        let deal_id = crate::domain::deal_open::open_deal_escrowed(
-            &mut self.state,
-            &terms,
-            payer,
-            now_unix_secs,
-            domain_params,
-            0,
-        )?;
-        // Persistence rides the block commit: on this branch the door the
-        // RPC points at is the signed storage transaction, whose effects
-        // persist with the rest of the state. This wrapper is the in-memory
-        // harness view of the same `deal_open` checks.
-        Ok(deal_id)
-    }
-
-    /// B.U.D.: On-chain acceptance of a reallocation (repair) ticket.
-    ///
-    /// The economic mirror of [`Self::open_storage_deal_with_escrow`] for
-    /// the replacement placement: the placement is decided by the ticket,
-    /// not the caller - manifest, shard and replica come from the registry
-    /// record. The ticket checks, the cooldown, the balance checks and the
-    /// registry acceptance all live in `deal_open::accept_reallocation_escrowed`
-    /// and run before any debit, so a refusal leaves balances and the registry
-    /// untouched and there is nothing to refund.
-    ///
-    /// The registry's `accept_reallocation_ticket` keeps the one-shot
-    /// guarantee (a filled ticket refuses a second acceptance) and, with the
-    /// domain's `VerifyMerkle` gate open, the merkle envelope is mandatory, so
-    /// a replacement cannot claim a shard it cannot prove. Until this path
-    /// existed, a repair ticket
-    /// opened by the maintenance sweep could never be filled on-chain:
-    /// the trigger ran, and the acceptance was test-only.
-    /// Test harness only, and for the same reason as
-    /// [`Self::open_storage_deal_with_escrow`]: the replacement operator is
-    /// named by the ticket, but the helper debits that operator's bond with no
-    /// consent of its own. Production reallocations ride the signed storage
-    /// door, which checks the consent before any debit.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn accept_storage_reallocation_with_escrow(
-        &mut self,
-        ticket_id: u64,
-        replacement_operator: Address,
-        payer: Address,
-        start_epoch: u64,
-        end_epoch: u64,
-        economics: crate::domain::storage_deal::StorageEconomicsParams,
-        domain_params: &crate::domain::storage_params::StorageDomainParams,
-        merkle_proof: Option<Vec<u8>>,
-        storage_root: Option<crate::domain::Hash32>,
-    ) -> Result<u64, String> {
-        let terms = crate::domain::deal_open::ReallocationTerms {
-            ticket_id,
-            replacement_operator,
-            start_epoch,
-            end_epoch,
-            economics,
-            merkle_proof,
-            storage_root,
-        };
-        let now_unix_secs = self.current_unix_secs();
-        let replacement_deal_id = crate::domain::deal_open::accept_reallocation_escrowed(
-            &mut self.state,
-            &terms,
-            payer,
-            now_unix_secs,
-            domain_params,
-            0,
-        )?;
-        // Persistence rides the block commit; see `open_storage_deal_with_escrow`.
-        Ok(replacement_deal_id)
-    }
-
-    /// Test harness only: the reward step of the block-end storage
-    /// maintenance (`chain::storage_maintenance`) at `current_epoch`.
-    ///
-    /// # Errors
-    ///
-    /// Never: the step cannot fail; the signature keeps the harness callers.
-    #[cfg(test)]
-    pub fn accrue_storage_operator_rewards(
-        &mut self,
-        current_epoch: u64,
-    ) -> Result<(u32, u64), String> {
-        Ok(crate::chain::storage_maintenance::accrue_operator_rewards(
-            &mut self.state,
-            current_epoch,
-        ))
-    }
-
-    /// The recent storage economics events, from the state's ledger.
-    #[must_use]
-    pub fn storage_economics_events(&self) -> &[StorageEconomicsEvent] {
-        &self.state.storage_registry.economics.events
-    }
-
-    fn distribute_bud_boost_share_in_state(
-        state: &mut AccountState,
-        boost_share: u64,
-    ) -> Result<(), String> {
-        Self::distribute_bud_boost_share_with_proof_gate(
-            state,
-            boost_share,
-            crate::domain::storage_deal::StorageRegistry::storage_challenge_proofs_are_checkable(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn distribute_bud_boost_share_for_test(
-        state: &mut AccountState,
-        boost_share: u64,
-        proofs_checkable: bool,
-    ) -> Result<(), String> {
-        Self::distribute_bud_boost_share_with_proof_gate(state, boost_share, proofs_checkable)
-    }
-
-    fn distribute_bud_boost_share_with_proof_gate(
-        state: &mut AccountState,
-        boost_share: u64,
-        proofs_checkable: bool,
-    ) -> Result<(), String> {
-        if boost_share == 0 {
-            return Ok(());
-        }
-        let deals: Vec<(Address, u64)> = state
-            .storage_registry
-            .all_deals()
-            .iter()
-            .filter(|deal| deal.is_active() && deal.payer != Some(deal.operator))
-            // Weight strictly by challenge-verified byte ranges (from non-self
-            // openers, gated on `storage_challenge_proofs_are_checkable`) capped
-            // by `shard_bytes` and locked `operator_bond`, never by the
-            // caller-declared `shard_bytes` alone.
-            .map(|deal| {
-                let verified = state.storage_registry.verified_challenge_bytes_with_gate(
-                    deal.deal_id,
-                    deal.operator,
-                    proofs_checkable,
-                );
-                (
-                    deal.operator,
-                    verified
-                        .min(deal.shard_bytes)
-                        .min(deal.economics.operator_bond),
-                )
-            })
-            .filter(|(_, weight)| *weight > 0)
-            .collect();
-        // The math runs in u128. A deal weight is bounded only by the payer
-        // balance, so `boost_share * weight` can pass u64 and a u64 overflow
-        // here fails the whole block. Each share is at most
-        // `boost_share`, so it always fits back into u64.
-        let total_weight: u128 = deals.iter().map(|(_, weight)| u128::from(*weight)).sum();
-        if total_weight == 0 {
-            state.pending_bud_boost_share = 0;
-            return Ok(());
-        }
-
-        let mut distributed = 0u64;
-        for (operator, weight) in &deals {
-            let share = u128::from(boost_share)
-                .checked_mul(u128::from(*weight))
-                .ok_or_else(|| "Boost distribution multiplication overflow".to_string())?
-                / total_weight;
-            let share = u64::try_from(share)
-                .map_err(|_| "Boost distribution share exceeds u64".to_string())?;
-            if share > 0 {
-                state
-                    .try_add_balance(operator, share)
-                    .map_err(|error| format!("Boost share overflow for {operator}: {error}"))?;
-                distributed = distributed
-                    .checked_add(share)
-                    .ok_or_else(|| "Boost distribution total overflow".to_string())?;
-            }
-        }
-        let dust = boost_share.saturating_sub(distributed);
-        if dust > 0 {
-            let first_operator = deals
-                .first()
-                .map(|(operator, _)| *operator)
-                .ok_or_else(|| "Boost distribution has no dust recipient".to_string())?;
-            state
-                .try_add_balance(&first_operator, dust)
-                .map_err(|error| format!("Boost dust overflow: {error}"))?;
-        }
-        state.pending_bud_boost_share = 0;
-        Ok(())
-    }
-
     /// Release the quarantine-ledger rows of the domains a block's
     /// governance unfreeze reopened: the freeze that
     /// quarantined them is over. The unfreeze itself is state, applied in
@@ -10483,86 +10003,6 @@ impl Blockchain {
             m.bridge_transfers_total
                 .inc_by(u64::try_from(bridge_credits).unwrap_or(u64::MAX));
         }
-    }
-
-    /// Test harness only: the challenge step of the block-end storage
-    /// maintenance, with the tip's VRF output as the block entropy.
-    ///
-    /// # Errors
-    ///
-    /// No tip, or a tip without VRF entropy.
-    #[cfg(test)]
-    pub fn issue_storage_challenges(&mut self, current_epoch: u64) -> Result<u32, String> {
-        let vrf_output = self
-            .chain
-            .last()
-            .map(|tip| tip.vrf_output.clone())
-            .ok_or_else(|| "cannot issue storage challenges without a chain tip".to_string())?;
-        if vrf_output.is_empty() {
-            return Err("cannot issue storage challenges without accepted VRF entropy".into());
-        }
-        Ok(crate::chain::storage_maintenance::issue_challenges(
-            &mut self.state,
-            self.chain_id,
-            current_epoch,
-            &vrf_output,
-        ))
-    }
-
-    /// Test harness only: the slash step of the block-end storage
-    /// maintenance.
-    ///
-    /// # Errors
-    ///
-    /// Never: the step cannot fail; the signature keeps the harness callers.
-    #[cfg(test)]
-    fn apply_storage_bond_slash(
-        &mut self,
-        epoch: u64,
-        deal_id: u64,
-        operator: Address,
-        slashed_bond: u64,
-        reason: &'static str,
-    ) -> Result<u64, String> {
-        crate::chain::storage_maintenance::apply_bond_slash(
-            &mut self.state,
-            epoch,
-            deal_id,
-            operator,
-            slashed_bond,
-            reason,
-        )
-    }
-
-    /// Test harness only: the missed-challenge step of the block-end
-    /// storage maintenance.
-    ///
-    /// # Errors
-    ///
-    /// A bond refund that would overflow a balance.
-    #[cfg(test)]
-    pub fn finalize_missed_storage_challenges(
-        &mut self,
-        current_epoch: u64,
-    ) -> Result<(u32, u64), String> {
-        crate::chain::storage_maintenance::finalize_missed_challenges(
-            &mut self.state,
-            current_epoch,
-        )
-    }
-
-    /// Test harness only: the expiry step of the block-end storage
-    /// maintenance.
-    ///
-    /// # Errors
-    ///
-    /// A bond return that would overflow the operator's balance.
-    #[cfg(test)]
-    pub fn finalize_expired_storage_deals(
-        &mut self,
-        current_epoch: u64,
-    ) -> Result<(u32, u64), String> {
-        crate::chain::storage_maintenance::finalize_expired_deals(&mut self.state, current_epoch)
     }
 
     /// Borrow a [`crate::storage::bud3::view::NetworkSymbolSource`] backed by
@@ -11291,83 +10731,6 @@ mod tests {
         assert_eq!(bc.finalized_height, 0);
     }
 
-    /// A huge deal weight must not make the boost distribution fail.
-    /// With u64 math `boost_share * weight` overflowed and halted block production.
-    #[test]
-    fn boost_distribution_survives_a_huge_deal_weight() {
-        use crate::domain::storage_deal::StorageEconomicsParams;
-        use crate::domain::storage_params::StorageDomainParams;
-        use crate::storage::manifest::ContentManifest;
-
-        let mut state = AccountState::new();
-        let manifest = ContentManifest::from_bytes_sliced(b"boost pool content", 4).unwrap();
-        let shard_id = manifest.shards[0].shard_id;
-        let envelope = bud_proof::ProofEnvelope {
-            proof_format_version: 1,
-            backend: "test-backend".to_string(),
-            p3_version: "0.6".to_string(),
-            fri_params_id: "test-fri".to_string(),
-            public_inputs_hash: [0x42u8; 32],
-            proof_bytes: vec![0xABu8; 96],
-            degree_bits: 8,
-        };
-        let operator = Address::from([0x51; 32]);
-        state
-            .storage_registry
-            .open_deal(
-                42,
-                &manifest,
-                shard_id,
-                operator,
-                0,
-                100,
-                200,
-                StorageEconomicsParams {
-                    operator_bond: 5_000_000,
-                    fee_per_byte_epoch: 1_000_000_000_000_000_000,
-                },
-                &StorageDomainParams {
-                    chunk_size: 256,
-                    max_committed_chunks: 1000,
-                    challenge_interval: 10,
-                    min_operator_bond: 1_000_000,
-                    require_merkle_proof: false,
-                },
-                Some(bincode::serialize(&envelope).unwrap()),
-                Some([0x42u8; 32]),
-            )
-            .unwrap();
-        let boost_share = 10_000_000_000u64;
-        let before = state.get_balance(&operator);
-        // Unverified caller-declared shard size alone earns zero boost share.
-        state.pending_bud_boost_share = boost_share;
-        Blockchain::distribute_bud_boost_share_in_state(&mut state, boost_share).unwrap();
-        assert_eq!(state.get_balance(&operator), before);
-        assert_eq!(state.pending_bud_boost_share, 0);
-
-        // Once an independent challenge is answered under a checkable proof gate,
-        // the verified byte range weights the distribution without overflow.
-        let deal_id = state.storage_registry.all_deals()[0].deal_id;
-        let cid = state
-            .storage_registry
-            .open_challenge(deal_id, 0, 4, 110, 120, Address::from([0x99; 32]), 50)
-            .unwrap();
-        state
-            .storage_registry
-            .answer_challenge(
-                cid,
-                crate::storage::content_id::ContentId([1u8; 32]),
-                operator,
-                115,
-                Some(b"test-mock-proof"),
-            )
-            .unwrap();
-        Blockchain::distribute_bud_boost_share_with_proof_gate(&mut state, boost_share, true)
-            .unwrap();
-        assert_eq!(state.get_balance(&operator), before + boost_share);
-        assert_eq!(state.pending_bud_boost_share, 0);
-    }
-
     /// A relay whose fee or mint step fails after the ledger step
     /// must not stay consumed. The supply cap refuses the mint here.
     #[test]
@@ -11529,125 +10892,6 @@ mod tests {
             state_a.calculate_state_root(),
             state_b.calculate_state_root()
         );
-    }
-
-    /// A (4,6) object with one live deal on each parity shard.
-    fn state_with_an_erasure_deal() -> AccountState {
-        // Not a repeating pattern: equal shards share a content id.
-        let data: Vec<u8> = (0..800u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
-        let scheme = crate::storage::ErasureScheme { k: 4, n: 6 };
-        let encoded = crate::storage::encode_object(&data, scheme).expect("encode");
-        let manifest = encoded.to_manifest().expect("manifest");
-        let envelope = bud_proof::ProofEnvelope {
-            proof_format_version: 1,
-            backend: "test-backend".to_string(),
-            p3_version: "0.6".to_string(),
-            fri_params_id: "test-fri".to_string(),
-            public_inputs_hash: [0x42u8; 32],
-            proof_bytes: vec![0xABu8; 96],
-            degree_bits: 8,
-        };
-        let proof = bincode::serialize(&envelope).expect("envelope");
-        let mut state = AccountState::new();
-        state.storage_registry.register_manifest(&manifest);
-        for (shard, holder) in [(4usize, 10u8), (5, 12)] {
-            state
-                .storage_registry
-                .open_deal(
-                    42,
-                    &manifest,
-                    manifest.shards[shard].shard_id,
-                    Address::from([holder; 32]),
-                    0,
-                    0,
-                    1_000,
-                    crate::domain::storage_deal::StorageEconomicsParams {
-                        operator_bond: 5_000_000,
-                        fee_per_byte_epoch: 100,
-                    },
-                    &crate::domain::storage_params::StorageDomainParams {
-                        chunk_size: 256,
-                        max_committed_chunks: 1000,
-                        challenge_interval: 10,
-                        min_operator_bond: 1_000_000,
-                        require_merkle_proof: false,
-                    },
-                    Some(proof.clone()),
-                    Some([0x42u8; 32]),
-                )
-                .expect("a parity shard deal opens");
-        }
-        state
-    }
-
-    /// The epoch step opens one audit when the epoch advances, leaves it open
-    /// through its answer window, settles it `Missed` after the deadline and
-    /// opens the next one. Two replays of the same blocks give the same audit
-    /// ids, outcomes and registry roots.
-    #[test]
-    fn epoch_boundary_opens_at_most_one_coding_audit_and_finalizes_missed_ones() {
-        use crate::domain::storage_deal::{CodingAuditOutcome, CODING_AUDIT_ANSWER_WINDOW_EPOCHS};
-        const CHAIN_ID: u64 = 1337;
-        let base = state_with_an_erasure_deal();
-        let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(CHAIN_ID);
-        // Only the epoch boundary blocks move the epoch, so the chain under
-        // test is those blocks.
-        let blocks: Vec<Block> = (1..=7u64)
-            .map(|n| {
-                let mut block =
-                    Block::new_with_chain_id(n * epoch_len, "ab".repeat(32), Vec::new(), CHAIN_ID);
-                block.vrf_output = vec![n as u8; 32];
-                block
-            })
-            .collect();
-        let replay = || {
-            let mut states = Vec::new();
-            let mut state = base.clone();
-            for block in &blocks {
-                state = Blockchain::apply_block_effects(&state, block, &[], &Default::default())
-                    .expect("block applies");
-                states.push(state.clone());
-            }
-            states
-        };
-        let first = replay();
-        let second = replay();
-
-        let outcome = |state: &AccountState, id: u64| {
-            state
-                .storage_registry
-                .coding_audit(id)
-                .map(|stored| stored.outcome)
-        };
-        let deadline = 1 + CODING_AUDIT_ANSWER_WINDOW_EPOCHS;
-        assert_eq!(first[0].epoch_index, 1);
-        let opened = first[0].storage_registry.coding_audit(0).expect("opened");
-        assert_eq!(opened.deadline_epoch, deadline);
-        for state in &first[..5] {
-            assert_eq!(outcome(state, 0), Some(CodingAuditOutcome::Open));
-            assert_eq!(outcome(state, 1), None, "one open audit per manifest");
-        }
-        let after = &first[5];
-        assert_eq!(after.epoch_index, deadline + 1);
-        assert_eq!(outcome(after, 0), Some(CodingAuditOutcome::Missed));
-        assert_eq!(outcome(after, 1), Some(CodingAuditOutcome::Open));
-        assert_eq!(outcome(after, 2), None, "at most one audit per epoch");
-        assert!(after
-            .storage_registry
-            .operator_cooldown_until(&opened.operator, after.current_block_unix_secs)
-            .is_some());
-
-        for (a, b) in first.iter().zip(&second) {
-            assert_eq!(a.storage_registry.root(), b.storage_registry.root());
-            for id in 0..3 {
-                assert_eq!(
-                    a.storage_registry.coding_audit(id),
-                    b.storage_registry.coding_audit(id)
-                );
-            }
-        }
     }
 
     /// The settlement finality window is a pure function of the chain
@@ -12362,7 +11606,7 @@ mod tests {
         tx1.sign(&sender);
         bc.add_transaction(tx1).unwrap();
 
-        let (block, _) = bc.produce_block(Address::from([9u8; 32])).unwrap();
+        let block = bc.produce_block(Address::from([9u8; 32])).unwrap();
         assert_eq!(block.transactions.len(), 2);
         assert_eq!(bc.state.get_nonce(&sender_pub), 2);
         assert_eq!(bc.state.get_balance(&recipient), 25);
@@ -12675,7 +11919,7 @@ mod tests {
             .value();
         let producer = Address::from([0xABu8; 32]);
         let mut producer_chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
-        let (block, _) = producer_chain
+        let block = producer_chain
             .produce_block(producer)
             .expect("producer should create a block");
 
@@ -12708,7 +11952,7 @@ mod tests {
             .expect("second seal");
         assert_eq!(producer_chain.global_headers.len(), 2);
 
-        let (block, _) = producer_chain
+        let block = producer_chain
             .produce_block(producer)
             .expect("producer should create a block after sealing");
 
@@ -14285,7 +13529,7 @@ mod bond_and_reorg_tests {
         validator.chain.clone_from(&producer.chain);
 
         for expected_height in [horizon + 1, horizon + 2] {
-            let (block, _) = producer.produce_block(miner).expect("produce block");
+            let block = producer.produce_block(miner).expect("produce block");
             assert_eq!(block.index, expected_height);
             validator
                 .validate_and_add_block(block)
@@ -14434,11 +13678,11 @@ mod bond_and_reorg_tests {
         live.state.pending_domain_unfreezes.push(req.clone());
         replayer.state.pending_domain_unfreezes.push(req);
 
-        let (b1, _) = live.produce_block(miner).expect("produce block 1");
+        let b1 = live.produce_block(miner).expect("produce block 1");
         replayer
             .validate_and_add_block(b1)
             .expect("replayer accepts block 1");
-        let (b2, _) = live.produce_block(miner).expect("produce block 2");
+        let b2 = live.produce_block(miner).expect("produce block 2");
         replayer
             .validate_and_add_block(b2)
             .expect("replayer accepts block 2 without next-block divergence");
@@ -14450,151 +13694,6 @@ mod bond_and_reorg_tests {
             replayer.state.governance.applied_domain_unfreezes.len(),
             1,
             "committed unfreezes survive replay inside consensus GovernanceState"
-        );
-
-        // Storage operator bond slash forfeits only the already-escrowed bond
-        // without double-debiting live balance, even when live balance is zero.
-        let exact_operator = Address::from([0x77; 32]);
-        assert_eq!(live.state.get_balance(&exact_operator), 0);
-        let burned_before = live.state.burned_total;
-        let slashed = live
-            .apply_storage_bond_slash(1, 1, exact_operator, 500, "missed retrieval challenge")
-            .expect("slash escrowed storage bond");
-        assert_eq!(slashed, 500);
-        assert_eq!(live.state.get_balance(&exact_operator), 0);
-        assert_eq!(live.state.burned_total, burned_before + 500);
-
-        // Closed or past storage challenge windows must be rejected.
-        assert!(
-            crate::domain::storage_deal::StorageRegistry::validate_challenge_window(5, 10, 10)
-                .is_err()
-        );
-        assert!(
-            crate::domain::storage_deal::StorageRegistry::validate_challenge_window(5, 9, 10)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn bud_boost_ignores_self_deals_and_weights_by_capped_bytes_not_inflated_price() {
-        let mut state = AccountState::new();
-        let client = Address::from([0x11; 32]);
-        let honest_op = Address::from([0x22; 32]);
-        let self_deal_op = Address::from([0x33; 32]);
-        for addr in [client, honest_op, self_deal_op] {
-            state.add_balance(&addr, 50_000_000);
-        }
-
-        let mut honest_manifest =
-            crate::storage::ContentManifest::from_bytes_sliced(&[0xAA; 200], 200).unwrap();
-        honest_manifest.owner = client;
-        let mut self_manifest =
-            crate::storage::ContentManifest::from_bytes_sliced(&[0xBB; 400], 400).unwrap();
-        self_manifest.owner = self_deal_op;
-
-        let honest_shard = honest_manifest.shards.first().unwrap().shard_id;
-        let self_shard = self_manifest.shards.first().unwrap().shard_id;
-
-        state.storage_registry.register_manifest(&honest_manifest);
-        state.storage_registry.register_manifest(&self_manifest);
-
-        let proof_bytes = bincode::serialize(&bud_proof::ProofEnvelope {
-            proof_format_version: 1,
-            backend: "test-backend".to_string(),
-            p3_version: "0.6".to_string(),
-            fri_params_id: "test-fri".to_string(),
-            public_inputs_hash: [0x42u8; 32],
-            proof_bytes: vec![0xABu8; 96],
-            degree_bits: 8,
-        })
-        .unwrap();
-
-        // Honest operator stores 200 bytes at minimal fee rate (1).
-        crate::domain::deal_open::open_deal_escrowed(
-            &mut state,
-            &crate::domain::deal_open::DealOpenTerms {
-                domain_id: 42,
-                manifest: &honest_manifest,
-                shard_id: honest_shard,
-                replica_index: 0,
-                operator: honest_op,
-                start_epoch: 0,
-                end_epoch: 5,
-                economics: crate::domain::storage_deal::StorageEconomicsParams {
-                    operator_bond: crate::domain::storage_params::STORAGE_MIN_OPERATOR_BOND,
-                    fee_per_byte_epoch: 1,
-                },
-                merkle_proof: Some(proof_bytes.clone()),
-                storage_root: Some([0x42; 32]),
-            },
-            client,
-            0,
-            &crate::domain::storage_params::protocol_params(),
-            0,
-        )
-        .unwrap();
-
-        // Self-dealing operator opens a deal with itself as payer at 100_000x fee rate.
-        crate::domain::deal_open::open_deal_escrowed(
-            &mut state,
-            &crate::domain::deal_open::DealOpenTerms {
-                domain_id: 42,
-                manifest: &self_manifest,
-                shard_id: self_shard,
-                replica_index: 0,
-                operator: self_deal_op,
-                start_epoch: 0,
-                end_epoch: 5,
-                economics: crate::domain::storage_deal::StorageEconomicsParams {
-                    operator_bond: crate::domain::storage_params::STORAGE_MIN_OPERATOR_BOND,
-                    fee_per_byte_epoch: 100_000,
-                },
-                merkle_proof: Some(proof_bytes),
-                storage_root: Some([0x42; 32]),
-            },
-            self_deal_op,
-            0,
-            &crate::domain::storage_params::protocol_params(),
-            0,
-        )
-        .unwrap();
-
-        let honest_before = state.get_balance(&honest_op);
-        let self_before = state.get_balance(&self_deal_op);
-        // Without a verified challenge answer, caller-declared shard sizes earn zero.
-        Blockchain::distribute_bud_boost_share_with_proof_gate(&mut state, 1_000, true).unwrap();
-        assert_eq!(state.get_balance(&honest_op), honest_before);
-
-        // Answer independent challenges on both deals; self-funded deal still gets zero.
-        for d in state
-            .storage_registry
-            .all_deals()
-            .into_iter()
-            .map(|d| (d.deal_id, d.operator, d.shard_bytes))
-            .collect::<Vec<_>>()
-        {
-            let cid = state
-                .storage_registry
-                .open_challenge(d.0, 0, d.2, 1, 4, client, 50)
-                .unwrap();
-            state
-                .storage_registry
-                .answer_challenge(
-                    cid,
-                    crate::storage::content_id::ContentId([1u8; 32]),
-                    d.1,
-                    2,
-                    Some(b"test-mock-proof"),
-                )
-                .unwrap();
-        }
-        Blockchain::distribute_bud_boost_share_with_proof_gate(&mut state, 1_000, true).unwrap();
-
-        assert_eq!(state.get_balance(&honest_op), honest_before + 1_000);
-        assert_eq!(
-            state.get_balance(&self_deal_op),
-            self_before,
-            "self-funded storage deal must receive zero BUD boost share"
         );
     }
 
@@ -14824,7 +13923,7 @@ mod bond_and_reorg_tests {
 
         // Advance shared prefix past block 50 so rolling reorg anchor at height 50 is recorded.
         for _ in 1..=52 {
-            let (blk, _) = node_a.produce_block(miner).unwrap();
+            let blk = node_a.produce_block(miner).unwrap();
             node_b.validate_and_add_block(blk).unwrap();
         }
         assert!(
@@ -14836,7 +13935,7 @@ mod bond_and_reorg_tests {
         node_a.produce_block(miner).unwrap();
         let mut suffix = Vec::new();
         for _ in 0..3 {
-            let (blk, _) = node_b.produce_block(Address::from([0x92; 32])).unwrap();
+            let blk = node_b.produce_block(Address::from([0x92; 32])).unwrap();
             suffix.push(blk);
         }
 

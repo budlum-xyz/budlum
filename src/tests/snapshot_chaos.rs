@@ -207,7 +207,6 @@ mod tests {
             hash_ser!(&s.nft_registry);
             hash_ser!(&s.marketplace);
             hash_ser!(&s.budlumxyz);
-            hash_ser!(&s.storage_registry);
             hash_ser!(&s.ai_registry);
             hash_ser!(&s.bridge_state);
             hash_ser!(&s.message_registry);
@@ -458,10 +457,10 @@ mod tests {
                 "a manual mutation is outside replay (documented semantics)"
             );
 
-            let (b4, _) = bc.produce_block(zero).expect("production on resume");
+            let b4 = bc.produce_block(zero).expect("production on resume");
             assert_eq!(b4.previous_hash, tip3_hash, "it builds on the tip");
             assert_eq!(b4.index, tip3_index + 1, "height continuity");
-            let (b5, _) = bc.produce_block(zero).expect("second block");
+            let b5 = bc.produce_block(zero).expect("second block");
             assert_eq!(b5.index, tip3_index + 2);
         }
     }

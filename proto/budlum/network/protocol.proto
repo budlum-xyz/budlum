@@ -63,9 +63,9 @@ enum ProtoTransactionType {
     // Social-fi vault folder mutation: ids only, ownership read from the
     // NFT registry at every operation rather than carried here.
     VAULT = 46;
-    // B.U.D. storage write applied in block: manifest registration first,
-    // with deals, challenges and audits joining the same family.
-    STORAGE = 47;
+    // 47 retired with the earlier storage door; never reuse.
+    reserved 47;
+    reserved "STORAGE";
     // PoA admission door: a candidate applies for themselves, an admin of
     // the target domain decides. The payload is the registry door's own
     // transaction struct; no authority field crosses the wire.
@@ -172,6 +172,8 @@ message ProtoTransaction {
     uint32 signature_version = 13;
     uint64 max_fee = 14;
     uint64 priority_fee = 15;
+    // 54 carried the earlier storage payload; never reuse.
+    reserved 54;
     oneof type_payload {
         ProtoNftBoost nft_boost = 20;
         ProtoNftUpdateLight nft_update_light = 21;
@@ -207,7 +209,6 @@ message ProtoTransaction {
         ProtoStateUpdate state_update = 51;
         ProtoIdentityTx identity = 52;
         ProtoVaultTx vault = 53;
-        ProtoStorageTx storage = 54;
         ProtoPoaOnboardingTx poa_onboarding = 55;
         ProtoRoleBond role_bond = 56;
         ProtoBridgeBurn bridge_burn = 57;
@@ -687,14 +688,7 @@ message ProtoCrossDomainMessageTx {
     bytes data = 1;
 }
 
-// The storage transaction payload: bincode-encoded `domain::StorageTx`, the
-// same convention as identity and vault. The signature preimage is built
-// field by field in core::transaction::encode_storage_tx.
-message ProtoStorageTx {
-    bytes data = 1;
-}
-
-// The external-domain payload, bincode-encoded like the storage payload.
+// The external-domain payload, bincode-encoded like the vault payload.
 // The signing preimage writes every field explicitly; these bytes are only
 // the wire form.
 message ProtoExternalDomainTx {

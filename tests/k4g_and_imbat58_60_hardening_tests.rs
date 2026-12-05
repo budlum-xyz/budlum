@@ -10,7 +10,7 @@ use budlum_core::settlement::liquidation_proof::{
     DEFAULT_QUOTE_DEVIATION_WARN_BPS,
 };
 use budlum_core::socialfi::nft_folders::{NftFolderRegistry, SocialFiBud3Error};
-use budlum_core::storage::ContentId;
+use budlum_core::storage::bud3::ContentId;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -169,7 +169,7 @@ fn imbat58_59_checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
     // 2. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.
     let mut market = MarketplaceRegistry::new();
     market.next_offer_id = u64::MAX;
-    let cid = ContentId([0x44; 32]);
+    let cid = ContentId::from_public_digest([0x44; 32], 0);
     let offer_err = market.create_offer(addr(0x22), cid, 1_000, 10);
     assert!(
         offer_err.is_err(),

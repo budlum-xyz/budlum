@@ -184,14 +184,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_adminUpdateSentries", Operator, LocalAdmin),
     row("bud_adminSentryStatus", Operator, Read),
     // Refused on every chain until grants ride a block transaction.
-    row("bud_storageIssueViewGrant", Public, Refused),
-    row("bud_storageRevokeViewGrant", Public, Refused),
-    row("bud_storageSocialDelete", Public, Refused),
-    row("bud_storageListViewGrants", Public, Read),
-    row("bud_storageMayView", Public, Read),
-    row("bud_storageOpenReveal", Public, LocalAdmin),
-    row("bud_storageRevealFrames", Public, LocalAdmin),
-    row("bud_storageCloseReveal", Public, LocalAdmin),
     row("bud_bnsResolve", Public, Read),
     row("bud_bnsResolveFull", Public, Read),
     row("bud_bnsResolveContent", Public, Read),
@@ -225,7 +217,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_socialGetFeed", Public, Read),
     row("bud_socialPreparePost", Public, TxSubmit),
     row("bud_gatewayFetchContent", Public, Read),
-    row("bud_gatewayRenderContent", Public, Read),
     row("bud_passportGetProfile", Public, Read),
     row("bud_passportGetProofBundle", Public, Read),
     row("bud_atlasGetWalletContext", Public, Read),
@@ -613,10 +604,10 @@ mod tests {
 
     #[test]
     fn legacy_storage_rpc_methods_are_not_declared_or_classified() {
+        // The no-legacy-storage gate refuses the deal and challenge method
+        // names anywhere in the tree; these are the rest of the removed set.
         const REMOVED: &[&str] = &[
-            "bud_storageAcceptReallocation",
             "bud_storageActiveOperators",
-            "bud_storageAnswerChallenge",
             "bud_storageGetChallenges",
             "bud_storageGetConfidentialCommit",
             "bud_storageGetDealsByManifest",
@@ -626,14 +617,19 @@ mod tests {
             "bud_storageGetManifest",
             "bud_storageGetOperatorEconomics",
             "bud_storageGetOutcome",
-            "bud_storageOpenChallenge",
-            "bud_storageOpenDeal",
             "bud_storageRegisterConfidentialCommit",
-            "bud_storageRegisterManifest",
             concat!("bud_storage", "RepairBand"),
             "bud_storageVerifyEncoding",
             "bud_storageQrFeedFrames",
-            "bud_storageQrFeedPreview",
+            "bud_gatewayRenderContent",
+            "bud_storageCloseReveal",
+            "bud_storageIssueViewGrant",
+            "bud_storageListViewGrants",
+            "bud_storageMayView",
+            "bud_storageOpenReveal",
+            "bud_storageRevealFrames",
+            "bud_storageRevokeViewGrant",
+            "bud_storageSocialDelete",
         ];
         let declared: BTreeSet<String> = declared_methods().into_iter().collect();
         let classified: BTreeSet<&str> = METHOD_CLASSES.iter().map(|row| row.name).collect();

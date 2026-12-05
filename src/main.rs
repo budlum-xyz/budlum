@@ -1114,33 +1114,35 @@ async fn async_main() {
             };
             // HCLE Chain: the seed comes from the file the
             // environment names, never from the config or a log.
-            let hcle_chain = std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
-                .ok()
-                .filter(|path| !path.is_empty())
-                .and_then(|path| {
-                    let address = hsm_signer
-                        .as_ref()
-                        .map(|signer| signer.address())
-                        .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
-                        .0;
-                    let built =
-                        budlum_core::consensus::hash_chain_election::read_seed_file(std::path::Path::new(&path))
-                            .and_then(|seed| {
-                                budlum_core::consensus::hash_chain_election::chain_for_network(
-                                    address,
-                                    seed,
-                                    config.network.chain_id().0,
-                                )
-                                .map_err(|e| format!("{e:?}"))
-                            });
-                    match built {
-                        Ok(chain) => Some(chain),
-                        Err(e) => {
-                            eprintln!("HCLE Chain not loaded: {e}");
-                            None
+            let hcle_chain =
+                std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| {
+                        let address = hsm_signer
+                            .as_ref()
+                            .map(|signer| signer.address())
+                            .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
+                            .0;
+                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                            std::path::Path::new(&path),
+                        )
+                        .and_then(|seed| {
+                            budlum_core::consensus::hash_chain_election::chain_for_network(
+                                address,
+                                seed,
+                                config.network.chain_id().0,
+                            )
+                            .map_err(|e| format!("{e:?}"))
+                        });
+                        match built {
+                            Ok(chain) => Some(chain),
+                            Err(e) => {
+                                eprintln!("HCLE Chain not loaded: {e}");
+                                None
+                            }
                         }
-                    }
-                });
+                    });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
@@ -1652,62 +1654,6 @@ async fn async_main() {
         config.p2p_identity_file.as_deref(),
     );
 
-    // B.U.D. Storage Node Initialization (Monolithic Architecture)
-    type StorageParts = (
-        Option<Arc<bud_node::BudBitswap>>,
-        Option<bud_node::ShardingConfig>,
-        Option<Arc<dyn bud_node::ContentStore>>,
-    );
-    let (storage_node, sharding_config, content_metrics_store): StorageParts =
-        if config.storage_enabled {
-            // Content bytes are node-local service state, not consensus state, but
-            // losing them on restart strands the manifests and active deals that
-            // the chain still advertises. Keep the store beside the chain DB and
-            // fail closed if it cannot be opened; silently falling back to memory
-            // would turn a restart into data loss again.
-            let content_path = std::path::Path::new(&config.db_path).with_extension("content");
-            let store = Arc::new(
-                bud_node::FileContentStore::with_default_capacity_at(&content_path).unwrap_or_else(
-                    |error| {
-                        eprintln!(
-                            "Error: could not open persistent B.U.D. content store at {}: {error}",
-                            content_path.display()
-                        );
-                        std::process::exit(1);
-                    },
-                ),
-            );
-            let bitswap = Arc::new(bud_node::BudBitswap::new(store.clone()));
-
-            let mut s_config = if config.mobile_mode {
-                bud_node::ShardingConfig::mobile_default()
-            } else {
-                bud_node::ShardingConfig::default()
-            };
-
-            s_config.replication_factor = config.storage_replication_factor;
-            s_config.mandatory = config.storage_mandatory_sharding;
-
-            (Some(bitswap), Some(s_config), Some(store))
-        } else {
-            (None, None, None)
-        };
-
-    if let Some(store) = content_metrics_store {
-        let metrics = metrics.clone();
-        tokio::spawn(async move {
-            loop {
-                metrics
-                    .content_store_chunks
-                    .set(i64::try_from(store.len()).unwrap_or(i64::MAX));
-                metrics
-                    .content_store_bytes
-                    .set(i64::try_from(store.bytes()).unwrap_or(i64::MAX));
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            }
-        });
-    }
-
     let sentry_policy = config.sentry_policy().unwrap_or_else(|e| {
         eprintln!("CRITICAL SECURITY FAILURE: {e}");
         std::process::exit(1);
@@ -1721,8 +1667,7 @@ async fn async_main() {
         chain.clone(),
         identity_key,
         mdns_enabled,
-        storage_node,
-        sharding_config,
+        config.mobile_mode,
     )
     .unwrap_or_else(|e| {
         eprintln!("Error: could not build the P2P node: {e}");
@@ -2369,7 +2314,7 @@ async fn async_main() {
                         );
                     }
                     hold_deadline = None;
-                    if let Some((block, _pruned_cids)) = chain_p.produce_block(producer).await {
+                    if let Some(block) = chain_p.produce_block(producer).await {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
                             .broadcast("blocks".to_string(), NetworkMessage::Block(block))
@@ -2441,11 +2386,8 @@ async fn async_main() {
                                        continue;
                                    }
                                };
-                               if let Some((block, pruned_cids)) = chain.produce_block(producer).await {
+                               if let Some(block) = chain.produce_block(producer).await {
                                    println!("Produced block #{} with {} txs", block.index, block.transactions.len());
-                                   for cid in pruned_cids {
-                                       client.storage_prune_sync(cid);
-                                   }
                                }
                            }
                            "chain" => {

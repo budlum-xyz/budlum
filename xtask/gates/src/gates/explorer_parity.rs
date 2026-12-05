@@ -9,8 +9,8 @@
 //! 1. **The name rule.** `crates/budlum-explorer/src/name_rule.rs::check_name` and
 //!    `bns_names_are_safe_in_an_address_bar::check_name` apply the same table.
 //! 2. **The content identity.** `crates/budlum-explorer/src/content_id.rs::ContentId::of`
-//!    and `src/storage/content_id.rs::ContentId::of` use the same domain tag and
-//!    the same length-prefixed hash.
+//!    and the public hasher in `src/storage/bud3/content_id.rs` both take the
+//!    plain SHA-256 of the bytes, with no tag in front.
 //!
 //! Both can diverge silently, and if they do the outcome is silent too: the
 //! scanner accepts a name the chain does not, or the scanner says a byte is
@@ -20,8 +20,8 @@
 //! # What is measured
 //!
 //! Not a behaviour comparison but a text comparison: the constants that must be
-//! identical on both sides - domain tag, length prefix, character set, refusal
-//! class names - are searched for one by one. The `grep` question is "does this
+//! identical on both sides - the digest call, character set, refusal class
+//! names - are searched for one by one. The `grep` question is "does this
 //! text exist", and there are many places where that is the wrong question;
 //! here it is the right one, because what is sought is exactly the written
 //! form.
@@ -45,8 +45,9 @@ const CHARSET_PATTERN: &str = "'a'..='z' | '0'..='9' | '-' | '.'";
 /// The length bound.
 const LENGTH_BOUND: &str = "(3..=32).contains(&count)";
 
-/// The domain separator tag of the content identity; it must be the same on both sides.
-const CONTENT_DOMAIN_TAG: &str = "BDLM_CONTENT_V1";
+/// The browser computes a public content id with this call: the plain
+/// SHA-256 of the bytes.
+const BROWSER_CONTENT_CALL: &str = "Sha256::digest(chunk)";
 
 fn read(root: &Path, rel: &str) -> Result<String, String> {
     let path = root.join(rel);
@@ -65,7 +66,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     if problems.is_empty() {
         return Ok(String::from(
             "budlum-explorer parity OK: the name rule carries six refusal classes and the same character set, \
-             ContentId is computed with the same domain tag and length prefix, \
+             ContentId is the plain SHA-256 of the bytes on both sides, \
              and the size bound and EPOCH_LENGTH agree in all three places",
         ));
     }
@@ -135,46 +136,42 @@ fn check_name_rule(root: &Path, problems: &mut Vec<String>) -> Result<(), String
     Ok(())
 }
 
-/// The core copy hashes the tag and the chunk through the length-prefixed field hash.
-const CORE_CONTENT_CALL: &str = "hash_fields_bytes(&[b\"BDLM_CONTENT_V1\", chunk])";
+/// The core public hasher absorbs the bytes into a bare SHA-256 state.
+const CORE_CONTENT_STATE: &str = "hasher: Sha256,";
+
+/// A tag absorbed before the bytes would change every public id; the core
+/// public hasher must absorb the content alone.
+const CORE_CONTENT_ABSORB: &str = "self.hasher.update(bytes);";
 
 /// Do the two `ContentId` definitions produce the same identity?
 fn check_content_id(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     // -- 2. The content identity -----------------------------------------
     let browser_cid = read(root, "crates/budlum-explorer/src/content_id.rs")?;
-    let core_cid = read(root, "src/storage/content_id.rs")?;
+    let core_cid = read(root, "src/storage/bud3/content_id.rs")?;
     content_id_problems(&browser_cid, &core_cid, problems);
     Ok(())
 }
 
 fn content_id_problems(browser_cid: &str, core_cid: &str, problems: &mut Vec<String>) {
-    if !browser_cid.contains(CONTENT_DOMAIN_TAG) {
+    if !browser_cid.contains(BROWSER_CONTENT_CALL) {
         problems.push(format!(
-            "crates/budlum-explorer/src/content_id.rs does not use the {CONTENT_DOMAIN_TAG} tag; \
+            "crates/budlum-explorer/src/content_id.rs does not compute {BROWSER_CONTENT_CALL}; \
              the identity the scanner computes will not equal the chain's, and every \
              verification fails silently"
         ));
     }
-    if !core_cid.contains(CONTENT_DOMAIN_TAG) {
-        problems.push(format!(
-            "src/storage/content_id.rs has lost the {CONTENT_DOMAIN_TAG} tag; the \
-             scanner carries it"
-        ));
-    }
-
-    // Length prefix: without it `["a","bc"]` and `["ab","c"]` hash to the same
-    // value.
-    if !browser_cid.contains("(field.len() as u64).to_le_bytes()") {
+    let Some(public) = core_cid.find("impl PublicHasher").map(|at| &core_cid[at..]) else {
         problems.push(String::from(
-            "crates/budlum-explorer/src/content_id.rs does not length-prefix the fields before hashing. \
-             Without the prefix two different contents can share one identity",
+            "src/storage/bud3/content_id.rs has no PublicHasher; the scanner cannot \
+             mirror a public content id it cannot find",
         ));
-    }
-    if !core_cid.contains(CORE_CONTENT_CALL) {
+        return;
+    };
+    if !core_cid.contains(CORE_CONTENT_STATE) || !public.contains(CORE_CONTENT_ABSORB) {
         problems.push(String::from(
-            "src/storage/content_id.rs no longer hashes the tag and the chunk through \
-             hash_fields_bytes, the length-prefixed field hash. The scanner copy prefixes \
-             every field; the chain copy has to do the same",
+            "src/storage/bud3/content_id.rs no longer absorbs the bytes alone into a bare \
+             SHA-256 state. The scanner hashes the bytes with nothing in front; the chain \
+             copy has to do the same",
         ));
     }
 }
@@ -189,7 +186,7 @@ fn const_line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 fn check_shared_constants(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     // -- 3. Size bound: identical in three places ------------------------
     let browser_fetch = read(root, "crates/budlum-explorer/src/fetch.rs")?;
-    let core_gateway = read(root, "src/storage/content_gateway.rs")?;
+    let core_gateway = read(root, "src/storage/bud3/content_gateway.rs")?;
     let browser_lc = read(root, "crates/budlum-explorer/src/light_client.rs")?;
     let chain = read(root, "src/chain/blockchain.rs")?;
     shared_constant_problems(&browser_fetch, &core_gateway, &browser_lc, &chain, problems);
@@ -208,8 +205,8 @@ fn shared_constant_problems(
     if browser_limit.is_none() || browser_limit != core_limit {
         problems.push(String::from(
             "the content size bound has diverged between crates/budlum-explorer/src/fetch.rs and \
-             src/storage/content_gateway.rs. Two different bounds open a gap where one accepts \
-             what the other refuses",
+             src/storage/bud3/content_gateway.rs. Two different bounds open a gap where one \
+             accepts what the other refuses",
         ));
     }
 
@@ -310,13 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn core_content_id_must_keep_its_length_prefixed_hash() {
-        let browser = "BDLM_CONTENT_V1 (field.len() as u64).to_le_bytes()";
+    fn core_content_id_must_absorb_the_bytes_alone() {
+        let browser = "ContentId(Sha256::digest(chunk).into())";
+        let core = "struct PublicHasher {\n    hasher: Sha256,\n}\nimpl PublicHasher {\n    fn update(&mut self, bytes: &[u8]) {\n        self.hasher.update(bytes);\n    }\n}";
         let mut p = Vec::new();
-        content_id_problems(browser, "BDLM_CONTENT_V1 sha(chunk)", &mut p);
+        content_id_problems(browser, core, &mut p);
+        assert!(p.is_empty(), "{p:?}");
+        let tagged = core.replace("self.hasher.update(bytes);", "self.hasher.update(TAG);");
+        content_id_problems(browser, &tagged, &mut p);
         assert_eq!(p.len(), 1);
         p.clear();
-        content_id_problems(browser, &format!("x {CORE_CONTENT_CALL}"), &mut p);
-        assert!(p.is_empty());
+        content_id_problems("hash_fields_bytes(&[TAG, chunk])", core, &mut p);
+        assert_eq!(p.len(), 1);
     }
 }

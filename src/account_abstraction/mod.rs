@@ -27,9 +27,7 @@ pub mod tee_attestation;
 pub mod threshold_mldsa;
 
 pub use private_transfer_auth::{PrivateTransferAuth, PrivateTransferError, PrivateTransferGates};
-pub use quantum_account::{
-    BftGuardianFinality, GuardianVote, PactRegistry, QuantumAccount, RecoveryProposal,
-};
+pub use quantum_account::{BftGuardianFinality, GuardianVote, QuantumAccount, RecoveryProposal};
 pub use registry::{QuantumAccountRegistry, QuantumAccountRegistryError};
 pub use tee_attestation::{
     TeeAttestation, TeeBackendKind, TeeError, TeeGates, TeeRuntime, TeeRuntimeStatus,

@@ -982,7 +982,7 @@ fn validator_onboarding_e2e_stake_register_produce() {
     let tx = signed_stake_tx(&keypair, stake_amount, 0, bc.chain_id, fee);
     bc.add_transaction(tx).expect("stake tx must enter mempool");
 
-    let (block, _) = bc
+    let block = bc
         .produce_block(staker)
         .expect("new staker must be able to produce after onboarding stake");
     assert_eq!(block.producer, Some(staker));
@@ -1004,7 +1004,7 @@ fn validator_onboarding_e2e_stake_register_produce() {
     assert!(reg.is_active());
 
     // Second block production: already-onboarded validator keeps producing.
-    let (block2, _) = bc
+    let block2 = bc
         .produce_block(staker)
         .expect("active validator continues producing");
     assert_eq!(block2.producer, Some(staker));
@@ -1105,7 +1105,7 @@ fn validator_onboarding_e2e_multi_validator_parallel() {
     bc.add_transaction(tx2)
         .expect("staker2 stake enters mempool");
 
-    let (block, _) = bc.produce_block(staker1).unwrap();
+    let block = bc.produce_block(staker1).unwrap();
     assert!(block.index >= 1);
     assert!(bc.state.registry.is_active(&staker1, roles::VALIDATOR));
     assert!(bc.state.registry.is_active(&staker2, roles::VALIDATOR));

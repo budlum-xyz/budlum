@@ -22,8 +22,7 @@ use crate::domain::{
     poa_authority_set_hash, AiInferenceFinalityAdapter, BftFinalityAdapter, ConsensusDomain,
     ConsensusKind, DomainCommitment, DomainFinalityAdapter, DomainStatus, FinalityProof,
     FinalityStatus, PoAFinalityAdapter, PoSFinalityAdapter, PoWHeaderChainFinalityAdapter,
-    RootScheme, StorageAttestationFinalityAdapter, ZkFinalityAdapter, AI_INFERENCE_ADAPTER,
-    POW_HEADER_CHAIN_ADAPTER,
+    RootScheme, ZkFinalityAdapter, AI_INFERENCE_ADAPTER, POW_HEADER_CHAIN_ADAPTER,
 };
 
 /// Every `ConsensusKind`, the adapter name registration demands, and the name
@@ -50,11 +49,6 @@ fn kind_adapter_pairs() -> Vec<(&'static str, &'static str, &'static str)> {
             "Zk",
             "zk-proof-verification",
             ZkFinalityAdapter.adapter_name(),
-        ),
-        (
-            "StorageAttestation",
-            "storage-attestation-v1",
-            StorageAttestationFinalityAdapter.adapter_name(),
         ),
         (
             "AiInference",
@@ -94,11 +88,6 @@ fn the_ai_inference_adapter_is_not_the_storage_adapter_by_another_name() {
     assert_eq!(
         AiInferenceFinalityAdapter.adapter_name(),
         AI_INFERENCE_ADAPTER
-    );
-    assert_ne!(
-        AiInferenceFinalityAdapter.adapter_name(),
-        StorageAttestationFinalityAdapter.adapter_name(),
-        "the two domains must stay distinguishable at the settlement layer"
     );
 }
 
@@ -368,55 +357,5 @@ mod poa_authority_binding {
             }
             other => panic!("a bridge PoS domain with no set must refuse, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn storage_attestation_binds_its_authorities_too() {
-        // The same branch exists twice. Fixing one and not the other would
-        // leave the attack open on the storage domain.
-        let honest: Vec<KeyPair> = (0..3).map(|_| KeyPair::generate().unwrap()).collect();
-        let honest_addrs: Vec<_> = honest.iter().map(kp_address).collect();
-
-        let params = crate::domain::storage_params::StorageDomainParams::default();
-        let mut domain = domain_with(
-            ConsensusKind::StorageAttestation(params),
-            "storage-attestation-v1",
-            [0u8; 32],
-        );
-        domain.validator_set_hash = poa_authority_set_hash(&domain, &honest_addrs).unwrap();
-        let commitment = commitment_for(&domain);
-
-        let attacker: Vec<KeyPair> = (0..3).map(|_| KeyPair::generate().unwrap()).collect();
-        let attacker_addrs: Vec<_> = attacker.iter().map(kp_address).collect();
-        let forged = poa_proof(
-            &domain,
-            &commitment,
-            &[&attacker[0], &attacker[1]],
-            &attacker_addrs,
-        );
-
-        assert!(
-            matches!(
-                StorageAttestationFinalityAdapter
-                    .verify_finality(&domain, &commitment, &forged)
-                    .expect("verification runs"),
-                FinalityStatus::Rejected(_)
-            ),
-            "the storage attestation branch must bind its set as well"
-        );
-
-        let honest_proof = poa_proof(
-            &domain,
-            &commitment,
-            &[&honest[0], &honest[1]],
-            &honest_addrs,
-        );
-        assert_eq!(
-            StorageAttestationFinalityAdapter
-                .verify_finality(&domain, &commitment, &honest_proof)
-                .expect("verification runs"),
-            FinalityStatus::Finalized,
-            "and must still accept the registered set"
-        );
     }
 }

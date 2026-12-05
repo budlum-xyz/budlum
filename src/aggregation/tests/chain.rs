@@ -123,7 +123,7 @@ fn frame_block() -> (Blockchain, Blockchain, Block, Transaction) {
     let tx = signed(&sender, 0, FEE);
     let (claimed, frame) = tick(&on(), std::slice::from_ref(&tx));
     left.set_block_frame(frame, claimed).expect("frame taken");
-    let (block, _) = left.produce_block(producer()).expect("block");
+    let block = left.produce_block(producer()).expect("block");
     (left, right, block, tx)
 }
 
@@ -448,7 +448,7 @@ fn an_inline_ml_dsa_signature_is_refused_while_the_layer_is_on() {
     assert!(error.contains("travels as a claim"), "{error}");
 
     // A block that carries it inline breaks the block rule.
-    let (mut block, _) = node.produce_block(producer()).expect("empty block");
+    let mut block = node.produce_block(producer()).expect("empty block");
     let mut peer = chain(genesis(Some(on()), &[sender.address()]));
     block.transactions.push(tx);
     reseal(&mut block);
@@ -480,7 +480,7 @@ fn a_chain_with_the_layer_off_takes_no_claim_anywhere() {
     node.add_transaction(tx).expect("an inline V5 transaction");
 
     // A block that uses the layer is refused whatever it carries.
-    let (block, _) = node.produce_block(producer()).expect("block");
+    let block = node.produce_block(producer()).expect("block");
     let domain = claim_domain(CHAIN).expect("domain");
     let mut framed = block.clone();
     framed.frame_hash = Some(frame.hash(domain).expect("hash"));
@@ -608,7 +608,7 @@ fn a_transaction_that_cannot_pay_for_its_claim_fails_and_the_producer_drops_its_
 
     // The producer does not put such a frame into a block.
     node.set_block_frame(frame, vec![claimed]).expect("taken");
-    let (block, _) = node.produce_block(producer()).expect("block");
+    let block = node.produce_block(producer()).expect("block");
     assert!(block.claim_frame.is_none());
     assert!(block.frame_hash.is_none());
     assert!(block.transactions.iter().all(|t| !t.uses_claims()));

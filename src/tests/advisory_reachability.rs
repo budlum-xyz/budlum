@@ -190,10 +190,6 @@ mod tests {
     fn every_libp2p_dependency_is_published_and_patched() {
         for (name, manifest) in [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
-            (
-                "budzero/bud-node/Cargo.toml",
-                include_str!("../../budzero/bud-node/Cargo.toml"),
-            ),
             ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
         ] {
             let dep = manifest

@@ -455,7 +455,9 @@ mod consensus_round_tests {
     /// value; a reveal that opens nothing is refused before the threshold.
     #[test]
     fn pos_validate_reads_a_hcle_reveal_once_the_chain_is_active() {
-        use crate::consensus::hash_chain_election::{eligibility_output, HcleChain, HcleRegistration};
+        use crate::consensus::hash_chain_election::{
+            eligibility_output, HcleChain, HcleRegistration,
+        };
         let keys = ValidatorKeys::generate().unwrap();
         let (mut state, address) = ready_validator_state(&keys);
         let chain = HcleChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();

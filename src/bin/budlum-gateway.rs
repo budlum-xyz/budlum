@@ -653,7 +653,7 @@ impl ContentSource for DirectorySource {
         &self,
         content: &budlum_core::storage::bud3::content_ref::ContentRef,
     ) -> Result<Vec<u8>, String> {
-        let ceiling = budlum_core::storage::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
+        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
         if content.content_id.len > ceiling {
             return Err(format!(
                 "content length {} exceeds the gateway ceiling {ceiling}",
@@ -902,12 +902,12 @@ impl Bud3RpcSource {
         content: &budlum_core::storage::bud3::content_ref::ContentRef,
     ) -> Option<Vec<u8>> {
         let path = self.cache_path(&content.content_id.digest);
-        let ceiling = budlum_core::storage::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
+        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
         if std::fs::metadata(&path).ok()?.len() > ceiling {
             return None;
         }
         let bytes = std::fs::read(&path).ok()?;
-        if bytes.len() <= budlum_core::storage::content_gateway::MAX_GATEWAY_CONTENT_BYTES
+        if bytes.len() <= budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES
             && content.content_id.matches_public(&bytes)
         {
             Some(bytes)
@@ -966,7 +966,7 @@ impl ContentSource for Bud3RpcSource {
         {
             return Err("sealed B.U.D. 3.0 objects have no public web gateway route".into());
         }
-        let max_bytes = budlum_core::storage::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
+        let max_bytes = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
         if content.content_id.len > max_bytes as u64 {
             return Err(format!(
                 "content length {} exceeds gateway ceiling {max_bytes}",
@@ -2117,7 +2117,7 @@ mod tests {
         use budlum_core::storage::bud3::content_ref::ContentRef;
 
         let dir = tempfile::tempdir().unwrap();
-        let ceiling = budlum_core::storage::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
+        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
         let digest = [0xAB; 32];
         let oversized_path = dir.path().join(hex::encode(digest));
         let file = std::fs::File::create(&oversized_path).unwrap();

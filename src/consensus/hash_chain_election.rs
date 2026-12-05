@@ -148,12 +148,7 @@ impl HcleChain {
     /// Never for the fixed parameters; the signature matches
     /// [`Self::with_parameters`].
     pub fn new(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
-        Self::with_parameters(
-            validator,
-            seed,
-            HCLE_CHAIN_LENGTH,
-            HCLE_CHECKPOINT_INTERVAL,
-        )
+        Self::with_parameters(validator, seed, HCLE_CHAIN_LENGTH, HCLE_CHECKPOINT_INTERVAL)
     }
 
     /// A shorter chain for devnet and integration tests. Production validators

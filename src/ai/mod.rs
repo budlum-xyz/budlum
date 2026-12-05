@@ -113,7 +113,7 @@ mod tests {
     fn text_perception() -> crate::ai_inference::perception::PerceptionRequest {
         crate::ai_inference::perception::PerceptionRequest {
             asset_id: crate::pollen::AssetId([0xAB; 32]),
-            content_id: crate::storage::content_id::ContentId([0xBC; 32]),
+            content_id: crate::storage::bud3::ContentId::from_public_digest([0xBC; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 4,
         }
@@ -3772,7 +3772,6 @@ mod tests {
         use crate::domain::types::ConsensusKind;
         let ai_kind = ConsensusKind::AiInference;
         assert!(ai_kind.is_ai());
-        assert!(!ai_kind.is_storage());
         assert_eq!(ai_kind.as_bytes(), b"ai_inference");
     }
 

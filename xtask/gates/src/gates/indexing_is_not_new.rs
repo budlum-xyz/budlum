@@ -86,7 +86,6 @@ const BASELINE: &[&str] = &[
     "src/domain/finality_adapter.rs",
     "src/domain/fork_choice.rs",
     "src/domain/plugin.rs",
-    "src/domain/storage_deal.rs",
     "src/execution/executor.rs",
     "src/execution/zkvm.rs",
     "src/light_client/mod.rs",
@@ -105,23 +104,14 @@ const BASELINE: &[&str] = &[
     "src/settlement/proof_market.rs",
     "src/sharding/mod.rs",
     "src/socialfi/mod.rs",
-    "src/storage/assignment.rs",
-    "src/storage/content_gateway.rs",
-    "src/storage/content_id.rs",
-    "src/storage/dictionary.rs",
-    "src/storage/erasure.rs",
-    "src/storage/generated.rs",
-    "src/storage/manifest.rs",
     "src/persistence/state_trie.rs",
-    "src/storage/provider.rs",
-    "src/storage/render.rs",
     "src/tokenomics/mod.rs",
     // The 2026-10-27 change: fourteen more files, each measured against the
     // bound that makes its index unreachable at runtime, cited beside it.
     "src/bin/budlum-domain-producer.rs", // "one BLS seed per member is required" above the loop: index < members.len() <= bls_seeds.len()
     "src/bin/budlum-indexer.rs", // serde_json string-key indexing on Value never panics: objects insert, anything else reads null
     "src/consensus/hash_chain_election.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
-    "src/consensus/handoff.rs", // binary_search Ok(at) is an index the Vec contains
+    "src/consensus/handoff.rs",             // binary_search Ok(at) is an index the Vec contains
     "src/cross_domain/evm/outbound.rs", // w is [u8; 32] from word(); [..24] and [24..] split a fixed word
     "src/cross_domain/external/evm_hybrid.rs", // word is a local [u8; 32]; [24..] writes into that fixed word
     "src/crypto/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN
@@ -131,7 +121,6 @@ const BASELINE: &[&str] = &[
     "src/security/quantum_canary.rs", // try-and-increment: P-192/P-224/P-256 field sizes 24/28/32 never exceed the 32-byte SHA3-256 digest
     "src/settlement/app_binding.rs",  // "origin.len() <= 32" guard in origin_emitter
     "src/persistence/db.rs",          // &[1u8][..] is a one-byte literal
-    "src/storage/key_package.rs", // "bytes.len() < 64" guard above; [..32] and [32..64] split the first 64
 ];
 
 /// Strip every `#[cfg(test)]` item. A body-less item (`use`, `mod tests;`)
@@ -363,7 +352,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    if !is_test_support("src/tests/foo.rs") || is_test_support("src/storage/erasure.rs") {
+    if !is_test_support("src/tests/foo.rs") || is_test_support("src/storage/bud3/registry.rs") {
         return Err(String::from("test-support detection is wrong"));
     }
 

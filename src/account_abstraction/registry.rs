@@ -8,7 +8,7 @@
 //!
 //! The registry was written as a gate: an account gets in only if it passes
 //! `validate_all`. That way rules such as "the multisig threshold must be within 1..=16"
-//! or "`pact_root` must be zero while `storage_root` is zero" are really enforced once,
+//! are really enforced once,
 //! at registration time - every later reader is spared from checking them
 //! again.
 //!
@@ -21,7 +21,7 @@
 //! it yet; callers must not describe its root as chain-committed state.
 
 use super::quantum_account::QuantumAccount;
-use crate::{core::hash::hash_fields_bytes, storage::pact_binding::PactRegistry};
+use crate::core::hash::hash_fields_bytes;
 use std::collections::BTreeMap;
 
 const ACCOUNT_COMMITMENT_DOMAIN_V1: &[u8] = b"budlum/quantum-account/v1";
@@ -42,21 +42,11 @@ pub enum QuantumAccountRegistryError {
         derived: [u8; 32],
     },
     /// An update tried to change a field that is bound at registration: the
-    /// address, the public key, or the pact root.
+    /// address or the public key.
     BoundFieldChanged {
         address: [u8; 32],
         field: &'static str,
     },
-    /// The account's `pact_root` does not match the root of the presented pact set.
-    PactRootDoesNotMatchRegistry {
-        declared: [u8; 32],
-        computed: [u8; 32],
-    },
-    /// The presented pact registry has a stale root: the root recomputed from the pacts inside it
-    /// is not the root the registry carries.
-    PactRegistryRootIsStale { reason: &'static str },
-    /// A non-zero pact root was submitted without the pact set that proves it.
-    PactRegistryRequired { declared: [u8; 32] },
     /// A change named a registry root that is not the current one: it was
     /// computed against an older state and replaying it would move the
     /// registry backwards.
@@ -98,20 +88,6 @@ impl std::fmt::Display for QuantumAccountRegistryError {
                 f,
                 "quantum account {} update changes its {field}, which is bound at registration",
                 hex::encode(address)
-            ),
-            Self::PactRootDoesNotMatchRegistry { declared, computed } => write!(
-                f,
-                "declared pact root {} does not match the presented pact set root {}",
-                hex::encode(declared),
-                hex::encode(computed)
-            ),
-            Self::PactRegistryRootIsStale { reason } => {
-                write!(f, "presented pact registry is inconsistent: {reason}")
-            }
-            Self::PactRegistryRequired { declared } => write!(
-                f,
-                "non-zero pact root {} requires its pact registry",
-                hex::encode(declared)
             ),
             Self::RootMismatch { expected, current } => write!(
                 f,
@@ -155,7 +131,6 @@ fn account_commitment(account: &QuantumAccount) -> [u8; 32] {
         &account.address,
         &account.pq_public_key,
         &account.storage_root,
-        &account.pact_root,
         &account.guardian_root,
         &guardians,
         &multisig_threshold,
@@ -251,14 +226,9 @@ impl QuantumAccountRegistry {
     ///
     /// # Errors
     ///
-    /// Errors if the account has a non-zero pact root without its pact registry,
-    /// is invalid, has an address that does not match the key, or is already registered.
+    /// Errors if the account is invalid, has an address that does not match
+    /// the key, or is already registered.
     pub fn register(&mut self, account: QuantumAccount) -> Result<(), QuantumAccountRegistryError> {
-        if account.pact_root != [0u8; 32] {
-            return Err(QuantumAccountRegistryError::PactRegistryRequired {
-                declared: account.pact_root,
-            });
-        }
         if let Err(reason) = account.validate_all() {
             return Err(QuantumAccountRegistryError::InvalidAccount {
                 address: account.address,
@@ -294,44 +264,6 @@ impl QuantumAccountRegistry {
         Ok(())
     }
 
-    /// Register the account together with the pact set its `pact_root` names.
-    ///
-    /// Plain [`register`](Self::register) accepts only the zero pact root. A
-    /// non-zero root comes through this method so the field cannot name a pact
-    /// set that the caller never presented. A field being non-zero does not by
-    /// itself prove there is something behind it.
-    ///
-    /// There are two gates. The presented registry's own root must be recomputable from the
-    /// pacts inside it, **and** the account's `pact_root` must equal that
-    /// root.
-    ///
-    /// # Errors
-    ///
-    /// Errors if the account cannot be inserted, the pact registry's root is
-    /// stale, or the account's root does not match it.
-    pub fn register_with_pacts(
-        &mut self,
-        account: QuantumAccount,
-        pacts: &PactRegistry,
-    ) -> Result<(), QuantumAccountRegistryError> {
-        pacts
-            .verify_root()
-            .map_err(|reason| QuantumAccountRegistryError::PactRegistryRootIsStale { reason })?;
-        if account.pact_root != pacts.root {
-            return Err(QuantumAccountRegistryError::PactRootDoesNotMatchRegistry {
-                declared: account.pact_root,
-                computed: pacts.root,
-            });
-        }
-        if let Err(reason) = account.validate_all() {
-            return Err(QuantumAccountRegistryError::InvalidAccount {
-                address: account.address,
-                reason: reason.to_string(),
-            });
-        }
-        self.insert_validated_account(account)
-    }
-
     /// Set the epoch this registry state belongs to. Genesis, the executor
     /// and the snapshot restore are the callers; the epoch is folded into
     /// [`Self::root`], so a state restored under another epoch does not read
@@ -356,8 +288,7 @@ impl QuantumAccountRegistry {
     /// # Errors
     ///
     /// Returns [`QuantumAccountRegistryError::RootMismatch`] when `based_on_root`
-    /// is not the current root, and every error [`Self::register_with_pacts`]
-    /// and [`Self::register`] return.
+    /// is not the current root, and every error [`Self::register`] returns.
     pub fn register_at_root(
         &mut self,
         based_on_root: [u8; 32],
@@ -365,30 +296,6 @@ impl QuantumAccountRegistry {
     ) -> Result<(), QuantumAccountRegistryError> {
         self.expect_root(based_on_root)?;
         self.register(account)
-    }
-
-    /// The replay-safe pact-carrying entry point: the root check of
-    /// [`Self::register_at_root`] and the pact-evidence check of
-    /// [`Self::register_with_pacts`] on one door, so a production caller can
-    /// register an account whose `pact_root` is non-zero without either
-    /// bypassing the presented-pact verification or racing a moved state.
-    ///
-    /// WIRING: `AccountState::register_quantum_account_with_pacts_at_root`
-    /// is the state-level caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuantumAccountRegistryError::RootMismatch`] when
-    /// `based_on_root` is not the current root, and every error
-    /// [`Self::register_with_pacts`] returns.
-    pub fn register_with_pacts_at_root(
-        &mut self,
-        based_on_root: [u8; 32],
-        account: QuantumAccount,
-        pacts: &crate::storage::pact_binding::PactRegistry,
-    ) -> Result<(), QuantumAccountRegistryError> {
-        self.expect_root(based_on_root)?;
-        self.register_with_pacts(account, pacts)
     }
 
     /// Update a registered account, refusing a change computed against an
@@ -474,13 +381,11 @@ impl QuantumAccountRegistry {
     /// must not be left to every writing path being careful on its
     /// own.
     ///
-    /// Three fields are bound at registration and stay bound here: the
-    /// address (the map key), the public key it was derived from, and the
-    /// pact root that `register_with_pacts` checked against a real pact set.
+    /// Two fields are bound at registration and stay bound here: the
+    /// address (the map key) and the public key it was derived from.
     /// `validate_all` looks at thresholds and storage, not at those
     /// bindings, so without this check an update could move an account onto
-    /// another key or name a pact set nobody presented. A pact root changes
-    /// through a registration path that sees the new pact set, not here.
+    /// another key.
     ///
     /// # Errors
     ///
@@ -506,7 +411,6 @@ impl QuantumAccountRegistry {
                 "public key",
                 candidate.pq_public_key != current.pq_public_key,
             ),
-            ("pact root", candidate.pact_root != current.pact_root),
         ];
         if let Some((field, _)) = bound.iter().find(|(_, changed)| *changed) {
             return Err(QuantumAccountRegistryError::BoundFieldChanged {
@@ -549,7 +453,6 @@ mod tests {
             address: QuantumAccount::address_from_public_key(&pk),
             pq_public_key: pk,
             storage_root: [0u8; 32],
-            pact_root: [0u8; 32],
             guardian_root: QuantumAccount::guardian_root(&guardian_keys),
             guardians: guardian_keys,
             multisig_threshold: threshold,
@@ -621,24 +524,6 @@ mod tests {
         assert_eq!(registry.len(), 1);
     }
 
-    /// A non-zero pact root is evidence-backed state, not a caller-provided claim.
-    #[test]
-    fn registering_a_nonzero_pact_root_without_pact_evidence_is_refused() {
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = [7u8; 32];
-
-        let mut registry = QuantumAccountRegistry::new();
-        assert!(
-            registry.register(account).is_err(),
-            "a non-zero pact root must enter through register_with_pacts"
-        );
-        assert!(
-            registry.is_empty(),
-            "a refused claim must not enter the registry"
-        );
-    }
-
     /// A change that invalidates must not be applied and must not corrupt the record.
     #[test]
     fn an_update_that_invalidates_the_account_is_refused_and_changes_nothing() {
@@ -661,12 +546,12 @@ mod tests {
         );
     }
 
-    /// The key, the address and the pact root are fixed at registration. An
+    /// The key and the address are fixed at registration. An
     /// update that rewrites any of them is refused and the record is
     /// untouched; a change to an unbound field on the same account goes
     /// through, so the refusal is about the field and not the path.
     #[test]
-    fn an_update_cannot_move_the_account_onto_another_key_or_pact_set() {
+    fn an_update_cannot_move_the_account_onto_another_key() {
         let mut registry = QuantumAccountRegistry::new();
         let account = account_with(2, 3);
         let address = account.address;
@@ -679,7 +564,7 @@ mod tests {
             "the other key must derive another address"
         );
         type Change = fn(&mut QuantumAccount);
-        let attempts: [(&str, Change); 4] = [
+        let attempts: [(&str, Change); 3] = [
             ("public key", |a| a.pq_public_key = OTHER_KEY),
             ("address", |a| {
                 a.address = QuantumAccount::address_from_public_key(&OTHER_KEY);
@@ -690,7 +575,6 @@ mod tests {
                 a.pq_public_key = OTHER_KEY;
                 a.address = QuantumAccount::address_from_public_key(&OTHER_KEY);
             }),
-            ("pact root", |a| a.pact_root = [4u8; 32]),
         ];
         for (expected, change) in attempts {
             let err = registry
@@ -706,222 +590,11 @@ mod tests {
         let stored = registry.get(&address).expect("still registered");
         assert_eq!(stored.pq_public_key, [3u8; ML_DSA_87_PUBLIC_KEY_LEN]);
         assert_eq!(stored.address, address);
-        assert_eq!(stored.pact_root, [0u8; 32]);
 
         registry
             .update(&address, |a| a.nonce += 1)
             .expect("an unbound field still updates");
         assert_eq!(registry.get(&address).map(|a| a.nonce), Some(1));
-    }
-
-    /// An account carrying a real pact set must be registrable.
-    #[test]
-    fn an_account_bound_to_its_pact_set_registers() {
-        use crate::storage::pact_binding::Pact;
-        use sha3::{Digest, Sha3_256};
-
-        let payload = b"probe";
-        let mut h = Sha3_256::new();
-        h.update(payload);
-        let commitment: [u8; 32] = h.finalize().into();
-
-        let mut pacts = PactRegistry::new();
-        pacts
-            .add_pact(
-                Pact::new(
-                    [1u8; 32], [0u8; 32], [0u8; 32], commitment, [0u8; 32], 10, 0,
-                )
-                .expect("valid pact"),
-            )
-            .expect("pact accepted");
-
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = pacts.root;
-        let address = account.address;
-
-        let mut registry = QuantumAccountRegistry::new();
-        registry
-            .register_with_pacts(account, &pacts)
-            .expect("the root matches");
-        assert!(registry.is_registered(&address));
-    }
-
-    /// The pact-carrying state door is replay-safe: the registration binds
-    /// to the registry root the caller read, and a retry over the moved
-    /// state is refused before the pact evidence is even consulted.
-    #[test]
-    fn the_pact_carrying_door_refuses_a_stale_state_root_and_lands_on_the_live_one() {
-        use crate::storage::pact_binding::Pact;
-        use sha3::{Digest, Sha3_256};
-
-        let payload = b"pact payload";
-        let mut h = Sha3_256::new();
-        h.update(payload);
-        let commitment: [u8; 32] = h.finalize().into();
-        let mut pacts = PactRegistry::new();
-        pacts
-            .add_pact(
-                Pact::new(
-                    [1u8; 32], [0u8; 32], [0u8; 32], commitment, [0u8; 32], 10, 0,
-                )
-                .expect("valid pact"),
-            )
-            .expect("pact accepted");
-
-        let mut state = crate::core::account::AccountState::new();
-        let live_root = state.quantum_accounts.root();
-
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = pacts.root;
-        let address = account.address;
-
-        // A root read from an older state refuses the registration.
-        assert!(matches!(
-            state.register_quantum_account_with_pacts_at_root(
-                [0x55u8; 32],
-                account.clone(),
-                &pacts
-            ),
-            Err(QuantumAccountRegistryError::RootMismatch { .. })
-        ));
-        // The live root admits it, through the full pact-evidence check.
-        state
-            .register_quantum_account_with_pacts_at_root(live_root, account, &pacts)
-            .expect("the live root and the pact set both match");
-        assert!(state.quantum_accounts.is_registered(&address));
-    }
-
-    /// A fabricated `pact_root` must be refused: a non-zero field does not mean
-    /// there is a pact set behind it.
-    #[test]
-    fn a_pact_root_naming_no_pact_set_is_refused() {
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = [7u8; 32];
-
-        let mut registry = QuantumAccountRegistry::new();
-        let err = registry
-            .register_with_pacts(account, &PactRegistry::new())
-            .expect_err("a fabricated root must be refused");
-        assert!(matches!(
-            err,
-            QuantumAccountRegistryError::PactRootDoesNotMatchRegistry { .. }
-        ));
-        assert!(
-            registry.is_empty(),
-            "a refused account must not enter the registry"
-        );
-    }
-
-    /// A pact registry with a stale root must not be accepted.
-    #[test]
-    fn a_pact_registry_with_a_stale_root_is_refused() {
-        use crate::storage::pact_binding::Pact;
-
-        let mut pacts = PactRegistry::new();
-        pacts
-            .add_pact(
-                Pact::new([1u8; 32], [0u8; 32], [0u8; 32], [2u8; 32], [0u8; 32], 10, 0)
-                    .expect("valid pact"),
-            )
-            .expect("pact accepted");
-        // The root is corrupted by hand: it cannot be recomputed from the pacts inside.
-        // Zero is not used - zero is the valid root of the empty set.
-        pacts.root = [0xAA; 32];
-
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = [0xAA; 32];
-
-        let mut registry = QuantumAccountRegistry::new();
-        assert!(matches!(
-            registry
-                .register_with_pacts(account, &pacts)
-                .expect_err("a stale root must be refused"),
-            QuantumAccountRegistryError::PactRegistryRootIsStale { .. }
-        ));
-    }
-
-    /// The doors that carry a pact-carrying account into chain state are
-    /// production items, not test-tree helpers: `cargo check --lib` builds
-    /// them, and a registration through the state door must move the state
-    /// root the chain commits to. This is the lock for that: registering via
-    /// `AccountState::register_quantum_account_with_pacts_at_root` changes
-    /// `AccountState::state_root_body()`, which is what a block commits.
-    #[test]
-    fn the_pact_door_is_a_production_path_that_moves_the_committed_state_root() {
-        use crate::storage::pact_binding::Pact;
-        use sha3::{Digest, Sha3_256};
-
-        let payload = b"pact payload";
-        let mut h = Sha3_256::new();
-        h.update(payload);
-        let commitment: [u8; 32] = h.finalize().into();
-        let mut pacts = PactRegistry::new();
-        pacts
-            .add_pact(
-                Pact::new(
-                    [1u8; 32], [0u8; 32], [0u8; 32], commitment, [0u8; 32], 10, 0,
-                )
-                .expect("valid pact"),
-            )
-            .expect("pact accepted");
-
-        let mut state = crate::core::account::AccountState::new();
-        let root_before = state.state_root_body();
-        let live_root = state.quantum_accounts.root();
-
-        let mut account = account_with(2, 3);
-        account.storage_root = [9u8; 32];
-        account.pact_root = pacts.root;
-        let address = account.address;
-
-        state
-            .register_quantum_account_with_pacts_at_root(live_root, account, &pacts)
-            .expect("the live root and the pact set both match");
-
-        assert!(
-            state.quantum_accounts.is_registered(&address),
-            "the account must be in the registry the state carries"
-        );
-        assert_ne!(
-            state.state_root_body(),
-            root_before,
-            "a pact-carrying registration must move the committed state root"
-        );
-    }
-
-    #[test]
-    fn registry_root_commits_the_pact_root() {
-        use crate::storage::pact_binding::Pact;
-
-        let mut plain_account = account_with(2, 3);
-        plain_account.storage_root = [9u8; 32];
-        let mut plain = QuantumAccountRegistry::new();
-        plain.register(plain_account).expect("plain account");
-
-        let mut pacts = PactRegistry::new();
-        pacts
-            .add_pact(
-                Pact::new([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [0u8; 32], 8, 0)
-                    .expect("valid pact"),
-            )
-            .expect("pact accepted");
-        let mut bound_account = account_with(2, 3);
-        bound_account.storage_root = [9u8; 32];
-        bound_account.pact_root = pacts.root;
-        let mut bound = QuantumAccountRegistry::new();
-        bound
-            .register_with_pacts(bound_account, &pacts)
-            .expect("evidence-backed account");
-
-        assert_ne!(
-            plain.root(),
-            bound.root(),
-            "the registry root must commit the account pact root"
-        );
     }
 
     #[test]

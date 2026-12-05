@@ -34,7 +34,7 @@ pub enum SdkFeature {
     PollenGrantFlow,
     ProofFixtureRunner,
     RelayerPolicyFixture,
-    MobileSelfProfile,
+    MobileHolderProfile,
 }
 
 impl SdkFeature {
@@ -44,7 +44,7 @@ impl SdkFeature {
             Self::PollenGrantFlow => 2,
             Self::ProofFixtureRunner => 3,
             Self::RelayerPolicyFixture => 4,
-            Self::MobileSelfProfile => 5,
+            Self::MobileHolderProfile => 5,
         }
     }
 }

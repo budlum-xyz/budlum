@@ -61,11 +61,6 @@ pub enum ProofTaskKind {
     },
     /// Sync-committee BLS signature verification.
     SyncCommitteeSig { domain_id: DomainId, epoch: u64 },
-    /// Storage attestation verification.
-    StorageAttestation {
-        deal_id: [u8; 32],
-        challenge_epoch: u64,
-    },
     /// A PUL-Full aggregate over one finality window: one proof standing in
     /// for every signature the window carried. The window is only worth
     /// proving when the aggregate is smaller than half the raw witness an
@@ -201,17 +196,6 @@ impl ProofTaskKind {
                     return Err("ProofTaskKind sync epoch cannot be zero".into());
                 }
             }
-            Self::StorageAttestation {
-                deal_id,
-                challenge_epoch,
-            } => {
-                if !nonzero_hash(deal_id) {
-                    return Err("ProofTaskKind storage deal_id cannot be zero".into());
-                }
-                if *challenge_epoch == 0 {
-                    return Err("ProofTaskKind storage challenge_epoch cannot be zero".into());
-                }
-            }
             Self::PulAggregate {
                 window_start,
                 window_end,
@@ -242,7 +226,7 @@ impl ProofTaskKind {
             Self::DomainCommitment { .. } => 1,
             Self::ZkProof { .. } => 2,
             Self::SyncCommitteeSig { .. } => 3,
-            Self::StorageAttestation { .. } => 4,
+            // Tag 4 retired with the legacy storage attestation task.
             Self::PulAggregate { .. } => 5,
         }
     }
@@ -270,13 +254,6 @@ impl ProofTaskKind {
             Self::SyncCommitteeSig { domain_id, epoch } => {
                 out.extend_from_slice(&domain_id.to_le_bytes());
                 out.extend_from_slice(&epoch.to_le_bytes());
-            }
-            Self::StorageAttestation {
-                deal_id,
-                challenge_epoch,
-            } => {
-                out.extend_from_slice(deal_id);
-                out.extend_from_slice(&challenge_epoch.to_le_bytes());
             }
             Self::PulAggregate {
                 window_start,
@@ -534,10 +511,9 @@ impl ProofTask {
             ProofTaskKind::DomainCommitment { .. } => 1_000_000, // FIXED_POINT_SCALE = 1x
             ProofTaskKind::ZkProof { .. } => 10_000_000,         // 10x
             ProofTaskKind::SyncCommitteeSig { .. } => 2_000_000, // 2x
-            ProofTaskKind::StorageAttestation { .. } => 3_000_000, // 3x
             // A PUL aggregate stands in for every signature in its window, so
-            // the work scales with the window and sits above a single storage
-            // attestation and below a circuit proof.
+            // the work scales with the window and sits above a sync-committee
+            // check and below a circuit proof.
             ProofTaskKind::PulAggregate { .. } => 4_000_000, // 4x
         }
     }
@@ -1736,9 +1712,9 @@ mod tests {
     fn proof_market_state_workflow() {
         let mut market = ProofMarketState::new();
         let mut task = task_with(
-            ProofTaskKind::StorageAttestation {
-                deal_id: [4u8; 32],
-                challenge_epoch: 10,
+            ProofTaskKind::SyncCommitteeSig {
+                domain_id: 4,
+                epoch: 10,
             },
             test_address(1),
             1,
@@ -1883,10 +1859,6 @@ mod tests {
                 domain_id: 1,
                 epoch: 1,
             },
-            ProofTaskKind::StorageAttestation {
-                deal_id: [9u8; 32],
-                challenge_epoch: 1,
-            },
         ];
         let tasks: Vec<_> = kinds
             .into_iter()
@@ -1894,7 +1866,6 @@ mod tests {
             .collect();
         assert!(tasks[0].difficulty < tasks[1].difficulty); // ZK > DC
         assert!(tasks[1].difficulty > tasks[2].difficulty); // ZK > SC
-        assert!(tasks[2].difficulty < tasks[3].difficulty); // SA > SC
     }
 
     /// A task that names no penalty must not be shaped like a valid one.
@@ -2590,9 +2561,9 @@ mod tests {
                 .push(ProofReceipt::new(id, hoarder, 20, [5u8; 32], 1));
         }
 
-        let kind = |n: u8| ProofTaskKind::StorageAttestation {
-            deal_id: [n; 32],
-            challenge_epoch: 10,
+        let kind = |n: u8| ProofTaskKind::SyncCommitteeSig {
+            domain_id: u32::from(n),
+            epoch: 10,
         };
         let mut hoarder_task = task_with(kind(4), test_address(1), 1, 100, 3_000);
         let hoarder_id = hoarder_task.task_id;

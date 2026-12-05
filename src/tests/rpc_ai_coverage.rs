@@ -20,7 +20,7 @@ use crate::core::address::Address;
 use crate::network::node::Node;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
-use crate::storage::content_id::ContentId;
+use crate::storage::bud3::ContentId;
 
 struct AiRpcFixture {
     server: RpcServer,
@@ -65,7 +65,7 @@ fn make_request(
         effort: EffortTier::default(),
         perception: Some(PerceptionRequest {
             asset_id: Default::default(),
-            content_id: ContentId([seed; 32]),
+            content_id: ContentId::from_public_digest([seed; 32], 0),
             kind: PerceptionKind::Text,
             declared_units: 8,
         }),

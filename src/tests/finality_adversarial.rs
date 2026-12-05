@@ -587,7 +587,7 @@ fn equivocation_generates_slashing_evidence() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     assert_eq!(block.index, cp);
 
     bc.start_prevote_task(block.index, block.hash.clone());
@@ -690,7 +690,7 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -809,7 +809,7 @@ fn repeated_invalid_signatures_trigger_slash() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -922,7 +922,7 @@ fn invalid_signatures_below_threshold_do_not_slash() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -980,7 +980,7 @@ fn blockchain_rejects_invalid_vote_signature_at_ingest() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1106,7 +1106,7 @@ fn gossip_equivocation_orders_converge_and_forged_reports_fail_block_validation(
     assert_eq!(node_b.state.calculate_state_root(), root_before);
 
     // Block produced by Node A carries self-verifying slashing report; Node B converges identically.
-    let (slash_block, _) = node_a.produce_block(honest).unwrap();
+    let slash_block = node_a.produce_block(honest).unwrap();
     let mut forged = slash_block.clone();
     if let Some(ref mut reports) = forged.slashing_reports {
         if let crate::registry::evidence::SlashingProof::DoubleSign {
@@ -1154,7 +1154,7 @@ fn forged_or_duplicated_invalid_signature_spam_reports_fail_block_validation() {
         ..RegistryParams::default()
     });
     let mut node_b = node_a.clone();
-    let (template, _) = node_a.produce_block(producer).unwrap();
+    let template = node_a.produce_block(producer).unwrap();
 
     // Case 1: honest gossiped vote lifted with unrelated garbage signature fails binding check.
     let mut honest_vote = Prevote {
@@ -1306,7 +1306,7 @@ fn block_header_double_sign_without_full_headers_is_rejected_in_slashing_reports
         None,
     );
 
-    let (mut malicious_block, _) = node_a.produce_block(producer).expect("build template");
+    let mut malicious_block = node_a.produce_block(producer).expect("build template");
     malicious_block.slashing_reports = Some(vec![report]);
     malicious_block.hash = malicious_block.calculate_hash();
     let err = node_b
@@ -1375,7 +1375,7 @@ fn oversized_checkpoint_hash_is_refused_and_oversized_pending_report_is_dropped(
             None,
         ),
     );
-    let (built, _) = node
+    let built = node
         .produce_block(producer)
         .expect("block production self-heals when dropping oversized queued report");
     assert!(built.slashing_reports.is_none());
@@ -1410,7 +1410,7 @@ fn votes_signed_for_another_chain_are_refused_at_ingest() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1460,7 +1460,7 @@ fn a_cross_chain_vote_pair_is_not_equivocation() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1512,7 +1512,7 @@ fn a_finality_cert_from_another_chain_is_refused() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
 
     // The certificate is refused on its chain id before any aggregate BLS work,
     // so the signature contents do not have to be valid for this test.

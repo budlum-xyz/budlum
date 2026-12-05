@@ -2677,7 +2677,7 @@ mod registry_security_regression_tests {
             deadline_block: block + 150,
             perception: Some(crate::ai_inference::perception::PerceptionRequest {
                 asset_id: Default::default(),
-                content_id: crate::storage::content_id::ContentId([2; 32]),
+                content_id: crate::storage::bud3::ContentId::from_public_digest([2; 32], 0),
                 kind: crate::ai_inference::perception::PerceptionKind::Text,
                 declared_units: 6,
             }),

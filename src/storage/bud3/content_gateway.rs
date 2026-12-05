@@ -25,6 +25,10 @@ use super::view::{
     ViewBud3Error,
 };
 
+/// The largest object a web gateway serves or caches, in bytes. Larger
+/// objects are viewed through the client-decoded path.
+pub const MAX_GATEWAY_CONTENT_BYTES: usize = 10 * 1024 * 1024;
+
 /// Alias for [`ViewBud3Error`] returned by [`Bud3ContentGateway`] operations.
 pub type ContentGatewayError = ViewBud3Error;
 

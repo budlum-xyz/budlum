@@ -676,102 +676,6 @@ pub trait BudlumApi {
     #[method(name = "bud_adminSentryStatus")]
     async fn admin_sentry_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    // === B.U.D. Storage RPC surface ============================
-    // This temporary surface exposes grant and reveal operations. The legacy
-    // B.U.D. 1.0 and 2.0 endpoints stay removed until their B.U.D. 3.0 doors
-    // are implemented.
-
-    /// Issue a view grant (key handle on-chain; key material off-chain).
-    #[method(name = "bud_storageIssueViewGrant")]
-    async fn storage_issue_view_grant(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        grantee: Option<String>,
-        key_id: String,
-        policy: String,
-        opened_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    #[method(name = "bud_storageRevokeViewGrant")]
-    async fn storage_revoke_view_grant(
-        &self,
-        grant_id: u64,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    /// Social/DM delete: owner-authorised; revokes every live view grant the
-    /// owner issued for the content and rotates its payload key id.
-    #[method(name = "bud_storageSocialDelete")]
-    async fn storage_social_delete(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    /// Every view-grant row of a confidential object, with the count the node
-    /// treats as live. `liveOnly` asks for the live rows alone.
-    #[method(name = "bud_storageListViewGrants")]
-    async fn storage_list_view_grants(
-        &self,
-        content_id: String,
-        live_only: bool,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    #[method(name = "bud_storageMayView")]
-    async fn storage_may_view(
-        &self,
-        content_id: String,
-        viewer: String,
-        key_id: String,
-        owner: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    /// Open a metered reveal session for a Three object. The node re-derives
-    /// the view grant from chain state (the same path as
-    /// `bud_storageMayView`), so a sealed recipe without a live grant is
-    /// refused here, not at the viewer. The returned session id is served by
-    /// `bud_storageRevealFrames`; sessions are capped at
-    /// `MAX_REVEAL_SESSIONS` and expire after `REVEAL_SESSION_TTL_SECS`.
-    ///
-    /// The viewer is not a field: `viewer_claim` is
-    /// `{viewerPublicKey, signature, issuedAt}`, an ML-DSA-87 signature by the
-    /// viewer's own key over `view_claim_digest(content, viewer, key_id,
-    /// owner, payload_commitment(packed), issuedAt)`. The viewer address is
-    /// derived from the key, so a caller cannot name a grantee it is not; a
-    /// claim older than `VIEW_CLAIM_MAX_AGE_SECS` is refused. `owner` is
-    /// checked against the owner the chain recorded for `content_id` and a
-    /// mismatch is refused by name (`-32006`) before any grant is looked up.
-    #[method(name = "bud_storageOpenReveal")]
-    async fn storage_open_reveal(
-        &self,
-        content_id: String,
-        recipe: serde_json::Value,
-        full_public: Option<serde_json::Value>,
-        packed: String,
-        viewer_claim: serde_json::Value,
-        owner: String,
-        key_id: String,
-        meter_budget: Option<u64>,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    /// Serve `count` frames from `seq_start` of an open reveal session, under
-    /// that session's meter budget and the per-call ceiling
-    /// (`MAX_FRAMES_PER_CALL`).
-    #[method(name = "bud_storageRevealFrames")]
-    async fn storage_reveal_frames(
-        &self,
-        session_id: u64,
-        seq_start: u32,
-        count: u32,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
-    /// Close a reveal session early. Returns whether it existed.
-    #[method(name = "bud_storageCloseReveal")]
-    async fn storage_close_reveal(&self, session_id: u64) -> Result<bool, ErrorObjectOwned>;
-
     // --- B.U.D. Name Service (BNS) ---
 
     /// Resolve a human-readable name to an address.
@@ -1028,19 +932,6 @@ pub trait BudlumApi {
     /// B.U.D. Gateway: Fetch raw content by BNS name (D-Web entry).
     #[method(name = "bud_gatewayFetchContent")]
     async fn gateway_fetch_content(&self, name: String) -> Result<String, ErrorObjectOwned>;
-
-    /// B.U.D. Gateway: render recipe-born content into a requested format.
-    ///
-    /// `format` is one of `svg`, `png:<size>`, `frame:<index>`. The reply
-    /// carries the bytes and the render id, which commits to the format:
-    /// the same recipe rendered as PNG is a different object from the same
-    /// recipe rendered as SVG.
-    #[method(name = "bud_gatewayRenderContent")]
-    async fn gateway_render_content(
-        &self,
-        name: String,
-        format: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// D-Web Passport profile bundle for budlum.xyz. Read-only and evidence-labelled.
     #[method(name = "bud_passportGetProfile")]
