@@ -12,25 +12,38 @@ const SKIP_DIRS: &[&str] = &["target", ".git", "tests", "benches", "fuzz", "exam
 
 /// Every `.rs` file under the given roots, as `(relative path, absolute path)`,
 /// sorted by relative path. Test and bench trees are skipped.
-pub(crate) fn rust_files(root: &Path, roots: &[&str]) -> Vec<(String, PathBuf)> {
+///
+/// # Errors
+///
+/// A root that does not exist or a directory that cannot be read. A scan that
+/// cannot look is not a clean scan: a gate pointed at a tree that is not there
+/// would otherwise report success over files it never saw.
+pub(crate) fn rust_files(root: &Path, roots: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     for sub in roots {
-        walk(&root.join(sub), root, &mut out);
+        let base = root.join(sub);
+        if !base.is_dir() {
+            return Err(format!(
+                "the scan root {sub} does not exist under {}; nothing under it would be seen",
+                root.display()
+            ));
+        }
+        walk(&base, root, &mut out)?;
     }
     out.sort();
-    out
+    Ok(out)
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read an entry of {}: {e}", dir.display()))?;
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if !SKIP_DIRS.contains(&&*name) {
-                walk(&path, root, out);
+                walk(&path, root, out)?;
             }
         } else if path.extension().is_some_and(|x| x == "rs") {
             let rel = path
@@ -43,6 +56,7 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Files whose whole purpose is test support.

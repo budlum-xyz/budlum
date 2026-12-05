@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates", "bud/src"];
+const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates"];
 
 /// Balanced brace body starting at `open` (index of `{`).
 /// Skip a regular string literal starting at `b[j] == b'"'`. Returns the
@@ -203,17 +203,20 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>, Strin
     for scan_root in SCAN_ROOTS {
         let base = root.join(scan_root);
         if !base.is_dir() {
-            continue;
+            return Err(format!(
+                "the scan root {scan_root} does not exist under {}; nothing under it would be seen",
+                root.display()
+            ));
         }
         let mut stack = vec![base];
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for e in rd.filter_map(Result::ok) {
-                let Ok(path_kind) = e.file_type() else {
-                    continue;
-                };
+            let rd = std::fs::read_dir(&dir)
+                .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+            for e in rd {
+                let e = e.map_err(|err| format!("cannot read an entry of {}: {err}", dir.display()))?;
+                let path_kind = e
+                    .file_type()
+                    .map_err(|err| format!("cannot stat {}: {err}", e.path().display()))?;
                 let path = e.path();
                 if path_kind.is_dir() {
                     let name = path
@@ -488,7 +491,6 @@ pub fn self_test() -> Result<String, String> {
     let _ = std::fs::create_dir_all(dir.join("src"));
     let _ = std::fs::create_dir_all(dir.join("budzero"));
     let _ = std::fs::create_dir_all(dir.join("crates/demo/src"));
-    let _ = std::fs::create_dir_all(dir.join("bud/src"));
 
     // Good: refusal before remove, or insert after.
     let good = "fn f(&mut self) -> Result<(), E> {\n    if !self.valid() { return Err(E::X); }\n    self.m.remove(&k);\n    Ok(())\n}\nfn g(&mut self) -> Result<(), E> {\n    let v = self.m.remove(&k)?;\n    let r = do_work()?;\n    self.m.insert(k, v);\n    Ok(())\n}\n";
@@ -506,10 +508,11 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("canary: Err after remove passed"));
     }
 
-    // A partial write under a standalone crate or the bud tree is scanned
-    // like one under src.
+    // A partial write under a standalone crate or a budzero member is
+    // scanned like one under src.
     std::fs::write(dir.join("src/lib.rs"), good).map_err(|e| e.to_string())?;
-    for rel in ["crates/demo/src/lib.rs", "bud/src/lib.rs"] {
+    let _ = std::fs::create_dir_all(dir.join("budzero/demo/src"));
+    for rel in ["crates/demo/src/lib.rs", "budzero/demo/src/lib.rs"] {
         std::fs::write(dir.join(rel), bad).map_err(|e| e.to_string())?;
         let missed = run(&dir).is_ok();
         let _ = std::fs::remove_file(dir.join(rel));
@@ -579,9 +582,19 @@ pub fn self_test() -> Result<String, String> {
         }
     }
 
+    // A missing scan root is an error, not an empty and therefore clean scan.
+    std::fs::write(dir.join("src/lib.rs"), good).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(dir.join("budzero"));
+    let missing_root = run(&dir);
     let _ = std::fs::remove_dir_all(&dir);
+    match missing_root {
+        Err(e) if e.contains("scan root") => {}
+        Err(e) => return Err(format!("canary: a missing root failed for another reason: {e}")),
+        Ok(_) => return Err(String::from("canary: a tree missing a scan root passed")),
+    }
     Ok(String::from(
         "refusals canary OK (good PASSes, a partial write FAILs, one inside a test module \
-         PASSES, and a brace inside a string does not end the strip).",
+         PASSES, a brace inside a string does not end the strip, and a missing scan root \
+         FAILs).",
     ))
 }

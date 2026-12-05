@@ -665,11 +665,11 @@ fn fixture_exists(rel: &str) -> bool {
 /// Returns an error string if the clean fixture fails or any tampered fixture
 /// passes.
 pub fn self_test() -> Result<String, String> {
+    type Tamper = fn(&mut Tree);
     let clean = findings(&fixture(), &fixture_exists);
     if !clean.is_empty() {
         return Err(format!("clean fixture refused: {clean:?}"));
     }
-    type Tamper = fn(&mut Tree);
     let tampers: [(&str, Tamper); 10] = [
         ("a dead trigger branch", |t| {
             if let Some(w) = t.workflows.get_mut(0) {

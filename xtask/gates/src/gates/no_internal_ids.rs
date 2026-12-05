@@ -61,7 +61,7 @@ struct Rule {
 fn build_rules() -> Result<Vec<Rule>, String> {
     // Construct tracker prefixes from pieces so even a naive grep over the tree
     // never sees a literal tracker identifier in this module.
-    let specs: [(&str, String); 13] = [
+    let specs: [(&str, String); 15] = [
         ("finding-b-id", format!(r"\b{}0\d{{3}}\b", "B-")),
         (
             "finding-blg-id",
@@ -116,6 +116,20 @@ fn build_rules() -> Result<Vec<Rule>, String> {
             "workspace-ref",
             format!(r"(?:{}/workspace|{}/bulgular)", "budlum-xyz", "denetim"),
         ),
+        // What is left of a comment after an identifier was cut out of it:
+        // `// /: reason` or `removed by: reason` reads as nothing.
+        (
+            "broken-comment",
+            format!(r"(?:{}|(?i:\bremoved {}:))", r"//\s*/:", "by"),
+        ),
+        (
+            "agent-name",
+            format!(
+                r"\b(?:{}|{}|{}|{}|{}|{}|{})\b",
+                "Kun\x64uz", "Co\x64ex", "Clau\x64e", "Imba\x74", "Copilo\x74", "Devi\x6e",
+                "Gemin\x69"
+            ),
+        ),
     ];
 
     let mut rules = Vec::with_capacity(specs.len());
@@ -160,6 +174,25 @@ fn is_exempt_finding(rel: &str, label: &str) -> bool {
                 | "xtask/gates/src/gates/tree_is_english.rs"
                 | "xtask/gates/tests/repository_locks.rs"
         )
+}
+
+/// A baseline file: its `#` header must not record who or which agent
+/// measured it, only what was measured.
+fn is_baseline_file(rel: &str) -> bool {
+    rel.starts_with(".github/")
+        && Path::new(rel)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains("baseline"))
+}
+
+fn baseline_header_rule() -> Result<Rule, String> {
+    let pattern = format!(r"\b(?:{}|{}-\d+)\b", "Aren\x61", "GOREV");
+    let regex = Regex::new(&pattern)
+        .map_err(|e| format!("no-internal-ids: invalid baseline header pattern: {e}"))?;
+    Ok(Rule {
+        label: "baseline-header-provenance",
+        regex,
+    })
 }
 
 fn is_exempt_rel_path(rel: &str) -> bool {
@@ -210,6 +243,7 @@ fn scan_tree(root: &Path, floor: usize, findings: &mut Vec<String>) -> Result<us
     }
 
     let rules = build_rules()?;
+    let header_rule = baseline_header_rule()?;
     let mut scanned = 0usize;
 
     for path in sorted_walk(root) {
@@ -221,6 +255,20 @@ fn scan_tree(root: &Path, floor: usize, findings: &mut Vec<String>) -> Result<us
         if is_exempt_rel_path(&rel) {
             continue;
         }
+        // A file or directory name carries the same meaning as its contents.
+        for rule in &rules {
+            if is_exempt_finding(&rel, rule.label) {
+                continue;
+            }
+            if let Some(m) = rule.regex.find(&rel) {
+                findings.push(format!(
+                    "{rel}: [{}] forbidden token `{}` in the path",
+                    rule.label,
+                    m.as_str()
+                ));
+                break;
+            }
+        }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -231,7 +279,19 @@ fn scan_tree(root: &Path, floor: usize, findings: &mut Vec<String>) -> Result<us
             continue;
         };
         scanned += 1;
+        let baseline = is_baseline_file(&rel);
         for (idx, line) in text.lines().enumerate() {
+            if baseline && line.trim_start().starts_with('#') {
+                if let Some(m) = header_rule.regex.find(line) {
+                    findings.push(format!(
+                        "{rel}:{}: [{}] the header names `{}`; record what was measured, not who \
+                         measured it",
+                        idx + 1,
+                        header_rule.label,
+                        m.as_str()
+                    ));
+                }
+            }
             for rule in &rules {
                 if is_exempt_finding(&rel, rule.label) {
                     continue;
@@ -464,7 +524,7 @@ pub fn self_test() -> Result<String, String> {
     fs::remove_dir_all(base.join("docs/audit")).map_err(|e| e.to_string())?;
 
     // Every forbidden token class must fail closed.
-    let bad_samples: [(&str, String); 11] = [
+    let bad_samples: [(&str, String); 14] = [
         ("b-id", format!("// see {}0042\n", "B-")),
         ("blg-id", format!("// regression for {}239\n", "BLG-")),
         ("blg-fn", format!("fn {}113_case() {{}}\n", "blg_")),
@@ -476,6 +536,9 @@ pub fn self_test() -> Result<String, String> {
         ("phase-finding", format!("// {}01 guard\n", "P04-F")),
         ("subphase", format!("//! {}2 verifier\n", "F10.")),
         ("ws-ref", format!("# see {}/workspace\n", "budlum-xyz")),
+        ("broken-comment", format!("let x = 1; {} the cap holds\n", "// /:")),
+        ("removed-by", format!("// removed {}: the old guard\n", "by")),
+        ("agent-name", format!("// written by {}\n", "Clau\x64e")),
     ];
 
     let probe = base.join("src/probe.rs");
@@ -486,6 +549,36 @@ pub fn self_test() -> Result<String, String> {
         }
     }
     fs::remove_file(&probe).map_err(|e| e.to_string())?;
+
+    // A tracker identifier in a file name is refused like one in its text.
+    let named = base.join(format!("src/{}0042.rs", "B-"));
+    fs::write(&named, "pub fn f() {}\n").map_err(|e| e.to_string())?;
+    let upper = base.join(format!("src/{}12.rs", "GOREV-"));
+    fs::write(&upper, "pub fn g() {}\n").map_err(|e| e.to_string())?;
+    if evaluate(base, 1).is_ok() {
+        return Err(String::from("canary `file name` passed when it must fail"));
+    }
+    fs::remove_file(&named).map_err(|e| e.to_string())?;
+    fs::remove_file(&upper).map_err(|e| e.to_string())?;
+
+    // A baseline header that records who measured it is refused; one that
+    // records what was measured passes.
+    fs::create_dir_all(base.join(".github")).map_err(|e| e.to_string())?;
+    let header = base.join(".github/demo-baseline.txt");
+    fs::write(&header, "# Measured on the tree at 4d1c31aa.\nsrc/lib.rs\t1\n")
+        .map_err(|e| e.to_string())?;
+    evaluate(base, 1).map_err(|e| format!("neutral baseline header refused: {e}"))?;
+    fs::write(
+        &header,
+        format!("# Measured 2026-11-21 by {}.\nsrc/lib.rs\t1\n", "Aren\x61"),
+    )
+    .map_err(|e| e.to_string())?;
+    if evaluate(base, 1).is_ok() {
+        return Err(String::from(
+            "canary `baseline header provenance` passed when it must fail",
+        ));
+    }
+    fs::remove_dir_all(base.join(".github")).map_err(|e| e.to_string())?;
 
     // Forbidden scratch directory must fail even when empty.
     fs::create_dir_all(base.join("audit-notes")).map_err(|e| e.to_string())?;
@@ -499,7 +592,7 @@ pub fn self_test() -> Result<String, String> {
     verify_git_canaries(base)?;
 
     Ok(String::from(
-        "no-internal-ids canary OK: 11 token classes, the scratch-directory class, the audit-ledger identifier class, alien author and co-author trailer refused",
+        "no-internal-ids canary OK: 14 token classes, file names, baseline header provenance, the scratch-directory class, the audit-ledger identifier class, alien author and co-author trailer refused",
     ))
 }
 

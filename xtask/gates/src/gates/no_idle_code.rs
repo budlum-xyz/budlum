@@ -57,7 +57,7 @@
 //! wherever the alias is. An alias nobody uses reaches nothing.
 //!
 //! A `pub use` re-export is deliberately treated as an import, not a use.
-//! `bud/src/lib.rs` re-exports its whole surface, so counting re-exports would
+//! A crate root that re-exports its whole surface would, if re-exports counted,
 //! mark every item in that crate as reached and measure nothing.
 //!
 //! A trait is the one kind of item a file can use without ever repeating its
@@ -87,7 +87,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Roots that hold production code.
-const PROD_ROOTS: &[&str] = &["src", "budzero", "crates", "bud"];
+const PROD_ROOTS: &[&str] = &["src", "budzero", "crates"];
 
 /// Directories that are never production, wherever they appear.
 const SKIP_DIRS: &[&str] = &[

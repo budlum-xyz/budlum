@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use syn::{Fields, GenericArgument, Item, PathArguments, Type};
 
 /// Trees whose `Serialize` structs are checked.
-const ROOTS: &[&str] = &["src", "crates", "budzero", "bud"];
+const ROOTS: &[&str] = &["src", "crates", "budzero"];
 
 /// Key type names `serde_json` can write as a map key.
 const STRING_SAFE: &[&str] = &[

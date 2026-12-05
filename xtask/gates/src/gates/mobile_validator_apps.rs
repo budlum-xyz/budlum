@@ -15,6 +15,45 @@ fn strip_cfg_test(src: &str) -> &str {
     }
 }
 
+/// The validator app carries no `garden` application package: that layer is a
+/// separate product, and a source file that names it does not compile here.
+///
+/// # Errors
+///
+/// A missing or unreadable Kotlin source tree, or a file naming the package.
+fn refuse_garden_package(root: &Path) -> Result<(), String> {
+    let kotlin_root = root.join("mobile/android/app/src");
+    if !kotlin_root.is_dir() {
+        return Err(format!(
+            "the Kotlin source root `{}` does not exist; nothing under it would be checked",
+            kotlin_root.display()
+        ));
+    }
+    let mut stack = vec![kotlin_root];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "kt") {
+                let body = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+                if body.contains("network.budlum.validator.garden") {
+                    return Err(format!(
+                        "`{}` references the `network.budlum.validator.garden` package, which \
+                         is not part of the validator app",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check(root: &Path) -> Result<String, String> {
     let manifest = read_rel(root, "mobile/android/app/src/main/AndroidManifest.xml")?;
     if manifest.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") {
@@ -36,32 +75,7 @@ fn check(root: &Path) -> Result<String, String> {
         }
     }
 
-    // The application layer that once lived in a `garden` package is a
-    // separate product; a source file that still names it cannot compile.
-    let kotlin_root = root.join("mobile/android/app/src");
-    if kotlin_root.is_dir() {
-        let mut stack = vec![kotlin_root];
-        while let Some(dir) = stack.pop() {
-            let entries = std::fs::read_dir(&dir)
-                .map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "kt") {
-                    let body = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-                    if body.contains("network.budlum.validator.garden") {
-                        return Err(format!(
-                            "`{}` references the removed `network.budlum.validator.garden` package",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    refuse_garden_package(root)?;
 
     let gradle = read_rel(root, "mobile/android/app/build.gradle.kts")?;
     for required in [

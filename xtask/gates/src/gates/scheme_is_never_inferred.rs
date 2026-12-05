@@ -123,7 +123,7 @@ pub fn findings_of(text: &str) -> Vec<String> {
 ///
 /// Any inference found in production code.
 pub fn run(root: &Path) -> Result<String, String> {
-    let files = super::pq_scan::rust_files(root, SCAN_ROOTS);
+    let files = super::pq_scan::rust_files(root, SCAN_ROOTS)?;
     if files.len() < 100 {
         return Err(format!(
             "only {} source files found under the scan roots; the gate would be vacuous",

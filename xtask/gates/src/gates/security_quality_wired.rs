@@ -330,7 +330,7 @@ fn line_names_branch(trimmed: &str, branch: &str) -> bool {
     } else {
         return false;
     };
-    list.split(|c: char| c == '[' || c == ']' || c == ',')
+    list.split(['[', ']', ','])
         .map(|entry| entry.trim().trim_matches(|c| c == '"' || c == '\''))
         .any(|entry| entry == branch)
 }

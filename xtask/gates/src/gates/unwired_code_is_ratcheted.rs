@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 /// Roots that make up the shipped node. `xtask` is excluded on purpose - see
 /// the module docs.
-const ROOTS: &[&str] = &["src", "crates", "budzero", "bud", "execution"];
+const ROOTS: &[&str] = &["src", "crates", "budzero", "execution"];
 
 /// Directories that never hold first-party source.
 const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", "vendor"];

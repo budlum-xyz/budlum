@@ -411,7 +411,7 @@ jobs:
             exit 1
           fi
           echo "Canary OK: --all-features builds (all validator backends coexist)."
-      - name: cargo doc (Item 6 - public API documentation)
+      - name: cargo doc (public API documentation)
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
@@ -1561,7 +1561,7 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # CI Extension Item 9: PoA/permissionless isolation test set.
     # 5 distinct leak scenarios + 2 extra invariant tests.
-    name: PoA Isolation (7/7 leak-locked) (CI Item 9)
+    name: PoA Isolation (7/7 leak-locked)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -2433,6 +2433,17 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-internal-ids --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-internal-ids
+      # A gate whose scan root is missing reads nothing and reports success,
+      # and a comment that narrates a change or points at an outline section
+      # explains nothing. The roots must exist; the silent-skip, history
+      # comment and section reference counts only go down.
+      - name: scan roots, history comments and section references + canary
+        run: |
+          set -euo pipefail
+          for g in scan-roots-exist history-comments-are-ratcheted section-references-are-ratcheted; do
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g"
+          done
       # BudZero proofs are STARKs and rest on a hash only. A Groth16, KZG or
       # BN254 crate in any manifest, or a verifier arm for the external labels,
       # would put a pairing assumption on a verification path.

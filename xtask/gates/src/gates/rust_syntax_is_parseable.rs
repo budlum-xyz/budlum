@@ -13,7 +13,6 @@ const ROOTS: &[&str] = &[
     "src",
     "crates",
     "budzero",
-    "bud",
     "xtask",
     "tests",
     "examples",
