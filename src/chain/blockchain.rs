@@ -2247,7 +2247,7 @@ impl Blockchain {
             checkpoint_height: block.index,
             external_intake_root: if state.settlement.has_external_intake() {
                 // Three states, not two: an intake that cannot be encoded is
-                // not an absent intake (B-10108 #1/#2).
+                // not an absent intake.
                 crate::settlement::registries::SettlementRegistries::intake_root_for_header(
                     state.settlement.external_intake_digest(),
                 )
@@ -2784,7 +2784,7 @@ impl Blockchain {
             checkpoint_height: self.chain.last().map_or(0, |b| b.index),
             external_intake_root: if self.state.settlement.has_external_intake() {
                 // Three states, not two: an intake that cannot be encoded is
-                // not an absent intake (B-10108 #1/#2).
+                // not an absent intake.
                 crate::settlement::registries::SettlementRegistries::intake_root_for_header(
                     self.state.settlement.external_intake_digest(),
                 )
@@ -8327,7 +8327,7 @@ impl Blockchain {
         self.require_checkpoint_epoch(cert.epoch, cert.checkpoint_height, "Finality certificate")?;
         let snapshot = self.require_validator_snapshot(cert.epoch)?;
 
-        // /: finality is the BLS certificate AND the ML-DSA QC of the
+        // Finality is the BLS certificate AND the ML-DSA QC of the
         // same signers. At Isolate (Zemheri) the BLS half drops out: its curve
         // fell, so a certificate it signed proves nothing. The QC alone
         // decides, against the same seat table and seat quorum.

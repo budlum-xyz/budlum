@@ -3461,7 +3461,7 @@ impl AccountState {
                 }
             }
             TransactionType::StateUpdate { .. } => {
-                // /: commitment nonce writes are applied by the
+                // Commitment nonce writes are applied by the
                 // settlement door, beside the finality proof they follow.
                 return Err(
                     "State update transactions are retired: commitment nonce writes are \

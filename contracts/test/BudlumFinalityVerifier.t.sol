@@ -9,7 +9,7 @@ import {
     IExternalFraudProofVerifier
 } from "../external-domain/BudlumFinalityVerifier.sol";
 import {BudlumHash} from "../lib/BudlumHash.sol";
-import {BudlumObjectLayerFinality, IBudlumHeaderFinality, ProofFormat} from "../object-layer/BudlumFinalityVerifier.sol";
+import {BudlumObjectLayerFinality, IBudlumHeaderFinality, ProofFormat} from "../object-layer/BudlumObjectLayerFinality.sol";
 import {IBudlumFinality} from "../external-domain/BudlumFinalityVerifier.sol";
 import {BudlumStateReader} from "../lib/BudlumStateReader.sol";
 import {BudlumSettlementEndpoint, IBudlumObjectLayerFinality} from "../object-layer/BudlumSettlementEndpoint.sol";

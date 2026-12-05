@@ -58,4 +58,5 @@ the password from `ETH_PASSWORD`.
 The ML-DSA precompile is not live on Ethereum. EIP-8051 and EIP-8355 are
 drafts and their addresses overlap, so the verifier probes at run time and
 never assumes an address. Whether Budlum keys use the FIPS-204 encoding or the
-ML-DSA-ETH variant is a decision taken once, in writing, by Ayaz.
+ML-DSA-ETH variant is decided once, before the verifier is deployed, and
+recorded in this file.

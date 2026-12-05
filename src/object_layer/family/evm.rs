@@ -43,11 +43,11 @@ pub const ESCAPED_SIGNATURE: &str = "Escaped(uint8,address,uint256,address)";
 pub const UPGRADE_AUTHORITY_FIELD: &str = "eip1967.admin";
 
 const ENDPOINT_PATH: &str = "contracts/object-layer/BudlumSettlementEndpoint.sol";
-const VERIFIER_PATH: &str = "contracts/object-layer/BudlumFinalityVerifier.sol";
+const VERIFIER_PATH: &str = "contracts/object-layer/BudlumObjectLayerFinality.sol";
 const ENDPOINT_SOURCE: &[u8] =
     include_bytes!("../../../contracts/object-layer/BudlumSettlementEndpoint.sol");
 const VERIFIER_SOURCE: &[u8] =
-    include_bytes!("../../../contracts/object-layer/BudlumFinalityVerifier.sol");
+    include_bytes!("../../../contracts/object-layer/BudlumObjectLayerFinality.sol");
 
 pub struct EvmFamily;
 

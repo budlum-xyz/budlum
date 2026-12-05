@@ -309,7 +309,7 @@ mod tests {
                 .join("snaps")
                 .join("snapshot_20.json.corrupted")
                 .exists(),
-            "GAP-4 was fixed: the v2 file must not be quarantined"
+            "a valid v2 file must not be quarantined"
         );
     }
 

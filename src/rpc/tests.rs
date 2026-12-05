@@ -1076,7 +1076,7 @@ mod rpc_tests {
         let _ = Address::from([11u8; 32]);
         let _ = Address::from([12u8; 32]);
 
-        // /: the global header is built in block at every
+        // The global header is built in block at every
         // finality checkpoint. Sealing one from RPC is refused and names the
         // read methods, and the read method answers.
         let refused = server
@@ -1091,7 +1091,7 @@ mod rpc_tests {
         assert!(server.get_global_header(1).await.is_ok());
     }
 
-    /// /: the external-domain writes are `ExternalDomain`
+    /// The external-domain writes are `ExternalDomain`
     /// transactions applied in block. Their operator RPCs refuse and name
     /// the transaction; prover slashing is closed and says why. Nothing is
     /// registered.

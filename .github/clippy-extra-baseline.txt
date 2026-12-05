@@ -15,7 +15,7 @@
   ratchet's documented exception, not a softening: the pin now equals the
   CI measurement with no margin, so the next warning is refused again.
 # ---------------------------------------------------------------------------
-# G2 pedantic/nursery ratchet baseline.
+# Pedantic/nursery clippy ratchet baseline.
 # The FIRST bare-number line of this file is the baseline
 # (scripts/check-clippy-extra.sh reads it with `grep -E '^[0-9]+$' | head -1`);
 # below it is the justification.

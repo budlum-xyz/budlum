@@ -3458,7 +3458,7 @@ impl BudlumApiServer for RpcServer {
         &self,
         registration: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: registration is a signed `ExternalDomain` transaction
+        // Registration is a signed `ExternalDomain` transaction
         // (`ExternalDomainTx::Register`) from the poster, applied in block.
         self.require_operator("bud_registerExternalDomain")?;
         let _ = registration;
@@ -4501,7 +4501,7 @@ impl BudlumApiServer for RpcServer {
         asset_id: crate::cross_domain::AssetId,
         domain: crate::domain::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: asset registration is a signed `Bridge` transaction
+        // Asset registration is a signed `Bridge` transaction
         // (`BridgeTx::RegisterAsset`) from the home domain's operator.
         self.require_operator("bud_registerBridgeAsset")?;
         let _ = (asset_id, domain);
@@ -4522,7 +4522,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::MerkleProof,
         relayer: crate::core::address::Address,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a mint is a signed `Bridge` transaction
+        // A mint is a signed `Bridge` transaction
         // (`BridgeTx::Mint`) from a bonded RELAYER, applied in block.
         self.require_operator("bud_mintBridgeTransfer")?;
         let _ = (
@@ -4564,7 +4564,7 @@ impl BudlumApiServer for RpcServer {
         expiry_height: u64,
         recipient_eth: [u8; 20],
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a burn is a signed `Bridge` transaction
+        // A burn is a signed `Bridge` transaction
         // (`BridgeTx::BurnWithEvent`) from the transfer's recipient.
         self.require_operator("bud_burnBridgeTransferWithEvent")?;
         let _ = (
@@ -4605,7 +4605,7 @@ impl BudlumApiServer for RpcServer {
         event: crate::cross_domain::DomainEvent,
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: an unlock is a signed `Bridge` transaction
+        // An unlock is a signed `Bridge` transaction
         // (`BridgeTx::Unlock`) from a bonded RELAYER, applied in block.
         self.require_operator("bud_unlockBridgeTransferVerified")?;
         let _ = (
@@ -4631,7 +4631,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::event_tree::MerkleProof,
         source_domain: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a relay proof is a signed
+        // A relay proof is a signed
         // `Bridge` transaction (`BridgeTx::RelayProof`) from the bonded
         // RELAYER it pays, applied in block. It used to record the relay and
         // mint or unlock on this node alone.
@@ -4645,7 +4645,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn seal_global_header(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: the global header is a consensus object, built by the
+        // The global header is a consensus object, built by the
         // transition of every finality checkpoint block. Sealing one on this
         // node appended to a sequence no peer shared.
         self.require_operator("bud_sealGlobalHeader")?;

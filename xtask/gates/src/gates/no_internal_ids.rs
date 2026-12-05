@@ -23,8 +23,9 @@
 //!   the structured settlement-door guard checked by `app-binding-guard`,
 //! * this gate's own source file (`xtask/gates/src/gates/no_internal_ids.rs`).
 //!
-//! Any top-level scratch audit directory of the historical name is refused
-//! unconditionally.
+//! A scratch audit directory (`audit-notes/`, `denetim/`) is refused
+//! unconditionally. The product audit record under `docs/audit/` is scanned
+//! like every other file.
 
 use regex::Regex;
 use std::fmt::Write as _;
@@ -47,7 +48,7 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".cargo"];
 const SKIP_FILES: &[&str] = &["Cargo.lock", "flake.lock", "imports.lock", "LICENSE.md"];
 
 /// Scratch directories that must never exist inside the product repository.
-const FORBIDDEN_DIRS: &[&str] = &["audit-notes", "docs/audit", "denetim"];
+const FORBIDDEN_DIRS: &[&str] = &["audit-notes", "denetim"];
 
 /// Minimum number of scanned text files required for a non-vacuous run.
 const VACUITY_FLOOR: usize = 50;
@@ -440,18 +441,24 @@ pub fn self_test() -> Result<String, String> {
 
     evaluate(base, 1).map_err(|e| format!("clean canary failed: {e}"))?;
 
-    // The launch ledger lives in the workspace repository; a product-tree
-    // audit directory is refused even when every identifier inside is
-    // neutral, so a stray checkout can never resurrect it here.
+    // The product tree carries its audit record under `docs/audit/`, in the
+    // tree's own language: neutral prose passes, and a ledger that names
+    // tracker identifiers is refused like any other file.
     fs::create_dir_all(base.join("docs/audit")).map_err(|e| e.to_string())?;
     fs::write(
-        base.join("docs/audit/LIVE_STATUS.md"),
+        base.join("docs/audit/LAUNCH_GATES.md"),
+        "| Gate | Evidence |\n|---|---|\n| Reproducible build | no evidence yet |\n",
+    )
+    .map_err(|e| e.to_string())?;
+    evaluate(base, 1).map_err(|e| format!("neutral audit record refused: {e}"))?;
+    fs::write(
+        base.join("docs/audit/LAUNCH_GATES.md"),
         format!("| {}001 | closed |\n| {}01 | verified |\n", "BLG-", "TLG-"),
     )
     .map_err(|e| e.to_string())?;
     if evaluate(base, 1).is_ok() {
         return Err(String::from(
-            "canary `product-tree audit ledger` passed when it must fail",
+            "canary `audit ledger with tracker identifiers` passed when it must fail",
         ));
     }
     fs::remove_dir_all(base.join("docs/audit")).map_err(|e| e.to_string())?;
@@ -492,7 +499,7 @@ pub fn self_test() -> Result<String, String> {
     verify_git_canaries(base)?;
 
     Ok(String::from(
-        "no-internal-ids canary OK: 11 token classes, the scratch-directory class, the product-tree audit-ledger class, alien author and co-author trailer refused",
+        "no-internal-ids canary OK: 11 token classes, the scratch-directory class, the audit-ledger identifier class, alien author and co-author trailer refused",
     ))
 }
 

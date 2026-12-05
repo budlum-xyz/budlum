@@ -824,8 +824,8 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub pool_deposit_rows: Option<BTreeMap<String, (Address, u64)>>,
 
-    // --- C4 (P2): manifest signature (schema-4 wire). ---
-    // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
+    // --- Manifest signature (schema-4 wire): one Ed25519 signature, a trust
+    // list, and an AllowUnsigned transition policy. ---
     // `#[serde(default)]` -> legacy schema-3 snapshots (no field) load as None.
     /// Ed25519 public key of the party signing the snapshot (from the trust list). None =
     /// `AllowUnsigned` (devnet / legacy-import transition window).
@@ -842,7 +842,7 @@ pub struct StateSnapshotV2 {
     pub snapshot_hash: String,
 }
 
-/// C4 trust policy (`RFC_GAP1` section 7.1: C-hybrid Task-1 trust model).
+/// Snapshot trust policy: whether a manifest signature is required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SnapshotTrustPolicy {
     /// Signature optional: OK if the digest matches (devnet / legacy-import window).
@@ -881,7 +881,7 @@ impl SchemeRegistrySnapshot {
     }
 }
 
-/// C4 manifest authenticity error (loader quarantine class).
+/// Manifest authenticity error (the loader quarantines the snapshot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotAuthError {
     DigestMismatch,
@@ -947,7 +947,7 @@ pub struct StateSnapshotV2Params {
     pub finality_certificates: Vec<FinalityCert>,
 }
 
-/// C3 helper: bincode any `Serialize` type into the hasher.
+/// Bincode any `Serialize` type into the hasher, length-prefixed.
 /// Deterministic - the struct field order is fixed and bincode is canonical.
 ///
 /// # Errors
@@ -967,7 +967,7 @@ fn hash_serializable<H: sha3::Digest, T: serde::Serialize>(
     Ok(())
 }
 
-/// C3 helper: `Option<T>` → tag (0=None / 1=Some) + serialize.
+/// `Option<T>` -> tag (0=None / 1=Some) + serialize.
 /// None and Some(default) hash differently (the forgery surface is closed).
 fn hash_opt_serializable<H: sha3::Digest, T: serde::Serialize>(
     hasher: &mut H,
@@ -1084,7 +1084,7 @@ impl StateSnapshotV2 {
             registry: Some(account_state.registry.clone()),
             liveness: Some(account_state.liveness.clone()),
             invalid_votes: Some(account_state.invalid_votes.clone()),
-            // C4: default AllowUnsigned (devnet). Production loader signer
+            // Default AllowUnsigned (devnet). The production loader signer
             // injects it and sets trust_policy=RequireSigned.
             manifest_signer: None,
             manifest_signature: None,
@@ -1107,9 +1107,8 @@ impl StateSnapshotV2 {
     pub fn try_calculate_digest(&self) -> Result<[u8; 32], String> {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
-        // Schema-4 domain-separation prefix (RFC_ACCESSGRANT_V2; the
-        // lesson of f40f5f6: a one-sided root change is FORBIDDEN - bump it
-        // together with the prefix).
+        // Schema-4 domain-separation prefix. A root change is never made on
+        // one side only: the prefix moves with it.
         if self.schema_version >= 4 {
             hasher.update(b"budlum.snapshot.v4");
         }
@@ -1198,7 +1197,7 @@ impl StateSnapshotV2 {
         hasher.update(self.settlement_root);
         hasher.update(self.global_header_summary);
 
-        // --- C3: the 15 previously unhashed fields in schema-4 (closing the
+        // --- The 15 fields schema 4 added to the digest (closing the
         //     forgery surface). Legacy (schema<4) skips this block -> backward compatible. ---
         if self.schema_version >= 4 {
             hash_serializable(&mut hasher, &self.tokenomics)?;
@@ -1413,7 +1412,7 @@ impl StateSnapshotV2 {
                 .is_ok_and(|hash| hash == self.snapshot_hash)
     }
 
-    /// C4: manifest authenticity verification (`RFC_GAP1` section 7.1, Task-1).
+    /// Manifest authenticity verification.
     ///
     /// - `AllowUnsigned` -> OK if `verify` (digest) passes (missing signer/sig accepted).
     /// - `RequireSigned` -> `manifest_signer` set + a valid `manifest_signature`
@@ -1536,7 +1535,7 @@ impl StateSnapshotV2 {
         if self.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             notes.push(
                 format!(
-                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with GAP-2/identity digest + AllowUnsigned (C6 legacy-import)"
+                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with the current digest + AllowUnsigned (legacy import)"
                 ),
             );
         } else {
@@ -1578,7 +1577,7 @@ impl StateSnapshotV2 {
                 snapshot.schema_version
             ));
         }
-        // C6 legacy import (RFC_GAP1 section 7.3, AllowUnsigned transition window):
+        // Legacy import (AllowUnsigned transition window):
         // Schema<4 snapshots arrived with the old digest; the new code recomputes
         // the schema-4 snapshot_hash + AllowUnsigned (devnet transition).
         // A RequireSigned production loader expects a signature (sign_manifest).
@@ -1593,7 +1592,7 @@ impl StateSnapshotV2 {
         Ok(snapshot)
     }
 
-    /// C4: sign the snapshot (production loader / HSM signer).
+    /// Sign the snapshot (production loader / HSM signer).
     ///
     /// Order matters here, and it is the reason this function is not three
     /// lines. `trust_policy` is inside the digest, so setting it after
@@ -1880,7 +1879,7 @@ mod tests {
         assert_eq!(get_snapshot_height(path2).unwrap(), 9);
     }
 
-    /// The C3 digest hashes optional sub-states with `hash_serializable`, which
+    /// The digest hashes optional sub-states with `hash_serializable`, which
     /// is `bincode::serialize` under the hood. A `skip_serializing_if` on a
     /// field of one of those types would drop the field from the preimage, and
     /// two states that differ only in that field would then digest equal. This
@@ -2266,7 +2265,7 @@ mod tests {
         assert!(rebuilt.team_vesting.is_some());
     }
 
-    // --- C3/C4 tests (P2 schema-4) ---
+    // --- Schema-4 digest and manifest signature tests ---
 
     #[test]
     fn test_gap2_schema4_digest_includes_bns_field() {

@@ -9,17 +9,16 @@ license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
 # NIST FIPS 204 FINAL: the PQ backend is ML-DSA-65 (validator) + ML-DSA-87 (wallet).
-# The round-3 Dilithium5 path (PQClean) was removed by: only the NIST final
-# schemes exist. The ML-DSA crates themselves are unconditional dependencies (the
-# verification facade in `src/crypto/pq.rs` always links them); these two features
-# only choose which key-pair types are compiled.
+# Only the NIST final schemes exist; there is no round-3 Dilithium path. The
+# ML-DSA crates themselves are unconditional dependencies (the verification
+# facade in `src/crypto/pq.rs` always links them); these two features only
+# choose which key-pair types are compiled.
 default = ["pq-ml-dsa", "wallet-ml-dsa"]
 pq-ml-dsa = []
 # User/wallet ML-DSA-87 signatures are always required (FIPS 204 Category 5).
 wallet-ml-dsa = []
 p2p-mdns = ["libp2p/mdns"]
-# F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
-# Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
+# The Budlum-BPQS reference implementation, a research line. Non-default on purpose: the anchor's
 # production `BudlumBpqsReserved` slot stays fail-closed until the four
 # promotion-bar items land; nothing in the default build links this crate.
 bpqs-research = ["dep:budlum-bpqs"]

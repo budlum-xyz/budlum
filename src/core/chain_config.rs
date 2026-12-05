@@ -167,7 +167,7 @@ impl Network {
             Self::Mainnet => ConsensusParams {
                 epoch_len: 100,
                 // 1 BUD (10^6 atoms). Written in BUD so the unit is explicit;
-                // the mainnet value is Ayaz's decision (DECISIONS.md).
+                // the mainnet value is set after the testnet measurement.
                 min_stake: crate::tokenomics::bud(1),
                 // Never above the Full floor.
                 min_stake_mobile: crate::tokenomics::bud(1),
@@ -208,8 +208,8 @@ impl Network {
     /// The validation reward pool this profile pays from, if any.
     ///
     /// Testnet: the default schedule, 10M BUD over 100 000 epochs.
-    /// Mainnet waits for Ayaz. Devnet has
-    /// no distribution to fund a pool from.
+    /// Mainnet has no schedule until the testnet measurement sets one.
+    /// Devnet has no distribution to fund a pool from.
     #[must_use]
     pub fn reward_pool(&self) -> Option<crate::tokenomics::reward_pool::RewardPoolSchedule> {
         match self {

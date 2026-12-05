@@ -147,11 +147,20 @@ measurement has been taken yet, so no figure is given. The method:
 3. Record the data directory size every 1,000 blocks.
 4. Repeat on the personal-validator hardware with the same profile.
 
-## 11. Mainnet gap: VRF in an HSM
+## 11. Mainnet gap: storage of the finality keys
 
-Mainnet validators sign from an HSM, and no PKCS#11 backend computes the
-chain's VRF (schnorrkel over Ristretto). A mainnet PoS validator therefore
-exits at startup today. Options, for Ayaz to choose: an HSM with a
-native VRF over the chain's curve; the VRF in a separate signing process
-with its own key isolation; or a VRF construction an HSM supports, which
-changes consensus.
+Mainnet leader election does not use a VRF. A mainnet PoS validator elects
+itself with a hash chain (the Filiz Chain), so no VRF key has to live in an
+HSM; the node refuses to start unless `BUDLUM_FILIZ_SEED_FILE` names the
+chain's seed file.
+
+The gap that remains is the finality keys (BLS, ML-DSA). On testnet they are
+read from a key file protected only by its file permissions: no passphrase,
+no key derivation, no encryption, so anyone who can read the file can cast a
+finality vote. The mainnet profile refuses that key file and offers no
+replacement yet, so a mainnet validator cannot load a finality key today.
+The testnet answer is a single encrypted key file (authenticated encryption
+under a key derived from a passphrase or the operating system's key store;
+the platform key store on mobile) that also holds the stateful signature's
+leaf counter, written before each signature. Whether mainnet requires a
+hardware module is decided at the external audit.

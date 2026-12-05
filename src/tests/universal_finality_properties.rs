@@ -281,7 +281,7 @@ fn finality_verifier_contracts_carry_no_privileged_admin_or_owner_doors() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts");
     let contracts = [
         "external-domain/BudlumFinalityVerifier.sol",
-        "object-layer/BudlumFinalityVerifier.sol",
+        "object-layer/BudlumObjectLayerFinality.sol",
         "lib/BudlumHash.sol",
         "lib/BudlumStateReader.sol",
     ];

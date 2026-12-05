@@ -7,7 +7,7 @@ is checked against are computed from these files (`FamilyProfile::canonical_buil
 
 | Family | Endpoint | Verifier | Toolchain |
 |---|---|---|---|
-| EVM | `BudlumSettlementEndpoint.sol` | `BudlumFinalityVerifier.sol` | Foundry, solc 0.8.26 |
+| EVM | `BudlumSettlementEndpoint.sol` | `BudlumObjectLayerFinality.sol` | Foundry, solc 0.8.26 |
 | CosmWasm | `cosmwasm/src/contract.rs` | `cosmwasm/src/verifier.rs` | cosmwasm/optimizer |
 | SVM | `svm/src/lib.rs` | `svm/src/verifier.rs` | cargo build-sbf |
 | Move | `move/sources/settlement_endpoint.move` | `move/sources/budlum_verifier.move` | aptos move compile |

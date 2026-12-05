@@ -291,12 +291,10 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// (categorization, mkt_migrate) The AI DataOffer economy moved here from
-// `src/marketplace`. The physical move happens in this step; merging the models
-// (DataOffer (u64 id, seller, cid, price, active) vs. the v2
-// DataAsset/MarketplaceListing (AssetId + SaleAuthorization)) is designed in the
-// P1/P2 scope - this module does not host TWO models that CONFLICT with v2, it
-// is the transition bridge (see RFC_ACCESSGRANT_V2 section 3.2).
+// The AI DataOffer economy lives here. Its model (DataOffer: u64 id, seller,
+// cid, price, active) and the v2 model (DataAsset / MarketplaceListing:
+// AssetId + SaleAuthorization) are kept apart: this module does not host two
+// models that conflict with v2; it is the bridge between them.
 // ---------------------------------------------------------------------------
 
 /// Pollen Data Rights / AccessGrant v2 primitives.

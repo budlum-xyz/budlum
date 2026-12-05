@@ -3994,7 +3994,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::StateUpdate { domain_id, .. } => {
-                // /: the nonce writes a domain commitment carries
+                // The nonce writes a domain commitment carries
                 // are applied by the settlement door
                 // (`SettlementTx::SubmitCommitment`), in the same transaction
                 // that verifies the commitment's finality. A separate nonce
@@ -4998,7 +4998,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::ExternalDomain(external_tx) => {
-                // /: one arm delegating to the tested body
+                // One arm delegating to the tested body
                 // (`execute_external_domain_tx`), which decides every
                 // refusal before it writes. Bonds are named in the payload
                 // and escrowed by the body; the header carries no value.
@@ -5031,7 +5031,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::Settlement(settlement_tx) => {
-                // /: one arm delegating to the door
+                // One arm delegating to the door
                 // (`execute_settlement_tx`). The operator bond is named in
                 // the domain record and escrowed by the door; the header
                 // carries no value.
@@ -5062,7 +5062,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::Bridge(bridge_tx) => {
-                // /: one arm delegating to the door
+                // One arm delegating to the door
                 // (`execute_bridge_tx`). A lock names its amount in the
                 // payload and the door debits it; the header carries no
                 // value.
@@ -5092,7 +5092,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::CanaryCommit { commitment } => {
-                // /: step one of a quantum canary claim. The book
+                // Step one of a quantum canary claim. The book
                 // checks the duplicate and the per-claimer quota before it
                 // inserts, so a refusal leaves it as it was.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
@@ -5122,7 +5122,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::RegisterFiliz { commitment, length } => {
-                // /: schedule the chain; it activates three epoch
+                // Schedule the chain; it activates three epoch
                 // boundaries later and never replaces a pending rotation.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
@@ -5157,7 +5157,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::CanaryReveal { canary, proof } => {
-                // /: step two. A valid proof applies the alarm
+                // Step two. A valid proof applies the alarm
                 // effect to the book in this block (INV-09). The bounty is
                 // zero (`QUANTUM_CANARY_BOUNTY_ATOMS`); nothing is minted.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {

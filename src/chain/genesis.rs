@@ -619,9 +619,10 @@ impl GenesisConfig {
     /// The reward pool flag is consistent with the chain it is written into.
     ///
     /// A mainnet genesis may not turn the pool on: there is no mainnet
-    /// schedule yet ( is Ayaz's), and a flag with no schedule would fund
-    /// nothing while telling operators the pool is live. Refusing names the
-    /// owner instead of failing later as an empty epoch payout.
+    /// schedule yet (it is set after the testnet measurement), and a flag
+    /// with no schedule would fund nothing while telling operators the pool
+    /// is live. Refusing says so now instead of failing later as an empty
+    /// epoch payout.
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     /// # Errors
     ///
@@ -1289,7 +1290,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         bootstrap_domains: BootstrapDomainConfig::mainnet_defaults(),
         poa_authorities: Vec::new(),
         anchor_ledger: None,
-        // mainnet: no pool until Ayaz fixes the schedule. The flag is
+        // mainnet: no pool until the testnet measurement sets the schedule. The flag is
         // written rather than left to default so the ceremony file states the
         // decision, and a mainnet genesis asking for the pool is refused by
         // `validate_reward_pool_flag` instead of quietly minting nothing.
