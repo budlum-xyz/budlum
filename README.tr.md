@@ -53,7 +53,7 @@ alanlar arasında hareket eder.
 | Sorun | Budlum'un yanıtı |
 | --- | --- |
 | **Parçalanma.** Binlerce yalıtılmış zincir; her birinin kendi kesinliği var, hiçbiri diğerininkini doğrulayamıyor. | *Herhangi* bir alanın kesinlik kanıtını doğrulayan ve sonucu tek bir küresel başlığa kaydeden bir uzlaşma katmanı. |
-| **Köprü riski.** Emanetçi ve çoklu imza köprüleri milyarlarca dolar kaybettirdi; arızalar neredeyse her zaman eksik doğrulamadan kaynaklandı, kırık kriptografiden değil. | Her mint işleminin sınırlı bir kanıtı yeniden hesapladığı ve alacak yazmadan önce yük özetini `(asset_id, amount)` değerlerinden yeniden türettiği bir `lock -> mint -> burn -> unlock` yaşam döngüsü. |
+| **Köprü riski.** Emanetçi ve çoklu imza köprüleri milyarlarca dolar kaybettirdi; arızalar neredeyse her zaman eksik doğrulamadan kaynaklandı, kırık kriptografiden değil. | Değer, bir aktarıcının kefil olduğu opak bir yük olarak taşınmaz. Bir nesne doğduğu zincirin kuralı altında kalır ve o zincirin kesinlik kanıtıyla birlikte hareket eder; alan taraf kanıtı doğrular, yolu alanının değer tavanında tutar ve bir hash kırılması kanıtlandığı sürece alanlar arası her değeri reddeder. |
 | **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Melez kesinlik: BLS12-381 toplu imzaların yanında kuantum sonrası bir şema (varsayılan ML-DSA-65 - FIPS 204 NIST nihai; eski Dilithium5 yalnızca göç için mevcut). <!-- claim:L-FINALITY-01 --> |
 | **Kullanıcı verisinin operatör emanetinde olması.** Depolaması, RPC'si ve çıkarımı tek bir şirkette sonlanan "merkeziyetsiz" ağlar. | Yönetici anahtarı yok, duraklatma kancası yok, beyaz liste yok. Depolama, RPC ve yapay zeka uç noktaları herhangi bir düğümde çalışır; katılım izinle değil, teminatla kapılanır. |
 | **Doğrulanamayan zincir dışı hesaplama.** Arkasında hiçbir şey olmadan olgu diye sunulan yapay zeka çıktısı. | Kayıtlı `require_execution_proof` modelleri için zincir, model mimarisi, ağırlık özeti ve gönderici bağlamına bağlı Plonky3 STARK yürütme kanıtları üreten ve doğrulayan ağaç içi zkVM (BudZero) ([durum ayrıntıları](docs/AI_VERIFICATION_STATUS.md)). |
@@ -100,8 +100,8 @@ flowchart TB
   EXEC --> REG
 
   FIN --> GBH["GlobalBlockHeader<br/>tek uzlaşma kaydı"]
-  GBH --> BR["Alanlar arası köprü<br/>lock · mint · burn · unlock"]
-  GBH --> ST["B.U.D. depolama<br/>içerik adresleme · anlaşmalar · meydan okumalar"]
+  GBH --> BR["Kanıt taşıyan nesneler<br/>kesinlik kanıtı · alan başına tavan"]
+  GBH --> ST["B.U.D. 3.0 depolama<br/>içerik adresli nesneler · saklama kanıtları · onarım"]
   GBH --> ZK["BudZero zkVM<br/>STARK yürütme kanıtları"]
   GBH --> AI["AI inference layer yapay zeka katmanı<br/>model kaydı · hesaplama teminatı"]
 ```
@@ -110,8 +110,26 @@ Bir alan kesinlik kanıtı sunar. Eşleşen adaptör bu kanıtı o alanın kendi
 doğrular; bir PoA alanının kanıtının izinsiz kümede geçerli olması yapısal olarak
 engellenmiştir ve KYC'li bir alanı açık bir alanın yanında barındırmayı güvenli kılan
 sınır tam olarak budur. Doğrulandıktan sonra taahhüt `GlobalBlockHeader` içine girer ve
-alt sistemlerin her biri (köprü, depolama, zkVM, yapay zeka) uzlaşmayı bir alana doğrudan
-güvenerek değil, o tek kayıttan okur.
+alt sistemlerin her biri (alanlar arası nesneler, depolama, zkVM, yapay zeka) uzlaşmayı bir
+alana doğrudan güvenerek değil, o tek kayıttan okur.
+
+### Bugün kesinlik ne demek
+
+Budlum birçok konsensüs ailesini uzlaştırmak için kurulur. Kendi kesinliği bugün daha dardır ve
+bu sayfa bunu açıkça yazar. Bir denetim noktası, tek bir doğrulayıcı kümesi onu iki kez
+imzaladığında kesinleşir: aynı doğrulayıcılardan bir BLS12-381 toplu imza ve bir ML-DSA-65
+imza. Bunlar iki imza ailesidir, iki bağımsız onay değildir: o doğrulayıcı kümesini ele geçiren
+ikisini de imzalar.
+
+Kilitli çift kesinlik daha fazlasını ister: kendi doğrulayıcıları ve kendi mekanizması olan
+ikinci bir şerit, her şeridin diğerine kilitlenmesi ve yalnızca ikisi uyuştuğunda kesinleşen bir
+başlık. Karar kuralları ağaçta denetlenmiş işlevler olarak bulunur
+([`src/settlement/locked_dual_finality.rs`](src/settlement/locked_dual_finality.rs)) ve kaydını
+taşıyan sertifika
+[`docs/standards/03-finality-certificate-and-inclusion-proof.md`](docs/standards/03-finality-certificate-and-inclusion-proof.md)
+belgesinde tanımlanır. Henüz hiçbir blok ikinci bir şerit taşımıyor; bu yüzden hiçbir başlık bu
+kurallara göre kesin değildir. [`docs/audit/LAUNCH_GATES.md`](docs/audit/LAUNCH_GATES.md)
+içindeki 28. açılış kapısının kanıtı olana kadar bu paragraf olduğu gibi kalır.
 
 ### Diyagramlar nerede
 
@@ -493,8 +511,7 @@ açılış kapısı kaydına (operatör çalışma deposunda tutulur) bakın.
 
 **Bilerek etkinleştirilmemiş ve bu durum değişirse kırılan testlerle sabitlenmiş:** zincir
 üstü yapay zeka çıkarım kanıtı *doğrulaması* ([durum](docs/AI_VERIFICATION_STATUS.md)) ·
-üretim derinliğinde BudZKVM `VerifyMerkle` · BNS yenileme ve transferi (hiçbir işlem türü
-bunlara ulaşmıyor) · çözücü ekonomisi modülü.
+üretim derinliğinde BudZKVM `VerifyMerkle`.
 
 **İddia edilmeyen:** protokolün TLA+ ile biçimsel doğrulaması · eksiksiz bir ZK gizlilik
 katmanı · tam zincir üstü yapay zeka yürütmesi · Ed25519 PKCS#11 ötesinde satıcı yerlisi
@@ -503,6 +520,27 @@ BLS/PQ HSM desteği · harici bir güvenlik denetimi · başlatılmış bir ana 
 Ayrım önemlidir: ikinci grup, var olan ve bilerek kapatılmış, kapının başında bekleyen
 başarısız bir testi olan koddur. Üçüncü grup ise yapılmamış iştir ve bu sayfa aksini ima
 etmeyecektir.
+
+**Yürütme ortamları: motor ya da model.** Dört ortam tek bir gaz ve durum arayüzünü paylaşır,
+ama aynı ölçüde gerçek değildir. Bir *motor*, kullanıcının dağıttığı kodu yürütür; bir *model*
+kodu kabul edip saklar ve yalnızca yerleşik işleyicileri çalıştırır.
+
+| Ortam | Motor ya da model | Bugün ne çalışır |
+| --- | --- | --- |
+| EVM (`0x01`) | Motor | Prague işlem kodu kümesinin bir alt kümesini yorumlayan ağaç içi yorumlayıcı, dağıtılmış bayt kodunu yürütür |
+| WASM (`0x02`) | Model | Modüller doğrulanır ve saklanır; yerleşik CosmWasm biçimli işleyiciler (CW20, CW721, evrensel çağrılar) çalışır, dağıtılmış sözleşme kodu çalışmaz |
+| SVM (`0x03`) | Model | ELF programları doğrulanır ve saklanır; yerleşik programlar (System, SPL Token, Token-2022, Memo, evrensel çağrılar) çalışır, dağıtılmış programlar için SBPF yorumlayıcısı yoktur |
+| Move (`0x04`) | Model | Çerçevenin bir alt kümesi (`aptos_account`, `coin`, `fungible_asset`, `randomness`) yerel olarak çalışır; dağıtılmış modül bayt kodu yürütülmez |
+
+Her ortamın uyguladığı sınırlar [`docs/EXECUTION_LIMITS.md`](docs/EXECUTION_LIMITS.md) dosyasındadır.
+
+**Dış kesinlik bağdaştırıcıları: ağ ya da aile modeli.** İki bağdaştırıcı, Ethereum eşitleme
+kurulu ve Tendermint commit, *ağ* sınıfındadır: her biri o ağın kaynağı belirtilmiş üç gerçek
+vektörüyle denetlenir. Diğer her bağdaştırıcı bir *aile modelidir*: kendi konsensüs ailesinin
+kurallarını kurulmuş veriler üzerinde doğrular ve canlı bir ağın tel biçimini kabul ettiğini
+iddia etmez. Her bağdaştırıcının sınıfı, yeni bir aile için varsayılan olmadan,
+[`src/cross_domain/external/wire_compatibility.rs`](src/cross_domain/external/wire_compatibility.rs)
+dosyasında belirlenir.
 
 ---
 
@@ -519,6 +557,11 @@ etmeyecektir.
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Yapay zeka katmanının tam olarak neyi doğrulayıp neyi doğrulamadığı |
 | [docs/STORAGE.md](docs/STORAGE.md) | Tek depolama sistemi (B.U.D. 3.0), yapım aşamasında |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, kanıtlayıcı ve doğrulayıcı tasarımı |
+| [docs/standards/README.md](docs/standards/README.md) | Açık standartlar: güvence paketi, kesinlik sertifikası ve dahil olma kanıtı, kesinlik okuma yüzeyi, test vektörleriyle |
+| [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | Testnet açılış kapıları ve her birinin kanıtı |
+| [docs/audit/FINDINGS.md](docs/audit/FINDINGS.md) | Ağacın ele aldığı her bulgu, durumu ve testi |
+| [docs/audit/THREAT_MATRIX.md](docs/audit/THREAT_MATRIX.md) | Arıza biçimleri, her birine karşı denetim ve işletmecinin onu nasıl gördüğü |
+| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | Kuantum saldırgan modeli ve hangi hesapların bir kurtarma anahtarına bağlı olduğu |
 
 ---
 

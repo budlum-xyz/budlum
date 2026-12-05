@@ -53,7 +53,7 @@ value moves between domains without trusting an intermediary.
 | Problem | Budlum's answer |
 | --- | --- |
 | **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A settlement layer that verifies *any* domain's finality proof and records the result in one global header. |
-| **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | A `lock → mint → burn → unlock` lifecycle where every mint recomputes a bounded proof and re-derives the payload hash from `(asset_id, amount)` before crediting anything. |
+| **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | Value does not travel as an opaque payload that a relayer vouches for. An object stays under the rule of the chain it was born on and moves with the evidence of that chain's finality; the receiving side verifies the evidence, holds the route to its domain's value ceiling, and refuses all cross-domain value while a hash break is proven. |
 | **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures alongside a post-quantum scheme (ML-DSA-65 by default - FIPS 204 NIST final; legacy Dilithium5 available only for migration). <!-- claim:L-FINALITY-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
 | **Unverifiable off-chain compute.** AI output presented as fact with nothing behind it. | An in-tree zkVM (BudZero) that produces and verifies Plonky3 STARK proofs for registered proof-required models bound to chain, model architecture, weights digest, and sender context ([status details](docs/AI_VERIFICATION_STATUS.md)). |
@@ -100,8 +100,8 @@ flowchart TB
   EXEC --> REG
 
   FIN --> GBH["GlobalBlockHeader<br/>single settlement record"]
-  GBH --> BR["Cross-domain bridge<br/>lock · mint · burn · unlock"]
-  GBH --> ST["B.U.D. storage<br/>content addressing · deals · challenges"]
+  GBH --> BR["Evidence-carrying objects<br/>finality evidence · per-domain ceiling"]
+  GBH --> ST["B.U.D. 3.0 storage<br/>content-addressed objects · custody proofs · repair"]
   GBH --> ZK["BudZero zkVM<br/>STARK execution proofs"]
   GBH --> AI["AI inference layer<br/>model registry · compute bond"]
 ```
@@ -110,8 +110,26 @@ A domain submits a finality proof. The matching adapter verifies it against that
 rules, a PoA domain's proof is structurally prevented from being valid in the permissionless
 set, which is the boundary that makes a KYC'd domain safe to host next to an open one. Once
 verified, the commitment enters the `GlobalBlockHeader`, and every downstream subsystem
-(bridge, storage, zkVM, AI) reads settlement from that one record rather than trusting a
-domain directly.
+(cross-domain objects, storage, zkVM, AI) reads settlement from that one record rather than
+trusting a domain directly.
+
+### What finality is today
+
+Budlum is built to settle many consensus families. Its own finality today is narrower, and this
+page says how. A checkpoint is final when one validator set signs it twice: a BLS12-381
+aggregate signature and an ML-DSA-65 signature from the same validators. These are two
+signature families, not two independent confirmations: whoever takes over that validator set
+signs both.
+
+Locked dual finality asks for more: a second lane with its own validators and its own
+mechanism, each lane locked to the other, and a header that is final only when both agree. Its
+decision rules are in the tree as checked functions
+([`src/settlement/locked_dual_finality.rs`](src/settlement/locked_dual_finality.rs)) and the
+certificate that carries its record is specified in
+[`docs/standards/03-finality-certificate-and-inclusion-proof.md`](docs/standards/03-finality-certificate-and-inclusion-proof.md).
+No block carries a second lane yet, so no header is final under those rules. Until launch gate
+28 in [`docs/audit/LAUNCH_GATES.md`](docs/audit/LAUNCH_GATES.md) has evidence, this paragraph
+stays as it is.
 
 ### Where the diagrams live
 
@@ -502,6 +520,27 @@ The distinction matters: the second group is code that exists and is intentional
 with a failing test standing guard over the gate. The third group is work that has not been
 done, and this page will not imply otherwise.
 
+**Execution environments: engine or model.** Four environments share one gas and state
+interface, but they are not equally real. An *engine* executes the code a user deploys; a
+*model* accepts and stores it and runs only built-in handlers.
+
+| Environment | Engine or model | What runs today |
+| --- | --- | --- |
+| EVM (`0x01`) | Engine | An in-tree interpreter of a subset of the Prague opcode set executes deployed bytecode |
+| WASM (`0x02`) | Model | Modules are validated and stored; built-in CosmWasm-style handlers (CW20, CW721, universal calls) run, deployed contract code does not |
+| SVM (`0x03`) | Model | ELF programs are validated and stored; built-in programs (System, SPL Token, Token-2022, Memo, universal calls) run, there is no SBPF interpreter for deployed programs |
+| Move (`0x04`) | Model | A subset of the framework (`aptos_account`, `coin`, `fungible_asset`, `randomness`) runs natively; deployed module bytecode is not executed |
+
+The limits each environment enforces are in [`docs/EXECUTION_LIMITS.md`](docs/EXECUTION_LIMITS.md).
+
+**External finality adapters: network or family model.** Two adapters, the Ethereum sync
+committee and the Tendermint commit, are *network* class: each is checked against three real
+vectors of that network with their provenance. Every other adapter is a *family model*: it
+verifies the rules of its consensus family on constructed data and makes no claim that it
+accepts a live network's wire format. The class of every adapter is decided in
+[`src/cross_domain/external/wire_compatibility.rs`](src/cross_domain/external/wire_compatibility.rs),
+with no default for a new family.
+
 ---
 
 ## Documentation
@@ -517,6 +556,11 @@ done, and this page will not imply otherwise.
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Exactly what the AI layer does and does not verify |
 | [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D. 3.0), in construction |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, prover and verifier design |
+| [docs/standards/README.md](docs/standards/README.md) | Open standards: the assurance bundle, the finality certificate and inclusion proof, the finality read surface, with test vectors |
+| [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | The testnet launch gates and the evidence each one has |
+| [docs/audit/FINDINGS.md](docs/audit/FINDINGS.md) | Every finding the tree has acted on, its state and its test |
+| [docs/audit/THREAT_MATRIX.md](docs/audit/THREAT_MATRIX.md) | Failure modes, the control against each and how an operator sees it |
+| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | The quantum attacker model and which accounts are bound to a recovery key |
 
 ---
 

@@ -1,0 +1,70 @@
+# Findings
+
+This is the record behind launch gate 01 ([LAUNCH_GATES.md](LAUNCH_GATES.md)): every finding
+the tree has acted on, its severity, its state and the evidence for that state. A finding is in
+one of three states.
+
+- **closed**: the fix is in the tree and a named test fails if it is undone.
+- **feature closed**: the fix is not in the tree yet; the feature it affects is refused on
+  testnet and a named refusal test proves it.
+- **open**: neither of the above. An open critical or high finding holds the launch.
+
+A test named here is a `#[test]` in this repository; `cargo test --lib <name>` runs it. A row
+changes in the same change as the code it describes. A finding is never removed: a finding that
+is no longer true moves to **closed** with its evidence.
+
+## Consensus, finality and keys
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| A finality certificate of one validator set can be read as two independent confirmations | high | closed | `a_single_lane_certificate_is_refused`, `two_keys_of_one_validator_set_are_one_lane`, `an_address_seated_in_both_lanes_is_refused` (`src/settlement/locked_dual_finality.rs`) |
+| A finality record attached to a global certificate after it was sealed changes nothing a verifier checks | high | closed | `a_co_finality_record_is_sealed_into_the_certificate_digest`, `a_derived_record_validates_and_a_tampered_one_does_not` |
+| A header can move its final height back, or skip the previous finality root | high | closed | `a_header_whose_final_height_goes_back_is_refused`, `a_header_whose_prev_ldf_root_does_not_chain_is_refused` |
+| An echo of another chain's finality raises the finality grade without being independent of the local lanes | medium | closed | `an_echo_sharing_a_lane_member_or_with_underivable_members_adds_nothing`, `an_echo_from_the_lanes_own_family_raises_no_family_grade`, `echoes_with_intersecting_members_share_a_group_and_one_collateral` |
+| Locked dual finality is decided by the rules above but not enforced on blocks: there is one validator set and no work lane yet, so no header is final under it | high | open | Launch gate 28. The decision rules are in `src/settlement/locked_dual_finality.rs`; the block lock, the work-lane reward split and the header fields that carry the finality root are not in the block path |
+| The work-lane role could be bonded without the lane's own admission | medium | closed | `the_work_lane_role_refuses_a_bare_bond`, `work_validator_role_id_value_is_10_and_renders_its_name` |
+| The validator account's address is its Ed25519 public key and it has no recovery key | high | open | [Threat model, recovery-key table](../pq/THREAT_MODEL.md); the policy address for validator accounts lands with the key registration, before the testnet genesis |
+| The genesis scheme string was written by hand next to the scheme registry and could disagree with it | low | closed | `the_launched_scheme_is_the_pq_half_of_the_validator_suite` (`src/chain/genesis.rs`); a disagreement does not compile |
+| Verification paths build the genesis scheme table instead of reading the chain's scheme state, so a scheme the chain disabled still verifies there | high | open, ratcheted | `scheme-state-is-live` gate and `.github/genesis-scheme-registry-baseline.txt`: the count only goes down, and a new such call fails CI |
+
+## Quantum alarm
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| A proven break of the hash family changed no state: cross-domain value kept moving | high | closed | `only_a_hash_break_closes_cross_domain_value` (`src/security/alarm_effects.rs`); the intake checks in `src/core/account.rs`, `src/cross_domain/bridge_tx.rs` and `src/settlement/domains.rs` refuse while it holds |
+| An operator could not see the alarm level, the solved canaries or the status of each scheme | medium | closed | `the_quantum_posture_follows_the_alarm_and_the_registry` (`src/core/metrics.rs`); alerts in `ops/monitoring/alerts.yml`, group `budlum-quantum`, each with a runbook row in [OPERATIONS.md](../OPERATIONS.md) |
+| The witness response limit could fall below the block's witness budget, so an honest peer could not serve a full block | medium | closed | Compile-time assertion in `src/network/witness_protocol.rs`; the request limit is the transaction size limit of `src/consensus/budget.rs` |
+| The timing harness for the in-VM hash drew correlated inputs, so a timing leak could hide | low | closed | `crates/bpqs/examples/dudect_poseidon2.rs` draws each input from an odd multiplicative step |
+
+## External domains
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| The Tendermint validator set was hashed in insertion order, not by voting power, so a real chain's set did not match its header | high | closed | `a_real_cosmos_hub_set_hashes_to_its_header_commitment`, `a_single_voting_power_change_moves_the_root`, `real_cosmos_hub_commits_verify_and_attest_their_blocks` |
+| A Bitcoin checkpoint registration could carry unpinned timestamps | medium | closed | `bitcoin_timestamps_are_pinned_only_through_a_valid_governance_value`, `timestamped_bitcoin_registration_needs_both_governance_pins` |
+| Adapters claimed parent binding they did not check, and family models were listed as if they verified a real network | medium | closed | `a_parent_claim_is_made_only_by_an_adapter_that_checks_one`, `a_family_model_is_labelled_so`, `every_network_class_family_carries_three_real_vectors_and_their_provenance` (`src/cross_domain/external/wire_compatibility.rs`) |
+
+## Execution, RPC and snapshots
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| The Ethereum RPC answered execution questions it cannot answer with fabricated values | high | closed | `eth_execution_questions_are_refused_not_answered`, `eth_state_reads_of_absent_entries_are_zero_and_empty` |
+| A snapshot field that failed to serialize was replaced by stand-in bytes | high | closed | `a_field_that_does_not_serialize_is_an_error_not_stand_in_bytes`, `a_sealed_snapshot_round_trips_through_the_fallible_encoders` |
+| The wallet's private-transfer digest has one output element where the circuit needs four | high | feature closed | `tx_private_transfer_submit_is_closed_on_testnet`, `tx_privacy_note_insert_is_closed_on_testnet` |
+| The NFT boost protocol share was deposited to an account no one controls instead of being destroyed | medium | closed | `nft_boost_protocol_share_is_destroyed_not_deposited` |
+
+## Launch matrix and the tree
+
+| Finding | Severity | State | Evidence |
+|---|---|---|---|
+| A transaction type could exist without a launch-matrix row, so its testnet state was never decided | high | closed | `every_transaction_kind_has_its_row_and_its_verdict`, `every_network_but_devnet_closes_the_same_doors_as_testnet` (`src/tests/testnet_transaction_matrix.rs`) |
+| CI ran on a stale branch and skipped test targets | high | closed | `workflow_integrity_self_test_passes`, `checkout_paths_are_read`, `a_test_name_is_matched_whole` |
+| Gate scan roots named directories that did not exist, so the gates read nothing there | medium | closed | `the_printed_baseline_parses_back_to_the_measurement`, `growth_new_files_and_stale_numbers_are_all_refused` |
+| The open standards were not in the tree, and the assurance bundle vectors were not checked against the code | medium | closed | `every_positive_vector_is_reproduced_by_the_production_code`, `every_negative_vector_is_refused_by_the_production_decoder`, `the_row_digest_absorbs_exactly_the_published_encoding` |
+
+## Open items that hold the launch
+
+Three rows above are open at high severity: locked dual finality is not enforced on blocks,
+the validator account has no recovery key, and some verification paths still read the genesis
+scheme table. Gate 01 stays at **no evidence** until each of them is closed or its feature is
+closed with a refusal test.

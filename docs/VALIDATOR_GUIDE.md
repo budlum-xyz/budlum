@@ -4,14 +4,17 @@ Budlum is the consensus of consensuses. Every network keeps its own rules.
 Budlum unifies their finality into a single proof.
 
 This guide covers the Budlum settlement chain's own validators: proof of
-stake with VRF leader election and BLS finality votes. It follows the
-. Every value marked TESTNET-DEFAULT is a testnet
-parameter; mainnet values are decided separately.
+stake with leader election and BLS finality votes. A validator that has
+registered a hash chain (the Filiz Chain) is elected through it; on testnet a
+validator without one is still elected through its VRF key, and on mainnet the
+hash chain is required (see "Mainnet gap" below). Every value marked
+TESTNET-DEFAULT is a testnet parameter; mainnet values are decided separately.
 
 ## 1. What a validator does
 
-- Proposes blocks when its VRF output wins the slot (leader rounds widen
-  when a slot stalls, so a missing leader does not stop the chain).
+- Proposes blocks when its eligibility output (the opened hash-chain link,
+  or the VRF output without one) wins the slot (leader rounds widen when a
+  slot stalls, so a missing leader does not stop the chain).
 - Signs finality votes (prevote and precommit, BLS) at every finality
   checkpoint. A checkpoint finalizes with a two-thirds stake quorum.
 - Earns a share of the validation reward pool every epoch, by stake.

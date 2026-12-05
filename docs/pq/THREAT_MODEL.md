@@ -1,8 +1,7 @@
 # Post-quantum threat model
 
-This is the attacker model of the post-quantum program. It restates sections 1.2 to 1.4 of the
- and ties each assumption to the decision and the claim
-(`CLAIMS.md`) that answers it. Nothing here is a claim by itself.
+This is the attacker model of the post-quantum program. It ties each assumption to the decision
+and the claim (`CLAIMS.md`) that answers it. Nothing here is a claim by itself.
 
 ## 1. The attacker
 
@@ -13,8 +12,31 @@ The attacker has five capabilities. The design is judged against all of them at 
 | A1 | Runs Shor's algorithm. | Elliptic-curve, pairing and RSA schemes fall: Ed25519, sr25519, BLS12-381, secp256k1, P-256, X25519. | No signature stands on a classical scheme alone. The five permitted classical components are named, and each is paired or marked. |
 | A2 | Runs Grover's algorithm. | Symmetric key search and hash preimage search speed up by a square root. | Symmetric keys are 256 bits, no AES-128. Every hash output that binds security is at least 256 bits. Grover reductions of the proof system are written next to its parameters. |
 | A3 | Records today's traffic and decrypts it later. | Anything encrypted under a classical key exchange is already lost. | Transport key exchange is X25519MLKEM768 only. Data sharing is HPKE with the hybrid KEM 0x647a, and the X25519-only KEM 0x0020 is refused on mainnet. |
-| A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the Frost Alarm (the quantum canary of section 6.4) turns a proven break into an automatic state change in the same block. |
-| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | Value-bearing keys depend on a second assumption family: the composite user signature is ML-DSA-87 and Ed25519, and every address is bound to a hash-based SLH-DSA-SHAKE-256s recovery key. The recovery path opens only when the ML-DSA family is `Disabled`. |
+| A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the Frost Alarm (the quantum canary) turns a proven break into an automatic state change in the same block. |
+| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | The composite user signature is ML-DSA-87 and Ed25519. A composite user account (V7, V8) also commits its address to a hash-based SLH-DSA-SHAKE-256s recovery key, so it keeps a second assumption family; the recovery path opens only when the ML-DSA family is `Disabled`. Not every account is bound this way: the table below lists which are. |
+
+### 1.1 Which accounts are bound to a recovery key
+
+A recovery key is a second line of defence only for an account whose address commits to it.
+Today that holds for the composite user forms and for nothing else.
+
+| Account or transaction form | Address is | Recovery key bound | Where it is decided |
+|---|---|---|---|
+| V7 composite user account | Address V3: the suite and the digests of the ML-DSA-87 key, the Ed25519 key and the SLH-DSA recovery key | Yes. The recovery digest travels in the witness and must re-derive the address | `src/core/transaction.rs` (`SIGNATURE_VERSION_V7`), `src/crypto/address_v3.rs` |
+| V8 composite multisig account | The suite, the threshold, the sorted owner leaves and the recovery key digest | Yes | `src/core/transaction.rs` (`SIGNATURE_VERSION_V8`) |
+| V7 validator transaction | The validator's Ed25519 public key itself | No. The witness must carry an all-zero recovery digest | `src/core/transaction.rs` (V7 validator branch), `src/crypto/primitives.rs` (`address`), `src/consensus/registration.rs` |
+| V6 multisig (classical owner set) | The hash of the owner set | No | `src/core/transaction.rs` (`SIGNATURE_VERSION_V6`) |
+| V5 single key | The hash of one key | No | `src/core/transaction.rs` (`SIGNATURE_VERSION_V5`) |
+| V4 single key | The Ed25519 public key itself | No. Refused on mainnet (`legacy_versions_are_refused_on_mainnet_and_v7_is_not`) | `src/core/transaction.rs` (`SIGNATURE_VERSION_V4`) |
+
+The validator account is the open case. Its Ed25519 key is public from the first block and the
+account has no recovery key, so a Shor attacker who forges the Ed25519 half can act for it on any
+path that reads the address rather than the registered ML-DSA-65 key. The answer is the policy
+address (the first policy digest of the account's authorization policy) applied to validator
+accounts as well, with block signatures checked against the registered key instead of the
+address; that change lands with the key registration, before the testnet genesis. The legacy
+forms V5 and V6 carry no recovery digest at all and are retired on the same path. Until then this
+table is the record, and a row changes in the same change as the code it describes.
 
 ## 2. What "complete" means
 
@@ -55,8 +77,8 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 | Proofs | BudZero STARK, Keccak-256 Merkle commitments, FRI | hash assumption, no pairing | at least 128 bit provable |
 | Long-lived few-time signature (research) | BPQS, canonical hash SHAKE-256 | hash assumption | reserved slot, fail closed |
 
-An algebraic hash such as Poseidon is never the hash of a long-lived signature or commitment (section 11 of the
-). It lives inside the VM, where the proof system needs a hash that is cheap to arithmetise, and its output
+An algebraic hash such as Poseidon is never the hash of a long-lived signature or commitment. It lives
+inside the VM, where the proof system needs a hash that is cheap to arithmetise, and its output
 binds only within one proof.
 
 ## 5. Out of scope and where it stands
