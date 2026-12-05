@@ -227,6 +227,42 @@ mod tests {
         );
     }
 
+    /// The adapter guide's class table names every family under the class
+    /// `wire_compatibility` gives it, so the documented label cannot drift
+    /// from the code.
+    #[test]
+    fn the_adapter_guide_labels_every_family_with_its_class() {
+        const GUIDE: &str = include_str!("../../../docs/DOMAIN_ADAPTER_GUIDE.md");
+        let row = |label: &str| -> &str {
+            GUIDE
+                .lines()
+                .find(|line| line.starts_with(&format!("| {label} |")))
+                .unwrap_or_else(|| panic!("the adapter guide has no `{label}` class row"))
+        };
+        let network_row = row("network");
+        let model_row = row("family model");
+        for spec in every_family() {
+            let debug = format!("{spec:?}");
+            let name = debug
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            let cell = format!("`{name}`");
+            let (own, other) = match wire_compatibility(&spec) {
+                WireCompatibility::Network { .. } => (network_row, model_row),
+                WireCompatibility::FamilyModel => (model_row, network_row),
+            };
+            assert!(
+                own.contains(&cell),
+                "{name} is missing from its class row of the adapter guide"
+            );
+            assert!(
+                !other.contains(&cell),
+                "{name} is listed under the wrong class in the adapter guide"
+            );
+        }
+    }
+
     #[test]
     fn a_family_model_is_labelled_so() {
         let spec = AdapterSpec::HotStuffQc {
