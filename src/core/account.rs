@@ -2110,9 +2110,13 @@ impl AccountState {
         amount: u64,
     ) -> Result<u64, crate::registry::RegistryError> {
         // STORAGE_OPERATOR (5) and CONTENT_VALIDATOR (9) are reserved ids: the
-        // validator who stores content is the validator .
+        // validator who stores content is the validator. WORK_VALIDATOR (10)
+        // seats lane B of locked dual finality, whose seat table admits a bond
+        // only together with the hash-based key it signs with, and only for an
+        // address with no lane A seat; a bare bond here would seat neither.
         if role == crate::registry::role::roles::STORAGE_OPERATOR
             || role == crate::registry::role::roles::CONTENT_VALIDATOR
+            || role == crate::registry::role::roles::WORK_VALIDATOR
         {
             return Err(crate::registry::RegistryError::UnsupportedRole { role });
         }

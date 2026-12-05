@@ -503,6 +503,32 @@ fn roles_5_and_9_are_reserved_and_refused() {
 }
 
 #[test]
+fn the_work_lane_role_refuses_a_bare_bond() {
+    use crate::registry::role::roles;
+    let who = Address::from([9u8; 32]);
+    let mut state = funded(&who, 10_000_000);
+    let min = crate::registry::MIN_REGISTRATION_STAKE;
+    assert!(matches!(
+        state.bond_role(&who, roles::WORK_VALIDATOR, min),
+        Err(crate::registry::RegistryError::UnsupportedRole { .. })
+    ));
+    let t = Transaction::new_with_chain_id(
+        who,
+        Address::zero(),
+        min,
+        1,
+        0,
+        Vec::new(),
+        DEFAULT_CHAIN_ID,
+        TransactionType::RoleBond {
+            role: roles::WORK_VALIDATOR.value(),
+        },
+    );
+    assert_eq!(apply(&mut state, &t).unwrap_err(), "role_bond_failed");
+    assert_eq!(state.get_balance(&who), 10_000_000);
+}
+
+#[test]
 fn rotate_operator_key_takes_effect_next_epoch() {
     let f = fixture(10, DEFAULT_CHAIN_ID);
     let mut state = funded(&f.owner, 10_000);

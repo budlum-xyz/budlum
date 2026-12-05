@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft: the certificate and inclusion proof (parts 1 to 9) are implemented; the locked dual finality anchor (part 10) is specified and lands with the LDF core |
+| Status | Draft: the certificate and inclusion proof (parts 1 to 9) are implemented; the decision rules of the locked dual finality anchor (part 10) are implemented as pure functions, and the lanes that produce their inputs are not yet in the tree |
 | Domain tags | `BDLM_FINALITY_CERT_V1` (certificate), `BDLM_FINALITY_CERT_ROW_V1` (row), `BDLM_FINALITY_CERT_LEAF_V1`, `BDLM_FINALITY_CERT_NODE_V1`, `BDLM_FINALITY_CERT_EMPTY_V1` (bucket tree) |
 | Hash | Keccak-256 (legacy padding `0x01`), **not** SHA3-256 (`0x06`), for the certificate; SHA-256 for the lane set root of part 10 |
 | Integer encoding | big-endian for every field in this standard |
@@ -128,8 +128,41 @@ digest = Keccak256(
  || refuted_root               bytes32
  || (0x00                      if no Established row
     0x01 || guarantee_bytes    otherwise: the folded bundle, 17 bytes)
+ || (nothing                   if the certificate carries no co-finality record
+    0x01 || co_finality_digest otherwise: 32 bytes, below)
 )
 ```
+
+The trailing co-finality term is absent, not `0x00`, when there is no record, so
+every certificate sealed before the record existed keeps its digest byte for byte.
+The four preimage lengths (with or without the folded bundle, with or without the
+record) are pairwise distinct, so no certificate of one shape hashes as another.
+
+`co_finality_digest` is SHA-256 over length-framed fields
+(`hash_fields_bytes`: each field is preceded by its length as a little-endian
+`u64`):
+
+```text
+co_finality_digest = SHA256(frame("BDLM_CO_FINALITY_V1")
+    || frame(leg_0) || frame(leg_1) || ... || frame(tail))
+
+leg  (27 bytes) = source_tag u8 (0 lane, 1 echo)
+               || source u32 BE (lane: 0 for A, 1 for B; echo: domain_id)
+               || family u8 (StakeQuorum 0, AuthorityQuorum 1, Work 2, Space 3,
+                             Validity 4, Underivable 5)
+               || group u32 BE (0 is the group of the local lanes)
+               || guarantee_bytes (standard 1, 17 bytes)
+tail (23 bytes) = grade u8 (standard 4 discriminant, 1..4)
+               || lanes_to_double_sign u8 || hash_families_to_forge u8
+               || join_work u128 BE || join_population u32 BE
+```
+
+A record is accepted only if it re-derives from its own legs: lane A then lane B
+in group 0 with their own guarantees, echoes in strictly increasing `domain_id`,
+groups numbered in order of first appearance, a grade that follows from the
+groups, both break counts equal to 2, and a population equal to the number of
+distinct groups. The production source is
+`src/settlement/locked_dual_finality.rs`.
 
 `established_count`, `pending_count`, `refuted_count` are the **bucket sizes**, not a
 total. The folded guarantee is the `meet` (weakest link) of every `Established` row, in
@@ -241,7 +274,7 @@ If any condition fails, the checkpoint is not final. There is no "partially fina
 |---|---|
 | `ldf_root` | digest of this checkpoint's LDF certificate |
 | `prev_ldf_root` | equal to the previous header's `ldf_root`; a mismatch rejects the block |
-| `final_height` | the highest LDF-final checkpoint; never decreases |
+| `final_height` | the highest LDF-final checkpoint; never decreases, and stays below the header's own height, because a block cannot carry the certificate that signs it |
 | `finality_policy_id` | names a row of the genesis policy table (below); unknown or missing rejects the block |
 | `echo_root` | commitments recorded from echo domains; raises the grade, never required for finality |
 | `sidecar_hash` | binds large evidence (attestation lists, opening blobs) carried next to the header, not inside it |
@@ -283,6 +316,18 @@ weakest-link reversibility, quantum posture and fault tolerance.
   software.
 - Liveness is the joint liveness of both lanes: if one stalls, blocks continue as
   provisional blocks, finality stops, and every exit that requires finality waits.
+
+### 10.5 Where the rules live
+
+`src/settlement/locked_dual_finality.rs` holds every rule of this part that can be
+decided from values: `check_ldf_certificate` (10.1), `check_lane_independence` (10.1
+item 4 and one address per lane), `check_header_succession` (10.2 for `ldf_root`,
+`prev_ldf_root`, `final_height` and `finality_policy_id`), the genesis policy table and
+`check_policy` (10.3), and `CoFinality::derive`, which groups echoes by intersecting
+registered members, derives the grade from those groups and counts collateral once per
+group. The epoch-transition fields, `echo_root` and `sidecar_hash` are not yet in the
+header, and no lane produces a tally yet; until both exist, no header in the tree is
+LDF-final.
 
 ## Vectors
 

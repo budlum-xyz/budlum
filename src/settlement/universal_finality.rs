@@ -26,6 +26,7 @@ use crate::cross_domain::external::AdapterSpec;
 use crate::crypto::facts::QuantumClass;
 use crate::domain::types::{ConsensusDomain, ConsensusKind};
 use crate::settlement::domains::CommitmentAttestation;
+use crate::settlement::locked_dual_finality::CoFinality;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
@@ -1819,6 +1820,8 @@ pub enum FinalityComposeError {
     TooManyDomains,
     /// A serialized or externally supplied certificate does not match its recomputed digest/roots.
     IntegrityMismatch,
+    /// A locked dual finality record does not re-derive from its own legs.
+    CoFinalityInvalid,
 }
 
 /// Canonical three-bucket global finality certificate sealed at a settlement
@@ -1855,6 +1858,11 @@ pub struct GlobalFinalityCertificate {
     pub guarantee: Option<FinalityGuarantee>,
     /// Canonical Keccak-256 digest committing every bucket root, count, checkpoint, and guarantee.
     pub certificate_digest: [u8; 32],
+    /// The locked dual finality record of the checkpoint, once the lanes have
+    /// certified it. Absent from every certificate sealed before it existed,
+    /// and absent then from the digest preimage, so those digests are unchanged.
+    #[serde(default)]
+    pub co_finality: Option<CoFinality>,
 }
 
 impl GlobalFinalityCertificate {
@@ -1897,12 +1905,69 @@ impl GlobalFinalityCertificate {
         all.extend(self.established.iter().cloned());
         all.extend(self.pending.iter().cloned());
         all.extend(self.refuted.iter().cloned());
-        let rebuilt = compose(&all)?;
+        let mut rebuilt = compose(&all)?;
+        if let Some(co_finality) = &self.co_finality {
+            rebuilt = rebuilt.with_co_finality(co_finality.clone())?;
+        }
         if rebuilt != *self {
             return Err(FinalityComposeError::IntegrityMismatch);
         }
         Ok(())
     }
+
+    /// Attach the locked dual finality record and re-seal the digest over it.
+    ///
+    /// The record enters the preimage after every field of the version 1
+    /// digest, as `0x01 || co_finality_digest`; a certificate without one keeps
+    /// the version 1 preimage byte for byte. The four preimage lengths (with
+    /// or without a folded guarantee, with or without a record) are distinct,
+    /// so no certificate of one shape hashes as another.
+    ///
+    /// # Errors
+    ///
+    /// [`FinalityComposeError::CoFinalityInvalid`] when the record does not
+    /// re-derive from its own legs.
+    pub fn with_co_finality(
+        mut self,
+        co_finality: CoFinality,
+    ) -> Result<Self, FinalityComposeError> {
+        co_finality
+            .validate()
+            .map_err(|_| FinalityComposeError::CoFinalityInvalid)?;
+        self.co_finality = Some(co_finality);
+        self.certificate_digest = certificate_digest(&self);
+        Ok(self)
+    }
+}
+
+/// The certificate digest of standard 3: the version 1 preimage, then the
+/// locked dual finality record when there is one.
+fn certificate_digest(cert: &GlobalFinalityCertificate) -> [u8; 32] {
+    use sha3::{Digest as _, Keccak256};
+
+    let mut header = Keccak256::new();
+    header.update(b"BDLM_FINALITY_CERT_V1");
+    header.update(cert.checkpoint_height.to_be_bytes());
+    header.update(cert.established_count.to_be_bytes());
+    header.update(cert.pending_count.to_be_bytes());
+    header.update(cert.refuted_count.to_be_bytes());
+    header.update(cert.established_root);
+    header.update(cert.pending_root);
+    header.update(cert.refuted_root);
+    match &cert.guarantee {
+        Some(g) => {
+            header.update([1u8]);
+            absorb_guarantee_keccak(&mut header, g);
+        }
+        None => {
+            header.update([0u8]);
+        }
+    }
+    if let Some(co_finality) = &cert.co_finality {
+        header.update([1u8]);
+        header.update(co_finality.digest());
+    }
+    header.finalize().into()
 }
 
 /// Compose a canonical three-bucket [`GlobalFinalityCertificate`] from
@@ -1921,8 +1986,6 @@ impl GlobalFinalityCertificate {
 pub fn compose(
     entries: &[DomainFinalityEntry],
 ) -> Result<GlobalFinalityCertificate, FinalityComposeError> {
-    use sha3::{Digest as _, Keccak256};
-
     let Some(first) = entries.first() else {
         return Err(FinalityComposeError::EmptyDomainSet);
     };
@@ -1988,27 +2051,7 @@ pub fn compose(
             .fold(head.guarantee, |acc, row| acc.meet(&row.guarantee))
     });
 
-    let mut header = Keccak256::new();
-    header.update(b"BDLM_FINALITY_CERT_V1");
-    header.update(checkpoint_height.to_be_bytes());
-    header.update(established_count.to_be_bytes());
-    header.update(pending_count.to_be_bytes());
-    header.update(refuted_count.to_be_bytes());
-    header.update(established_root);
-    header.update(pending_root);
-    header.update(refuted_root);
-    match &guarantee {
-        Some(g) => {
-            header.update([1u8]);
-            absorb_guarantee_keccak(&mut header, g);
-        }
-        None => {
-            header.update([0u8]);
-        }
-    }
-    let certificate_digest: [u8; 32] = header.finalize().into();
-
-    Ok(GlobalFinalityCertificate {
+    let mut certificate = GlobalFinalityCertificate {
         checkpoint_height,
         established,
         pending,
@@ -2020,8 +2063,11 @@ pub fn compose(
         pending_root,
         refuted_root,
         guarantee,
-        certificate_digest,
-    })
+        certificate_digest: [0u8; 32],
+        co_finality: None,
+    };
+    certificate.certificate_digest = certificate_digest(&certificate);
+    Ok(certificate)
 }
 
 /// Overflow-free `floor(amount * bps / 10_000)` on `u128`.
@@ -2665,6 +2711,102 @@ mod tests {
             },
             verdict,
         }
+    }
+
+    #[test]
+    fn a_co_finality_record_is_sealed_into_the_certificate_digest() {
+        use crate::core::address::Address;
+        use crate::settlement::locked_dual_finality::{
+            CoFinality, EchoSource, FinalityGrade, LaneSet, LocalLane,
+        };
+        use sha3::{Digest as _, Keccak256};
+
+        let cert = compose(&[
+            cert_entry(
+                1,
+                3_333,
+                FinalityReversibility::DeterministicQuorum,
+                FinalityVerdict::Established,
+            ),
+            cert_entry(
+                2,
+                4_000,
+                FinalityReversibility::DeterministicQuorum,
+                FinalityVerdict::Established,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(cert.co_finality, None);
+
+        // Without a record the digest is the version 1 preimage of standard 3,
+        // byte for byte: nothing sealed before the record existed moves.
+        let mut v1 = Keccak256::new();
+        v1.update(b"BDLM_FINALITY_CERT_V1");
+        v1.update(cert.checkpoint_height.to_be_bytes());
+        v1.update(2u32.to_be_bytes());
+        v1.update(0u32.to_be_bytes());
+        v1.update(0u32.to_be_bytes());
+        v1.update(cert.established_root);
+        v1.update(cert.pending_root);
+        v1.update(cert.refuted_root);
+        v1.update([1u8]);
+        v1.update(cert.guarantee.unwrap().wire_bytes());
+        let v1: [u8; 32] = v1.finalize().into();
+        assert_eq!(cert.certificate_digest, v1);
+
+        let lane = |lane: LocalLane, first: u8| LaneSet {
+            lane,
+            mechanism: lane.mechanism(),
+            seats: (first..first + 4).map(|b| Address([b; 32])).collect(),
+        };
+        let (a, b) = (lane(LocalLane::Signature, 1), lane(LocalLane::Work, 101));
+        let record = CoFinality::derive(&a, &b, 10, &[]).unwrap();
+        let sealed = cert.clone().with_co_finality(record.clone()).unwrap();
+        assert_ne!(sealed.certificate_digest, cert.certificate_digest);
+        assert_eq!(sealed.verify_integrity(), Ok(()));
+        assert_eq!(cert.verify_integrity(), Ok(()));
+
+        // A record cannot be dropped or swapped once sealed.
+        let mut dropped = sealed.clone();
+        dropped.co_finality = None;
+        assert_eq!(
+            dropped.verify_integrity(),
+            Err(FinalityComposeError::IntegrityMismatch)
+        );
+        let echoed = CoFinality::derive(
+            &a,
+            &b,
+            10,
+            &[EchoSource::internal(
+                9,
+                &ConsensusKind::PoW,
+                Some(std::iter::once(Address([200; 32])).collect()),
+                5,
+                cert.guarantee.unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(echoed.grade, FinalityGrade::DualFamily);
+        let mut swapped = sealed.clone();
+        swapped.co_finality = Some(echoed);
+        assert_eq!(
+            swapped.verify_integrity(),
+            Err(FinalityComposeError::IntegrityMismatch)
+        );
+
+        // A record that does not re-derive from its own legs is refused.
+        let mut forged = record;
+        forged.grade = FinalityGrade::DualFamily;
+        assert_eq!(
+            cert.clone().with_co_finality(forged),
+            Err(FinalityComposeError::CoFinalityInvalid)
+        );
+
+        // A certificate encoded before the field existed still decodes.
+        let mut old = serde_json::to_value(&cert).unwrap();
+        old.as_object_mut().unwrap().remove("co_finality");
+        let decoded: GlobalFinalityCertificate = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded, cert);
     }
 
     #[test]
