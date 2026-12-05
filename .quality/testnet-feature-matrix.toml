@@ -1,4 +1,5 @@
-# Machine-readable launch verdicts for every named public-testnet feature test.
+# Machine-readable launch verdicts for the public testnet: one `[[feature]]`
+# row per named feature and one `[[transaction]]` row per transaction type.
 # `xtask/gates launch-matrix-tests-exist` requires a one-to-one match between
 # these rows and `#[test] fn <id>_is_{open,closed}_on_testnet` in the tree.
 # Changing a state therefore requires changing and running its behavioral test.
@@ -148,3 +149,484 @@ evidence = "verify_merkle_is_closed_on_testnet"
 id = "zk_qc_fault_proof"
 state = "closed"
 evidence = "zk_qc_fault_proof_is_closed_on_testnet"
+
+# Transaction types. One row per `TransactionType` variant, in declaration
+# order, with the variant name, a `tx_` id, and the verdict of the network
+# boundary (`check_kind_features`) for that door on the testnet chain id.
+# A feature reached through a door's payload keeps its own `[[feature]]` row.
+# A variant without a row fails `launch-matrix-tests-exist`, and a kind without
+# a row does not compile (`TransactionKind::launch_row`).
+
+[[transaction]]
+variant = "Transfer"
+id = "tx_transfer"
+state = "open"
+evidence = "tx_transfer_is_open_on_testnet"
+
+[[transaction]]
+variant = "Stake"
+id = "tx_stake"
+state = "open"
+evidence = "tx_stake_is_open_on_testnet"
+
+[[transaction]]
+variant = "Unstake"
+id = "tx_unstake"
+state = "open"
+evidence = "tx_unstake_is_open_on_testnet"
+
+[[transaction]]
+variant = "Delegate"
+id = "tx_delegate"
+state = "open"
+evidence = "tx_delegate_is_open_on_testnet"
+
+[[transaction]]
+variant = "Undelegate"
+id = "tx_undelegate"
+state = "open"
+evidence = "tx_undelegate_is_open_on_testnet"
+
+[[transaction]]
+variant = "WithdrawDelegation"
+id = "tx_withdraw_delegation"
+state = "open"
+evidence = "tx_withdraw_delegation_is_open_on_testnet"
+
+[[transaction]]
+variant = "SetValidatorCommission"
+id = "tx_set_validator_commission"
+state = "open"
+evidence = "tx_set_validator_commission_is_open_on_testnet"
+
+[[transaction]]
+variant = "Vote"
+id = "tx_vote"
+state = "open"
+evidence = "tx_vote_is_open_on_testnet"
+
+[[transaction]]
+variant = "ContractCall"
+id = "tx_contract_call"
+state = "open"
+evidence = "tx_contract_call_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsCreateOffer"
+id = "tx_bns_create_offer"
+state = "open"
+evidence = "tx_bns_create_offer_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsCancelOffer"
+id = "tx_bns_cancel_offer"
+state = "open"
+evidence = "tx_bns_cancel_offer_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsBuyName"
+id = "tx_bns_buy_name"
+state = "open"
+evidence = "tx_bns_buy_name_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetAddress"
+id = "tx_bns_set_address"
+state = "open"
+evidence = "tx_bns_set_address_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetPrimary"
+id = "tx_bns_set_primary"
+state = "open"
+evidence = "tx_bns_set_primary_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetRecords"
+id = "tx_bns_set_records"
+state = "open"
+evidence = "tx_bns_set_records_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetContent"
+id = "tx_bns_set_content"
+state = "open"
+evidence = "tx_bns_set_content_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsRegisterSubdomain"
+id = "tx_bns_register_subdomain"
+state = "open"
+evidence = "tx_bns_register_subdomain_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsRemoveSubdomain"
+id = "tx_bns_remove_subdomain"
+state = "open"
+evidence = "tx_bns_remove_subdomain_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetSubdomainContent"
+id = "tx_bns_set_subdomain_content"
+state = "open"
+evidence = "tx_bns_set_subdomain_content_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsSetStorage"
+id = "tx_bns_set_storage"
+state = "open"
+evidence = "tx_bns_set_storage_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftMint"
+id = "tx_nft_mint"
+state = "open"
+evidence = "tx_nft_mint_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftTransfer"
+id = "tx_nft_transfer"
+state = "open"
+evidence = "tx_nft_transfer_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftBurn"
+id = "tx_nft_burn"
+state = "open"
+evidence = "tx_nft_burn_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftBoost"
+id = "tx_nft_boost"
+state = "open"
+evidence = "tx_nft_boost_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftUpdateLight"
+id = "tx_nft_update_light"
+state = "open"
+evidence = "tx_nft_update_light_is_open_on_testnet"
+
+[[transaction]]
+variant = "NftTag"
+id = "tx_nft_tag"
+state = "open"
+evidence = "tx_nft_tag_is_open_on_testnet"
+
+[[transaction]]
+variant = "UniversalRelay"
+id = "tx_universal_relay"
+state = "open"
+evidence = "tx_universal_relay_is_open_on_testnet"
+
+[[transaction]]
+variant = "RelayerResult"
+id = "tx_relayer_result"
+state = "open"
+evidence = "tx_relayer_result_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiOfferData"
+id = "tx_ai_offer_data"
+state = "open"
+evidence = "tx_ai_offer_data_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiPurchaseData"
+id = "tx_ai_purchase_data"
+state = "open"
+evidence = "tx_ai_purchase_data_is_open_on_testnet"
+
+[[transaction]]
+variant = "BudlumxyzRegisterApp"
+id = "tx_budlumxyz_register_app"
+state = "open"
+evidence = "tx_budlumxyz_register_app_is_open_on_testnet"
+
+[[transaction]]
+variant = "BudlumxyzAttestApp"
+id = "tx_budlumxyz_attest_app"
+state = "open"
+evidence = "tx_budlumxyz_attest_app_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiModelRegister"
+id = "tx_ai_model_register"
+state = "closed"
+evidence = "tx_ai_model_register_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiInferenceRequest"
+id = "tx_ai_inference_request"
+state = "closed"
+evidence = "tx_ai_inference_request_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiInferenceResult"
+id = "tx_ai_inference_result"
+state = "closed"
+evidence = "tx_ai_inference_result_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiFeeReclaim"
+id = "tx_ai_fee_reclaim"
+state = "open"
+evidence = "tx_ai_fee_reclaim_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiModelDeactivate"
+id = "tx_ai_model_deactivate"
+state = "closed"
+evidence = "tx_ai_model_deactivate_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiModelReactivate"
+id = "tx_ai_model_reactivate"
+state = "closed"
+evidence = "tx_ai_model_reactivate_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiRequestCancel"
+id = "tx_ai_request_cancel"
+state = "open"
+evidence = "tx_ai_request_cancel_is_open_on_testnet"
+
+[[transaction]]
+variant = "PollenRegisterDataAsset"
+id = "tx_pollen_register_data_asset"
+state = "open"
+evidence = "tx_pollen_register_data_asset_is_open_on_testnet"
+
+[[transaction]]
+variant = "PollenAuthorizeSale"
+id = "tx_pollen_authorize_sale"
+state = "open"
+evidence = "tx_pollen_authorize_sale_is_open_on_testnet"
+
+[[transaction]]
+variant = "PollenGrantAccess"
+id = "tx_pollen_grant_access"
+state = "open"
+evidence = "tx_pollen_grant_access_is_open_on_testnet"
+
+[[transaction]]
+variant = "PollenRevokeGrant"
+id = "tx_pollen_revoke_grant"
+state = "open"
+evidence = "tx_pollen_revoke_grant_is_open_on_testnet"
+
+[[transaction]]
+variant = "PollenRevokeDataAsset"
+id = "tx_pollen_revoke_data_asset"
+state = "open"
+evidence = "tx_pollen_revoke_data_asset_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiDisputeSlash"
+id = "tx_ai_dispute_slash"
+state = "open"
+evidence = "tx_ai_dispute_slash_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiAgentPayment"
+id = "tx_ai_agent_payment"
+state = "closed"
+evidence = "tx_ai_agent_payment_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiAgentPaymentRelease"
+id = "tx_ai_agent_payment_release"
+state = "open"
+evidence = "tx_ai_agent_payment_release_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiAgentPaymentReclaim"
+id = "tx_ai_agent_payment_reclaim"
+state = "open"
+evidence = "tx_ai_agent_payment_reclaim_is_open_on_testnet"
+
+[[transaction]]
+variant = "PrivateTransferSubmit"
+id = "tx_private_transfer_submit"
+state = "closed"
+evidence = "tx_private_transfer_submit_is_closed_on_testnet"
+
+[[transaction]]
+variant = "PrivacyNoteInsert"
+id = "tx_privacy_note_insert"
+state = "closed"
+evidence = "tx_privacy_note_insert_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiAttachExecutionProof"
+id = "tx_ai_attach_execution_proof"
+state = "closed"
+evidence = "tx_ai_attach_execution_proof_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiOperatorBond"
+id = "tx_ai_operator_bond"
+state = "closed"
+evidence = "tx_ai_operator_bond_is_closed_on_testnet"
+
+[[transaction]]
+variant = "AiOperatorUnbond"
+id = "tx_ai_operator_unbond"
+state = "open"
+evidence = "tx_ai_operator_unbond_is_open_on_testnet"
+
+[[transaction]]
+variant = "AiOperatorWithdraw"
+id = "tx_ai_operator_withdraw"
+state = "open"
+evidence = "tx_ai_operator_withdraw_is_open_on_testnet"
+
+[[transaction]]
+variant = "RegisterConsensusKeys"
+id = "tx_register_consensus_keys"
+state = "open"
+evidence = "tx_register_consensus_keys_is_open_on_testnet"
+
+[[transaction]]
+variant = "StateUpdate"
+id = "tx_state_update"
+state = "open"
+evidence = "tx_state_update_is_open_on_testnet"
+
+[[transaction]]
+variant = "Identity"
+id = "tx_identity"
+state = "open"
+evidence = "tx_identity_is_open_on_testnet"
+
+[[transaction]]
+variant = "Vault"
+id = "tx_vault"
+state = "open"
+evidence = "tx_vault_is_open_on_testnet"
+
+[[transaction]]
+variant = "Storage"
+id = "tx_storage"
+state = "open"
+evidence = "tx_storage_is_open_on_testnet"
+
+[[transaction]]
+variant = "PoaOnboarding"
+id = "tx_poa_onboarding"
+state = "open"
+evidence = "tx_poa_onboarding_is_open_on_testnet"
+
+[[transaction]]
+variant = "RoleBond"
+id = "tx_role_bond"
+state = "open"
+evidence = "tx_role_bond_is_open_on_testnet"
+
+[[transaction]]
+variant = "RelayCrossDomainMessage"
+id = "tx_relay_cross_domain_message"
+state = "open"
+evidence = "tx_relay_cross_domain_message_is_open_on_testnet"
+
+[[transaction]]
+variant = "RoleUnbond"
+id = "tx_role_unbond"
+state = "open"
+evidence = "tx_role_unbond_is_open_on_testnet"
+
+[[transaction]]
+variant = "RoleWithdraw"
+id = "tx_role_withdraw"
+state = "open"
+evidence = "tx_role_withdraw_is_open_on_testnet"
+
+[[transaction]]
+variant = "ExternalDomain"
+id = "tx_external_domain"
+state = "open"
+evidence = "tx_external_domain_is_open_on_testnet"
+
+[[transaction]]
+variant = "Settlement"
+id = "tx_settlement"
+state = "open"
+evidence = "tx_settlement_is_open_on_testnet"
+
+[[transaction]]
+variant = "Bridge"
+id = "tx_bridge"
+state = "open"
+evidence = "tx_bridge_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsRenew"
+id = "tx_bns_renew"
+state = "open"
+evidence = "tx_bns_renew_is_open_on_testnet"
+
+[[transaction]]
+variant = "BnsTransfer"
+id = "tx_bns_transfer"
+state = "open"
+evidence = "tx_bns_transfer_is_open_on_testnet"
+
+[[transaction]]
+variant = "CanaryCommit"
+id = "tx_canary_commit"
+state = "open"
+evidence = "tx_canary_commit_is_open_on_testnet"
+
+[[transaction]]
+variant = "CanaryReveal"
+id = "tx_canary_reveal"
+state = "open"
+evidence = "tx_canary_reveal_is_open_on_testnet"
+
+[[transaction]]
+variant = "RegisterFiliz"
+id = "tx_register_filiz"
+state = "open"
+evidence = "tx_register_filiz_is_open_on_testnet"
+
+[[transaction]]
+variant = "Redelegate"
+id = "tx_redelegate"
+state = "open"
+evidence = "tx_redelegate_is_open_on_testnet"
+
+[[transaction]]
+variant = "ClaimRewards"
+id = "tx_claim_rewards"
+state = "open"
+evidence = "tx_claim_rewards_is_open_on_testnet"
+
+[[transaction]]
+variant = "BridgeBurn"
+id = "tx_bridge_burn"
+state = "open"
+evidence = "tx_bridge_burn_is_open_on_testnet"
+
+[[transaction]]
+variant = "CrossDomainMessage"
+id = "tx_cross_domain_message"
+state = "open"
+evidence = "tx_cross_domain_message_is_open_on_testnet"
+
+[[transaction]]
+variant = "Validator"
+id = "tx_validator"
+state = "open"
+evidence = "tx_validator_is_open_on_testnet"
+
+[[transaction]]
+variant = "StorageV3"
+id = "tx_storage_v3"
+state = "open"
+evidence = "tx_storage_v3_is_open_on_testnet"
+
+[[transaction]]
+variant = "VerifyStark"
+id = "tx_verify_stark"
+state = "open"
+evidence = "tx_verify_stark_is_open_on_testnet"

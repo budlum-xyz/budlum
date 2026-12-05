@@ -5,6 +5,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::privacy_transfers_enabled;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::core::transaction_kind::TransactionKind;
 use crate::error::{BudlumError, BudlumResult};
 use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
 use bincode::Options;
@@ -117,35 +118,56 @@ fn ai_layer_enabled(chain_id: u64) -> bool {
             .value()
 }
 
+/// Whether `role` is one of the AI inference layer's two roles.
+fn is_ai_role(role: u32) -> bool {
+    matches!(
+        crate::registry::role::RoleId(role),
+        crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
+    )
+}
+
+/// The role a role door carries, `None` for every other door.
+fn role_door_role(tx_type: &TransactionType) -> Option<u32> {
+    match tx_type {
+        TransactionType::RoleBond { role }
+        | TransactionType::RoleUnbond { role }
+        | TransactionType::RoleWithdraw { role } => Some(*role),
+        _ => None,
+    }
+}
+
 /// Every transaction door that belongs to the on-chain AI inference layer.
 ///
 /// The Data Market (`AiOfferData` and `AiPurchaseData`) is an open application
 /// surface with its own grant, replay and payment rules; it is not gated here.
-fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
-    match tx_type {
-        TransactionType::AiModelRegister(_)
-        | TransactionType::AiInferenceRequest(_)
-        | TransactionType::AiInferenceResult(_)
-        | TransactionType::AiFeeReclaim(_)
-        | TransactionType::AiModelDeactivate(_)
-        | TransactionType::AiModelReactivate(_)
-        | TransactionType::AiRequestCancel(_)
-        | TransactionType::AiDisputeSlash { .. }
-        | TransactionType::AiAgentPayment(_)
-        | TransactionType::AiAgentPaymentRelease(_)
-        | TransactionType::AiAgentPaymentReclaim(_)
-        | TransactionType::AiAttachExecutionProof { .. }
-        | TransactionType::AiOperatorBond
-        | TransactionType::AiOperatorUnbond
-        | TransactionType::AiOperatorWithdraw => true,
-        TransactionType::RoleBond { role }
-        | TransactionType::RoleUnbond { role }
-        | TransactionType::RoleWithdraw { role } => matches!(
-            crate::registry::role::RoleId(*role),
-            crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
-        ),
+/// A role door belongs to the layer when it carries one of the layer's roles.
+fn is_ai_layer_kind(kind: TransactionKind, role: Option<u32>) -> bool {
+    match kind {
+        TransactionKind::AiModelRegister
+        | TransactionKind::AiInferenceRequest
+        | TransactionKind::AiInferenceResult
+        | TransactionKind::AiFeeReclaim
+        | TransactionKind::AiModelDeactivate
+        | TransactionKind::AiModelReactivate
+        | TransactionKind::AiRequestCancel
+        | TransactionKind::AiDisputeSlash
+        | TransactionKind::AiAgentPayment
+        | TransactionKind::AiAgentPaymentRelease
+        | TransactionKind::AiAgentPaymentReclaim
+        | TransactionKind::AiAttachExecutionProof
+        | TransactionKind::AiOperatorBond
+        | TransactionKind::AiOperatorUnbond
+        | TransactionKind::AiOperatorWithdraw => true,
+        TransactionKind::RoleBond | TransactionKind::RoleUnbond | TransactionKind::RoleWithdraw => {
+            role.is_some_and(is_ai_role)
+        }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
+    is_ai_layer_kind(tx_type.kind(), role_door_role(tx_type))
 }
 
 /// The doors that only settle state the layer already holds.
@@ -166,21 +188,23 @@ fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
 /// exemption only removes the chain-id refusal. New value cannot enter,
 /// because `AiOperatorBond`, `AiInferenceRequest` and `AiAgentPayment` stay
 /// closed. `a_bond_taken_before_the_closure_can_still_leave_testnet` is proof.
-fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
-    match tx_type {
-        TransactionType::AiOperatorUnbond
-        | TransactionType::AiOperatorWithdraw
-        | TransactionType::AiFeeReclaim(_)
-        | TransactionType::AiRequestCancel(_)
-        | TransactionType::AiAgentPaymentReclaim(_)
-        | TransactionType::AiAgentPaymentRelease(_)
-        | TransactionType::AiDisputeSlash { .. } => true,
-        TransactionType::RoleUnbond { role } | TransactionType::RoleWithdraw { role } => matches!(
-            crate::registry::role::RoleId(*role),
-            crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
-        ),
+fn is_ai_layer_exit_kind(kind: TransactionKind, role: Option<u32>) -> bool {
+    match kind {
+        TransactionKind::AiOperatorUnbond
+        | TransactionKind::AiOperatorWithdraw
+        | TransactionKind::AiFeeReclaim
+        | TransactionKind::AiRequestCancel
+        | TransactionKind::AiAgentPaymentReclaim
+        | TransactionKind::AiAgentPaymentRelease
+        | TransactionKind::AiDisputeSlash => true,
+        TransactionKind::RoleUnbond | TransactionKind::RoleWithdraw => role.is_some_and(is_ai_role),
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
+    is_ai_layer_exit_kind(tx_type.kind(), role_door_role(tx_type))
 }
 
 fn check_ai_layer(chain_id: u64) -> BudlumResult<()> {
@@ -194,16 +218,20 @@ fn check_ai_layer(chain_id: u64) -> BudlumResult<()> {
     }
 }
 
-/// One network boundary for execution, mempool admission and RPC precheck.
-/// Entry is closed before an account, fee, note, grant or escrow can change;
-/// settlement of pre-existing AI bonds and escrows remains available.
-pub(crate) fn check_transaction_features(
+/// The network boundary for one door: whether `chain_id` admits a transaction
+/// of `kind`, carrying `role` when it is a role door.
+///
+/// The verdict depends on the kind and the role alone, never on the rest of
+/// the payload, which is what lets the launch matrix carry one row per
+/// transaction type (`TransactionKind::launch_row`).
+pub(crate) fn check_kind_features(
     chain_id: u64,
-    tx_type: &TransactionType,
+    kind: TransactionKind,
+    role: Option<u32>,
 ) -> BudlumResult<()> {
     if matches!(
-        tx_type,
-        TransactionType::PrivateTransferSubmit(_) | TransactionType::PrivacyNoteInsert(_)
+        kind,
+        TransactionKind::PrivateTransferSubmit | TransactionKind::PrivacyNoteInsert
     ) && !privacy_transfers_enabled(chain_id)
     {
         return Err(privacy_closed_refusal(
@@ -211,10 +239,20 @@ pub(crate) fn check_transaction_features(
             "private transfers are disabled on mainnet until full proof verification is wired",
         ));
     }
-    if is_ai_layer_transaction(tx_type) && !is_ai_layer_exit(tx_type) {
+    if is_ai_layer_kind(kind, role) && !is_ai_layer_exit_kind(kind, role) {
         check_ai_layer(chain_id)?;
     }
     Ok(())
+}
+
+/// One network boundary for execution, mempool admission and RPC precheck.
+/// Entry is closed before an account, fee, note, grant or escrow can change;
+/// settlement of pre-existing AI bonds and escrows remains available.
+pub(crate) fn check_transaction_features(
+    chain_id: u64,
+    tx_type: &TransactionType,
+) -> BudlumResult<()> {
+    check_kind_features(chain_id, tx_type.kind(), role_door_role(tx_type))
 }
 
 impl Executor {
@@ -2177,40 +2215,15 @@ impl Executor {
                         )
                     })?;
 
-                // F4 treasury_pool (Q-X4 config_driven): 80% protocol share goes to burn_reserve (treasury) if set,
-                // Otherwise implicit burn (honest fallback). This makes Treasury/Burn explicit per Constitution
-                // Analysis: "Implicit burn" is CORRECT - the booster's
-                // Balance was already reduced by `amount`, and only `creator_share`
-                // + `bud_share` are credited elsewhere. The remaining `protocol_share`
-                // (80%) is effectively burned because it leaves no account balance.
-                // This is equivalent to deducting from booster and not crediting
-                // Anyone - circulating_supply strictly decreases. No fix needed.
+                // The protocol share is destroyed, never deposited. The booster
+                // already paid `amount`; only the creator and storage shares are
+                // credited, and the remainder is recorded as destroyed supply so
+                // the burn is accounted for, not just implied by a missing
+                // credit. No account, the burn reserve included, receives it:
+                // a protocol share that lands in an address accumulates in
+                // whatever key controls that address.
                 if protocol_share > 0 {
-                    if let Some(treasury_addr) = state.burn_reserve_address {
-                        let treasury = state.get_or_create(&treasury_addr);
-                        // Checked add for treasury credit
-                        treasury.balance = treasury
-                            .balance
-                            .checked_add(protocol_share)
-                            .ok_or_else(|| {
-                                BudlumError::validation(
-                                    "balance_overflow",
-                                    "Protocol treasury share overflow",
-                                )
-                            })?;
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_treasury = %treasury_addr,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol treasury credited (80%)"
-                        );
-                    } else {
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol fee burned (no treasury set, Constitution Treasury/Burn)"
-                        );
-                    }
+                    state.record_destroyed(u128::from(protocol_share));
                 }
 
                 tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, bud_share = %bud_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");

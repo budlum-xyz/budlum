@@ -11,7 +11,7 @@ shipped disabled.
 | Gate | Condition | Status | Evidence |
 |---|---|---|---|
 | 01 | No open critical or high finding; a finding that stays open has its feature closed and tested | no evidence | [FINDINGS.md](FINDINGS.md) |
-| 02 | Every feature has a green behaviour test; a feature closed by design has a green refusal test | no evidence | `.quality/testnet-feature-matrix.toml` |
+| 02 | Every feature and every transaction type has a green behaviour test; a feature closed by design has a green refusal test. The matrix carries one row per transaction type, and a type without a row does not compile | no evidence | `.quality/testnet-feature-matrix.toml` |
 | 03 | No legacy storage code remains | no evidence | |
 | 04 | B.U.D. acceptance tests green, nightly tests included | no evidence | |
 | 05 | Committee finality, seat rotation and immediate duty hand-over | no evidence | |

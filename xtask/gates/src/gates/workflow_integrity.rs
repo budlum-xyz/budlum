@@ -121,7 +121,7 @@ fn trigger_branches(src: &str) -> Vec<String> {
                     }
                     match next.trim().strip_prefix("- ") {
                         Some(item) => {
-                            out.push(item.trim().trim_matches(['"', '\''].as_ref()).to_string())
+                            out.push(item.trim().trim_matches(['"', '\''].as_ref()).to_string());
                         }
                         None => break,
                     }

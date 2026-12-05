@@ -659,6 +659,52 @@ fn f4_boost_share_accumulates_in_pending_bud_boost_share() {
     assert_eq!(state.get_balance(&booster), 10_000_000 - boost_amount - 100);
 }
 
+/// The 80% protocol share of a boost is destroyed, never deposited: with a
+/// burn reserve configured, the reserve's balance does not move, and the
+/// share is recorded in `burned_total`. A protocol share credited to an
+/// address accumulates under whatever key controls that address.
+#[test]
+fn nft_boost_protocol_share_is_destroyed_not_deposited() {
+    let mut state = AccountState::new();
+    let booster = test_addr_from_byte(1u8);
+    let creator = test_addr_from_byte(2u8);
+    let reserve = test_addr_from_byte(0xC5);
+    state.burn_reserve_address = Some(reserve);
+    state.add_balance(&booster, 10_000_000);
+    state.add_balance(&reserve, 5_000);
+    let nft_id = state
+        .nft_registry
+        .mint(creator, ContentId([0xACu8; 32]), 1, None)
+        .expect("a fresh registry has no id to collide with");
+    let burned_before = state.burned_total;
+
+    let boost_amount: u64 = 1000;
+    let mut tx = Transaction::new_with_fee(booster, Address::zero(), 0, 100, 1, Vec::new());
+    tx.tx_type = TransactionType::NftBoost {
+        nft_id,
+        amount: boost_amount,
+    };
+    Executor::apply_transaction_checked(&mut state, &tx).unwrap();
+
+    let bud_share = boost_amount * 4 / 100;
+    let creator_share = boost_amount * 16 / 100;
+    let protocol_share = boost_amount - bud_share - creator_share;
+    assert_eq!(protocol_share, 800);
+    assert_eq!(
+        state.get_balance(&reserve),
+        5_000,
+        "the reserve is not credited"
+    );
+    assert_eq!(state.burned_total - burned_before, protocol_share);
+    assert_eq!(state.get_balance(&creator), creator_share);
+    assert_eq!(state.pending_bud_boost_share, bud_share);
+    assert_eq!(
+        bud_share + creator_share + (state.burned_total - burned_before),
+        boost_amount,
+        "every unit of the boost is credited or destroyed"
+    );
+}
+
 /// The mainnet template seeds no $BUD distribution until the ceremony
 /// addresses are set (marker accounts must not enter the mainnet state
 /// root). These tests measure the epoch arithmetic of the burn reserve and
