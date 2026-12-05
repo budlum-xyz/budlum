@@ -213,7 +213,8 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>, Strin
             let rd = std::fs::read_dir(&dir)
                 .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
             for e in rd {
-                let e = e.map_err(|err| format!("cannot read an entry of {}: {err}", dir.display()))?;
+                let e =
+                    e.map_err(|err| format!("cannot read an entry of {}: {err}", dir.display()))?;
                 let path_kind = e
                     .file_type()
                     .map_err(|err| format!("cannot stat {}: {err}", e.path().display()))?;
@@ -589,7 +590,11 @@ pub fn self_test() -> Result<String, String> {
     let _ = std::fs::remove_dir_all(&dir);
     match missing_root {
         Err(e) if e.contains("scan root") => {}
-        Err(e) => return Err(format!("canary: a missing root failed for another reason: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "canary: a missing root failed for another reason: {e}"
+            ))
+        }
         Ok(_) => return Err(String::from("canary: a tree missing a scan root passed")),
     }
     Ok(String::from(

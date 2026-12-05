@@ -2406,6 +2406,13 @@ jobs:
       # off .github/turkish-baseline.txt: counts only go down, and a count that
       # is higher than what is actually in the file also fails, so finishing
       # the work is the only way to keep this green.
+      # The published standards are byte-level contracts. Every number in their
+      # vector files must fall out of the document's rules, recomputed with the
+      # Python standard library alone, and the check must be able to fail.
+      - name: published standard vectors + self-test
+        run: |
+          python3 docs/standards/check_vectors.py
+          python3 docs/standards/check_vectors.py --self-test
       - name: tree is English gate + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- tree-is-english --self-test

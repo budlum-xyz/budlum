@@ -120,11 +120,9 @@ fn trigger_branches(src: &str) -> Vec<String> {
                         break;
                     }
                     match next.trim().strip_prefix("- ") {
-                        Some(item) => out.push(
-                            item.trim()
-                                .trim_matches(['"', '\''].as_ref())
-                                .to_string(),
-                        ),
+                        Some(item) => {
+                            out.push(item.trim().trim_matches(['"', '\''].as_ref()).to_string())
+                        }
                         None => break,
                     }
                     j += 1;
@@ -192,12 +190,7 @@ fn names_test_target(text: &str, name: &str) -> bool {
 fn loops_over_top_level_tests(src: &str) -> bool {
     let code: Vec<&str> = src.lines().filter(|l| !is_comment_or_blank(l)).collect();
     code.iter().enumerate().any(|(i, l)| {
-        l.contains("in tests/*.rs")
-            && code
-                .iter()
-                .skip(i)
-                .take(4)
-                .any(|n| n.contains("--test"))
+        l.contains("in tests/*.rs") && code.iter().skip(i).take(4).any(|n| n.contains("--test"))
     })
 }
 
@@ -548,10 +541,7 @@ fn load(root: &Path) -> Result<Tree, String> {
     let entries = std::fs::read_dir(&dir).map_err(|e| format!("cannot read workflows: {e}"))?;
     for entry in entries {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if !path
-            .extension()
-            .is_some_and(|e| e == "yml" || e == "yaml")
-        {
+        if !path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
             continue;
         }
         let name = path
@@ -673,12 +663,14 @@ pub fn self_test() -> Result<String, String> {
     let tampers: [(&str, Tamper); 10] = [
         ("a dead trigger branch", |t| {
             if let Some(w) = t.workflows.get_mut(0) {
-                w.1 = w.1.replacen("branches: [main]", "branches: [main, testnet]", 1);
+                w.1 =
+                    w.1.replacen("branches: [main]", "branches: [main, testnet]", 1);
             }
         }),
         ("a dead block-list branch", |t| {
             if let Some(w) = t.workflows.get_mut(0) {
-                w.1 = w.1.replacen("      - main\n", "      - main\n      - garden\n", 1);
+                w.1 =
+                    w.1.replacen("      - main\n", "      - main\n      - garden\n", 1);
             }
         }),
         ("a dead base-ref allowlist entry", |t| {
@@ -692,7 +684,8 @@ pub fn self_test() -> Result<String, String> {
         }),
         ("a top-level test target with no loop", |t| {
             if let Some(w) = t.workflows.get_mut(0) {
-                w.1 = w.1.replacen("for f in tests/*.rs; do", "for f in fixtures/*.rs; do", 1);
+                w.1 =
+                    w.1.replacen("for f in tests/*.rs; do", "for f in fixtures/*.rs; do", 1);
             }
         }),
         ("a directory test target nothing runs", |t| {
@@ -703,11 +696,14 @@ pub fn self_test() -> Result<String, String> {
                 w.1 = w.1.replacen("install_protoc.py", "install_protocol.py", 1);
             }
         }),
-        ("a script resolved against the wrong working directory", |t| {
-            if let Some(w) = t.workflows.get_mut(1) {
-                w.1 = w.1.replacen("working-directory: mobile/ios\n", "", 1);
-            }
-        }),
+        (
+            "a script resolved against the wrong working directory",
+            |t| {
+                if let Some(w) = t.workflows.get_mut(1) {
+                    w.1 = w.1.replacen("working-directory: mobile/ios\n", "", 1);
+                }
+            },
+        ),
         ("a job missing from the aggregator", |t| {
             if let Some(w) = t.workflows.get_mut(0) {
                 w.1 = w.1.replacen(
@@ -736,7 +732,9 @@ pub fn self_test() -> Result<String, String> {
     let mut empty = fixture();
     empty.branches.clear();
     if findings(&empty, &fixture_exists).is_empty() {
-        return Err(String::from("VACUOUS: an empty branch list was not refused"));
+        return Err(String::from(
+            "VACUOUS: an empty branch list was not refused",
+        ));
     }
     Ok(String::from(
         "workflow-integrity canary OK: clean fixture passed; 11 tampered fixtures refused",

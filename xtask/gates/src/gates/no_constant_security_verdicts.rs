@@ -224,7 +224,10 @@ fn source_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
     for r in ROOTS {
         let dir = root.join(r);
         if !dir.is_dir() {
-            return Err(format!("the scan root {r} does not exist under {}", root.display()));
+            return Err(format!(
+                "the scan root {r} does not exist under {}",
+                root.display()
+            ));
         }
         roots.push(dir);
     }
@@ -345,7 +348,11 @@ pub fn self_test() -> Result<String, String> {
     let _ = fs::remove_dir_all(&dir);
     match missing {
         Err(e) if e.contains("scan root") || e.contains("member parent") => {}
-        Err(e) => return Err(format!("canary: a missing root failed for another reason: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "canary: a missing root failed for another reason: {e}"
+            ))
+        }
         Ok(_) => return Err(String::from("canary: a tree with no scan root passed")),
     }
     Ok(format!(

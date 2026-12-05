@@ -126,7 +126,12 @@ fn build_rules() -> Result<Vec<Rule>, String> {
             "agent-name",
             format!(
                 r"\b(?:{}|{}|{}|{}|{}|{}|{})\b",
-                "Kun\x64uz", "Co\x64ex", "Clau\x64e", "Imba\x74", "Copilo\x74", "Devi\x6e",
+                "Kun\x64uz",
+                "Co\x64ex",
+                "Clau\x64e",
+                "Imba\x74",
+                "Copilo\x74",
+                "Devi\x6e",
                 "Gemin\x69"
             ),
         ),
@@ -536,8 +541,14 @@ pub fn self_test() -> Result<String, String> {
         ("phase-finding", format!("// {}01 guard\n", "P04-F")),
         ("subphase", format!("//! {}2 verifier\n", "F10.")),
         ("ws-ref", format!("# see {}/workspace\n", "budlum-xyz")),
-        ("broken-comment", format!("let x = 1; {} the cap holds\n", "// /:")),
-        ("removed-by", format!("// removed {}: the old guard\n", "by")),
+        (
+            "broken-comment",
+            format!("let x = 1; {} the cap holds\n", "// /:"),
+        ),
+        (
+            "removed-by",
+            format!("// removed {}: the old guard\n", "by"),
+        ),
         ("agent-name", format!("// written by {}\n", "Clau\x64e")),
     ];
 
@@ -565,8 +576,11 @@ pub fn self_test() -> Result<String, String> {
     // records what was measured passes.
     fs::create_dir_all(base.join(".github")).map_err(|e| e.to_string())?;
     let header = base.join(".github/demo-baseline.txt");
-    fs::write(&header, "# Measured on the tree at 4d1c31aa.\nsrc/lib.rs\t1\n")
-        .map_err(|e| e.to_string())?;
+    fs::write(
+        &header,
+        "# Measured on the tree at 4d1c31aa.\nsrc/lib.rs\t1\n",
+    )
+    .map_err(|e| e.to_string())?;
     evaluate(base, 1).map_err(|e| format!("neutral baseline header refused: {e}"))?;
     fs::write(
         &header,

@@ -40,7 +40,8 @@ const VACUITY_FLOOR: usize = 200;
 /// Findings printed before the list is summarised.
 const REPORT_LIMIT: usize = 40;
 
-const HEADER: &str = "References to numbered sections of documents the tree does not carry, per file.\n\
+const HEADER: &str =
+    "References to numbered sections of documents the tree does not carry, per file.\n\
 \n\
 A sentence states the rule itself instead of pointing at an outline that is not\n\
 in the repository. References to published standards named on the same line\n\
@@ -152,7 +153,8 @@ pub fn run_args(root: &Path, args: &[&str]) -> Result<String, String> {
 fn write(dir: &Path, rel: &str, body: &str) -> Result<(), String> {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     fs::write(&path, body).map_err(|e| format!("cannot write {rel}: {e}"))
 }
@@ -179,16 +181,24 @@ fn canaries(dir: &Path) -> Result<String, String> {
     evaluate(dir, 2).map_err(|e| format!("canary: the recorded tree was refused: {e}"))?;
     cases += 1;
 
-    write(dir, "src/a.rs", &format!("{recorded}// Checked per Section 2.3.\n"))?;
+    write(
+        dir,
+        "src/a.rs",
+        &format!("{recorded}// Checked per Section 2.3.\n"),
+    )?;
     if evaluate(dir, 2).is_ok() {
-        return Err(String::from("canary: a file that gained a section reference passed"));
+        return Err(String::from(
+            "canary: a file that gained a section reference passed",
+        ));
     }
     cases += 1;
 
     write(dir, "src/a.rs", recorded)?;
     write(dir, "src/c.rs", "// See section 1.2.\n")?;
     if evaluate(dir, 2).is_ok() {
-        return Err(String::from("canary: an unlisted file with a section reference passed"));
+        return Err(String::from(
+            "canary: an unlisted file with a section reference passed",
+        ));
     }
     cases += 1;
 

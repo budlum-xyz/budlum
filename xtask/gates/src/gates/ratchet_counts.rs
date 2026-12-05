@@ -191,7 +191,10 @@ mod tests {
         let base = map(&[("a.rs", 2), ("b.rs", 1)]);
         assert!(compare(&map(&[("a.rs", 2), ("b.rs", 1)]), &base).is_empty());
         assert_eq!(compare(&map(&[("a.rs", 3), ("b.rs", 1)]), &base).len(), 1);
-        assert_eq!(compare(&map(&[("a.rs", 2), ("b.rs", 1), ("c.rs", 1)]), &base).len(), 1);
+        assert_eq!(
+            compare(&map(&[("a.rs", 2), ("b.rs", 1), ("c.rs", 1)]), &base).len(),
+            1
+        );
         assert_eq!(compare(&map(&[("a.rs", 1), ("b.rs", 1)]), &base).len(), 1);
         assert_eq!(compare(&map(&[("a.rs", 2)]), &base).len(), 1);
     }

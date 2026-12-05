@@ -591,10 +591,7 @@ fn require_directive_absent(root: &Path) -> Result<(), String> {
             "THE_BUDLUM_DIREKTIF.md is a binding source and must stay outside the repository",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "cannot inspect {}: {error}",
-            directive.display()
-        )),
+        Err(error) => Err(format!("cannot inspect {}: {error}", directive.display())),
     }
 }
 
@@ -656,9 +653,13 @@ fn workflow_name_findings(root: &Path) -> Result<Vec<String>, String> {
             let value = value.trim().trim_matches(['"', '\'']);
             let at = lineno + 1;
             if let Some(c) = value.chars().find(|c| !c.is_ascii()) {
-                out.push(format!("{rel}:{at}: non-ASCII character '{c}' in the name `{value}`"));
+                out.push(format!(
+                    "{rel}:{at}: non-ASCII character '{c}' in the name `{value}`"
+                ));
             } else if let Some(word) = turkish_word(&scrub(value)) {
-                out.push(format!("{rel}:{at}: Turkish word \"{word}\" in the name `{value}`"));
+                out.push(format!(
+                    "{rel}:{at}: Turkish word \"{word}\" in the name `{value}`"
+                ));
             } else if has_item_label(value) {
                 out.push(format!("{rel}:{at}: plan item label in the name `{value}`"));
             }
@@ -1393,13 +1394,24 @@ pub fn self_test() -> Result<String, String> {
     // Workflow names: a Turkish label, a Turkish word, a plan item label and a
     // missing workflow directory are each refused.
     for (tag, body) in [
-        ("wf-label", "name: CI\njobs:\n  a:\n    name: T\u{fc}rk\u{e7}e\n"),
-        ("wf-word", "name: CI\njobs:\n  a:\n    steps:\n      - name: derleme\n"),
-        ("wf-item", "name: CI\njobs:\n  a:\n    name: Isolation (CI Item 9)\n"),
+        (
+            "wf-label",
+            "name: CI\njobs:\n  a:\n    name: T\u{fc}rk\u{e7}e\n",
+        ),
+        (
+            "wf-word",
+            "name: CI\njobs:\n  a:\n    steps:\n      - name: derleme\n",
+        ),
+        (
+            "wf-item",
+            "name: CI\njobs:\n  a:\n    name: Isolation (CI Item 9)\n",
+        ),
     ] {
         if accepts_with(&clean, &tmp, tag, ".github/workflows/extra.yml", body)? {
             let _ = fs::remove_dir_all(&tmp);
-            return Err(format!("canary {tag}: a workflow name that is not plain English passed"));
+            return Err(format!(
+                "canary {tag}: a workflow name that is not plain English passed"
+            ));
         }
     }
     let no_workflows = tmp.join("no-workflows");

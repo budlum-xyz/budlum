@@ -85,8 +85,7 @@ fn gate_sources(root: &Path) -> Result<Vec<(String, String)>, String> {
             if name == SELF_NAME {
                 continue;
             }
-            let text =
-                fs::read_to_string(&path).map_err(|e| format!("cannot read {name}: {e}"))?;
+            let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {name}: {e}"))?;
             out.push((name, text));
         }
     }
@@ -95,7 +94,10 @@ fn gate_sources(root: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 /// Missing declared roots, and how many root constants were read.
-fn missing_roots(root: &Path, sources: &[(String, String)]) -> Result<(Vec<String>, usize), String> {
+fn missing_roots(
+    root: &Path,
+    sources: &[(String, String)],
+) -> Result<(Vec<String>, usize), String> {
     let consts = const_regex()?;
     let literal = literal_regex()?;
     let mut missing = Vec::new();
@@ -193,7 +195,10 @@ pub fn run_args(root: &Path, args: &[&str]) -> Result<String, String> {
         None => run(root),
         Some("--print-baseline") => {
             let sources = gate_sources(root)?;
-            Ok(ratchet_counts::baseline_text(HEADER, &measure_skips(&sources)?))
+            Ok(ratchet_counts::baseline_text(
+                HEADER,
+                &measure_skips(&sources)?,
+            ))
         }
         Some(other) => Err(format!(
             "unknown argument `{other}`; pass nothing, or `--print-baseline`"
@@ -204,7 +209,8 @@ pub fn run_args(root: &Path, args: &[&str]) -> Result<String, String> {
 fn write(dir: &Path, rel: &str, body: &str) -> Result<(), String> {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     fs::write(&path, body).map_err(|e| format!("cannot write {rel}: {e}"))
 }
@@ -240,7 +246,9 @@ fn canaries(dir: &Path) -> Result<String, String> {
         &good.replace("[\"src\"]", "[\"src\", \"gone/src\"]"),
     )?;
     if evaluate(dir, 1).is_ok() {
-        return Err(String::from("canary: a scan root that does not exist passed"));
+        return Err(String::from(
+            "canary: a scan root that does not exist passed",
+        ));
     }
     cases += 1;
 

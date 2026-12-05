@@ -117,6 +117,52 @@ fn quantum_meet(a: QuantumClass, b: QuantumClass) -> QuantumClass {
     }
 }
 
+/// Length of the canonical assurance-bundle encoding.
+///
+/// Exposed for implementations of the published assurance-bundle standard.
+pub const GUARANTEE_WIRE_LEN: usize = 17;
+
+/// Why a byte string is not a canonical assurance-bundle encoding.
+///
+/// Exposed for consumers that receive the bundle as bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuaranteeWireError {
+    /// The encoding is exactly [`GUARANTEE_WIRE_LEN`] bytes.
+    Length(usize),
+    /// Reversibility tags are 0 to 3.
+    ReversibilityTag(u8),
+    /// Tags 2 and 3 carry a zero parameter.
+    StrayParameter(u8),
+    /// A sample count is a `u16`.
+    SampleCountTooWide(u64),
+    /// Quantum tags are 0 to 2.
+    QuantumTag(u8),
+    /// A flag byte is 0 or 1.
+    Flag { at: usize, value: u8 },
+    /// Fault tolerance is at most the basis-point scale.
+    FaultTolerance(u16),
+}
+
+impl fmt::Display for GuaranteeWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length(n) => write!(f, "assurance bundle is {n} bytes, not {GUARANTEE_WIRE_LEN}"),
+            Self::ReversibilityTag(t) => write!(f, "unknown reversibility tag {t}"),
+            Self::StrayParameter(t) => {
+                write!(f, "reversibility tag {t} carries a non-zero parameter")
+            }
+            Self::SampleCountTooWide(n) => write!(f, "sample count {n} does not fit in u16"),
+            Self::QuantumTag(t) => write!(f, "unknown quantum tag {t}"),
+            Self::Flag { at, value } => write!(f, "flag byte {at} is {value}, not 0 or 1"),
+            Self::FaultTolerance(bps) => {
+                write!(f, "fault tolerance {bps} bps exceeds {BPS_SCALE}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GuaranteeWireError {}
+
 /// Exact finality guarantee of a single registered consensus domain or external adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityGuarantee {
@@ -993,6 +1039,103 @@ impl FinalityGuarantee {
         }
     }
 
+    /// The 17-byte canonical encoding of this guarantee: reversibility tag
+    /// (u8), reversibility parameter (u64 BE, zero for the unparameterised
+    /// variants), quantum tag (u8), the four attestation flags (one byte
+    /// each, in the order state root, tx root, event root, parent), slashable
+    /// backing (u8) and fault tolerance (u16 BE).
+    ///
+    /// The same bytes are absorbed into every certificate row digest, so this
+    /// encoding is the one published assurance-bundle vectors pin. Exposed for
+    /// consumers that carry the bundle as bytes.
+    #[must_use]
+    pub fn wire_bytes(&self) -> [u8; GUARANTEE_WIRE_LEN] {
+        let (rev_tag, rev_param): (u8, u64) = match self.reversibility {
+            FinalityReversibility::ProbabilisticWork { confirmations } => (0, confirmations),
+            FinalityReversibility::DataAvailabilitySampled { min_samples } => {
+                (1, u64::from(min_samples))
+            }
+            FinalityReversibility::DeterministicQuorum => (2, 0),
+            FinalityReversibility::CryptographicValidity => (3, 0),
+        };
+        let quantum_tag: u8 = match self.quantum_posture {
+            QuantumClass::Classical => 0,
+            QuantumClass::Lattice => 1,
+            QuantumClass::Hash => 2,
+        };
+        let mut out = [0u8; GUARANTEE_WIRE_LEN];
+        out[0] = rev_tag;
+        out[1..9].copy_from_slice(&rev_param.to_be_bytes());
+        out[9] = quantum_tag;
+        out[10] = u8::from(self.attestation.state_root);
+        out[11] = u8::from(self.attestation.tx_root);
+        out[12] = u8::from(self.attestation.event_root);
+        out[13] = u8::from(self.attestation.parent);
+        out[14] = u8::from(self.slashable_backing);
+        out[15..17].copy_from_slice(&self.fault_tolerance_bps.to_be_bytes());
+        out
+    }
+
+    /// Decode the 17-byte canonical encoding, refusing every byte string
+    /// [`Self::wire_bytes`] cannot produce. Exposed for consumers that receive
+    /// the bundle as bytes.
+    ///
+    /// # Errors
+    ///
+    /// A wrong length, an unknown tag, a non-zero parameter on an
+    /// unparameterised variant, a sample count wider than `u16`, a flag byte
+    /// other than 0 or 1, or a fault tolerance above the basis-point scale.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, GuaranteeWireError> {
+        let bytes: &[u8; GUARANTEE_WIRE_LEN] = bytes
+            .try_into()
+            .map_err(|_| GuaranteeWireError::Length(bytes.len()))?;
+        let mut param = [0u8; 8];
+        param.copy_from_slice(&bytes[1..9]);
+        let param = u64::from_be_bytes(param);
+        let reversibility = match bytes[0] {
+            0 => FinalityReversibility::ProbabilisticWork {
+                confirmations: param,
+            },
+            1 => FinalityReversibility::DataAvailabilitySampled {
+                min_samples: u16::try_from(param)
+                    .map_err(|_| GuaranteeWireError::SampleCountTooWide(param))?,
+            },
+            2 | 3 if param != 0 => return Err(GuaranteeWireError::StrayParameter(bytes[0])),
+            2 => FinalityReversibility::DeterministicQuorum,
+            3 => FinalityReversibility::CryptographicValidity,
+            tag => return Err(GuaranteeWireError::ReversibilityTag(tag)),
+        };
+        let quantum_posture = match bytes[9] {
+            0 => QuantumClass::Classical,
+            1 => QuantumClass::Lattice,
+            2 => QuantumClass::Hash,
+            tag => return Err(GuaranteeWireError::QuantumTag(tag)),
+        };
+        let flag = |at: usize| -> Result<bool, GuaranteeWireError> {
+            match bytes[at] {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(GuaranteeWireError::Flag { at, value: other }),
+            }
+        };
+        let fault_tolerance_bps = u16::from_be_bytes([bytes[15], bytes[16]]);
+        if fault_tolerance_bps > BPS_SCALE {
+            return Err(GuaranteeWireError::FaultTolerance(fault_tolerance_bps));
+        }
+        Ok(Self {
+            reversibility,
+            quantum_posture,
+            attestation: CommitmentAttestation {
+                state_root: flag(10)?,
+                tx_root: flag(11)?,
+                event_root: flag(12)?,
+                parent: flag(13)?,
+            },
+            slashable_backing: flag(14)?,
+            fault_tolerance_bps,
+        })
+    }
+
     /// Whether this source guarantee alone satisfies the protocol bar for
     /// cross-domain value transfer: authenticated events plus either slashable
     /// economic security, STARK validity, or deep cumulative `PoW` (`>= 6` blocks).
@@ -1415,30 +1558,7 @@ impl DomainFinalityEntry {
 fn absorb_guarantee_keccak(hasher: &mut sha3::Keccak256, guarantee: &FinalityGuarantee) {
     use sha3::Digest as _;
 
-    let (rev_tag, rev_param): (u8, u64) = match guarantee.reversibility {
-        FinalityReversibility::ProbabilisticWork { confirmations } => (0, confirmations),
-        FinalityReversibility::DataAvailabilitySampled { min_samples } => {
-            (1, u64::from(min_samples))
-        }
-        FinalityReversibility::DeterministicQuorum => (2, 0),
-        FinalityReversibility::CryptographicValidity => (3, 0),
-    };
-    let quantum_tag: u8 = match guarantee.quantum_posture {
-        QuantumClass::Classical => 0,
-        QuantumClass::Lattice => 1,
-        QuantumClass::Hash => 2,
-    };
-    hasher.update([rev_tag]);
-    hasher.update(rev_param.to_be_bytes());
-    hasher.update([quantum_tag]);
-    hasher.update([
-        u8::from(guarantee.attestation.state_root),
-        u8::from(guarantee.attestation.tx_root),
-        u8::from(guarantee.attestation.event_root),
-        u8::from(guarantee.attestation.parent),
-    ]);
-    hasher.update([u8::from(guarantee.slashable_backing)]);
-    hasher.update(guarantee.fault_tolerance_bps.to_be_bytes());
+    hasher.update(guarantee.wire_bytes());
 }
 
 fn absorb_verdict_keccak(hasher: &mut sha3::Keccak256, verdict: FinalityVerdict) {
@@ -3302,5 +3422,156 @@ mod external_backing_tests {
                 "{name}: an unpinned declaration must not claim a strong class"
             );
         }
+    }
+}
+
+/// The production encoder, decoder, `meet` and value gate reproduce every
+/// number in the published assurance-bundle vectors, and refuse every negative
+/// case. The vectors are the contract an outside implementation is written
+/// against, so a change here that moves a byte must move the standard too.
+#[cfg(test)]
+mod published_assurance_bundle_vectors {
+    use super::*;
+    use serde_json::Value;
+
+    const VECTORS: &str = include_str!("../../docs/standards/vectors/assurance-bundle-v1.json");
+
+    fn guarantee(v: &Value) -> FinalityGuarantee {
+        let rev = &v["reversibility"];
+        let param = rev["param"].as_u64().expect("param is a u64");
+        let reversibility = match rev["kind"].as_str().expect("kind is a string") {
+            "ProbabilisticWork" => FinalityReversibility::ProbabilisticWork {
+                confirmations: param,
+            },
+            "DataAvailabilitySampled" => FinalityReversibility::DataAvailabilitySampled {
+                min_samples: u16::try_from(param).expect("min_samples fits u16"),
+            },
+            "DeterministicQuorum" => FinalityReversibility::DeterministicQuorum,
+            "CryptographicValidity" => FinalityReversibility::CryptographicValidity,
+            other => panic!("unknown reversibility kind {other}"),
+        };
+        let quantum_posture = match v["quantum_posture"].as_str().expect("posture") {
+            "Classical" => QuantumClass::Classical,
+            "Lattice" => QuantumClass::Lattice,
+            "Hash" => QuantumClass::Hash,
+            other => panic!("unknown quantum posture {other}"),
+        };
+        let flag = |k: &str| v["attestation"][k].as_bool().expect("flag is a bool");
+        FinalityGuarantee {
+            reversibility,
+            quantum_posture,
+            attestation: CommitmentAttestation {
+                state_root: flag("state_root"),
+                tx_root: flag("tx_root"),
+                event_root: flag("event_root"),
+                parent: flag("parent"),
+            },
+            slashable_backing: v["slashable_backing"].as_bool().expect("bool"),
+            fault_tolerance_bps: u16::try_from(v["fault_tolerance_bps"].as_u64().expect("u64"))
+                .expect("bps fits u16"),
+        }
+    }
+
+    fn permutations(items: &[FinalityGuarantee]) -> Vec<Vec<FinalityGuarantee>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head);
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_positive_vector_is_reproduced_by_the_production_code() {
+        let doc: Value = serde_json::from_str(VECTORS).expect("the vector file parses");
+        assert_eq!(
+            doc["encoding"]["length"].as_u64(),
+            Some(GUARANTEE_WIRE_LEN as u64)
+        );
+        let positives = doc["positive"].as_array().expect("positive cases");
+        assert!(!positives.is_empty());
+        for case in positives {
+            let id = case["id"].as_str().expect("id");
+            let input = &case["input"];
+            let result = match case["kind"].as_str().expect("kind") {
+                "encode" => guarantee(input),
+                "meet" => {
+                    let (a, b) = (guarantee(&input["a"]), guarantee(&input["b"]));
+                    assert_eq!(a.meet(&b), b.meet(&a), "{id}: meet is not commutative");
+                    a.meet(&b)
+                }
+                "fold" => {
+                    let gs: Vec<FinalityGuarantee> = input["guarantees"]
+                        .as_array()
+                        .expect("guarantees")
+                        .iter()
+                        .map(guarantee)
+                        .collect();
+                    let perms = permutations(&gs);
+                    assert_eq!(
+                        Some(perms.len() as u64),
+                        case["expected"]["permutations"].as_u64(),
+                        "{id}"
+                    );
+                    let folds: Vec<FinalityGuarantee> = perms
+                        .iter()
+                        .map(|p| p[1..].iter().fold(p[0], |acc, g| acc.meet(g)))
+                        .collect();
+                    assert!(
+                        folds.windows(2).all(|w| w[0] == w[1]),
+                        "{id}: order-dependent"
+                    );
+                    folds[0]
+                }
+                other => panic!("{id}: unknown kind {other}"),
+            };
+            let wire = case["expected"]["wire"].as_str().expect("wire");
+            assert_eq!(hex::encode(result.wire_bytes()), wire, "{id}: encoding");
+            let decoded = FinalityGuarantee::from_wire_bytes(&hex::decode(wire).expect("hex"))
+                .unwrap_or_else(|e| panic!("{id}: published wire does not decode: {e}"));
+            assert_eq!(decoded, result, "{id}: round trip");
+            assert_eq!(
+                Some(result.admits_cross_domain_value()),
+                case["expected"]["admits_cross_domain_value"].as_bool(),
+                "{id}: value gate"
+            );
+        }
+    }
+
+    #[test]
+    fn every_negative_vector_is_refused_by_the_production_decoder() {
+        let doc: Value = serde_json::from_str(VECTORS).expect("the vector file parses");
+        let negatives = doc["negative"].as_array().expect("negative cases");
+        assert!(!negatives.is_empty());
+        for case in negatives {
+            let id = case["id"].as_str().expect("id");
+            assert!(
+                case["why_rejected"].as_str().is_some_and(|r| !r.is_empty()),
+                "{id}: a negative case states why it is rejected"
+            );
+            let bytes = hex::decode(case["wire"].as_str().expect("wire")).expect("hex");
+            assert!(
+                FinalityGuarantee::from_wire_bytes(&bytes).is_err(),
+                "{id}: a negative case decoded"
+            );
+        }
+    }
+
+    #[test]
+    fn the_row_digest_absorbs_exactly_the_published_encoding() {
+        use sha3::{Digest as _, Keccak256};
+        let g = FinalityGuarantee::settlement_hub();
+        let mut via_absorb = Keccak256::new();
+        absorb_guarantee_keccak(&mut via_absorb, &g);
+        let mut via_wire = Keccak256::new();
+        via_wire.update(g.wire_bytes());
+        assert_eq!(via_absorb.finalize(), via_wire.finalize());
     }
 }

@@ -1,0 +1,703 @@
+{
+  "standard": 1,
+  "name": "assurance-bundle",
+  "version": 1,
+  "encoding": {
+    "length": 17,
+    "integers": "big-endian",
+    "order": [
+      "reversibility_tag u8",
+      "reversibility_param u64",
+      "quantum_tag u8",
+      "state_root u8",
+      "tx_root u8",
+      "event_root u8",
+      "parent u8",
+      "slashable_backing u8",
+      "fault_tolerance_bps u16"
+    ],
+    "reversibility_tags": {
+      "ProbabilisticWork": 0,
+      "DataAvailabilitySampled": 1,
+      "DeterministicQuorum": 2,
+      "CryptographicValidity": 3
+    },
+    "quantum_tags": {
+      "Classical": 0,
+      "Lattice": 1,
+      "Hash": 2
+    }
+  },
+  "constants": {
+    "BPS_SCALE": 10000,
+    "BFT_FAULT_TOLERANCE_BPS": 3333,
+    "POW_FAULT_TOLERANCE_BPS": 4999,
+    "VALIDITY_PROOF_FAULT_TOLERANCE_BPS": 9999,
+    "MIN_VALUE_SAFE_POW_CONFIRMATIONS": 6
+  },
+  "positive": [
+    {
+      "id": "encode/bft-slashable",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "DeterministicQuorum",
+          "param": 0
+        },
+        "quantum_posture": "Lattice",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": true,
+        "fault_tolerance_bps": 3333
+      },
+      "expected": {
+        "wire": "0200000000000000000101010101010d05",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/bft-unslashed",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "DeterministicQuorum",
+          "param": 0
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 3333
+      },
+      "expected": {
+        "wire": "0200000000000000000001010101000d05",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "encode/pow-six-confirmations",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "ProbabilisticWork",
+          "param": 6
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 4999
+      },
+      "expected": {
+        "wire": "0000000000000000060001010101001387",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/pow-five-confirmations",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "ProbabilisticWork",
+          "param": 5
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 4999
+      },
+      "expected": {
+        "wire": "0000000000000000050001010101001387",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "encode/pow-max-confirmations",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "ProbabilisticWork",
+          "param": 18446744073709551615
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 4999
+      },
+      "expected": {
+        "wire": "00ffffffffffffffff0001010101001387",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/validity-proof",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "CryptographicValidity",
+          "param": 0
+        },
+        "quantum_posture": "Hash",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 9999
+      },
+      "expected": {
+        "wire": "030000000000000000020101010100270f",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/validity-proof-full-scale",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "CryptographicValidity",
+          "param": 0
+        },
+        "quantum_posture": "Hash",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 10000
+      },
+      "expected": {
+        "wire": "0300000000000000000201010101002710",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/da-sampled",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "DataAvailabilitySampled",
+          "param": 64
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 3333
+      },
+      "expected": {
+        "wire": "0100000000000000400001010101000d05",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "encode/da-sampled-narrow",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "DataAvailabilitySampled",
+          "param": 16
+        },
+        "quantum_posture": "Lattice",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": false
+        },
+        "slashable_backing": true,
+        "fault_tolerance_bps": 2500
+      },
+      "expected": {
+        "wire": "01000000000000001001010101000109c4",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "encode/slashed-but-events-unbound",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "ProbabilisticWork",
+          "param": 100
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": false,
+          "parent": true
+        },
+        "slashable_backing": true,
+        "fault_tolerance_bps": 4999
+      },
+      "expected": {
+        "wire": "0000000000000000640001010001011387",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "encode/slashed-but-zero-tolerance",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "DeterministicQuorum",
+          "param": 0
+        },
+        "quantum_posture": "Classical",
+        "attestation": {
+          "state_root": true,
+          "tx_root": true,
+          "event_root": true,
+          "parent": true
+        },
+        "slashable_backing": true,
+        "fault_tolerance_bps": 0
+      },
+      "expected": {
+        "wire": "0200000000000000000001010101010000",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "encode/pow-three-state-only",
+      "kind": "encode",
+      "input": {
+        "reversibility": {
+          "kind": "ProbabilisticWork",
+          "param": 3
+        },
+        "quantum_posture": "Hash",
+        "attestation": {
+          "state_root": true,
+          "tx_root": false,
+          "event_root": false,
+          "parent": false
+        },
+        "slashable_backing": false,
+        "fault_tolerance_bps": 4999
+      },
+      "expected": {
+        "wire": "0000000000000000030201000000001387",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "meet/pow-six-confirmations+pow-three-state-only",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "ProbabilisticWork",
+            "param": 6
+          },
+          "quantum_posture": "Classical",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 4999
+        },
+        "b": {
+          "reversibility": {
+            "kind": "ProbabilisticWork",
+            "param": 3
+          },
+          "quantum_posture": "Hash",
+          "attestation": {
+            "state_root": true,
+            "tx_root": false,
+            "event_root": false,
+            "parent": false
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 4999
+        }
+      },
+      "expected": {
+        "wire": "0000000000000000030001000000001387",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "meet/pow-six-confirmations+bft-slashable",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "ProbabilisticWork",
+            "param": 6
+          },
+          "quantum_posture": "Classical",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 4999
+        },
+        "b": {
+          "reversibility": {
+            "kind": "DeterministicQuorum",
+            "param": 0
+          },
+          "quantum_posture": "Lattice",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": true,
+          "fault_tolerance_bps": 3333
+        }
+      },
+      "expected": {
+        "wire": "0000000000000000060001010101000d05",
+        "admits_cross_domain_value": true
+      }
+    },
+    {
+      "id": "meet/da-sampled+da-sampled-narrow",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "DataAvailabilitySampled",
+            "param": 64
+          },
+          "quantum_posture": "Classical",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 3333
+        },
+        "b": {
+          "reversibility": {
+            "kind": "DataAvailabilitySampled",
+            "param": 16
+          },
+          "quantum_posture": "Lattice",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": false
+          },
+          "slashable_backing": true,
+          "fault_tolerance_bps": 2500
+        }
+      },
+      "expected": {
+        "wire": "01000000000000001000010101000009c4",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "meet/bft-slashable+validity-proof",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "DeterministicQuorum",
+            "param": 0
+          },
+          "quantum_posture": "Lattice",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": true,
+          "fault_tolerance_bps": 3333
+        },
+        "b": {
+          "reversibility": {
+            "kind": "CryptographicValidity",
+            "param": 0
+          },
+          "quantum_posture": "Hash",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 9999
+        }
+      },
+      "expected": {
+        "wire": "0200000000000000000101010101000d05",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "meet/validity-proof+da-sampled-narrow",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "CryptographicValidity",
+            "param": 0
+          },
+          "quantum_posture": "Hash",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 9999
+        },
+        "b": {
+          "reversibility": {
+            "kind": "DataAvailabilitySampled",
+            "param": 16
+          },
+          "quantum_posture": "Lattice",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": false
+          },
+          "slashable_backing": true,
+          "fault_tolerance_bps": 2500
+        }
+      },
+      "expected": {
+        "wire": "01000000000000001001010101000009c4",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "meet/bft-unslashed+slashed-but-zero-tolerance",
+      "kind": "meet",
+      "input": {
+        "a": {
+          "reversibility": {
+            "kind": "DeterministicQuorum",
+            "param": 0
+          },
+          "quantum_posture": "Classical",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": false,
+          "fault_tolerance_bps": 3333
+        },
+        "b": {
+          "reversibility": {
+            "kind": "DeterministicQuorum",
+            "param": 0
+          },
+          "quantum_posture": "Classical",
+          "attestation": {
+            "state_root": true,
+            "tx_root": true,
+            "event_root": true,
+            "parent": true
+          },
+          "slashable_backing": true,
+          "fault_tolerance_bps": 0
+        }
+      },
+      "expected": {
+        "wire": "0200000000000000000001010101000000",
+        "admits_cross_domain_value": false
+      }
+    },
+    {
+      "id": "fold/route-of-four",
+      "kind": "fold",
+      "input": {
+        "guarantees": [
+          {
+            "reversibility": {
+              "kind": "CryptographicValidity",
+              "param": 0
+            },
+            "quantum_posture": "Hash",
+            "attestation": {
+              "state_root": true,
+              "tx_root": true,
+              "event_root": true,
+              "parent": true
+            },
+            "slashable_backing": false,
+            "fault_tolerance_bps": 9999
+          },
+          {
+            "reversibility": {
+              "kind": "DeterministicQuorum",
+              "param": 0
+            },
+            "quantum_posture": "Lattice",
+            "attestation": {
+              "state_root": true,
+              "tx_root": true,
+              "event_root": true,
+              "parent": true
+            },
+            "slashable_backing": true,
+            "fault_tolerance_bps": 3333
+          },
+          {
+            "reversibility": {
+              "kind": "ProbabilisticWork",
+              "param": 6
+            },
+            "quantum_posture": "Classical",
+            "attestation": {
+              "state_root": true,
+              "tx_root": true,
+              "event_root": true,
+              "parent": true
+            },
+            "slashable_backing": false,
+            "fault_tolerance_bps": 4999
+          },
+          {
+            "reversibility": {
+              "kind": "DataAvailabilitySampled",
+              "param": 64
+            },
+            "quantum_posture": "Classical",
+            "attestation": {
+              "state_root": true,
+              "tx_root": true,
+              "event_root": true,
+              "parent": true
+            },
+            "slashable_backing": false,
+            "fault_tolerance_bps": 3333
+          }
+        ]
+      },
+      "expected": {
+        "wire": "0000000000000000060001010101000d05",
+        "admits_cross_domain_value": true,
+        "permutations": 24
+      }
+    }
+  ],
+  "negative": [
+    {
+      "id": "decode/short",
+      "kind": "decode",
+      "wire": "0200000000000000000101010101010d",
+      "why_rejected": "16 bytes: the encoding is exactly 17"
+    },
+    {
+      "id": "decode/long",
+      "kind": "decode",
+      "wire": "0200000000000000000101010101010d0500",
+      "why_rejected": "18 bytes: a trailing byte is not ignored"
+    },
+    {
+      "id": "decode/reversibility-tag-4",
+      "kind": "decode",
+      "wire": "0400000000000000000101010101010d05",
+      "why_rejected": "reversibility tags are 0 to 3"
+    },
+    {
+      "id": "decode/quorum-with-parameter",
+      "kind": "decode",
+      "wire": "0200000000000000010101010101010d05",
+      "why_rejected": "DeterministicQuorum carries a zero parameter"
+    },
+    {
+      "id": "decode/validity-with-parameter",
+      "kind": "decode",
+      "wire": "0300000000000000060101010101010d05",
+      "why_rejected": "CryptographicValidity carries a zero parameter"
+    },
+    {
+      "id": "decode/sample-count-wider-than-u16",
+      "kind": "decode",
+      "wire": "0100000000000100000101010101010d05",
+      "why_rejected": "min_samples is a u16"
+    },
+    {
+      "id": "decode/quantum-tag-3",
+      "kind": "decode",
+      "wire": "0200000000000000000301010101010d05",
+      "why_rejected": "quantum tags are 0 to 2"
+    },
+    {
+      "id": "decode/state-root-flag-2",
+      "kind": "decode",
+      "wire": "0200000000000000000102010101010d05",
+      "why_rejected": "a flag byte is 0 or 1, not a bitfield"
+    },
+    {
+      "id": "decode/parent-flag-255",
+      "kind": "decode",
+      "wire": "02000000000000000001010101ff010d05",
+      "why_rejected": "a flag byte is 0 or 1"
+    },
+    {
+      "id": "decode/slashable-flag-2",
+      "kind": "decode",
+      "wire": "0200000000000000000101010101020d05",
+      "why_rejected": "a flag byte is 0 or 1"
+    },
+    {
+      "id": "decode/tolerance-above-scale",
+      "kind": "decode",
+      "wire": "0200000000000000000101010101012711",
+      "why_rejected": "fault tolerance is at most 10000 bps"
+    },
+    {
+      "id": "decode/tolerance-all-ones",
+      "kind": "decode",
+      "wire": "020000000000000000010101010101ffff",
+      "why_rejected": "fault tolerance is at most 10000 bps; a wrapped value is not clamped on decode"
+    }
+  ]
+}

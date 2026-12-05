@@ -32,8 +32,7 @@ const SELF_PATH: &str = "xtask/gates/src/gates/history_comments_are_ratcheted.rs
 
 /// Extensions whose comments start with `//`.
 const SLASH_EXTS: &[&str] = &[
-    "rs", "kt", "kts", "swift", "proto", "sol", "move", "ts", "js", "c", "h", "java", "go",
-    "cairo",
+    "rs", "kt", "kts", "swift", "proto", "sol", "move", "ts", "js", "c", "h", "java", "go", "cairo",
 ];
 
 /// Extensions whose comments start with `#`.
@@ -104,9 +103,9 @@ fn count_text(text: &str, ext: &str, phrases: &Regex, purpose: &Regex) -> usize 
     text.lines()
         .filter_map(|line| comment_part(line, ext))
         .filter(|comment| {
-            phrases.find_iter(comment).any(|m| {
-                !m.as_str().eq_ignore_ascii_case("used to") || !purpose.is_match(comment)
-            })
+            phrases
+                .find_iter(comment)
+                .any(|m| !m.as_str().eq_ignore_ascii_case("used to") || !purpose.is_match(comment))
         })
         .count()
 }
@@ -196,7 +195,8 @@ pub fn run_args(root: &Path, args: &[&str]) -> Result<String, String> {
 fn write(dir: &Path, rel: &str, body: &str) -> Result<(), String> {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     fs::write(&path, body).map_err(|e| format!("cannot write {rel}: {e}"))
 }
@@ -224,16 +224,24 @@ fn canaries(dir: &Path) -> Result<String, String> {
     evaluate(dir, 2).map_err(|e| format!("canary: the recorded tree was refused: {e}"))?;
     cases += 1;
 
-    write(dir, "src/a.rs", &format!("{history}// It was moved here from b.rs.\n"))?;
+    write(
+        dir,
+        "src/a.rs",
+        &format!("{history}// It was moved here from b.rs.\n"),
+    )?;
     if evaluate(dir, 2).is_ok() {
-        return Err(String::from("canary: a file that gained a history comment passed"));
+        return Err(String::from(
+            "canary: a file that gained a history comment passed",
+        ));
     }
     cases += 1;
 
     write(dir, "src/a.rs", history)?;
     write(dir, "src/b.rs", "// This check is no longer needed.\n")?;
     if evaluate(dir, 2).is_ok() {
-        return Err(String::from("canary: an unlisted file with a history comment passed"));
+        return Err(String::from(
+            "canary: an unlisted file with a history comment passed",
+        ));
     }
     cases += 1;
 
