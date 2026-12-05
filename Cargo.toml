@@ -22,7 +22,6 @@ p2p-mdns = ["libp2p/mdns"]
 # Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
 # production `BudlumBpqsReserved` slot stays fail-closed until the four
 # promotion-bar items land; nothing in the default build links this crate.
-bpqs-research = ["dep:budlum-bpqs"]
 # Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
 # plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
 # and it only builds when somebody turns this on by hand. Cargo warns about a
@@ -196,7 +195,7 @@ bud-codec = { path = "crates/bud-codec" }
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
 # In-tree, feature-gated (2026-09-19 user decision: no separate repository).
-budlum-bpqs = { path = "crates/bpqs", optional = true }
+budlum-bpqs = { path = "crates/bpqs" }
 
 [build-dependencies]
 prost-build = "0.14.3"

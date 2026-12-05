@@ -1,0 +1,563 @@
+//! Finality algebra v2: `CoFinality`, `FinalityGrade` and the actions that
+//! wait for finality.
+//!
+//! [`super::FinalityGuarantee::meet`] stays as it was: a route (a fact from
+//! domain A to the hub, from the hub to domain B) is as strong as its weakest
+//! stop. A second leg **never** raises bit security or a fault-tolerance
+//! percentage. What v2 adds is a separate record of the independent
+//! confirmations a checkpoint has:
+//!
+//! * [`CoFinality`] keeps every leg `(domain, derived family, guarantee)`
+//!   apart. No "take the stronger one" join is computed. It also writes the
+//!   absolute break condition: what it takes to revert the finality (for LDF:
+//!   at least one third of both lanes double-signing, slashable; for an echo
+//!   leg: that domain's own break condition).
+//! * [`FinalityGrade`] is a label for how many independent confirmations
+//!   there are:
+//!
+//! | Grade | Condition |
+//! |---|---|
+//! | `Dual` | LDF: both local lanes (the base grade of every final checkpoint) |
+//! | `DualFamily` | LDF + at least one echo from a family other than `StakeQuorum` |
+//! | `Triple` | LDF + at least two separate echo domains (three consensuses), at least two families |
+//! | `TripleFamily` | at least three families |
+//!
+//! Laws (property tests in this file): `meet` is monotone and commutative;
+//! the grade claims no bit security; one domain is never counted twice; a
+//! `Validity` leg shows in the leg list but does not count as a family; the
+//! grade of a route is the least grade of its stops; a `Frozen` domain drops
+//! out of every record and the grade is recomputed.
+//!
+//! # Actions that wait for finality
+//!
+//! Ordinary transactions apply in the block and become irreversible when the
+//! checkpoint holding them is LDF-final. The actions in [`GatedAction`] take
+//! no effect before finality; [`GatedAction::admits`] checks their minimum.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::FinalityGuarantee;
+use crate::domain::types::ConsensusKind;
+
+/// The hub's own domain id in a [`CoFinality`] record (the LDF leg).
+pub const HUB_DOMAIN: u32 = 0;
+
+/// The family of assumptions a consensus rests on, derived from its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FinalityFamily {
+    /// A bonded stake quorum (PoS, BFT, both LDF lanes).
+    StakeQuorum,
+    /// Proof of work or space: probabilistic, counted after confirmations.
+    Work,
+    /// A permissioned authority set (PoA, DAG/PoH authority sets).
+    Authority,
+    /// A validity proof. Listed as a leg, never counted as a family.
+    Validity,
+}
+
+impl FinalityFamily {
+    /// The family a consensus kind derives to.
+    #[must_use]
+    pub fn derive(kind: &ConsensusKind) -> Self {
+        match kind {
+            ConsensusKind::PoW | ConsensusKind::Pospace => Self::Work,
+            ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::AiInference => {
+                Self::StakeQuorum
+            }
+            ConsensusKind::Zk => Self::Validity,
+            ConsensusKind::PoA
+            | ConsensusKind::Dag
+            | ConsensusKind::Poh
+            | ConsensusKind::Custom(_) => Self::Authority,
+        }
+    }
+}
+
+/// How many independent confirmations a final checkpoint has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FinalityGrade {
+    /// LDF: both local lanes.
+    Dual,
+    /// LDF + an echo from a family other than `StakeQuorum`.
+    DualFamily,
+    /// LDF + two separate echo domains, two families.
+    Triple,
+    /// Three families.
+    TripleFamily,
+}
+
+/// One leg of a [`CoFinality`] record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoFinalityLeg {
+    /// The domain ([`HUB_DOMAIN`] for the LDF leg).
+    pub domain: u32,
+    /// Its derived family.
+    pub family: FinalityFamily,
+    /// Its own guarantee, kept apart.
+    pub guarantee: FinalityGuarantee,
+}
+
+/// What it takes to revert a leg.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BreakCondition {
+    /// LDF: at least this share of **both** lanes double-signs (slashable),
+    /// and both hash families (SHAKE-256 and SHA-256) are forged or broken.
+    LdfDoubleSign {
+        /// Lane A share, in basis points.
+        lane_a_bps: u16,
+        /// Lane B share, in basis points.
+        lane_b_bps: u16,
+    },
+    /// An echo domain's own break condition.
+    Domain {
+        /// The domain.
+        domain: u32,
+        /// Its condition, in words.
+        condition: String,
+    },
+}
+
+/// The co-finality record of one checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoFinality {
+    /// The legs, the LDF leg first.
+    pub legs: Vec<CoFinalityLeg>,
+    /// The grade the legs give.
+    pub grade: FinalityGrade,
+    /// What reverting the finality takes, per leg.
+    pub break_conditions: Vec<BreakCondition>,
+}
+
+/// The break condition text of a family.
+#[must_use]
+pub fn family_break_condition(family: FinalityFamily) -> &'static str {
+    match family {
+        FinalityFamily::StakeQuorum => "at least one third of the domain's stake double-signs",
+        FinalityFamily::Work => "a majority of the domain's work rewrites the confirmations",
+        FinalityFamily::Authority => "a quorum of the domain's authorities signs twice",
+        FinalityFamily::Validity => "the proof system's soundness breaks",
+    }
+}
+
+/// The grade a set of legs gives.
+#[must_use]
+pub fn grade_of(legs: &[CoFinalityLeg]) -> FinalityGrade {
+    let echoes: BTreeSet<u32> = legs
+        .iter()
+        .filter(|l| l.domain != HUB_DOMAIN && l.family != FinalityFamily::Validity)
+        .map(|l| l.domain)
+        .collect();
+    let mut families: BTreeSet<FinalityFamily> = legs
+        .iter()
+        .filter(|l| l.family != FinalityFamily::Validity)
+        .map(|l| l.family)
+        .collect();
+    // The LDF leg is always a stake quorum.
+    families.insert(FinalityFamily::StakeQuorum);
+    if families.len() >= 3 {
+        FinalityGrade::TripleFamily
+    } else if echoes.len() >= 2 && families.len() >= 2 {
+        FinalityGrade::Triple
+    } else if families.len() >= 2 {
+        FinalityGrade::DualFamily
+    } else {
+        FinalityGrade::Dual
+    }
+}
+
+impl CoFinality {
+    /// The record of a checkpoint that is LDF-final and has no echo yet.
+    #[must_use]
+    pub fn ldf(hub: FinalityGuarantee) -> Self {
+        Self {
+            legs: vec![CoFinalityLeg {
+                domain: HUB_DOMAIN,
+                family: FinalityFamily::StakeQuorum,
+                guarantee: hub,
+            }],
+            grade: FinalityGrade::Dual,
+            break_conditions: vec![BreakCondition::LdfDoubleSign {
+                lane_a_bps: 3_334,
+                lane_b_bps: 3_334,
+            }],
+        }
+    }
+
+    /// Add an echo leg. A domain already in the record is not counted again
+    /// (the call is a no-op), and the hub domain cannot echo itself.
+    pub fn add_echo(&mut self, leg: CoFinalityLeg) {
+        if leg.domain == HUB_DOMAIN || self.legs.iter().any(|l| l.domain == leg.domain) {
+            return;
+        }
+        self.break_conditions.push(BreakCondition::Domain {
+            domain: leg.domain,
+            condition: family_break_condition(leg.family).to_owned(),
+        });
+        self.legs.push(leg);
+        self.grade = grade_of(&self.legs);
+    }
+
+    /// Drop a frozen domain from the record and recompute the grade.
+    pub fn freeze(&mut self, domain: u32) {
+        if domain == HUB_DOMAIN {
+            return;
+        }
+        self.legs.retain(|l| l.domain != domain);
+        self.break_conditions.retain(|b| match b {
+            BreakCondition::Domain { domain: d, .. } => *d != domain,
+            BreakCondition::LdfDoubleSign { .. } => true,
+        });
+        self.grade = grade_of(&self.legs);
+    }
+
+    /// The LDF leg's guarantee. The grade never changes it.
+    #[must_use]
+    pub fn hub_guarantee(&self) -> FinalityGuarantee {
+        self.legs[0].guarantee
+    }
+}
+
+/// The grade of a route: the least grade of its stops.
+#[must_use]
+pub fn route_grade(stops: &[CoFinality]) -> Option<FinalityGrade> {
+    stops.iter().map(|s| s.grade).min()
+}
+
+/// An action that takes no effect before finality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatedAction {
+    /// Minting on the bridge against a lock on the other side: source fact
+    /// established, containing checkpoint LDF-final, ceilings in place.
+    BridgeMint,
+    /// Releasing value outward; a high amount needs `DualFamily`.
+    BridgeRelease {
+        /// Whether the amount is above the high-value bar.
+        high_value: bool,
+    },
+    /// Object-layer arrivals and departures.
+    ObjectLayerTransit,
+    /// Domain registration, freeze or adapter change: a two-lane 2/3 vote.
+    DomainRegistry,
+    /// A lane set change (seat table version).
+    LaneSetChange,
+    /// An irreversible penalty (burn), after the slash delay.
+    IrreversibleSlash,
+    /// A governance parameter change: a two-lane 2/3 vote.
+    GovernanceParam,
+    /// Releasing a B.U.D. object's shares after deletion.
+    BudShareRelease,
+    /// A B.U.D. successor assignment or `ReplaceObject`: attesters from
+    /// both lanes.
+    BudSuccessorOrReplace,
+    /// Consuming a one-time grant, or a key release board share release.
+    OneTimeGrantConsume,
+    /// A governance content takedown: a two-lane 2/3 vote.
+    GovernanceTakedown,
+    /// Taking a deep lock: LDF-final checkpoints only.
+    DeepLock,
+    /// Writing a consumable fact.
+    ConsumableFact,
+}
+
+/// What a gated action needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateRequirement {
+    /// The containing checkpoint must be LDF-final.
+    pub ldf: bool,
+    /// A two-lane two-thirds vote.
+    pub dual_lane_vote: bool,
+    /// Attesters from both lanes.
+    pub both_lane_attesters: bool,
+    /// The least grade, if any.
+    pub min_grade: Option<FinalityGrade>,
+    /// Epochs to wait after finality.
+    pub delay_epochs: u64,
+}
+
+/// Epochs an irreversible slash waits after finality.
+pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 = 2;
+
+/// What is known about the checkpoint holding a gated action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateContext {
+    /// Whether the checkpoint is LDF-final.
+    pub ldf_final: bool,
+    /// Its grade.
+    pub grade: FinalityGrade,
+    /// Whether at least one echo domain is live.
+    pub echo_live: bool,
+    /// Whether a two-lane 2/3 vote passed.
+    pub dual_lane_vote: bool,
+    /// Whether attesters from both lanes signed.
+    pub both_lane_attesters: bool,
+    /// Epochs since finality.
+    pub epochs_since_final: u64,
+}
+
+/// Why a gated action was held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// Not LDF-final yet.
+    NotFinal,
+    /// The two-lane vote is missing.
+    NoDualLaneVote,
+    /// Attesters from both lanes are missing.
+    NoBothLaneAttesters,
+    /// The grade is below the minimum.
+    GradeTooLow {
+        /// What is needed.
+        need: FinalityGrade,
+        /// What there is.
+        have: FinalityGrade,
+    },
+    /// The delay has not passed.
+    Delayed {
+        /// Epochs left.
+        left: u64,
+    },
+}
+
+impl GatedAction {
+    /// What the action needs.
+    #[must_use]
+    pub const fn requirement(self) -> GateRequirement {
+        let base = GateRequirement {
+            ldf: true,
+            dual_lane_vote: false,
+            both_lane_attesters: false,
+            min_grade: None,
+            delay_epochs: 0,
+        };
+        match self {
+            Self::BridgeRelease { high_value: true } => GateRequirement {
+                min_grade: Some(FinalityGrade::DualFamily),
+                ..base
+            },
+            Self::DomainRegistry | Self::GovernanceParam | Self::GovernanceTakedown => {
+                GateRequirement {
+                    dual_lane_vote: true,
+                    ..base
+                }
+            }
+            Self::BudSuccessorOrReplace => GateRequirement {
+                both_lane_attesters: true,
+                ..base
+            },
+            Self::IrreversibleSlash => GateRequirement {
+                delay_epochs: SLASH_EXECUTION_DELAY_EPOCHS,
+                ..base
+            },
+            _ => base,
+        }
+    }
+
+    /// Whether the action may take effect now.
+    ///
+    /// When no echo domain is live, an action that asks for `DualFamily`
+    /// goes ahead on LDF alone ("otherwise LDF").
+    ///
+    /// # Errors
+    ///
+    /// [`GateRefusal`] naming the first unmet requirement.
+    pub const fn admits(self, ctx: &GateContext) -> Result<(), GateRefusal> {
+        let req = self.requirement();
+        if req.ldf && !ctx.ldf_final {
+            return Err(GateRefusal::NotFinal);
+        }
+        if req.dual_lane_vote && !ctx.dual_lane_vote {
+            return Err(GateRefusal::NoDualLaneVote);
+        }
+        if req.both_lane_attesters && !ctx.both_lane_attesters {
+            return Err(GateRefusal::NoBothLaneAttesters);
+        }
+        if let Some(need) = req.min_grade {
+            if ctx.echo_live && (ctx.grade as u8) < (need as u8) {
+                return Err(GateRefusal::GradeTooLow {
+                    need,
+                    have: ctx.grade,
+                });
+            }
+        }
+        if ctx.epochs_since_final < req.delay_epochs {
+            return Err(GateRefusal::Delayed {
+                left: req.delay_epochs - ctx.epochs_since_final,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::facts::QuantumClass;
+    use crate::settlement::domains::CommitmentAttestation;
+    use crate::settlement::universal_finality::FinalityReversibility;
+
+    fn g(bps: u16) -> FinalityGuarantee {
+        FinalityGuarantee {
+            reversibility: FinalityReversibility::DeterministicQuorum,
+            quantum_posture: QuantumClass::Hash,
+            attestation: CommitmentAttestation {
+                state_root: true,
+                tx_root: true,
+                event_root: true,
+                parent: true,
+            },
+            slashable_backing: true,
+            fault_tolerance_bps: bps,
+        }
+    }
+
+    fn leg(domain: u32, family: FinalityFamily) -> CoFinalityLeg {
+        CoFinalityLeg {
+            domain,
+            family,
+            guarantee: g(3_333),
+        }
+    }
+
+    #[test]
+    fn the_grade_table_holds() {
+        let mut c = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+        assert_eq!(c.grade, FinalityGrade::Dual);
+        // A second stake-quorum domain (BFT) adds no family.
+        c.add_echo(leg(3, FinalityFamily::StakeQuorum));
+        assert_eq!(c.grade, FinalityGrade::Dual);
+        // An authority echo (PoA) gives DualFamily...
+        c.add_echo(leg(4, FinalityFamily::Authority));
+        // ...and with two echo domains and two families, Triple.
+        assert_eq!(c.grade, FinalityGrade::Triple);
+        c.add_echo(leg(1, FinalityFamily::Work));
+        assert_eq!(c.grade, FinalityGrade::TripleFamily);
+        let mut d = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+        d.add_echo(leg(4, FinalityFamily::Authority));
+        assert_eq!(d.grade, FinalityGrade::DualFamily);
+    }
+
+    #[test]
+    fn a_domain_is_counted_once_and_validity_is_listed_not_counted() {
+        let mut c = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+        c.add_echo(leg(4, FinalityFamily::Authority));
+        c.add_echo(leg(4, FinalityFamily::Work));
+        assert_eq!(c.legs.len(), 2);
+        assert_eq!(c.grade, FinalityGrade::DualFamily);
+        c.add_echo(leg(9, FinalityFamily::Validity));
+        assert_eq!(c.legs.len(), 3);
+        assert_eq!(c.grade, FinalityGrade::DualFamily);
+        c.add_echo(leg(HUB_DOMAIN, FinalityFamily::Work));
+        assert_eq!(c.legs.len(), 3);
+    }
+
+    #[test]
+    fn a_frozen_domain_drops_out_and_the_grade_is_recomputed() {
+        let mut c = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+        c.add_echo(leg(4, FinalityFamily::Authority));
+        c.add_echo(leg(1, FinalityFamily::Work));
+        assert_eq!(c.grade, FinalityGrade::TripleFamily);
+        c.freeze(1);
+        assert_eq!(c.grade, FinalityGrade::DualFamily);
+        assert_eq!(c.break_conditions.len(), 2);
+        c.freeze(HUB_DOMAIN);
+        assert_eq!(c.legs.len(), 2);
+    }
+
+    #[test]
+    fn the_grade_claims_no_bit_security() {
+        let mut c = CoFinality::ldf(g(3_333));
+        let before = c.hub_guarantee();
+        c.add_echo(leg(4, FinalityFamily::Authority));
+        c.add_echo(leg(1, FinalityFamily::Work));
+        assert_eq!(c.hub_guarantee(), before);
+        assert_eq!(c.hub_guarantee().fault_tolerance_bps, 3_333);
+    }
+
+    #[test]
+    fn meet_is_commutative_and_monotone() {
+        for a in [0u16, 1_000, 3_333, 9_999] {
+            for b in [0u16, 1_000, 3_333, 9_999] {
+                let (ga, gb) = (g(a), g(b));
+                assert_eq!(ga.meet(&gb), gb.meet(&ga));
+                assert!(ga.meet(&gb).fault_tolerance_bps <= a.min(b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_is_as_graded_as_its_weakest_stop() {
+        let mut strong = CoFinality::ldf(g(3_333));
+        strong.add_echo(leg(4, FinalityFamily::Authority));
+        let weak = CoFinality::ldf(g(3_333));
+        assert_eq!(route_grade(&[strong, weak]), Some(FinalityGrade::Dual));
+        assert_eq!(route_grade(&[]), None);
+    }
+
+    #[test]
+    fn the_family_is_derived_from_the_kind() {
+        assert_eq!(
+            FinalityFamily::derive(&ConsensusKind::PoW),
+            FinalityFamily::Work
+        );
+        assert_eq!(
+            FinalityFamily::derive(&ConsensusKind::Bft),
+            FinalityFamily::StakeQuorum
+        );
+        assert_eq!(
+            FinalityFamily::derive(&ConsensusKind::PoA),
+            FinalityFamily::Authority
+        );
+        assert_eq!(
+            FinalityFamily::derive(&ConsensusKind::Zk),
+            FinalityFamily::Validity
+        );
+    }
+
+    #[test]
+    fn gated_actions_wait_for_their_minimum() {
+        let ctx = GateContext {
+            ldf_final: false,
+            grade: FinalityGrade::Dual,
+            echo_live: true,
+            dual_lane_vote: false,
+            both_lane_attesters: false,
+            epochs_since_final: 0,
+        };
+        assert_eq!(
+            GatedAction::BridgeMint.admits(&ctx),
+            Err(GateRefusal::NotFinal)
+        );
+        let fin = GateContext {
+            ldf_final: true,
+            ..ctx
+        };
+        assert_eq!(GatedAction::BridgeMint.admits(&fin), Ok(()));
+        assert!(matches!(
+            GatedAction::BridgeRelease { high_value: true }.admits(&fin),
+            Err(GateRefusal::GradeTooLow { .. })
+        ));
+        let no_echo = GateContext {
+            echo_live: false,
+            ..fin
+        };
+        assert_eq!(
+            GatedAction::BridgeRelease { high_value: true }.admits(&no_echo),
+            Ok(())
+        );
+        assert_eq!(
+            GatedAction::GovernanceParam.admits(&fin),
+            Err(GateRefusal::NoDualLaneVote)
+        );
+        assert_eq!(
+            GatedAction::IrreversibleSlash.admits(&fin),
+            Err(GateRefusal::Delayed {
+                left: SLASH_EXECUTION_DELAY_EPOCHS
+            })
+        );
+        assert_eq!(
+            GatedAction::BudSuccessorOrReplace.admits(&fin),
+            Err(GateRefusal::NoBothLaneAttesters)
+        );
+    }
+}

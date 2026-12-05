@@ -81,6 +81,62 @@ pub struct BpqsSignature<P: BpqsParams> {
     _private: core::marker::PhantomData<P>,
 }
 
+impl<P: BpqsParams> BpqsSignature<P> {
+    /// Encoded length: `u32 epoch || randomizer(16) || LEN * N || T_LOG2 * N`.
+    #[must_use]
+    pub const fn encoded_len() -> usize {
+        4 + 16 + P::LEN * P::N + P::T_LOG2 * P::N
+    }
+
+    /// The compact encoding: only the used prefix of every used lane.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::encoded_len());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.randomizer);
+        for lane in self.chains.iter().take(P::LEN) {
+            out.extend_from_slice(&lane[..P::N]);
+        }
+        for lane in self.path.iter().take(P::T_LOG2) {
+            out.extend_from_slice(&lane[..P::N]);
+        }
+        out
+    }
+
+    /// Decode [`BpqsSignature::to_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// [`BpqsError::Malformed`] for a wrong length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BpqsError> {
+        if bytes.len() != Self::encoded_len() {
+            return Err(BpqsError::Malformed("signature length"));
+        }
+        let mut epoch = [0u8; 4];
+        epoch.copy_from_slice(&bytes[0..4]);
+        let mut randomizer = [0u8; 16];
+        randomizer.copy_from_slice(&bytes[4..20]);
+        let mut chains = [[0u8; 32]; 256];
+        let mut path = [[0u8; 32]; 16];
+        let mut at = 20;
+        for lane in chains.iter_mut().take(P::LEN) {
+            lane[..P::N].copy_from_slice(&bytes[at..at + P::N]);
+            at += P::N;
+        }
+        for lane in path.iter_mut().take(P::T_LOG2) {
+            lane[..P::N].copy_from_slice(&bytes[at..at + P::N]);
+            at += P::N;
+        }
+        Ok(Self {
+            epoch: u32::from_le_bytes(epoch),
+            randomizer,
+            chains,
+            path,
+            _private: core::marker::PhantomData,
+        })
+    }
+}
+
 /// The member's working key: root seed plus the materialized epoch tree.
 /// Held by cold devices between ceremonies.
 pub struct BpqsSigner<P: BpqsParams, H: BpqsHash> {

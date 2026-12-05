@@ -1,0 +1,450 @@
+//! The LDF certificate (T1): one checkpoint certified by both local lanes.
+//!
+//! A checkpoint is final when two thirds of lane A's weight **and** two
+//! thirds of the work-lane committee's seats have signed the same
+//! [`CheckpointSubject`]. Lane A signs with BPQS (SHAKE-256), lane B with LMS
+//! (SHA-256), so reverting a final checkpoint needs at least one third of
+//! each lane to sign twice (slashable on both lanes) and a break of two hash
+//! families, not one.
+//!
+//! # Mutual lock
+//!
+//! The subject carries the hash of the checkpoint block (proposed by lane A)
+//! and the hash of that block's lock (signed by a lane B lock leader). Lane A
+//! signing the subject locks it onto lane B's lock; lane B signing it locks
+//! it onto lane A's proposal. Neither lane can certify a block the other lane
+//! did not take. The subject also carries both lanes' set roots and the
+//! previous certificate's digest, so the certificates form one chain.
+//!
+//! # Certificate digest rule
+//!
+//! The digest the chain commits (the LDF window, `ldf_root`) is
+//! `H(BDLM_LDF_CERT_V1, subject digest, lane A signer root, lane B signer
+//! root)`: it binds who signed, never the signature bytes. The signatures
+//! travel in the sidecar (`sidecar_hash`) and are pruned after the witness
+//! window, except for deep locks, whose signatures are kept forever.
+//!
+//! # Irreversibility
+//!
+//! [`super::LdfState::record_certificate`] refuses a second certificate for
+//! a recorded height and any height below `final_height`, and
+//! [`super::LdfState::reverts_final`] tells fork choice that a chain
+//! conflicting with a final checkpoint is never taken.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::lanes::LaneSet;
+use super::sig::Lane;
+use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::KeyedMerkle;
+use crate::settlement::global_block::LaneSetRoots;
+
+/// What both lanes sign for one checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSubject {
+    /// The chain id.
+    pub chain_id: u64,
+    /// The checkpoint height.
+    pub height: u64,
+    /// The checkpoint block hash (lane A's proposal).
+    pub block_hash: [u8; 32],
+    /// The checkpoint block's lock hash (lane B's lock).
+    pub lock_hash: [u8; 32],
+    /// The state root after the checkpoint block.
+    pub state_root: [u8; 32],
+    /// The digest of the previous LDF certificate (zero for the first).
+    pub prev_certificate: [u8; 32],
+    /// The set roots of lane A and of the work-lane committee.
+    pub lane_set_roots: LaneSetRoots,
+    /// The finality policy.
+    pub policy_id: u32,
+}
+
+impl CheckpointSubject {
+    /// The subject digest.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        hash_fields_bytes(&[
+            b"BDLM_LDF_SUBJECT_V1",
+            &self.chain_id.to_le_bytes(),
+            &self.height.to_le_bytes(),
+            &self.block_hash,
+            &self.lock_hash,
+            &self.state_root,
+            &self.prev_certificate,
+            &self.lane_set_roots.lane_a,
+            &self.lane_set_roots.lane_b,
+            &self.policy_id.to_le_bytes(),
+        ])
+    }
+
+    /// The bytes a member of `lane` signs.
+    #[must_use]
+    pub fn message(&self, lane: Lane) -> Vec<u8> {
+        let mut m = b"BDLM_LDF_ATTEST_V1".to_vec();
+        m.push(lane.tag());
+        m.extend_from_slice(&self.digest());
+        m
+    }
+}
+
+/// One member's signature in a certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneAttestation {
+    /// The signer's account id.
+    pub member: [u8; 32],
+    /// The lane signature over [`CheckpointSubject::message`].
+    pub signature: Vec<u8>,
+}
+
+/// The LDF certificate of one checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LdfCertificate {
+    /// What was signed.
+    pub subject: CheckpointSubject,
+    /// Lane A signatures.
+    pub lane_a: Vec<LaneAttestation>,
+    /// Lane B (committee) signatures.
+    pub lane_b: Vec<LaneAttestation>,
+}
+
+/// Why a certificate was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateError {
+    /// The subject names other lane sets than the verifier holds.
+    LaneSetMismatch,
+    /// A signer is not in its lane.
+    UnknownSigner { lane: Lane, member: [u8; 32] },
+    /// A signer appears twice.
+    DuplicateSigner { lane: Lane, member: [u8; 32] },
+    /// A signature did not verify.
+    BadSignature { lane: Lane, member: [u8; 32] },
+    /// The lane's signers hold less than two thirds of its weight.
+    NoQuorum {
+        lane: Lane,
+        signed: u128,
+        total: u128,
+    },
+    /// The subject's policy is not the verifier's.
+    PolicyMismatch,
+}
+
+/// A certificate that verified, with the LMS leaves its lane B signers used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCertificate {
+    /// The certificate digest ([`LdfCertificate::digest`]).
+    pub digest: [u8; 32],
+    /// `(member, leaf)` for every lane B signer.
+    pub lms_leaves: Vec<([u8; 32], u32)>,
+}
+
+fn signer_root(signers: &[LaneAttestation]) -> [u8; 32] {
+    let mut tree = KeyedMerkle::new(b"BDLM_LDF_SIGNERS_V1");
+    for a in signers {
+        tree.insert(a.member.to_vec(), [1u8; 32]);
+    }
+    tree.root()
+}
+
+/// Verify `attestations` of `lane` over `message` against `set` and require
+/// two thirds of its weight. Returns the LMS leaves used.
+pub(crate) fn verify_lane(
+    lane: Lane,
+    set: &LaneSet,
+    height: u64,
+    message: &[u8],
+    attestations: &[LaneAttestation],
+    quorum: fn(&LaneSet, u128) -> bool,
+) -> Result<Vec<([u8; 32], u32)>, CertificateError> {
+    let mut seen = BTreeSet::new();
+    let mut leaves = Vec::new();
+    for a in attestations {
+        if !seen.insert(a.member) {
+            return Err(CertificateError::DuplicateSigner {
+                lane,
+                member: a.member,
+            });
+        }
+        let member = set.get(&a.member).ok_or(CertificateError::UnknownSigner {
+            lane,
+            member: a.member,
+        })?;
+        let leaf = member
+            .key
+            .verify(height, message, &a.signature)
+            .map_err(|_| CertificateError::BadSignature {
+                lane,
+                member: a.member,
+            })?;
+        if let Some(leaf) = leaf {
+            leaves.push((a.member, leaf));
+        }
+    }
+    let signed = set.weight_of(seen.iter());
+    if !quorum(set, signed) {
+        return Err(CertificateError::NoQuorum {
+            lane,
+            signed,
+            total: set.total_weight(),
+        });
+    }
+    Ok(leaves)
+}
+
+impl LdfCertificate {
+    /// The certificate digest: subject and signer sets, not signature bytes.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        hash_fields_bytes(&[
+            b"BDLM_LDF_CERT_V1",
+            &self.subject.digest(),
+            &signer_root(&self.lane_a),
+            &signer_root(&self.lane_b),
+        ])
+    }
+
+    /// Verify the certificate against lane A and the work-lane committee.
+    ///
+    /// # Errors
+    ///
+    /// [`CertificateError`] for a subject that names other sets or another
+    /// policy, an unknown or repeated signer, a bad signature, or a lane
+    /// below two thirds.
+    pub fn verify(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+    ) -> Result<VerifiedCertificate, CertificateError> {
+        if self.subject.policy_id != policy_id {
+            return Err(CertificateError::PolicyMismatch);
+        }
+        if self.subject.lane_set_roots.lane_a != lane_a.root()
+            || self.subject.lane_set_roots.lane_b != committee.root()
+        {
+            return Err(CertificateError::LaneSetMismatch);
+        }
+        let h = self.subject.height;
+        verify_lane(
+            Lane::A,
+            lane_a,
+            h,
+            &self.subject.message(Lane::A),
+            &self.lane_a,
+            LaneSet::reaches_two_thirds,
+        )?;
+        let lms_leaves = verify_lane(
+            Lane::B,
+            committee,
+            h,
+            &self.subject.message(Lane::B),
+            &self.lane_b,
+            LaneSet::reaches_two_thirds,
+        )?;
+        Ok(VerifiedCertificate {
+            digest: self.digest(),
+            lms_leaves,
+        })
+    }
+
+    /// The signers of both lanes who signed both `self` and `other` for one
+    /// height with different subjects: double signers, slashable on their
+    /// lane.
+    #[must_use]
+    pub fn double_signers(&self, other: &Self) -> Vec<(Lane, [u8; 32])> {
+        if self.subject.height != other.subject.height || self.subject == other.subject {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (lane, mine, theirs) in [
+            (Lane::A, &self.lane_a, &other.lane_a),
+            (Lane::B, &self.lane_b, &other.lane_b),
+        ] {
+            let theirs: BTreeSet<[u8; 32]> = theirs.iter().map(|a| a.member).collect();
+            for a in mine {
+                if theirs.contains(&a.member) {
+                    out.push((lane, a.member));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::consensus::ldf::lanes::LaneMember;
+    use crate::consensus::ldf::sig::LaneSigner;
+    use budlum_bpqs::lms::LmsHeight;
+
+    pub(crate) struct Lanes {
+        pub a: LaneSet,
+        pub b: LaneSet,
+        pub sa: Vec<([u8; 32], LaneSigner)>,
+        pub sb: Vec<([u8; 32], LaneSigner)>,
+    }
+
+    pub(crate) fn lanes(n: u8) -> Lanes {
+        let mut a = LaneSet::new(Lane::A);
+        let mut b = LaneSet::new(Lane::B);
+        let mut sa = Vec::new();
+        let mut sb = Vec::new();
+        for i in 1..=n {
+            let s = LaneSigner::bpqs_test([i; 32], 5).unwrap();
+            a.insert(LaneMember {
+                id: [i; 32],
+                weight: 10,
+                key: s.key(),
+            })
+            .unwrap();
+            sa.push(([i; 32], s));
+            let id = [0x80 | i; 32];
+            let s = LaneSigner::lms(LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+            b.insert(LaneMember {
+                id,
+                weight: 2,
+                key: s.key(),
+            })
+            .unwrap();
+            sb.push((id, s));
+        }
+        Lanes { a, b, sa, sb }
+    }
+
+    pub(crate) fn subject(l: &Lanes, height: u64, block: u8) -> CheckpointSubject {
+        CheckpointSubject {
+            chain_id: 1,
+            height,
+            block_hash: [block; 32],
+            lock_hash: [block ^ 0xFF; 32],
+            state_root: [3; 32],
+            prev_certificate: [0; 32],
+            lane_set_roots: LaneSetRoots {
+                lane_a: l.a.root(),
+                lane_b: l.b.root(),
+            },
+            policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+        }
+    }
+
+    pub(crate) fn certify(
+        l: &mut Lanes,
+        subject: CheckpointSubject,
+        a_count: usize,
+        b_count: usize,
+    ) -> LdfCertificate {
+        let h = subject.height;
+        let ma = subject.message(Lane::A);
+        let mb = subject.message(Lane::B);
+        let lane_a =
+            l.sa.iter_mut()
+                .take(a_count)
+                .map(|(id, s)| LaneAttestation {
+                    member: *id,
+                    signature: s.sign(h, &ma).unwrap(),
+                })
+                .collect();
+        let lane_b =
+            l.sb.iter_mut()
+                .take(b_count)
+                .map(|(id, s)| LaneAttestation {
+                    member: *id,
+                    signature: s.sign(h, &mb).unwrap(),
+                })
+                .collect();
+        LdfCertificate {
+            subject,
+            lane_a,
+            lane_b,
+        }
+    }
+
+    const P: u32 = crate::settlement::global_block::FINALITY_POLICY_ID;
+
+    #[test]
+    fn two_thirds_of_both_lanes_certify() {
+        let mut l = lanes(3);
+        let s = subject(&l, 10, 1);
+        let c = certify(&mut l, s, 2, 2);
+        let v = c.verify(&l.a, &l.b, P).unwrap();
+        assert_eq!(v.digest, c.digest());
+        assert_eq!(v.lms_leaves.len(), 2);
+    }
+
+    #[test]
+    fn one_lane_alone_never_certifies() {
+        let mut l = lanes(3);
+        let s = subject(&l, 10, 1);
+        let only_a = certify(&mut l, s.clone(), 3, 1);
+        assert!(matches!(
+            only_a.verify(&l.a, &l.b, P),
+            Err(CertificateError::NoQuorum { lane: Lane::B, .. })
+        ));
+        let s = subject(&l, 15, 1);
+        let only_b = certify(&mut l, s, 1, 3);
+        assert!(matches!(
+            only_b.verify(&l.a, &l.b, P),
+            Err(CertificateError::NoQuorum { lane: Lane::A, .. })
+        ));
+    }
+
+    #[test]
+    fn a_signature_moved_to_another_subject_or_lane_is_refused() {
+        let mut l = lanes(3);
+        let s = subject(&l, 10, 1);
+        let c = certify(&mut l, s, 2, 2);
+        let mut moved = c.clone();
+        moved.subject.block_hash = [9; 32];
+        assert!(matches!(
+            moved.verify(&l.a, &l.b, P),
+            Err(CertificateError::BadSignature { .. })
+        ));
+        let mut dup = c.clone();
+        dup.lane_b.push(dup.lane_b[0].clone());
+        assert!(matches!(
+            dup.verify(&l.a, &l.b, P),
+            Err(CertificateError::DuplicateSigner { .. })
+        ));
+        let mut other_sets = c.clone();
+        other_sets.subject.lane_set_roots.lane_b = [0; 32];
+        assert_eq!(
+            other_sets.verify(&l.a, &l.b, P),
+            Err(CertificateError::LaneSetMismatch)
+        );
+        assert_eq!(
+            c.verify(&l.a, &l.b, P + 1),
+            Err(CertificateError::PolicyMismatch)
+        );
+    }
+
+    #[test]
+    fn the_digest_binds_signers_not_signature_bytes() {
+        let mut l = lanes(3);
+        let s = subject(&l, 10, 1);
+        let c = certify(&mut l, s, 2, 2);
+        let mut resigned = c.clone();
+        resigned.lane_a[0].signature[30] ^= 1;
+        assert_eq!(resigned.digest(), c.digest());
+        let mut fewer = c.clone();
+        fewer.lane_a.pop();
+        assert_ne!(fewer.digest(), c.digest());
+    }
+
+    #[test]
+    fn double_signers_of_one_height_are_found() {
+        let mut l = lanes(3);
+        let s1 = subject(&l, 10, 1);
+        let c1 = certify(&mut l, s1, 2, 2);
+        let s2 = subject(&l, 10, 2);
+        let c2 = LdfCertificate {
+            subject: s2,
+            lane_a: c1.lane_a.clone(),
+            lane_b: c1.lane_b.clone(),
+        };
+        assert_eq!(c1.double_signers(&c2).len(), 4);
+        assert!(c1.double_signers(&c1).is_empty());
+    }
+}

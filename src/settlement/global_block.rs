@@ -176,7 +176,7 @@ pub enum HeaderChainError {
 }
 
 /// The finality policy this tree applies: LDF over the two local lanes, each
-/// lane at two thirds of its weight (see `crate::ldf`). A header whose policy
+/// lane at two thirds of its weight (see `crate::consensus::ldf`). A header whose policy
 /// differs from its predecessor's is refused ([`HeaderChainError::PolicyChanged`]).
 pub const FINALITY_POLICY_ID: u32 = 1;
 

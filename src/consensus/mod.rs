@@ -3,6 +3,7 @@ pub mod budget;
 pub mod dag;
 pub mod handoff;
 pub mod hash_chain_election;
+pub mod ldf;
 pub mod merkle_tree;
 pub mod poa;
 pub mod poh;

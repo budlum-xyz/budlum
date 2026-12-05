@@ -6253,6 +6253,7 @@ impl AccountState {
         );
         tree.insert("settlement_v1", self.settlement.root());
         tree.insert("ldf_v1", self.settlement.ldf.root());
+        tree.insert("work_lane_v1", self.settlement.work_lane.root());
         tree.insert("governance_v1", self.governance.root());
         tree.insert(
             "domain_unfreeze_v1",

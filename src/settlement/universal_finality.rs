@@ -29,6 +29,13 @@ use crate::settlement::domains::CommitmentAttestation;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
+pub mod co_finality;
+pub use co_finality::{
+    grade_of, route_grade, BreakCondition, CoFinality, CoFinalityLeg, FinalityFamily,
+    FinalityGrade, GateContext, GateRefusal, GateRequirement, GatedAction, HUB_DOMAIN,
+    SLASH_EXECUTION_DELAY_EPOCHS,
+};
+
 /// Basis-point ceiling representing `100.00%` (`10_000 bps`).
 const BPS_SCALE: u16 = 10_000;
 /// Optimal asynchronous/partially-synchronous BFT safety bound (`floor(10_000 / 3) - 1 = 3333 bps`).
@@ -129,12 +136,14 @@ pub struct FinalityGuarantee {
 }
 
 impl FinalityGuarantee {
-    /// Canonical guarantee of Budlum's hybrid BLS12-381 + ML-DSA-65 settlement hub.
+    /// Canonical guarantee of Budlum's hub: LDF finality, two local lanes
+    /// signing with hash signatures of two families (BPQS over SHAKE-256 and
+    /// LMS over SHA-256). There is no lattice signature in finality.
     #[must_use]
     pub const fn settlement_hub() -> Self {
         Self {
             reversibility: FinalityReversibility::DeterministicQuorum,
-            quantum_posture: QuantumClass::Lattice,
+            quantum_posture: QuantumClass::Hash,
             attestation: CommitmentAttestation {
                 state_root: true,
                 tx_root: true,

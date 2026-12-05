@@ -49,6 +49,7 @@ impl std::fmt::Display for RoleId {
             roles::ATTESTER => write!(f, "attester"),
             roles::AI_OPERATOR => write!(f, "ai_operator"),
             roles::CONTENT_VALIDATOR => write!(f, "content_validator"),
+            roles::WORK_VALIDATOR => write!(f, "work_validator"),
             Self(id) => write!(f, "role#{id}"),
         }
     }
@@ -116,6 +117,12 @@ pub mod roles {
     /// `SocialFi` content validator - validates D-Web content authenticity
     /// For `SocialFi` NFT registry. New (`RoleId` 9).
     pub const CONTENT_VALIDATOR: RoleId = RoleId(9);
+
+    /// Work-lane validator: a member of lane B, the second local lane of
+    /// LDF finality (`crate::consensus::ldf`). It bonds its own collateral,
+    /// signs block locks and LDF certificates with LMS over SHA-256, and may
+    /// not also sit in lane A (the stake lane). New (`RoleId` 10).
+    pub const WORK_VALIDATOR: RoleId = RoleId(10);
 }
 
 #[cfg(test)]
@@ -171,6 +178,12 @@ mod tests {
     #[test]
     fn content_validator_role_id_value_is_9() {
         assert_eq!(roles::CONTENT_VALIDATOR.value(), 9);
+    }
+
+    #[test]
+    fn work_validator_role_id_value_is_10() {
+        assert_eq!(roles::WORK_VALIDATOR.value(), 10);
+        assert_eq!(format!("{}", roles::WORK_VALIDATOR), "work_validator");
     }
 
     #[test]

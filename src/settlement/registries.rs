@@ -72,7 +72,12 @@ pub struct SettlementRegistries {
     /// root is its own `ldf_v1` leaf of the Module Root Tree, not part of
     /// [`Self::root`].
     #[serde(default)]
-    pub ldf: crate::ldf::LdfState,
+    pub ldf: crate::consensus::ldf::LdfState,
+    /// The work lane (lane B): `WORK_VALIDATOR` members, their bonds, LMS
+    /// leaf counters and work credit. Its root is the `work_lane_v1` leaf of
+    /// the Module Root Tree, not part of [`Self::root`].
+    #[serde(default)]
+    pub work_lane: crate::consensus::ldf::lanes::WorkLaneState,
     /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds

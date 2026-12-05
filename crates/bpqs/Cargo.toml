@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "Budlum-BPQS research line (F2): epoch-chained Winternitz few-time anchor signatures. RESEARCH ONLY - the production algorithm slot stays reserved and fail-closed."
+description = "Budlum lane signatures: BPQS over SHAKE-256 (lane A) and LMS over SHA-256 (lane B)."
 
 # Deliberately minimal: the research acceptance bar wants a surface a
 # third-party auditor can read in one sitting. sha3 gives the SHA3-256
@@ -20,6 +20,8 @@ keccak = { version = "0.2", default-features = false }
 # for the secret-fed conditional corrections so LLVM cannot turn a masked
 # boolean select back into a data-dependent branch on supported targets.
 cmov = "0.5.4"
+# SHA-256 for the LMS signature of the work lane (lane B).
+sha2 = { version = "0.11", default-features = false }
 
 # Differential bench example only: BPQS fast lane against the same ml-dsa
 # version the root package links (0.1.1, already vetted by the root OSV and

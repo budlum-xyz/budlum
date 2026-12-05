@@ -31,6 +31,7 @@ dependencies = [
  "keccak",
  "ml-dsa",
  "rand_core",
+ "sha2",
  "sha3 0.12.0",
  "slh-dsa",
 ]
