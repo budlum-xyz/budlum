@@ -147,6 +147,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
             revert BindingSignatureInvalid();
         }
         OperatorSet memory set = OperatorSet({avs: address(this), id: operatorSetId});
+        // aderyn-fp-next-line(reentrancy-state-change)
         if (!allocationManager.isMemberOfOperatorSet(msg.sender, set)) {
             revert NotInOperatorSet(msg.sender);
         }

@@ -52,6 +52,7 @@ library BudlumHash {
 
     /// `merkle_root_from_proof` of the settlement tree. Returns `(false, 0)`
     /// when the index does not fit the path.
+    // aderyn-fp-next-line(internal-function-used-once)
     function rootFromProof(bytes32 leaf, uint256 index, bytes32[] memory siblings)
         internal
         pure
