@@ -3,7 +3,7 @@
 //! Pollen governs *permission*: a `DataAsset` is registered, an `AccessGrant`
 //! is issued against a payment, and `validate_ai_read_ref` refuses an AI
 //! request whose grant is missing, expired, exhausted or held by someone
-//! else. B.U.D. 3.0 governs *bytes*: an object commitment names segments, operators
+//! else. B.U.D. governs *bytes*: an object commitment names segments, operators
 //! hold them, and a reader assembles the object from verified symbols.
 //!
 //! Those two were complete on their own and had no connection, which is the
@@ -45,10 +45,10 @@
 //! content plus a grant means the operator holds ciphertext and the chain
 //! decides who may ask for it.
 
+use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::pollen::AssetId;
-use crate::storage::bud3::ContentId;
 use std::collections::BTreeMap;
 
 /// Why a read of protected content was refused.

@@ -216,9 +216,9 @@ fn test_bns_transfer_clears_previous_owner_pointers() {
         .unwrap();
     reg.register_subdomain("pointers.bud", "app".to_string(), alice, &alice, 0)
         .unwrap();
-    let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-    let site = crate::bns::bud3::fixtures::public_object(&mut bud3, alice.0, b"pointers");
-    reg.set_content("pointers.bud", &alice, &bud3, Some(site), 0)
+    let mut bud = crate::bud::registry::BudRegistry::default();
+    let site = crate::bns::bud::fixtures::public_object(&mut bud, alice.0, b"pointers");
+    reg.set_content("pointers.bud", &alice, &bud, Some(site), 0)
         .unwrap();
     assert_eq!(reg.resolve_content("pointers.bud", 5), Some(site));
 
@@ -243,11 +243,11 @@ fn test_bns_expired_name_refuses_writes() {
         reg.set_content(
             "stale.bud",
             &alice,
-            &crate::storage::bud3::registry::Bud3Registry::default(),
+            &crate::bud::registry::BudRegistry::default(),
             None,
             100
         ),
-        Err(crate::bns::BnsBud3Error::Bns(BnsError::Expired))
+        Err(crate::bns::BnsBudError::Bns(BnsError::Expired))
     ));
 }
 
@@ -484,17 +484,10 @@ fn bns_marketplace_primary_resale_cancel_expiry_and_governance() {
 
     // 4. Alice sets content + subdomain, then lists `market.bud` as Resale (#1);
     //    Bob buys it -> ownership moves to Bob, Alice is paid, pointers are cleared!
-    let market_site =
-        crate::bns::bud3::fixtures::public_object(&mut state.bud3_registry, alice.0, b"market");
+    let market_site = crate::bns::bud::fixtures::public_object(&mut state.bud, alice.0, b"market");
     state
         .bns_registry
-        .set_content(
-            "market.bud",
-            &alice,
-            &state.bud3_registry,
-            Some(market_site),
-            5,
-        )
+        .set_content("market.bud", &alice, &state.bud, Some(market_site), 5)
         .unwrap();
     state
         .bns_registry
@@ -1175,16 +1168,16 @@ fn bns_subdomains_resolve_fqdn_remove_cleanly_and_expire_with_parent() {
 }
 
 #[test]
-fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_view() {
-    use crate::bns::bud3::{BnsViewAccess, Bud3BnsResolver};
+fn bns_consensus_bud_content_ref_validates_against_bud_registry_and_serves_view() {
+    use crate::bns::bud::{BnsViewAccess, BudBnsResolver};
+    use crate::bud::content_ref::ContentRef;
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::prepare_public_upload;
+    use crate::bud::placement::{Class, Share};
+    use crate::bud::view::MemorySymbolNetwork;
     use crate::core::account::AccountState;
     use crate::crypto::primitives::KeyPair;
     use crate::execution::executor::Executor;
-    use crate::storage::bud3::content_ref::ContentRef;
-    use crate::storage::bud3::limits::{Bud3Limits, Profile};
-    use crate::storage::bud3::pipeline::prepare_public_upload;
-    use crate::storage::bud3::placement::{Class, Share};
-    use crate::storage::bud3::view::MemorySymbolNetwork;
 
     const PROFILE: Profile = Profile {
         id: 0,
@@ -1206,8 +1199,8 @@ fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_vie
         .register("site.bud".to_string(), alice, 1, 50)
         .unwrap();
 
-    let html = b"<html><body>On-chain B.U.D. 3.0 site</body></html>".repeat(6);
-    let up = prepare_public_upload(&html, &PROFILE, &Bud3Limits::default(), 8).unwrap();
+    let html = b"<html><body>On-chain B.U.D. site</body></html>".repeat(6);
+    let up = prepare_public_upload(&html, &PROFILE, &BudLimits::default(), 8).unwrap();
     let obj_key = up.record.commitment;
     let cid = up.record.content_id;
     let holder = [7u8; 32];
@@ -1238,7 +1231,7 @@ fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_vie
     // Register the object, then the same transaction applies.
     let holder2 = [holder[0].wrapping_add(1); 32];
     state
-        .bud3_registry
+        .bud
         .register_object(
             alice.0,
             up.record,
@@ -1267,8 +1260,8 @@ fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_vie
         )
         .unwrap();
 
-    state.bud3_registry.ack(&obj_key, &holder).unwrap();
-    state.bud3_registry.ack(&obj_key, &holder2).unwrap();
+    state.bud.ack(&obj_key, &holder).unwrap();
+    state.bud.ack(&obj_key, &holder2).unwrap();
     let root_before = state.bns_registry.root();
     Executor::apply_transaction_checked(&mut state, &premature_tx).unwrap();
     assert_ne!(state.bns_registry.root(), root_before);
@@ -1279,9 +1272,9 @@ fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_vie
 
     // The resolver holds no table of its own: it rebuilds the payload from
     // the record in chain state.
-    let reconstructed = Bud3BnsResolver::resolve_via_bud3_view(
+    let reconstructed = BudBnsResolver::resolve_via_bud_view(
         &state.bns_registry,
-        &state.bud3_registry,
+        &state.bud,
         &net,
         "site.bud",
         2,
@@ -1291,10 +1284,10 @@ fn bns_consensus_bud3_content_ref_validates_against_bud3_registry_and_serves_vie
     assert_eq!(reconstructed, html);
 
     // A node that holds no symbols does not answer with unverified bytes.
-    assert!(Bud3BnsResolver::resolve_via_bud3_view(
+    assert!(BudBnsResolver::resolve_via_bud_view(
         &state.bns_registry,
-        &state.bud3_registry,
-        &crate::storage::bud3::view::NoSymbolsHeld,
+        &state.bud,
+        &crate::bud::view::NoSymbolsHeld,
         "site.bud",
         2,
         &BnsViewAccess::default(),
@@ -1414,9 +1407,9 @@ fn bns_per_name_merkle_proofs_verify_inclusion_absence_tampering_and_expiry() {
     reg.register("alpha.bud".to_string(), alice, 1, 50).unwrap();
     reg.register("gamma.bud".to_string(), bob, 1, 50).unwrap();
     reg.register("omega.bud".to_string(), carol, 1, 10).unwrap();
-    let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-    let gamma_site = crate::bns::bud3::fixtures::public_object(&mut bud3, bob.0, b"gamma");
-    reg.set_content("gamma.bud", &bob, &bud3, Some(gamma_site), 2)
+    let mut bud = crate::bud::registry::BudRegistry::default();
+    let gamma_site = crate::bns::bud::fixtures::public_object(&mut bud, bob.0, b"gamma");
+    reg.set_content("gamma.bud", &bob, &bud, Some(gamma_site), 2)
         .unwrap();
 
     let expected_root = reg.root();
@@ -1449,7 +1442,7 @@ fn bns_per_name_merkle_proofs_verify_inclusion_absence_tampering_and_expiry() {
 }
 
 /// A branch shows what the header root commits to, and nothing else. `extras_digest` commits to the
-/// forwarding address, the records, the subdomains and the B.U.D. 3.0 reference, but it is 32
+/// forwarding address, the records, the subdomains and the B.U.D. reference, but it is 32
 /// opaque bytes, so a node that answers a proof request could ship any pre-image next to it. The
 /// verifier opens the commitment: a branch whose extras do not fold to the digest is refused, and
 /// so is one whose top-level `address` contradicts its own extras.
@@ -1644,9 +1637,9 @@ fn bns_incremental_tree_matches_a_rebuild_after_every_kind_of_write() {
         .unwrap();
     assert_eq!(reg.root(), rebuilt_root(&reg), "after clearing the address");
 
-    let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-    let site = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"tree");
-    reg.set_content("step04.bud", &owner, &bud3, Some(site), 2)
+    let mut bud = crate::bud::registry::BudRegistry::default();
+    let site = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"tree");
+    reg.set_content("step04.bud", &owner, &bud, Some(site), 2)
         .unwrap();
     assert_eq!(reg.root(), rebuilt_root(&reg), "after set_content");
 
@@ -2014,9 +2007,9 @@ proptest! {
 // A name may only point at content the chain has a row for.
 #[test]
 fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
-    use crate::storage::bud3::limits::{Bud3Limits, Profile};
-    use crate::storage::bud3::pipeline::prepare_public_upload;
-    use crate::storage::bud3::placement::{Class, Share};
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::prepare_public_upload;
+    use crate::bud::placement::{Class, Share};
 
     const PROFILE: Profile = Profile {
         id: 0,
@@ -2038,16 +2031,13 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
         .unwrap();
 
     let body = b"<html><body>a small site</body></html>".repeat(6);
-    let up = prepare_public_upload(&body, &PROFILE, &Bud3Limits::default(), 8).unwrap();
-    let known = crate::storage::bud3::content_ref::ContentRef::new(
-        up.record.content_id,
-        up.record.commitment,
-        None,
-    )
-    .unwrap();
+    let up = prepare_public_upload(&body, &PROFILE, &BudLimits::default(), 8).unwrap();
+    let known =
+        crate::bud::content_ref::ContentRef::new(up.record.content_id, up.record.commitment, None)
+            .unwrap();
     let holder = [7u8; 32];
 
-    let set_content = |nonce: u64, content: crate::storage::bud3::content_ref::ContentRef| {
+    let set_content = |nonce: u64, content: crate::bud::content_ref::ContentRef| {
         let mut tx = lifecycle_tx(
             alice,
             0,
@@ -2069,7 +2059,7 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
 
     let holder2 = [holder[0].wrapping_add(1); 32];
     state
-        .bud3_registry
+        .bud
         .register_object(
             alice.0,
             up.record,
@@ -2106,7 +2096,7 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
     assert_eq!(state.get_balance(&alice), 9_999);
 
     // A reference to an object the chain does not hold is still refused.
-    let unknown_object = crate::storage::bud3::content_ref::ContentRef {
+    let unknown_object = crate::bud::content_ref::ContentRef {
         object_commitment: [0x5A; 32],
         ..known
     };
@@ -2115,8 +2105,8 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
     assert_eq!(err.code(), "bns_content_unknown");
 
     // So is a held object under a content id it does not carry.
-    let wrong_id = crate::storage::bud3::content_ref::ContentRef {
-        content_id: crate::storage::bud3::content_id::ContentId::public(b"not these bytes"),
+    let wrong_id = crate::bud::content_ref::ContentRef {
+        content_id: crate::bud::content_id::ContentId::public(b"not these bytes"),
         ..known
     };
     let err =
@@ -2132,11 +2122,7 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
         1,
         1,
         TransactionType::BnsSetContent,
-        bincode::serialize(&(
-            name.clone(),
-            None::<crate::storage::bud3::content_ref::ContentRef>,
-        ))
-        .unwrap(),
+        bincode::serialize(&(name.clone(), None::<crate::bud::content_ref::ContentRef>)).unwrap(),
     );
     clear.sign(&key);
     Executor::apply_transaction_checked(&mut state, &clear).unwrap();
@@ -2258,9 +2244,9 @@ fn bns_register_subdomain_refuses_a_taken_label() {
 // write. A transfer of the parent clears the subdomain with its content.
 #[test]
 fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
-    use crate::storage::bud3::limits::{Bud3Limits, Profile};
-    use crate::storage::bud3::pipeline::prepare_public_upload;
-    use crate::storage::bud3::placement::{Class, Share};
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::prepare_public_upload;
+    use crate::bud::placement::{Class, Share};
 
     const PROFILE: Profile = Profile {
         id: 0,
@@ -2291,19 +2277,16 @@ fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
         .unwrap();
 
     let body = b"<html><body>the blog</body></html>".repeat(6);
-    let up = prepare_public_upload(&body, &PROFILE, &Bud3Limits::default(), 8).unwrap();
-    let known = crate::storage::bud3::content_ref::ContentRef::new(
-        up.record.content_id,
-        up.record.commitment,
-        None,
-    )
-    .unwrap();
+    let up = prepare_public_upload(&body, &PROFILE, &BudLimits::default(), 8).unwrap();
+    let known =
+        crate::bud::content_ref::ContentRef::new(up.record.content_id, up.record.commitment, None)
+            .unwrap();
     let holder = [7u8; 32];
 
     let set = |from: Address,
                signer: &KeyPair,
                nonce: u64,
-               content: Option<crate::storage::bud3::content_ref::ContentRef>| {
+               content: Option<crate::bud::content_ref::ContentRef>| {
         let mut tx = lifecycle_tx(
             from,
             0,
@@ -2326,7 +2309,7 @@ fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
 
     let holder2 = [holder[0].wrapping_add(1); 32];
     state
-        .bud3_registry
+        .bud
         .register_object(
             sub_owner.0,
             up.record,
@@ -2354,14 +2337,8 @@ fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
             50,
         )
         .unwrap();
-    state
-        .bud3_registry
-        .ack(&known.object_commitment, &holder)
-        .unwrap();
-    state
-        .bud3_registry
-        .ack(&known.object_commitment, &holder2)
-        .unwrap();
+    state.bud.ack(&known.object_commitment, &holder).unwrap();
+    state.bud.ack(&known.object_commitment, &holder2).unwrap();
 
     // The parent owner created the subdomain and still cannot write into it.
     let err = Executor::apply_transaction_checked(
@@ -2487,8 +2464,7 @@ fn bns_every_door_refuses_a_stranger_and_leaves_the_state_untouched() {
     assert!(state.anchor_external_root(storage_domain, storage_root));
     // Content the chain holds, so a refusal below is about the signer and
     // not about the reference.
-    let site =
-        crate::bns::bud3::fixtures::public_object(&mut state.bud3_registry, stranger.0, b"site");
+    let site = crate::bns::bud::fixtures::public_object(&mut state.bud, stranger.0, b"site");
 
     // The owner lists the name, so there is an offer to cancel and to buy.
     let mut listing = lifecycle_tx(
@@ -2595,11 +2571,8 @@ fn bns_every_door_refuses_a_stranger_and_leaves_the_state_untouched() {
             "clear the content",
             TransactionType::BnsSetContent,
             0,
-            bincode::serialize(&(
-                name.clone(),
-                None::<crate::storage::bud3::content_ref::ContentRef>,
-            ))
-            .unwrap(),
+            bincode::serialize(&(name.clone(), None::<crate::bud::content_ref::ContentRef>))
+                .unwrap(),
         ),
         (
             "register a subdomain",

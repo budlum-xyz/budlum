@@ -2,10 +2,10 @@ use crate::ai::types::{AiInferenceRequest, AiModelId, AiModelSpec, BoundedBytes}
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 
+use crate::bud::ContentId;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
 use crate::pollen::{AccessGrant, AiDataInputRef, DataAsset, GrantId, Signature64};
-use crate::storage::bud3::ContentId;
 
 fn test_keypair(byte: u8) -> crate::crypto::primitives::KeyPair {
     crate::crypto::primitives::KeyPair::from_seed(&[byte; 32]).expect("deterministic test keypair")
@@ -52,13 +52,13 @@ fn request(
     let perception = match crate::pollen::data_rights::AiDataInputRef::decode(&input_ref) {
         Ok(Some(r)) => Some(crate::ai_inference::perception::PerceptionRequest {
             asset_id: r.asset_id,
-            content_id: crate::storage::bud3::ContentId::from_public_digest([0; 32], 0),
+            content_id: crate::bud::ContentId::from_public_digest([0; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }),
         _ => Some(crate::ai_inference::perception::PerceptionRequest {
             asset_id: crate::pollen::AssetId([0xEE; 32]),
-            content_id: crate::storage::bud3::ContentId::from_public_digest([0; 32], 0),
+            content_id: crate::bud::ContentId::from_public_digest([0; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }),
@@ -230,23 +230,23 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
         .map(|i| ((i % 251) as u8).wrapping_add(seed))
         .collect();
     let content_id = ContentId::public(&bytes);
-    let record = crate::storage::bud3::pipeline::ObjectRecord {
+    let record = crate::bud::pipeline::ObjectRecord {
         content_id,
         object_len: bytes.len() as u64,
         commitment: content_id.digest,
-        profile: crate::storage::bud3::limits::Profile {
+        profile: crate::bud::limits::Profile {
             id: 0,
             qr_version: 40,
             symbol_size: 1_024,
             fps: 10,
             k_max: 64,
         },
-        codec: crate::storage::bud3::bof1::CODEC_RAW,
+        codec: crate::bud::bof1::CODEC_RAW,
         symbols_per_segment: 6,
         symbol_roots: vec![[seed; 32]],
     };
     state
-        .bud3_registry
+        .bud
         .insert_confirmed_object_for_test(owner.0, record, u64::MAX);
     content_id
 }

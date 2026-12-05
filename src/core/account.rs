@@ -946,9 +946,9 @@ pub struct AccountState {
     /// The validator directory: class, operator key, quota and the
     /// bond of every mobile validator. Rooted and snapshotted.
     pub validator_directory: crate::validators::ValidatorDirectory,
-    /// The B.U.D. 3.0 registry: objects, references, shares and audits.
+    /// The B.U.D. registry: objects, references, shares and audits.
     /// Rooted and snapshotted.
-    pub bud3_registry: crate::storage::bud3::registry::Bud3Registry,
+    pub bud: crate::bud::registry::BudRegistry,
     /// Universal Execution Layer state: per-environment namespaces, alias table,
     /// asset registry, deploy freeze flags and UEL base fee.
     pub execution_state: crate::execution::coordinator::state::ExecutionState,
@@ -1081,7 +1081,7 @@ impl AccountState {
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud3_registry: crate::storage::bud3::registry::Bud3Registry::default(),
+            bud: crate::bud::registry::BudRegistry::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1150,7 +1150,7 @@ impl AccountState {
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud3_registry: crate::storage::bud3::registry::Bud3Registry::default(),
+            bud: crate::bud::registry::BudRegistry::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1229,7 +1229,7 @@ impl AccountState {
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud3_registry: crate::storage::bud3::registry::Bud3Registry::default(),
+            bud: crate::bud::registry::BudRegistry::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1380,7 +1380,7 @@ impl AccountState {
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: snapshot.poa_compliance.clone().unwrap_or_default(),
             validator_directory: snapshot.validator_directory.clone().unwrap_or_default(),
-            bud3_registry: snapshot.bud3_registry.clone().unwrap_or_default(),
+            bud: snapshot.bud.clone().unwrap_or_default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: snapshot.burned_total,
             pending_poa_freezes: Vec::new(),
@@ -3078,14 +3078,12 @@ impl AccountState {
                 if tx.amount != 0 || tx.to != Address::zero() {
                     return Err("BNS set content requires zero amount and recipient".into());
                 }
-                let (name, cref): (
-                    String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
-                ) = crate::network::bounded_bincode::decode_bounded_bincode(
-                    &tx.data,
-                    crate::network::protocol::MAX_TX_SIZE,
-                )
-                .map_err(|e| format!("Invalid BNS set content data: {e}"))?;
+                let (name, cref): (String, Option<crate::bud::content_ref::ContentRef>) =
+                    crate::network::bounded_bincode::decode_bounded_bincode(
+                        &tx.data,
+                        crate::network::protocol::MAX_TX_SIZE,
+                    )
+                    .map_err(|e| format!("Invalid BNS set content data: {e}"))?;
                 if !crate::bns::BnsRegistry::is_valid_name(&name) {
                     return Err("Invalid BNS name".into());
                 }
@@ -3096,23 +3094,22 @@ impl AccountState {
                     return Err("BNS set content requires a live name owned by the signer".into());
                 }
                 if let Some(cref) = cref {
-                    let checked = crate::storage::bud3::content_ref::ContentRef::new(
+                    let checked = crate::bud::content_ref::ContentRef::new(
                         cref.content_id,
                         cref.object_commitment,
                         cref.nft_id,
                     )
-                    .map_err(|e| format!("Invalid B.U.D. 3.0 ContentRef: {e:?}"))?;
+                    .map_err(|e| format!("Invalid B.U.D. ContentRef: {e:?}"))?;
                     let obj = self
-                        .bud3_registry
+                        .bud
                         .object(&checked.object_commitment)
-                        .ok_or_else(|| "Unknown B.U.D. 3.0 object commitment".to_string())?;
+                        .ok_or_else(|| "Unknown B.U.D. object commitment".to_string())?;
                     if obj.record.content_id != checked.content_id {
                         return Err(
                             "BNS ContentRef does not match registered object ContentId".into()
                         );
                     }
-                    if checked.content_id.kind
-                        == crate::storage::bud3::content_id::ContentIdKind::Sealed
+                    if checked.content_id.kind == crate::bud::content_id::ContentIdKind::Sealed
                         && checked.nft_id.is_none()
                     {
                         return Err("Sealed BNS target requires an NFT binding".into());
@@ -3180,7 +3177,7 @@ impl AccountState {
                 let (parent, sub_label, _content): (
                     String,
                     String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                    Option<crate::bud::content_ref::ContentRef>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(
                     &tx.data,
                     crate::network::protocol::MAX_TX_SIZE,
@@ -4071,14 +4068,14 @@ impl AccountState {
         Ok(())
     }
 
-    /// The B.U.D. 3.0 epoch step, at the epoch boundary after the index
+    /// The B.U.D. epoch step, at the epoch boundary after the index
     /// moved: expire unpaid objects, close the audit windows that ended,
     /// settle repairs whose new shares all hold, then draw this epoch's
     /// audits. The audit seed binds the block entropy and the epoch, so no
     /// holder knows its audit before the epoch opens.
-    fn advance_bud3_epoch(&mut self) {
+    fn advance_bud_epoch(&mut self) {
         let epoch = self.epoch_index;
-        let registry = &mut self.bud3_registry;
+        let registry = &mut self.bud;
         if registry.is_empty() {
             return;
         }
@@ -4087,14 +4084,14 @@ impl AccountState {
         registry.retire_unacknowledged_repairs(epoch);
         registry.settle_repairs();
         let seed = crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_BUD3_AUDIT_SEED_V1",
+            b"BDLM_BUD_AUDIT_SEED_V1",
             &self.current_block_entropy,
             &epoch.to_le_bytes(),
         ]);
         registry.open_audits(
             &seed,
             epoch,
-            &crate::storage::bud3::registry::AuditParams::TESTNET_DEFAULT,
+            &crate::bud::registry::AuditParams::TESTNET_DEFAULT,
         );
     }
 
@@ -4171,7 +4168,7 @@ impl AccountState {
 
         // Validator directory changes requested an epoch ago take effect here.
         self.activate_validator_changes(chain_id);
-        self.advance_bud3_epoch();
+        self.advance_bud_epoch();
 
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary
@@ -6309,9 +6306,9 @@ impl AccountState {
             final_hasher.update(b"validator_directory_v1");
             final_hasher.update(self.validator_directory.root());
         }
-        if !self.bud3_registry.is_empty() {
-            final_hasher.update(b"bud3_registry_v1");
-            final_hasher.update(self.bud3_registry.state_root());
+        if !self.bud.is_empty() {
+            final_hasher.update(b"bud_v1");
+            final_hasher.update(self.bud.state_root());
         }
         if !self.execution_state.is_empty() {
             final_hasher.update(b"uel_execution_v1");
@@ -8406,7 +8403,7 @@ mod tests {
         let root_after_bns = state.calculate_state_root();
         assert_ne!(root_before, root_after_bns);
 
-        let cid = crate::storage::bud3::ContentId::from_public_digest([0x11; 32], 0);
+        let cid = crate::bud::ContentId::from_public_digest([0x11; 32], 0);
         state
             .nft_registry
             .mint(owner, cid, 1, Some("alice".into()))

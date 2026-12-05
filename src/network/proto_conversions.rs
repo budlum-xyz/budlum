@@ -83,12 +83,12 @@ fn decode_validator_tx(data: &[u8]) -> Result<crate::validators::ValidatorTx, St
         .map_err(|e| format!("Invalid validator transaction payload: {e}"))
 }
 
-/// The largest `StorageTx` v3 payload a peer may send.
+/// The largest `BudTx` payload a peer may send.
 const MAX_STORAGE_V3_TX_BYTES: usize = 1 << 20;
 
-fn decode_storage_v3_tx(data: &[u8]) -> Result<crate::storage::bud3::tx::StorageTxV3, String> {
+fn decode_bud_tx(data: &[u8]) -> Result<crate::bud::tx::BudTx, String> {
     decode_bounded_bincode(data, MAX_STORAGE_V3_TX_BYTES)
-        .map_err(|e| format!("Invalid StorageTx v3 payload: {e}"))
+        .map_err(|e| format!("Invalid BudTx payload: {e}"))
 }
 
 /// The largest `VerifyStarkTx` payload a peer may send.
@@ -380,13 +380,11 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::StorageV3(storage_tx) => (
-                pb::ProtoTransactionType::StorageV3 as i32,
-                Some(pb::proto_transaction::TypePayload::StorageV3(
-                    pb::ProtoStorageV3Tx {
-                        data: bincode_payload_or_log("StorageTxV3", storage_tx.as_ref()),
-                    },
-                )),
+            TransactionType::Bud(storage_tx) => (
+                pb::ProtoTransactionType::Bud as i32,
+                Some(pb::proto_transaction::TypePayload::Bud(pb::ProtoBudTx {
+                    data: bincode_payload_or_log("BudTx", storage_tx.as_ref()),
+                })),
             ),
             TransactionType::VerifyStark(verify_tx) => (
                 pb::ProtoTransactionType::VerifyStark as i32,
@@ -1284,9 +1282,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 return Err("BnsRegister is retired; a name is bought through an offer".into())
             }
             pb::ProtoTransactionType::BnsSetContent => TransactionType::BnsSetContent,
-            pb::ProtoTransactionType::BnsSetBud3Content => {
+            pb::ProtoTransactionType::BnsSetBudContent => {
                 return Err(
-                    "BnsSetBud3Content is retired; BnsSetContent carries the reference".into(),
+                    "BnsSetBudContent is retired; BnsSetContent carries the reference".into(),
                 )
             }
             pb::ProtoTransactionType::BnsRegisterSubdomain => TransactionType::BnsRegisterSubdomain,
@@ -1355,7 +1353,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 cid_bytes.copy_from_slice(&payload.cid);
                 TransactionType::AiOfferData {
-                    cid: crate::storage::bud3::ContentId::from_public_digest(cid_bytes, 0),
+                    cid: crate::bud::ContentId::from_public_digest(cid_bytes, 0),
                     price: payload.price,
                 }
             }
@@ -1381,7 +1379,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&payload.manifest_id);
-                    Some(crate::storage::bud3::ContentId::from_public_digest(arr, 0))
+                    Some(crate::bud::ContentId::from_public_digest(arr, 0))
                 };
                 TransactionType::BudlumxyzRegisterApp {
                     name: payload.name,
@@ -1460,12 +1458,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 };
                 TransactionType::Validator(decode_validator_tx(&payload.data)?)
             }
-            pb::ProtoTransactionType::StorageV3 => {
+            pb::ProtoTransactionType::Bud => {
                 let payload = match proto.type_payload {
-                    Some(pb::proto_transaction::TypePayload::StorageV3(p)) => p,
-                    _ => return Err("Missing or mismatched StorageV3 payload".into()),
+                    Some(pb::proto_transaction::TypePayload::Bud(p)) => p,
+                    _ => return Err("Missing or mismatched Bud payload".into()),
                 };
-                TransactionType::StorageV3(Box::new(decode_storage_v3_tx(&payload.data)?))
+                TransactionType::Bud(Box::new(decode_bud_tx(&payload.data)?))
             }
             pb::ProtoTransactionType::VerifyStark => {
                 let payload = match proto.type_payload {
@@ -1711,9 +1709,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                             })?;
                             Some(crate::ai_inference::perception::PerceptionRequest {
                                 asset_id: crate::pollen::AssetId(aid),
-                                content_id: crate::storage::bud3::ContentId::from_public_digest(
-                                    cid, 0,
-                                ),
+                                content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                                 kind,
                                 declared_units: p.declared_units,
                             })
@@ -3259,7 +3255,7 @@ mod tests {
                 external_state_root: [5u8; 32],
             }),
             TransactionType::AiOfferData {
-                cid: crate::storage::bud3::ContentId::from_public_digest([7u8; 32], 0),
+                cid: crate::bud::ContentId::from_public_digest([7u8; 32], 0),
                 price: 500,
             },
             TransactionType::AiPurchaseData { offer_id: 888 },
@@ -3267,9 +3263,7 @@ mod tests {
                 name: "BudApp".into(),
                 category: crate::budlumxyz::types::AppCategory::DeFi,
                 website_url: "https://budlum.ai".into(),
-                manifest_id: Some(crate::storage::bud3::ContentId::from_public_digest(
-                    [8u8; 32], 0,
-                )),
+                manifest_id: Some(crate::bud::ContentId::from_public_digest([8u8; 32], 0)),
             },
             TransactionType::BudlumxyzAttestApp { app_id: 4242 },
             TransactionType::AiModelRegister(crate::ai::types::AiModelSpec {

@@ -13,6 +13,7 @@ use crate::ai::types::{
 };
 use crate::ai_inference::effort::EffortTier;
 use crate::ai_inference::perception::{ModalitySet, PerceptionKind, PerceptionRequest};
+use crate::bud::ContentId;
 use crate::chain::blockchain::Blockchain;
 use crate::chain::chain_actor::ChainActor;
 use crate::consensus::pow::PoWEngine;
@@ -20,7 +21,6 @@ use crate::core::address::Address;
 use crate::network::node::Node;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
-use crate::storage::bud3::ContentId;
 
 struct AiRpcFixture {
     server: RpcServer,

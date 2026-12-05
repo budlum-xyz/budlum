@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "B.U.D. 3.0 A0 codec registry: the frozen decoders and the candidate encoders"
+description = "B.U.D. A0 codec registry: the frozen decoders and the candidate encoders"
 
 [dependencies]
 # Encoder only. Compressor output may differ between versions; the decoder

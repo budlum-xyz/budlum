@@ -1,4 +1,4 @@
-//! Pure-Rust lossless codec transforms and decoders for B.U.D. 3.0 codecs `2..=8` and `10..=26`.
+//! Pure-Rust lossless codec transforms and decoders for B.U.D. codecs `2..=8` and `10..=26`.
 //!
 //! Every codec frames its transformed stream with an explicit versioned header tag
 //! equal to its [`CodecId`] byte, enforces the caller-supplied `content_len` ceiling

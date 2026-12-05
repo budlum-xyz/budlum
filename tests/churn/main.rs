@@ -3,20 +3,20 @@
 //!
 //! Runs `N` Full validators and `M` Mobile validators inside one deterministic
 //! process with configurable message latency, packet loss, random departure and
-//! return, checkpoint finality seat handover, B.U.D. 3.0 custody/repair
+//! return, checkpoint finality seat handover, B.U.D. custody/repair
 //! handovers, 1-block `PresenceAggregate` fallback, and 40-block disaster
 //! recovery mode (`budlum_finality_stalled`).
 
 use std::collections::BTreeSet;
 
+use budlum_core::bud::custody::CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS;
+use budlum_core::bud::limits::{BudLimits, Profile};
+use budlum_core::bud::pipeline::prepare_public_upload;
+use budlum_core::bud::placement::{Class as StorageClass, Share};
+use budlum_core::bud::registry::{BudRegistry, ShareStatus};
+use budlum_core::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use budlum_core::consensus::{MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS};
 use budlum_core::core::metrics::Metrics;
-use budlum_core::storage::bud3::custody::CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS;
-use budlum_core::storage::bud3::limits::{Bud3Limits, Profile};
-use budlum_core::storage::bud3::pipeline::prepare_public_upload;
-use budlum_core::storage::bud3::placement::{Class as StorageClass, Share};
-use budlum_core::storage::bud3::registry::{Bud3Registry, ShareStatus};
-use budlum_core::storage::bud3::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use budlum_core::validators::handover::{
     handover_custody_assignments, handover_repair_tasks, handover_spec,
     proposer_round_for_timestamps, select_round_proposer, DutyKind, HandoverBound,
@@ -345,15 +345,14 @@ fn custody_assignment_handover_after_3_epochs() {
         handover_spec(DutyKind::NewCustodyAssignment).bound,
         HandoverBound::Epochs(CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS)
     );
-    let mut registry = Bud3Registry::default();
+    let mut registry = BudRegistry::default();
     let owner = [0x99; 32];
     let v1 = [0xA1; 32];
     let v2 = [0xA2; 32];
     let v3 = [0xA3; 32];
 
-    let payload = b"bud3 custody handover test payload".repeat(16);
-    let upload =
-        prepare_public_upload(&payload, &TEST_PROFILE, &Bud3Limits::default(), 12).unwrap();
+    let payload = b"bud custody handover test payload".repeat(16);
+    let upload = prepare_public_upload(&payload, &TEST_PROFILE, &BudLimits::default(), 12).unwrap();
     let key = upload.record.commitment;
     let seg_count = u64::try_from(upload.segments.len()).unwrap_or(0);
     let shares: Vec<(u64, Share)> = (0..seg_count)

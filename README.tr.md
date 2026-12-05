@@ -130,7 +130,7 @@ olgu koddur, diyagram ise hatadır.
 ## Operatör senaryoları (kod örnekleri ve geçmiş ölçüm)
 
 Aşağıdaki yollar depodaki kodu anlatır; herkese açık ağ provası değildir.
-Depolama karşılaştırması geçmiş bir CI işine atıfta bulunur; B.U.D. 3.0'ın
+Depolama karşılaştırması geçmiş bir CI işine atıfta bulunur; B.U.D.'ın
 güncel ölçümü veya açılış kapısı kanıtı değildir. Diğer örnekler yeni bir
 performans ölçümü içermez.
 
@@ -188,7 +188,7 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | Katman | Bu depoda | Ne olduğu |
 | --- | --- | --- |
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK yerlisi sanal makine: belirlenimli ISA, gaz ölçümlü VM, derleyici ve bir Plonky3 STARK kanıtlayıcı/doğrulayıcı |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
+| **B.U.D.** | [`src/bud/`](src/bud) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Kapalı devre yapay zeka katmanı: model kayıt defteri, operatör hesaplama teminatı, çaba kademeleri, Pollen ile kapılanan veri erişimi, algı beyanları (V3), SocialFi çıktı köprüsü. Zincir dışı çalışma alanı: [`crates/ai-inference/`](crates/ai-inference) |
 | **Pollen** | [`src/pollen/`](src/pollen) | Rıza ile kapılanan veri pazarı, izinler, şifreleme ve yapay zeka katmanının geçmek zorunda olduğu kapı |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` adlandırması: kayıt, alt alanlar, içerik ve depolama kayıtları |
@@ -487,7 +487,7 @@ PoW/PoS/PoA/BFT motorları, melez kesinlik <!-- claim:L-FINALITY-01 -->, domain
 bağdaştırıcıları, köprü kodu, teminat kaydı, BudZero kanıtlayıcısı, B.U.D.
 depolama modülleri, BNS, pazar ve SocialFi modülleri, EVM zincir bağdaştırıcısı,
 tokenomi ve anlık görüntüler depoda bulunur. Kodun varlığı; köprünün, birleşik
-B.U.D. 3.0 üretim yolunun, ortamlar arası yürütmenin veya fiziksel cihazlarla
+B.U.D. üretim yolunun, ortamlar arası yürütmenin veya fiziksel cihazlarla
 testnet provasının geçtiği anlamına **gelmez**. Gereken kanıtlar için
 açılış kapısı kaydına (operatör çalışma deposunda tutulur) bakın.
 
@@ -517,7 +517,7 @@ etmeyecektir.
 | [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Topluluk beklentileri |
 | [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Düğüm rolleri ve işletme gereksinimleri |
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Yapay zeka katmanının tam olarak neyi doğrulayıp neyi doğrulamadığı |
-| [docs/STORAGE.md](docs/STORAGE.md) | Tek depolama sistemi (B.U.D. 3.0), yapım aşamasında |
+| [docs/BUD.md](docs/BUD.md) | B.U.D. (Broad Universal Database), tek depolama sistemi |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, kanıtlayıcı ve doğrulayıcı tasarımı |
 
 ---

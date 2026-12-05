@@ -25,7 +25,7 @@
 //! windows ([`class`]) and the presence preimage, message, signal and network
 //! hint ([`presence`], section 7.8).
 //! The transaction, signature, handoff-certificate, checkpoint-certificate and
-//! B.U.D. 3.0 symbol/share/proof types follow in later slices of the same
+//! B.U.D. symbol/share/proof types follow in later slices of the same
 //! package; each move has to keep the wire shape byte-identical, so they move
 //! one at a time rather than together.
 //!

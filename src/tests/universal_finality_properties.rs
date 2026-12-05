@@ -1066,10 +1066,10 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
         )
         .expect("exact IPFS payload preimage accepted");
 
-    // 4. B.U.D. 3.0 custody proof yields ErasureVerified and rejects non-Bud3 networks.
-    let bud3_replica = StorageReplica {
-        network: StorageNetworkKind::Bud3,
-        domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+    // 4. B.U.D. custody proof yields ErasureVerified and rejects non-Bud networks.
+    let bud_replica = StorageReplica {
+        network: StorageNetworkKind::Bud,
+        domain_id: StorageNetworkKind::Bud.default_domain_id(),
         native_locator: String::from("chunk-manifest-0001"),
         verification: VerificationStrength::ErasureVerified,
         available: true,
@@ -1078,14 +1078,14 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
     fabric
         .verify_and_attach_replica(
             &digest,
-            bud3_replica,
-            &StorageReplicaProof::Bud3Custody {
+            bud_replica,
+            &StorageReplicaProof::BudCustody {
                 data_shards: 4,
                 parity_shards: 2,
                 custody_merkle_root: [0x99; 32],
             },
         )
-        .expect("valid B.U.D. 3.0 custody proof accepted");
+        .expect("valid B.U.D. custody proof accepted");
 }
 
 #[test]

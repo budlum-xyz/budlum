@@ -3,7 +3,7 @@
 //! reads the RPC answers into the proof type, and hands each decision to the
 //! function in this module that has a test.
 //!
-//! Still absent, and named so they are not mistaken for done: the B.U.D. 3.0
+//! Still absent, and named so they are not mistaken for done: the B.U.D.
 //! content source (the binary uses a directory source today and refuses to
 //! start without one), the light client that would fill `PinnedHeaderRoots`
 //! with verified roots and epochs, the sealed-content symbol-bundle path, TLS

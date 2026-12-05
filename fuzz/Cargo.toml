@@ -174,15 +174,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "bud3_bof1_decode"
-path = "fuzz_targets/bud3_bof1_decode.rs"
+name = "bud_bof1_decode"
+path = "fuzz_targets/bud_bof1_decode.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "bud3_symbol_decode"
-path = "fuzz_targets/bud3_symbol_decode.rs"
+name = "bud_symbol_decode"
+path = "fuzz_targets/bud_symbol_decode.rs"
 test = false
 doc = false
 bench = false
@@ -202,8 +202,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "bud3_qr_frame_decode"
-path = "fuzz_targets/bud3_qr_frame_decode.rs"
+name = "bud_qr_frame_decode"
+path = "fuzz_targets/bud_qr_frame_decode.rs"
 test = false
 doc = false
 bench = false

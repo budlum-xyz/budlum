@@ -305,18 +305,18 @@ pub struct Metrics {
     /// cleared or completed. The worker logs it once per pass; this gauge is
     /// the count an alert can page on.
     pub relay_inflight_reservations: IntGauge,
-    /// Live B.U.D. 3.0 objects in the rooted registry.
-    pub bud3_objects: IntGauge,
+    /// Live B.U.D. objects in the rooted registry.
+    pub bud_objects: IntGauge,
     /// Segments with at least one lost share.
     ///
-    /// Distinct from [`Self::bud3_repair_backlog`] on purpose: repair is lazy
+    /// Distinct from [`Self::bud_repair_backlog`] on purpose: repair is lazy
     /// and fires at `f / 2` lost shares, so a segment can be deteriorating
     /// while no task is open. The first gauge is the warning, the second is
     /// the work.
-    pub bud3_segments_at_risk: IntGauge,
+    pub bud_segments_at_risk: IntGauge,
     /// Segments that have reached the repair threshold and have an open
     /// repair task.
-    pub bud3_repair_backlog: IntGauge,
+    pub bud_repair_backlog: IntGauge,
     /// Age of a currently open custody audit, sampled in seconds.
     ///
     /// The age is derived from the canonical audit deadline and class window;
@@ -326,14 +326,14 @@ pub struct Metrics {
     /// distribution: "are holders answering inside their window" is answered
     /// by a high quantile against the window length, not by the age of the
     /// oldest audit.
-    pub bud3_audit_latency_seconds: Histogram,
+    pub bud_audit_latency_seconds: Histogram,
     /// Live custody bytes per validator class (`class="full"` and
     /// `class="mobile"`).
     ///
     /// The class split is the point: the mobile floor is a promise about how
     /// much of the network's custody sits on phones, and a single total
     /// hides it.
-    pub bud3_custody_bytes: IntGaugeVec,
+    pub bud_custody_bytes: IntGaugeVec,
 }
 
 impl Metrics {
@@ -873,32 +873,32 @@ impl Metrics {
             "budlum_relay_inflight_reservations",
             "Relayer reservations whose external action is in flight and needs an operator",
         )?;
-        let bud3_objects = IntGauge::new(
-            "budlum_bud3_objects",
-            "Live B.U.D. 3.0 objects in the rooted registry",
+        let bud_objects = IntGauge::new(
+            "budlum_bud_objects",
+            "Live B.U.D. objects in the rooted registry",
         )?;
-        let bud3_segments_at_risk = IntGauge::new(
-            "budlum_bud3_segments_at_risk",
-            "B.U.D. 3.0 segments with at least one lost share",
+        let bud_segments_at_risk = IntGauge::new(
+            "budlum_bud_segments_at_risk",
+            "B.U.D. segments with at least one lost share",
         )?;
-        let bud3_repair_backlog = IntGauge::new(
-            "budlum_bud3_repair_backlog",
-            "B.U.D. 3.0 segments past the repair threshold with an open repair task",
+        let bud_repair_backlog = IntGauge::new(
+            "budlum_bud_repair_backlog",
+            "B.U.D. segments past the repair threshold with an open repair task",
         )?;
-        let bud3_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
-            "budlum_bud3_audit_latency_seconds",
-            "Age of a currently open B.U.D. 3.0 custody audit in seconds",
+        let bud_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
+            "budlum_bud_audit_latency_seconds",
+            "Age of a currently open B.U.D. custody audit in seconds",
         ))?;
-        let bud3_custody_bytes = IntGaugeVec::new(
+        let bud_custody_bytes = IntGaugeVec::new(
             prometheus::Opts::new(
-                "budlum_bud3_custody_bytes",
-                "B.U.D. 3.0 custody bytes required by live placement per validator class",
+                "budlum_bud_custody_bytes",
+                "B.U.D. custody bytes required by live placement per validator class",
             ),
             &["class"],
         )?;
-        bud3_custody_bytes.with_label_values(&["full"]).set(0);
-        bud3_custody_bytes.with_label_values(&["mobile"]).set(0);
-        bud3_custody_bytes
+        bud_custody_bytes.with_label_values(&["full"]).set(0);
+        bud_custody_bytes.with_label_values(&["mobile"]).set(0);
+        bud_custody_bytes
             .with_label_values(&["mobile_opportunistic"])
             .set(0);
 
@@ -1040,11 +1040,11 @@ impl Metrics {
         registry.register(Box::new(state_root_mismatch_total.clone()))?;
         registry.register(Box::new(relay_reservations.clone()))?;
         registry.register(Box::new(relay_inflight_reservations.clone()))?;
-        registry.register(Box::new(bud3_objects.clone()))?;
-        registry.register(Box::new(bud3_segments_at_risk.clone()))?;
-        registry.register(Box::new(bud3_repair_backlog.clone()))?;
-        registry.register(Box::new(bud3_audit_latency_seconds.clone()))?;
-        registry.register(Box::new(bud3_custody_bytes.clone()))?;
+        registry.register(Box::new(bud_objects.clone()))?;
+        registry.register(Box::new(bud_segments_at_risk.clone()))?;
+        registry.register(Box::new(bud_repair_backlog.clone()))?;
+        registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
+        registry.register(Box::new(bud_custody_bytes.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1186,11 +1186,11 @@ impl Metrics {
             state_root_mismatch_total,
             relay_reservations,
             relay_inflight_reservations,
-            bud3_objects,
-            bud3_segments_at_risk,
-            bud3_repair_backlog,
-            bud3_audit_latency_seconds,
-            bud3_custody_bytes,
+            bud_objects,
+            bud_segments_at_risk,
+            bud_repair_backlog,
+            bud_audit_latency_seconds,
+            bud_custody_bytes,
         })
     }
 
@@ -1390,11 +1390,11 @@ mod tests {
             "budlum_state_root_mismatch_total",
             "budlum_relay_reservations",
             "budlum_relay_inflight_reservations",
-            "budlum_bud3_objects",
-            "budlum_bud3_segments_at_risk",
-            "budlum_bud3_repair_backlog",
-            "budlum_bud3_audit_latency_seconds",
-            "budlum_bud3_custody_bytes",
+            "budlum_bud_objects",
+            "budlum_bud_segments_at_risk",
+            "budlum_bud_repair_backlog",
+            "budlum_bud_audit_latency_seconds",
+            "budlum_bud_custody_bytes",
         ] {
             assert!(
                 scrape.contains(name),

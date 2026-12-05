@@ -580,7 +580,7 @@ pub enum TransactionType {
     UniversalRelay(ExternalTransaction),
     RelayerResult(RelayerExternalResult),
     AiOfferData {
-        cid: crate::storage::bud3::ContentId,
+        cid: crate::bud::ContentId,
         price: u64,
     },
     AiPurchaseData {
@@ -590,7 +590,7 @@ pub enum TransactionType {
         name: String,
         category: crate::budlumxyz::types::AppCategory,
         website_url: String,
-        manifest_id: Option<crate::storage::bud3::ContentId>,
+        manifest_id: Option<crate::bud::ContentId>,
     },
     /// The developer's own claim that an app record is theirs.
     ///
@@ -827,9 +827,9 @@ pub enum TransactionType {
     /// except for the quota update, whose payload names the owner and carries
     /// the operator key's signature.
     Validator(crate::validators::ValidatorTx),
-    /// The B.U.D. 3.0 storage door (`StorageTx` v3). The signer is
+    /// The B.U.D. storage door (`BudTx`). The signer is
     /// `tx.from`. Appended last because `bincode` encodes the variant index.
-    StorageV3(Box<crate::storage::bud3::tx::StorageTxV3>),
+    Bud(Box<crate::bud::tx::BudTx>),
     /// Phase 5 split-STARK verification transaction. Carries commitments,
     /// public values, and out-of-domain opened values (zero FRI proof bytes);
     /// the corresponding `Claim::Poly` digest travels in `tx.claim_refs` and
@@ -2737,7 +2737,7 @@ impl Transaction {
                 schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
             }
             // A registry write; a proof batch also hashes Merkle paths.
-            TransactionType::StorageV3(_) => schedule.contract_call_gas * 2,
+            TransactionType::Bud(_) => schedule.contract_call_gas * 2,
             // Stage 2 (`verify_algebra`) constraint evaluation without FRI.
             TransactionType::VerifyStark(_) => schedule.contract_call_gas,
             TransactionType::RoleBond { .. } => schedule.contract_call_gas,
@@ -3240,7 +3240,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::RoleUnbond { .. } => 67,
         TransactionType::RoleWithdraw { .. } => 68,
         TransactionType::Validator(_) => 69,
-        TransactionType::StorageV3(_) => 70,
+        TransactionType::Bud(_) => 70,
         TransactionType::BnsCreateOffer => 71,
         TransactionType::BnsCancelOffer => 72,
         TransactionType::BnsBuyName => 73,
@@ -3986,9 +3986,9 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         TransactionType::Validator(validator_tx) => encode_validator_tx(validator_tx, out),
         // The whole payload is signed: its canonical bincode bytes,
         // length-prefixed.
-        TransactionType::StorageV3(storage_tx) => {
+        TransactionType::Bud(storage_tx) => {
             put_u8(out, 70);
-            encode_storage_v3_tx(storage_tx, out);
+            encode_bud_tx(storage_tx, out);
         }
         TransactionType::VerifyStark(verify_tx) => {
             put_u8(out, 80);
@@ -4434,14 +4434,11 @@ fn encode_proof_market_tx(tx: &crate::settlement::proof_market::ProofMarketTx, o
     }
 }
 
-/// Canonical preimage of a B.U.D. 3.0 storage transaction. Every pub field of
+/// Canonical preimage of a B.U.D. storage transaction. Every pub field of
 /// every carried variant and struct is written explicitly; nothing is bincode-ed
 /// (enforced by `wire-fields-are-signed`).
-fn encode_storage_v3_content_id(
-    content_id: &crate::storage::bud3::content_id::ContentId,
-    out: &mut Vec<u8>,
-) {
-    use crate::storage::bud3::content_id::ContentIdKind;
+fn encode_bud_content_id(content_id: &crate::bud::content_id::ContentId, out: &mut Vec<u8>) {
+    use crate::bud::content_id::ContentIdKind;
     match content_id.kind {
         ContentIdKind::Public => put_u8(out, 0),
         ContentIdKind::Sealed => put_u8(out, 1),
@@ -4450,7 +4447,7 @@ fn encode_storage_v3_content_id(
     put_u64(out, content_id.len);
 }
 
-fn encode_storage_v3_profile(profile: &crate::storage::bud3::limits::Profile, out: &mut Vec<u8>) {
+fn encode_bud_profile(profile: &crate::bud::limits::Profile, out: &mut Vec<u8>) {
     out.extend_from_slice(&profile.id.to_le_bytes());
     put_u8(out, profile.qr_version);
     out.extend_from_slice(&profile.symbol_size.to_le_bytes());
@@ -4458,14 +4455,11 @@ fn encode_storage_v3_profile(profile: &crate::storage::bud3::limits::Profile, ou
     put_u32(out, profile.k_max);
 }
 
-fn encode_storage_v3_record(
-    record: &crate::storage::bud3::pipeline::ObjectRecord,
-    out: &mut Vec<u8>,
-) {
-    encode_storage_v3_content_id(&record.content_id, out);
+fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<u8>) {
+    encode_bud_content_id(&record.content_id, out);
     put_u64(out, record.object_len);
     put_fixed(out, &record.commitment);
-    encode_storage_v3_profile(&record.profile, out);
+    encode_bud_profile(&record.profile, out);
     out.extend_from_slice(&record.codec.to_le_bytes());
     put_u32(out, record.symbols_per_segment);
     put_u64(out, record.symbol_roots.len() as u64);
@@ -4474,8 +4468,8 @@ fn encode_storage_v3_record(
     }
 }
 
-fn encode_storage_v3_share(share: &crate::storage::bud3::placement::Share, out: &mut Vec<u8>) {
-    use crate::storage::bud3::placement::Class;
+fn encode_bud_share(share: &crate::bud::placement::Share, out: &mut Vec<u8>) {
+    use crate::bud::placement::Class;
     put_fixed(out, &share.validator);
     match share.class {
         Class::Full => put_u8(out, 0),
@@ -4485,7 +4479,7 @@ fn encode_storage_v3_share(share: &crate::storage::bud3::placement::Share, out: 
     put_u32(out, share.symbols);
 }
 
-fn encode_storage_v3_proof(proof: &crate::storage::bud3::custody::CustodyProof, out: &mut Vec<u8>) {
+fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
     put_u64(out, proof.position);
@@ -4501,17 +4495,14 @@ fn encode_storage_v3_proof(proof: &crate::storage::bud3::custody::CustodyProof, 
     }
 }
 
-fn encode_storage_v3_grant_row(row: &crate::storage::bud3::grants::GrantRow, out: &mut Vec<u8>) {
+fn encode_bud_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
     put_fixed(out, &row.grant_tag);
     put_bytes(out, &row.one_time_pk);
     put_bytes(out, &row.sealed_key_package);
     put_u64(out, row.expires_at_epoch);
 }
 
-fn encode_storage_v3_shred_auth(
-    auth: &crate::storage::bud3::delete::GrantShredAuth,
-    out: &mut Vec<u8>,
-) {
+fn encode_bud_shred_auth(auth: &crate::bud::delete::GrantShredAuth, out: &mut Vec<u8>) {
     put_fixed(out, &auth.grant_tag);
     put_bytes(out, &auth.one_time_signature);
 }
@@ -4560,36 +4551,36 @@ fn encode_verify_stark_tx(
     put_opt_ext_slice(out, tx.opened_values.random.as_ref());
 }
 
-fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Vec<u8>) {
-    use crate::storage::bud3::tx::StorageTxV3;
+fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
+    use crate::bud::tx::BudTx;
     match tx {
-        StorageTxV3::RegisterObject {
+        BudTx::RegisterObject {
             record,
             shares,
             lifetime_epochs,
         } => {
             put_u8(out, 0);
-            encode_storage_v3_record(record, out);
+            encode_bud_record(record, out);
             put_u64(out, shares.len() as u64);
             for (seg, share) in shares {
                 put_u64(out, *seg);
-                encode_storage_v3_share(share, out);
+                encode_bud_share(share, out);
             }
             put_u64(out, *lifetime_epochs);
         }
-        StorageTxV3::CustodyAck { object } => {
+        BudTx::CustodyAck { object } => {
             put_u8(out, 1);
             put_fixed(out, object);
         }
-        StorageTxV3::CustodyProofBatch { proofs } => {
+        BudTx::CustodyProofBatch { proofs } => {
             put_u8(out, 2);
             put_u64(out, proofs.len() as u64);
             for (object, proof) in proofs {
                 put_fixed(out, object);
-                encode_storage_v3_proof(proof, out);
+                encode_bud_proof(proof, out);
             }
         }
-        StorageTxV3::RecordRepair {
+        BudTx::RecordRepair {
             object,
             segment,
             new_shares,
@@ -4602,7 +4593,7 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_u64(out, *segment);
             put_u64(out, new_shares.len() as u64);
             for share in new_shares {
-                encode_storage_v3_share(share, out);
+                encode_bud_share(share, out);
             }
             put_u64(out, new_symbols.len() as u64);
             for sym in new_symbols {
@@ -4612,7 +4603,7 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             }
             put_fixed(out, new_root);
             match witness {
-                crate::storage::bud3::repair::RepairWitness::ProvenSymbols(proofs) => {
+                crate::bud::repair::RepairWitness::ProvenSymbols(proofs) => {
                     put_u8(out, 0);
                     put_u64(out, u64::try_from(proofs.len()).unwrap_or(u64::MAX));
                     for p in proofs {
@@ -4633,7 +4624,7 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
                         put_bytes(out, &p.symbol.data);
                     }
                 }
-                crate::storage::bud3::repair::RepairWitness::ValidatorAttestations(atts) => {
+                crate::bud::repair::RepairWitness::ValidatorAttestations(atts) => {
                     put_u8(out, 1);
                     put_u64(out, u64::try_from(atts.len()).unwrap_or(u64::MAX));
                     for att in atts {
@@ -4643,20 +4634,20 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
                 }
             }
         }
-        StorageTxV3::BindNft { nft, object } => {
+        BudTx::BindNft { nft, object } => {
             put_u8(out, 4);
             put_fixed(out, nft);
             put_fixed(out, object);
         }
-        StorageTxV3::BurnReference { nft } => {
+        BudTx::BurnReference { nft } => {
             put_u8(out, 5);
             put_fixed(out, nft);
         }
-        StorageTxV3::DeleteObject { object } => {
+        BudTx::DeleteObject { object } => {
             put_u8(out, 14);
             put_fixed(out, object);
         }
-        StorageTxV3::RenewObject {
+        BudTx::RenewObject {
             object,
             extra_epochs,
         } => {
@@ -4664,11 +4655,11 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_fixed(out, object);
             put_u64(out, *extra_epochs);
         }
-        StorageTxV3::DeclineContent { content } => {
+        BudTx::DeclineContent { content } => {
             put_u8(out, 7);
-            encode_storage_v3_content_id(content, out);
+            encode_bud_content_id(content, out);
         }
-        StorageTxV3::IssueViewGrant {
+        BudTx::IssueViewGrant {
             nft,
             grant_nonce,
             row,
@@ -4676,9 +4667,9 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_u8(out, 8);
             put_fixed(out, nft);
             put_fixed(out, grant_nonce);
-            encode_storage_v3_grant_row(row, out);
+            encode_bud_grant_row(row, out);
         }
-        StorageTxV3::RevokeViewGrant {
+        BudTx::RevokeViewGrant {
             grant_tag,
             one_time_signature,
         } => {
@@ -4686,15 +4677,15 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_fixed(out, grant_tag);
             put_bytes(out, one_time_signature);
         }
-        StorageTxV3::SocialDelete { nft, grant_shreds } => {
+        BudTx::SocialDelete { nft, grant_shreds } => {
             put_u8(out, 10);
             put_fixed(out, nft);
             put_u64(out, grant_shreds.len() as u64);
             for auth in grant_shreds {
-                encode_storage_v3_shred_auth(auth, out);
+                encode_bud_shred_auth(auth, out);
             }
         }
-        StorageTxV3::ReleaseShares {
+        BudTx::ReleaseShares {
             object,
             segment,
             lower_quota_bytes,
@@ -4710,7 +4701,7 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             }
             put_u64(out, *lower_quota_bytes);
         }
-        StorageTxV3::ReplaceObject {
+        BudTx::ReplaceObject {
             old_object,
             new_record,
             new_shares,
@@ -4719,22 +4710,22 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
         } => {
             put_u8(out, 12);
             put_fixed(out, old_object);
-            encode_storage_v3_record(new_record, out);
+            encode_bud_record(new_record, out);
             put_u64(out, new_shares.len() as u64);
             for (seg, share) in new_shares {
                 put_u64(out, *seg);
-                encode_storage_v3_share(share, out);
+                encode_bud_share(share, out);
             }
             put_u64(out, attestations.len() as u64);
             for att in attestations {
                 put_fixed(out, &att.validator);
-                encode_storage_v3_content_id(&att.verified_content_id, out);
+                encode_bud_content_id(&att.verified_content_id, out);
                 put_fixed(out, &att.new_commitment);
                 put_bytes(out, &att.signature);
             }
             put_u64(out, *proposer_stake);
         }
-        StorageTxV3::PayFallbackView {
+        BudTx::PayFallbackView {
             object,
             receipt_id,
             amount_atoms,

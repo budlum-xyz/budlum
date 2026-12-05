@@ -561,7 +561,7 @@ mod tests {
     fn text_perception() -> crate::ai_inference::perception::PerceptionRequest {
         crate::ai_inference::perception::PerceptionRequest {
             asset_id: crate::pollen::AssetId([1; 32]),
-            content_id: crate::storage::bud3::ContentId::from_public_digest([2; 32], 0),
+            content_id: crate::bud::ContentId::from_public_digest([2; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }

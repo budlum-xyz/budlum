@@ -35,7 +35,7 @@
 //! | `ProofClaimKey` | `"<domain>:<target height>"` |
 //! | `IpAddr` | canonical IPv4/IPv6 string |
 //! | `([u8; 32], u64)` | `"<hash hex>:<index>"` |
-//! | `bud3::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
+//! | `bud::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
 //!
 //! The parser is strict: wrong length, non-hex characters, a missing tuple
 //! part or a duplicate key is a deserialisation error, never a silent skip.
@@ -62,9 +62,9 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::ai::types::AiRequestId;
+use crate::bud::ContentId;
 use crate::core::Address;
 use crate::domain::types::DomainId;
-use crate::storage::bud3::ContentId;
 
 /// A map key with a canonical string form for human-readable formats.
 ///

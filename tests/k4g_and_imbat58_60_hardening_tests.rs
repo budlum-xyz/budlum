@@ -1,4 +1,5 @@
 use budlum_core::bns::registry::BnsRegistry;
+use budlum_core::bud::ContentId;
 use budlum_core::core::address::Address;
 use budlum_core::pollen::offers::MarketplaceRegistry;
 use budlum_core::relayer::policy::{
@@ -9,8 +10,7 @@ use budlum_core::settlement::liquidation_proof::{
     evaluate_quote_against_proven_twap, AmmReserveSnapshot, LiquidationError,
     DEFAULT_QUOTE_DEVIATION_WARN_BPS,
 };
-use budlum_core::socialfi::nft_folders::{NftFolderRegistry, SocialFiBud3Error};
-use budlum_core::storage::bud3::ContentId;
+use budlum_core::socialfi::nft_folders::{NftFolderRegistry, SocialFiBudError};
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -163,7 +163,7 @@ fn imbat58_59_checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
     );
     assert_eq!(
         folders.create_folder(addr(0x11), "vault"),
-        Err(SocialFiBud3Error::FolderLimitExceeded)
+        Err(SocialFiBudError::FolderLimitExceeded)
     );
 
     // 2. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.

@@ -630,7 +630,7 @@ mod tests {
     // - the transaction door: ids must be the sender's own, read from
     //   NftRegistry, checked on every operation.
 
-    use crate::storage::bud3::ContentId;
+    use crate::bud::ContentId;
 
     fn minted(nfts: &mut crate::socialfi::NftRegistry, owner: &Address, tag: &str) -> u64 {
         nfts.mint(*owner, ContentId::public(tag.as_bytes()), 0, None)

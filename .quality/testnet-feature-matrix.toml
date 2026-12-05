@@ -20,9 +20,9 @@ state = "closed"
 evidence = "app_binding_is_closed_on_testnet"
 
 [[feature]]
-id = "bud3_live"
+id = "bud_live"
 state = "closed"
-evidence = "bud3_live_is_closed_on_testnet"
+evidence = "bud_live_is_closed_on_testnet"
 
 [[feature]]
 id = "cairo"

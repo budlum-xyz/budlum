@@ -39,9 +39,9 @@
 //! `AiInferenceRequest::perception`, and refused or admitted by
 //! `ai_inference::admit_inference_request` on both executor paths.
 
+use crate::bud::ContentId;
 use crate::core::hash::hash_fields_bytes;
 use crate::pollen::AssetId;
-use crate::storage::bud3::ContentId;
 
 /// Alias for perception data-asset identifiers.
 ///

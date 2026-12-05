@@ -1928,10 +1928,10 @@ mod rpc_tests {
         );
     }
 
-    /// Public B.U.D. 3.0 reads consult the actor's state-rooted registry;
+    /// Public B.U.D. reads consult the actor's state-rooted registry;
     /// an empty ledger is not an unavailable actor or fabricated custody.
     #[tokio::test]
-    async fn rpc_bud3_reads_consensus_state_and_validate_identifiers() {
+    async fn rpc_bud_reads_consensus_state_and_validate_identifiers() {
         let (server, _chain) = setup().await;
         let id = format!("0x{}", hex::encode([3u8; 32]));
         let custody = server.storage_get_custody(id.clone()).await.unwrap();
@@ -1955,22 +1955,22 @@ mod rpc_tests {
     }
 
     #[tokio::test]
-    async fn rpc_bud3_live_symbols_content_placement_nft_and_bns_end_to_end() {
-        use crate::consensus::pow::PoWEngine;
-        use crate::socialfi::nft_folders::derive_bud3_nft_id;
-        use crate::storage::bud3::content_id::ContentKey;
-        use crate::storage::bud3::content_ref::ContentRef;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_public_upload, prepare_sealed_upload};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::seal::SEAL_SALT_LEN;
-        use crate::storage::bud3::symbol_protocol::{
+    async fn rpc_bud_live_symbols_content_placement_nft_and_bns_end_to_end() {
+        use crate::bud::content_id::ContentKey;
+        use crate::bud::content_ref::ContentRef;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_public_upload, prepare_sealed_upload};
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::seal::SEAL_SALT_LEN;
+        use crate::bud::symbol_protocol::{
             build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
             VerifiedSymbolItem,
         };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::bud3::ContentId;
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
+        use crate::bud::ContentId;
+        use crate::consensus::pow::PoWEngine;
+        use crate::socialfi::nft_folders::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -1979,9 +1979,8 @@ mod rpc_tests {
             fps: 10,
             k_max: 16,
         };
-        let payload =
-            b"B.U.D. 3.0 live node retrieval, NFT binding, and verifiable symbols".repeat(4);
-        let pub_up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let payload = b"B.U.D. live node retrieval, NFT binding, and verifiable symbols".repeat(4);
+        let pub_up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 8).unwrap();
         let pub_key = pub_up.record.commitment;
 
         let sealed_up = prepare_sealed_upload(
@@ -1989,7 +1988,7 @@ mod rpc_tests {
             &ContentKey([0x55u8; 32]),
             [0x66u8; SEAL_SALT_LEN],
             &profile,
-            &Bud3Limits::default(),
+            &BudLimits::default(),
             8,
         )
         .unwrap();
@@ -2023,11 +2022,11 @@ mod rpc_tests {
             ),
         ];
         bc.state
-            .bud3_registry
+            .bud
             .register_object(alice.0, pub_up.record.clone(), shares.clone(), 0, 50)
             .unwrap();
         bc.state
-            .bud3_registry
+            .bud
             .register_object(alice.0, sealed_up.record.clone(), shares, 0, 50)
             .unwrap();
 
@@ -2041,29 +2040,23 @@ mod rpc_tests {
                 Some("Alice".to_string()),
             )
             .unwrap();
-        let bud3_nft = derive_bud3_nft_id(social_id);
+        let bud_nft = derive_bud_nft_id(social_id);
         bc.state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &pub_key)
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &pub_key)
             .unwrap();
 
         bc.state
             .bns_registry
-            .register("livebud3.bud".to_string(), alice, 0, 50)
+            .register("livebud.bud".to_string(), alice, 0, 50)
             .unwrap();
-        let cref = ContentRef::new(pub_up.record.content_id, pub_key, Some(bud3_nft)).unwrap();
+        let cref = ContentRef::new(pub_up.record.content_id, pub_key, Some(bud_nft)).unwrap();
         bc.state
             .bns_registry
-            .set_content(
-                "livebud3.bud",
-                &alice,
-                &bc.state.bud3_registry,
-                Some(cref),
-                0,
-            )
+            .set_content("livebud.bud", &alice, &bc.state.bud, Some(cref), 0)
             .unwrap();
         bc.state
-            .bud3_registry
+            .bud
             .record_paid_view(payer.0, pub_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 0)
             .unwrap();
 
@@ -2072,7 +2065,7 @@ mod rpc_tests {
         let listed_owner = alice;
         let listed_asset = DataAsset::new(
             listed_owner,
-            crate::storage::bud3::ContentId::from_public_digest([0x77u8; 32], 0),
+            crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
             [0x66; 32],
             false,
         );
@@ -2085,7 +2078,7 @@ mod rpc_tests {
             .marketplace
             .protected_content
             .bind(
-                crate::storage::bud3::ContentId::from_public_digest([0x77u8; 32], 0),
+                crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
                 listed_asset_id,
                 listed_owner,
                 listed_owner,
@@ -2220,7 +2213,7 @@ mod rpc_tests {
             root_arr,
             syms_page["symbol_roots"][0]["count"].as_u64().unwrap(),
             profile.symbol_size,
-            &crate::storage::bud3::symbol_protocol::SymbolRangeResponse { items: page_items },
+            &crate::bud::symbol_protocol::SymbolRangeResponse { items: page_items },
         )
         .unwrap();
         assert_eq!(
@@ -2305,7 +2298,7 @@ mod rpc_tests {
 
         // Live BNS content resolves through BlockchainSymbolSource.
         let bns_res = pub_server
-            .bns_resolve_content("livebud3.bud".to_string())
+            .bns_resolve_content("livebud.bud".to_string())
             .await
             .unwrap();
         assert_eq!(bns_res["bytes"], format!("0x{}", hex::encode(&payload)));
@@ -2318,7 +2311,7 @@ mod rpc_tests {
         assert_eq!(by_id["commitment"], hex::encode(pub_key));
         assert_eq!(by_id["socialfi_id"], social_id);
         let by_hex = pub_server
-            .storage_get_nft_object(format!("0x{}", hex::encode(bud3_nft)))
+            .storage_get_nft_object(format!("0x{}", hex::encode(bud_nft)))
             .await
             .unwrap();
         assert_eq!(by_hex["commitment"], hex::encode(pub_key));
@@ -2331,39 +2324,37 @@ mod rpc_tests {
             -32602
         );
 
-        // SocialFi endpoints include canonical `bud3_nft_id` and live `bud3` object binding.
+        // SocialFi endpoints include canonical `bud_nft_id` and live `bud` object binding.
         let post = pub_server.social_get_post(social_id).await.unwrap();
-        assert_eq!(post["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(post["bud"]["commitment"], hex::encode(pub_key));
         let profile_res = pub_server
             .social_get_profile(format!("0x{}", alice.to_hex()), None, None)
             .await
             .unwrap();
-        assert_eq!(profile_res[0]["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(profile_res[0]["bud"]["commitment"], hex::encode(pub_key));
         let feed_res = pub_server.social_get_feed(10).await.unwrap();
-        assert_eq!(feed_res[0]["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(feed_res[0]["bud"]["commitment"], hex::encode(pub_key));
     }
 
     #[tokio::test]
-    async fn rpc_bud3_sealed_nft_grant_unwrap_and_verifiable_decrypt_end_to_end() {
-        use crate::consensus::pow::PoWEngine;
-        use crate::crypto::hpke::HpkeKeyPair;
-        use crate::socialfi::nft_folders::derive_bud3_nft_id;
-        use crate::storage::bud3::content_id::ContentKey;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::grants::build_grant_row;
-        use crate::storage::bud3::keys::{
-            derive_grant_one_time_keypair, open_key_package, seal_key_package,
-        };
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_sealed_upload, view_sealed};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::seal::SEAL_SALT_LEN;
-        use crate::storage::bud3::symbol_protocol::{
+    async fn rpc_bud_sealed_nft_grant_unwrap_and_verifiable_decrypt_end_to_end() {
+        use crate::bud::content_id::ContentKey;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::grants::build_grant_row;
+        use crate::bud::keys::{derive_grant_one_time_keypair, open_key_package, seal_key_package};
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::seal::SEAL_SALT_LEN;
+        use crate::bud::symbol_protocol::{
             build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
             VerifiedSymbolItem,
         };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::bud3::ContentId;
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
+        use crate::bud::ContentId;
+        use crate::consensus::pow::PoWEngine;
+        use crate::crypto::hpke::HpkeKeyPair;
+        use crate::socialfi::nft_folders::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -2380,7 +2371,7 @@ mod rpc_tests {
             &owner_key,
             [0x42u8; SEAL_SALT_LEN],
             &profile,
-            &Bud3Limits::default(),
+            &BudLimits::default(),
             8,
         )
         .unwrap();
@@ -2417,7 +2408,7 @@ mod rpc_tests {
             ),
         ];
         bc.state
-            .bud3_registry
+            .bud
             .register_object(alice.0, sealed_up.record.clone(), shares, 10, 50)
             .unwrap();
         let social_id = bc
@@ -2430,22 +2421,22 @@ mod rpc_tests {
                 Some("AliceSealed".to_string()),
             )
             .unwrap();
-        let bud3_nft = derive_bud3_nft_id(social_id);
+        let bud_nft = derive_bud_nft_id(social_id);
         bc.state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &sealed_key)
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &sealed_key)
             .unwrap();
 
         let (_otk_seed, otk_pk) =
-            derive_grant_one_time_keypair(&[0x71u8; 32], &bud3_nft, &grant_nonce).unwrap();
-        let grant_tag = crate::storage::bud3::grants::compute_grant_tag(&bud3_nft, &grant_nonce);
+            derive_grant_one_time_keypair(&[0x71u8; 32], &bud_nft, &grant_nonce).unwrap();
+        let grant_tag = crate::bud::grants::compute_grant_tag(&bud_nft, &grant_nonce);
         let sealed_pkg =
             seal_key_package(bob_kp.public_key(), &grant_tag, &sealed_key, &owner_key).unwrap();
         let grant_row =
-            build_grant_row(&bud3_nft, &grant_nonce, otk_pk, sealed_pkg, 25, 10).unwrap();
+            build_grant_row(&bud_nft, &grant_nonce, otk_pk, sealed_pkg, 25, 10).unwrap();
         bc.state
-            .bud3_registry
-            .issue_view_grant(&bud3_nft, &grant_nonce, &alice.0, grant_row.clone(), 10)
+            .bud
+            .issue_view_grant(&bud_nft, &grant_nonce, &alice.0, grant_row.clone(), 10)
             .unwrap();
 
         let (op_server, chain) = setup_with_blockchain(bc).await;
@@ -2571,7 +2562,7 @@ mod rpc_tests {
                 root_arr,
                 page["symbol_roots"][0]["count"].as_u64().unwrap(),
                 profile.symbol_size,
-                &crate::storage::bud3::symbol_protocol::SymbolRangeResponse {
+                &crate::bud::symbol_protocol::SymbolRangeResponse {
                     items: page_items.clone(),
                 },
             )
@@ -2603,7 +2594,7 @@ mod rpc_tests {
         expired_bc.state.epoch_index = 25;
         expired_bc
             .state
-            .bud3_registry
+            .bud
             .register_object(
                 alice.0,
                 sealed_up.record,
@@ -2633,13 +2624,13 @@ mod rpc_tests {
             .unwrap();
         expired_bc
             .state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &sealed_key)
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &sealed_key)
             .unwrap();
         expired_bc
             .state
-            .bud3_registry
-            .issue_view_grant(&bud3_nft, &grant_nonce, &alice.0, grant_row, 10)
+            .bud
+            .issue_view_grant(&bud_nft, &grant_nonce, &alice.0, grant_row, 10)
             .unwrap();
         let (exp_server, _) = setup_with_blockchain(expired_bc).await;
         let expired_grant = exp_server.storage_get_grant(grant_hex).await.unwrap();
@@ -2968,9 +2959,9 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn data_market_prepare_purchase_ok_and_refused() {
+        use crate::bud::ContentId;
         use crate::crypto::primitives::KeyPair;
         use crate::pollen::{MarketplaceRegistry, SaleAuthorization, Signature64};
-        use crate::storage::bud3::ContentId;
 
         let seller_keys = KeyPair::from_seed(&[0x41; 32]).unwrap();
         let seller = Address::from(seller_keys.public_key_bytes());
@@ -4076,20 +4067,18 @@ mod rpc_tests {
     #[tokio::test]
     async fn storage_get_content_hydrates_verified_symbols_from_remote_peer_and_survives_replacement(
     ) {
+        use crate::bud::bof1::Object;
+        use crate::bud::custody::{symbol_leaf, symbol_root};
+        use crate::bud::fountain::SegmentEncoder;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_public_upload, ObjectRecord};
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::replace::sign_replace_attestation;
+        use crate::bud::segment::commit_object;
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
-        use crate::storage::bud3::bof1::Object;
-        use crate::storage::bud3::custody::{symbol_leaf, symbol_root};
-        use crate::storage::bud3::fountain::SegmentEncoder;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_public_upload, ObjectRecord};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::replace::sign_replace_attestation;
-        use crate::storage::bud3::segment::commit_object;
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4104,7 +4093,7 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"p2p hydrated paid fallback content surviving replace ".repeat(4);
-        let old_up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 12).unwrap();
+        let old_up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 12).unwrap();
         let old_key = old_up.record.commitment;
 
         let holder_a = [0x41u8; 32];
@@ -4221,19 +4210,19 @@ mod rpc_tests {
         let setup_chain = |bc: &mut Blockchain| -> [u8; 32] {
             register_vals(bc);
             bc.state
-                .bud3_registry
+                .bud
                 .register_object(owner, old_up.record.clone(), shares.clone(), 1, 50)
                 .unwrap();
             for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud3_registry.ack(&old_key, &v).unwrap();
+                bc.state.bud.ack(&old_key, &v).unwrap();
             }
             bc.state
-                .bud3_registry
+                .bud
                 .record_paid_view(payer, old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 10)
                 .unwrap();
             let new_key = bc
                 .state
-                .bud3_registry
+                .bud
                 .replace_object(
                     (holder_a, 100_000),
                     &old_key,
@@ -4244,7 +4233,7 @@ mod rpc_tests {
                 )
                 .unwrap();
             for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud3_registry.ack(&new_key, &v).unwrap();
+                bc.state.bud.ack(&new_key, &v).unwrap();
             }
             new_key
         };
@@ -4267,7 +4256,7 @@ mod rpc_tests {
         .unwrap()
         .items;
         remote_bc
-            .store_verified_bud3_symbols(&holder_a, &new_key, 0, &items_a)
+            .store_verified_bud_symbols(&holder_a, &new_key, 0, &items_a)
             .unwrap();
 
         let (local_actor, local_chain) = ChainActor::new(local_bc);
@@ -4328,17 +4317,15 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn bns_resolve_content_hydrates_verified_symbols_from_remote_peer() {
-        use crate::bns::bud3::{checked_content_ref, Bud3BnsResolver};
+        use crate::bns::bud::{checked_content_ref, BudBnsResolver};
+        use crate::bud::content_ref::ContentRef;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
-        use crate::storage::bud3::content_ref::ContentRef;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4352,7 +4339,7 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"bns peer hydrated public content payload";
-        let up = prepare_public_upload(payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let up = prepare_public_upload(payload, &profile, &BudLimits::default(), 8).unwrap();
         let obj_key = up.record.commitment;
         let owner = [0x17u8; 32];
         let holder_a = [0x44u8; 32];
@@ -4423,7 +4410,7 @@ mod rpc_tests {
                     .unwrap();
             }
             bc.state
-                .bud3_registry
+                .bud
                 .register_object(owner, up.record.clone(), shares.clone(), 1, 50)
                 .unwrap();
             bc.state
@@ -4431,13 +4418,13 @@ mod rpc_tests {
                 .register("hydra.bud".to_string(), Address(owner), 1, 100)
                 .unwrap();
             let cref = checked_content_ref(
-                &bc.state.bud3_registry,
+                &bc.state.bud,
                 ContentRef::new(up.record.content_id, obj_key, None).unwrap(),
             )
             .unwrap();
-            Bud3BnsResolver::set_bud3_content(
+            BudBnsResolver::set_bud_content(
                 &mut bc.state.bns_registry,
-                &bc.state.bud3_registry,
+                &bc.state.bud,
                 ("hydra.bud", &Address(owner)),
                 Some(cref),
                 2,
@@ -4467,7 +4454,7 @@ mod rpc_tests {
         .unwrap()
         .items;
         remote_bc
-            .store_verified_bud3_symbols(&holder_a, &obj_key, 0, &items_a)
+            .store_verified_bud_symbols(&holder_a, &obj_key, 0, &items_a)
             .unwrap();
 
         let (local_actor, local_chain) = ChainActor::new(local_bc);

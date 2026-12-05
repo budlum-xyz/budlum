@@ -16,7 +16,7 @@
 //! - `K3Confidential` (the mandatory default): salted hiding commitment plus a
 //!   bounded set of unlinkable view-grant tags; zero plaintext on chain.
 //! - `K4OffChainAnchored`: zero payload on chain; binds only canonical `SHA3-256`
-//!   content digest, exact byte length, and storage-locator commitment (B.U.D. 3.0,
+//!   content digest, exact byte length, and storage-locator commitment (B.U.D.,
 //!   IPFS, Arweave, or sovereign storage).
 //!
 //! Honest immutability rule: controlled transitions run strictly toward greater
@@ -175,7 +175,7 @@ pub struct LayeredDataRecord {
     pub owner_pk_digest: [u8; 32],
     /// Optional unlinkable stealth handle populated in `K2Pseudonymous`.
     pub stealth_tag: Option<[u8; 32]>,
-    /// Optional off-chain storage locator commitment (B.U.D. 3.0 / IPFS / Arweave) for `K4`.
+    /// Optional off-chain storage locator commitment (B.U.D. / IPFS / Arweave) for `K4`.
     pub offchain_locator_hash: Option<[u8; 32]>,
     /// Bounded set of active selective view-grant tags for `K3Confidential`.
     pub active_grant_tags: BTreeSet<[u8; 32]>,
@@ -312,7 +312,7 @@ impl DataLayerRegistry {
     /// Register a zero-payload `K4OffChainAnchored` record binding a canonical
     /// `SHA3-256` content digest, exact byte size, and locator commitment.
     ///
-    /// Convenience: exposed for B.U.D. 3.0 / IPFS / Arweave off-chain anchors.
+    /// Convenience: exposed for B.U.D. / IPFS / Arweave off-chain anchors.
     pub fn register_offchain_anchor(
         &mut self,
         record_id: [u8; 32],
@@ -779,7 +779,7 @@ mod tests {
         let root_empty = reg.state_root();
 
         let record_id = [0x81; 32];
-        let offchain_blob = b"bud3://dataset-epoch-19-verified-weights";
+        let offchain_blob = b"bud://dataset-epoch-19-verified-weights";
         let digest: [u8; 32] = Sha3_256::digest(offchain_blob).into();
         let locator = [0x82; 32];
         let rec = reg

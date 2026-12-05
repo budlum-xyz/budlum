@@ -154,7 +154,7 @@ impl BudlumxyzRegistry {
         developer: Address,
         category: AppCategory,
         website_url: String,
-        manifest_id: Option<crate::storage::bud3::ContentId>,
+        manifest_id: Option<crate::bud::ContentId>,
         epoch: u64,
     ) -> Result<u64, BudlumxyzError> {
         if name.trim().is_empty()
@@ -218,7 +218,7 @@ impl BudlumxyzRegistry {
         id: u64,
         caller: &Address,
         new_url: Option<String>,
-        new_manifest: Option<crate::storage::bud3::ContentId>,
+        new_manifest: Option<crate::bud::ContentId>,
     ) -> Result<(), BudlumxyzError> {
         if let Some(ref url) = new_url {
             if !is_valid_app_url(url) {
@@ -319,7 +319,7 @@ impl BudlumxyzRegistry {
         &mut self,
         id: u64,
         expected_developer: &crate::core::address::Address,
-        expected_manifest_id: Option<crate::storage::bud3::ContentId>,
+        expected_manifest_id: Option<crate::bud::ContentId>,
         expected_website_url_hash: &[u8; 32],
     ) -> Result<(), BudlumxyzError> {
         use sha2::{Digest, Sha256};
@@ -409,8 +409,8 @@ impl BudlumxyzRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bud::ContentId;
     use crate::core::address::Address;
-    use crate::storage::bud3::ContentId;
 
     #[test]
     fn register_and_attest_flow() {

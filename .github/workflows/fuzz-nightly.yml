@@ -56,14 +56,14 @@ jobs:
           - evm_rlp_decode
           # The worker-socket frame codec reads bytes from a peer process.
           - uel_abi_frame
-          # B.U.D. 3.0 parsers: the BOF-1 object and the RFC 6330 symbol
+          # B.U.D. parsers: the BOF-1 object and the RFC 6330 symbol
           # decoder both read bytes from untrusted holders.
-          - bud3_bof1_decode
-          - bud3_symbol_decode
+          - bud_bof1_decode
+          - bud_symbol_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
-          - bud3_qr_frame_decode
+          - bud_qr_frame_decode
           # The aggregation layer: a claim frame arrives from any peer and in
           # every block body, an envelope from any peer. Both parsers read
           # lengths from a header before anything else.

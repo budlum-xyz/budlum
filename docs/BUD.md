@@ -1,0 +1,325 @@
+# B.U.D. (Broad Universal Database)
+
+B.U.D. is Budlum's single content storage system. It carries no number: there
+is one model, one module (`src/bud/`), one transaction door (`BudTx`) and one
+RPC service (`BudRpcService`). This page states the model and the part of it
+that is in the tree with a test. It claims nothing that a test does not show.
+
+## 1. Model, segmentation and status
+
+### The one model
+
+B.U.D. is the only content storage system. Content becomes an *object*, an
+object becomes *segments*, a segment becomes *symbols*, and the symbols are the
+custody shares a validator holds and the payloads of the QR frames an optical
+transfer carries. A validator never holds a whole object. There is no second
+storage system beside this one: the content pipeline in `src/bud/` is the
+whole of it.
+
+| Stage | Where | What it produces |
+|---|---|---|
+| BOF-1 object | `src/bud/bof1.rs` | The canonical binary object: header and payload |
+| Segmentation | `src/bud/segment.rs` | Segment layout, segment digest, object commitment |
+| Fountain code | `src/bud/fountain.rs` | RFC 6330 source and repair symbols per segment |
+| Upload and view | `src/bud/pipeline.rs` | `ObjectRecord`, symbols, checked content |
+| Chain state | `src/bud/registry.rs` | Objects, references, shares, audits, repairs |
+| Transaction door | `src/bud/tx.rs` | `BudTx` |
+
+### Segmentation and the fountain code
+
+- The object bytes are cut into segments of `K_MAX x symbol_size` bytes; the last
+ segment is shorter. With the canonical profile P0 (`K_MAX` 4096, symbol 2911
+ bytes) one segment is 11 923 456 bytes.
+- Every segment is one RFC 6330 source block, coded on its own, so there is no
+ per-object source-block ceiling.
+- All lengths and offsets are `u64`. Nothing in the layout or the streamer
+ truncates at 4 GiB.
+- The object ceiling is the genesis parameter `BudLimits::max_content_bytes`
+ (TESTNET-DEFAULT 16 GiB). `fountain::check_object_ceiling` applies it, and
+ `fountain::encode_stream` calls it before the first byte is read.
+- The code is systematic: source symbols 0 to `k - 1` are the segment bytes, and
+ repair symbols have an ESI at or above `k` and are derived, never stored.
+ Symbol identity is the 24-bit ESI; there is no degree counter to saturate.
+
+### Tests that state the above
+
+| Test | What it shows |
+|---|---|
+| `bud_old_ceilings_are_gone` | 4096 source symbols and 2048 distinct repair ESIs; a repair symbol from ESI 20 000 is not a repeat and still builds the segment |
+| `bud_sixteen_gib_object` | A 16 GiB object is admitted by the genesis ceiling, refused one byte above it, and the layout has no `u32` truncation point |
+| `bud_fountain_acceptance` | `k + 2` distinct symbols recover the segment under independent and burst loss for `k` in `{100, 1000, 4096}`, at 99.99 % or better |
+| `an_over_ceiling_object_is_refused_before_it_is_read` | The ceiling is applied before the reader is touched |
+| `fountain_golden_vectors_lock_crate_version` | The pinned `raptorq` version produces the recorded symbols |
+
+`bud_fountain_acceptance` repeats each loss case `BUDLUM_BUD_ACCEPTANCE_TRIALS`
+times. The default keeps an ordinary test run short; the nightly figure of
+10 000 trials is reached by setting that variable. `BUDLUM_BUD_ACCEPTANCE_TRIALS=10000`.
+
+The night-only cases the directive lists separately, T3 (64 MiB + 1 byte and
+4 GiB + 1 byte under a memory ceiling) and T4 (16 GiB), need a 16 GiB corpus and
+a measured peak, so they run against a generated corpus rather than in this
+repository's default test run. What a test can state without that corpus is
+stated above: the ceiling, the layout and the absence of a `u32` truncation
+point are checked, and the peak memory is not claimed.
+
+### Removal and execution status
+
+The legacy storage JSON-RPC methods are removed from the API declaration,
+method-class table and server. The `no_legacy_storage` and `no_numbered_bud`
+gates lock the removal with empty baselines: the storage system carries no
+number and no second implementation. The explorer's retired manifest route answers
+HTTP 410 rather than calling a deleted method.
+
+The `BudTx` door reaches `src/bud/` through block execution; the permanent `ContentRef` binds a content id, object commitment and
+optional NFT reference. These are static wiring statements, not a claim that
+the Rust suite, nightly corpus, proof network or availability targets have run.
+
+## 2. Sealed objects: encryption, unlinkable grants and cryptographic shredding
+
+This document specifies the B.U.D. sealed-object encryption pipeline
+(`src/bud/seal.rs`), post-quantum hybrid key packages (`src/bud/keys.rs`), <!-- claim:S-I0 -->
+unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
+(`src/bud/delete.rs`).
+
+### Order of Operations and Padme Length Bucketing
+
+1. Plaintext is compressed with the A0 lossless pipeline **before** encryption so
+   compression ratios do not leak after sealing and remain effective.
+2. Compressed bytes are prefixed with the exact 8-byte little-endian uncompressed/A0
+   length and padded to the deterministic Padme bucket length (`padme_padded_len`),
+   capping length side-channel leakage to `O(log log L)` bits.
+3. The BOF-1 header sets `flags |= FLAG_SEALED` (`bit0`) and writes `content_len = 0`
+   on chain and on wire so the true plaintext size never appears in public metadata.
+
+### Keyed Content Identifier and AEAD Binding
+
+- Public content identifier:
+  `ContentId = SHA-256("BDLM_BUD_OBJECT_V1" || u64_le(len) || plaintext)`.
+- Sealed content identifier:
+  `ContentId = SHA-256("BDLM_BUD_CID_SEALED_V1" || object_key || u64_le(len) || plaintext)`.
+- Per-object key derivation:
+  `object_key = HKDF-SHA256(owner_master_key, object_nonce, "BDLM_BUD_OBJ_KEY_V1")`.
+- Payload encryption uses `XChaCha20-Poly1305` with AEAD additional authenticated
+  data bound to `("BDLM_BUD_SEAL_AAD_V1" || sealed_content_id || bof1_flags)`.
+  Flipping the sealed flag or substituting another `ContentId` fails authentication.
+
+### X-Wing (`0x647a`) Hybrid Key Packages and Unlinkable Grants
+
+- Every `ObjectKeyPackage { object_key, content_id }` shared with a reader is
+  encapsulated to the recipient's hybrid post-quantum `X-Wing` (`ML-KEM-768 + X25519`, <!-- claim:S-I0 -->
+  IANA KEM `0x647a`) public key (`seal_key_package_xwing` / `open_key_package_xwing`).
+- On-chain `GrantRow` records (`IssueViewGrant` / `RevokeViewGrant`) store **only**:
+  - `grant_tag = SHA-256("BDLM_BUD_GRANT_V1" || nft_id || grant_nonce)`,
+  - `one_time_public_key` (`ML-DSA-65` public key derived solely for this grant),
+  - `sealed_key_package` (X-Wing capsule),
+  - `expires_at_height` (strictly greater than `current_height`).
+- Neither `content_id`, `issuer`, nor `grantee` appears in `GrantRow`.
+
+### Revocation and Cryptographic Erasure (`SocialDelete`)
+
+- Revoking an individual grant (`RevokeViewGrant`) verifies an `ML-DSA-65` signature
+  under `one_time_public_key` over `("BDLM_BUD_GRANT_REVOKE_V1" || grant_tag)` and
+  immediately removes the `GrantRow` from state so no node serves its capsule.
+- Burning or socially deleting a sealed NFT (`SocialDelete`) atomically verifies and
+  shreds every listed active `GrantRow`, decrements the object reference count, and
+  records a permanent tombstone once zero references remain.
+
+## 3. Domain transforms, shared compression context and private deduplication
+
+### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)
+
+All decoders run through pure-Rust `ruzstd` (`bud_codec::decode(ZSTD,...)`) with
+strict `content_len` bounds and zero `unsafe`:
+
+- **Codec 3 (`encode_small_with_context` / `decode_small_with_context`)**:
+ `< 16 KiB` small objects compressed against an immutable `CompressionContext`
+ dictionary window.
+- **Codec 15 (`encode_timeseries_delta_xor` / `decode_timeseries_delta_xor`)**:
+ `(u64 timestamp, u64 value_bits)` planar timestamp-delta + value-XOR + `zstd`.
+- **Codec 18 (`encode_page_xor_delta` / `decode_page_xor_delta`)**:
+ equal-size page XOR delta + `zstd`.
+- **Codec 19 (`encode_fp32_exponent_split` / `decode_fp32_exponent_split`)**:
+ planar IEEE-754 FP32 exponent stream (`1 B/weight`) + sign/mantissa stream
+ (`3 B/weight`) + `zstd`.
+
+
+### Shared `CompressionContext` Lifecycle
+
+- Contexts transition monotonically `Active -> Deprecated -> Retired`.
+- `Deprecated` blocks new writes while historical objects continue to decode.
+- `Retired` is refused while `ref_count > 0`.
+
+
+### Cross-Owner Convergent Private Deduplication (`ConvergentDedupStore`)
+
+- `convergent_mode = false`: bypasses deduplication completely to prevent
+ confirmation attacks on low-entropy secrets.
+- `convergent_mode = true`: stores a single convergent ciphertext across owners
+ with independent `OwnerKeyWrap` entries; releasing Owner A (`ref_count: 2 -> 1`)
+ leaves Owner B's decryption intact until `ref_count == 0`.
+
+## 4. Measurements
+
+### Measurement status
+
+No Rust corpus measurements have been verified in this branch. Compression
+ratios, throughput, and device resource figures must not be treated as
+measured results until the corpus, toolchain, commands, and outputs are recorded
+and independently reviewed. The directive's external figures are not a
+substitute for those measurements.
+
+### Codec register
+
+`crates/bud-codec/src/registry.rs` is the source of the registered identifiers
+and their current states. The implementation currently opens raw (0) and zstd
+(1); the other registered codecs are closed or reserved. The register describes
+speed classes, not measured performance. Opening another codec requires its
+actual decoder, bounded decoding, reproducible round-trip tests, and the
+applicable measurement and review gates.
+
+`bud_codec::select` verifies candidate decoding before choosing a smaller
+representation. `src/bud/replace.rs` contains a separate candidate
+selection policy. These paths have not yet been validated together against the
+full directive's codec requirements.
+
+### Physical-byte pricing
+
+`src/bud/fees.rs` contains the proposed storage fee and custody
+settlement calculations. Their relationship to actual placement, physical-byte
+accounting, and chain settlement still requires end-to-end verification. A
+formula or unit test does not establish measured operational cost.
+
+### Expansion features
+
+Shared context and private cross-owner deduplication are closed at testnet
+launch. The experimental private-dedup transcript helpers are neither a
+threshold OPRF nor a BudZero ownership proof. The submission path refuses
+requests even when its enable flag is set; no privacy or ownership guarantee is
+claimed until real cryptographic verification and independent review are in
+place. Context codec admission and rotation also require end-to-end tests.
+
+### Evidence to collect
+
+Record the exact corpus and its provenance, data sizes, codec and compiler
+versions, commands, hardware, encoded sizes, throughput, memory use, and
+round-trip outcomes. Publish failures and limits as well as successes. Do not
+open a codec or change testnet defaults based on unverified figures.
+
+### Measurement and expansion ledger
+
+This ledger records codec registry status, deterministic payload geometry, and
+prototype baseline references for `crates/bud-codec` and
+`src/bud/{compression_context,private_dedup}.rs`.
+
+Every table below explicitly labels whether its values are **Deterministic
+Frame Geometry** (exact byte formulas), **Prototype Reference** (non-binding
+research prototype figures recorded for comparison), or **Pending Hardware
+Measurement** (requires single-core reference benchmark before opening a closed
+codec on chain `45261`).
+
+#### Codec Openness and Gate Status on Testnet (`45261`)
+
+| Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
+| --- | --- | --- | --- |
+| `0` | `raw` | Open | Frozen identity decoder (`crates/bud-codec/src/lib.rs`) |
+| `1` | `zstd` (level 19, LDM, 8 MiB window) | Open | Frozen pure-Rust `ruzstd` decoder (`crates/bud-codec/src/lib.rs`) |
+| `6` | `preflate and LZMA2` | Closed | License review + pure-Rust bounded decoder benchmark (`>= 5 MB/s`) |
+| `7` | `lossless audio and header` | Closed | Pure-Rust WAV/AIFF PCM predictor decoder benchmark (`>= 5 MB/s`) |
+| `8` | `context mixing` | Closed | Reference single-core floor (`>= 0.5 MB/s`) + deterministic memory cap |
+| `12` | `LZ and context` (`compression_context`) | Closed (`ACTIVATION.height = None`) | Governance activation height after corpus snapshot benchmark |
+| `13` | `context machine` | Closed | Cold-tier (`AccessTier::Cold`) slow floor (`>= 0.5 MB/s`) |
+| `23..26` | Domain codecs (genome, OPC, point cloud, lossless image) | Closed | Dependency license audit + frozen pure-Rust decoder vectors |
+
+#### Deterministic Frame Geometry (`compression_context` & `private_dedup`)
+
+*Table type: Deterministic Frame Geometry (exact byte counts from implementation, not throughput claims).*
+
+| Structure | Exact Byte Formula | Notes |
+| --- | --- | --- |
+| `ContextManifest` digest | `32` bytes (`SHA-256`) | Tagged with `BDLM_BUD_CONTEXT_MANIFEST_V1` |
+| `ContextEncodedPayload` header | `54` bytes (`8` magic + `8` generation + `32` manifest digest + `2` residual codec + `4` residual len) | Followed by `residual_payload` (`RAW` or `ZSTD`) |
+| Max materialized context dictionary | `16_777_216` bytes (`16 MiB`) | `MAX_CONTEXT_DICTIONARY_BYTES` |
+| Minimum sealed Padme bucket | `256` bytes | `MIN_SEALED_BUCKET_BYTES`; hides exact short plaintext lengths |
+| `PublicSealedNftView` | `48` bytes (`32` blinded commitment + `8` Padme bucket + `8` uniform fee) | Identical layout on cross-owner hit and miss |
+| `OwnershipProof` | `104` bytes (`32` SHA-256 + `8` len + `32` challenge nonce + `32` sampled window MAC) | Tagged with `BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1` |
+
+#### Prototype Reference Baselines (AR-03 Comparison Target)
+
+*Table type: Prototype Reference (from historical single-core prototype corpus runs; Rust hardware benchmark run is scheduled prior to governance activation on chain `45261`).*
+
+| Metric | Prototype Reference Value | Verification Lock in Rust Tree |
+| --- | --- | --- |
+| QR framing overhead at `1 MiB` | `11` bytes | `src/bud/bof1.rs` & `segment.rs` |
+| Context-conditioned ratio vs standalone on same-class corpus (`26` new files) | `0.637x` standalone size | `bud_context_codec_vectors` |
+| Incremental edit of existing corpus object | `0.026x` standalone size | `bud_context_codec_vectors` |
+| `ContentId` invariance across context generation rotation | `100%` invariant (`SHA-256(plaintext)`) | `bud_context_rotation_keeps_content_id` |
+| Burned corpus eviction on next generation rotation | `0` retained bytes in next manifest | `bud_context_burned_corpus_leaves` |
+| Context savings fee routing | `100%` to `context_maintenance_pool` (`0` on exact dedup) | `bud_context_fee_goes_to_pool` |
+| Cross-owner sealed deduplication | Closed on testnet `45261`. No leakage figure is claimed: the transcript shares are not a threshold OPRF | `private_dedup_is_closed_on_testnet` |
+
+#### Verification Locks
+
+- `cargo test --lib bud::compression_context::tests`
+ - `compression_context_is_closed_on_testnet`
+ - `bud_context_codec_vectors`
+ - `bud_context_rotation_keeps_content_id`
+ - `bud_context_burned_corpus_leaves`
+ - `bud_context_fee_goes_to_pool`
+ - `access_tiering_tracks_hot_and_cold_transitions`
+- `cargo test --lib bud::private_dedup`
+ - `private_dedup_is_closed_on_testnet`
+ - `private_dedup_request_and_upload_stay_closed_without_balance_or_index_changes`
+ - `private_dedup_refuses_unverified_ownership_even_if_enabled`
+
+## 5. Reduction claims state both units
+
+This is a measurement record of a published corpus, not a benchmark of this
+tree.
+
+### Measured corpus and the two-unit rule
+
+Every saving claimed for a storage layout has to be weighted by the unit the
+layout is billed in. Early totals here were wrong for exactly that reason: the
+measurements were right; the weights were guesses.
+
+A published crawl of a comparable content-addressed network (Trautwein et al.,
+*A Closer Look into IPFS*, ACM POMACS 2024) measured the same corpus two ways:
+
+| class | share of files | share of bytes |
+|---|---|---|
+| JSON (NFT metadata) | 40.2% | 0.09% |
+| image | 34.8% | 58.4% |
+| video / stream | 13.8% | 33.6% |
+| unknown (binary) | 5.7% | 7.1% |
+| HTML / text | 0.2% | 0.07% |
+
+JSON is two fifths of the objects and under a thousandth of the volume, a
+factor of 447. Storage is billed in bytes, so a lever weighted by object count
+is weighted by the wrong unit, and the shared-dictionary result (a measured
+49% to 92% on small structured objects) applies to 0.16% of the bytes.
+
+Reweighted by volume, the whole-corpus multiplier is 0.82x against today's 3x
+replication, a **72.6% reduction**, which is below the pessimistic end of the
+74.8%-93.3% range previously quoted here. The range was wide only because the
+weights were estimates, and the pessimistic end was still optimistic.
+
+Zeroing each class in turn says where the remaining volume is:
+
+| class zeroed | resulting multiplier | gained |
+|---|---|---|
+| image | 0.364x | 0.458 |
+| video | 0.482x | 0.339 |
+| unknown binary | 0.797x | 0.024 |
+| JSON | 0.821x | 0.0003 |
+
+So the rule this project holds itself to: **a reduction claim states both
+units or neither.** "40% of your objects are free" and "0.1% of your bytes are
+free" are the same measurement, and each on its own misleads a reader in the
+opposite direction. A ratio that collapses the pair into one number is
+refused for this reason.
+
+### Measurement reference
+
+Trautwein et al., *A Closer Look into IPFS: Accessibility, Content, and
+Performance*, ACM POMACS 2024 (DOI 10.1145/3656015): measured corpus
+composition, by file count and by volume.

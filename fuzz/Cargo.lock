@@ -460,20 +460,6 @@ name = "bud-isa"
 version = "0.1.0"
 
 [[package]]
-name = "bud-node"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "futures",
- "hex",
- "libp2p",
- "serde",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
 name = "bud-proof"
 version = "0.1.0"
 dependencies = [
@@ -529,7 +515,6 @@ dependencies = [
  "bls12_381",
  "bud-codec",
  "bud-isa",
- "bud-node",
  "bud-proof",
  "bud-vm",
  "budlum-note-packing",

@@ -7,8 +7,8 @@
 //! The security rule: an AI input_ref pointing at Pollen/B.U.D. data cannot be
 //! admitted without a valid AccessGrant. There is no DAO or admin override.
 
+use crate::bud::ContentId;
 use crate::core::address::Address;
-use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

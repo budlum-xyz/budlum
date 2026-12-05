@@ -9,7 +9,7 @@ drills (`T-1` through `T-7`) verified by `src/registry/rehearsal.rs` and `tests/
 - **Full validators:** at least `8` independent Full-class validators across at least `3`
  cloud regions and at least `2` cloud providers (`chain_id = 45262`).
 - **P2P relays and gateways:** at least `4` circuit-relay v2 nodes and at least `2`
- B.U.D. 3.0 upload gateways.
+ B.U.D. upload gateways.
 - **Mobile validators:** at least `20` physical Android phones plus at least `1,000`
  headless simulated Mobile validators running the mobile validator core.
 - **Steady-state soak:** at least `72` continuous hours (`259,200` seconds) prior to

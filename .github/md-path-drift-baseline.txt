@@ -22,7 +22,6 @@ docs/FSF_ADAPTATION_PLAN.md: BUDLUM_IMPORT_BOUNDARY.md
 docs/FSF_ADAPTATION_PLAN.md: tools/fsf_project_fit.py
 docs/OPERATIONS.md: relayer-pending.json
 docs/SECURITY.md: scripts/check-kani.sh
-docs/STORAGE_REDUCTION.md: check-derived-content-stays-byte-exact.sh
 docs/TESTNET.md: audit/TLG_REPORT.md
 docs/VALIDATOR_GUIDE.md: validator-record.json
 docs/pq/AUDIT_SCOPE.md: regen_health.rs

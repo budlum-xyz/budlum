@@ -190,9 +190,9 @@ pub mod regression_ops_crypto;
 #[cfg(test)]
 pub mod validator_classes;
 
-// The B.U.D. 3.0 storage door end to end.
+// The B.U.D. storage door end to end.
 #[cfg(test)]
-pub mod bud3_door;
+pub mod bud_door;
 
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
@@ -242,7 +242,7 @@ pub mod security_review;
 // Object replacement: the second representation of one content id
 // (section 6.14).
 #[cfg(test)]
-pub mod bud3_replace;
+pub mod bud_replace;
 
 // Lane-D configuration, backup-drill and vote-domain regression locks.
 #[cfg(test)]

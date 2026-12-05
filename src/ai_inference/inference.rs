@@ -183,7 +183,7 @@ mod tests {
             &grant,
             Some(crate::ai_inference::perception::PerceptionRequest {
                 asset_id: AssetId([9; 32]),
-                content_id: crate::storage::bud3::ContentId::from_public_digest([7; 32], 0),
+                content_id: crate::bud::ContentId::from_public_digest([7; 32], 0),
                 kind: crate::ai_inference::perception::PerceptionKind::Text,
                 declared_units: 18,
             }),
@@ -296,7 +296,7 @@ mod tests {
         // build a request whose perception declaration or input_ref reads asset [0xEE; 32].
         let mismatched_decl = crate::ai_inference::perception::PerceptionRequest {
             asset_id: AssetId([0xEE; 32]),
-            content_id: crate::storage::bud3::ContentId::from_public_digest([7; 32], 0),
+            content_id: crate::bud::ContentId::from_public_digest([7; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 18,
         };

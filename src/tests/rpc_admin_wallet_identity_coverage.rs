@@ -3,6 +3,7 @@
 //! gateway rendering, identity profiles, and market/hub template builders.
 
 use crate::bns::MIN_DURATION;
+use crate::bud::ContentId;
 use crate::chain::blockchain::Blockchain;
 use crate::chain::chain_actor::{ChainActor, ChainHandle};
 use crate::consensus::pow::PoWEngine;
@@ -30,7 +31,6 @@ use crate::registry::role::roles;
 use crate::registry::PresentationReceipt;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
-use crate::storage::bud3::ContentId;
 use libp2p::PeerId;
 use serde_json::Value;
 use std::sync::Arc;

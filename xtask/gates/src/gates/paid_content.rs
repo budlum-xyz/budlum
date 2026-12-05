@@ -193,11 +193,11 @@ fn unguarded_endpoints(src: &str) -> Vec<String> {
 
 fn line_reaches_storage(line: &str) -> bool {
     [
-        "bud3_registry",
-        "bud3_object_record",
+        "bud",
+        "bud_object_record",
         "bns_resolve_content",
         "view_public(",
-        "decode_bud3_paid_content",
+        "decode_bud_paid_content",
     ]
     .iter()
     .any(|n| line.contains(n))
@@ -467,13 +467,13 @@ const C13: &str = "    fn deal_to_json(d: &Deal) -> Value {\n        json!({ \"s
 const C14: &str = "    fn header_to_json(h: &Header) -> Value {\n        json!({ \"height\": h.height })\n    }\n\n    async fn innocent(&self, id: String) -> Result<Value, E> {\n        Ok(Self::header_to_json(&h))\n    }\n";
 /// A serialiser the gate cannot find: it assumes the worst, it does not go quiet.
 const C15: &str = "    async fn unknown_helper(&self, id: String) -> Result<Value, E> {\n        Ok(Self::mystery_to_json(&x))\n    }\n";
-const AI_REACH: &str = "    let record = chain.bud3_object_record(key).await;\n";
-const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let record = chain.bud3_object_record(key).await;\n";
+const AI_REACH: &str = "    let record = chain.bud_object_record(key).await;\n";
+const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let record = chain.bud_object_record(key).await;\n";
 const AI_CLEAN: &str = "    let out = model.infer(&request.input_ref);\n";
-const UNCALLED: &str = "fn register_object(state: &mut AccountState, record: &ObjectRecord) -> Result<(), E> {\n    check_placement(record)?;\n    state.bud3_registry.register(record)\n}\n";
+const UNCALLED: &str = "fn register_object(state: &mut AccountState, record: &ObjectRecord) -> Result<(), E> {\n    check_placement(record)?;\n    state.bud.register(record)\n}\n";
 const GW_UNGUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    // self.refuse_if_pollen_protected(&r).await?;\n    let data = self.chain.bns_resolve_content(name).await;\n";
 const GW_GUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    self.refuse_if_pollen_protected(&r).await?;\n";
-const CALLED: &str = "if record.content_id.kind == ContentIdKind::Public {\n    state\n        .marketplace\n        .check_content_may_be_public(&record.content_id)\n        .map_err(|e| BudlumError::validation(\"storage_v3_refused\", e))?;\n}\n";
+const CALLED: &str = "if record.content_id.kind == ContentIdKind::Public {\n    state\n        .marketplace\n        .check_content_may_be_public(&record.content_id)\n        .map_err(|e| BudlumError::validation(\"bud_refused\", e))?;\n}\n";
 
 /// Write `content` to a temp file under `sub` and return the directory.
 fn temp_file(sub: &str, name: &str, content: &str) -> Result<std::path::PathBuf, String> {

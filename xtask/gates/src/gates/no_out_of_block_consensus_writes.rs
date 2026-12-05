@@ -61,12 +61,12 @@ const CALLS: &[(&str, Class)] = &[
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
     ("apply_state_snapshot", Sync),
-    ("bud3_symbol_source", Read),
+    ("bud_symbol_source", Read),
     ("build_global_header", Read),
     ("consensus", Read),
     ("consensus_domains_with_garden", Read),
     ("credit_development_account", DevnetOnly),
-    ("decode_bud3_paid_content", Read),
+    ("decode_bud_paid_content", Read),
     ("domain_commitments_with_garden", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
@@ -76,7 +76,7 @@ const CALLS: &[(&str, Class)] = &[
     ("validate_and_extract_domain_block", Read),
     ("external_quorum_round", Read),
     ("external_quorum_rounds", Read),
-    ("fetch_verified_bud3_symbol_page", Read),
+    ("fetch_verified_bud_symbol_page", Read),
     ("find_common_height", Read),
     ("fund_development_account", DevnetOnly),
     ("get_aggregator_state", Read),
@@ -108,7 +108,7 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
-    ("store_verified_bud3_symbols", NodeLocal),
+    ("store_verified_bud_symbols", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),
@@ -172,7 +172,7 @@ const READ_NAMES: &[&str] = &[
 /// name alone is not enough: `query_json` is read-only on these two types,
 /// but that does not make every future `query_json` a state read.
 const READ_CHAINS: &[&str] = &[
-    ".bud3_registry.query_json(",
+    ".bud.query_json(",
     ".validator_directory.query_json(",
     // Read-only snapshot of owned `ConsensusSentry` fields returned by
     // `ChainCommand::GetConsensusSentry`; no generic `clone` exemption.
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn subregistry_queries_are_reads_only_on_the_named_paths() {
         for path in [
-            "self.blockchain.state.bud3_registry.query_json(&query);",
+            "self.blockchain.state.bud.query_json(&query);",
             "self.blockchain.state.validator_directory.query_json(query);",
         ] {
             assert!(check_actor_state_access(path).is_ok(), "{path}");
@@ -605,8 +605,8 @@ mod tests {
         for path in [
             "self.blockchain.state.query_json(&query);",
             "self.blockchain.state.accounts.query_json(&query);",
-            "self.blockchain.state.bud3_registry.query_json_mut(&query);",
-            "self.blockchain.state.bud3_registry.query_json(&query).insert(key, value);",
+            "self.blockchain.state.bud.query_json_mut(&query);",
+            "self.blockchain.state.bud.query_json(&query).insert(key, value);",
         ] {
             assert!(check_actor_state_access(path).is_err(), "{path}");
         }
@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn exact_reads_reject_methods_after_try_postfix() {
         for receiver in [
-            "bud3_registry.query_json(())",
+            "bud.query_json(())",
             "validator_directory.query_json(())",
             "bridge_state.consensus_sentry.clone()",
             "settlement.universal_finality_certificate(height)",
@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn exact_reads_allow_standalone_try_postfix() {
         for receiver in [
-            "bud3_registry.query_json(())",
+            "bud.query_json(())",
             "validator_directory.query_json(())",
             "bridge_state.consensus_sentry.clone()",
             "settlement.universal_finality_certificate(height)",

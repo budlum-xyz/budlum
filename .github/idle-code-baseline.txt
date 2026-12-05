@@ -893,15 +893,10 @@ crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	savings_ratio
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	scaled_bytes
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	struct	CostComparison
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	struct	CostForecast
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_2_MONTHLY_USD_PER_TB
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_CUSTODY_YEARS
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_EXPIRY_AUCTION_DAYS
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_MAX_CUSTODY_YEARS
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_RECIPE_PUBLIC_BYTES
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_RECIPE_SEALED_BYTES
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BUD_UPLOAD_BASE_USD
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	const	BYTES_PER_TB
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	enum	BudVersion
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	enum	CustodyPhase
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	enum	TxClass
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	auction_start_usd_per_tb
@@ -911,12 +906,7 @@ crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	bud_upload_extra_fee_
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	bud_upload_fee_usd_per_tb
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	custody_phase
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	enters_open_auction
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	monthly_storage_fee_usd
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	rate_bps
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	recipes_for_content
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	three_network_bytes_per_tb
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	three_network_custody_usd_per_tb
-crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	three_network_monthly_usd_per_tb
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	fn	transaction_fee_usd
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	struct	InsufficientBalance
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	struct	PromptWallet
@@ -952,14 +942,3 @@ crates/ai-inference/crates/ai-serve/src/validator_cost.rs	struct	LayerFootprint
 crates/ai-inference/crates/ai-serve/src/validator_cost.rs	struct	ServingMeasure
 crates/ai-inference/crates/ai-serve/src/validator_cost.rs	struct	ValidatorBudget
 #
-# 2026-08-31 (user-approved hybrid, second slice): seams waiting on a real
-# production path, recorded as debt with the path named. Each line comes
-# OUT when its consumer lands:
-#   one_share/one_view  -> the 1.0 device-screen RPC surface (needs a share
-#                          registry in chain state; consensus-surface work).
-#   three_rpc           -> the reveal RPC endpoint (serving surface).
-#   mobile_self upload  -> the custody-aware upload flow.
-#   three_nft registry  -> the mint/pin chain transactions (in flight with
-#                          the teammate working the same PR).
-#   ScreenItem/contract_digest/honest_custody/network_held_bytes ride the
-#   screen surface above.

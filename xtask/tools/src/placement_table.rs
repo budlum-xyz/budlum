@@ -209,7 +209,7 @@ pub fn compute_canonical_table(
     Ok(out)
 }
 
-/// Run the `placement-table` tool and verify `src/storage/bud3/placement.rs` matches.
+/// Run the `placement-table` tool and verify `src/bud/placement.rs` matches.
 ///
 /// # Errors
 ///
@@ -217,8 +217,8 @@ pub fn compute_canonical_table(
 pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
     let inputs = PlacementModelInputs::default();
     let rows = compute_canonical_table(&inputs)?;
-    let placement_src = std::fs::read_to_string(root.join("src/storage/bud3/placement.rs"))
-        .map_err(|e| format!("src/storage/bud3/placement.rs: {e}"))?;
+    let placement_src = std::fs::read_to_string(root.join("src/bud/placement.rs"))
+        .map_err(|e| format!("src/bud/placement.rs: {e}"))?;
     let mut report = String::from("n_full,s_full,n_mobile,s_mobile,f\n");
     for r in &rows {
         let needle = format!(
@@ -227,7 +227,7 @@ pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
         );
         if !placement_src.contains(&needle) {
             return Err(format!(
-                "src/storage/bud3/placement.rs missing canonical row `{needle}`"
+                "src/bud/placement.rs missing canonical row `{needle}`"
             ));
         }
         let _ = writeln!(

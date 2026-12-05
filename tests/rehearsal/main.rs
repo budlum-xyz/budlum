@@ -3,6 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use budlum_core::bud::bof1::Object;
+use budlum_core::bud::content_id::ContentId;
+use budlum_core::bud::limits::{BudLimits, Profile};
+use budlum_core::bud::pipeline::prepare_public_upload;
+use budlum_core::bud::placement::{Class, Share};
+use budlum_core::bud::registry::BudRegistry;
+use budlum_core::bud::view::{view_from_network, MemorySymbolNetwork};
+use budlum_core::bud::volume::{root_of, AggregationVolume, Visibility};
 use budlum_core::core::address::Address;
 use budlum_core::registry::handover::HandoverCoordinator;
 use budlum_core::registry::presence::{PresenceClass, PresenceTracker, MOBILE_SUSPENSION_HOURS};
@@ -11,14 +19,6 @@ use budlum_core::registry::rehearsal::{
     RehearsalDrillReport, RehearsalTopology, RehearsalValidatorNode, MIN_REHEARSAL_STEADY_SECS,
     MIN_T5_SMALL_OBJECT_COUNT, MIN_T5_TOTAL_UPLOAD_BYTES,
 };
-use budlum_core::storage::bud3::bof1::Object;
-use budlum_core::storage::bud3::content_id::ContentId;
-use budlum_core::storage::bud3::limits::{Bud3Limits, Profile};
-use budlum_core::storage::bud3::pipeline::prepare_public_upload;
-use budlum_core::storage::bud3::placement::{Class, Share};
-use budlum_core::storage::bud3::registry::Bud3Registry;
-use budlum_core::storage::bud3::view::{view_from_network, MemorySymbolNetwork};
-use budlum_core::storage::bud3::volume::{root_of, AggregationVolume, Visibility};
 
 /// The rehearsal topology: a three-second slot and fifty blocks per epoch (Section 11.10).
 const SLOT_SECS: u64 = 3;
@@ -57,8 +57,8 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     };
     verify_rehearsal_topology(&topo).unwrap();
 
-    // 2. Simulate T-1, T-3, and T-4 on live B.U.D. 3.0 + PresenceTracker + HandoverCoordinator state.
-    let mut bud3 = Bud3Registry::default();
+    // 2. Simulate T-1, T-3, and T-4 on live B.U.D. + PresenceTracker + HandoverCoordinator state.
+    let mut bud = BudRegistry::default();
     let mut presence = PresenceTracker::new(SLOT_SECS, EPOCH_BLOCKS);
     for i in 0..8u8 {
         presence.register_validator(Address([i + 1; 32]), PresenceClass::Full, 10_000_000_000, 0);
@@ -73,7 +73,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     }
 
     let payload = b"rehearsal t1 mobile mass-shutdown resilience payload".repeat(12);
-    let up = prepare_public_upload(&payload, &P, &Bud3Limits::default(), 16).unwrap();
+    let up = prepare_public_upload(&payload, &P, &BudLimits::default(), 16).unwrap();
     let key = up.record.commitment;
     let mut net = MemorySymbolNetwork::default();
     for (seg_idx, syms) in up.segments.iter().enumerate() {
@@ -100,9 +100,9 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         ),
     ];
     let nft_id = [0xEE; 32];
-    bud3.register_object([1u8; 32], up.record, shares, 1, 30)
+    bud.register_object([1u8; 32], up.record, shares, 1, 30)
         .unwrap();
-    bud3.bind_nft(nft_id, [1u8; 32], Some([1u8; 32]), &key)
+    bud.bind_nft(nft_id, [1u8; 32], Some([1u8; 32]), &key)
         .unwrap();
 
     // T-1: Full validators participate while Mobile validators remain silent past the Android
@@ -120,7 +120,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         presence.advance_epoch(epoch).unwrap();
     }
     assert!(presence.state_of(&Address([100u8; 32])).unwrap().suspended);
-    let read_t1 = view_from_network(&bud3, &key, None, &net).unwrap();
+    let read_t1 = view_from_network(&bud, &key, None, &net).unwrap();
     assert_eq!(read_t1, payload);
 
     // T-3: > 1/3 Full seats silent for 50 blocks triggers disaster recovery

@@ -1,2 +1,2 @@
 # Files that still carry a legacy storage identifier. This list only shrinks.
-docs/ARCHITECTURE.md
+# Empty: the legacy storage removal is complete.

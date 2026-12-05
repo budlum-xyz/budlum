@@ -1,6 +1,6 @@
 //! Unified Web3 & Decentralized Storage Fabric (`S-2`, `S-3`, `D-7`).
 //!
-//! Unifies B.U.D. 3.0, IPFS, Arweave, Filecoin, Walrus, Swarm, Sia, and Storj
+//! Unifies B.U.D., IPFS, Arweave, Filecoin, Walrus, Swarm, Sia, and Storj
 //! under one content-addressed identity (`UniversalContentUri`), one canonical
 //! `SHA3-256` content digest, cryptographic byte-equivalence verification,
 //! BNS site binding (`bns://name.bud`), deterministic multi-network failover,
@@ -36,7 +36,7 @@ const MAX_BNS_BINDINGS: usize = 4_096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageNetworkKind {
-    Bud3,
+    Bud,
     Ipfs,
     Arweave,
     Filecoin,
@@ -51,7 +51,7 @@ impl StorageNetworkKind {
     #[must_use]
     pub const fn scheme(self) -> &'static str {
         match self {
-            Self::Bud3 => "bud",
+            Self::Bud => "bud",
             Self::Ipfs => "ipfs",
             Self::Arweave => "ar",
             Self::Filecoin => "filecoin",
@@ -67,7 +67,7 @@ impl StorageNetworkKind {
     #[must_use]
     pub const fn default_domain_id(self) -> DomainId {
         match self {
-            Self::Bud3 => 14,
+            Self::Bud => 14,
             Self::Ipfs => 15,
             Self::Arweave => 16,
             Self::Filecoin => 17,
@@ -92,7 +92,7 @@ pub enum VerificationStrength {
     MerkleRoot = 2,
     /// Direct cryptographic hash equality (`SHA3-256` / `SHA-256` / CID).
     CryptographicHash = 3,
-    /// Full erasure-coded shard + manifest reconstruction (B.U.D. 3.0).
+    /// Full erasure-coded shard + manifest reconstruction (B.U.D.).
     ErasureVerified = 4,
 }
 
@@ -262,7 +262,7 @@ impl StorageReplica {
     }
 }
 
-/// Unified content record binding one byte-verified object across B.U.D. 3.0,
+/// Unified content record binding one byte-verified object across B.U.D.,
 /// IPFS, Arweave, Filecoin, Walrus, Swarm, Sia, and Storj simultaneously.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedContentRecord {
@@ -363,7 +363,7 @@ pub enum StorageFabricError {
     UnauthorizedOwner(String),
 }
 
-/// In-core unified registry coordinating B.U.D. 3.0, IPFS, Arweave, Filecoin,
+/// In-core unified registry coordinating B.U.D., IPFS, Arweave, Filecoin,
 /// Walrus, Swarm, Sia, Storj, and BNS Web3 names under one verified fabric.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedStorageFabric {
@@ -779,7 +779,7 @@ pub struct StoragePaymentRequest {
 
 impl UnifiedStorageFabric {
     /// Builds a [`UniversalPaymentIntent`] funding durable storage on any
-    /// storage network (`Bud3`, `Arweave`, `Filecoin`, `Walrus`, etc.) so a
+    /// storage network (`Bud`, `Arweave`, `Filecoin`, `Walrus`, etc.) so a
     /// user can pay from ANY mix of tokens on ANY blockchain via
     /// [`crate::unification::UniversalPaymentRouter`].
     ///
@@ -813,8 +813,8 @@ pub const STORAGE_DOMAIN_COMMITMENT_TAG: &[u8] = b"BDLM_STORAGE_DOMAIN_LEAF_V1";
 /// rather than accepted as unverified caller assertions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StorageReplicaProof {
-    /// Native B.U.D. 3.0 erasure-coded custody proof (`ErasureVerified`).
-    Bud3Custody {
+    /// Native B.U.D. erasure-coded custody proof (`ErasureVerified`).
+    BudCustody {
         data_shards: u16,
         parity_shards: u16,
         custody_merkle_root: Hash32,
@@ -938,19 +938,19 @@ impl UnifiedStorageFabric {
         }
 
         let proven_strength = match proof {
-            StorageReplicaProof::Bud3Custody {
+            StorageReplicaProof::BudCustody {
                 data_shards,
                 parity_shards,
                 custody_merkle_root,
             } => {
-                if replica.network != StorageNetworkKind::Bud3 {
+                if replica.network != StorageNetworkKind::Bud {
                     return Err(StorageFabricError::InvalidMetadata(String::from(
-                        "Bud3Custody proof is only valid for B.U.D. 3.0 replicas",
+                        "BudCustody proof is only valid for B.U.D. replicas",
                     )));
                 }
                 if *data_shards == 0 || *parity_shards == 0 || *custody_merkle_root == [0u8; 32] {
                     return Err(StorageFabricError::InvalidMetadata(String::from(
-                        "Bud3Custody requires positive data/parity shards and non-zero custody root",
+                        "BudCustody requires positive data/parity shards and non-zero custody root",
                     )));
                 }
                 VerificationStrength::ErasureVerified
@@ -1063,7 +1063,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unifies_bud3_ipfs_arweave_and_filecoin_replicas_under_bns_with_failover() {
+    fn unifies_bud_ipfs_arweave_and_filecoin_replicas_under_bns_with_failover() {
         let html = b"<!doctype html><title>Budlum Universal Web3</title>";
         let mut record = UnifiedContentRecord::from_bytes(html, "text/html");
         assert!(record.verify_bytes(html));
@@ -1071,8 +1071,8 @@ mod tests {
 
         record.replicas = vec![
             StorageReplica {
-                network: StorageNetworkKind::Bud3,
-                domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+                network: StorageNetworkKind::Bud,
+                domain_id: StorageNetworkKind::Bud.default_domain_id(),
                 native_locator: hex::encode(record.sha3_256_digest),
                 verification: VerificationStrength::ErasureVerified,
                 available: false, // Simulate temporary B.U.D. gateway outage
@@ -1213,8 +1213,8 @@ mod tests {
         let mut record = UnifiedContentRecord::from_bytes(b"<html>budlum</html>", "text/html");
         let digest = record.sha3_256_digest;
         record.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
-            domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+            network: StorageNetworkKind::Bud,
+            domain_id: StorageNetworkKind::Bud.default_domain_id(),
             native_locator: hex::encode(digest),
             verification: VerificationStrength::ErasureVerified,
             available: true,
@@ -1309,8 +1309,8 @@ mod tests {
         let mut rec = UnifiedContentRecord::from_bytes(b"budlum-site", "text/html");
         let digest = rec.sha3_256_digest;
         rec.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
-            domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+            network: StorageNetworkKind::Bud,
+            domain_id: StorageNetworkKind::Bud.default_domain_id(),
             native_locator: hex::encode(digest),
             verification: VerificationStrength::ErasureVerified,
             available: true,
@@ -1336,12 +1336,12 @@ mod tests {
     #[test]
     fn verify_and_attach_replica_upgrades_existing_attested_deal_strength() {
         let mut fabric = UnifiedStorageFabric::new();
-        let mut rec = UnifiedContentRecord::from_bytes(b"upgradeable-bud3-payload", "text/plain");
+        let mut rec = UnifiedContentRecord::from_bytes(b"upgradeable-bud-payload", "text/plain");
         let digest = rec.sha3_256_digest;
         let locator = hex::encode(digest);
         rec.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
-            domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+            network: StorageNetworkKind::Bud,
+            domain_id: StorageNetworkKind::Bud.default_domain_id(),
             native_locator: locator.clone(),
             verification: VerificationStrength::AttestedDeal,
             available: true,
@@ -1358,20 +1358,20 @@ mod tests {
             .verify_and_attach_replica(
                 &digest,
                 StorageReplica {
-                    network: StorageNetworkKind::Bud3,
-                    domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+                    network: StorageNetworkKind::Bud,
+                    domain_id: StorageNetworkKind::Bud.default_domain_id(),
                     native_locator: locator,
                     verification: VerificationStrength::ErasureVerified,
                     available: true,
                     latency_ms: 3,
                 },
-                &StorageReplicaProof::Bud3Custody {
+                &StorageReplicaProof::BudCustody {
                     data_shards: 4,
                     parity_shards: 2,
                     custody_merkle_root: [0xAB; 32],
                 },
             )
-            .expect("upgrade attested replica with Bud3Custody proof");
+            .expect("upgrade attested replica with BudCustody proof");
         assert_ne!(upgraded_hash, initial_hash);
         assert_ne!(fabric.state_root(), initial_root);
 

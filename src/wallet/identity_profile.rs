@@ -19,12 +19,12 @@
 
 use crate::bns::registry::BnsRegistry;
 use crate::bns::types::{BnsResolved, BnsStateProof, NameStatus};
+use crate::bud::content_ref::ContentRef;
+use crate::bud::pipeline::ObjectRecord;
+use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::registry::params::{MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES};
-use crate::storage::bud3::content_ref::ContentRef;
-use crate::storage::bud3::pipeline::ObjectRecord;
-use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -610,19 +610,19 @@ pub fn build_identity_profile_verified(
         root: verified_bns_root.clone(),
         warning: bns_warning,
     });
-    if let Some(ref bud3) = resolved.content {
+    if let Some(ref bud) = resolved.content {
         evidence.push(EvidenceCard {
-            subject: "bud3".into(),
+            subject: "bud".into(),
             status: if resolved.is_expired || bns_status != EvidenceStatus::Verified {
                 EvidenceStatus::Unverified
             } else {
                 EvidenceStatus::Verified
             },
-            source: "BNS B.U.D. 3.0 ContentRef".into(),
-            root: Some(hex32(&bud3.object_commitment)),
+            source: "BNS B.U.D. ContentRef".into(),
+            root: Some(hex32(&bud.object_commitment)),
             warning: resolved
                 .is_expired
-                .then(|| "B.U.D. 3.0 reference belongs to an expired .bud record".into()),
+                .then(|| "B.U.D. reference belongs to an expired .bud record".into()),
         });
     }
     // Serving bytes is not proof: the name has to be proven, and the bytes
@@ -1314,11 +1314,11 @@ mod tests {
     }
 
     #[test]
-    fn verified_identity_profile_binds_merkle_proof_v3_social_records_primary_name_and_bud3_ref() {
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::registry::Bud3Registry;
+    fn verified_identity_profile_binds_merkle_proof_v3_social_records_primary_name_and_bud_ref() {
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::registry::BudRegistry;
 
         const PROFILE: Profile = Profile {
             id: 0,
@@ -1344,10 +1344,10 @@ mod tests {
         reg.set_records("ayaz.bud", &owner, &recs, 15).unwrap();
 
         let html = b"<html><body>Ayaz profile site</body></html>".repeat(4);
-        let up = prepare_public_upload(&html, &PROFILE, &Bud3Limits::default(), 8).unwrap();
-        let bud3_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
-        let mut bud3 = Bud3Registry::default();
-        bud3.register_object(
+        let up = prepare_public_upload(&html, &PROFILE, &BudLimits::default(), 8).unwrap();
+        let bud_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
+        let mut bud = BudRegistry::default();
+        bud.register_object(
             owner.0,
             up.record,
             vec![
@@ -1374,7 +1374,7 @@ mod tests {
             100,
         )
         .unwrap();
-        reg.set_content("ayaz.bud", &owner, &bud3, Some(bud3_ref), 16)
+        reg.set_content("ayaz.bud", &owner, &bud, Some(bud_ref), 16)
             .unwrap();
 
         let resolved = reg.resolve_full("ayaz.bud", 20).unwrap();
@@ -1401,7 +1401,7 @@ mod tests {
         );
         assert_eq!(profile.primary_name.as_deref(), Some("ayaz.bud"));
         assert_eq!(profile.status, Some(NameStatus::Active));
-        assert_eq!(profile.content, Some(bud3_ref));
+        assert_eq!(profile.content, Some(bud_ref));
         assert_eq!(profile.social.bio.as_deref(), Some("Budlum core builder"));
         assert_eq!(profile.social.github.as_deref(), Some("ayaz"));
         assert_eq!(
@@ -1417,7 +1417,7 @@ mod tests {
             profile
                 .evidence
                 .iter()
-                .find(|c| c.subject == "bud3")
+                .find(|c| c.subject == "bud")
                 .unwrap()
                 .status,
             EvidenceStatus::Verified
@@ -1435,7 +1435,7 @@ mod tests {
         let bundle = try_build_passport_proof_bundle(&profile, 88).unwrap();
         assert!(bundle.validate_against_profile(&profile).is_ok());
 
-        // Tampered bns_root downgrades BNS + BUD3 evidence to Unverified!
+        // Tampered bns_root downgrades BNS + BUD evidence to Unverified!
         let bad_ctx = IdentityProofContext {
             bns_proof: Some(proof),
             expected_bns_anchor: Some(BnsAnchor {
@@ -1466,7 +1466,7 @@ mod tests {
             bad_profile
                 .evidence
                 .iter()
-                .find(|c| c.subject == "bud3")
+                .find(|c| c.subject == "bud")
                 .unwrap()
                 .status,
             EvidenceStatus::Unverified
@@ -1480,7 +1480,7 @@ mod tests {
     /// A profile may only print what the root commits to.
     ///
     /// The leaf digest binds `address`, the records, the subdomains and the
-    /// B.U.D. 3.0 reference through one opaque `extras_digest`, and the branch
+    /// B.U.D. reference through one opaque `extras_digest`, and the branch
     /// discloses those values next to it. Before the extras pre-image was
     /// shipped and checked, the disclosure was whatever the answering node
     /// chose: a relayer could keep a valid proof for a name and swap the
@@ -1585,10 +1585,10 @@ mod tests {
         let mut reg = BnsRegistry::new();
         reg.register("shop.bud".to_string(), owner, 10, 100)
             .unwrap();
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let site = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"shop site");
-        let other_site = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"other");
-        reg.set_content("shop.bud", &owner, &bud3, Some(site), 11)
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let site = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"shop site");
+        let other_site = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"other");
+        reg.set_content("shop.bud", &owner, &bud, Some(site), 11)
             .unwrap();
         reg.register_subdomain("shop.bud", "pay".to_string(), sub_owner, &owner, 12)
             .unwrap();
@@ -1659,7 +1659,7 @@ mod tests {
             content_id: ContentId::public(payload),
             object_len: u64::try_from(payload.len()).unwrap(),
             commitment: [0x5A; 32],
-            profile: crate::storage::bud3::limits::Profile {
+            profile: crate::bud::limits::Profile {
                 id: 0,
                 qr_version: 40,
                 symbol_size: 128,

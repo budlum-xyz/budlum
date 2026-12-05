@@ -11,9 +11,9 @@ fn test_addr_from_byte(byte: u8) -> crate::core::address::Address {
     crate::core::address::Address::from(b)
 }
 
+use crate::bud::ContentId;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
-use crate::storage::bud3::ContentId;
 use crate::tokenomics::{
     bud, genesis_allocations, TokenomicsAddresses, TokenomicsParams, BUD_TOTAL_SUPPLY,
 };

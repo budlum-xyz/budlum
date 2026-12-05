@@ -281,13 +281,13 @@ pub struct Blockchain {
     /// Rolling post-end-of-block state checkpoints so candidate-chain validation
     /// replays from the nearest ancestor anchor rather than genesis (CWE-400).
     reorg_anchors: Vec<(usize, String, AccountState)>,
-    /// Bounded node-local cache of Merkle-verified B.U.D. 3.0 symbol items,
+    /// Bounded node-local cache of Merkle-verified B.U.D. symbol items,
     /// kept outside consensus `AccountState` and mirrored to `storage` when
     /// persistent.
-    pub bud3_symbols: crate::storage::bud3::symbol_protocol::Bud3SymbolStore,
-    /// Epoch index at which persisted `sled` `BUD3_SYM:` keys were last swept
+    pub bud_symbols: crate::bud::symbol_protocol::BudSymbolStore,
+    /// Epoch index at which persisted `sled` `BUD_SYM:` keys were last swept
     /// for expired unconfirmed objects lacking tombstones.
-    last_bud3_disk_prune_epoch: u64,
+    last_bud_disk_prune_epoch: u64,
 }
 
 /// Heights one finality event looks at for witness pruning: finality
@@ -327,7 +327,7 @@ impl Blockchain {
         }
     }
 
-    /// B.U.D. 3.0 storage health for the scrape: objects, segments at risk,
+    /// B.U.D. storage health for the scrape: objects, segments at risk,
     /// the repair backlog and custody bytes per validator class.
     ///
     /// Every value is read from the rooted registry through its own readers,
@@ -335,19 +335,19 @@ impl Blockchain {
     /// numbers the chain says and the metrics pass cannot drift from the
     /// registry's rules. `class` is `full` or `mobile`: a mobile share is the
     /// one whose loss the durability warning is really about.
-    fn emit_bud3_metrics(&self, m: &crate::core::metrics::Metrics) {
-        let registry = &self.state.bud3_registry;
+    fn emit_bud_metrics(&self, m: &crate::core::metrics::Metrics) {
+        let registry = &self.state.bud;
         let (full_bytes, mobile_bytes) = registry.custody_bytes_by_class();
-        m.bud3_objects
+        m.bud_objects
             .set(i64::try_from(registry.object_count()).unwrap_or(i64::MAX));
-        m.bud3_segments_at_risk
+        m.bud_segments_at_risk
             .set(i64::try_from(registry.total_segments_at_risk()).unwrap_or(i64::MAX));
-        m.bud3_repair_backlog
+        m.bud_repair_backlog
             .set(i64::try_from(registry.repair_backlog()).unwrap_or(i64::MAX));
-        m.bud3_custody_bytes
+        m.bud_custody_bytes
             .with_label_values(&["full"])
             .set(i64::try_from(full_bytes).unwrap_or(i64::MAX));
-        m.bud3_custody_bytes
+        m.bud_custody_bytes
             .with_label_values(&["mobile"])
             .set(i64::try_from(mobile_bytes).unwrap_or(i64::MAX));
         // How long an open audit has waited. The unit is
@@ -358,11 +358,11 @@ impl Blockchain {
         let epoch_seconds = crate::core::chain_config::epoch_seconds_for_chain_id(self.chain_id);
         for age in registry.open_audit_ages(
             self.state.epoch_index,
-            &crate::storage::bud3::registry::AuditParams::TESTNET_DEFAULT,
+            &crate::bud::registry::AuditParams::TESTNET_DEFAULT,
         ) {
             let seconds =
                 crate::core::metrics::histogram_seconds_from_u64(age.saturating_mul(epoch_seconds));
-            m.bud3_audit_latency_seconds.observe(seconds);
+            m.bud_audit_latency_seconds.observe(seconds);
         }
     }
 
@@ -449,7 +449,7 @@ impl Blockchain {
                 .set(i64::try_from(lag / checkpoint).unwrap_or(i64::MAX));
             let stalled = self.recovery_tracker.is_stalled() || lag >= checkpoint.saturating_mul(8);
             m.finality_stalled.set(i64::from(stalled));
-            self.emit_bud3_metrics(m);
+            self.emit_bud_metrics(m);
             m.mempool_size.set(self.mempool.len() as i64);
             // Exported alongside the count because the count does not bound
             // memory. See `mempool::pool::DEFAULT_MAX_POOL_BYTES`.
@@ -1381,8 +1381,8 @@ impl Blockchain {
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             recovery_tracker: crate::validators::handover::RecoveryTracker::new(),
             reorg_anchors: init_reorg_anchors,
-            bud3_symbols: crate::storage::bud3::symbol_protocol::Bud3SymbolStore::default(),
-            last_bud3_disk_prune_epoch: 0,
+            bud_symbols: crate::bud::symbol_protocol::BudSymbolStore::default(),
+            last_bud_disk_prune_epoch: 0,
         };
 
         if let Some(first) = bc.chain.first() {
@@ -1415,9 +1415,9 @@ impl Blockchain {
         }
 
         if bc.chain.len() > 1 || snapshot_height > 0 {
-            bc.prune_persisted_unregistered_bud3_symbols();
+            bc.prune_persisted_unregistered_bud_symbols();
         }
-        bc.last_bud3_disk_prune_epoch = bc.state.epoch_index;
+        bc.last_bud_disk_prune_epoch = bc.state.epoch_index;
 
         bc
     }
@@ -4598,7 +4598,7 @@ impl Blockchain {
                 match crate::network::bounded_bincode::decode_bounded_bincode::<(
                     String,
                     String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                    Option<crate::bud::content_ref::ContentRef>,
                 )>(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                 {
                     Ok((parent, sub_label, content)) => {
@@ -4608,7 +4608,7 @@ impl Blockchain {
                             reasons.push("invalid_bns_subdomain".to_string());
                         }
                         if let Some(cref) = content {
-                            if crate::storage::bud3::content_ref::ContentRef::new(
+                            if crate::bud::content_ref::ContentRef::new(
                                 cref.content_id,
                                 cref.object_commitment,
                                 cref.nft_id,
@@ -4628,7 +4628,7 @@ impl Blockchain {
                 }
                 match crate::network::bounded_bincode::decode_bounded_bincode::<(
                     String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                    Option<crate::bud::content_ref::ContentRef>,
                 )>(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                 {
                     Ok((name, cref)) => {
@@ -4636,7 +4636,7 @@ impl Blockchain {
                             reasons.push("invalid_bns_name".to_string());
                         }
                         if let Some(c) = cref {
-                            if crate::storage::bud3::content_ref::ContentRef::new(
+                            if crate::bud::content_ref::ContentRef::new(
                                 c.content_id,
                                 c.object_commitment,
                                 c.nft_id,
@@ -6131,7 +6131,7 @@ impl Blockchain {
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
         self.state = committed_state;
-        self.prune_unregistered_bud3_symbols();
+        self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
         // only the node-local quarantine ledger follows here.
@@ -6781,7 +6781,7 @@ impl Blockchain {
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
         self.state = commit_state;
-        self.prune_unregistered_bud3_symbols();
+        self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
         // only the node-local quarantine ledger follows here.
@@ -7513,7 +7513,7 @@ impl Blockchain {
             self.consensus
                 .record_block_with_chain(last_block, &self.chain, self.storage.as_ref());
         }
-        self.prune_unregistered_bud3_symbols();
+        self.prune_unregistered_bud_symbols();
         self.mempool.set_min_fee(self.state.base_fee);
         Ok(true)
     }
@@ -10005,59 +10005,59 @@ impl Blockchain {
         }
     }
 
-    /// Borrow a [`crate::storage::bud3::view::NetworkSymbolSource`] backed by
-    /// this node's Merkle-verified B.U.D. 3.0 symbol cache and persistent `sled`
-    /// storage, checked against the live consensus `Bud3Registry`.
+    /// Borrow a [`crate::bud::view::NetworkSymbolSource`] backed by
+    /// this node's Merkle-verified B.U.D. symbol cache and persistent `sled`
+    /// storage, checked against the live consensus `BudRegistry`.
     #[must_use]
-    pub fn bud3_symbol_source(&self) -> impl crate::storage::bud3::view::NetworkSymbolSource + '_ {
+    pub fn bud_symbol_source(&self) -> impl crate::bud::view::NetworkSymbolSource + '_ {
         BlockchainSymbolSource {
-            registry: &self.state.bud3_registry,
-            symbols: &self.bud3_symbols,
+            registry: &self.state.bud,
+            symbols: &self.bud_symbols,
             storage: self.storage.as_ref(),
         }
     }
 
     /// Verify every item's Merkle custody proof and holder assignment against
-    /// `self.state.bud3_registry`, then store in `self.bud3_symbols` and
+    /// `self.state.bud`, then store in `self.bud_symbols` and
     /// `self.storage` (node-local only, zero impact on `state_root`).
     ///
     /// # Errors
     ///
     /// Returns an explicit reason if any item fails verification, belongs to an
     /// unknown/tombstoned object, or persistence fails.
-    pub fn store_verified_bud3_symbols(
+    pub fn store_verified_bud_symbols(
         &mut self,
         holder: &[u8; 32],
         object: &[u8; 32],
         segment: u64,
-        items: &[crate::storage::bud3::symbol_protocol::VerifiedSymbolItem],
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
     ) -> Result<usize, String> {
         let (live_key, _) = self
             .state
-            .bud3_registry
+            .bud
             .resolve_live_object(object)
-            .ok_or_else(|| "unknown or tombstoned B.U.D. 3.0 object".to_string())?;
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
         let accepted = self
-            .bud3_symbols
-            .insert_verified(&self.state.bud3_registry, holder, &live_key, segment, items)
+            .bud_symbols
+            .insert_verified(&self.state.bud, holder, &live_key, segment, items)
             .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
         if let Some(ref store) = self.storage {
             store
-                .put_bud3_verified_symbols(holder, &live_key, segment, &accepted)
+                .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
                 .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
         }
         Ok(accepted.len())
     }
 
-    /// Fetch up to `count` (`1..=64`) verified B.U.D. 3.0 symbol items and the
+    /// Fetch up to `count` (`1..=64`) verified B.U.D. symbol items and the
     /// matching segment roots for `(holder, object, segment)` from memory/`sled`,
-    /// re-verifying every item's Merkle custody proof against `self.state.bud3_registry`.
+    /// re-verifying every item's Merkle custody proof against `self.state.bud`.
     ///
     /// # Errors
     ///
     /// Refuses out-of-range counts, unknown/tombstoned objects, or any item
     /// that fails Merkle proof verification on read.
-    pub fn fetch_verified_bud3_symbol_page(
+    pub fn fetch_verified_bud_symbol_page(
         &self,
         holder: &[u8; 32],
         object: &[u8; 32],
@@ -10067,17 +10067,17 @@ impl Blockchain {
     ) -> Result<
         (
             u16,
-            Vec<crate::storage::bud3::registry::SymbolRoot>,
-            Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+            Vec<crate::bud::registry::SymbolRoot>,
+            Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
         ),
         String,
     > {
-        let resp = self.fetch_verified_bud3_symbols(holder, object, segment, first_esi, count)?;
+        let resp = self.fetch_verified_bud_symbols(holder, object, segment, first_esi, count)?;
         let (_, entry) = self
             .state
-            .bud3_registry
+            .bud
             .resolve_live_object(object)
-            .ok_or_else(|| "unknown or tombstoned B.U.D. 3.0 object".to_string())?;
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
         let roots = entry
             .roots
             .iter()
@@ -10087,49 +10087,45 @@ impl Blockchain {
         Ok((entry.record.profile.symbol_size, roots, resp.items))
     }
 
-    /// Decode and verify a public B.U.D. 3.0 object under G8 paid fallback,
+    /// Decode and verify a public B.U.D. object under G8 paid fallback,
     /// enforcing live on-chain `PaidViewReceipt` expiry and unconditionally
     /// refusing sealed objects.
     ///
     /// # Errors
     ///
-    /// [`crate::storage::bud3::view::ViewBud3Error`].
-    pub fn decode_bud3_paid_content(
+    /// [`crate::bud::view::ViewBudError`].
+    pub fn decode_bud_paid_content(
         &self,
-        receipt: &crate::storage::bud3::view::PaidViewReceipt,
-    ) -> Result<Vec<u8>, crate::storage::bud3::view::ViewBud3Error> {
-        use crate::storage::bud3::content_id::ContentIdKind;
-        use crate::storage::bud3::view::{fallback_decode_public, ViewBud3Error};
-        let Some((_, entry)) = self
-            .state
-            .bud3_registry
-            .resolve_live_object(&receipt.object)
-        else {
-            return Err(ViewBud3Error::UnknownObject);
+        receipt: &crate::bud::view::PaidViewReceipt,
+    ) -> Result<Vec<u8>, crate::bud::view::ViewBudError> {
+        use crate::bud::content_id::ContentIdKind;
+        use crate::bud::view::{fallback_decode_public, ViewBudError};
+        let Some((_, entry)) = self.state.bud.resolve_live_object(&receipt.object) else {
+            return Err(ViewBudError::UnknownObject);
         };
         if entry.record.content_id.kind == ContentIdKind::Sealed {
-            return Err(ViewBud3Error::SealedFallbackForbidden);
+            return Err(ViewBudError::SealedFallbackForbidden);
         }
         if !self
             .state
-            .bud3_registry
+            .bud
             .verify_paid_view_at(receipt, self.state.epoch_index)
         {
-            return Err(ViewBud3Error::UnpaidFallbackView);
+            return Err(ViewBudError::UnpaidFallbackView);
         }
-        let source = self.bud3_symbol_source();
-        fallback_decode_public(&self.state.bud3_registry, &receipt.object, receipt, &source)
+        let source = self.bud_symbol_source();
+        fallback_decode_public(&self.state.bud, &receipt.object, receipt, &source)
     }
 
-    fn fetch_verified_bud3_symbols(
+    fn fetch_verified_bud_symbols(
         &self,
         holder: &[u8; 32],
         object: &[u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-    ) -> Result<crate::storage::bud3::symbol_protocol::SymbolRangeResponse, String> {
-        use crate::storage::bud3::symbol_protocol::{
+    ) -> Result<crate::bud::symbol_protocol::SymbolRangeResponse, String> {
+        use crate::bud::symbol_protocol::{
             verify_item_against_entry, SymbolRangeResponse, VerifiedSymbolItem,
             MAX_SYMBOLS_PER_REQUEST,
         };
@@ -10140,12 +10136,12 @@ impl Blockchain {
         }
         let (live_key, entry) = self
             .state
-            .bud3_registry
+            .bud
             .resolve_live_object(object)
-            .ok_or_else(|| "unknown or tombstoned B.U.D. 3.0 object".to_string())?;
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
         let mut by_esi: BTreeMap<u32, VerifiedSymbolItem> = BTreeMap::new();
-        let mem = self.bud3_symbols.verified_range(
-            &self.state.bud3_registry,
+        let mem = self.bud_symbols.verified_range(
+            &self.state.bud,
             holder,
             &live_key,
             segment,
@@ -10157,7 +10153,7 @@ impl Blockchain {
         }
         if let Some(ref store) = self.storage {
             let disk_items = store
-                .get_bud3_verified_symbols(holder, &live_key, segment, first_esi, count)
+                .get_bud_verified_symbols(holder, &live_key, segment, first_esi, count)
                 .map_err(|e| format!("failed to read persisted symbols: {e}"))?;
             for item in disk_items {
                 verify_item_against_entry(entry, holder, segment, &item).map_err(|e| {
@@ -10175,63 +10171,57 @@ impl Blockchain {
     }
 
     /// Purge persisted `sled` symbol keys whose objects are no longer registered
-    /// in `bud3_registry` (covering expired unconfirmed objects without tombstones
+    /// in `bud` (covering expired unconfirmed objects without tombstones
     /// across restarts and epoch transitions).
-    fn prune_persisted_unregistered_bud3_symbols(&self) {
+    fn prune_persisted_unregistered_bud_symbols(&self) {
         if let Some(ref store) = self.storage {
-            if let Ok(disk_objects) = store.list_bud3_symbol_objects() {
+            if let Ok(disk_objects) = store.list_bud_symbol_objects() {
                 for obj in disk_objects {
-                    if self.state.bud3_registry.object(&obj).is_none()
-                        || self.state.bud3_registry.is_tombstoned(&obj)
-                    {
-                        let _ = store.delete_bud3_object_symbols(&obj);
+                    if self.state.bud.object(&obj).is_none() || self.state.bud.is_tombstoned(&obj) {
+                        let _ = store.delete_bud_object_symbols(&obj);
                     }
                 }
             }
         }
     }
 
-    /// Purge cached and persisted B.U.D. 3.0 symbols whose objects are no
+    /// Purge cached and persisted B.U.D. symbols whose objects are no
     /// longer registered or have been tombstoned.
-    fn prune_unregistered_bud3_symbols(&mut self) {
-        let removed = self
-            .bud3_symbols
-            .prune_unregistered(&self.state.bud3_registry);
+    fn prune_unregistered_bud_symbols(&mut self) {
+        let removed = self.bud_symbols.prune_unregistered(&self.state.bud);
         if let Some(ref store) = self.storage {
             for obj in removed {
-                let _ = store.delete_bud3_object_symbols(&obj);
+                let _ = store.delete_bud_object_symbols(&obj);
             }
-            for tomb in self.state.bud3_registry.tombstone_keys() {
-                let _ = store.delete_bud3_object_symbols(tomb);
+            for tomb in self.state.bud.tombstone_keys() {
+                let _ = store.delete_bud_object_symbols(tomb);
             }
         }
-        if self.state.epoch_index != self.last_bud3_disk_prune_epoch {
-            self.prune_persisted_unregistered_bud3_symbols();
-            self.last_bud3_disk_prune_epoch = self.state.epoch_index;
+        if self.state.epoch_index != self.last_bud_disk_prune_epoch {
+            self.prune_persisted_unregistered_bud_symbols();
+            self.last_bud_disk_prune_epoch = self.state.epoch_index;
         }
     }
 }
 
-/// Node-local B.U.D. 3.0 symbol source backed by verified memory cache and
-/// `sled` storage, re-verifying every symbol against live `Bud3Registry` roots.
+/// Node-local B.U.D. symbol source backed by verified memory cache and
+/// `sled` storage, re-verifying every symbol against live `BudRegistry` roots.
 struct BlockchainSymbolSource<'a> {
-    registry: &'a crate::storage::bud3::registry::Bud3Registry,
-    symbols: &'a crate::storage::bud3::symbol_protocol::Bud3SymbolStore,
+    registry: &'a crate::bud::registry::BudRegistry,
+    symbols: &'a crate::bud::symbol_protocol::BudSymbolStore,
     storage: Option<&'a Storage>,
 }
 
-impl crate::storage::bud3::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
+impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
     fn fetch_holder_symbols(
         &self,
-        holder: &crate::storage::bud3::registry::Address,
-        object: &crate::storage::bud3::registry::ObjectKey,
+        holder: &crate::bud::registry::Address,
+        object: &crate::bud::registry::ObjectKey,
         segment: u64,
         first_esi: u32,
         count: u32,
-    ) -> Vec<crate::storage::bud3::fountain::Symbol> {
-        use crate::storage::bud3::symbol_protocol::{
-            verify_item_against_entry, MAX_SYMBOLS_PER_REQUEST,
-        };
+    ) -> Vec<crate::bud::fountain::Symbol> {
+        use crate::bud::symbol_protocol::{verify_item_against_entry, MAX_SYMBOLS_PER_REQUEST};
         let Some((live_key, entry)) = self.registry.resolve_live_object(object) else {
             return Vec::new();
         };
@@ -10256,7 +10246,7 @@ impl crate::storage::bud3::view::NetworkSymbolSource for BlockchainSymbolSource<
             }
             if let Some(store) = self.storage {
                 if let Ok(disk_items) =
-                    store.get_bud3_verified_symbols(holder, &live_key, segment, cursor, chunk)
+                    store.get_bud_verified_symbols(holder, &live_key, segment, cursor, chunk)
                 {
                     for item in disk_items {
                         if !collected.contains_key(&item.symbol.esi)
@@ -10326,8 +10316,8 @@ impl Clone for Blockchain {
             scheme_registry: self.scheme_registry.clone(),
             recovery_tracker: self.recovery_tracker.clone(),
             reorg_anchors: Vec::new(),
-            bud3_symbols: self.bud3_symbols.clone(),
-            last_bud3_disk_prune_epoch: self.last_bud3_disk_prune_epoch,
+            bud_symbols: self.bud_symbols.clone(),
+            last_bud_disk_prune_epoch: self.last_bud_disk_prune_epoch,
         }
     }
 }
@@ -14641,15 +14631,13 @@ mod bond_and_reorg_tests {
     }
 
     #[test]
-    fn bud3_symbols_persist_across_blockchain_reopen_and_refuse_disk_tampering() {
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
-        use crate::storage::bud3::view::view_from_network;
+    fn bud_symbols_persist_across_blockchain_reopen_and_refuse_disk_tampering() {
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::bud::view::view_from_network;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().to_str().expect("utf-8");
@@ -14660,8 +14648,8 @@ mod bond_and_reorg_tests {
             fps: 10,
             k_max: 16,
         };
-        let payload = b"durable verified bud3 blockchain storage test";
-        let up = prepare_public_upload(payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let payload = b"durable verified bud blockchain storage test";
+        let up = prepare_public_upload(payload, &profile, &BudLimits::default(), 8).unwrap();
         let obj = up.record.commitment;
         let holder_a = [0x61u8; 32];
         let holder_b = [0x62u8; 32];
@@ -14725,7 +14713,7 @@ mod bond_and_reorg_tests {
         let root_before = chain.state.calculate_state_root();
         chain
             .state
-            .bud3_registry
+            .bud
             .register_object([0x05u8; 32], up.record.clone(), shares.clone(), 0, 50)
             .unwrap();
         let root_after_reg = chain.state.calculate_state_root();
@@ -14733,13 +14721,13 @@ mod bond_and_reorg_tests {
 
         assert_eq!(
             chain
-                .store_verified_bud3_symbols(&holder_a, &obj, 0, &items_a)
+                .store_verified_bud_symbols(&holder_a, &obj, 0, &items_a)
                 .unwrap(),
             4
         );
         assert_eq!(
             chain
-                .store_verified_bud3_symbols(&holder_b, &obj, 0, &items_b)
+                .store_verified_bud_symbols(&holder_b, &obj, 0, &items_b)
                 .unwrap(),
             4
         );
@@ -14748,8 +14736,8 @@ mod bond_and_reorg_tests {
 
         // Reconstruct directly from verified symbol source.
         let recovered = {
-            let src = chain.bud3_symbol_source();
-            view_from_network(&chain.state.bud3_registry, &obj, None, &src).unwrap()
+            let src = chain.bud_symbol_source();
+            view_from_network(&chain.state.bud, &obj, None, &src).unwrap()
         };
         assert_eq!(recovered, payload);
         drop(chain);
@@ -14764,21 +14752,15 @@ mod bond_and_reorg_tests {
         );
         chain2
             .state
-            .bud3_registry
+            .bud
             .register_object([0x05u8; 32], up.record, shares, 0, 50)
             .unwrap();
         let fetched = chain2
-            .fetch_verified_bud3_symbols(&holder_a, &obj, 0, 0, 4)
+            .fetch_verified_bud_symbols(&holder_a, &obj, 0, 0, 4)
             .unwrap();
         assert_eq!(fetched.items.len(), 4);
         assert_eq!(
-            view_from_network(
-                &chain2.state.bud3_registry,
-                &obj,
-                None,
-                &chain2.bud3_symbol_source()
-            )
-            .unwrap(),
+            view_from_network(&chain2.state.bud, &obj, None, &chain2.bud_symbol_source()).unwrap(),
             payload
         );
 
@@ -14786,36 +14768,34 @@ mod bond_and_reorg_tests {
         let mut bad_items = items_a;
         bad_items[0].symbol.data[80] ^= 0xFF;
         reopened
-            .put_bud3_verified_symbols(&holder_a, &obj, 0, &bad_items[..1])
+            .put_bud_verified_symbols(&holder_a, &obj, 0, &bad_items[..1])
             .unwrap();
         let err = chain2
-            .fetch_verified_bud3_symbols(&holder_a, &obj, 0, 0, 4)
+            .fetch_verified_bud_symbols(&holder_a, &obj, 0, 0, 4)
             .unwrap_err();
         assert!(err.contains("Merkle verification"), "unexpected err: {err}");
     }
 
     #[test]
-    fn bud3_persisted_symbols_prune_unconfirmed_expired_objects_on_epoch_and_restart() {
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
+    fn bud_persisted_symbols_prune_unconfirmed_expired_objects_on_epoch_and_restart() {
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().to_str().expect("utf-8");
         let payload = b"unconfirmed expired object persisted symbols cleanup".repeat(4);
         let holder_a = [0x61u8; 32];
         let holder_b = [0x62u8; 32];
-        let p = crate::storage::bud3::limits::Profile {
+        let p = crate::bud::limits::Profile {
             id: 0,
             qr_version: 40,
             symbol_size: 128,
             fps: 10,
             k_max: 16,
         };
-        let up = crate::storage::bud3::pipeline::prepare_public_upload(
+        let up = crate::bud::pipeline::prepare_public_upload(
             &payload,
             &p,
-            &crate::storage::bud3::limits::Bud3Limits::default(),
+            &crate::bud::limits::BudLimits::default(),
             8,
         )
         .expect("prepare upload");
@@ -14823,18 +14803,18 @@ mod bond_and_reorg_tests {
         let shares = vec![
             (
                 0,
-                crate::storage::bud3::placement::Share {
+                crate::bud::placement::Share {
                     validator: holder_a,
-                    class: crate::storage::bud3::placement::Class::Full,
+                    class: crate::bud::placement::Class::Full,
                     first_esi: 0,
                     symbols: 4,
                 },
             ),
             (
                 0,
-                crate::storage::bud3::placement::Share {
+                crate::bud::placement::Share {
                     validator: holder_b,
-                    class: crate::storage::bud3::placement::Class::Full,
+                    class: crate::bud::placement::Class::Full,
                     first_esi: 4,
                     symbols: 4,
                 },
@@ -14842,7 +14822,7 @@ mod bond_and_reorg_tests {
         ];
         let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
             .iter()
-            .map(|s| (s.esi, crate::storage::bud3::custody::symbol_leaf(&s.data)))
+            .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
             .collect();
         let items_a = build_symbol_range_response(
             &SymbolRangeRequest {
@@ -14869,32 +14849,32 @@ mod bond_and_reorg_tests {
             .produce_block(Address::from([0x99u8; 32]))
             .expect("produce block");
         // Register unconfirmed object expiring at epoch 1 and store symbols to sled directly
-        // (simulating symbols persisted before a node restart wiped in-memory `bud3_symbols`).
+        // (simulating symbols persisted before a node restart wiped in-memory `bud_symbols`).
         chain
             .state
-            .bud3_registry
+            .bud
             .register_object([0x07u8; 32], up.record, shares, 0, 1)
             .expect("register");
         storage
-            .put_bud3_verified_symbols(&holder_a, &obj, 0, &items_a)
+            .put_bud_verified_symbols(&holder_a, &obj, 0, &items_a)
             .expect("put symbols");
-        assert_eq!(storage.list_bud3_symbol_objects().expect("list"), vec![obj]);
+        assert_eq!(storage.list_bud_symbol_objects().expect("list"), vec![obj]);
 
         // 1) Advance past expiry without custody confirmation -> no tombstone is written,
         // yet epoch advancement triggers persisted sled cleanup.
-        chain.state.bud3_registry.expire(2);
-        assert!(chain.state.bud3_registry.object(&obj).is_none());
-        assert!(!chain.state.bud3_registry.is_tombstoned(&obj));
+        chain.state.bud.expire(2);
+        assert!(chain.state.bud.object(&obj).is_none());
+        assert!(!chain.state.bud.is_tombstoned(&obj));
         chain.state.epoch_index = 2;
-        chain.prune_unregistered_bud3_symbols();
-        assert!(storage.list_bud3_symbol_objects().expect("list").is_empty());
+        chain.prune_unregistered_bud_symbols();
+        assert!(storage.list_bud_symbol_objects().expect("list").is_empty());
 
         // 2) Re-seed stale symbols on disk and verify startup prunes unregistered
         // objects when reopening a multi-block persisted chain.
         storage
-            .put_bud3_verified_symbols(&holder_a, &obj, 0, &items_a)
+            .put_bud_verified_symbols(&holder_a, &obj, 0, &items_a)
             .expect("put stale symbols");
-        assert_eq!(storage.list_bud3_symbol_objects().expect("list"), vec![obj]);
+        assert_eq!(storage.list_bud_symbol_objects().expect("list"), vec![obj]);
         drop(storage);
         drop(chain);
 
@@ -14906,7 +14886,7 @@ mod bond_and_reorg_tests {
             None,
         );
         assert!(reopened_storage
-            .list_bud3_symbol_objects()
+            .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
     }

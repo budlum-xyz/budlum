@@ -1,7 +1,7 @@
 //! B.U.D. content addressing, the browser side.
 //!
 //! The **same** definition as the public content id in `budlum-core`
-//! (`src/storage/bud3/content_id.rs`): the digest of a public object is the
+//! (`src/bud/content_id.rs`): the digest of a public object is the
 //! plain SHA-256 of its bytes. The length travels next to the digest on the
 //! chain; the browser compares the digest, which already commits to the
 //! length.

@@ -20,15 +20,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::bud::custody::reassign_unacked_share;
+use crate::bud::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
+use crate::bud::limits::Profile;
+use crate::bud::meter::Meter;
+use crate::bud::placement::Share;
+use crate::bud::repair::{handover_expired_repair_duty, ScheduledRepairDuty};
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
-use crate::storage::bud3::custody::reassign_unacked_share;
-use crate::storage::bud3::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
-use crate::storage::bud3::limits::Profile;
-use crate::storage::bud3::meter::Meter;
-use crate::storage::bud3::placement::Share;
-use crate::storage::bud3::repair::{handover_expired_repair_duty, ScheduledRepairDuty};
 
 /// Consecutive finalized `SeatParticipation` absences triggering seat handover (Section 7.6 row 2).
 pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
@@ -383,7 +383,7 @@ struct SimulatedObject {
 }
 
 /// In-process N-Full + M-Mobile churn simulator with packet loss, latency,
-/// abrupt validator departures/returns, seat handover, and B.U.D. 3.0 object durability.
+/// abrupt validator departures/returns, seat handover, and B.U.D. object durability.
 #[derive(Debug, Clone)]
 pub struct ChurnSimulator {
     pub coordinator: HandoverCoordinator,
@@ -441,7 +441,7 @@ impl ChurnSimulator {
         }
     }
 
-    /// Store a RaptorQ-coded B.U.D. 3.0 object distributed across Full and Mobile holders
+    /// Store a RaptorQ-coded B.U.D. object distributed across Full and Mobile holders
     /// so churn runs verify zero object loss (`objects_intact == objects_total`).
     /// Convenience: exposed for churn durability scenarios.
     pub fn store_coded_object(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -636,7 +636,7 @@ fn dropped_packet(height: u64, idx: u64, drop_ppm: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::bud3::placement::Class;
+    use crate::bud::placement::Class;
 
     #[test]
     fn proposer_round_handover() {

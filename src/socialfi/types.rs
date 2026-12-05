@@ -1,5 +1,5 @@
+use crate::bud::ContentId;
 use crate::core::address::Address;
-use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 
 /// Budlum NFT - Native support for `SocialFi` posts and D-Web content.

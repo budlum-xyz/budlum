@@ -1,14 +1,14 @@
 //! Education domain legacy manifest primitives.
 //!
-//! B.U.D. 3.0 education artifact registration lives in `crate::education_domain`
-//! (`Bud3Tx::RegisterObject`). This module preserves the permissionless role IDs
+//! B.U.D. education artifact registration lives in `crate::education_domain`
+//! (`BudTx::RegisterObject`). This module preserves the permissionless role IDs
 //! and deterministic manifest commitment vocabulary inherited by existing domain
 //! state.
 
+use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::registry::role::RoleId;
-use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 
 pub mod education_domain;

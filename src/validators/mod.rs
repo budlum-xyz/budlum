@@ -617,7 +617,7 @@ impl ValidatorDirectory {
     /// method checks the replay counter and the direction.
     ///
     /// A decrease is refused: a smaller quota is reached by releasing shares
-    /// (`StorageTx::ReleaseShares`), which carries no penalty.
+    /// (`BudTx::ReleaseShares`), which carries no penalty.
     ///
     /// # Errors
     ///

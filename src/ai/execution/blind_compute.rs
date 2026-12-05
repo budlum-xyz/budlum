@@ -2,7 +2,7 @@
 //!
 //! Confidential Data Market computation (`ComputeWithoutSeeing`).
 //!
-//! Combines a sealed B.U.D. 3.0 object manifest (`CipherProfile::Aead` or
+//! Combines a sealed B.U.D. object manifest (`CipherProfile::Aead` or
 //! `CipherProfile::FieldNative`), a zero-knowledge [`ConsentProof`] bound to a
 //! `DeletionSet` tombstone check, and full Plonky3 STARK verification of the
 //! AI execution proof without ever exposing the sealed dataset plaintext.
@@ -15,10 +15,10 @@ use crate::ai::execution::verify::{verify_execution_proof_full, ExecutionVerifyR
 use crate::ai::types::{
     AiExecutionProof, AiInferenceRequest, AiInferenceResult, AiModelId, AiModelSpec,
 };
+use crate::bud::delete::DeletionSet;
+use crate::bud::registry::ObjectKey;
+use crate::bud::seal::{ConsentProof, SealedObjectManifest};
 use crate::core::hash::hash_fields_bytes;
-use crate::storage::bud3::delete::DeletionSet;
-use crate::storage::bud3::registry::ObjectKey;
-use crate::storage::bud3::seal::{ConsentProof, SealedObjectManifest};
 use bud_proof::ExecutionPublicInputs;
 
 /// Domain tag binding blind-compute permits to `(model_id, request.input_commitment)`.
@@ -39,7 +39,7 @@ pub fn blind_compute_scope_tag(
 }
 
 /// Verifiable authorization granting one-time or epoch-bounded blind inference
-/// rights over a sealed B.U.D. 3.0 dataset (`ComputeWithoutSeeing`).
+/// rights over a sealed B.U.D. dataset (`ComputeWithoutSeeing`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ComputeWithoutSeeingPermit {
     /// Commitment of the sealed object holding the dataset (`object_commitment`).
@@ -155,12 +155,12 @@ mod tests {
     use crate::ai::types::{
         canonical_output_commitment, AiModelId, AiModelSpec, AiRequestId, BoundedBytes,
     };
+    use crate::bud::content_id::ContentKey;
+    use crate::bud::seal::{
+        seal_object_with_profile, CipherProfile, ObjectVisibility, SealBudError, SEAL_SALT_LEN,
+    };
     use crate::core::address::Address;
     use crate::core::hash::hash_fields_bytes;
-    use crate::storage::bud3::content_id::ContentKey;
-    use crate::storage::bud3::seal::{
-        seal_object_with_profile, CipherProfile, ObjectVisibility, SealBud3Error, SEAL_SALT_LEN,
-    };
     use bud_proof::predicates::{prove_predicate, PredicateKind, PredicateStatement};
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
         };
 
         let scope = blind_compute_scope_tag(&model_id, &req.input_commitment);
-        let grant_tag = hash_fields_bytes(&[b"BDLM_BUD3_GRANT_V1", &manifest.object_commitment]);
+        let grant_tag = hash_fields_bytes(&[b"BDLM_BUD_GRANT_V1", &manifest.object_commitment]);
         let testnet_chain = crate::core::chain_config::Network::Testnet
             .chain_id()
             .value();
@@ -249,7 +249,7 @@ mod tests {
                 2_000,
             )
             .unwrap_err(),
-            SealBud3Error::ConsentDenied,
+            SealBudError::ConsentDenied,
             "an unsigned owner claim must not mint blind-compute consent"
         );
         let unrelated = prove_predicate(&PredicateStatement {
@@ -311,7 +311,7 @@ mod tests {
                 &manifest.plaintext_root,
                 1_000,
             ),
-            Err(SealBud3Error::ConsentDenied)
+            Err(SealBudError::ConsentDenied)
         );
         for inputs in [Some((program.as_slice(), &pi)), None] {
             let err = verify_compute_without_seeing(&bundle, &deletions, &model, inputs, 1_000)

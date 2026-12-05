@@ -130,7 +130,7 @@ the code is the fact and the diagram is the bug.
 
 The following describe in-tree paths, not a public-network rehearsal. The
 storage benchmark below cites a historical CI job; its result is not a current
-B.U.D. 3.0 or launch-gate measurement. The other examples contain no new
+B.U.D. or launch-gate measurement. The other examples contain no new
 performance measurements.
 
 1. **Canonical proof relay.** `bud-cli relay` first re-derives both canonical
@@ -187,7 +187,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | Layer | In this repo | What it is |
 | --- | --- | --- |
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK-native VM: deterministic ISA, gas-metered VM, compiler, and a Plonky3 STARK prover/verifier |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
+| **B.U.D.** | [`src/bud/`](src/bud) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Closed-circuit AI layer: model registry, operator compute-bond, effort tiers, Pollen-gated data access, perception declarations (V3), SocialFi output bridge. Off-chain workspace: [`crates/ai-inference/`](crates/ai-inference) |
 | **Pollen** | [`src/pollen/`](src/pollen) | Consent-gated data marketplace, grants, encryption, and the gate the AI layer must pass |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` naming: registration, renewal, transfer, subdomains, content and storage records |
@@ -486,7 +486,7 @@ engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, domain 
 bridge code, stake registry, BudZero prover, B.U.D. storage modules, BNS names,
 marketplace and SocialFi modules, EVM chain adapter, tokenomics, snapshots and
 relayer intents exist in the repository. Their presence is **not** proof that
-the bridge, a unified B.U.D. 3.0 production path, cross-environment execution
+the bridge, a unified B.U.D. production path, cross-environment execution
 or a physical-device testnet rehearsal has passed. See the
 launch-gate evidence ledger (kept in the operator workspace repository, outside this tree) for required evidence.
 
@@ -515,7 +515,7 @@ done, and this page will not imply otherwise.
 | [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Community expectations |
 | [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Node roles and their operational requirements |
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Exactly what the AI layer does and does not verify |
-| [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D. 3.0), in construction |
+| [docs/BUD.md](docs/BUD.md) | B.U.D. (Broad Universal Database), the single storage system |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, prover and verifier design |
 
 ---

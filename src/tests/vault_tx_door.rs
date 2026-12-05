@@ -9,12 +9,12 @@
 //! door are one rule seen twice: nobody walks away from a folder leaving
 //! somebody else's screen full of broken links.
 
+use crate::bud::ContentId;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
 use crate::socialfi::VaultTx;
-use crate::storage::bud3::ContentId;
 
 fn addr(byte: u8) -> Address {
     Address::from([byte; 32])

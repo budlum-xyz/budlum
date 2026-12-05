@@ -43,7 +43,7 @@ fn model_and_request(requester: Address) -> (AiModelSpec, AiInferenceRequest) {
         effort: crate::ai_inference::effort::EffortTier::default(),
         perception: Some(crate::ai_inference::perception::PerceptionRequest {
             asset_id: crate::pollen::AssetId([0xAB; 32]),
-            content_id: crate::storage::bud3::ContentId::from_public_digest([0xBC; 32], 0),
+            content_id: crate::bud::ContentId::from_public_digest([0xBC; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }),
@@ -611,7 +611,7 @@ fn finalized_ai_output_is_bridged_to_socialfi_nft() {
 
     // Proof of the bridge: the ContentId of the output is registered as an NFT
     // belonging to the requester (WIRING: wired).
-    let cid = crate::storage::bud3::ContentId::public(&output);
+    let cid = crate::bud::ContentId::public(&output);
     let bridged = state
         .nft_registry
         .nfts

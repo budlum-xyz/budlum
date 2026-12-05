@@ -7,7 +7,7 @@ locks it.
 
 | Environment | Excluded or Bounded Feature | Rationale (Section 8.15) | Enforcing Module | Verification Test |
 |---|---|---|---|---|
-| EVM (`0x01`) | EIP-4844 type-3 blob transactions (`BLOBHASH`, `BLOBBASEFEE`) | Object storage lives in B.U.D. 3.0 rather than ephemeral EVM blobs | `src/execution/coordinator/foreign/ethereum.rs` | `evm_blob_tx_refused` |
+| EVM (`0x01`) | EIP-4844 type-3 blob transactions (`BLOBHASH`, `BLOBBASEFEE`) | Object storage lives in B.U.D. rather than ephemeral EVM blobs | `src/execution/coordinator/foreign/ethereum.rs` | `evm_blob_tx_refused` |
 | EVM (`0x01`) | `SELFDESTRUCT` full account deletion | Prague EIP-6780 semantics apply; full code deletion outside same-tx creation is disabled | `src/execution/coordinator/evm_ee.rs` | `uel_conformance_evm` |
 | EVM (`0x01`) | EIP-3860 initcode above `49,152` bytes | Bounds deploy metering and worker frame size | `src/execution/coordinator/evm_ee.rs` | `uel_conformance_evm` |
 | Ethereum RPC | `eth_getProof` (`-32601` Method not found) | `execution_root` is a depth-256 sparse binary Merkle tree, not an Ethereum hexary MPT; proofs are served by `bud_getExecutionProof` | `src/rpc/compat/ethereum.rs` | `eth_get_proof_returns_method_not_found` |

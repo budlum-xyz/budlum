@@ -28,11 +28,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::bud::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
+use crate::bud::placement::Class as StorageClass;
+use crate::bud::registry::{Address, BudRegistry};
+use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use crate::consensus::{affordable_leader_round, ROUND_TIMEOUT_MS};
-use crate::storage::bud3::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
-use crate::storage::bud3::placement::Class as StorageClass;
-use crate::storage::bud3::registry::{Address, Bud3Registry};
-use crate::storage::bud3::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 
 use super::ValidatorClass;
 
@@ -232,7 +232,7 @@ pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Optio
 /// Convenience: coordinate 3-epoch unacknowledged custody assignment handover on
 /// `registry` (Section 7.6, Row 5).
 pub fn handover_custody_assignments(
-    registry: &mut Bud3Registry,
+    registry: &mut BudRegistry,
     current_epoch: u64,
     candidates: &[(Address, StorageClass)],
 ) -> usize {

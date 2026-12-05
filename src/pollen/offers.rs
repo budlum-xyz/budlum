@@ -5,8 +5,8 @@
 //! B.U.D. data reference without a valid grant.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
+use crate::bud::ContentId;
 use crate::core::address::Address;
-use crate::storage::bud3::ContentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -2114,7 +2114,7 @@ mod tests {
         let mut reg = MarketplaceRegistry::new();
         let first = Address::from([1u8; 32]);
         let second = Address::from([2u8; 32]);
-        let cid = crate::storage::bud3::ContentId::from_public_digest([0xAB; 32], 0);
+        let cid = crate::bud::ContentId::from_public_digest([0xAB; 32], 0);
 
         let id = reg
             .create_offer(first, cid, 100, 7)
@@ -2141,7 +2141,7 @@ mod tests {
     fn consecutive_offers_still_work() {
         let mut reg = MarketplaceRegistry::new();
         let seller = Address::from([3u8; 32]);
-        let cid = crate::storage::bud3::ContentId::from_public_digest([0xCD; 32], 0);
+        let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
 
         let a = reg.create_offer(seller, cid, 10, 7).expect("first offer");
         let b = reg.create_offer(seller, cid, 20, 7).expect("second offer");
@@ -2154,8 +2154,8 @@ mod tests {
         let seller = addr(1);
         let buyer = addr(2);
         let stranger = addr(3);
-        let bud3_cid = crate::storage::bud3::content_id::ContentId::public(b"market-dataset-v3");
-        let manifest_id = ContentId::from_public_digest(bud3_cid.digest, 0);
+        let bud_cid = crate::bud::content_id::ContentId::public(b"market-dataset-v3");
+        let manifest_id = ContentId::from_public_digest(bud_cid.digest, 0);
         let asset = DataAsset::new(seller, manifest_id, [0x55; 32], true);
         let asset_id = reg.register_data_asset(asset.clone()).unwrap();
         reg.bind_content_to_asset(manifest_id, asset_id, seller)

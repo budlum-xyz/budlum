@@ -35,7 +35,7 @@
 //! # Content sources
 //!
 //! The process supports two mutually exclusive content sources:
-//! - `[bud3]`: production B.U.D. 3.0 RPC source (`bud_storageGetObject`
+//! - `[bud]`: production B.U.D. RPC source (`bud_storageGetObject`
 //!   metadata agreement across all configured RPC endpoints plus
 //!   `bud_storageGetContent` paid fallback decode verified against the proved
 //!   public `ContentId` and cached under `cache_dir`).
@@ -96,9 +96,9 @@ struct GatewayConfig {
     /// A directory of objects for the rehearsal content source.
     #[serde(default)]
     content_dir: Option<PathBuf>,
-    /// Production B.U.D. 3.0 RPC content source configuration.
+    /// Production B.U.D. RPC content source configuration.
     #[serde(default)]
-    bud3: Option<Bud3SourceConfig>,
+    bud: Option<BudSourceConfig>,
     /// How long a cached name resolution is trusted, in seconds.
     #[serde(default = "default_resolve_ttl")]
     resolve_ttl_secs: u64,
@@ -130,12 +130,12 @@ struct GatewayConfig {
     checkpoints_file: Option<PathBuf>,
 }
 
-/// Configuration for the production B.U.D. 3.0 RPC-backed content source.
+/// Configuration for the production B.U.D. RPC-backed content source.
 #[derive(Debug, Clone, Deserialize)]
-struct Bud3SourceConfig {
+struct BudSourceConfig {
     /// Payer account (32-byte hex) that funded the gateway's fallback-view receipts.
     payer: String,
-    /// Paid fallback-view receipt identifier (32-byte hex, `StorageTxV3::PayFallbackView`).
+    /// Paid fallback-view receipt identifier (32-byte hex, `BudTx::PayFallbackView`).
     receipt_id: String,
     /// Paid fee in BUD atoms (must be at least `MIN_PAID_VIEW_FEE_ATOMS`).
     fee_paid_atoms: u64,
@@ -265,7 +265,7 @@ struct GatewayState {
 /// content fetch.
 #[derive(Clone)]
 struct CachedResolution {
-    content: budlum_core::storage::bud3::content_ref::ContentRef,
+    content: budlum_core::bud::content_ref::ContentRef,
     height: u64,
 }
 
@@ -290,8 +290,8 @@ impl RpcProver {
 /// Cap on BNS proof JSON responses read by `RpcProver` (2 MiB).
 const MAX_BNS_PROOF_RPC_BYTES: usize = 2 * 1024 * 1024;
 
-/// Cap on B.U.D. 3.0 RPC JSON responses read by `Bud3RpcSource` (32 MiB).
-const MAX_BUD3_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on B.U.D. RPC JSON responses read by `BudRpcSource` (32 MiB).
+const MAX_BUD_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 async fn read_bounded_rpc_json(
     mut response: reqwest::Response,
@@ -642,7 +642,7 @@ impl StateRoots for PinnedHeaderRoots {
 ///
 /// The rehearsal source: an operator points it at a directory of published
 /// objects and the manifest fetches from there. It is not the production
-/// source. The production source is B.U.D. 3.0, and it needs a node and a
+/// source. The production source is B.U.D., and it needs a node and a
 /// paid-view receipt the gateway pays for its own cache fills.
 struct DirectorySource {
     root: PathBuf,
@@ -651,9 +651,9 @@ struct DirectorySource {
 impl ContentSource for DirectorySource {
     fn fetch(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
     ) -> Result<Vec<u8>, String> {
-        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
+        let ceiling = budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
         if content.content_id.len > ceiling {
             return Err(format!(
                 "content length {} exceeds the gateway ceiling {ceiling}",
@@ -679,20 +679,20 @@ impl ContentSource for DirectorySource {
 
     fn fetch_manifest(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
     ) -> Result<SiteManifest, String> {
         let bytes = self.fetch(content)?;
         SiteManifest::from_json_bytes(&bytes)
     }
 }
 
-/// Production B.U.D. 3.0 content source backed by `bud_storageGetObject`
+/// Production B.U.D. content source backed by `bud_storageGetObject`
 /// consensus agreement and `bud_storageGetContent` paid public fallback decode.
 ///
 /// Sealed objects are refused unconditionally before any network call. Every
 /// fetched body (and every cached body read back from `cache_dir`) is verified
 /// against the proved public `ContentId` (both SHA-3 digest and exact length).
-struct Bud3RpcSource {
+struct BudRpcSource {
     endpoints: Vec<String>,
     client: reqwest::Client,
     payer_hex: String,
@@ -706,22 +706,22 @@ struct Bud3RpcSource {
     cache_bytes: std::sync::Mutex<u64>,
 }
 
-impl Bud3RpcSource {
+impl BudRpcSource {
     fn new(
         endpoints: Vec<String>,
-        cfg: &Bud3SourceConfig,
+        cfg: &BudSourceConfig,
         cache_dir: PathBuf,
         cache_max_bytes: usize,
     ) -> Result<Self, String> {
         if endpoints.is_empty() {
-            return Err("bud3 content source requires at least one rpc endpoint".into());
+            return Err("bud content source requires at least one rpc endpoint".into());
         }
-        let payer = hex32(&cfg.payer).map_err(|e| format!("bud3.payer: {e}"))?;
-        let receipt_id = hex32(&cfg.receipt_id).map_err(|e| format!("bud3.receipt_id: {e}"))?;
-        let min_fee = budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
+        let payer = hex32(&cfg.payer).map_err(|e| format!("bud.payer: {e}"))?;
+        let receipt_id = hex32(&cfg.receipt_id).map_err(|e| format!("bud.receipt_id: {e}"))?;
+        let min_fee = budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         if cfg.fee_paid_atoms < min_fee {
             return Err(format!(
-                "bud3.fee_paid_atoms ({}) is below MIN_PAID_VIEW_FEE_ATOMS ({min_fee})",
+                "bud.fee_paid_atoms ({}) is below MIN_PAID_VIEW_FEE_ATOMS ({min_fee})",
                 cfg.fee_paid_atoms
             ));
         }
@@ -730,7 +730,7 @@ impl Bud3RpcSource {
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| format!("bud3 rpc client: {e}"))?;
+            .map_err(|e| format!("bud rpc client: {e}"))?;
         let held = Self::sweep_orphan_tmp_and_measure(&cache_dir);
         Ok(Self {
             endpoints,
@@ -826,7 +826,7 @@ impl Bud3RpcSource {
                 .map_err(|e| e.to_string())?
                 .error_for_status()
                 .map_err(|e| e.to_string())?;
-            read_bounded_rpc_json(resp, MAX_BUD3_RPC_RESPONSE_BYTES).await
+            read_bounded_rpc_json(resp, MAX_BUD_RPC_RESPONSE_BYTES).await
         };
         let json = if let Ok(handle) = tokio::runtime::Handle::try_current() {
             tokio::task::block_in_place(|| handle.block_on(request))
@@ -834,7 +834,7 @@ impl Bud3RpcSource {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|e| format!("bud3 rpc runtime: {e}"))?;
+                .map_err(|e| format!("bud rpc runtime: {e}"))?;
             rt.block_on(request)
         }
         .map_err(|e| format!("{url}: {e}"))?;
@@ -848,7 +848,7 @@ impl Bud3RpcSource {
 
     fn verify_object_record(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
         commitment_hex: &str,
     ) -> Result<(), String> {
         let expected_digest = hex::encode(content.content_id.digest);
@@ -899,15 +899,15 @@ impl Bud3RpcSource {
 
     fn read_verified_cache(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
     ) -> Option<Vec<u8>> {
         let path = self.cache_path(&content.content_id.digest);
-        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
+        let ceiling = budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64;
         if std::fs::metadata(&path).ok()?.len() > ceiling {
             return None;
         }
         let bytes = std::fs::read(&path).ok()?;
-        if bytes.len() <= budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES
+        if bytes.len() <= budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES
             && content.content_id.matches_public(&bytes)
         {
             Some(bytes)
@@ -957,16 +957,15 @@ impl Bud3RpcSource {
     }
 }
 
-impl ContentSource for Bud3RpcSource {
+impl ContentSource for BudRpcSource {
     fn fetch(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
     ) -> Result<Vec<u8>, String> {
-        if content.content_id.kind != budlum_core::storage::bud3::content_id::ContentIdKind::Public
-        {
-            return Err("sealed B.U.D. 3.0 objects have no public web gateway route".into());
+        if content.content_id.kind != budlum_core::bud::content_id::ContentIdKind::Public {
+            return Err("sealed B.U.D. objects have no public web gateway route".into());
         }
-        let max_bytes = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
+        let max_bytes = budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
         if content.content_id.len > max_bytes as u64 {
             return Err(format!(
                 "content length {} exceeds gateway ceiling {max_bytes}",
@@ -985,7 +984,7 @@ impl ContentSource for Bud3RpcSource {
             "receipt_id": self.receipt_id_hex,
             "fee_paid_atoms": self.fee_paid_atoms,
         });
-        let mut last_err = String::from("no rpc endpoint returned B.U.D. 3.0 content");
+        let mut last_err = String::from("no rpc endpoint returned B.U.D. content");
         for url in &self.endpoints {
             match self.call_rpc(url, "bud_storageGetContent", &params) {
                 Ok(result) => {
@@ -1024,7 +1023,7 @@ impl ContentSource for Bud3RpcSource {
 
     fn fetch_manifest(
         &self,
-        content: &budlum_core::storage::bud3::content_ref::ContentRef,
+        content: &budlum_core::bud::content_ref::ContentRef,
     ) -> Result<SiteManifest, String> {
         let bytes = self.fetch(content)?;
         SiteManifest::from_json_bytes(&bytes)
@@ -1258,7 +1257,7 @@ fn manifest_footprint(manifest: &SiteManifest) -> usize {
 /// the fill budget.
 fn cached_manifest(
     state: &GatewayState,
-    content: &budlum_core::storage::bud3::content_ref::ContentRef,
+    content: &budlum_core::bud::content_ref::ContentRef,
     client: &str,
     now: u64,
 ) -> Result<Arc<SiteManifest>, Box<Response<BoxBody>>> {
@@ -1405,19 +1404,19 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         None => BlockList::default(),
     };
     let content: Arc<dyn ContentSource + Send + Sync> =
-        match (config.content_dir.clone(), config.bud3.clone()) {
+        match (config.content_dir.clone(), config.bud.clone()) {
             (Some(_), Some(_)) => {
                 return Err(
-                "set either `content_dir` or `[bud3]`, not both: content source must be unambiguous"
+                "set either `content_dir` or `[bud]`, not both: content source must be unambiguous"
                     .into(),
             );
             }
             (None, None) => {
                 return Err(
-                "config names neither `content_dir` nor `[bud3]`; configure a B.U.D. 3.0 source \
+                    "config names neither `content_dir` nor `[bud]`; configure a B.U.D. source \
                  or a rehearsal content_dir before starting"
-                    .into(),
-            );
+                        .into(),
+                );
             }
             (Some(content_dir), None) => {
                 if !content_dir.is_dir() {
@@ -1428,9 +1427,9 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
                 }
                 Arc::new(DirectorySource { root: content_dir })
             }
-            (None, Some(bud3_cfg)) => Arc::new(Bud3RpcSource::new(
+            (None, Some(bud_cfg)) => Arc::new(BudRpcSource::new(
                 config.rpc.clone(),
-                &bud3_cfg,
+                &bud_cfg,
                 config.cache_dir.clone(),
                 config.cache_max_bytes,
             )?),
@@ -1606,19 +1605,19 @@ mod tests {
             extras.records.get("addr.eth").map(String::as_str),
             Some("0xabc")
         );
-        let bud3 = entry.content.expect("RPC content reference");
+        let bud = entry.content.expect("RPC content reference");
         assert_eq!(
-            bud3.content_id.kind,
-            budlum_core::storage::bud3::content_id::ContentIdKind::Public
+            bud.content_id.kind,
+            budlum_core::bud::content_id::ContentIdKind::Public
         );
-        assert_eq!(bud3.content_id.digest, [0x88; 32]);
-        assert_eq!(bud3.content_id.len, 42);
-        assert_eq!(bud3.object_commitment, [0x99; 32]);
-        assert_eq!(bud3.nft_id, Some([0xAA; 32]));
+        assert_eq!(bud.content_id.digest, [0x88; 32]);
+        assert_eq!(bud.content_id.len, 42);
+        assert_eq!(bud.object_commitment, [0x99; 32]);
+        assert_eq!(bud.nft_id, Some([0xAA; 32]));
     }
 
     #[test]
-    fn malformed_bud3_reference_cannot_be_silently_dropped_by_decoder() {
+    fn malformed_bud_reference_cannot_be_silently_dropped_by_decoder() {
         let mut ref_json = serde_json::json!({
             "kind": "public",
             "digest": format!("0x{}", "88".repeat(32)),
@@ -1638,8 +1637,8 @@ mod tests {
 
     #[test]
     fn the_directory_source_checks_manifest_and_body_bytes_against_the_proved_id() {
-        use budlum_core::storage::bud3::content_id::ContentId;
-        use budlum_core::storage::bud3::content_ref::ContentRef;
+        use budlum_core::bud::content_id::ContentId;
+        use budlum_core::bud::content_ref::ContentRef;
         let dir = tempfile::tempdir().unwrap();
         let source = DirectorySource {
             root: dir.path().to_path_buf(),
@@ -1726,7 +1725,7 @@ mod tests {
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: None,
-            bud3: None,
+            bud: None,
             resolve_ttl_secs: 10,
             allow_direct: true,
             trusted_proxies: Vec::new(),
@@ -1751,7 +1750,7 @@ mod tests {
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
-            bud3: None,
+            bud: None,
             resolve_ttl_secs: 10,
             allow_direct: true,
             trusted_proxies: Vec::new(),
@@ -1775,7 +1774,7 @@ mod tests {
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
-            bud3: None,
+            bud: None,
             resolve_ttl_secs: 10,
             allow_direct,
             trusted_proxies,
@@ -1943,24 +1942,24 @@ mod tests {
     }
 
     #[test]
-    fn bud3_source_config_validates_fee_floor_and_rejects_dual_sources() {
+    fn bud_source_config_validates_fee_floor_and_rejects_dual_sources() {
         let mut dual = serving_config(true, Vec::new());
-        dual.bud3 = Some(Bud3SourceConfig {
+        dual.bud = Some(BudSourceConfig {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
         });
         assert!(
             build_state(dual).is_err(),
-            "configuring both content_dir and bud3 must be refused"
+            "configuring both content_dir and bud must be refused"
         );
 
         let mut underpaid = serving_config(true, Vec::new());
         underpaid.content_dir = None;
-        underpaid.bud3 = Some(Bud3SourceConfig {
+        underpaid.bud = Some(BudSourceConfig {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS - 1,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS - 1,
         });
         assert!(
             build_state(underpaid).is_err(),
@@ -1969,21 +1968,21 @@ mod tests {
 
         let mut valid = serving_config(true, Vec::new());
         valid.content_dir = None;
-        valid.bud3 = Some(Bud3SourceConfig {
+        valid.bud = Some(BudSourceConfig {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
         });
         assert!(
             build_state(valid).is_ok(),
-            "valid [bud3] configuration must start without content_dir"
+            "valid [bud] configuration must start without content_dir"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bud3_source_verifies_object_metadata_and_serves_verified_public_content() {
-        use budlum_core::storage::bud3::content_id::{ContentId, ContentIdKind};
-        use budlum_core::storage::bud3::content_ref::ContentRef;
+    async fn bud_source_verifies_object_metadata_and_serves_verified_public_content() {
+        use budlum_core::bud::content_id::{ContentId, ContentIdKind};
+        use budlum_core::bud::content_ref::ContentRef;
         use http_body_util::BodyExt as _;
 
         budlum_core::crypto::tls::install_default_provider();
@@ -2068,12 +2067,12 @@ mod tests {
         });
 
         let cache = tempfile::tempdir().unwrap();
-        let cfg = Bud3SourceConfig {
+        let cfg = BudSourceConfig {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
         };
-        let source = Bud3RpcSource::new(
+        let source = BudRpcSource::new(
             vec![format!("http://{addr}")],
             &cfg,
             cache.path().to_path_buf(),
@@ -2113,11 +2112,11 @@ mod tests {
 
     #[test]
     fn directory_source_refuses_object_above_gateway_ceiling_before_reading() {
-        use budlum_core::storage::bud3::content_id::{ContentId, ContentIdKind};
-        use budlum_core::storage::bud3::content_ref::ContentRef;
+        use budlum_core::bud::content_id::{ContentId, ContentIdKind};
+        use budlum_core::bud::content_ref::ContentRef;
 
         let dir = tempfile::tempdir().unwrap();
-        let ceiling = budlum_core::storage::bud3::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
+        let ceiling = budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
         let digest = [0xAB; 32];
         let oversized_path = dir.path().join(hex::encode(digest));
         let file = std::fs::File::create(&oversized_path).unwrap();
@@ -2146,8 +2145,8 @@ mod tests {
 
     #[test]
     fn cached_manifest_reads_source_once_and_charges_fill_budget() {
-        use budlum_core::storage::bud3::content_id::ContentId;
-        use budlum_core::storage::bud3::content_ref::ContentRef;
+        use budlum_core::bud::content_id::ContentId;
+        use budlum_core::bud::content_ref::ContentRef;
         use budlum_core::web_gateway::manifest::Route;
         use std::sync::atomic::AtomicUsize;
 
@@ -2189,8 +2188,8 @@ mod tests {
         let mut digest_b = manifest_ref_a.content_id.digest;
         digest_b[0] ^= 0xFF;
         let manifest_ref_b = ContentRef::new(
-            budlum_core::storage::bud3::content_id::ContentId {
-                kind: budlum_core::storage::bud3::content_id::ContentIdKind::Public,
+            budlum_core::bud::content_id::ContentId {
+                kind: budlum_core::bud::content_id::ContentIdKind::Public,
                 digest: digest_b,
                 len: manifest_bytes.len() as u64,
             },
@@ -2252,8 +2251,8 @@ mod tests {
 
     #[test]
     fn manifest_cache_evicts_before_exceeding_entry_ceiling() {
-        use budlum_core::storage::bud3::content_id::{ContentId, ContentIdKind};
-        use budlum_core::storage::bud3::content_ref::ContentRef;
+        use budlum_core::bud::content_id::{ContentId, ContentIdKind};
+        use budlum_core::bud::content_ref::ContentRef;
 
         struct StubManifestSource(SiteManifest);
         impl ContentSource for StubManifestSource {
@@ -2299,12 +2298,12 @@ mod tests {
     fn rpc_disk_cache_refuses_writes_above_cache_max_bytes() {
         budlum_core::crypto::tls::install_default_provider();
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Bud3SourceConfig {
+        let cfg = BudSourceConfig {
             payer: hex::encode([0x11; 32]),
             receipt_id: hex::encode([0x22; 32]),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
         };
-        let source = Bud3RpcSource::new(
+        let source = BudRpcSource::new(
             vec!["http://127.0.0.1:9".to_string()],
             &cfg,
             dir.path().to_path_buf(),
@@ -2335,12 +2334,12 @@ mod tests {
         let orphan = dir.path().join(format!("{}.tmp", hex::encode([0xAA; 32])));
         std::fs::write(&orphan, [0xEE_u8; 60]).unwrap();
 
-        let cfg = Bud3SourceConfig {
+        let cfg = BudSourceConfig {
             payer: hex::encode([0x11; 32]),
             receipt_id: hex::encode([0x22; 32]),
-            fee_paid_atoms: budlum_core::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS,
+            fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
         };
-        let source = Bud3RpcSource::new(
+        let source = BudRpcSource::new(
             vec!["http://127.0.0.1:9".to_string()],
             &cfg,
             dir.path().to_path_buf(),

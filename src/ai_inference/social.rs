@@ -13,10 +13,10 @@
 //! finalised output is minted to the requester as a "ai-inference" NFT, and the
 //! `Pollen` `DataAsset` record is written in the same block (best-effort).
 
+use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::socialfi::NftRegistry;
-use crate::storage::bud3::ContentId;
 
 use super::SocialDataRef;
 

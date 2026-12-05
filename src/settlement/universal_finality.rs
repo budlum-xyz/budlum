@@ -2480,7 +2480,7 @@ mod tests {
     }
 
     #[test]
-    fn three_buckets_do_not_block_each_other_and_preserve_three_valued_verdicts() {
+    fn buckets_do_not_block_each_other_and_preserve_three_valued_verdicts() {
         let entries = vec![
             cert_entry(
                 10,

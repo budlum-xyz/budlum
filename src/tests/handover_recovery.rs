@@ -4,16 +4,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::bud::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
+use crate::bud::limits::{BudLimits, Profile};
+use crate::bud::pipeline::prepare_public_upload;
+use crate::bud::placement::{Class as StorageClass, Share};
+use crate::bud::registry::{BudRegistry, ShareStatus};
+use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
-use crate::storage::bud3::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
-use crate::storage::bud3::limits::{Bud3Limits, Profile};
-use crate::storage::bud3::pipeline::prepare_public_upload;
-use crate::storage::bud3::placement::{Class as StorageClass, Share};
-use crate::storage::bud3::registry::{Bud3Registry, ShareStatus};
-use crate::storage::bud3::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use crate::validators::handover::{
     handover_custody_assignments, handover_repair_tasks, handover_spec, is_finality_stalled,
     proposer_round_for_timestamps, select_next_endpoint, select_round_proposer, DutyKind,
@@ -112,11 +112,11 @@ fn repair_task_handover_after_20_blocks() {
 
 #[test]
 fn custody_assignment_handover_after_3_epochs() {
-    let mut registry = Bud3Registry::default();
+    let mut registry = BudRegistry::default();
     let upload = prepare_public_upload(
         &b"custody handover".repeat(20),
         &TEST_PROFILE,
-        &Bud3Limits::default(),
+        &BudLimits::default(),
         12,
     )
     .unwrap();

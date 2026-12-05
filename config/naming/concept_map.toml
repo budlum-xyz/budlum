@@ -4,7 +4,7 @@ global_allow_paths = [
   "config/naming/",
   "docs/NAMING.md",
   ".github/concept-names-baseline.txt",
-  "xtask/gates/src/gates/bud3_forbidden_phrases.rs",
+  "xtask/gates/src/gates/bud_forbidden_phrases.rs",
   "xtask/gates/src/gates/no_legacy_storage.rs",
 ]
 
@@ -179,23 +179,13 @@ reason = "The name states the function."
 [[concept]]
 old = ["Tarif", "Recipe", "TARIF-3", "VideoRecipe"]
 patterns = ['(?i)recipe', '(?i)\btarif', 'TARIF-3']
-new_code = "bud3::Object, ObjectCommitment, bof1"
-term_en = "B.U.D. 3.0 object, object commitment, BUD3 Object Format 1 (BOF-1)"
-term_tr = "B.U.D. 3.0 nesnesi, nesne taahhüdü, BOF-1"
+new_code = "bud::Object, ObjectCommitment, bof1"
+term_en = "B.U.D. object, object commitment, BUD Object Format 1 (BOF-1)"
+term_tr = "B.U.D. nesnesi, nesne taahhüdü, BOF-1"
 area = "storage"
 owner = "object-format"
 reason = "One storage object, one term."
-allow_paths = ["mobile/android/fdroid/", "xtask/gates/src/gates/bud3_forbidden_phrases.rs"]
-
-[[concept]]
-old = ["three_* modules"]
-patterns = ['\bthree_(recipe|regime|pipe|hooks|gate|nft|rpc|reveal|meter|visibility)', '\bTHREE_(PAYLOAD|FRAME)_', 'BudStorageEdition']
-new_code = "src/storage/bud3/*"
-term_en = "bud3 modules"
-term_tr = "bud3 modülleri"
-area = "storage"
-owner = "storage-api"
-reason = "One implementation of B.U.D. 3.0."
+allow_paths = ["mobile/android/fdroid/", "xtask/gates/src/gates/bud_forbidden_phrases.rs"]
 
 [[concept]]
 old = ["Liquid storage"]
@@ -225,7 +215,7 @@ term_en = "removed; replaced by the Mobile validator class"
 term_tr = "Kaldırılır; yerine Mobil doğrulayıcı sınıfı"
 area = "storage"
 owner = "storage-migration"
-reason = "B.U.D. 1.0 model is removed."
+reason = "The device-held storage model is removed."
 
 [[concept]]
 old = ["Gonca", "Kabuk", "Kabuk-A", "Kabuk-Z", "Öz kökü", "Mezar kümesi", "Emanet açma", "Gonca kanıtı"]
@@ -277,7 +267,7 @@ term_tr = "BudZero çekirdeği, BudZero RV32, BudZero konuk SDK, mobil kanıtlay
 area = "budzero"
 owner = "privacy"
 reason = "BudZero is the concept term."
-allow_paths = ["xtask/gates/src/gates/bud3_forbidden_phrases.rs"]
+allow_paths = ["xtask/gates/src/gates/bud_forbidden_phrases.rs"]
 
 [[concept]]
 old = ["Sera", "Greenhouse", "Floem", "Phloem", "Ksilem", "Xylem", "Genotip", "Genotype", "Fenotip", "Phenotype", "Tomurcuk", "Çiçek", "Meyve", "Kök Sözleşmesi", "Yuva", "Nakil"]

@@ -76,13 +76,13 @@ pub struct NameContent {
 }
 
 /// The commitment the name leaf carries for its content
-/// (`BDLM_BUD3_BNS_BINDING_V2`), matching `Bud3NameBinding::digest` in
+/// (`BDLM_BUD_BNS_BINDING_V1`), matching `BudNameBinding::digest` in
 /// `budlum-core`. It covers the name and the owner, so a reference lifted
 /// from one name does not verify under another.
 #[must_use]
 pub fn content_binding(name: &str, owner: [u8; 32], content: &NameContent) -> [u8; 32] {
     crate::content_id::hash_fields_bytes(&[
-        b"BDLM_BUD3_BNS_BINDING_V2",
+        b"BDLM_BUD_BNS_BINDING_V1",
         name.as_bytes(),
         &owner,
         &[u8::from(content.sealed)],
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(live.weakest(), Strength::Verified);
     }
 
-    // The same bytes `Bud3NameBinding::digest` yields in `budlum-core` for
+    // The same bytes `BudNameBinding::digest` yields in `budlum-core` for
     // this name, owner and reference; the vector is pinned on both sides.
     #[test]
     fn the_content_binding_matches_the_registry_vector() {
@@ -631,7 +631,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(content_binding("ayaz.bud", [1u8; 32], &content)),
-            "1f64b4ce979f1864d4ab5d6784d32094a6085e6adef0fcd5410fc0261516560c"
+            "1574ec76c212ba8746e519b14bcdf1e4e6c9e3d46162cbeb4f1688d9cd2be8bb"
         );
         assert_ne!(
             content_binding("ayaz.bud", [1u8; 32], &content),

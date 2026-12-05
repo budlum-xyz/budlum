@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::bud::placement::PlacementTable;
 use crate::chain::genesis_ceremony::{assemble, genesis_hash, CeremonyInputs, OperatorRecord};
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
@@ -9,7 +10,6 @@ use crate::crypto::pq::ml_dsa_public_key;
 use crate::crypto::primitives::ValidatorKeys;
 use crate::crypto::scheme::SchemeId;
 use crate::rpc::method_class::{Effect, Listener, METHOD_CLASSES};
-use crate::storage::bud3::placement::PlacementTable;
 use crate::tokenomics::{TokenomicsAddresses, BUD_TOTAL_SUPPLY};
 use crate::validators::handover::{
     handover_spec, is_finality_stalled, DutyKind, HandoverBound, RecoveryTracker,

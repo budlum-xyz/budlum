@@ -9,7 +9,7 @@
 //! 1. **The name rule.** `crates/budlum-explorer/src/name_rule.rs::check_name` and
 //!    `bns_names_are_safe_in_an_address_bar::check_name` apply the same table.
 //! 2. **The content identity.** `crates/budlum-explorer/src/content_id.rs::ContentId::of`
-//!    and the public hasher in `src/storage/bud3/content_id.rs` both take the
+//!    and the public hasher in `src/bud/content_id.rs` both take the
 //!    plain SHA-256 of the bytes, with no tag in front.
 //!
 //! Both can diverge silently, and if they do the outcome is silent too: the
@@ -147,7 +147,7 @@ const CORE_CONTENT_ABSORB: &str = "self.hasher.update(bytes);";
 fn check_content_id(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     // -- 2. The content identity -----------------------------------------
     let browser_cid = read(root, "crates/budlum-explorer/src/content_id.rs")?;
-    let core_cid = read(root, "src/storage/bud3/content_id.rs")?;
+    let core_cid = read(root, "src/bud/content_id.rs")?;
     content_id_problems(&browser_cid, &core_cid, problems);
     Ok(())
 }
@@ -162,14 +162,14 @@ fn content_id_problems(browser_cid: &str, core_cid: &str, problems: &mut Vec<Str
     }
     let Some(public) = core_cid.find("impl PublicHasher").map(|at| &core_cid[at..]) else {
         problems.push(String::from(
-            "src/storage/bud3/content_id.rs has no PublicHasher; the scanner cannot \
+            "src/bud/content_id.rs has no PublicHasher; the scanner cannot \
              mirror a public content id it cannot find",
         ));
         return;
     };
     if !core_cid.contains(CORE_CONTENT_STATE) || !public.contains(CORE_CONTENT_ABSORB) {
         problems.push(String::from(
-            "src/storage/bud3/content_id.rs no longer absorbs the bytes alone into a bare \
+            "src/bud/content_id.rs no longer absorbs the bytes alone into a bare \
              SHA-256 state. The scanner hashes the bytes with nothing in front; the chain \
              copy has to do the same",
         ));
@@ -186,7 +186,7 @@ fn const_line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 fn check_shared_constants(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     // -- 3. Size bound: identical in three places ------------------------
     let browser_fetch = read(root, "crates/budlum-explorer/src/fetch.rs")?;
-    let core_gateway = read(root, "src/storage/bud3/content_gateway.rs")?;
+    let core_gateway = read(root, "src/bud/content_gateway.rs")?;
     let browser_lc = read(root, "crates/budlum-explorer/src/light_client.rs")?;
     let chain = read(root, "src/chain/blockchain.rs")?;
     shared_constant_problems(&browser_fetch, &core_gateway, &browser_lc, &chain, problems);
@@ -205,7 +205,7 @@ fn shared_constant_problems(
     if browser_limit.is_none() || browser_limit != core_limit {
         problems.push(String::from(
             "the content size bound has diverged between crates/budlum-explorer/src/fetch.rs and \
-             src/storage/bud3/content_gateway.rs. Two different bounds open a gap where one \
+             src/bud/content_gateway.rs. Two different bounds open a gap where one \
              accepts what the other refuses",
         ));
     }

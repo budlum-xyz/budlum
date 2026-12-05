@@ -232,7 +232,7 @@ enum Command {
         #[arg(long, required = true)]
         address: String,
     },
-    /// Run deterministic multi-VM conformance, BGU calibration, and B.U.D. 3.0 subsystem self-checks.
+    /// Run deterministic multi-VM conformance, BGU calibration, and B.U.D. subsystem self-checks.
     Conformance {
         /// Optional BGU calibration sample count (default 20).
         #[arg(long, default_value_t = 20)]
@@ -746,7 +746,7 @@ enum AppBindingAction {
     },
 }
 
-/// A B.U.D. 3.0 content reference on the command line.
+/// A B.U.D. content reference on the command line.
 #[derive(clap::Args, Debug, Clone)]
 struct ContentArgs {
     /// Object commitment, 32 bytes of hex.
@@ -771,10 +771,8 @@ struct ContentArgs {
 
 impl ContentArgs {
     /// The reference the flags name, or `None` for `--clear`.
-    fn to_content_ref(
-        &self,
-    ) -> Result<Option<budlum_core::storage::bud3::content_ref::ContentRef>, String> {
-        use budlum_core::storage::bud3::content_id::{ContentId, ContentIdKind};
+    fn to_content_ref(&self) -> Result<Option<budlum_core::bud::content_ref::ContentRef>, String> {
+        use budlum_core::bud::content_id::{ContentId, ContentIdKind};
         if self.clear {
             if self.object.is_some() || self.digest.is_some() || self.len.is_some() {
                 return Err("pass either --object/--digest/--len or --clear, not both".into());
@@ -805,7 +803,7 @@ impl ContentArgs {
             digest: parse_32(digest, "digest")?,
             len,
         };
-        budlum_core::storage::bud3::content_ref::ContentRef::new(
+        budlum_core::bud::content_ref::ContentRef::new(
             content_id,
             parse_32(object, "object")?,
             nft_id,
@@ -1004,7 +1002,7 @@ enum BnsAction {
         #[command(flatten)]
         content: ContentArgs,
     },
-    /// Read what a live `.bud` name serves, through the B.U.D. 3.0 view.
+    /// Read what a live `.bud` name serves, through the B.U.D. view.
     GetContent {
         #[arg(long, required = true)]
         name: String,
@@ -1042,7 +1040,7 @@ enum BnsAction {
         #[arg(long, required = true)]
         offer_id: u64,
     },
-    /// Package a file or static directory into B.U.D. 3.0 and bind its `ContentRef` to `<label>.bud`.
+    /// Package a file or static directory into B.U.D. and bind its `ContentRef` to `<label>.bud`.
     PublishSite {
         #[command(flatten)]
         signer: V5Signer,
@@ -1051,12 +1049,12 @@ enum BnsAction {
         /// File (e.g. `index.html`) or static site directory to publish.
         #[arg(long, required = true)]
         path: std::path::PathBuf,
-        /// Paid B.U.D. 3.0 object lifetime in epochs.
+        /// Paid B.U.D. object lifetime in epochs.
         #[arg(long, default_value_t = 100_000)]
         lifetime_epochs: u64,
         /// 32-byte custody validator hex, repeatable.
         ///
-        /// A B.U.D. 3.0 object refuses a single custodian, so pass at least
+        /// A B.U.D. object refuses a single custodian, so pass at least
         /// two: `--validator 0x.. --validator 0x..`. Defaults to the signing
         /// wallet, which alone is never enough, so the CLI refuses to publish
         /// until a second one is named.
@@ -3476,7 +3474,7 @@ fn parse_merkle_branch_json(
         siblings.push(decode_hex32_field(s, "branch.siblings[]")?);
     }
     // The extras pre-image is what binds `address`, the records, the
-    // subdomains and the B.U.D. 3.0 reference to `extras_digest`. Dropping it
+    // subdomains and the B.U.D. reference to `extras_digest`. Dropping it
     // here would make the client's own verification refuse a branch the
     // registry correctly produced, so it is read when present and left `None`
     // when the node does not disclose it.
@@ -4198,18 +4196,18 @@ fn prepare_publish_site_payloads(
     custody_validators: &[[u8; 32]],
 ) -> Result<
     (
-        budlum_core::storage::bud3::tx::StorageTxV3,
-        budlum_core::storage::bud3::content_ref::ContentRef,
+        budlum_core::bud::tx::BudTx,
+        budlum_core::bud::content_ref::ContentRef,
         Vec<u8>,
         Vec<u8>,
     ),
     String,
 > {
-    use budlum_core::storage::bud3::content_ref::ContentRef;
-    use budlum_core::storage::bud3::limits::{Bud3Limits, Profile};
-    use budlum_core::storage::bud3::pipeline::prepare_public_upload;
-    use budlum_core::storage::bud3::placement::{Class, Share};
-    use budlum_core::storage::bud3::tx::StorageTxV3;
+    use budlum_core::bud::content_ref::ContentRef;
+    use budlum_core::bud::limits::{BudLimits, Profile};
+    use budlum_core::bud::pipeline::prepare_public_upload;
+    use budlum_core::bud::placement::{Class, Share};
+    use budlum_core::bud::tx::BudTx;
 
     if !budlum_core::bns::BnsRegistry::is_valid_name(name) {
         return Err(format!(
@@ -4224,7 +4222,7 @@ fn prepare_publish_site_payloads(
     // the payload is built, names the fix the user can act on.
     if custody_validators.len() < 2 {
         return Err(format!(
-            "a B.U.D. 3.0 object needs at least two custody validators (got {}); pass --validator twice",
+            "a B.U.D. object needs at least two custody validators (got {}); pass --validator twice",
             custody_validators.len()
         ));
     }
@@ -4235,8 +4233,8 @@ fn prepare_publish_site_payloads(
         fps: 10,
         k_max: 16,
     };
-    let prepared = prepare_public_upload(payload, &SITE_PROFILE, &Bud3Limits::default(), 8)
-        .map_err(|e| format!("B.U.D. 3.0 site encoding failed: {e:?}"))?;
+    let prepared = prepare_public_upload(payload, &SITE_PROFILE, &BudLimits::default(), 8)
+        .map_err(|e| format!("B.U.D. site encoding failed: {e:?}"))?;
     // Symbol ranges are split across the custody set in ESI order, so every
     // segment names each custodian exactly once and together they cover the
     // coded symbols. Duplicates are refused rather than deduplicated: a user who
@@ -4286,7 +4284,7 @@ fn prepare_publish_site_payloads(
     }
     let cref = ContentRef::new(prepared.record.content_id, prepared.record.commitment, None)
         .map_err(|e| format!("invalid ContentRef: {e:?}"))?;
-    let storage_tx = StorageTxV3::RegisterObject {
+    let storage_tx = BudTx::RegisterObject {
         record: prepared.record,
         shares,
         lifetime_epochs,
@@ -4331,12 +4329,8 @@ fn run_bns_publish_site(
     )?;
     let start_nonce = parse_rpc_u64(&nonce_val, "bud_getNonce")?;
 
-    // 1. Register B.U.D. 3.0 object on-chain (`nonce`).
-    let tx1 = v5_template(
-        TransactionType::StorageV3(Box::new(storage_tx)),
-        0,
-        signer.fee,
-    );
+    // 1. Register B.U.D. object on-chain (`nonce`).
+    let tx1 = v5_template(TransactionType::Bud(Box::new(storage_tx)), 0, signer.fee);
     send_v5(rpc_url, &key, tx1, Some(start_nonce))?;
 
     // 2. Bind `ContentRef` to `<label>.bud` (`nonce + 1`).
@@ -5023,11 +5017,12 @@ fn run_cli_alias(raw_address: &str) -> Result<(), String> {
         .strip_prefix("0x")
         .unwrap_or(raw_address.trim());
     let addr = Address::from_hex(hex_str).map_err(|e| format!("invalid address: {e}"))?;
-    let aliases = budlum_core::cli::bud3_commands::cli_alias_show(addr);
-    let default_fee = budlum_core::cli::bud3_commands::resolve_cli_fee_default(45261, None, None)
-        .map_err(|e| format!("{e:?}"))?;
+    let aliases = budlum_core::cli::bud_storage_commands::cli_alias_show(addr);
+    let default_fee =
+        budlum_core::cli::bud_storage_commands::resolve_cli_fee_default(45261, None, None)
+            .map_err(|e| format!("{e:?}"))?;
     let (_pow_nonce, _pow_digest) =
-        budlum_core::cli::bud3_commands::solve_faucet_pow(&addr, &[0x45; 32], 1, 64)
+        budlum_core::cli::bud_storage_commands::solve_faucet_pow(&addr, &[0x45; 32], 1, 64)
             .map_err(|e| format!("{e:?}"))?;
     println!(
         "{{\"budlum\":\"0x{}\",\"evm\":\"0x{}\",\"solana\":\"0x{}\",\"aptos\":\"0x{}\",\"default_testnet_fee_atoms\":{}}}",
@@ -5052,7 +5047,7 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     let bz = run_budzero_conformance()?;
     let (ns_per_bgu, _sched) = calibrate_bgu_schedule(samples)?;
 
-    // Verify stateful platform registries & B.U.D. 3.0 subsystems on testnet (45261).
+    // Verify stateful platform registries & B.U.D. subsystems on testnet (45261).
     let qa_reg = budlum_core::account_abstraction::registry::QuantumAccountRegistry::new();
     let _qa_ok = qa_reg.is_registered(&[0u8; 32]);
 
@@ -5097,41 +5092,37 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     let _ = reh_samples.device_count;
 
-    let nft_id = budlum_core::socialfi::nft_folders::derive_bud3_nft_id(1);
+    let nft_id = budlum_core::socialfi::nft_folders::derive_bud_nft_id(1);
     let folders = budlum_core::socialfi::nft_folders::NftFolderRegistry::new();
     let _ = (nft_id, folders.folder(0));
 
-    let ctx_fee =
-        budlum_core::storage::bud3::compression_context::committed::compute_context_savings_fee(
-            1_000, 600, false,
-        );
+    let ctx_fee = budlum_core::bud::compression_context::committed::compute_context_savings_fee(
+        1_000, 600, false,
+    );
     if ctx_fee == 0 {
         return Err(String::from("context savings fee check failed"));
     }
 
-    let mut pdedup =
-        budlum_core::storage::bud3::private_dedup::threshold::PrivateDedupEngine::new(true, 0);
+    let mut pdedup = budlum_core::bud::private_dedup::threshold::PrivateDedupEngine::new(true, 0);
     let _ = (pdedup.public_epoch_ref_total(), pdedup.flush_epoch_batch());
 
-    let live_gw = budlum_core::storage::bud3::live_broadcast::LiveGateway::testnet();
-    if let Ok(stream) = budlum_core::storage::bud3::LiveStream::begin(
+    let live_gw = budlum_core::bud::live_broadcast::LiveGateway::testnet();
+    if let Ok(stream) = budlum_core::bud::LiveStream::begin(
         [0u8; 32],
         [0u8; 32],
-        budlum_core::storage::bud3::LiveContext {
+        budlum_core::bud::LiveContext {
             height: 0,
-            activation: budlum_core::storage::bud3::LiveActivation { height: Some(0) },
+            activation: budlum_core::bud::LiveActivation { height: Some(0) },
         },
     ) {
         let _ = live_gw.admit_viewer(&stream, 0, 0);
     }
-    if let Ok(probe_obj) =
-        budlum_core::storage::bud3::bof1::Object::public_coded(0, Vec::new(), b"")
-    {
+    if let Ok(probe_obj) = budlum_core::bud::bof1::Object::public_coded(0, Vec::new(), b"") {
         let _ = live_gw.admit_live_object(&probe_obj, 0);
     }
 
     // Verify G5 optical upload and view equivalence through the production CLI helpers.
-    let optical_profile = budlum_core::storage::bud3::limits::Profile {
+    let optical_profile = budlum_core::bud::limits::Profile {
         id: 0,
         qr_version: 40,
         symbol_size: 128,
@@ -5139,23 +5130,23 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
         k_max: 16,
     };
     let optical_payload = b"budlum g5 optical conformance probe";
-    let optical_candidates: Vec<budlum_core::storage::bud3::placement::Candidate> = (0..2u8)
-        .map(|i| budlum_core::storage::bud3::placement::Candidate {
+    let optical_candidates: Vec<budlum_core::bud::placement::Candidate> = (0..2u8)
+        .map(|i| budlum_core::bud::placement::Candidate {
             validator: [0x60 + i; 32],
             account: [0x60 + i; 32],
-            class: budlum_core::storage::bud3::placement::Class::Full,
+            class: budlum_core::bud::placement::Class::Full,
             stake: 5_000,
             free_quota_bytes: u64::MAX,
             network: None,
         })
         .collect();
-    let optical_row = budlum_core::storage::bud3::placement::PlacementRow {
+    let optical_row = budlum_core::bud::placement::PlacementRow {
         n_full: 2,
         s_full: 6,
         n_mobile: 0,
         s_mobile: 0,
     };
-    let optical_params = budlum_core::cli::bud3_commands::CliUploadParams {
+    let optical_params = budlum_core::cli::bud_storage_commands::CliUploadParams {
         uploader: [0x51; 32],
         signing_chain_id: budlum_core::core::chain_config::Network::Testnet
             .chain_id()
@@ -5166,15 +5157,15 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
         now_secs: 1,
     };
     let (optical_up, _optical_video_commit, optical_tx) =
-        budlum_core::cli::bud3_commands::cli_storage_upload_optical(
+        budlum_core::cli::bud_storage_commands::cli_storage_upload_optical(
             &optical_params,
             optical_payload,
             &optical_row,
             &optical_candidates,
         )
         .map_err(|e| format!("optical upload conformance failed: {e}"))?;
-    let mut optical_registry = budlum_core::storage::bud3::registry::Bud3Registry::default();
-    budlum_core::storage::bud3::tx::apply(
+    let mut optical_registry = budlum_core::bud::registry::BudRegistry::default();
+    budlum_core::bud::tx::apply(
         &mut optical_registry,
         optical_params.uploader,
         optical_tx,
@@ -5182,19 +5173,16 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     )
     .map_err(|e| format!("optical registry apply failed: {e:?}"))?;
     let optical_selected = bud_codec::select(optical_payload);
-    let optical_object = budlum_core::storage::bud3::bof1::Object::public_coded(
+    let optical_object = budlum_core::bud::bof1::Object::public_coded(
         optical_selected.codec,
         optical_selected.payload,
         optical_payload,
     )
     .map_err(|e| format!("optical bof1 encode failed: {e:?}"))?;
-    let optical_seconds = budlum_core::storage::bud3::qr::render_optical_seconds(
-        &optical_object,
-        &optical_profile,
-        2,
-    )
-    .map_err(|e| format!("optical render failed: {e:?}"))?;
-    let optical_viewed = budlum_core::cli::bud3_commands::cli_storage_view_optical(
+    let optical_seconds =
+        budlum_core::bud::qr::render_optical_seconds(&optical_object, &optical_profile, 2)
+            .map_err(|e| format!("optical render failed: {e:?}"))?;
+    let optical_viewed = budlum_core::cli::bud_storage_commands::cli_storage_view_optical(
         &optical_registry,
         &optical_up.record.commitment,
         &optical_seconds,
@@ -5873,7 +5861,7 @@ mod rpc_auth_tests {
         assert!(bundle_site_payload(bad_dir.path()).is_err());
 
         // Acquire `ayaz.bud` via real Primary marketplace (`BnsCreateOffer` + `BnsBuyName`),
-        // then execute the 3 prepared site-publish transactions (`StorageV3::RegisterObject`,
+        // then execute the 3 prepared site-publish transactions (`BudTx::RegisterObject`,
         // `BnsSetContent`, `BnsSetRecords`) through `Executor::apply_transaction_checked`!
         let seller_kp = KeyPair::generate().unwrap();
         let seller = Address::from(seller_kp.public_key_bytes());
@@ -5946,7 +5934,7 @@ mod rpc_auth_tests {
             1,
             Vec::new(),
             45261,
-            TransactionType::StorageV3(Box::new(storage_tx)),
+            TransactionType::Bud(Box::new(storage_tx)),
         );
         tx1.max_fee = 1_000;
         tx1.sign(&kp);

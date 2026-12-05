@@ -57,20 +57,20 @@ mod gates {
     pub mod bns_gate;
     pub mod bns_names_are_safe_in_an_address_bar;
     pub mod bridge_dual_tree;
-    pub mod bud3_codec_and_replace;
-    pub mod bud3_custody_proofs;
-    pub mod bud3_custody_rewards;
-    pub mod bud3_dependent_modules;
-    pub mod bud3_fee_uses_physical_bytes;
-    pub mod bud3_forbidden_phrases;
-    pub mod bud3_module_claims;
-    pub mod bud3_object_is_universal;
-    pub mod bud3_paid_view;
-    pub mod bud3_placement;
-    pub mod bud3_proto_is_total;
-    pub mod bud3_qr_is_presentation;
-    pub mod bud3_repair_fires;
-    pub mod bud3_sealed_and_deletion;
+    pub mod bud_codec_and_replace;
+    pub mod bud_custody_proofs;
+    pub mod bud_custody_rewards;
+    pub mod bud_dependent_modules;
+    pub mod bud_fee_uses_physical_bytes;
+    pub mod bud_forbidden_phrases;
+    pub mod bud_module_claims;
+    pub mod bud_object_is_universal;
+    pub mod bud_paid_view;
+    pub mod bud_placement;
+    pub mod bud_proto_is_total;
+    pub mod bud_qr_is_presentation;
+    pub mod bud_repair_fires;
+    pub mod bud_sealed_and_deletion;
     pub mod canonical_programs_reproduce;
     pub mod capability_modules_are_wired;
     pub mod cargo_vet;
@@ -146,6 +146,7 @@ mod gates {
     pub mod no_internal_ids;
     pub mod no_legacy_storage;
     pub mod no_new_shell_gates;
+    pub mod no_numbered_bud;
     pub mod no_orphan_source_files;
     pub mod no_out_of_block_consensus_writes;
     pub mod no_pairing_snark_in_verification_path;
@@ -303,12 +304,12 @@ const GATES: &[Gate] = &[
         self_test: gates::bridge_dual_tree::self_test,
     },
     Gate {
-        name: "bud3-dependent-modules",
+        name: "bud-dependent-modules",
         replaces: None,
-        run: gates::bud3_dependent_modules::run,
+        run: gates::bud_dependent_modules::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_dependent_modules::self_test,
+        self_test: gates::bud_dependent_modules::self_test,
     },
     Gate {
         name: "rehearsal-and-field-matrix",
@@ -639,6 +640,14 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
+        name: "no-numbered-bud",
+        replaces: None,
+        run: gates::no_numbered_bud::run,
+        run_args: None,
+        self_test: gates::no_numbered_bud::self_test,
+        run_log: None,
+    },
+    Gate {
         name: "metrics-are-written",
         replaces: None,
         run: gates::metrics_are_written::run,
@@ -679,27 +688,27 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
-        name: "bud3-forbidden-phrases",
+        name: "bud-forbidden-phrases",
         replaces: None,
-        run: gates::bud3_forbidden_phrases::run,
+        run: gates::bud_forbidden_phrases::run,
         run_args: None,
-        self_test: gates::bud3_forbidden_phrases::self_test,
+        self_test: gates::bud_forbidden_phrases::self_test,
         run_log: None,
     },
     Gate {
-        name: "bud3-module-claims-do-not-collide",
+        name: "bud-module-claims-do-not-collide",
         replaces: None,
-        run: gates::bud3_module_claims::run,
+        run: gates::bud_module_claims::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_module_claims::self_test,
+        self_test: gates::bud_module_claims::self_test,
     },
     Gate {
-        name: "bud3-proto-is-total",
+        name: "bud-proto-is-total",
         replaces: None,
-        run: gates::bud3_proto_is_total::run,
+        run: gates::bud_proto_is_total::run,
         run_args: None,
-        self_test: gates::bud3_proto_is_total::self_test,
+        self_test: gates::bud_proto_is_total::self_test,
         run_log: None,
     },
     Gate {
@@ -1485,76 +1494,76 @@ const GATES: &[Gate] = &[
         self_test: gates::pq_core_gate::self_test,
     },
     Gate {
-        name: "bud3-fee-uses-physical-bytes",
+        name: "bud-fee-uses-physical-bytes",
         replaces: None,
-        run: gates::bud3_fee_uses_physical_bytes::run,
+        run: gates::bud_fee_uses_physical_bytes::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_fee_uses_physical_bytes::self_test,
+        self_test: gates::bud_fee_uses_physical_bytes::self_test,
     },
     Gate {
-        name: "bud3-custody-rewards",
+        name: "bud-custody-rewards",
         replaces: None,
-        run: gates::bud3_custody_rewards::run,
+        run: gates::bud_custody_rewards::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_custody_rewards::self_test,
+        self_test: gates::bud_custody_rewards::self_test,
     },
     Gate {
-        name: "bud3-object-is-universal",
+        name: "bud-object-is-universal",
         replaces: None,
-        run: gates::bud3_object_is_universal::run,
+        run: gates::bud_object_is_universal::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_object_is_universal::self_test,
+        self_test: gates::bud_object_is_universal::self_test,
     },
     Gate {
-        name: "bud3-qr-is-presentation",
+        name: "bud-qr-is-presentation",
         replaces: None,
-        run: gates::bud3_qr_is_presentation::run,
+        run: gates::bud_qr_is_presentation::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_qr_is_presentation::self_test,
+        self_test: gates::bud_qr_is_presentation::self_test,
     },
     Gate {
-        name: "bud3-sealed-and-deletion",
+        name: "bud-sealed-and-deletion",
         replaces: None,
-        run: gates::bud3_sealed_and_deletion::run,
+        run: gates::bud_sealed_and_deletion::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_sealed_and_deletion::self_test,
+        self_test: gates::bud_sealed_and_deletion::self_test,
     },
     Gate {
-        name: "bud3-placement",
+        name: "bud-placement",
         replaces: None,
-        run: gates::bud3_placement::run,
+        run: gates::bud_placement::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_placement::self_test,
+        self_test: gates::bud_placement::self_test,
     },
     Gate {
-        name: "bud3-repair-fires",
+        name: "bud-repair-fires",
         replaces: None,
-        run: gates::bud3_repair_fires::run,
+        run: gates::bud_repair_fires::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_repair_fires::self_test,
+        self_test: gates::bud_repair_fires::self_test,
     },
     Gate {
-        name: "bud3-custody-proofs",
+        name: "bud-custody-proofs",
         replaces: None,
-        run: gates::bud3_custody_proofs::run,
+        run: gates::bud_custody_proofs::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_custody_proofs::self_test,
+        self_test: gates::bud_custody_proofs::self_test,
     },
     Gate {
-        name: "bud3-paid-view",
+        name: "bud-paid-view",
         replaces: None,
-        run: gates::bud3_paid_view::run,
+        run: gates::bud_paid_view::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_paid_view::self_test,
+        self_test: gates::bud_paid_view::self_test,
     },
     Gate {
         name: "offline-never-slashes",
@@ -1573,12 +1582,12 @@ const GATES: &[Gate] = &[
         self_test: gates::handover_and_recovery::self_test,
     },
     Gate {
-        name: "bud3-codec-and-replace",
+        name: "bud-codec-and-replace",
         replaces: None,
-        run: gates::bud3_codec_and_replace::run,
+        run: gates::bud_codec_and_replace::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_codec_and_replace::self_test,
+        self_test: gates::bud_codec_and_replace::self_test,
     },
     Gate {
         name: "mobile-validator-apps",

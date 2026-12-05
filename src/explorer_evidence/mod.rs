@@ -669,8 +669,8 @@ impl AtlasQueryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bud::ContentId;
     use crate::pollen::{AccessGrant, DataAsset, Signature64};
-    use crate::storage::bud3::ContentId;
 
     fn addr(byte: u8) -> Address {
         Address::from([byte; 32])

@@ -7,6 +7,7 @@
 //! fees without noticing, and the free, rate limited lane is what makes a
 //! phone's duty work affordable.
 
+use crate::bud::tx::BudTx;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
@@ -15,7 +16,6 @@ use crate::crypto::scheme::SchemeId;
 use crate::execution::executor::Executor;
 use crate::mempool::duty_lane::{block_bytes, block_share_bytes, is_duty, window_at, DutyRefusal};
 use crate::mempool::pool::{Mempool, MempoolConfig, MempoolError, DEFAULT_DUTY_BLOCK_BYTES};
-use crate::storage::bud3::tx::StorageTxV3;
 use crate::validators::{
     quota_update_message, LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
     ValidatorTx,
@@ -746,7 +746,7 @@ fn duty_ack(keypair: &KeyPair, nonce: u64, object: [u8; 32]) -> Transaction {
         nonce,
         Vec::new(),
         DEFAULT_CHAIN_ID,
-        TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object })),
+        TransactionType::Bud(Box::new(BudTx::CustodyAck { object })),
     );
     tx.hash = tx.calculate_hash();
     tx.sign(keypair);
@@ -1017,7 +1017,7 @@ fn chain_admission_door_gives_the_free_duty_lane_only_to_bonded_validators() {
             nonce,
             Vec::new(),
             DEFAULT_CHAIN_ID,
-            TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object: [9u8; 32] })),
+            TransactionType::Bud(Box::new(BudTx::CustodyAck { object: [9u8; 32] })),
         );
         tx.hash = tx.calculate_hash();
         tx.sign(key);

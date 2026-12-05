@@ -221,12 +221,12 @@ impl Executor {
     /// The refusal code of a content write. A reference the object registry
     /// does not back is `bns_content_unknown`; a name the signer may not
     /// write is `refused`.
-    fn bns_content_refusal(error: crate::bns::BnsBud3Error, refused: &'static str) -> BudlumError {
-        use crate::bns::BnsBud3Error;
+    fn bns_content_refusal(error: crate::bns::BnsBudError, refused: &'static str) -> BudlumError {
+        use crate::bns::BnsBudError;
         let code = match error {
-            BnsBud3Error::UnknownObject
-            | BnsBud3Error::ContentIdMismatch
-            | BnsBud3Error::InvalidContentRef(_) => "bns_content_unknown",
+            BnsBudError::UnknownObject
+            | BnsBudError::ContentIdMismatch
+            | BnsBudError::InvalidContentRef(_) => "bns_content_unknown",
             _ => refused,
         };
         BudlumError::validation(code, error.to_string())
@@ -1776,16 +1776,16 @@ impl Executor {
                 }
                 let (name, cref): (
                     String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                    Option<crate::bud::content_ref::ContentRef>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
-                // The record may only point at a B.U.D. 3.0 object the chain
+                // The record may only point at a B.U.D. object the chain
                 // holds, under the content id the object carries. Clearing
                 // names nothing, so there is nothing to look up.
-                crate::bns::Bud3BnsResolver::set_bud3_content(
+                crate::bns::BudBnsResolver::set_bud_content(
                     &mut state.bns_registry,
-                    &state.bud3_registry,
+                    &state.bud,
                     (&name, &tx.from),
                     cref,
                     state.epoch_index,
@@ -1883,19 +1883,19 @@ impl Executor {
                 let (parent, label, content): (
                     String,
                     String,
-                    Option<crate::storage::bud3::content_ref::ContentRef>,
+                    Option<crate::bud::content_ref::ContentRef>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                     .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
 
                 // Same rule as `BnsSetContent`: a record points only at a
-                // B.U.D. 3.0 object the chain holds.
+                // B.U.D. object the chain holds.
                 state
                     .bns_registry
                     .set_subdomain_content(
                         &parent,
                         &label,
                         &tx.from,
-                        &state.bud3_registry,
+                        &state.bud,
                         content,
                         state.epoch_index,
                     )
@@ -1954,7 +1954,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::NftMint => {
-                let (cid, author): (crate::storage::bud3::ContentId, Option<String>) =
+                let (cid, author): (crate::bud::ContentId, Option<String>) =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
@@ -2000,12 +2000,12 @@ impl Executor {
                     ));
                 }
 
-                let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(id);
-                let has_bud3_ref = state
-                    .bud3_registry
-                    .can_transfer_nft_reference(&bud3_nft_id, &tx.from.0, &to.0)
+                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let has_bud_ref = state
+                    .bud
+                    .can_transfer_nft_reference(&bud_nft_id, &tx.from.0, &to.0)
                     .map_err(|e| {
-                        BudlumError::validation("bud3_nft_transfer_refused", format!("{e:?}"))
+                        BudlumError::validation("bud_nft_transfer_refused", format!("{e:?}"))
                     })?;
 
                 state
@@ -2013,12 +2013,12 @@ impl Executor {
                     .transfer(id, &tx.from, to)
                     .map_err(|e| BudlumError::validation("nft_transfer_failed", e.to_string()))?;
 
-                if has_bud3_ref {
+                if has_bud_ref {
                     state
-                        .bud3_registry
-                        .transfer_nft_reference(&bud3_nft_id, &tx.from.0, &to.0)
+                        .bud
+                        .transfer_nft_reference(&bud_nft_id, &tx.from.0, &to.0)
                         .map_err(|e| {
-                            BudlumError::validation("bud3_nft_transfer_failed", format!("{e:?}"))
+                            BudlumError::validation("bud_nft_transfer_failed", format!("{e:?}"))
                         })?;
                 }
 
@@ -2054,12 +2054,12 @@ impl Executor {
                     ));
                 }
 
-                let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(id);
-                let has_bud3_ref = state
-                    .bud3_registry
-                    .can_release_verified_nft_reference(&bud3_nft_id, &tx.from.0)
+                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let has_bud_ref = state
+                    .bud
+                    .can_release_verified_nft_reference(&bud_nft_id, &tx.from.0)
                     .map_err(|e| {
-                        BudlumError::validation("bud3_nft_burn_refused", format!("{e:?}"))
+                        BudlumError::validation("bud_nft_burn_refused", format!("{e:?}"))
                     })?;
 
                 let cid = state
@@ -2074,12 +2074,12 @@ impl Executor {
                     })?;
                 }
 
-                if has_bud3_ref {
+                if has_bud_ref {
                     state
-                        .bud3_registry
-                        .release_verified_nft_reference(&bud3_nft_id, &tx.from.0, state.epoch_index)
+                        .bud
+                        .release_verified_nft_reference(&bud_nft_id, &tx.from.0, state.epoch_index)
                         .map_err(|e| {
-                            BudlumError::validation("bud3_nft_burn_failed", format!("{e:?}"))
+                            BudlumError::validation("bud_nft_burn_failed", format!("{e:?}"))
                         })?;
                 }
 
@@ -2958,7 +2958,7 @@ impl Executor {
                         // Tier 1 because letting the NFT path refuse a block would
                         // roll back a finalized inference result.
                         let output_bytes = res.output_ref.as_slice().to_vec();
-                        let content_id = crate::storage::bud3::ContentId::public(&output_bytes);
+                        let content_id = crate::bud::ContentId::public(&output_bytes);
                         if let Err(e) = crate::ai_inference::social::ai_output_to_nft(
                             &mut state.nft_registry,
                             requester,
@@ -3116,7 +3116,7 @@ impl Executor {
                 // owner) and the gateway refused to serve it, so the seizure
                 // was permanent and permissionless.
                 match state
-                    .bud3_registry
+                    .bud
                     .confirmed_owner_of_content(&asset.manifest_id)
                 {
                     Some(Ok(recorded_owner)) if recorded_owner == tx.from.0 => {}
@@ -4276,15 +4276,15 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::StorageV3(storage_tx) => {
-                // StorageTx v3 carries zero explicit transfer amount; RegisterObject
+            TransactionType::Bud(storage_tx) => {
+                // BudTx carries zero explicit transfer amount; RegisterObject
                 // (when not deduplicated) and RenewObject additionally collect the
-                // deterministic B.U.D. 3.0 storage fee (95% Custody Endowment,
+                // deterministic B.U.D. storage fee (95% Custody Endowment,
                 // 5% upload gateway / reward pool).
                 if tx.amount != 0 {
                     return Err(BudlumError::validation(
-                        "storage_v3_amount_nonzero",
-                        "a StorageTx v3 transaction carries no amount",
+                        "bud_amount_nonzero",
+                        "a BudTx transaction carries no amount",
                     ));
                 }
                 if state.spendable_balance(&tx.from) < total_cost {
@@ -4294,26 +4294,26 @@ impl Executor {
                     ));
                 }
 
-                use crate::storage::bud3::content_id::ContentIdKind;
-                use crate::storage::bud3::fees::{
+                use crate::bud::content_id::ContentIdKind;
+                use crate::bud::fees::{
                     custody_endowment_account, renewal_fee_epochs, split_storage_fee,
                     storage_fee_for_epochs, FeeParams, FeeRecord,
                 };
-                use crate::storage::bud3::registry::{Registered, ShareStatus};
-                use crate::storage::bud3::tx::{Applied, StorageTxV3};
+                use crate::bud::registry::{Registered, ShareStatus};
+                use crate::bud::tx::{Applied, BudTx};
                 use crate::tokenomics::reward_pool::reward_pool_account;
 
                 let pre_storage_fee = match storage_tx.as_ref() {
-                    StorageTxV3::RegisterObject {
+                    BudTx::RegisterObject {
                         record,
                         shares,
                         lifetime_epochs,
                     } => {
-                        let codec_ok = crate::storage::bud3::bof1::codec_is_registered(record.codec)
+                        let codec_ok = crate::bud::bof1::codec_is_registered(record.codec)
                             && bud_codec::is_open(record.codec)
-                            && crate::storage::bud3::bof1::codec_is_open_on_testnet(record.codec);
+                            && crate::bud::bof1::codec_is_open_on_testnet(record.codec);
                         let sender_bytes = *tx.from.as_bytes();
-                        let share_confirmed = |e: &crate::storage::bud3::registry::ObjectEntry| {
+                        let share_confirmed = |e: &crate::bud::registry::ObjectEntry| {
                             e.record.content_id.kind == ContentIdKind::Public
                                 && e.custody_confirmed
                                 && e.record.content_id == record.content_id
@@ -4323,20 +4323,20 @@ impl Executor {
                                     .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
                         };
                         let will_dedup = state
-                            .bud3_registry
+                            .bud
                             .object(&record.commitment)
                             .is_some_and(|e| {
                                 share_confirmed(e)
                                     || (e.owner == sender_bytes
                                         && e.record.content_id.kind != ContentIdKind::Public)
                                     || (e.owner != sender_bytes && {
-                                        let scoped = crate::storage::bud3::registry::Bud3Registry::claimant_scoped_key(
+                                        let scoped = crate::bud::registry::BudRegistry::claimant_scoped_key(
                                             &record.commitment,
                                             &sender_bytes,
                                         );
-                                        !state.bud3_registry.is_tombstoned(&scoped)
-                                            && state.bud3_registry.replacement(&scoped).is_none()
-                                            && state.bud3_registry.object(&scoped).is_some_and(|own| {
+                                        !state.bud.is_tombstoned(&scoped)
+                                            && state.bud.replacement(&scoped).is_none()
+                                            && state.bud.object(&scoped).is_some_and(|own| {
                                                 share_confirmed(own)
                                                     || own.record.content_id.kind
                                                         != ContentIdKind::Public
@@ -4345,9 +4345,9 @@ impl Executor {
                             })
                             || (record.content_id.kind == ContentIdKind::Public
                                 && state
-                                    .bud3_registry
+                                    .bud
                                     .public_object(&record.content_id.digest)
-                                    .and_then(|k| state.bud3_registry.object(&k))
+                                    .and_then(|k| state.bud.object(&k))
                                     .is_some_and(share_confirmed));
                         if !codec_ok || will_dedup || *lifetime_epochs == 0 {
                             0
@@ -4361,24 +4361,24 @@ impl Executor {
                             .unwrap_or(0)
                         }
                     }
-                    StorageTxV3::ReplaceObject {
+                    BudTx::ReplaceObject {
                         old_object,
                         new_record,
                         new_shares,
                         ..
                     } => {
-                        // Match `Bud3Registry::replace_object`: replacement mints a fresh
+                        // Match `BudRegistry::replace_object`: replacement mints a fresh
                         // `ObjectEndowment` covering `remaining_epochs`, so collect the
                         // exact storage fee from the sender up front.
                         let codec_ok =
-                            crate::storage::bud3::bof1::codec_is_registered(new_record.codec)
+                            crate::bud::bof1::codec_is_registered(new_record.codec)
                                 && bud_codec::is_open(new_record.codec)
-                                && crate::storage::bud3::bof1::codec_is_open_on_testnet(
+                                && crate::bud::bof1::codec_is_open_on_testnet(
                                     new_record.codec,
                                 );
                         if !codec_ok {
                             0
-                        } else if let Some(old_entry) = state.bud3_registry.object(old_object) {
+                        } else if let Some(old_entry) = state.bud.object(old_object) {
                             let epoch = state.epoch_index;
                             let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
                             let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
@@ -4393,14 +4393,14 @@ impl Executor {
                             0
                         }
                     }
-                    StorageTxV3::RenewObject {
+                    BudTx::RenewObject {
                         object,
                         extra_epochs,
                     } => {
                         if *extra_epochs == 0 {
                             0
                         } else if let Some((_, obj)) =
-                            state.bud3_registry.resolve_renewal_target(object)
+                            state.bud.resolve_renewal_target(object)
                         {
                             if obj.endowment.fee_record.user_physical_bytes > 0 {
                                 renewal_fee_epochs(
@@ -4416,14 +4416,14 @@ impl Executor {
                             0
                         }
                     }
-                    StorageTxV3::PayFallbackView {
+                    BudTx::PayFallbackView {
                         object,
                         amount_atoms,
                         ..
-                    } if *amount_atoms >= crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS
-                        && !state.bud3_registry.is_tombstoned(object)
+                    } if *amount_atoms >= crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS
+                        && !state.bud.is_tombstoned(object)
                         && state
-                            .bud3_registry
+                            .bud
                             .resolve_live_object(object)
                             .is_some_and(|(_, o)| {
                                 o.record.content_id.kind == ContentIdKind::Public
@@ -4435,7 +4435,7 @@ impl Executor {
                 };
 
                 let required_total = total_cost.checked_add(pre_storage_fee).ok_or_else(|| {
-                    BudlumError::validation("storage_v3_fee_overflow", "storage fee overflow")
+                    BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                 })?;
                 if state.spendable_balance(&tx.from) < required_total {
                     return Err(BudlumError::validation(
@@ -4471,7 +4471,7 @@ impl Executor {
 
                 let mut validator_keys = std::collections::BTreeMap::new();
                 match storage_tx.as_ref() {
-                    StorageTxV3::RegisterObject { record, shares, .. } => {
+                    BudTx::RegisterObject { record, shares, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
                         // its digest could confirm it or fetch it unpaid.
@@ -4479,11 +4479,11 @@ impl Executor {
                             state
                                 .marketplace
                                 .check_content_may_be_public(&record.content_id)
-                                .map_err(|e| BudlumError::validation("storage_v3_refused", e))?;
+                                .map_err(|e| BudlumError::validation("bud_refused", e))?;
                         }
                         if shares.is_empty() {
                             return Err(BudlumError::validation(
-                                "storage_v3_refused",
+                                "bud_refused",
                                 "RegisterObject requires at least one consensus validator share holder",
                             ));
                         }
@@ -4494,24 +4494,24 @@ impl Executor {
                                 .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
                             if !active_validator {
                                 return Err(BudlumError::validation(
-                                    "storage_v3_refused",
+                                    "bud_refused",
                                     "RegisterObject share holder is not an active consensus validator",
                                 ));
                             }
                         }
                     }
-                    StorageTxV3::CustodyAck { .. } => {
+                    BudTx::CustodyAck { .. } => {
                         let active_validator = state
                             .get_validator(&tx.from)
                             .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
                         if !active_validator {
                             return Err(BudlumError::validation(
-                                "storage_v3_refused",
+                                "bud_refused",
                                 "CustodyAck signer is not an active consensus validator",
                             ));
                         }
                     }
-                    StorageTxV3::ReplaceObject {
+                    BudTx::ReplaceObject {
                         attestations,
                         new_shares,
                         ..
@@ -4523,7 +4523,7 @@ impl Executor {
                                 .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
                             if !active_validator {
                                 return Err(BudlumError::validation(
-                                    "storage_v3_refused",
+                                    "bud_refused",
                                     "ReplaceObject share holder is not an active consensus validator",
                                 ));
                             }
@@ -4559,7 +4559,7 @@ impl Executor {
                             }
                         }
                     }
-                    StorageTxV3::RecordRepair {
+                    BudTx::RecordRepair {
                         object,
                         segment,
                         new_shares,
@@ -4588,10 +4588,10 @@ impl Executor {
                                 v_addr.as_bytes().to_vec()
                             };
                             validator_keys.insert(*v_addr.as_bytes(), key);
-                            full_candidates.push(crate::storage::bud3::placement::Candidate {
+                            full_candidates.push(crate::bud::placement::Candidate {
                                 validator: *v_addr.as_bytes(),
                                 account: *v_addr.as_bytes(),
-                                class: crate::storage::bud3::placement::Class::Full,
+                                class: crate::bud::placement::Class::Full,
                                 stake: v.stake.max(1),
                                 free_quota_bytes: u64::MAX,
                                 network: None,
@@ -4599,7 +4599,7 @@ impl Executor {
                         }
                         if validator_keys.is_empty() {
                             return Err(BudlumError::validation(
-                                "storage_v3_refused",
+                                "bud_refused",
                                 "RecordRepair requires an active consensus Full validator set",
                             ));
                         }
@@ -4613,7 +4613,7 @@ impl Executor {
                             };
                             if !active_validator {
                                 return Err(BudlumError::validation(
-                                    "storage_v3_refused",
+                                    "bud_refused",
                                     "repair share recipient is not a registered active validator",
                                 ));
                             }
@@ -4621,7 +4621,7 @@ impl Executor {
                         // Enforce deterministic rendezvous repairer assignment
                         // (handover rotates to the next ranked Full validator
                         // every `REPAIR_HANDOVER_BLOCKS = 20` blocks).
-                        if let Some(assigned) = crate::storage::bud3::repair::assign_repairer(
+                        if let Some(assigned) = crate::bud::repair::assign_repairer(
                             object,
                             *segment,
                             &full_candidates,
@@ -4629,7 +4629,7 @@ impl Executor {
                         ) {
                             if *tx.from.as_bytes() != assigned {
                                 return Err(BudlumError::validation(
-                                    "storage_v3_refused",
+                                    "bud_refused",
                                     "RecordRepair signer is not the assigned rendezvous repairer for this handover slot",
                                 ));
                             }
@@ -4640,26 +4640,26 @@ impl Executor {
 
                 let epoch = state.epoch_index;
                 let mut verified_storage_tx = storage_tx.as_ref().clone();
-                if let StorageTxV3::ReplaceObject { proposer_stake, .. } = &mut verified_storage_tx {
+                if let BudTx::ReplaceObject { proposer_stake, .. } = &mut verified_storage_tx {
                     // Derive proposer stake from consensus validator state, never trusting caller input.
                     *proposer_stake = state.get_validator(&tx.from).map_or(0, |v| v.stake);
                 }
                 let verified_nft_owner = match &verified_storage_tx {
-                    StorageTxV3::BindNft { nft, .. } => state
+                    BudTx::BindNft { nft, .. } => state
                         .nft_registry
-                        .signer_owns_bud3_nft_id(&tx.from, nft)
+                        .signer_owns_bud_nft_id(&tx.from, nft)
                         .then_some(*tx.from.as_bytes()),
                     _ => None,
                 };
-                let applied = crate::storage::bud3::tx::apply_with_validators_and_nft_owner(
-                    &mut state.bud3_registry,
+                let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
+                    &mut state.bud,
                     *tx.from.as_bytes(),
                     verified_storage_tx,
                     (tx.chain_id, epoch),
                     &validator_keys,
                     verified_nft_owner,
                 )
-                .map_err(|e| BudlumError::validation("storage_v3_refused", format!("{e:?}")))?;
+                .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
 
                 let charged_storage_fee = match applied {
                     Applied::Registered(Registered::Deduplicated(_)) => 0,
@@ -4670,7 +4670,7 @@ impl Executor {
                     _ => 0,
                 };
                 let final_debit = total_cost.checked_add(charged_storage_fee).ok_or_else(|| {
-                    BudlumError::validation("storage_v3_fee_overflow", "storage fee overflow")
+                    BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                 })?;
 
                 let sender = state.get_or_create(&tx.from);
@@ -6507,7 +6507,7 @@ mod tests {
         let who = Address::from([26u8; 32]);
         for door in [
             TransactionType::AiOfferData {
-                cid: crate::storage::bud3::ContentId::public(b"ai-data"),
+                cid: crate::bud::ContentId::public(b"ai-data"),
                 price: 1,
             },
             TransactionType::AiPurchaseData { offer_id: 1 },
@@ -6549,7 +6549,7 @@ mod tests {
             vec![],
             chain_id,
             TransactionType::AiOfferData {
-                cid: crate::storage::bud3::ContentId::public(tag),
+                cid: crate::bud::ContentId::public(tag),
                 price: 1,
             },
         )
@@ -6666,7 +6666,7 @@ mod tests {
             offers::DataOffer {
                 id: 5,
                 seller: elder,
-                cid: crate::storage::bud3::ContentId::public(b"pre-field"),
+                cid: crate::bud::ContentId::public(b"pre-field"),
                 price: 1,
                 active: true,
                 created_at_block: 0,
@@ -6748,7 +6748,7 @@ mod tests {
                 offers::DataOffer {
                     id,
                     seller: elder,
-                    cid: crate::storage::bud3::ContentId::public(&id.to_le_bytes()),
+                    cid: crate::bud::ContentId::public(&id.to_le_bytes()),
                     price: 1,
                     active: true,
                     created_at_block: 1,
@@ -7169,14 +7169,14 @@ mod tests {
     }
 
     #[test]
-    fn nft_transfer_and_burn_sync_bud3_registry_ownership() {
+    fn nft_transfer_and_burn_sync_bud_registry_ownership() {
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::placement::{Class, Share};
+        use crate::bud::tx::BudTx;
+        use crate::bud::ContentId;
         use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
-        use crate::socialfi::nft_folders::derive_bud3_nft_id;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::tx::StorageTxV3;
-        use crate::storage::bud3::ContentId;
+        use crate::socialfi::nft_folders::derive_bud_nft_id;
 
         let mut state = AccountState::new();
         let alice = Address::from([0xA1; 32]);
@@ -7193,8 +7193,8 @@ mod tests {
             fps: 10,
             k_max: 16,
         };
-        let payload = b"nft ownership synced with bud3 registry".repeat(5);
-        let up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let payload = b"nft ownership synced with bud registry".repeat(5);
+        let up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 8).unwrap();
         let key = up.record.commitment;
         let legacy_cid = ContentId::from_public_digest(up.record.content_id.digest, 0);
         let shares = vec![
@@ -7226,15 +7226,15 @@ mod tests {
             0,
             Vec::new(),
             DEFAULT_CHAIN_ID,
-            TransactionType::StorageV3(Box::new(StorageTxV3::RegisterObject {
+            TransactionType::Bud(Box::new(BudTx::RegisterObject {
                 record: up.record,
                 shares,
                 lifetime_epochs: 10,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();
-        state.bud3_registry.ack(&key, &[10u8; 32]).unwrap();
-        state.bud3_registry.ack(&key, &[11u8; 32]).unwrap();
+        state.bud.ack(&key, &[10u8; 32]).unwrap();
+        state.bud.ack(&key, &[11u8; 32]).unwrap();
 
         let mint_tx = Transaction::new_with_chain_id(
             alice,
@@ -7248,7 +7248,7 @@ mod tests {
         );
         Executor::apply_transaction_checked(&mut state, &mint_tx).unwrap();
         let id = *state.nft_registry.nfts.keys().next().unwrap();
-        let bud3_nft_id = derive_bud3_nft_id(id);
+        let bud_nft_id = derive_bud_nft_id(id);
 
         let bind_tx = Transaction::new_with_chain_id(
             alice,
@@ -7258,16 +7258,13 @@ mod tests {
             2,
             Vec::new(),
             DEFAULT_CHAIN_ID,
-            TransactionType::StorageV3(Box::new(StorageTxV3::BindNft {
-                nft: bud3_nft_id,
+            TransactionType::Bud(Box::new(BudTx::BindNft {
+                nft: bud_nft_id,
                 object: key,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &bind_tx).unwrap();
-        assert_eq!(
-            state.bud3_registry.nft_binding(&bud3_nft_id),
-            Some((key, alice.0))
-        );
+        assert_eq!(state.bud.nft_binding(&bud_nft_id), Some((key, alice.0)));
 
         let transfer_tx = Transaction::new_with_chain_id(
             alice,
@@ -7281,11 +7278,8 @@ mod tests {
         );
         Executor::apply_transaction_checked(&mut state, &transfer_tx).unwrap();
         assert_eq!(state.nft_registry.get_nft(id).unwrap().owner, bob);
-        assert_eq!(
-            state.bud3_registry.nft_binding(&bud3_nft_id),
-            Some((key, bob.0))
-        );
-        assert_eq!(state.bud3_registry.object(&key).unwrap().owner, bob.0);
+        assert_eq!(state.bud.nft_binding(&bud_nft_id), Some((key, bob.0)));
+        assert_eq!(state.bud.object(&key).unwrap().owner, bob.0);
 
         let alice_stale_burn = Transaction::new_with_chain_id(
             alice,
@@ -7311,9 +7305,9 @@ mod tests {
         );
         Executor::apply_transaction_checked(&mut state, &bob_burn).unwrap();
         assert!(state.nft_registry.get_nft(id).is_none());
-        assert!(state.bud3_registry.nft_binding(&bud3_nft_id).is_none());
-        assert!(state.bud3_registry.object(&key).is_none());
-        assert!(state.bud3_registry.is_tombstoned(&key));
+        assert!(state.bud.nft_binding(&bud_nft_id).is_none());
+        assert!(state.bud.object(&key).is_none());
+        assert!(state.bud.is_tombstoned(&key));
     }
 
     #[test]

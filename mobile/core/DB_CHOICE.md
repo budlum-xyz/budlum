@@ -1,6 +1,6 @@
 # Embedded store choice
 
-The mobile core keeps custody shares under `noBackupFilesDir/bud3/`. The
+The mobile core keeps custody shares under `noBackupFilesDir/bud/`. The
 directory is an embedded store. This file records the choice criteria.
 It does not record a winner: no measurement has been run yet, and an
 unmeasured number is not written (directive section 0.5).

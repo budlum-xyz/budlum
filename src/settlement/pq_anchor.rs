@@ -1418,7 +1418,7 @@ mod tests {
         }
 
         #[test]
-        fn three_of_six_committee_rotates_the_anchor_key_directly() {
+        fn committee_of_three_of_six_rotates_the_anchor_key_directly() {
             let mut cold = cold();
             let certification = certs(&cold, 1200, "anchor key believed compromised");
             let next = rotate_anchor_key_with_committee(

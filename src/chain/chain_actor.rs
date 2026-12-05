@@ -16,18 +16,15 @@ pub enum AiPaymentDirection {
 }
 
 /// What a name serves: the reference its record holds, and the bytes the
-/// B.U.D. 3.0 view rebuilt from it, or the reason it could not.
-pub type BnsContentView = (
-    crate::storage::bud3::content_ref::ContentRef,
-    Result<Vec<u8>, String>,
-);
+/// B.U.D. view rebuilt from it, or the reason it could not.
+pub type BnsContentView = (crate::bud::content_ref::ContentRef, Result<Vec<u8>, String>);
 
-/// Verified B.U.D. 3.0 symbol range plus segment root metadata returned to RPC callers.
+/// Verified B.U.D. symbol range plus segment root metadata returned to RPC callers.
 #[derive(Debug, Clone)]
-pub struct Bud3SymbolPage {
+pub struct BudSymbolPage {
     pub symbol_size: u16,
-    pub roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    pub items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+    pub roots: Vec<crate::bud::registry::SymbolRoot>,
+    pub items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
 }
 
 /// A name proof and the block it was read at.
@@ -178,37 +175,37 @@ pub enum ChainCommand {
         crate::validators::DirectoryQuery,
         oneshot::Sender<Result<serde_json::Value, String>>,
     ),
-    GetBud3(
-        crate::storage::bud3::registry::Bud3Query,
+    GetBud(
+        crate::bud::registry::BudQuery,
         oneshot::Sender<serde_json::Value>,
     ),
     /// The registered record of one B.U.D. object, by commitment.
-    GetBud3ObjectRecord(
-        crate::storage::bud3::registry::ObjectKey,
-        oneshot::Sender<Option<crate::storage::bud3::pipeline::ObjectRecord>>,
+    GetBudObjectRecord(
+        crate::bud::registry::ObjectKey,
+        oneshot::Sender<Option<crate::bud::pipeline::ObjectRecord>>,
     ),
-    GetBud3Nfts(
-        Vec<crate::storage::bud3::registry::NftId>,
+    GetBudNfts(
+        Vec<crate::bud::registry::NftId>,
         oneshot::Sender<Vec<serde_json::Value>>,
     ),
-    Bud3StoreVerifiedSymbols {
+    BudStoreVerifiedSymbols {
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
-        items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+        items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
         reply: oneshot::Sender<Result<usize, String>>,
     },
-    Bud3GetSymbols {
+    BudGetSymbols {
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-        reply: oneshot::Sender<Result<Bud3SymbolPage, String>>,
+        reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
-    Bud3GetContent {
-        receipt: crate::storage::bud3::view::PaidViewReceipt,
-        reply: oneshot::Sender<Result<Vec<u8>, crate::storage::bud3::view::ViewBud3Error>>,
+    BudGetContent {
+        receipt: crate::bud::view::PaidViewReceipt,
+        reply: oneshot::Sender<Result<Vec<u8>, crate::bud::view::ViewBudError>>,
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
@@ -445,7 +442,7 @@ pub enum ChainCommand {
     BnsResolveSubdomainContent {
         parent: String,
         label: String,
-        response: oneshot::Sender<Option<crate::storage::bud3::content_ref::ContentRef>>,
+        response: oneshot::Sender<Option<crate::bud::content_ref::ContentRef>>,
     },
     BnsReverseResolve {
         address: Address,
@@ -538,7 +535,7 @@ pub enum ChainCommand {
     /// someone is selling is publishing the content itself to anyone who
     /// skips the payment path.
     PollenAssetForContent {
-        manifest_id: crate::storage::bud3::ContentId,
+        manifest_id: crate::bud::ContentId,
         response: oneshot::Sender<Option<crate::pollen::AssetId>>,
     },
     PollenGetAccessGrants {
@@ -1182,59 +1179,57 @@ impl ChainHandle {
             .map_err(|_| "validator directory reply was lost".to_string())?
     }
 
-    /// A read of the B.U.D. 3.0 registry: one object or one validator's shares.
-    pub async fn bud3(
+    /// A read of the B.U.D. registry: one object or one validator's shares.
+    pub async fn bud(
         &self,
-        query: crate::storage::bud3::registry::Bud3Query,
+        query: crate::bud::registry::BudQuery,
     ) -> Result<serde_json::Value, &'static str> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::GetBud3(query, tx))
+            .send(ChainCommand::GetBud(query, tx))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// The registered record of one B.U.D. object, by commitment. `None`
     /// when no object is registered under the key.
-    pub async fn bud3_object_record(
+    pub async fn bud_object_record(
         &self,
-        key: crate::storage::bud3::registry::ObjectKey,
-    ) -> Option<crate::storage::bud3::pipeline::ObjectRecord> {
+        key: crate::bud::registry::ObjectKey,
+    ) -> Option<crate::bud::pipeline::ObjectRecord> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::GetBud3ObjectRecord(key, tx))
+            .send(ChainCommand::GetBudObjectRecord(key, tx))
             .await
             .ok()?;
         rx.await.ok().flatten()
     }
 
-    /// Resolve a batch of B.U.D. 3.0 NFT bindings (`NftId`) in a single actor turn.
-    pub async fn bud3_nfts(
+    /// Resolve a batch of B.U.D. NFT bindings (`NftId`) in a single actor turn.
+    pub async fn bud_nfts(
         &self,
-        nfts: Vec<crate::storage::bud3::registry::NftId>,
+        nfts: Vec<crate::bud::registry::NftId>,
     ) -> Result<Vec<serde_json::Value>, &'static str> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::GetBud3Nfts(nfts, tx))
+            .send(ChainCommand::GetBudNfts(nfts, tx))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Verify and store node-local B.U.D. 3.0 custody symbols against live consensus roots.
-    pub async fn bud3_store_verified_symbols(
+    /// Verify and store node-local B.U.D. custody symbols against live consensus roots.
+    pub async fn bud_store_verified_symbols(
         &self,
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
-        items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+        items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
     ) -> Result<Result<usize, String>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3StoreVerifiedSymbols {
+            .send(ChainCommand::BudStoreVerifiedSymbols {
                 holder,
                 object,
                 segment,
@@ -1242,23 +1237,22 @@ impl ChainHandle {
                 reply,
             })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Read verified B.U.D. 3.0 symbol items and segment roots for `(holder, object, segment)`.
-    pub async fn bud3_get_symbols(
+    /// Read verified B.U.D. symbol items and segment roots for `(holder, object, segment)`.
+    pub async fn bud_get_symbols(
         &self,
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-    ) -> Result<Result<Bud3SymbolPage, String>, &'static str> {
+    ) -> Result<Result<BudSymbolPage, String>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3GetSymbols {
+            .send(ChainCommand::BudGetSymbols {
                 holder,
                 object,
                 segment,
@@ -1267,23 +1261,21 @@ impl ChainHandle {
                 reply,
             })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// G8 paid public fallback decode via the chain actor's verified symbol store.
-    pub async fn bud3_get_content(
+    pub async fn bud_get_content(
         &self,
-        receipt: crate::storage::bud3::view::PaidViewReceipt,
-    ) -> Result<Result<Vec<u8>, crate::storage::bud3::view::ViewBud3Error>, &'static str> {
+        receipt: crate::bud::view::PaidViewReceipt,
+    ) -> Result<Result<Vec<u8>, crate::bud::view::ViewBudError>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3GetContent { receipt, reply })
+            .send(ChainCommand::BudGetContent { receipt, reply })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// Resolve a registered validator's 32-byte Ed25519 transport peer key.
@@ -1299,9 +1291,8 @@ impl ChainHandle {
         self.tx
             .send(ChainCommand::ValidatorPeerId(owner, reply))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// The quantum alarm and the observed crypto facts of the native domains.
@@ -2165,7 +2156,7 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The content of a live `.bud` name, read through the B.U.D. 3.0 view.
+    /// The content of a live `.bud` name, read through the B.U.D. view.
     pub async fn bns_resolve_content(&self, name: String) -> Option<BnsContentView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -2193,7 +2184,7 @@ impl ChainHandle {
         &self,
         parent: String,
         label: String,
-    ) -> Option<crate::storage::bud3::content_ref::ContentRef> {
+    ) -> Option<crate::bud::content_ref::ContentRef> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2462,7 +2453,7 @@ impl ChainHandle {
     /// content is not listed and reading it needs no grant.
     pub async fn pollen_asset_for_content(
         &self,
-        manifest_id: crate::storage::bud3::ContentId,
+        manifest_id: crate::bud::ContentId,
     ) -> Option<crate::pollen::AssetId> {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -2935,39 +2926,40 @@ impl ChainActor {
                 ChainCommand::GetQuantumView(tx) => {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
-                ChainCommand::GetBud3ObjectRecord(key, tx) => {
+                ChainCommand::GetBudObjectRecord(key, tx) => {
                     let record = self
                         .blockchain
                         .state
-                        .bud3_registry
+                        .bud
                         .object(&key)
                         .map(|entry| entry.record.clone());
                     let _ = tx.send(record);
                 }
-                ChainCommand::GetBud3(query, tx) => {
+                ChainCommand::GetBud(query, tx) => {
                     let query = match query {
-                        crate::storage::bud3::registry::Bud3Query::Grant(tag) => {
-                            crate::storage::bud3::registry::Bud3Query::GrantAt(
+                        crate::bud::registry::BudQuery::Grant(tag) => {
+                            crate::bud::registry::BudQuery::GrantAt(
                                 tag,
                                 self.blockchain.state.epoch_index,
                             )
                         }
                         other => other,
                     };
-                    let _ = tx.send(self.blockchain.state.bud3_registry.query_json(&query));
+                    let _ = tx.send(self.blockchain.state.bud.query_json(&query));
                 }
-                ChainCommand::GetBud3Nfts(nfts, tx) => {
-                    let values =
-                        nfts.into_iter()
-                            .map(|nft| {
-                                self.blockchain.state.bud3_registry.query_json(
-                                    &crate::storage::bud3::registry::Bud3Query::Nft(nft),
-                                )
-                            })
-                            .collect();
+                ChainCommand::GetBudNfts(nfts, tx) => {
+                    let values = nfts
+                        .into_iter()
+                        .map(|nft| {
+                            self.blockchain
+                                .state
+                                .bud
+                                .query_json(&crate::bud::registry::BudQuery::Nft(nft))
+                        })
+                        .collect();
                     let _ = tx.send(values);
                 }
-                ChainCommand::Bud3StoreVerifiedSymbols {
+                ChainCommand::BudStoreVerifiedSymbols {
                     holder,
                     object,
                     segment,
@@ -2976,10 +2968,10 @@ impl ChainActor {
                 } => {
                     let res = self
                         .blockchain
-                        .store_verified_bud3_symbols(&holder, &object, segment, &items);
+                        .store_verified_bud_symbols(&holder, &object, segment, &items);
                     let _ = reply.send(res);
                 }
-                ChainCommand::Bud3GetSymbols {
+                ChainCommand::BudGetSymbols {
                     holder,
                     object,
                     segment,
@@ -2989,18 +2981,16 @@ impl ChainActor {
                 } => {
                     let res = self
                         .blockchain
-                        .fetch_verified_bud3_symbol_page(
-                            &holder, &object, segment, first_esi, count,
-                        )
-                        .map(|(symbol_size, roots, items)| Bud3SymbolPage {
+                        .fetch_verified_bud_symbol_page(&holder, &object, segment, first_esi, count)
+                        .map(|(symbol_size, roots, items)| BudSymbolPage {
                             symbol_size,
                             roots,
                             items,
                         });
                     let _ = reply.send(res);
                 }
-                ChainCommand::Bud3GetContent { receipt, reply } => {
-                    let res = self.blockchain.decode_bud3_paid_content(&receipt);
+                ChainCommand::BudGetContent { receipt, reply } => {
+                    let res = self.blockchain.decode_bud_paid_content(&receipt);
                     let _ = reply.send(res);
                 }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
@@ -3534,22 +3524,23 @@ impl ChainActor {
                 ChainCommand::BnsResolveContent { name, response } => {
                     let state = &self.blockchain.state;
                     let epoch = state.epoch_index;
-                    let source = self.blockchain.bud3_symbol_source();
+                    let source = self.blockchain.bud_symbol_source();
                     let view =
-                        crate::bns::Bud3BnsResolver::binding(&state.bns_registry, &name, epoch)
-                            .map(|binding| {
+                        crate::bns::BudBnsResolver::binding(&state.bns_registry, &name, epoch).map(
+                            |binding| {
                                 let content = binding.content_ref;
-                                let bytes = crate::bns::Bud3BnsResolver::resolve_via_bud3_view(
+                                let bytes = crate::bns::BudBnsResolver::resolve_via_bud_view(
                                     &state.bns_registry,
-                                    &state.bud3_registry,
+                                    &state.bud,
                                     &source,
                                     &name,
                                     epoch,
-                                    &crate::bns::bud3::BnsViewAccess::default(),
+                                    &crate::bns::bud::BnsViewAccess::default(),
                                 )
                                 .map_err(|e| e.to_string());
                                 (content, bytes)
-                            });
+                            },
+                        );
                     let _ = response.send(view);
                 }
                 ChainCommand::BnsResolveSubdomain {

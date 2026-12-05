@@ -352,7 +352,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    if !is_test_support("src/tests/foo.rs") || is_test_support("src/storage/bud3/registry.rs") {
+    if !is_test_support("src/tests/foo.rs") || is_test_support("src/bud/registry.rs") {
         return Err(String::from("test-support detection is wrong"));
     }
 

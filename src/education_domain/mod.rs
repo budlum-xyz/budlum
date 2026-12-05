@@ -1,7 +1,7 @@
-//! B.U.D. 3.0 Education Domain (Section 5.6).
+//! B.U.D. Education Domain (Section 5.6).
 //!
-//! Educational and research artifacts carry a B.U.D. 3.0 [`ContentId`] and
-//! register on-chain exclusively through [`StorageTxV3::RegisterObject`].
+//! Educational and research artifacts carry a B.U.D. [`ContentId`] and
+//! register on-chain exclusively through [`BudTx::RegisterObject`].
 //!
 //! exposed for: Education Domain registration handlers and SDK callers.
 
@@ -9,18 +9,18 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bud::content_id::ContentId;
+use crate::bud::content_ref::{ContentRef, ContentRefError};
+use crate::bud::pipeline::ObjectRecord;
+use crate::bud::placement::Share;
+use crate::bud::registry::{BudRegistry, ObjectKey, RegistryError};
+use crate::bud::tx::{apply as apply_bud_tx, Applied, BudTx};
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::registry::role::RoleId;
-use crate::storage::bud3::content_id::ContentId;
-use crate::storage::bud3::content_ref::{ContentRef, ContentRefError};
-use crate::storage::bud3::pipeline::ObjectRecord;
-use crate::storage::bud3::placement::Share;
-use crate::storage::bud3::registry::{Bud3Registry, ObjectKey, RegistryError};
-use crate::storage::bud3::tx::{apply as apply_bud3_tx, Applied, StorageTxV3};
 
 /// Domain tag committing an Education Domain artifact record.
-pub const DOMAIN_EDUCATION_ARTIFACT: &[u8] = b"BDLM_BUD3_EDUCATION_ARTIFACT_V1";
+pub const DOMAIN_EDUCATION_ARTIFACT: &[u8] = b"BDLM_BUD_EDUCATION_ARTIFACT_V1";
 /// Industry sponsor permissionless role id.
 pub const ROLE_INDUSTRY_SPONSOR: RoleId = RoleId(10);
 /// Research contributor permissionless role id.
@@ -45,7 +45,7 @@ pub enum EducationVisibility {
     PeerOnly,
 }
 
-/// Errors returned by B.U.D. 3.0 Education Domain registration.
+/// Errors returned by B.U.D. Education Domain registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EducationDomainError {
     InvalidArtifact(&'static str),
@@ -54,7 +54,7 @@ pub enum EducationDomainError {
     Storage(RegistryError),
 }
 
-/// Canonical B.U.D. 3.0 Education Domain artifact record.
+/// Canonical B.U.D. Education Domain artifact record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EducationArtifact {
     pub contributor: Address,
@@ -138,7 +138,7 @@ pub struct ArtifactRegistrationSpec {
     pub created_at: u64,
 }
 
-/// Education Domain registry storing artifacts backed by `StorageTxV3::RegisterObject`.
+/// Education Domain registry storing artifacts backed by `BudTx::RegisterObject`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EducationDomainRegistry {
     #[serde(with = "crate::core::map_keys")]
@@ -154,7 +154,7 @@ impl EducationDomainRegistry {
         Self::default()
     }
 
-    /// Build the canonical [`StorageTxV3::RegisterObject`] payload for an artifact.
+    /// Build the canonical [`BudTx::RegisterObject`] payload for an artifact.
     ///
     /// exposed for: Education Domain transaction construction.
     #[must_use]
@@ -162,15 +162,15 @@ impl EducationDomainRegistry {
         record: ObjectRecord,
         shares: Vec<(u64, Share)>,
         lifetime_epochs: u64,
-    ) -> StorageTxV3 {
-        StorageTxV3::RegisterObject {
+    ) -> BudTx {
+        BudTx::RegisterObject {
             record,
             shares,
             lifetime_epochs,
         }
     }
 
-    /// Register an artifact's B.U.D. 3.0 object via [`StorageTxV3::RegisterObject`].
+    /// Register an artifact's B.U.D. object via [`BudTx::RegisterObject`].
     ///
     /// exposed for: Education Domain registration handlers.
     ///
@@ -179,7 +179,7 @@ impl EducationDomainRegistry {
     /// Returns an error if the operation fails.
     pub fn register_artifact(
         &mut self,
-        bud3: &mut Bud3Registry,
+        bud: &mut BudRegistry,
         spec: ArtifactRegistrationSpec,
         record: ObjectRecord,
         shares: Vec<(u64, Share)>,
@@ -205,7 +205,7 @@ impl EducationDomainRegistry {
         artifact.validate()?;
 
         let tx = Self::build_register_tx(record, shares, lifetime_epochs);
-        let applied = apply_bud3_tx(bud3, spec.contributor.0, tx, current_epoch)
+        let applied = apply_bud_tx(bud, spec.contributor.0, tx, current_epoch)
             .map_err(EducationDomainError::Storage)?;
 
         let id = artifact.artifact_id();
@@ -225,10 +225,10 @@ impl EducationDomainRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::bud3::limits::{Bud3Limits, Profile};
-    use crate::storage::bud3::pipeline::prepare_public_upload;
-    use crate::storage::bud3::placement::Class;
-    use crate::storage::bud3::registry::Registered;
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::prepare_public_upload;
+    use crate::bud::placement::Class;
+    use crate::bud::registry::Registered;
 
     const P: Profile = Profile {
         id: 0,
@@ -241,17 +241,17 @@ mod tests {
     #[test]
     fn education_domain_registers_object() {
         let scholar = Address([0x33; 32]);
-        let mut bud3 = Bud3Registry::default();
+        let mut bud = BudRegistry::default();
         let mut domain = EducationDomainRegistry::new();
 
         let paper = b"open-access post-quantum cryptography lecture notes".repeat(6);
-        let up = prepare_public_upload(&paper, &P, &Bud3Limits::default(), 8).expect("upload");
+        let up = prepare_public_upload(&paper, &P, &BudLimits::default(), 8).expect("upload");
         let cid = up.record.content_id;
         let obj_key = up.record.commitment;
 
         let (artifact_id, applied) = domain
             .register_artifact(
-                &mut bud3,
+                &mut bud,
                 ArtifactRegistrationSpec {
                     contributor: scholar,
                     content_id: cid,
@@ -287,7 +287,7 @@ mod tests {
             .expect("register_artifact");
 
         assert_eq!(applied, Applied::Registered(Registered::New(obj_key)));
-        assert!(bud3.object(&obj_key).is_some());
+        assert!(bud.object(&obj_key).is_some());
         let stored = domain.artifact(&artifact_id).expect("artifact");
         assert_eq!(stored.content_ref.content_id, cid);
         assert_eq!(stored.object_commitment, obj_key);

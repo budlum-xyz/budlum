@@ -5,7 +5,7 @@
 //! principle: the AI inference layer only reads data from B.U.D. that is
 //! labelled as an AI dataset.
 
-use crate::storage::bud3::ContentId;
+use crate::bud::ContentId;
 
 use super::{AiDatasetKind, AiDatasetMetadata};
 

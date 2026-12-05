@@ -1,4 +1,4 @@
-//! B.U.D. 3.0 A0: the codec registry.
+//! B.U.D. A0: the codec registry.
 //!
 //! A0 finds the shortest complete representation of the content: the
 //! payload of the object. Each codec is a registered, frozen representation.
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn bud3_codec_vectors() {
+    fn bud_codec_vectors() {
         // Frozen decoder vectors: payloads that never change decode to the
         // content they carry. The raw codec is the content itself.
         assert_eq!(decode(RAW, b"hello", 5).unwrap(), b"hello".to_vec());
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn bud3_fast_probe_skips_slow_candidates() {
+    fn bud_fast_probe_skips_slow_candidates() {
         // Two copies of the same low-entropy block, one megabyte apart. The
         // byte entropy is under the ceiling, so the general compressors run.
         // The quick probe is plain zstd and only sees its own window, so it

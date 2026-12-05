@@ -118,22 +118,20 @@ fn select_sync_peer_resting_last(
         .or(preferred)
         .or_else(|| eligible_best.first().copied())
 }
-/// Maximum concurrent outbound B.U.D. 3.0 P2P symbol/custody requests tracked in memory.
-const MAX_INFLIGHT_BUD3_REQUESTS: usize = 256;
+/// Maximum concurrent outbound B.U.D. P2P symbol/custody requests tracked in memory.
+const MAX_INFLIGHT_BUD_REQUESTS: usize = 256;
 
-struct PendingBud3SymbolRequest {
+struct PendingBudSymbolRequest {
     peer_id: PeerId,
-    request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+    request: crate::network::bud_protocol::BudSymbolsRequest,
     symbol_size: u16,
-    roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    sender: oneshot::Sender<
-        Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String>,
-    >,
+    roots: Vec<crate::bud::registry::SymbolRoot>,
+    sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
-struct PendingBud3CustodyRequest {
+struct PendingBudCustodyRequest {
     peer_id: PeerId,
-    request: crate::network::bud3_protocol::Bud3CustodyRequest,
+    request: crate::network::bud_protocol::BudCustodyRequest,
     sender: oneshot::Sender<Result<usize, String>>,
 }
 /// QC blobs assembled at once, across all peers.
@@ -721,10 +719,10 @@ pub struct BudlumBehaviour {
     /// `/budlum/witness/1.0.0`: witnesses of a block for a node that
     /// pruned them, checked against the block's `witness_root`.
     witness: request_response::Behaviour<crate::network::witness_protocol::WitnessCodec>,
-    /// `/budlum/bud3/symbols/1`: B.U.D. 3.0 bounded symbol range serving & Merkle verification.
-    bud3_symbols: request_response::Behaviour<crate::network::bud3_protocol::Bud3SymbolsCodec>,
-    /// `/budlum/bud3/custody/1`: B.U.D. 3.0 verified custody share delivery.
-    bud3_custody: request_response::Behaviour<crate::network::bud3_protocol::Bud3CustodyCodec>,
+    /// `/budlum/bud/symbols/1`: B.U.D. bounded symbol range serving & Merkle verification.
+    bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
+    /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
+    bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -784,20 +782,19 @@ pub enum NodeCommand {
     AdminSentryStatus {
         response: oneshot::Sender<Result<crate::network::sentry::SentryStatus, String>>,
     },
-    /// Fetch and Merkle-verify B.U.D. 3.0 symbols from a specific custody peer over `/budlum/bud3/symbols/1`.
-    Bud3FetchSymbols {
+    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/1`.
+    BudFetchSymbols {
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+        request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-        response: oneshot::Sender<
-            Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String>,
-        >,
+        roots: Vec<crate::bud::registry::SymbolRoot>,
+        response:
+            oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
     },
-    /// Push Merkle-verified B.U.D. 3.0 custody symbols to a validator peer over `/budlum/bud3/custody/1`.
-    Bud3PushCustody {
+    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/1`.
+    BudPushCustody {
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3CustodyRequest,
+        request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
 }
@@ -961,23 +958,23 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive sentry status response: {e}"))?
     }
 
-    /// Fetch and Merkle-verify B.U.D. 3.0 symbols from `peer_id` over `/budlum/bud3/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/1`.
     ///
     /// # Errors
     ///
     /// Returns an error if the request times out, the peer is banned or unavailable,
     /// or any returned symbol fails Merkle custody verification against `roots`.
-    pub async fn bud3_fetch_symbols(
+    pub async fn bud_fetch_symbols(
         &self,
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+        request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    ) -> Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String> {
-        const BUD3_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+        roots: Vec<crate::bud::registry::SymbolRoot>,
+    ) -> Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String> {
+        const BUD_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(NodeCommand::Bud3FetchSymbols {
+            .send(NodeCommand::BudFetchSymbols {
                 peer_id,
                 request,
                 symbol_size,
@@ -985,38 +982,38 @@ impl NodeClient {
                 response: tx,
             })
             .await
-            .map_err(|e| format!("failed to queue B.U.D. 3.0 symbol fetch: {e}"))?;
-        tokio::time::timeout(BUD3_FETCH_TIMEOUT, rx)
+            .map_err(|e| format!("failed to queue B.U.D. symbol fetch: {e}"))?;
+        tokio::time::timeout(BUD_FETCH_TIMEOUT, rx)
             .await
-            .map_err(|_| "B.U.D. 3.0 symbol fetch timed out".to_string())?
-            .map_err(|e| format!("failed to receive B.U.D. 3.0 symbol response: {e}"))?
+            .map_err(|_| "B.U.D. symbol fetch timed out".to_string())?
+            .map_err(|e| format!("failed to receive B.U.D. symbol response: {e}"))?
     }
 
-    /// Push verified B.U.D. 3.0 custody symbols to `peer_id` over `/budlum/bud3/custody/1`.
+    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/1`.
     ///
     /// # Errors
     ///
     /// Returns an error if the request times out, the peer rejects the custody
     /// items, or the receipt digest fails verification.
-    pub async fn bud3_push_custody(
+    pub async fn bud_push_custody(
         &self,
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3CustodyRequest,
+        request: crate::network::bud_protocol::BudCustodyRequest,
     ) -> Result<usize, String> {
-        const BUD3_PUSH_TIMEOUT: Duration = Duration::from_secs(15);
+        const BUD_PUSH_TIMEOUT: Duration = Duration::from_secs(15);
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(NodeCommand::Bud3PushCustody {
+            .send(NodeCommand::BudPushCustody {
                 peer_id,
                 request,
                 response: tx,
             })
             .await
-            .map_err(|e| format!("failed to queue B.U.D. 3.0 custody push: {e}"))?;
-        tokio::time::timeout(BUD3_PUSH_TIMEOUT, rx)
+            .map_err(|e| format!("failed to queue B.U.D. custody push: {e}"))?;
+        tokio::time::timeout(BUD_PUSH_TIMEOUT, rx)
             .await
-            .map_err(|_| "B.U.D. 3.0 custody push timed out".to_string())?
-            .map_err(|e| format!("failed to receive B.U.D. 3.0 custody receipt: {e}"))?
+            .map_err(|_| "B.U.D. custody push timed out".to_string())?
+            .map_err(|e| format!("failed to receive B.U.D. custody receipt: {e}"))?
     }
 }
 #[tokio::test]
@@ -1442,12 +1439,12 @@ pub struct Node {
             PeerId,
         ),
     >,
-    /// B.U.D. 3.0 symbol fetch requests in flight on `/budlum/bud3/symbols/1`.
-    bud3_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBud3SymbolRequest>,
-    /// B.U.D. 3.0 custody push requests in flight on `/budlum/bud3/custody/1`.
-    bud3_custody_requests: HashMap<request_response::OutboundRequestId, PendingBud3CustodyRequest>,
-    /// Per-peer rate and custody stream limits for B.U.D. 3.0 protocols.
-    bud3_peer_limiter: crate::storage::bud3::symbol_protocol::SymbolPeerLimiter,
+    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/1`.
+    bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
+    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
+    bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
+    /// Per-peer rate and custody stream limits for B.U.D. protocols.
+    bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter,
     /// Single-flight guard ensuring peer-supplied fork batches can keep at
     /// most one `reorg_to_peer_suffix` task running at a time (CWE-407).
     reorg_in_flight: Arc<std::sync::atomic::AtomicBool>,
@@ -3145,16 +3142,16 @@ impl Node {
             )],
             req_cfg.clone(),
         );
-        let bud3_symbols = request_response::Behaviour::new(
+        let bud_symbols = request_response::Behaviour::new(
             [(
-                StreamProtocol::new(crate::storage::bud3::symbol_protocol::SYMBOLS_PROTOCOL_ID),
+                StreamProtocol::new(crate::bud::symbol_protocol::SYMBOLS_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
             req_cfg.clone(),
         );
-        let bud3_custody = request_response::Behaviour::new(
+        let bud_custody = request_response::Behaviour::new(
             [(
-                StreamProtocol::new(crate::storage::bud3::symbol_protocol::CUSTODY_PROTOCOL_ID),
+                StreamProtocol::new(crate::bud::symbol_protocol::CUSTODY_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
             req_cfg,
@@ -3173,8 +3170,8 @@ impl Node {
             kad: kademlia,
             sync,
             witness,
-            bud3_symbols,
-            bud3_custody,
+            bud_symbols,
+            bud_custody,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3402,9 +3399,9 @@ impl Node {
             recovery_mempool: crate::chain::state_recovery::RecoveryMempool::new(),
             recovery_stash_from: None,
             witness_requests: HashMap::new(),
-            bud3_symbol_requests: HashMap::new(),
-            bud3_custody_requests: HashMap::new(),
-            bud3_peer_limiter: crate::storage::bud3::symbol_protocol::SymbolPeerLimiter::default(),
+            bud_symbol_requests: HashMap::new(),
+            bud_custody_requests: HashMap::new(),
+            bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reorg_last_completed_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             reorg_strikes: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -4959,34 +4956,34 @@ impl Node {
                                 let status = self.sentry_policy.status(&connected);
                                 let _ = response.send(Ok(status));
                             }
-                            NodeCommand::Bud3FetchSymbols {
+                            NodeCommand::BudFetchSymbols {
                                 peer_id,
                                 request,
                                 symbol_size,
                                 roots,
                                 response,
                             } => {
-                                self.bud3_symbol_requests
+                                self.bud_symbol_requests
                                     .retain(|_, pending| !pending.sender.is_closed());
                                 if self.peer_manager_lock().is_banned(&peer_id) {
                                     let _ = response.send(Err(format!(
-                                        "refused B.U.D. 3.0 symbol fetch to banned peer {peer_id}"
+                                        "refused B.U.D. symbol fetch to banned peer {peer_id}"
                                     )));
-                                } else if self.bud3_symbol_requests.len()
-                                    >= MAX_INFLIGHT_BUD3_REQUESTS
+                                } else if self.bud_symbol_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
                                 {
                                     let _ = response.send(Err(String::from(
-                                        "B.U.D. 3.0 outbound symbol request limit reached",
+                                        "B.U.D. outbound symbol request limit reached",
                                     )));
                                 } else {
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_symbols
+                                        .bud_symbols
                                         .send_request(&peer_id, request.clone());
-                                    self.bud3_symbol_requests.insert(
+                                    self.bud_symbol_requests.insert(
                                         req_id,
-                                        PendingBud3SymbolRequest {
+                                        PendingBudSymbolRequest {
                                             peer_id,
                                             request,
                                             symbol_size,
@@ -4996,32 +4993,32 @@ impl Node {
                                     );
                                 }
                             }
-                            NodeCommand::Bud3PushCustody {
+                            NodeCommand::BudPushCustody {
                                 peer_id,
                                 request,
                                 response,
                             } => {
-                                self.bud3_custody_requests
+                                self.bud_custody_requests
                                     .retain(|_, pending| !pending.sender.is_closed());
                                 if self.peer_manager_lock().is_banned(&peer_id) {
                                     let _ = response.send(Err(format!(
-                                        "refused B.U.D. 3.0 custody push to banned peer {peer_id}"
+                                        "refused B.U.D. custody push to banned peer {peer_id}"
                                     )));
-                                } else if self.bud3_custody_requests.len()
-                                    >= MAX_INFLIGHT_BUD3_REQUESTS
+                                } else if self.bud_custody_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
                                 {
                                     let _ = response.send(Err(String::from(
-                                        "B.U.D. 3.0 outbound custody request limit reached",
+                                        "B.U.D. outbound custody request limit reached",
                                     )));
                                 } else {
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_custody
+                                        .bud_custody
                                         .send_request(&peer_id, request.clone());
-                                    self.bud3_custody_requests.insert(
+                                    self.bud_custody_requests.insert(
                                         req_id,
-                                        PendingBud3CustodyRequest {
+                                        PendingBudCustodyRequest {
                                             peer_id,
                                             request,
                                             sender: response,
@@ -7717,11 +7714,11 @@ impl Node {
                                 _ => {}
                             }
                         }
-                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Bud3Symbols(event)) => {
-                            use crate::network::bud3_protocol::{
-                                verify_bud3_symbols_response, Bud3SymbolsResponse,
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudSymbols(event)) => {
+                            use crate::network::bud_protocol::{
+                                verify_bud_symbols_response, BudSymbolsResponse,
                             };
-                            use crate::storage::bud3::symbol_protocol::SymbolRangeResponse;
+                            use crate::bud::symbol_protocol::SymbolRangeResponse;
                             match event {
                                 request_response::Event::Message {
                                     peer,
@@ -7738,7 +7735,7 @@ impl Node {
                                             && pm.check_rate_limit(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. 3.0 symbol request from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked/rate-limited peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
@@ -7746,7 +7743,7 @@ impl Node {
                                         .duration_since(UNIX_EPOCH)
                                         .unwrap_or_default()
                                         .as_secs();
-                                    if let Err(err) = self.bud3_peer_limiter.check_symbol_request(
+                                    if let Err(err) = self.bud_peer_limiter.check_symbol_request(
                                         &peer_key,
                                         &request.range,
                                         now_sec,
@@ -7754,10 +7751,10 @@ impl Node {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_symbols
+                                            .bud_symbols
                                             .send_response(
                                                 channel,
-                                                Bud3SymbolsResponse::Unavailable(format!("{err:?}")),
+                                                BudSymbolsResponse::Unavailable(format!("{err:?}")),
                                             );
                                         continue;
                                     }
@@ -7770,10 +7767,10 @@ impl Node {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_symbols
+                                            .bud_symbols
                                             .send_response(
                                                 channel,
-                                                Bud3SymbolsResponse::Unavailable(String::from(
+                                                BudSymbolsResponse::Unavailable(String::from(
                                                     "mobile validator in critical power mode",
                                                 )),
                                             );
@@ -7781,7 +7778,7 @@ impl Node {
                                     }
                                     let chain = self.chain.clone();
                                     let reply = match chain
-                                        .bud3_get_symbols(
+                                        .bud_get_symbols(
                                             request.holder,
                                             request.range.object,
                                             request.range.segment,
@@ -7791,19 +7788,19 @@ impl Node {
                                         .await
                                     {
                                         Ok(Ok(page)) => {
-                                            Bud3SymbolsResponse::Symbols(SymbolRangeResponse {
+                                            BudSymbolsResponse::Symbols(SymbolRangeResponse {
                                                 items: page.items,
                                             })
                                         }
-                                        Ok(Err(err)) => Bud3SymbolsResponse::Unavailable(err),
+                                        Ok(Err(err)) => BudSymbolsResponse::Unavailable(err),
                                         Err(err) => {
-                                            Bud3SymbolsResponse::Unavailable(err.to_string())
+                                            BudSymbolsResponse::Unavailable(err.to_string())
                                         }
                                     };
                                     let _ = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_symbols
+                                        .bud_symbols
                                         .send_response(channel, reply);
                                 }
                                 request_response::Event::Message {
@@ -7815,26 +7812,26 @@ impl Node {
                                         },
                                     ..
                                 } => {
-                                    let Some(PendingBud3SymbolRequest {
+                                    let Some(PendingBudSymbolRequest {
                                         peer_id: asked,
                                         request: req,
                                         symbol_size,
                                         roots,
                                         sender,
-                                    }) = self.bud3_symbol_requests.remove(&request_id)
+                                    }) = self.bud_symbol_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. 3.0 symbol response from {peer}");
+                                        warn!("Unsolicited B.U.D. symbol response from {peer}");
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         continue;
                                     };
                                     if asked != peer {
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         let _ = sender.send(Err(String::from(
-                                            "B.U.D. 3.0 symbol response peer mismatch",
+                                            "B.U.D. symbol response peer mismatch",
                                         )));
                                         continue;
                                     }
-                                    match verify_bud3_symbols_response(
+                                    match verify_bud_symbols_response(
                                         &req,
                                         &response,
                                         symbol_size,
@@ -7845,7 +7842,7 @@ impl Node {
                                             let _ = sender.send(Ok(items));
                                         }
                                         Err(err) => {
-                                            if matches!(response, Bud3SymbolsResponse::Symbols(_)) {
+                                            if matches!(response, BudSymbolsResponse::Symbols(_)) {
                                                 self.peer_manager_lock()
                                                     .report_bad_behavior(&peer);
                                             }
@@ -7859,21 +7856,21 @@ impl Node {
                                     error,
                                     ..
                                 } => {
-                                    if let Some(PendingBud3SymbolRequest { sender, .. }) =
-                                        self.bud3_symbol_requests.remove(&request_id)
+                                    if let Some(PendingBudSymbolRequest { sender, .. }) =
+                                        self.bud_symbol_requests.remove(&request_id)
                                     {
                                         let _ = sender.send(Err(format!(
-                                            "B.U.D. 3.0 symbol request to {peer} failed: {error:?}"
+                                            "B.U.D. symbol request to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Bud3Custody(event)) => {
-                            use crate::network::bud3_protocol::{
-                                custody_receipt_digest, verify_bud3_custody_response,
-                                Bud3CustodyResponse,
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudCustody(event)) => {
+                            use crate::network::bud_protocol::{
+                                custody_receipt_digest, verify_bud_custody_response,
+                                BudCustodyResponse,
                             };
                             match event {
                                 request_response::Event::Message {
@@ -7891,20 +7888,20 @@ impl Node {
                                             && pm.check_rate_limit(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. 3.0 custody push from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked/rate-limited peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
                                     if let Err(err) =
-                                        self.bud3_peer_limiter.open_custody_stream(&peer_key)
+                                        self.bud_peer_limiter.open_custody_stream(&peer_key)
                                     {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_custody
+                                            .bud_custody
                                             .send_response(
                                                 channel,
-                                                Bud3CustodyResponse::Rejected(format!("{err:?}")),
+                                                BudCustodyResponse::Rejected(format!("{err:?}")),
                                             );
                                         continue;
                                     }
@@ -7916,13 +7913,13 @@ impl Node {
                                     let is_target_holder = matches!(
                                         chain.validator_peer_id(holder).await,
                                         Ok(Some(pk))
-                                            if crate::network::bud3_protocol::ed25519_key_to_peer_id(
+                                            if crate::network::bud_protocol::ed25519_key_to_peer_id(
                                                 &pk,
                                             ) == Ok(local_peer)
                                     );
                                     let res = if is_target_holder {
                                         chain
-                                            .bud3_store_verified_symbols(
+                                            .bud_store_verified_symbols(
                                                 holder,
                                                 object,
                                                 segment,
@@ -7934,21 +7931,21 @@ impl Node {
                                             "node is not the registered custody holder",
                                         )))
                                     };
-                                    self.bud3_peer_limiter.close_custody_stream(&peer_key);
+                                    self.bud_peer_limiter.close_custody_stream(&peer_key);
                                     let reply = match res {
-                                        Ok(Ok(stored)) => Bud3CustodyResponse::Accepted {
+                                        Ok(Ok(stored)) => BudCustodyResponse::Accepted {
                                             stored,
                                             receipt_digest: custody_receipt_digest(
                                                 &holder, &object, segment, stored,
                                             ),
                                         },
-                                        Ok(Err(err)) => Bud3CustodyResponse::Rejected(err),
-                                        Err(err) => Bud3CustodyResponse::Rejected(err.to_string()),
+                                        Ok(Err(err)) => BudCustodyResponse::Rejected(err),
+                                        Err(err) => BudCustodyResponse::Rejected(err.to_string()),
                                     };
                                     let _ = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_custody
+                                        .bud_custody
                                         .send_response(channel, reply);
                                 }
                                 request_response::Event::Message {
@@ -7960,24 +7957,24 @@ impl Node {
                                         },
                                     ..
                                 } => {
-                                    let Some(PendingBud3CustodyRequest {
+                                    let Some(PendingBudCustodyRequest {
                                         peer_id: asked,
                                         request: req,
                                         sender,
-                                    }) = self.bud3_custody_requests.remove(&request_id)
+                                    }) = self.bud_custody_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. 3.0 custody response from {peer}");
+                                        warn!("Unsolicited B.U.D. custody response from {peer}");
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         continue;
                                     };
                                     if asked != peer {
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         let _ = sender.send(Err(String::from(
-                                            "B.U.D. 3.0 custody response peer mismatch",
+                                            "B.U.D. custody response peer mismatch",
                                         )));
                                         continue;
                                     }
-                                    match verify_bud3_custody_response(&req, &response) {
+                                    match verify_bud_custody_response(&req, &response) {
                                         Ok(stored) => {
                                             self.peer_manager_lock().report_good_behavior(&peer);
                                             let _ = sender.send(Ok(stored));
@@ -7985,7 +7982,7 @@ impl Node {
                                         Err(err) => {
                                             if matches!(
                                                 response,
-                                                Bud3CustodyResponse::Accepted { .. }
+                                                BudCustodyResponse::Accepted { .. }
                                             ) {
                                                 self.peer_manager_lock()
                                                     .report_bad_behavior(&peer);
@@ -8000,11 +7997,11 @@ impl Node {
                                     error,
                                     ..
                                 } => {
-                                    if let Some(PendingBud3CustodyRequest { sender, .. }) =
-                                        self.bud3_custody_requests.remove(&request_id)
+                                    if let Some(PendingBudCustodyRequest { sender, .. }) =
+                                        self.bud_custody_requests.remove(&request_id)
                                     {
                                         let _ = sender.send(Err(format!(
-                                            "B.U.D. 3.0 custody push to {peer} failed: {error:?}"
+                                            "B.U.D. custody push to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }
@@ -10202,8 +10199,7 @@ mod identity_file_tests {
     }
 
     #[tokio::test]
-    async fn three_node_validator_sentry_public_follower_relays_blocks_while_blocking_direct_access(
-    ) {
+    async fn validator_sentry_and_public_follower_relay_blocks_while_blocking_direct_access() {
         use crate::chain::blockchain::Blockchain;
         use crate::chain::chain_actor::ChainActor;
         use crate::consensus::pow::PoWEngine;

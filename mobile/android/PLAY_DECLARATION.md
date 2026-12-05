@@ -15,7 +15,7 @@
 - Under API 35+, `dataSync` and `mediaProcessing` foreground services are strictly
  capped at **6 hours within any rolling 24-hour window**, after which the platform
  invokes `Service.onTimeout(int, int)` and revokes foreground status. A mobile
- storage validator serving B.U.D. 3.0 erasure-coded shares and answering custody
+ storage validator serving B.U.D. erasure-coded shares and answering custody
  audits across 24-hour windows cannot use `dataSync`; it uses `specialUse` with
  the subtype property declared in `AndroidManifest.xml`.
 
@@ -52,7 +52,7 @@ working wallet, signed registration, transport and custody duties.
  > storage custodian on the Budlum network. While the user explicitly starts
  > validator duty from the app's main screen, the `ValidatorService` maintains an
  > outbound QUIC/TCP libp2p connection (via Circuit Relay v2 / DCUtR) to serve
- > erasure-coded data symbols stored inside `noBackupFilesDir/bud3/` and to answer
+ > erasure-coded data symbols stored inside `noBackupFilesDir/bud/` and to answer
  > periodic cryptographic storage audits. Neither `dataSync` (capped at 6 hours per
  > 24 hours on Android 15+) nor `connectedDevice` / `remoteMessaging` applies to a
  > user-controlled decentralized storage custodian. A persistent notification

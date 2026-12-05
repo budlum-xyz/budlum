@@ -273,7 +273,7 @@ jobs:
       - name: CLI (bud) tests
         if: always() && steps.rust.outcome == 'success'
         # The CLI carries the publish path's own end-to-end tests - the site
-        # bundle, the B.U.D. 3.0 registration and the proof JSON a user is shown.
+        # bundle, the B.U.D. registration and the proof JSON a user is shown.
         # Nothing tested them: `bud` was built in the rehearsal workflow and
         # never run, so a payload fixture that the executor had started refusing
         # stayed red without a single job saying so.
@@ -762,8 +762,10 @@ jobs:
           rc=0
           for g in \
             paid-content-cannot-be-read-for-free \
-            bud3-module-claims-do-not-collide \
-            bud3-proto-is-total \
+            bud-module-claims-do-not-collide \
+            bud-proto-is-total \
+            no-numbered-bud \
+            no-legacy-storage \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -793,8 +795,10 @@ jobs:
           done
           for g in \
             paid-content-cannot-be-read-for-free \
-            bud3-module-claims-do-not-collide \
-            bud3-proto-is-total \
+            bud-module-claims-do-not-collide \
+            bud-proto-is-total \
+            no-numbered-bud \
+            no-legacy-storage \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -2575,10 +2579,10 @@ jobs:
       # charges for bytes nobody holds, or prices the same object differently
       # after every repair. The fee module keeps the inputs apart by name and
       # this step keeps the distinction from being edited out.
-      - name: is the B.U.D. 3.0 fee priced in physical bytes + canary
+      - name: is the B.U.D. fee priced in physical bytes + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-fee-uses-physical-bytes --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-fee-uses-physical-bytes
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-fee-uses-physical-bytes --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-fee-uses-physical-bytes
       # The endowment pays symbol bytes times the presence multiplier, pays a
       # share nothing for a window it missed, and sends what it could not
       # distribute to the network security pool. Each rule is one line of code
@@ -2586,8 +2590,8 @@ jobs:
       # the shape of all three is held here.
       - name: do custody rewards follow audits and presence + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-custody-rewards --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-custody-rewards
       # Evidence a caller supplies names where it came from, and every opcode
       # carries a test that tries to forge its result.
       - name: is evidence provenance checked + canary

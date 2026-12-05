@@ -1,4 +1,5 @@
 use super::api::BudlumApiServer;
+use crate::bud::ContentId;
 use crate::chain::chain_actor::ChainHandle;
 use crate::core::address::Address;
 use crate::core::block::Block;
@@ -7,7 +8,6 @@ use crate::network::node::NodeClient;
 use crate::rpc::compat::aptos::{self, AptosGateway};
 use crate::rpc::compat::ethereum::opening as ethereum;
 use crate::rpc::compat::solana;
-use crate::storage::bud3::ContentId;
 use bincode;
 use futures::future::BoxFuture;
 use hex;
@@ -685,24 +685,22 @@ async fn serve_plain_connection<S, B, P>(
 /// id and the object commitment, deduplicated. A Pollen guard checks each,
 /// so a record carrying two different identities cannot pick the
 /// unprotected one.
-fn pollen_guard_ids(
-    resolved: &crate::bns::types::BnsResolved,
-) -> Vec<crate::storage::bud3::ContentId> {
+fn pollen_guard_ids(resolved: &crate::bns::types::BnsResolved) -> Vec<crate::bud::ContentId> {
     let mut ids = Vec::with_capacity(3);
-    let mut push = |id: crate::storage::bud3::ContentId| {
+    let mut push = |id: crate::bud::ContentId| {
         if !ids.contains(&id) {
             ids.push(id);
         }
     };
     if let Some(root) = resolved.storage_root {
-        push(crate::storage::bud3::ContentId::from_public_digest(root, 0));
+        push(crate::bud::ContentId::from_public_digest(root, 0));
     }
     if let Some(content) = resolved.content {
-        push(crate::storage::bud3::ContentId::from_public_digest(
+        push(crate::bud::ContentId::from_public_digest(
             content.content_id.digest,
             0,
         ));
-        push(crate::storage::bud3::ContentId::from_public_digest(
+        push(crate::bud::ContentId::from_public_digest(
             content.object_commitment,
             0,
         ));
@@ -1034,7 +1032,7 @@ impl RpcServer {
     }
 
     /// Whether the data market has listed this content id for sale.
-    async fn content_is_listed(&self, content: crate::storage::bud3::ContentId) -> bool {
+    async fn content_is_listed(&self, content: crate::bud::ContentId) -> bool {
         self.chain.pollen_asset_for_content(content).await.is_some()
     }
 
@@ -1525,15 +1523,14 @@ impl RpcServer {
     /// object in the proof shape binds.
     fn parse_bns_content(
         content: Option<&serde_json::Value>,
-    ) -> Result<Option<crate::storage::bud3::content_ref::ContentRef>, ErrorObjectOwned> {
+    ) -> Result<Option<crate::bud::content_ref::ContentRef>, ErrorObjectOwned> {
         match content {
             None => Ok(None),
             Some(value) if value.is_null() => Ok(None),
             Some(value) => {
                 let content = crate::bns::types::content_ref_from_json(value)
                     .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-                if content.content_id.kind
-                    == crate::storage::bud3::content_id::ContentIdKind::Sealed
+                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Sealed
                     && content.nft_id.is_none()
                 {
                     return Err(ErrorObjectOwned::owned(
@@ -1551,7 +1548,7 @@ impl RpcServer {
     fn bns_content_binding_json(
         name: &str,
         owner: &Address,
-        content: Option<crate::storage::bud3::content_ref::ContentRef>,
+        content: Option<crate::bud::content_ref::ContentRef>,
     ) -> Option<String> {
         crate::bns::BnsRegistry::content_binding(name, owner, content).map(Self::bytes32_to_0x)
     }
@@ -2367,8 +2364,8 @@ fn text_response(status: StatusCode, body: &'static str) -> HttpResponse {
         .unwrap_or_else(|_| HttpResponse::new(HttpBody::from(body)))
 }
 
-fn bud3_actor_unavailable() -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(-32603, "B.U.D. 3.0 consensus read unavailable", None::<()>)
+fn bud_actor_unavailable() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32603, "B.U.D. consensus read unavailable", None::<()>)
 }
 
 fn validator_directory_unavailable() -> ErrorObjectOwned {
@@ -2403,16 +2400,14 @@ fn parse_opt_hex32(hex_str: &str) -> Option<[u8; 32]> {
     Some(arr)
 }
 
-fn parse_placement_roots(
-    val: &serde_json::Value,
-) -> Vec<crate::storage::bud3::registry::SymbolRoot> {
+fn parse_placement_roots(val: &serde_json::Value) -> Vec<crate::bud::registry::SymbolRoot> {
     let Some(items) = val["symbol_roots"].as_array() else {
         return Vec::new();
     };
     items
         .iter()
         .filter_map(|r| {
-            Some(crate::storage::bud3::registry::SymbolRoot {
+            Some(crate::bud::registry::SymbolRoot {
                 segment: r["segment"].as_u64()?,
                 root: parse_opt_hex32(r["root"].as_str()?)?,
                 first_esi: u32::try_from(r["first_esi"].as_u64()?).ok()?,
@@ -2469,12 +2464,10 @@ fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::pollen::AssetId, ErrorO
 }
 
 impl RpcServer {
-    async fn hydrate_bud3_target_from_peers(&self, target_key: [u8; 32]) {
+    async fn hydrate_bud_target_from_peers(&self, target_key: [u8; 32]) {
         let Ok(placement) = self
             .chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Placement(
-                target_key,
-            ))
+            .bud(crate::bud::registry::BudQuery::Placement(target_key))
             .await
         else {
             return;
@@ -2494,14 +2487,14 @@ impl RpcServer {
             let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await else {
                 continue;
             };
-            let Ok(peer_id) = crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
+            let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes)
             else {
                 continue;
             };
             if peer_id == self.node.peer_id {
                 continue;
             }
-            let seg_roots: Vec<crate::storage::bud3::registry::SymbolRoot> = all_roots
+            let seg_roots: Vec<crate::bud::registry::SymbolRoot> = all_roots
                 .iter()
                 .filter(|r| r.segment == seg)
                 .copied()
@@ -2509,22 +2502,21 @@ impl RpcServer {
             let mut cursor = first_esi;
             let mut remaining = symbols;
             while remaining > 0 {
-                let chunk =
-                    remaining.min(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+                let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
                 let local_complete = matches!(
                     self.chain
-                        .bud3_get_symbols(holder, target_key, seg, cursor, chunk)
+                        .bud_get_symbols(holder, target_key, seg, cursor, chunk)
                         .await,
                     Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
                 );
                 if !local_complete {
                     if let Ok(items) = self
                         .node
-                        .bud3_fetch_symbols(
+                        .bud_fetch_symbols(
                             peer_id,
-                            crate::network::bud3_protocol::Bud3SymbolsRequest {
+                            crate::network::bud_protocol::BudSymbolsRequest {
                                 holder,
-                                range: crate::storage::bud3::symbol_protocol::SymbolRangeRequest {
+                                range: crate::bud::symbol_protocol::SymbolRangeRequest {
                                     object: target_key,
                                     segment: seg,
                                     first_esi: cursor,
@@ -2539,7 +2531,7 @@ impl RpcServer {
                         if !items.is_empty() {
                             let _ = self
                                 .chain
-                                .bud3_store_verified_symbols(holder, target_key, seg, items)
+                                .bud_store_verified_symbols(holder, target_key, seg, items)
                                 .await;
                         }
                     }
@@ -2553,14 +2545,14 @@ impl RpcServer {
         }
     }
 
-    async fn hydrate_bud3_object_from_peers(&self, object: [u8; 32]) {
+    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
         let mut cur = object;
         let mut seen = std::collections::BTreeSet::from([cur]);
         let mut live_info = serde_json::Value::Null;
         for _ in 0..16 {
             let Ok(info) = self
                 .chain
-                .bud3(crate::storage::bud3::registry::Bud3Query::Object(cur))
+                .bud(crate::bud::registry::BudQuery::Object(cur))
                 .await
             else {
                 return;
@@ -2595,7 +2587,7 @@ impl RpcServer {
             }
         }
         for target_key in targets {
-            self.hydrate_bud3_target_from_peers(target_key).await;
+            self.hydrate_bud_target_from_peers(target_key).await;
         }
     }
 }
@@ -4933,15 +4925,13 @@ impl BudlumApiServer for RpcServer {
             }
         }
         // The chain actor reads the record and runs it through the
-        // B.U.D. 3.0 view. `bytes` is null when this node cannot rebuild the
+        // B.U.D. view. `bytes` is null when this node cannot rebuild the
         // object from the symbols it can reach; `view_error` says why.
         let mut content_view = self.chain.bns_resolve_content(name.clone()).await;
         if !needs_grant {
             if let Some((ref content, Err(_))) = content_view {
-                if content.content_id.kind
-                    == crate::storage::bud3::content_id::ContentIdKind::Public
-                {
-                    self.hydrate_bud3_object_from_peers(content.object_commitment)
+                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Public {
+                    self.hydrate_bud_object_from_peers(content.object_commitment)
                         .await;
                     content_view = self.chain.bns_resolve_content(name.clone()).await;
                 }
@@ -6601,10 +6591,10 @@ impl BudlumApiServer for RpcServer {
     async fn social_get_post(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(nft) = self.chain.nft_get(id).await {
             let author_bud_name = self.chain.bns_reverse_resolve(nft.owner).await;
-            let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id);
-            let bud3 = self
+            let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(nft.id);
+            let bud = self
                 .chain
-                .bud3(crate::storage::bud3::registry::Bud3Query::Nft(bud3_nft_id))
+                .bud(crate::bud::registry::BudQuery::Nft(bud_nft_id))
                 .await
                 .unwrap_or(serde_json::Value::Null);
             Ok(serde_json::json!({
@@ -6614,8 +6604,8 @@ impl BudlumApiServer for RpcServer {
                 "minted_at": nft.minted_at_epoch,
                 "author": nft.author_name,
                 "author_bud_name": author_bud_name,
-                "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                "bud3": bud3,
+                "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                "bud": bud,
             }))
         } else {
             Ok(serde_json::json!(null))
@@ -6641,28 +6631,28 @@ impl BudlumApiServer for RpcServer {
         });
         let page = page_list_response(nfts, offset, limit)?;
         let author_bud_name = self.chain.bns_reverse_resolve(addr).await;
-        let bud3_nft_ids: Vec<[u8; 32]> = page
+        let bud_nft_ids: Vec<[u8; 32]> = page
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id))
+            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
             .collect();
-        let bud3_bindings = self
+        let bud_bindings = self
             .chain
-            .bud3_nfts(bud3_nft_ids.clone())
+            .bud_nfts(bud_nft_ids.clone())
             .await
-            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud3_nft_ids.len()]);
+            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud_nft_ids.len()]);
         let list: Vec<_> = page
             .into_iter()
-            .zip(bud3_nft_ids)
-            .zip(bud3_bindings)
-            .map(|((nft, bud3_nft_id), bud3)| {
+            .zip(bud_nft_ids)
+            .zip(bud_bindings)
+            .map(|((nft, bud_nft_id), bud)| {
                 serde_json::json!({
                     "id": nft.id,
                     "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
                     "author": nft.author_name,
                     "author_bud_name": author_bud_name,
-                    "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                    "bud3": bud3,
+                    "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                    "bud": bud,
                 })
             })
             .collect();
@@ -6679,20 +6669,20 @@ impl BudlumApiServer for RpcServer {
                 e.insert(handle);
             }
         }
-        let bud3_nft_ids: Vec<[u8; 32]> = nfts
+        let bud_nft_ids: Vec<[u8; 32]> = nfts
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id))
+            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
             .collect();
-        let bud3_bindings = self
+        let bud_bindings = self
             .chain
-            .bud3_nfts(bud3_nft_ids.clone())
+            .bud_nfts(bud_nft_ids.clone())
             .await
-            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud3_nft_ids.len()]);
+            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud_nft_ids.len()]);
         let list: Vec<_> = nfts
             .into_iter()
-            .zip(bud3_nft_ids)
-            .zip(bud3_bindings)
-            .map(|((nft, bud3_nft_id), bud3)| {
+            .zip(bud_nft_ids)
+            .zip(bud_bindings)
+            .map(|((nft, bud_nft_id), bud)| {
                 let author_bud_name = resolved_handles.get(&nft.owner).cloned().flatten();
                 serde_json::json!({
                     "id": nft.id,
@@ -6701,8 +6691,8 @@ impl BudlumApiServer for RpcServer {
                     "minted_at": nft.minted_at_epoch,
                     "author": nft.author_name,
                     "author_bud_name": author_bud_name,
-                    "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                    "bud3": bud3,
+                    "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                    "bud": bud,
                 })
             })
             .collect();
@@ -6733,7 +6723,7 @@ impl BudlumApiServer for RpcServer {
         }
         let mut cid_arr = [0u8; 32];
         cid_arr.copy_from_slice(&cid_bytes);
-        let cid_obj = crate::storage::bud3::ContentId::from_public_digest(cid_arr, 0);
+        let cid_obj = crate::bud::ContentId::from_public_digest(cid_arr, 0);
 
         let data = bincode::serialize(&(cid_obj, author_name.clone()))
             .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
@@ -7438,7 +7428,7 @@ impl BudlumApiServer for RpcServer {
                 .as_ref()
                 .and_then(|r| r.content.map(|c| c.object_commitment));
             let object = if let Some(key) = object_key {
-                self.chain.bud3_object_record(key).await
+                self.chain.bud_object_record(key).await
             } else {
                 None
             };
@@ -7504,7 +7494,7 @@ impl BudlumApiServer for RpcServer {
                 .as_ref()
                 .and_then(|r| r.content.map(|c| c.object_commitment));
             let object = if let Some(key) = object_key {
-                self.chain.bud3_object_record(key).await
+                self.chain.bud_object_record(key).await
             } else {
                 None
             };
@@ -7821,7 +7811,7 @@ impl BudlumApiServer for RpcServer {
                 })?;
                 Some(crate::ai_inference::perception::PerceptionRequest {
                     asset_id: crate::pollen::AssetId(aid),
-                    content_id: crate::storage::bud3::ContentId::from_public_digest(cid, 0),
+                    content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                     kind,
                     declared_units: u,
                 })
@@ -8718,9 +8708,9 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let key = parse_hex32_field(&commitment, "object commitment")?;
         self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Object(key))
+            .bud(crate::bud::registry::BudQuery::Object(key))
             .await
-            .map_err(|_| bud3_actor_unavailable())
+            .map_err(|_| bud_actor_unavailable())
     }
 
     async fn storage_get_custody(
@@ -8729,9 +8719,9 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let key = parse_hex32_field(&validator, "validator")?;
         self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Custody(key))
+            .bud(crate::bud::registry::BudQuery::Custody(key))
             .await
-            .map_err(|_| bud3_actor_unavailable())
+            .map_err(|_| bud_actor_unavailable())
     }
 
     async fn storage_get_content(
@@ -8744,12 +8734,12 @@ impl BudlumApiServer for RpcServer {
         let payer = parse_hex32_field(&payer, "payer")?;
         let object = parse_hex32_field(&object, "object")?;
         let receipt_id = parse_hex32_field(&receipt_id, "receipt_id")?;
-        if fee_paid_atoms < crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS {
+        if fee_paid_atoms < crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 format!(
                     "fee_paid_atoms must be at least {}",
-                    crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS
+                    crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS
                 ),
                 None::<()>,
             ));
@@ -8759,15 +8749,13 @@ impl BudlumApiServer for RpcServer {
         // grant, and the public web gateway serves over this method. Listed
         // content therefore never leaves through here.
         if self
-            .content_is_listed(crate::storage::bud3::ContentId::from_public_digest(
-                object, 0,
-            ))
+            .content_is_listed(crate::bud::ContentId::from_public_digest(object, 0))
             .await
         {
             return Err(listed_content_grant_required());
         }
         let reservation = PaidViewReservation::acquire(&self.consumed_paid_views, receipt_id)?;
-        let receipt = crate::storage::bud3::view::PaidViewReceipt {
+        let receipt = crate::bud::view::PaidViewReceipt {
             payer,
             object,
             receipt_id,
@@ -8775,46 +8763,41 @@ impl BudlumApiServer for RpcServer {
         };
         let mut decode_res = self
             .chain
-            .bud3_get_content(receipt)
+            .bud_get_content(receipt)
             .await
-            .map_err(|_| bud3_actor_unavailable())?;
+            .map_err(|_| bud_actor_unavailable())?;
         if matches!(
             decode_res,
-            Err(crate::storage::bud3::view::ViewBud3Error::InsufficientNetworkSymbols(_))
-                | Err(crate::storage::bud3::view::ViewBud3Error::Pipeline(
-                    crate::storage::bud3::pipeline::PipelineError::SegmentMissing(_)
-                ))
+            Err(crate::bud::view::ViewBudError::InsufficientNetworkSymbols(
+                _
+            )) | Err(crate::bud::view::ViewBudError::Pipeline(
+                crate::bud::pipeline::PipelineError::SegmentMissing(_)
+            ))
         ) {
-            self.hydrate_bud3_object_from_peers(object).await;
+            self.hydrate_bud_object_from_peers(object).await;
             decode_res = self
                 .chain
-                .bud3_get_content(receipt)
+                .bud_get_content(receipt)
                 .await
-                .map_err(|_| bud3_actor_unavailable())?;
+                .map_err(|_| bud_actor_unavailable())?;
         }
         let bytes = decode_res.map_err(|e| match e {
-            crate::storage::bud3::view::ViewBud3Error::SealedFallbackForbidden => {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    "G8 paid fallback decode is forbidden for sealed objects",
-                    None::<()>,
-                )
-            }
-            crate::storage::bud3::view::ViewBud3Error::UnpaidFallbackView => {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    "paid view receipt missing, expired, or insufficient",
-                    None::<()>,
-                )
-            }
-            crate::storage::bud3::view::ViewBud3Error::UnknownObject => ErrorObjectOwned::owned(
+            crate::bud::view::ViewBudError::SealedFallbackForbidden => ErrorObjectOwned::owned(
                 -32602,
-                "unknown or tombstoned B.U.D. 3.0 object",
+                "G8 paid fallback decode is forbidden for sealed objects",
                 None::<()>,
             ),
+            crate::bud::view::ViewBudError::UnpaidFallbackView => ErrorObjectOwned::owned(
+                -32602,
+                "paid view receipt missing, expired, or insufficient",
+                None::<()>,
+            ),
+            crate::bud::view::ViewBudError::UnknownObject => {
+                ErrorObjectOwned::owned(-32602, "unknown or tombstoned B.U.D. object", None::<()>)
+            }
             other => ErrorObjectOwned::owned(
                 -32000,
-                format!("B.U.D. 3.0 fallback decode failed: {other:?}"),
+                format!("B.U.D. fallback decode failed: {other:?}"),
                 None::<()>,
             ),
         })?;
@@ -8822,7 +8805,7 @@ impl BudlumApiServer for RpcServer {
         // the digest is only known once the bytes exist, so it is checked
         // here, before the receipt is burned or anything is returned.
         if self
-            .content_is_listed(crate::storage::bud3::ContentId::public(&bytes))
+            .content_is_listed(crate::bud::ContentId::public(&bytes))
             .await
         {
             return Err(listed_content_grant_required());
@@ -8845,41 +8828,40 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let holder = parse_hex32_field(&holder, "holder")?;
         let object = parse_hex32_field(&object, "object")?;
-        if count == 0 || count > crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST {
+        if count == 0 || count > crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 format!(
                     "count must be within 1..={}",
-                    crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST
+                    crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST
                 ),
                 None::<()>,
             ));
         }
         let mut page = self
             .chain
-            .bud3_get_symbols(holder, object, segment, first_esi, count)
+            .bud_get_symbols(holder, object, segment, first_esi, count)
             .await
-            .map_err(|_| bud3_actor_unavailable())?
+            .map_err(|_| bud_actor_unavailable())?
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
         if page.items.is_empty() {
             if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
                 if let Ok(peer_id) =
-                    crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
+                    crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes)
                 {
                     if peer_id != self.node.peer_id {
                         if let Ok(remote_items) = self
                             .node
-                            .bud3_fetch_symbols(
+                            .bud_fetch_symbols(
                                 peer_id,
-                                crate::network::bud3_protocol::Bud3SymbolsRequest {
+                                crate::network::bud_protocol::BudSymbolsRequest {
                                     holder,
-                                    range:
-                                        crate::storage::bud3::symbol_protocol::SymbolRangeRequest {
-                                            object,
-                                            segment,
-                                            first_esi,
-                                            count,
-                                        },
+                                    range: crate::bud::symbol_protocol::SymbolRangeRequest {
+                                        object,
+                                        segment,
+                                        first_esi,
+                                        count,
+                                    },
                                 },
                                 page.symbol_size,
                                 page.roots.clone(),
@@ -8927,9 +8909,9 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let key = parse_hex32_field(&commitment, "object commitment")?;
         self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Placement(key))
+            .bud(crate::bud::registry::BudQuery::Placement(key))
             .await
-            .map_err(|_| bud3_actor_unavailable())
+            .map_err(|_| bud_actor_unavailable())
     }
 
     async fn storage_get_nft_object(
@@ -8943,7 +8925,7 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         }
-        let (bud3_nft, social_id) = if nft_id.starts_with("0x")
+        let (bud_nft, social_id) = if nft_id.starts_with("0x")
             || (nft_id.len() == 64 && nft_id.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             (parse_hex32_field(&nft_id, "nft_id")?, None)
@@ -8956,15 +8938,15 @@ impl BudlumApiServer for RpcServer {
                 )
             })?;
             (
-                crate::socialfi::nft_folders::derive_bud3_nft_id(id),
+                crate::socialfi::nft_folders::derive_bud_nft_id(id),
                 Some(id),
             )
         };
         let mut val = self
             .chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Nft(bud3_nft))
+            .bud(crate::bud::registry::BudQuery::Nft(bud_nft))
             .await
-            .map_err(|_| bud3_actor_unavailable())?;
+            .map_err(|_| bud_actor_unavailable())?;
         if let Some(id) = social_id {
             let social_nft = self.chain.nft_get(id).await;
             if let Some(map) = val.as_object_mut() {
@@ -8984,7 +8966,7 @@ impl BudlumApiServer for RpcServer {
             } else if let Some(nft) = social_nft {
                 val = serde_json::json!({
                     "status": "socialfi_only",
-                    "nft_id": hex::encode(bud3_nft),
+                    "nft_id": hex::encode(bud_nft),
                     "socialfi_id": id,
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
                     "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
@@ -9002,9 +8984,9 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let tag = parse_hex32_field(&grant_tag, "grant_tag")?;
         self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Grant(tag))
+            .bud(crate::bud::registry::BudQuery::Grant(tag))
             .await
-            .map_err(|_| bud3_actor_unavailable())
+            .map_err(|_| bud_actor_unavailable())
     }
 
     async fn storage_store_verified_symbols(
@@ -9018,8 +9000,7 @@ impl BudlumApiServer for RpcServer {
         let holder = parse_hex32_field(&holder, "holder")?;
         let object = parse_hex32_field(&object, "object")?;
         let max_items =
-            usize::try_from(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST)
-                .unwrap_or(64);
+            usize::try_from(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST).unwrap_or(64);
         if items.is_empty() || items.len() > max_items {
             return Err(ErrorObjectOwned::owned(
                 -32602,
@@ -9029,8 +9010,8 @@ impl BudlumApiServer for RpcServer {
         }
         let mut decoded = Vec::with_capacity(items.len());
         for raw in items {
-            let item: crate::storage::bud3::symbol_protocol::VerifiedSymbolItem =
-                serde_json::from_value(raw).map_err(|e| {
+            let item: crate::bud::symbol_protocol::VerifiedSymbolItem = serde_json::from_value(raw)
+                .map_err(|e| {
                     ErrorObjectOwned::owned(
                         -32602,
                         format!("Invalid VerifiedSymbolItem JSON: {e}"),
@@ -9041,21 +9022,20 @@ impl BudlumApiServer for RpcServer {
         }
         let stored = self
             .chain
-            .bud3_store_verified_symbols(holder, object, segment, decoded.clone())
+            .bud_store_verified_symbols(holder, object, segment, decoded.clone())
             .await
-            .map_err(|_| bud3_actor_unavailable())?
+            .map_err(|_| bud_actor_unavailable())?
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
         let mut remote_pushed: Option<usize> = None;
         let mut remote_error: Option<String> = None;
         if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
-            if let Ok(peer_id) = crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
-            {
+            if let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes) {
                 if peer_id != self.node.peer_id {
                     match self
                         .node
-                        .bud3_push_custody(
+                        .bud_push_custody(
                             peer_id,
-                            crate::network::bud3_protocol::Bud3CustodyRequest {
+                            crate::network::bud_protocol::BudCustodyRequest {
                                 holder,
                                 object,
                                 segment,

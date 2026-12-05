@@ -567,7 +567,7 @@ mod tests {
         ColdWalletState::payload_for(&req, 1)
     }
 
-    fn three_of_six(payload: &[u8], epoch: u32) -> Vec<DeviceSignature> {
+    fn sign_three_of_six(payload: &[u8], epoch: u32) -> Vec<DeviceSignature> {
         dev_fixture_device_signers()[..3]
             .iter()
             .map(|d| d.sign_payload(payload, epoch))
@@ -602,11 +602,11 @@ mod tests {
     }
 
     #[test]
-    fn three_distinct_valid_signatures_pass() {
+    fn distinct_valid_signatures_at_threshold_pass() {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let passed =
             verify_quorum(&policy(), &identities, &payload, 1, &sigs).expect("3-of-6 must pass");
         assert_eq!(passed, vec![1, 2, 3]);
@@ -644,7 +644,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let mut sigs = three_of_six(&payload, 1);
+        let mut sigs = sign_three_of_six(&payload, 1);
         sigs[0].device_id = 0;
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("device zero must fail");
@@ -656,7 +656,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let mut sigs = three_of_six(&payload, 1);
+        let mut sigs = sign_three_of_six(&payload, 1);
         sigs[2].device_id = 7;
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("device 7 of 6 must fail");
@@ -668,7 +668,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let err = verify_quorum(&policy(), &identities, &payload, 2, &sigs)
             .expect_err("epoch-1 signatures must not pass an epoch-2 gate");
         assert_eq!(err.kind(), "quorum-epoch-mismatch");
@@ -679,7 +679,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let mut forged = payload.clone();
         let last_payload_byte = forged.len() - 1;
         forged[last_payload_byte] ^= 0x01;
@@ -704,7 +704,7 @@ mod tests {
                 verifying_key: vec![pad; COLD_DEVICE_KEY_LEN],
             });
         }
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("unknown devices must fail");
         assert_eq!(err.kind(), "quorum-unknown-signer");
@@ -715,7 +715,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let mut sigs = three_of_six(&payload, 1);
+        let mut sigs = sign_three_of_six(&payload, 1);
         sigs[1].signature[31] ^= 0x80;
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("malleated signature must fail");
@@ -744,7 +744,7 @@ mod tests {
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
         let mut broken = policy();
         broken.required_quorum = 0;
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let err = verify_quorum(&broken, &identities, &payload, 1, &sigs)
             .expect_err("invalid policy must fail closed");
         assert_eq!(err.kind(), "quorum-invalid-policy");
@@ -773,7 +773,7 @@ mod tests {
         let mut identities: Vec<_> = signers.iter().map(|s| s.identity.clone()).collect();
         identities[5].verifying_key = identities[0].verifying_key.clone();
         let payload = payload();
-        let signatures = three_of_six(&payload, 1);
+        let signatures = sign_three_of_six(&payload, 1);
         let err = verify_quorum(&p, &identities, &payload, 1, &signatures).unwrap_err();
         assert_eq!(err.kind(), "quorum-duplicate-verifying-key");
     }
@@ -788,7 +788,7 @@ mod tests {
             signers.iter().map(|s| s.identity.clone()).collect();
         // An Ed25519 public key is 32 bytes.
         identities[0].verifying_key = vec![9u8; 32];
-        let sigs = three_of_six(&payload, 1);
+        let sigs = sign_three_of_six(&payload, 1);
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("a 32 byte key is not a device key");
         assert_eq!(err.kind(), "quorum-bad-key-length");
@@ -799,7 +799,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let mut sigs = three_of_six(&payload, 1);
+        let mut sigs = sign_three_of_six(&payload, 1);
         // A 64 byte Ed25519 signature in place of a device signature.
         sigs[0].signature = vec![0x42; 64];
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
@@ -812,7 +812,7 @@ mod tests {
         let payload = payload();
         let signers = dev_fixture_device_signers();
         let identities: Vec<SignerIdentity> = signers.iter().map(|s| s.identity.clone()).collect();
-        let mut sigs = three_of_six(&payload, 1);
+        let mut sigs = sign_three_of_six(&payload, 1);
         sigs[2].signature = vec![0u8; pq::signature_len(SchemeId::SLH_DSA_SHAKE_256S).unwrap_or(0)];
         let err = verify_quorum(&policy(), &identities, &payload, 1, &sigs)
             .expect_err("a forged full length signature must fail");

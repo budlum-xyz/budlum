@@ -686,7 +686,7 @@ pub trait BudlumApi {
     #[method(name = "bud_bnsResolveFull")]
     async fn bns_resolve_full(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// What a live name serves, read through the B.U.D. 3.0 view. `null`
+    /// What a live name serves, read through the B.U.D. view. `null`
     /// when the name has no content. Otherwise `content` is the reference
     /// the record holds, `bytes` the rebuilt object, and `view_error` the
     /// reason when this node could not rebuild it.
@@ -1341,7 +1341,7 @@ pub trait BudlumApi {
     #[method(name = "bud_getValidator")]
     async fn get_validator(&self, owner: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// B.U.D. 3.0 object record by commitment (hex). Reads the chain actor's
+    /// B.U.D. object record by commitment (hex). Reads the chain actor's
     /// state-rooted registry; returns null only when that live registry has no
     /// object. An unavailable actor is an explicit RPC error.
     #[method(name = "bud_storageGetObject")]
@@ -1350,7 +1350,7 @@ pub trait BudlumApi {
         commitment: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// B.U.D. 3.0 custody shares and audit state from the consensus registry.
+    /// B.U.D. custody shares and audit state from the consensus registry.
     /// An unavailable chain actor is an explicit RPC error, not an empty share set.
     #[method(name = "bud_storageGetCustody")]
     async fn storage_get_custody(
@@ -1358,7 +1358,7 @@ pub trait BudlumApi {
         validator: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// B.U.D. 3.0 G8 paid fallback decode of a public object (`content_hex`).
+    /// B.U.D. G8 paid fallback decode of a public object (`content_hex`).
     /// Requires a verified on-chain `PaidViewReceipt` and unconditionally refuses sealed objects.
     #[method(name = "bud_storageGetContent")]
     async fn storage_get_content(
@@ -1369,7 +1369,7 @@ pub trait BudlumApi {
         fee_paid_atoms: u64,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// B.U.D. 3.0 verified symbol range (`VerifiedSymbolItem` with Merkle custody proofs)
+    /// B.U.D. verified symbol range (`VerifiedSymbolItem` with Merkle custody proofs)
     /// held locally for `(holder, object, segment, first_esi..+count)`.
     #[method(name = "bud_storageGetSymbols")]
     async fn storage_get_symbols(
@@ -1381,14 +1381,14 @@ pub trait BudlumApi {
         count: u32,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// B.U.D. 3.0 placement shares, confirmation state, and physical-byte endowment telemetry.
+    /// B.U.D. placement shares, confirmation state, and physical-byte endowment telemetry.
     #[method(name = "bud_storageGetPlacement")]
     async fn storage_get_placement(
         &self,
         commitment: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Resolve a `SocialFi` u64 NFT id or 32-byte `NftId` hex to its bound B.U.D. 3.0
+    /// Resolve a `SocialFi` u64 NFT id or 32-byte `NftId` hex to its bound B.U.D.
     /// object metadata and symbol roots, or null when unbound.
     #[method(name = "bud_storageGetNftObject")]
     async fn storage_get_nft_object(
@@ -1396,7 +1396,7 @@ pub trait BudlumApi {
         nft_id: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Look up an unlinkable B.U.D. 3.0 view grant (`GrantRow`) by 32-byte `grant_tag`
+    /// Look up an unlinkable B.U.D. view grant (`GrantRow`) by 32-byte `grant_tag`
     /// evaluated against live consensus epoch (`active`, `expired`, `revoked`, or null).
     #[method(name = "bud_storageGetGrant")]
     async fn storage_get_grant(
@@ -1404,8 +1404,8 @@ pub trait BudlumApi {
         grant_tag: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Operator-only local admission of Merkle-verified B.U.D. 3.0 custody symbols.
-    /// Every item is verified against consensus `Bud3Registry` roots before persistence.
+    /// Operator-only local admission of Merkle-verified B.U.D. custody symbols.
+    /// Every item is verified against consensus `BudRegistry` roots before persistence.
     #[method(name = "bud_storageStoreVerifiedSymbols")]
     async fn storage_store_verified_symbols(
         &self,

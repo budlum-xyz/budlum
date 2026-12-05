@@ -8,8 +8,8 @@ fn test_addr_from_byte(byte: u8) -> crate::core::address::Address {
     crate::core::address::Address::from(b)
 }
 
+use crate::bud::ContentId;
 use crate::deed::{roles, ArtifactKind, Manifest, Visibility};
-use crate::storage::bud3::ContentId;
 
 #[test]
 fn deed_manifest_validate_id_binding_and_roles() {

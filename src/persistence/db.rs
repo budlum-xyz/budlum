@@ -2073,7 +2073,7 @@ impl Storage {
         Ok(())
     }
 
-    fn content_key(cid: &crate::storage::bud3::ContentId) -> String {
+    fn content_key(cid: &crate::bud::ContentId) -> String {
         format!("CONTENT:{}", hex::encode(cid.digest))
     }
 
@@ -2082,12 +2082,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn put_content(
-        &self,
-        cid: &crate::storage::bud3::ContentId,
-        bytes: &[u8],
-    ) -> std::io::Result<()> {
-        let expected = crate::storage::bud3::ContentId::public(bytes);
+    pub fn put_content(&self, cid: &crate::bud::ContentId, bytes: &[u8]) -> std::io::Result<()> {
+        let expected = crate::bud::ContentId::public(bytes);
         if &expected != cid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2104,7 +2100,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_content(&self, cid: &crate::storage::bud3::ContentId) -> std::io::Result<Vec<u8>> {
+    pub fn get_content(&self, cid: &crate::bud::ContentId) -> std::io::Result<Vec<u8>> {
         let bytes = self
             .db
             .get(Self::content_key(cid).as_bytes())?
@@ -2117,7 +2113,7 @@ impl Storage {
             })?;
         // The row is addressed by its hash; a row that no longer hashes to its
         // key is damage and must not be served as that content.
-        if &crate::storage::bud3::ContentId::public(&bytes) != cid {
+        if &crate::bud::ContentId::public(&bytes) != cid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("content {cid} does not match its stored bytes"),
@@ -2126,16 +2122,16 @@ impl Storage {
         Ok(bytes)
     }
 
-    fn bud3_symbol_object_prefix(object: &[u8; 32]) -> [u8; 41] {
+    fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; 41] {
         let mut prefix = [0u8; 41];
-        prefix[..9].copy_from_slice(b"BUD3_SYM:");
+        prefix[..9].copy_from_slice(b"BUD_SYM:");
         prefix[9..41].copy_from_slice(object);
         prefix
     }
 
-    fn bud3_symbol_key(object: &[u8; 32], holder: &[u8; 32], segment: u64, esi: u32) -> [u8; 85] {
+    fn bud_symbol_key(object: &[u8; 32], holder: &[u8; 32], segment: u64, esi: u32) -> [u8; 85] {
         let mut key = [0u8; 85];
-        key[..9].copy_from_slice(b"BUD3_SYM:");
+        key[..9].copy_from_slice(b"BUD_SYM:");
         key[9..41].copy_from_slice(object);
         key[41..73].copy_from_slice(holder);
         key[73..81].copy_from_slice(&segment.to_be_bytes());
@@ -2143,25 +2139,25 @@ impl Storage {
         key
     }
 
-    /// Persist B.U.D. 3.0 verified symbol items (`VerifiedSymbolItem`) atomically under
+    /// Persist B.U.D. verified symbol items (`VerifiedSymbolItem`) atomically under
     /// `(object, holder, segment, esi)` for node-local retrieval across restarts.
     ///
     /// # Errors
     ///
     /// Propagates serialization or `sled` batch persistence failures.
-    pub fn put_bud3_verified_symbols(
+    pub fn put_bud_verified_symbols(
         &self,
         holder: &[u8; 32],
         object: &[u8; 32],
         segment: u64,
-        items: &[crate::storage::bud3::symbol_protocol::VerifiedSymbolItem],
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
     ) -> std::io::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
         let mut batch = sled::Batch::default();
         for item in items {
-            let key = Self::bud3_symbol_key(object, holder, segment, item.symbol.esi);
+            let key = Self::bud_symbol_key(object, holder, segment, item.symbol.esi);
             let encoded = encode(item)?;
             batch.insert(key.as_slice(), encoded);
         }
@@ -2172,43 +2168,43 @@ impl Storage {
 
     /// Load up to `count` (`<= MAX_SYMBOLS_PER_REQUEST`) stored `VerifiedSymbolItem` records
     /// for `(holder, object, segment)` starting at `first_esi` in ascending ESI order.
-    /// Callers must re-verify proofs against live consensus `Bud3Registry` state before serving.
+    /// Callers must re-verify proofs against live consensus `BudRegistry` state before serving.
     ///
     /// # Errors
     ///
     /// Refuses corrupted/un-decodable entries or `sled` I/O errors.
-    pub fn get_bud3_verified_symbols(
+    pub fn get_bud_verified_symbols(
         &self,
         holder: &[u8; 32],
         object: &[u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-    ) -> std::io::Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>> {
-        let capped = count.min(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+    ) -> std::io::Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>> {
+        let capped = count.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
         if capped == 0 {
             return Ok(Vec::new());
         }
         let last_inclusive = first_esi.saturating_add(capped - 1);
-        let start = Self::bud3_symbol_key(object, holder, segment, first_esi);
-        let end = Self::bud3_symbol_key(object, holder, segment, last_inclusive);
+        let start = Self::bud_symbol_key(object, holder, segment, first_esi);
+        let end = Self::bud_symbol_key(object, holder, segment, last_inclusive);
         let mut out = Vec::new();
         for row in self.db.range(start.as_slice()..=end.as_slice()) {
             let (_key, val) = row?;
-            let item: crate::storage::bud3::symbol_protocol::VerifiedSymbolItem = decode(&val)?;
+            let item: crate::bud::symbol_protocol::VerifiedSymbolItem = decode(&val)?;
             out.push(item);
         }
         Ok(out)
     }
 
-    /// Delete all locally persisted B.U.D. 3.0 symbols for `object` (for example after
+    /// Delete all locally persisted B.U.D. symbols for `object` (for example after
     /// tombstone/expiry cleanup) and return the number of keys removed.
     ///
     /// # Errors
     ///
     /// Propagates `sled` scan/batch removal failures.
-    pub fn delete_bud3_object_symbols(&self, object: &[u8; 32]) -> std::io::Result<usize> {
-        let prefix = Self::bud3_symbol_object_prefix(object);
+    pub fn delete_bud_object_symbols(&self, object: &[u8; 32]) -> std::io::Result<usize> {
+        let prefix = Self::bud_symbol_object_prefix(object);
         let mut batch = sled::Batch::default();
         let mut deleted = 0usize;
         for row in self.db.scan_prefix(prefix) {
@@ -2223,23 +2219,23 @@ impl Storage {
         Ok(deleted)
     }
 
-    /// Return distinct B.U.D. 3.0 object keys with locally persisted symbols
+    /// Return distinct B.U.D. object keys with locally persisted symbols
     /// in `sled` in `O(distinct_objects)` time via `get_gt` key skips.
     ///
     /// # Errors
     ///
     /// Propagates `sled` I/O errors.
-    pub fn list_bud3_symbol_objects(&self) -> std::io::Result<Vec<[u8; 32]>> {
-        let mut next_start = b"BUD3_SYM:".to_vec();
+    pub fn list_bud_symbol_objects(&self) -> std::io::Result<Vec<[u8; 32]>> {
+        let mut next_start = b"BUD_SYM:".to_vec();
         let mut out = Vec::new();
         while let Some((k, _)) = self.db.get_gt(&next_start)? {
-            if !k.starts_with(b"BUD3_SYM:") || k.len() < 41 {
+            if !k.starts_with(b"BUD_SYM:") || k.len() < 41 {
                 break;
             }
             let mut obj = [0u8; 32];
             obj.copy_from_slice(&k[9..41]);
             out.push(obj);
-            let mut end_prefix = Self::bud3_symbol_object_prefix(&obj).to_vec();
+            let mut end_prefix = Self::bud_symbol_object_prefix(&obj).to_vec();
             end_prefix.extend_from_slice(&[0xffu8; 44]);
             next_start = end_prefix;
         }
@@ -2730,7 +2726,7 @@ mod tests {
     fn get_content_refuses_a_row_that_no_longer_hashes_to_its_key() {
         let dir = tempdir().unwrap();
         let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let cid = crate::storage::bud3::ContentId::public(b"hello");
+        let cid = crate::bud::ContentId::public(b"hello");
         storage.put_content(&cid, b"hello").unwrap();
         assert_eq!(storage.get_content(&cid).unwrap(), b"hello");
         storage
@@ -3224,12 +3220,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
         let bytes = b"B.U.D. local blob";
-        let cid = crate::storage::bud3::ContentId::public(bytes);
+        let cid = crate::bud::ContentId::public(bytes);
 
         storage.put_content(&cid, bytes).unwrap();
         assert_eq!(storage.get_content(&cid).unwrap(), bytes);
 
-        let wrong = crate::storage::bud3::ContentId::from_public_digest([0xFF; 32], 0);
+        let wrong = crate::bud::ContentId::from_public_digest([0xFF; 32], 0);
         let error = storage.put_content(&wrong, bytes).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -3611,13 +3607,11 @@ mod storage_decode_locks {
     }
 
     #[test]
-    fn bud3_verified_symbols_persist_across_reopen_and_delete_by_object() {
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
+    fn bud_verified_symbols_persist_across_reopen_and_delete_by_object() {
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_str().expect("utf-8 path");
@@ -3629,16 +3623,16 @@ mod storage_decode_locks {
             k_max: 16,
         };
         let up_a = prepare_public_upload(
-            b"persisted bud3 payload a",
+            b"persisted bud payload a",
             &profile,
-            &Bud3Limits::default(),
+            &BudLimits::default(),
             4,
         )
         .unwrap();
         let up_b = prepare_public_upload(
-            b"persisted bud3 payload b",
+            b"persisted bud payload b",
             &profile,
-            &Bud3Limits::default(),
+            &BudLimits::default(),
             4,
         )
         .unwrap();
@@ -3680,28 +3674,28 @@ mod storage_decode_locks {
 
         let storage = super::Storage::new(path).expect("storage opens");
         storage
-            .put_bud3_verified_symbols(&holder, &obj_a, 0, &items_a)
+            .put_bud_verified_symbols(&holder, &obj_a, 0, &items_a)
             .unwrap();
         storage
-            .put_bud3_verified_symbols(&holder, &obj_b, 0, &items_b)
+            .put_bud_verified_symbols(&holder, &obj_b, 0, &items_b)
             .unwrap();
         drop(storage);
 
         let reopened = super::Storage::new(path).expect("storage reopens");
         let got_a = reopened
-            .get_bud3_verified_symbols(&holder, &obj_a, 0, 1, 2)
+            .get_bud_verified_symbols(&holder, &obj_a, 0, 1, 2)
             .unwrap();
         assert_eq!(got_a.len(), 2);
         assert_eq!(got_a[0].symbol.esi, 1);
         assert_eq!(got_a[1].symbol.esi, 2);
-        assert_eq!(reopened.delete_bud3_object_symbols(&obj_a).unwrap(), 4);
+        assert_eq!(reopened.delete_bud_object_symbols(&obj_a).unwrap(), 4);
         assert!(reopened
-            .get_bud3_verified_symbols(&holder, &obj_a, 0, 0, 4)
+            .get_bud_verified_symbols(&holder, &obj_a, 0, 0, 4)
             .unwrap()
             .is_empty());
         assert_eq!(
             reopened
-                .get_bud3_verified_symbols(&holder, &obj_b, 0, 0, 4)
+                .get_bud_verified_symbols(&holder, &obj_b, 0, 0, 4)
                 .unwrap()
                 .len(),
             4

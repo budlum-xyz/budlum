@@ -119,14 +119,14 @@ const CLAIMS: &[ReadmeClaim] = &[
         test_token: "prove",
     },
     ReadmeClaim {
-        id: "bud3-storage-registry",
+        id: "bud-storage-registry",
         readme_marker: "B.U.D.",
         readme_tr_marker: "B.U.D.",
-        prod_file: "src/storage/bud3/registry.rs",
+        prod_file: "src/bud/registry.rs",
         prod_symbol: "pub enum ShareStatus",
         call_site_file: "src/execution/executor.rs",
         call_site_token: "ShareStatus",
-        test_file: "src/storage/bud3/registry.rs",
+        test_file: "src/bud/registry.rs",
         test_token: "ShareStatus",
     },
     ReadmeClaim {
