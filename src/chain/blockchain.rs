@@ -26,9 +26,6 @@ use crate::domain::{FinalityProof, Hash32};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
-use crate::settlement::anchor_production::AnchorEmission;
-use crate::settlement::cold_quorum::DeviceSignature;
-use crate::settlement::ColdWalletState;
 use crate::settlement::{merkle_root, GlobalBlockHeader};
 #[cfg(test)]
 use crate::settlement::{ProofVerificationError, VerifiedDomainEvent};
@@ -252,22 +249,10 @@ pub struct Blockchain {
     /// round that would validate them exists.
     early_finality_votes: EarlyFinalityVotes,
     pub metrics: Option<Arc<crate::core::metrics::Metrics>>,
-    /// The anchor emission trace, run on every
-    /// checkpoint header a committed block carries; the default is `GatedOff`
-    /// (skip).
-    pub anchor_emission: AnchorEmission,
-    /// The seals state recovery may trust: Root Seals and verified
-    /// anchors from the emission pipeline, finality checkpoints with a
-    /// verified ML-DSA QC. Read by the node's state recovery tick.
+    /// The seals state recovery may trust: deep locks and LDF certificates
+    /// the state recorded, and the finality checkpoints they cover. Read by
+    /// the node's state recovery tick.
     pub pq_source: crate::domain::PqCanonicalSource,
-    /// The weakest quantum class each emitted anchor window carried, so the
-    /// local recomputation of its aggregate root uses the class it was signed
-    /// with. Bounded, memory only.
-    anchor_classes: BTreeMap<u64, crate::crypto::facts::QuantumClass>,
-    /// The cold-wallet committee state, when the node
-    /// runs with a cold committee. `None` today; the rotation entry on this
-    /// chain exercises `cold_wallet` + `cold_quorum` through `pq_anchor`.
-    pub cold_wallet: Option<ColdWalletState>,
     /// The scheme and suite statuses of this chain. A fresh
     /// chain holds the genesis statuses of the scheme table; the only sources
     /// that move a status are the Frost Alarm, the cold committee emergency
@@ -1374,10 +1359,7 @@ impl Blockchain {
             shadow_auditor,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
-            anchor_emission: AnchorEmission::default(),
             pq_source: crate::domain::PqCanonicalSource::new(chain_id),
-            anchor_classes: BTreeMap::new(),
-            cold_wallet: None,
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             recovery_tracker: crate::validators::handover::RecoveryTracker::new(),
             reorg_anchors: init_reorg_anchors,
@@ -2364,9 +2346,8 @@ impl Blockchain {
     }
 
     /// Node-local follow-up of a committed block: archive the checkpoint
-    /// headers it committed, count them, and hand each to the PQ anchor
-    /// emission, whose mode rules are unchanged (`GatedOff` skips, Devnet
-    /// writes the line, `ProductionApproved` fails closed).
+    /// headers it committed, count them, and hand the LDF certificates and
+    /// deep lock of the state to the canonical source of state recovery.
     fn observe_committed_global_headers(&mut self, block: &Block) {
         let added = Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         for header in &added {
@@ -2409,133 +2390,42 @@ impl Blockchain {
             if let Some(metrics) = &self.metrics {
                 metrics.settlement_global_headers_sealed.inc();
             }
-            if let Err(e) = self.emit_anchor_for(header) {
-                tracing::error!(
-                    "anchor emission for global header {}: {e}",
-                    header.global_height
-                );
-            }
+            self.feed_ldf_to_pq_source();
         }
     }
 
-    /// The weakest quantum class among the active domains the header settles.
-    /// The class of a domain follows its consensus kind until its profile
-    /// reports observed schemes: composite ML-DSA-65 plus Ed25519 blocks
-    /// (`PoS`, BFT, `PoA`) are lattice based, proof of work and zk domains are
-    /// hash based, anything else is not assessed and counts as classical.
-    fn anchor_quantum_class(&self) -> crate::crypto::facts::QuantumClass {
-        crate::settlement::pq_anchor::weakest_domain_class(
-            self.state
-                .settlement
-                .domains
-                .active_domains()
-                .map(|d| &d.kind),
-        )
-    }
-
-    /// The PQ anchor emission for one committed header (Anchor V2,
-    ///). An anchor is due every 360 blocks: its leaves are the
-    /// headers the archive holds for the window ending at the checkpoint
-    /// (header hash, which commits the storage, identity and settlement
-    /// roots, plus the weakest quantum class of the settled domains). The
-    /// Root Seal follows every 3,600 blocks inside the pipeline.
-    fn emit_anchor_for(&mut self, header: &GlobalBlockHeader) -> Result<(), String> {
-        let height = header.checkpoint_height;
-        if self.anchor_emission.mode == crate::settlement::AnchorMode::GatedOff
-            || !crate::settlement::anchor_due(height)
-        {
-            return Ok(());
-        }
-        let quantum_class = self.anchor_quantum_class();
-        let mut leaves = self.anchor_window_leaves(height, quantum_class);
-        if leaves.is_empty() {
-            leaves.push(crate::settlement::AnchorLeaf {
-                finality_digest: header.calculate_hash_bytes(),
-                quantum_class,
-            });
-        }
-        let request = crate::settlement::EmissionRequest {
-            chain_id: self.chain_id,
-            height,
-            window_leaves: &leaves,
-            stark_root: None,
-            crossdomain_root: None,
-            key_epoch: self.anchor_emission.key_epoch,
-        };
-        let outcome = self
-            .anchor_emission
-            .on_checkpoint(&request)
-            .map_err(|e| format!("anchor emission: {e}"))?;
-        self.feed_pq_source(height, quantum_class, outcome);
-        Ok(())
-    }
-
-    /// The anchor leaves of the window ending at `height`: the archived
-    /// headers of the 360 blocks, oldest first, each with `quantum_class`.
-    fn anchor_window_leaves(
-        &self,
-        height: u64,
-        quantum_class: crate::crypto::facts::QuantumClass,
-    ) -> Vec<crate::settlement::AnchorLeaf> {
-        let window_start = height.saturating_sub(crate::settlement::ANCHOR_INTERVAL);
-        self.global_headers
-            .iter()
-            .filter(|h| h.checkpoint_height > window_start && h.checkpoint_height <= height)
-            .map(|h| crate::settlement::AnchorLeaf {
-                finality_digest: h.calculate_hash_bytes(),
-                quantum_class,
-            })
-            .collect()
-    }
-
-    /// Hand the anchor and the Root Seal one checkpoint produced to the
-    /// canonical source. The source verifies both again against the ledger.
-    fn feed_pq_source(
-        &mut self,
-        height: u64,
-        quantum_class: crate::crypto::facts::QuantumClass,
-        outcome: crate::settlement::anchor_production::CheckpointOutcome,
-    ) {
-        const MAX_ANCHOR_CLASSES: usize = 512;
-        let Some(ledger) = self.anchor_emission.ledger.clone() else {
-            return;
-        };
-        if outcome.anchored {
-            self.anchor_classes.insert(height, quantum_class);
-            while self.anchor_classes.len() > MAX_ANCHOR_CLASSES {
-                self.anchor_classes.pop_first();
-            }
-            if let Some(anchor) = self.anchor_emission.last_anchor.clone() {
-                if let Err(e) = self.pq_source.accept_anchor(&anchor, &ledger) {
-                    tracing::error!("canonical source refused the anchor at {height}: {e}");
+    /// Hand the LDF certificates and the deep lock the state recorded to the
+    /// canonical source of state recovery (Ephyra and Polyp). The state
+    /// verified both when it recorded them
+    /// ([`crate::consensus::ldf::LdfState::apply_certificate`],
+    /// [`crate::consensus::ldf::LdfState::apply_deep_lock`]).
+    fn feed_ldf_to_pq_source(&mut self) {
+        use crate::chain::state_recovery::stage::Stage;
+        let ldf = &self.state.settlement.ldf;
+        let certificates: Vec<(u64, [u8; 32])> =
+            ldf.certificates.iter().map(|(h, d)| (*h, *d)).collect();
+        let deep = ldf.deep_lock.as_ref().map(|d| (d.height(), d.digest()));
+        for (height, digest) in certificates {
+            if self.pq_source.canonical(Stage::Ephyra, height).is_none() {
+                if let Err(e) = self
+                    .pq_source
+                    .accept_ldf_certificate(self.chain_id, height, digest)
+                {
+                    tracing::error!("canonical source refused the certificate at {height}: {e}");
                 }
             }
         }
-        if outcome.sealed.is_some() {
-            if let Some(seal) = self.anchor_emission.seals.latest().cloned() {
-                if let Err(e) = self.pq_source.accept_root_seal(&seal, &ledger) {
-                    tracing::error!("canonical source refused the root seal at {height}: {e}");
+        if let Some((height, digest)) = deep {
+            if self
+                .pq_source
+                .latest_height(Stage::Polyp)
+                .is_none_or(|held| held < height)
+            {
+                if let Err(e) = self.pq_source.accept_deep_lock(height, digest) {
+                    tracing::error!("canonical source refused the deep lock at {height}: {e}");
                 }
             }
         }
-    }
-
-    /// The aggregate root this node recomputes for the anchor at `height`
-    /// from its own header archive, with the class the anchor was signed
-    /// with (the current class when this node did not record it).
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub(crate) fn local_anchor_root(&self, height: u64) -> AnchorWindowOutcome {
-        let class = self
-            .anchor_classes
-            .get(&height)
-            .copied()
-            .unwrap_or_else(|| self.anchor_quantum_class());
-        let digests: Vec<[u8; 32]> = self
-            .anchor_window_leaves(height, class)
-            .iter()
-            .map(crate::settlement::anchor_leaf_digest)
-            .collect();
-        AnchorWindowOutcome::from_leaves(&digests)
     }
 
     /// What the state recovery tick needs about one stage and height: the
@@ -2558,31 +2448,15 @@ impl Blockchain {
                 .and_then(|at| self.chain.get(at))
                 .and_then(|block| hex::decode(&block.hash).ok())
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()),
-            Stage::Ephyra => {
-                let window = self.local_anchor_root(height);
-                // One place reads the outcome, so "not reached" and "unsound"
-                // cannot drift apart at two call sites: a fault is logged and
-                // yields nothing to observe; an unreached window is silent.
-                match window {
-                    AnchorWindowOutcome::Root(root) => Some(root),
-                    // Not reached is not a fault, and it is not logged.
-                    AnchorWindowOutcome::NotYet => None,
-                    // An unsound window must not read as "nothing to observe".
-                    AnchorWindowOutcome::Fault(ref reason) => {
-                        tracing::error!(
-                            height,
-                            %reason,
-                            "anchor window is unsound; the tick has nothing valid to observe"
-                        );
-                        None
-                    }
-                }
-            }
+            Stage::Ephyra => self.state.settlement.ldf.certificates.get(&height).copied(),
             Stage::Polyp => self
-                .anchor_emission
-                .seals
-                .at(height)
-                .map(|seal| seal.digest()),
+                .state
+                .settlement
+                .ldf
+                .deep_lock
+                .as_ref()
+                .filter(|d| d.height() == height)
+                .map(crate::consensus::ldf::deep_lock::DeepLock::digest),
         };
         // a seal whose post-quantum families the alarm took out of the
         // scheme registry is not a source any more; the tick then descends to
@@ -2626,7 +2500,7 @@ impl Blockchain {
         })
     }
 
-    /// The latest Root Seal height (Polyp) and the latest verified anchor at
+    /// The latest deep lock height (Polyp) and the latest LDF certificate at
     /// or below `live` (Ephyra).
     #[must_use]
     pub fn pq_sealed_heights(&self, live: u64) -> (Option<u64>, Option<u64>) {
@@ -2680,11 +2554,13 @@ impl Blockchain {
         else {
             return;
         };
-        let schemes: &[SchemeId] = if with_bls {
-            &[SchemeId::BLS12381_MINSIG, SchemeId::ML_DSA_65]
-        } else {
-            &[SchemeId::ML_DSA_65]
-        };
+        let _ = with_bls;
+        // Only a checkpoint both lanes certified is canonical: the schemes
+        // behind it are the lanes' hash signatures.
+        if !self.state.settlement.ldf.certificates.contains_key(&height) {
+            return;
+        }
+        let schemes: &[SchemeId] = &crate::domain::pq_canonical::LDF_SCHEMES;
         if let Err(e) = self.pq_source.accept_finality(height, hash, schemes) {
             tracing::error!("canonical source refused the checkpoint at {height}: {e}");
         }
@@ -2795,13 +2671,13 @@ impl Blockchain {
     }
 
     /// Test harness only: append the preview header to the node-local
-    /// archive and emit its anchor, as the operator RPC used to. Production
-    /// headers are built by the transition of each checkpoint block
-    ///; `bud_sealGlobalHeader` is refused.
+    /// archive, as the operator RPC used to. Production headers are built by
+    /// the transition of each checkpoint block; `bud_sealGlobalHeader` is
+    /// refused.
     ///
     /// # Errors
     ///
-    /// The store's or the anchor emission's refusal.
+    /// The store's refusal.
     #[cfg(test)]
     pub fn seal_global_header(
         &mut self,
@@ -2817,89 +2693,8 @@ impl Blockchain {
         if let Some(metrics) = &self.metrics {
             metrics.settlement_global_headers_sealed.inc();
         }
-        self.emit_anchor_for(&header)?;
+        self.feed_ldf_to_pq_source();
         Ok(header)
-    }
-
-    /// The anchor key ledger of the genesis file, when it carries one.
-    #[must_use]
-    pub fn genesis_anchor_ledger(&self) -> Option<&crate::settlement::AnchorKeyLedger> {
-        self.genesis_config.anchor_ledger.as_ref()
-    }
-
-    /// Install the anchor emission pipeline of this node. The ledger
-    /// the emission signs against must be the ledger genesis carries; a node
-    /// cannot run production mode on a chain whose genesis has none, and the
-    /// development mode is refused on mainnet.
-    ///
-    /// # Errors
-    ///
-    /// The mismatch or the missing ledger, or an unreadable seal log.
-    pub fn configure_anchor_emission(
-        &mut self,
-        mut emission: AnchorEmission,
-    ) -> Result<(), String> {
-        use crate::settlement::AnchorMode;
-        let genesis_ledger = self.genesis_config.anchor_ledger.as_ref();
-        match (emission.mode, genesis_ledger, emission.ledger.as_ref()) {
-            (AnchorMode::GatedOff, _, _) => {}
-            (AnchorMode::Devnet, _, _)
-                if crate::core::chain_config::Network::from_chain_id(self.chain_id)
-                    == Some(crate::core::chain_config::Network::Mainnet) =>
-            {
-                return Err("anchor development mode is not allowed on mainnet".to_string());
-            }
-            (AnchorMode::ProductionApproved, None, _) => {
-                return Err(
-                    "anchor production mode needs the anchor_ledger of the genesis file"
-                        .to_string(),
-                );
-            }
-            (_, Some(genesis), Some(loaded)) if genesis.digest() != loaded.digest() => {
-                return Err(
-                    "the anchor emission ledger is not the ledger of the genesis file".to_string(),
-                );
-            }
-            (_, Some(_), None) => {
-                return Err("the anchor emission has no ledger but genesis carries one".to_string());
-            }
-            _ => {}
-        }
-        if emission.mode != AnchorMode::GatedOff {
-            emission
-                .resume_seal_log()
-                .map_err(|e| format!("anchor seal log: {e}"))?;
-        }
-        self.anchor_emission = emission;
-        Ok(())
-    }
-
-    /// Rotate the anchor signing key with the cold-wallet committee
-    /// (production entry): `pq_anchor`'s cold channel drives
-    /// `cold_wallet`'s quorum signature and `cold_quorum`'s verification. The
-    /// wallet must be configured on this chain; the committee is read from
-    /// its pinned trusted-device set (S2).
-    ///
-    /// WIRING: the operator entry for anchor key rotation; no actor or
-    /// RPC command drives a rotation yet, so until that door lands the
-    /// path is exercised through the chain tests.
-    pub fn rotate_anchor_key_with_committee(
-        &mut self,
-        at_height: u64,
-        reason: &str,
-        certificates: &[DeviceSignature],
-    ) -> Result<u32, String> {
-        let state = self
-            .cold_wallet
-            .as_mut()
-            .ok_or_else(|| "cold wallet not configured on this chain".to_string())?;
-        crate::settlement::pq_anchor::rotate_anchor_key_with_committee(
-            state,
-            at_height,
-            reason,
-            certificates,
-        )
-        .map_err(|e| format!("anchor key rotation: {e}"))
     }
 
     /// The height of the block this chain would apply next: the height the
@@ -10321,10 +10116,7 @@ impl Clone for Blockchain {
             shadow_auditor: self.shadow_auditor.clone(),
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: self.metrics.clone(),
-            anchor_emission: self.anchor_emission.clone(),
             pq_source: self.pq_source.clone(),
-            anchor_classes: self.anchor_classes.clone(),
-            cold_wallet: self.cold_wallet.clone(),
             scheme_registry: self.scheme_registry.clone(),
             recovery_tracker: self.recovery_tracker.clone(),
             reorg_anchors: Vec::new(),
@@ -10333,30 +10125,6 @@ impl Clone for Blockchain {
         }
     }
 }
-
-/// The aggregate root for a window of leaf digests, or `None` when the
-/// window holds no leaves at all.
-///
-/// Split out of [`Blockchain::local_anchor_root`] so the two outcomes an
-/// `Option` folds together stay apart: a window this node has no leaves for
-/// (`None`) and a window the aggregation refused ([`crate::settlement::AnchorError`],
-/// a zero leaf digest or a root that derived to zero). The second is an
-/// encoding failure. A recovery tick that reads it as "nothing here" forgets
-/// a commitment it actually holds.
-fn aggregate_local_anchor_root(
-    digests: &[[u8; 32]],
-) -> Result<Option<[u8; 32]>, crate::settlement::AnchorError> {
-    use crate::settlement::AnchorError;
-    match crate::settlement::aggregate_finality_roots(digests) {
-        Ok(root) => Ok(Some(root)),
-        Err(AnchorError::EmptyAggregation) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(test)]
-#[path = "local_anchor_root_tests.rs"]
-mod local_anchor_root_tests;
 
 #[cfg(test)]
 mod tests {
@@ -14901,42 +14669,5 @@ mod bond_and_reorg_tests {
             .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
-    }
-}
-
-/// What an anchor window produced: not yet reached, a root, or a fault.
-///
-/// `aggregate_finality_roots` answers with one `Result`, but its two error
-/// arms mean opposite things: `EmptyAggregation` is a fact about where the
-/// chain is, and `ZeroDigest` is a fault in this node. A caller that reads both
-/// as `None` cannot tell "nothing to anchor yet" from "cannot form a sound
-/// anchor", and the second one is the state a node must not sign from.
-///
-/// WIRING: the Ephyra stage of `pq_stage_observation` is the caller; the
-/// downstream tick that reports an unsound window instead of an absent one
-/// lands with the recovery wiring.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AnchorWindowOutcome {
-    /// The window holds no global headers yet. Nothing to anchor is correct.
-    NotYet,
-    /// The folded root over the window's leaves.
-    Root([u8; 32]),
-    /// The window exists but is unsound; the string names the field found zero.
-    Fault(String),
-}
-
-/// WIRING: `local_anchor_root` is the door - it folds a window through
-/// `from_leaves` and hands the outcome to the Ephyra stage of
-/// `pq_stage_observation`.
-impl AnchorWindowOutcome {
-    /// Fold a window's leaves the same way the settlement side folds them, and
-    /// keep the two error arms apart.
-    #[must_use]
-    pub fn from_leaves(leaves: &[[u8; 32]]) -> Self {
-        match aggregate_local_anchor_root(leaves) {
-            Ok(Some(root)) => Self::Root(root),
-            Ok(None) => Self::NotYet,
-            Err(err) => Self::Fault(format!("{err:?}")),
-        }
     }
 }

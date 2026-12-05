@@ -272,11 +272,9 @@ pub struct LightClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// WIRING: light-client surface - the sync doors that read it land with their wiring.
 pub enum TrustMode {
-    /// The validator majority: the trusted set's finality certificates (BLS
-    /// and ML-DSA-65 QC) and, across set changes, the handoff chain.
+    /// The two lane majorities: the trusted lane sets' LDF certificates and,
+    /// across set changes, the deep lock bridge chain.
     Committee,
-    /// The Budlum anchor key ledger: the last PQ anchor and the root seal.
-    Anchor,
 }
 
 impl TrustMode {
@@ -284,8 +282,9 @@ impl TrustMode {
     #[must_use]
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::Committee => "committee mode: trusts a two-thirds majority of the validator set",
-            Self::Anchor => "anchor mode: trusts the Budlum anchor key ledger",
+            Self::Committee => {
+                "committee mode: trusts a two-thirds majority of both lanes of the validator set"
+            }
         }
     }
 }

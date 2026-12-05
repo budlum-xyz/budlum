@@ -47,7 +47,7 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 |---|---|---|---|
 | User signature | ML-DSA-87 and Ed25519 (composite), SLH-DSA-SHAKE-256s recovery | module lattices and a classical group; hash-based for recovery | Category 5 |
 | Validator signature | ML-DSA-65 and Ed25519 (composite), BLS12-381 finality peer | module lattices; classical pairing for the peer only | Category 3 |
-| Anchor and seal | 2-of-3 ML-DSA-87 anchor, SLH-DSA-SHAKE-256s root seal, 3-of-6 SLH-DSA cold committee | module lattices and hashes; hashes only for the seals | Category 5 |
+| LDF finality | BPQS L5 (SHAKE-256) lane A, LMS (SHA-256) lane B, both lanes at two thirds | two independent hash families, no lattice | Category 5 |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |
 | Hashes | SHA-256, SHA3-256, Keccak-256 outside the VM | hash assumption | 256 bit output |

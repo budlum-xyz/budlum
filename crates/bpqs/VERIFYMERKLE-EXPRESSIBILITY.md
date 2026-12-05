@@ -9,9 +9,9 @@ code-verifiable on this tree today, ASSUMED = tagged, OPEN = routed.
 
 ## 1. What bar 4 actually requires
 
-Promotion bar item 4 (`docs/PQ_ANCHOR_RESEARCH.md` section 3): "the verify
-chain must be expressible within the VerifyMerkle opcode audit scope so
-the anchor verification stays auditable." The 2026-09-19 pre-registration
+Promotion bar item 4: "the verify chain must be expressible within the
+VerifyMerkle opcode audit scope so an in-circuit BPQS verification stays
+auditable." The 2026-09-19 pre-registration
 (section 5) pre-answered this as: the verify chain is Poseidon
 permutations + SELECT/compare, so no new opcode class is needed and the
 third-party audit scope does not widen. This analysis checks that claim
@@ -43,10 +43,9 @@ The BudZKVM primitive inventory the claim points at:
   a missing constraint. The file documents the binding gap that was
   already found once (round-64 output not bound to `merkle_current`;
   measured exploitable, fixed since, `rejects_verify_merkle_root_not_produced_by_the_path`)
-  and an address-wrap panic the fuzzer hit in about a second. Anchor
-  production mode itself is fail-closed pending the same audit
-  (`src/settlement/pq_anchor.rs`: "fails by construction until the
-  VerifyMerkle third-party opcode audit").
+  and an address-wrap panic the fuzzer hit in about a second. The LDF
+  lane A signature is verified natively by every node, so no consensus
+  path waits on this audit; only an in-circuit verification would.
 
 BPQS verify chain weight (PROVEN by construction in `crates/bpqs`):
 epoch derivation (one u64 divide), LEN x (w-1-d) chain steps (<= 67 x 15
@@ -129,8 +128,8 @@ set in the same engagement as the VerifyMerkle binding re-review.
 
 ## 5. Audit queue manifest (routing for the bar-3/bar-4 joint engagement)
 
-The single named audit package this document and `src/settlement/
-pq_anchor.rs` both wait on; each item names its evidence owner:
+The single named audit package an in-circuit BPQS verification waits on;
+each item names its evidence owner:
 
 -: VerifyMerkle opcode 0x1E re-review after the binding fix -
   includes `rejects_verify_merkle_root_not_produced_by_the_path` and

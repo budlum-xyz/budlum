@@ -1049,7 +1049,7 @@ fn ensure_domain_class_intake(
         .domains
         .observed(domain_id)
         .quantum_class()
-        .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind));
+        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
     if class != QuantumClass::Classical {
         return Ok(());
     }

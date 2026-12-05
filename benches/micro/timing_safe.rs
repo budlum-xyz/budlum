@@ -372,8 +372,14 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
             slh_samples,
             Box::new(|seed: &[u8], msg: &[u8]| {
                 black_box(
-                    pq::slh_dsa_sign(SchemeId::SLH_DSA_SHAKE_256S, seed, msg, ctx::SEAL_V1, None)
-                        .unwrap(),
+                    pq::slh_dsa_sign(
+                        SchemeId::SLH_DSA_SHAKE_256S,
+                        seed,
+                        msg,
+                        ctx::RECOVERY_V1,
+                        None,
+                    )
+                    .unwrap(),
                 );
             }),
             96,

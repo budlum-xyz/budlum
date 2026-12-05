@@ -32,11 +32,12 @@ pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
 pub const QC_V2: &[u8] = b"BDLM/QC/V2";
 /// Handoff Certificate.
 pub const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
-/// Anchor.
+/// Retired with the PQ anchor. The slot stays in the frozen table so the
+/// table indices of the golden vectors do not move.
 pub const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
-/// Root Seal.
+/// Retired with the Root Seal. Kept for the frozen table indices.
 pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
-/// Cold committee.
+/// Retired with the cold committee. Kept for the frozen table indices.
 pub const COLD_V1: &[u8] = b"BDLM/COLD/V1";
 /// Evidence.
 pub const EVIDENCE_V2: &[u8] = b"BDLM/EVIDENCE/V2";
@@ -60,7 +61,7 @@ pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
-/// Reseal certificate.
+/// Retired with the reseal certificate. Kept for the frozen table indices.
 pub const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
 /// Release signature.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).

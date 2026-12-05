@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 8bdbe0cc0fb7053777d18acbe58ba71854b563651c4994fb9d97b7fb23461d6f
+digest: 63b98f33cc45c88859f8aa009f6c3ce5dcdffd810a8224b136c0c963850b7e8f
 files: 183
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -158,7 +158,7 @@ src/gates/slashable_is_not_quietly_a_scheme_claim.rs	a0e1fe4f7b47c30a19fe949f113
 src/gates/source_reading.rs	48b407612a22c9b2fb033a8ab63db86e55d92070b12fdea39eef1a09824f1293
 src/gates/sources_are_whole.rs	5360fc298451b9702405dd5e7cd064598f2ebdf59d12a4ffcd422d057e726987
 src/gates/state_recovery_door.rs	20d3c14b2e2181628013c6d806d42b89e7907b9fb31b024a39b5d47747b3c3bc
-src/gates/suppressions_are_justified.rs	8c2641f1e83e947ff9e16d2659e03e54a68b6cfcfca0fdf9b56bafb66b9a73c1
+src/gates/suppressions_are_justified.rs	1aa13842fd4e3dafcf93d7817cd66658284d3a062dfa1b05ec0a9bb2922fb127
 src/gates/tee_trust_boundary_is_structural.rs	a1c903e6f3cae9a1df8d917bb5183ffe84e8b76e9831f468d22b90f9f6b7e843
 src/gates/test_modules_can_see_what_they_test.rs	912a91f696cf1bbf4c12a6eb61af9f7dc5f86d9673a0d6252969f354449c2cc2
 src/gates/testnet_runtime_hardening.rs	209859e767130deb7dd31df577e5fc225ae1b30e8b6ea0657e0a92c99d17441c

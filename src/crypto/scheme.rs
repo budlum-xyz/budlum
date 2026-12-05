@@ -44,9 +44,11 @@ impl SchemeId {
     /// FN-DSA-1024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const FN_DSA_1024: Self = Self(0x0302);
-    /// Budlum BPQS level 5 (research; reserved).
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// Budlum BPQS level 5 over SHAKE-256: the lane A signature of LDF.
     pub const BPQS_L5: Self = Self(0x0401);
+    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
+    /// signature of LDF.
+    pub const LMS_SHA256: Self = Self(0x0402);
     /// X25519MLKEM768, RFC 10024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const X25519_MLKEM768: Self = Self(0x1001);
@@ -317,8 +319,18 @@ pub const SCHEMES: &[SchemeInfo] = &[
         short: "bpqs-l5",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
-        genesis_status: SchemeStatus::Reserved,
+        genesis_status: SchemeStatus::Active,
         public_key_len: None,
+        signature_len: None,
+    },
+    SchemeInfo {
+        id: SchemeId::LMS_SHA256,
+        canonical: "lms-sha256-n32-w4",
+        short: "lms-sha256",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(56),
         signature_len: None,
     },
     SchemeInfo {

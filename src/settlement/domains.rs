@@ -106,6 +106,15 @@ pub enum SettlementTx {
 
     /// Universal Object Layer state write (closed by `ACTIVATION` until M7).
     ObjectLayer(Box<crate::object_layer::ObjectLayerTx>),
+    /// Anchor a notary batch root (`crate::settlement::notary`). Anyone may
+    /// anchor; the fee pays for the registry row. The next deep lock
+    /// certifies a state that holds it.
+    NotaryAnchor {
+        /// The batch root.
+        root: [u8; 32],
+        /// How many entries the batch holds.
+        entry_count: u64,
+    },
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -195,7 +204,7 @@ fn deliver_message(
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind))
+                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
         });
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
@@ -2080,6 +2089,14 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::DeliverMessage(delivery) => deliver_message(state, ctx, delivery),
         SettlementTx::ObjectLayer(uol_tx) => execute_object_layer_tx(state, ctx, uol_tx),
+        SettlementTx::NotaryAnchor { root, entry_count } => {
+            let height = state.current_block_height;
+            state
+                .settlement
+                .notary
+                .anchor(*root, *entry_count, height)
+                .map_err(|e| SettlementTxError::Refused(e.to_string()))
+        }
     }
 }
 

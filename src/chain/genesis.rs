@@ -231,15 +231,6 @@ pub struct GenesisConfig {
     #[serde(default)]
     pub bootstrap_domains: Vec<BootstrapDomainConfig>,
 
-    /// The PQ anchor key ledger of the ceremony: three
-    /// ML-DSA-87 anchor keys across at least two HSM vendors and the Root Seal
-    /// keys. A signature names a key by its slot here and carries no public
-    /// key. Absent until the anchor key ceremony; a mainnet or testnet node
-    /// cannot enter anchor production mode without it, and devnet derives its
-    /// own public development ledger (`AnchorEmission::devnet`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor_ledger: Option<crate::settlement::AnchorKeyLedger>,
-
     /// The validation reward pool flag of this chain (testnet item 8).
     ///
     /// `None` follows the network profile, which is what every ceremony file
@@ -300,7 +291,6 @@ impl Default for GenesisConfig {
             pq_scheme: Some(crate::crypto::primitives::PQ_SCHEME_ID.to_string()),
             bootstrap_domains: vec![],
             poa_authorities: Vec::new(),
-            anchor_ledger: None,
             reward_pool: None,
             aggregation: None,
             bns_primary_sellers: default_bns_primary_sellers(),
@@ -646,30 +636,6 @@ impl GenesisConfig {
         Ok(())
     }
 
-    /// The anchor key ledger, when genesis carries one, is well formed and is
-    /// the ledger of this chain. Absence is allowed here: the ledger
-    /// arrives with the anchor key ceremony, and production anchoring refuses
-    /// to start without it.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// # Errors
-    ///
-    /// Returns an error when the anchor-key ledger is present but malformed, or names a
-    /// chain other than this genesis.
-    pub fn validate_anchor_ledger(&self) -> Result<(), String> {
-        let Some(ledger) = &self.anchor_ledger else {
-            return Ok(());
-        };
-        if ledger.chain_id != self.chain_id {
-            return Err(format!(
-                "Genesis anchor ledger is for chain {}, this genesis is chain {}",
-                ledger.chain_id, self.chain_id
-            ));
-        }
-        ledger
-            .validate()
-            .map_err(|e| format!("Genesis anchor ledger refused: {e}"))
-    }
-
     /// The aggregation parameters of the chain: the default set, with the
     /// layer off, when the genesis names none.
     #[must_use]
@@ -695,7 +661,6 @@ impl GenesisConfig {
     pub fn validate_consensus_ceremony(&self, network: Network) -> Result<(), String> {
         self.validate_aggregation()?;
         self.validate_pq_scheme()?;
-        self.validate_anchor_ledger()?;
         self.validate_reward_pool_flag()?;
         if self.chain_id != network.chain_id().value() {
             return Err(format!(
@@ -1288,7 +1253,6 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: BootstrapDomainConfig::mainnet_defaults(),
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
         // mainnet: no pool until Ayaz fixes the schedule. The flag is
         // written rather than left to default so the ceremony file states the
         // decision, and a mainnet genesis asking for the pool is refused by
@@ -1327,7 +1291,6 @@ pub fn testnet_genesis() -> GenesisConfig {
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: vec![],
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
         // testnet: the reward pool is on, and genesis says so.
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
@@ -1373,7 +1336,6 @@ pub fn devnet_genesis() -> GenesisConfig {
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: vec![],
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
         // devnet: no distribution to fund a pool from.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,

@@ -1,7 +1,7 @@
 //! The post-quantum measurement tables.
 //!
 //! `cargo run --release --example pq_measure -- tables` prints the deterministic tables
-//! (sizes, QC blobs, signature capacity, daily seal traffic) as Markdown. `-- timings`
+//! (sizes, QC blobs, signature capacity, daily LDF signature traffic) as Markdown. `-- timings`
 //! prints the timing table, which depends on the machine and is therefore uploaded as a
 //! CI artifact and never compared by `pq-measure --check`. The `pq-measure` tool in
 //! `xtask/tools` splices the first output into `docs/pq/MEASUREMENTS.md`.
@@ -9,6 +9,10 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use budlum_bpqs::lms::LmsHeight;
+use budlum_bpqs::sign::BpqsSignature;
+use budlum_bpqs::ParamsL5;
+use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::consensus::qc::{qc_blob_max_bytes, QC_CHUNK_BYTES};
 use budlum_core::crypto::composite::{
     self, CompositeKeypair, CompositePublicKey, CompositeSignature,
@@ -16,16 +20,10 @@ use budlum_core::crypto::composite::{
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::pq;
 use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SuiteId, SCHEMES, SUITES};
-use budlum_core::settlement::pq_anchor::ANCHOR_INTERVAL;
-use budlum_core::settlement::root_seal::ROOT_SEAL_INTERVAL;
 use ed25519_dalek::{Signer, SigningKey};
 
 /// The body budget of, in bytes.
 const BODY_BUDGET: usize = 1_000_000;
-/// The shortest block interval the consensus accepts (`MIN_BLOCK_INTERVAL_MS`).
-const MIN_BLOCK_INTERVAL_MS: u64 = 1_000;
-/// Anchor signatures per anchor.
-const ANCHOR_SIGNATURES: usize = 2;
 /// Hot validator counts the QC table covers.
 const VALIDATOR_COUNTS: [usize; 6] = [50, 100, 200, 512, 750, 1000];
 
@@ -144,40 +142,40 @@ fn qc_table(out: &mut String) {
 }
 
 fn daily_table(out: &mut String) {
-    out.push_str("### Daily seal traffic\n\n");
-    let blocks_per_day = 86_400_000 / MIN_BLOCK_INTERVAL_MS;
-    let anchors = blocks_per_day / ANCHOR_INTERVAL;
-    let seals = blocks_per_day / ROOT_SEAL_INTERVAL;
-    let ml87 = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::ML_DSA_87)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let slh = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::SLH_DSA_SHAKE_256S)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let anchor_sig_bytes = ANCHOR_SIGNATURES * ml87;
+    out.push_str("### Daily LDF signature traffic\n\n");
+    let params = LdfParams::testnet();
+    let blocks_per_day = 86_400 / params.slot_secs;
+    let checkpoints = blocks_per_day / params.checkpoint_blocks;
+    let deep_locks = blocks_per_day / params.deep_lock_interval;
+    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_b = LmsHeight::H10.signature_len();
+    let seats = params.work_committee_seats as usize;
     let _ = writeln!(
         out,
-        "At the shortest accepted block interval ({MIN_BLOCK_INTERVAL_MS} ms) a day has {blocks_per_day} blocks, so the figures are the most a day can carry. The anchor interval is {ANCHOR_INTERVAL} blocks and the Root Seal interval {ROOT_SEAL_INTERVAL} blocks.\n"
+        "At the testnet slot ({} s) a day has {blocks_per_day} blocks. A checkpoint every {} blocks carries an LDF certificate; a deep lock every {} blocks repeats the certificate with the bridge signatures. Lane A signs with BPQS L5 (SHAKE-256), lane B with LMS H10 (SHA-256).\n",
+        params.slot_secs, params.checkpoint_blocks, params.deep_lock_interval
     );
     out.push_str(
         "| Item | Per day | Signature bytes each | Signature bytes per day |\n|---|---|---|---|\n",
     );
     let _ = writeln!(
         out,
-        "| Anchor (2 x ML-DSA-87) | {anchors} | {anchor_sig_bytes} | {} |",
-        anchors * anchor_sig_bytes as u64
+        "| Lane A attestation (BPQS L5, per signer) | {checkpoints} | {lane_a} | {} |",
+        checkpoints * lane_a as u64
     );
     let _ = writeln!(
         out,
-        "| Root Seal (SLH-DSA-SHAKE-256s) | {seals} | {slh} | {} |",
-        seals * slh as u64
+        "| Lane B attestation (LMS H10, {seats} seats) | {checkpoints} | {} | {} |",
+        seats * lane_b,
+        checkpoints * (seats * lane_b) as u64
     );
-    out.push_str("| Handoff Certificate | n/a | n/a | n/a |\n\n");
-    out.push_str("Signature bytes only: the digests, indices and headers of each record are not counted.\n\n");
+    let _ = writeln!(
+        out,
+        "| Deep lock bridge (LMS H10, {seats} seats) | {deep_locks} | {} | {} |",
+        seats * lane_b,
+        deep_locks * (seats * lane_b) as u64
+    );
+    out.push_str("\nSignature bytes only: the subjects, signer sets and headers of each record are not counted.\n\n");
 }
 
 fn median(mut samples: Vec<f64>) -> f64 {

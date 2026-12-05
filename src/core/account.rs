@@ -1808,9 +1808,7 @@ impl AccountState {
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| {
-                    crate::settlement::pq_anchor::domain_quantum_class(&source_domain.kind)
-                }),
+                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
         );
         if message.source_quantum_class != derived {
             return Err(format!(
@@ -6090,6 +6088,29 @@ impl AccountState {
         })
     }
 
+    /// The proof that notary batch `root` is anchored in this state: its
+    /// anchor record, its path in the notary registry, the registry's path in
+    /// the Module Root Tree and the opening of the state root
+    /// ([`crate::settlement::notary`]).
+    pub fn prove_notary_root(
+        &mut self,
+        root: &[u8; 32],
+    ) -> Option<(
+        crate::settlement::notary::NotaryAnchorRecord,
+        crate::core::module_tree::KeyedMerkleProof,
+        crate::core::module_tree::ModuleInclusion,
+        crate::settlement::notary::StateOpening,
+    )> {
+        let (record, registry_proof) = self.settlement.notary.prove(root)?;
+        let module = self.prove_module(crate::settlement::notary::NOTARY_MODULE_TAG)?;
+        let opening = crate::settlement::notary::StateOpening {
+            accounts_root: self.consensus_accounts_root(),
+            module_tree_root: self.module_tree_root(),
+            global_header_summary: self.global_header_summary,
+        };
+        Some((record, registry_proof, module, opening))
+    }
+
     /// Produce the canonical opening that connects the current consensus
     /// `accounts_root` to [`Self::calculate_state_root`].
     pub fn get_state_root_accounts_opening(&mut self) -> StateRootAccountsOpening {
@@ -6254,6 +6275,10 @@ impl AccountState {
         tree.insert("settlement_v1", self.settlement.root());
         tree.insert("ldf_v1", self.settlement.ldf.root());
         tree.insert("work_lane_v1", self.settlement.work_lane.root());
+        tree.insert(
+            crate::settlement::notary::NOTARY_MODULE_TAG,
+            self.settlement.notary.root(),
+        );
         tree.insert("governance_v1", self.governance.root());
         tree.insert(
             "domain_unfreeze_v1",

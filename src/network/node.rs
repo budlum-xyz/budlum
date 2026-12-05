@@ -2333,7 +2333,8 @@ impl Node {
     /// One state recovery tick against the finalized checkpoints.
     ///
     /// The canonical commitment of each stage comes from the post-quantum
-    /// source (Root Seal, verified anchor, finality checkpoint with its QC);
+    /// source (deep lock, LDF certificate, finality checkpoint with its
+    /// certificate);
     /// the held one is this node's own. [`StateRecoveryTick::observe`] decides
     /// and moves the reversion ledger. This method gathers the view and acts on the
     /// outcome: repair and revert open a sync round, alarms are logged as

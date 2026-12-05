@@ -938,7 +938,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            verify_in(&registry, scheme, &pk, MSG, ctx::SEAL_V1, &sig),
+            verify_in(&registry, scheme, &pk, MSG, ctx::EVIDENCE_V2, &sig),
             Err(PqError::Rejected)
         );
     }

@@ -1,12 +1,8 @@
 //! Public signing surface: the ceremony types and the three entry points
 //!
-//! WIRING: every public item here keys the cold-committee anchor flow -
-//! reached by `pq_anchor` when research bar item (2) lands (research line
-//! F2; crate header carries the full reference).
-//! the anchor flow will one day consume (`keygen_root`, `sign_at_height`,
-//! `verify_at_height`). RESEARCH ONLY - every call path here returns
-//! [`BpqsError`] and never panics, matching the production deny-lints this
-//! crate will eventually ship under.
+//! Lane A of the LDF certificate signs through this surface
+//! (`keygen_root`, `sign_at_height`, `verify_at_height`). Every call path
+//! returns [`BpqsError`] and never panics, under the production deny-lints.
 //!
 //! ## Ceremony cost, written down for the reviewer
 //!

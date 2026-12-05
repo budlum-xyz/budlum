@@ -1,39 +1,46 @@
-//! Quantum-safe hash-only notary timestamps chained to SLH-DSA Root Seals.
+//! Hash-only notary timestamps chained to deep locks.
 //!
-//! Any 32-byte digest (document, software release, or external state root) is
-//! committed into a SHA3-256 Merkle batch, included as a [`QuantumClass::Hash`]
-//! leaf inside a [`PqAnchor`], and anchored into the 3,600-block
-//! SLH-DSA-SHAKE-256s [`RootSeal`] chain.
+//! Any 32-byte digest (a document, a software release, an external state
+//! root) is committed into a SHA3-256 Merkle batch. The batch root is
+//! anchored on chain by a `SettlementTx::NotaryAnchor` into the
+//! [`NotaryRegistry`], whose root is the `notary_v1` leaf of the Module Root
+//! Tree. The next deep lock certifies a state root that holds it.
 //!
-//! Offline verification depends solely on SHA3-256 and SHAKE-256
-//! (`SLH-DSA-SHAKE-256s`): it makes no network calls and verifies no lattice
-//! signatures, so a verified timestamp remains valid even if lattice
-//! cryptography is broken.
+//! The offline proof ([`NotaryTimestampProof`]) is a chain of hashes from the
+//! entry to the state root a deep lock's LDF certificate signs:
 //!
-//! Honest boundary: software seal signing operates only in non-production modes
-//! (`AnchorMode::Devnet` / `AnchorMode::GatedOff`); production mode fails
-//! closed until the production anchor grant is enabled.
+//! ```text
+//! entry -> notary batch root -> notary_v1 module root -> module_tree_root
+//!       -> state root (accounts root, module_tree_root, header summary)
+//!       -> deep lock certificate subject, signed by 2/3 of both lanes
+//! ```
 //!
-//! WIRING: called directly by `src/bin/bud.rs` (`bud notary anchor` and
-//! `bud notary verify`) and verified by `tests/k7d_quantum_safe_notary_tests.rs`.
+//! Verification needs SHA3-256, SHA-256, SHAKE-256 and the lane set roots
+//! the verifier already trusts (from genesis or an earlier deep lock). It
+//! makes no network call and verifies no lattice signature: a verified
+//! timestamp stays valid even if lattice cryptography breaks. No fixed key
+//! outside the two lanes stands behind it.
+//!
+//! WIRING: anchored by `SettlementTx::NotaryAnchor`
+//! (`src/settlement/domains.rs`), proven by
+//! `AccountState::prove_notary_root`, used by `src/bin/bud.rs`
+//! (`bud notary batch`, `bud notary verify`) and verified by
+//! `tests/k7d_quantum_safe_notary_tests.rs`.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use subtle::ConstantTimeEq;
 
-use super::pq_anchor::{
-    aggregate_finality_roots, anchor_leaf_digest, build_anchor_inclusion_proof,
-    enforce_anchor_mode, AnchorError, AnchorInclusionProof, AnchorLeaf, AnchorMode, PqAnchor,
-    MAX_ANCHOR_MERKLE_DEPTH,
-};
-use super::root_seal::{
-    anchor_leaf, build_root_seal, period_anchors_root, seal_due, verify_root_seal, RootSeal,
-    SealError, SealKeys, SealSigner, MAX_SEAL_ANCHORS, ROOT_SEAL_INTERVAL,
-};
+use crate::consensus::ldf::deep_lock::DeepLock;
+use crate::consensus::ldf::lanes::LaneSet;
 use crate::consensus::merkle_tree::{
     combine_sha3, merkle_proof, merkle_root, odd_promotion_sentinel, promote_sha3,
 };
-use crate::crypto::facts::QuantumClass;
+use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::{verify_keyed, KeyedMerkle, KeyedMerkleProof, ModuleInclusion};
+use crate::settlement::global_block::LaneSetRoots;
 
 /// Maximum byte length of an optional human-readable notary label.
 const MAX_NOTARY_LABEL_BYTES: usize = 256;
@@ -41,14 +48,14 @@ const MAX_NOTARY_LABEL_BYTES: usize = 256;
 /// Maximum Merkle depth for a single notary batch (`2^32` entries).
 const MAX_NOTARY_MERKLE_DEPTH: usize = 32;
 
-/// Maximum number of subsequent chained Root Seals carried in one offline bundle.
-const MAX_NOTARY_CHAIN_EXTENSIONS: usize = 64;
+/// Domain tag of the notary registry's keyed tree.
+pub const NOTARY_REGISTRY_DOMAIN: &[u8] = b"BDLM_NOTARY_REGISTRY_V1";
 
-/// Maximum Merkle depth for anchors inside one Root Seal period (`ceil(log2(64)) = 6`).
-const MAX_SEAL_MERKLE_DEPTH: usize = 16;
+/// The Module Root Tree tag of the notary registry.
+pub const NOTARY_MODULE_TAG: &str = "notary_v1";
 
-/// Expected byte length of an SLH-DSA-SHAKE-256s public key (FIPS 205).
-const SLH_DSA_SHAKE_256S_PK_LEN: usize = 64;
+/// The most notary batch roots one chain keeps.
+pub const MAX_NOTARY_ROOTS: usize = 1 << 20;
 
 /// A single notarized digest entry committed at `height`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,66 +119,12 @@ pub struct NotaryInclusionProof {
     pub siblings: Vec<[u8; 32]>,
 }
 
-/// Merkle inclusion proof binding one [`PqAnchor`] to a [`RootSeal`]'s `anchors_root`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealAnchorInclusionProof {
-    /// Zero-based position of the anchor inside the seal's ordered anchor list.
-    pub anchor_index: u64,
-    /// Total number of anchors covered by the seal (`== seal.anchor_count`).
-    pub anchor_count: u64,
-    /// Sibling digests from anchor leaf layer up to `seal.anchors_root`.
-    pub siblings: Vec<[u8; 32]>,
-}
-
-/// Complete self-contained offline proof binding a digest to the SLH-DSA Root Seal chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotaryTimestampProof {
-    /// Operational mode under which the anchor/seal bundle was constructed.
-    pub anchor_mode: AnchorMode,
-    /// Inclusion of the document entry in the block's notary root.
-    pub notary_proof: NotaryInclusionProof,
-    /// The PQ anchor whose `aggregate_root` commits to the notary root.
-    pub anchor: PqAnchor,
-    /// Inclusion of the notary root leaf in `anchor.aggregate_root`.
-    pub anchor_proof: AnchorInclusionProof,
-    /// The SLH-DSA-SHAKE-256s Root Seal committing to `anchor`.
-    pub seal: RootSeal,
-    /// Inclusion of `anchor` in `seal.anchors_root`.
-    pub seal_proof: SealAnchorInclusionProof,
-    /// Optional subsequent Root Seals extending `seal` by `previous_seal == prev.digest()`.
-    #[serde(default)]
-    pub seal_chain: Vec<RootSeal>,
-}
-
-/// Verified offline timestamp metadata produced by [`verify_notary_proof_offline`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedNotaryTimestamp {
-    /// Verified 32-byte notarized digest.
-    pub document_digest: [u8; 32],
-    /// Block height at which the entry was recorded.
-    pub entry_height: u64,
-    /// Anchor height binding the notary batch.
-    pub anchor_height: u64,
-    /// Height of the Root Seal committing the anchor.
-    pub seal_height: u64,
-    /// Height of the newest verified seal in the bundle (`>= seal_height`).
-    pub latest_seal_height: u64,
-    /// Digest of the newest verified Root Seal.
-    pub latest_seal_digest: [u8; 32],
-    /// Verified entry label.
-    pub label: String,
-    /// Cryptographic assumption class relied on (always [`QuantumClass::Hash`]).
-    pub quantum_class: QuantumClass,
-    /// Mode tag recorded on the bundle.
-    pub anchor_mode: AnchorMode,
-}
-
-/// Failure reasons for notary anchoring and offline verification.
+/// Errors raised when building or verifying notary proofs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotaryError {
-    #[error("notary field `{field}` must not be all-zero")]
+    #[error("{field} must be a non-zero digest")]
     ZeroDigest { field: &'static str },
-    #[error("notary entry height must be positive")]
+    #[error("notary entry height must be at least 1")]
     ZeroHeight,
     #[error("notary label exceeds {MAX_NOTARY_LABEL_BYTES} bytes or contains control bytes")]
     InvalidLabel,
@@ -183,73 +136,296 @@ pub enum NotaryError {
     DigestMismatch,
     #[error("invalid Merkle inclusion proof: {0}")]
     InvalidMerkleProof(&'static str),
-    #[error("notary anchor leaf must use hash-only quantum class")]
-    NonHashAnchorClass,
     #[error("notary entry height {entry_height} exceeds anchor height {anchor_height}")]
     EntryAfterAnchor {
         entry_height: u64,
         anchor_height: u64,
     },
-    #[error("anchor chain_id {got} does not match expected {expected}")]
-    AnchorWrongChain { expected: u64, got: u64 },
-    #[error("anchor height {anchor_height} lies outside seal period ending at {seal_height}")]
-    AnchorOutsideSealPeriod {
+    #[error("anchor height {anchor_height} lies after the deep lock at {deep_lock_height}")]
+    AnchorAfterDeepLock {
         anchor_height: u64,
-        seal_height: u64,
+        deep_lock_height: u64,
     },
-    #[error("seal anchor count {seal_count} disagrees with proof count {proof_count}")]
-    SealCountMismatch { seal_count: u32, proof_count: u64 },
-    #[error("root seal verification failed: {0}")]
-    Seal(#[from] SealError),
-    #[error("anchor proof construction failed: {0}")]
-    Anchor(#[from] AnchorError),
-    #[error("root seal chain link broken at seal height {seal_height}")]
-    BrokenSealChain { seal_height: u64 },
-    #[error("too many chained root seals ({presented} > {MAX_NOTARY_CHAIN_EXTENSIONS})")]
-    TooManyChainExtensions { presented: usize },
-    #[error("production notary mode is gated off until production anchor approval")]
-    ProductionModeBlocked,
-    #[error("SLH-DSA-SHAKE-256s public key must be {SLH_DSA_SHAKE_256S_PK_LEN} bytes, got {got}")]
-    InvalidPublicKeyLength { got: usize },
+    #[error("the notary root is not in the notary registry root")]
+    NotInRegistry,
+    #[error("the notary registry root is not the notary_v1 leaf of the module tree")]
+    NotInModuleTree,
+    #[error("the opened state root is not the root the deep lock certifies")]
+    StateRootMismatch,
+    #[error("the proof's lane sets are not the trusted lane set roots")]
+    UntrustedLaneSets,
+    #[error("the deep lock is not on a deep lock height: {0}")]
+    NotDeepLockHeight(u64),
+    #[error("the deep lock certificate did not verify: {0}")]
+    Certificate(String),
+    #[error("the notary root {0} is already anchored")]
+    AlreadyAnchored(String),
+    #[error("the notary registry is full")]
+    RegistryFull,
 }
 
-/// Offline [`SealKeys`] backed by a single pinned SLH-DSA-SHAKE-256s public key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticSealKeySet {
-    key_index: u8,
-    public_key: Vec<u8>,
+/// One anchored batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotaryAnchorRecord {
+    /// The height of the block that anchored the batch.
+    pub height: u64,
+    /// How many entries the batch holds.
+    pub entry_count: u64,
 }
 
-impl StaticSealKeySet {
-    /// Construct a pinned single-slot key set for offline SLH-DSA-SHAKE-256s verification.
+impl NotaryAnchorRecord {
+    /// The value the registry tree holds for the batch root.
+    #[must_use]
+    pub fn leaf_value(&self) -> [u8; 32] {
+        hash_fields_bytes(&[
+            b"BDLM_NOTARY_ANCHOR_V1",
+            &self.height.to_le_bytes(),
+            &self.entry_count.to_le_bytes(),
+        ])
+    }
+}
+
+/// The notary batch roots anchored on chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotaryRegistry {
+    /// Anchored batch roots.
+    pub roots: BTreeMap<[u8; 32], NotaryAnchorRecord>,
+}
+
+impl NotaryRegistry {
+    /// Anchor `root` at `height`.
     ///
     /// # Errors
     ///
-    /// Returns [`NotaryError::InvalidPublicKeyLength`] if `public_key` is not 64 bytes.
-    pub fn new(key_index: u8, public_key: Vec<u8>) -> Result<Self, NotaryError> {
-        if public_key.len() != SLH_DSA_SHAKE_256S_PK_LEN {
-            return Err(NotaryError::InvalidPublicKeyLength {
-                got: public_key.len(),
+    /// [`NotaryError::ZeroDigest`], [`NotaryError::EmptyBatch`],
+    /// [`NotaryError::AlreadyAnchored`] or [`NotaryError::RegistryFull`].
+    pub fn anchor(
+        &mut self,
+        root: [u8; 32],
+        entry_count: u64,
+        height: u64,
+    ) -> Result<(), NotaryError> {
+        if root == [0u8; 32] {
+            return Err(NotaryError::ZeroDigest {
+                field: "notary root",
             });
         }
-        Ok(Self {
-            key_index,
-            public_key,
-        })
+        if entry_count == 0 {
+            return Err(NotaryError::EmptyBatch);
+        }
+        if self.roots.contains_key(&root) {
+            return Err(NotaryError::AlreadyAnchored(hex::encode(root)));
+        }
+        if self.roots.len() >= MAX_NOTARY_ROOTS {
+            return Err(NotaryError::RegistryFull);
+        }
+        self.roots.insert(
+            root,
+            NotaryAnchorRecord {
+                height,
+                entry_count,
+            },
+        );
+        Ok(())
+    }
+
+    fn tree(&self) -> KeyedMerkle {
+        let mut tree = KeyedMerkle::new(NOTARY_REGISTRY_DOMAIN);
+        for (root, record) in &self.roots {
+            tree.insert(root.to_vec(), record.leaf_value());
+        }
+        tree
+    }
+
+    /// The `notary_v1` leaf of the Module Root Tree.
+    #[must_use]
+    pub fn root(&self) -> [u8; 32] {
+        self.tree().root()
+    }
+
+    /// The registry inclusion of `root`.
+    #[must_use]
+    pub fn prove(&self, root: &[u8; 32]) -> Option<(NotaryAnchorRecord, KeyedMerkleProof)> {
+        let record = *self.roots.get(root)?;
+        Some((record, self.tree().prove(root)?))
     }
 }
 
-impl SealKeys for StaticSealKeySet {
-    fn seal_key(&self, index: u8) -> Option<&[u8]> {
-        (index == self.key_index).then_some(self.public_key.as_slice())
-    }
+/// A batch built off chain: its root and one proof per entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotaryBatch {
+    /// The batch root a `NotaryAnchor` transaction anchors.
+    pub root: [u8; 32],
+    /// One inclusion proof per entry, in entry order.
+    pub proofs: Vec<NotaryInclusionProof>,
+}
 
-    fn seal_key_suspended(&self, _index: u8, _key_epoch: u32) -> bool {
-        false
+/// Build the batch of `entries`.
+///
+/// # Errors
+///
+/// [`NotaryError`] for an empty batch or an invalid entry.
+pub fn build_notary_batch(entries: &[NotaryEntry]) -> Result<NotaryBatch, NotaryError> {
+    if entries.is_empty() {
+        return Err(NotaryError::EmptyBatch);
+    }
+    let mut proofs = Vec::with_capacity(entries.len());
+    let mut root = [0u8; 32];
+    for i in 0..entries.len() {
+        let (r, proof) = build_notary_inclusion_proof(entries, i)?;
+        root = r;
+        proofs.push(proof);
+    }
+    Ok(NotaryBatch { root, proofs })
+}
+
+/// The opening of a state root: what it is hashed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateOpening {
+    /// The accounts root.
+    pub accounts_root: [u8; 32],
+    /// The Module Root Tree root.
+    pub module_tree_root: [u8; 32],
+    /// The hash of the latest checkpoint header (zero before the first).
+    pub global_header_summary: [u8; 32],
+}
+
+impl StateOpening {
+    /// The state root this opening hashes to.
+    #[must_use]
+    pub fn state_root(&self) -> [u8; 32] {
+        let body = crate::core::account::AccountState::body_from_roots(
+            &self.accounts_root,
+            &self.module_tree_root,
+        );
+        crate::core::account::AccountState::root_from_opening(&body, &self.global_header_summary)
     }
 }
 
-/// Bijective SHA3-256 Merkle inclusion verifier matching `pq_anchor_verify.rs`.
+/// A self-contained offline proof binding a digest to a deep lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotaryTimestampProof {
+    /// The entry and its path to the batch root.
+    pub entry: NotaryInclusionProof,
+    /// The batch root.
+    pub notary_root: [u8; 32],
+    /// The anchor record of the batch.
+    pub anchor: NotaryAnchorRecord,
+    /// The batch root's path in the notary registry.
+    pub registry_proof: KeyedMerkleProof,
+    /// The notary registry root's path in the Module Root Tree.
+    pub module: ModuleInclusion,
+    /// The opening of the certified state root.
+    pub state: StateOpening,
+    /// The deep lock whose certificate signs the state root.
+    pub deep_lock: DeepLock,
+    /// Lane A at the deep lock.
+    pub lane_a: LaneSet,
+    /// The work-lane committee at the deep lock.
+    pub committee: LaneSet,
+}
+
+/// What an offline verification establishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedNotaryTimestamp {
+    /// The notarized digest.
+    pub document_digest: [u8; 32],
+    /// The entry's own height.
+    pub entry_height: u64,
+    /// The height of the block that anchored the batch.
+    pub anchored_height: u64,
+    /// The deep lock height that certifies it.
+    pub deep_lock_height: u64,
+    /// The deep lock digest.
+    pub deep_lock_digest: [u8; 32],
+}
+
+/// Verify `proof` offline.
+///
+/// `trusted` are the lane set roots the verifier already holds (genesis or
+/// an earlier deep lock), `policy_id` the finality policy and `interval` the
+/// deep lock interval of the network.
+///
+/// # Errors
+///
+/// [`NotaryError`] naming the first link that does not hold.
+pub fn verify_notary_proof_offline(
+    proof: &NotaryTimestampProof,
+    expected_digest: Option<[u8; 32]>,
+    trusted: &LaneSetRoots,
+    policy_id: u32,
+    interval: u64,
+) -> Result<VerifiedNotaryTimestamp, NotaryError> {
+    let entry = &proof.entry.entry;
+    entry.validate()?;
+    if let Some(expected) = expected_digest {
+        if !bool::from(entry.document_digest.ct_eq(&expected)) {
+            return Err(NotaryError::DigestMismatch);
+        }
+    }
+    verify_sha3_merkle_inclusion(
+        entry.leaf_digest(),
+        proof.entry.leaf_index,
+        proof.entry.leaf_count,
+        &proof.entry.siblings,
+        &proof.notary_root,
+        MAX_NOTARY_MERKLE_DEPTH,
+    )?;
+    if proof.entry.leaf_count != proof.anchor.entry_count {
+        return Err(NotaryError::InvalidMerkleProof(
+            "batch size disagrees with the anchored entry count",
+        ));
+    }
+    if entry.height > proof.anchor.height {
+        return Err(NotaryError::EntryAfterAnchor {
+            entry_height: entry.height,
+            anchor_height: proof.anchor.height,
+        });
+    }
+    if !verify_keyed(
+        NOTARY_REGISTRY_DOMAIN,
+        &proof.module.module_root,
+        &proof.notary_root,
+        &proof.anchor.leaf_value(),
+        &proof.registry_proof,
+    ) {
+        return Err(NotaryError::NotInRegistry);
+    }
+    if proof.module.tag != NOTARY_MODULE_TAG || !proof.module.verify(&proof.state.module_tree_root)
+    {
+        return Err(NotaryError::NotInModuleTree);
+    }
+    let subject = &proof.deep_lock.certificate.subject;
+    if proof.state.state_root() != subject.state_root {
+        return Err(NotaryError::StateRootMismatch);
+    }
+    if proof.anchor.height > subject.height {
+        return Err(NotaryError::AnchorAfterDeepLock {
+            anchor_height: proof.anchor.height,
+            deep_lock_height: subject.height,
+        });
+    }
+    if proof.lane_a.root() != trusted.lane_a || proof.committee.root() != trusted.lane_b {
+        return Err(NotaryError::UntrustedLaneSets);
+    }
+    if interval == 0 || subject.height == 0 || subject.height % interval != 0 {
+        return Err(NotaryError::NotDeepLockHeight(subject.height));
+    }
+    proof
+        .deep_lock
+        .certificate
+        .verify(&proof.lane_a, &proof.committee, policy_id)
+        .map_err(|e| NotaryError::Certificate(format!("{e:?}")))?;
+    Ok(VerifiedNotaryTimestamp {
+        document_digest: entry.document_digest,
+        entry_height: entry.height,
+        anchored_height: proof.anchor.height,
+        deep_lock_height: subject.height,
+        deep_lock_digest: proof.deep_lock.digest(),
+    })
+}
+
+/// Bijective SHA3-256 Merkle inclusion verifier for notary batches.
 fn verify_sha3_merkle_inclusion(
     leaf_digest: [u8; 32],
     leaf_index: u64,
@@ -380,279 +556,60 @@ fn build_notary_inclusion_proof(
     ))
 }
 
-/// Build the Merkle inclusion proof for `period_anchors[anchor_index]` inside
-/// the Root Seal period ending at `seal_height`.
-fn build_seal_anchor_inclusion_proof(
-    seal_height: u64,
-    period_anchors: &[PqAnchor],
-    anchor_index: usize,
-) -> Result<SealAnchorInclusionProof, NotaryError> {
-    let (_root, count) = period_anchors_root(seal_height, period_anchors)?;
-    if anchor_index >= period_anchors.len() {
-        return Err(NotaryError::IndexOutOfRange {
-            index: anchor_index,
-            count: period_anchors.len(),
-        });
-    }
-    let leaves: Vec<[u8; 32]> = period_anchors.iter().map(anchor_leaf).collect();
-    let siblings = merkle_proof(&leaves, anchor_index, combine_sha3, promote_sha3).ok_or(
-        NotaryError::IndexOutOfRange {
-            index: anchor_index,
-            count: period_anchors.len(),
-        },
-    )?;
-    Ok(SealAnchorInclusionProof {
-        anchor_index: u64::try_from(anchor_index)
-            .map_err(|_| NotaryError::InvalidMerkleProof("anchor index overflows u64"))?,
-        anchor_count: u64::from(count),
-        siblings,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Parameters for anchoring a notary batch into a fresh SLH-DSA Root Seal bundle.
-pub struct NotaryAnchorRequest<'a> {
-    pub mode: AnchorMode,
-    pub chain_id: u64,
-    pub anchor_height: u64,
-    pub seal_height: u64,
-    pub key_epoch: u32,
-    pub key_index: u8,
-    pub previous_seal: Option<&'a RootSeal>,
-    pub extra_anchor_leaves: &'a [AnchorLeaf],
-    pub extra_period_anchors: &'a [PqAnchor],
-}
-
-/// Anchor a batch of [`NotaryEntry`] items into a `PqAnchor` and SLH-DSA-SHAKE-256s
-/// [`RootSeal`], returning the offline-verifiable proof for `entries[entry_index]`.
-///
-/// # Errors
-///
-/// Refuses production mode when unapproved, invalid entries, heights outside
-/// the seal period, or seal signing errors.
-pub fn anchor_notary_entries(
-    req: &NotaryAnchorRequest<'_>,
-    entries: &[NotaryEntry],
-    entry_index: usize,
-    signer: &dyn SealSigner,
-) -> Result<NotaryTimestampProof, NotaryError> {
-    if enforce_anchor_mode(req.mode).is_err() {
-        return Err(NotaryError::ProductionModeBlocked);
-    }
-    if !seal_due(req.seal_height) {
-        return Err(NotaryError::Seal(SealError::HeightNotOnBoundary {
-            height: req.seal_height,
-        }));
-    }
-    let period_start = req.seal_height - ROOT_SEAL_INTERVAL;
-    if req.anchor_height <= period_start || req.anchor_height > req.seal_height {
-        return Err(NotaryError::AnchorOutsideSealPeriod {
-            anchor_height: req.anchor_height,
-            seal_height: req.seal_height,
-        });
+    fn entries(n: u8) -> Vec<NotaryEntry> {
+        (1..=n)
+            .map(|i| NotaryEntry {
+                document_digest: [i; 32],
+                height: u64::from(i),
+                label: format!("doc-{i}"),
+            })
+            .collect()
     }
 
-    let (notary_root, notary_proof) = build_notary_inclusion_proof(entries, entry_index)?;
-    if notary_proof.entry.height > req.anchor_height {
-        return Err(NotaryError::EntryAfterAnchor {
-            entry_height: notary_proof.entry.height,
-            anchor_height: req.anchor_height,
-        });
-    }
-
-    let mut anchor_leaves = Vec::with_capacity(1 + req.extra_anchor_leaves.len());
-    anchor_leaves.push(AnchorLeaf {
-        finality_digest: notary_root,
-        quantum_class: QuantumClass::Hash,
-    });
-    anchor_leaves.extend_from_slice(req.extra_anchor_leaves);
-
-    let leaf_digests: Vec<[u8; 32]> = anchor_leaves.iter().map(anchor_leaf_digest).collect();
-    let aggregate_root = aggregate_finality_roots(&leaf_digests)?;
-    let anchor_proof = build_anchor_inclusion_proof(&anchor_leaves, 0)?;
-
-    let anchor = PqAnchor {
-        chain_id: req.chain_id,
-        height: req.anchor_height,
-        aggregate_root,
-        stark_root: None,
-        crossdomain_root: None,
-        key_epoch: req.key_epoch,
-        signatures: Vec::new(),
-    };
-
-    let mut period_anchors: Vec<PqAnchor> = req.extra_period_anchors.to_vec();
-    period_anchors.push(anchor.clone());
-    period_anchors.sort_by_key(|a| a.height);
-    if period_anchors.len() > MAX_SEAL_ANCHORS {
-        return Err(NotaryError::Seal(SealError::TooManyAnchors {
-            max: MAX_SEAL_ANCHORS,
-            presented: period_anchors.len(),
-        }));
-    }
-    let anchor_idx = period_anchors
-        .iter()
-        .position(|a| a.height == anchor.height && a.aggregate_root == anchor.aggregate_root)
-        .ok_or(NotaryError::InvalidMerkleProof(
-            "constructed anchor missing from period list",
-        ))?;
-
-    let seal = build_root_seal(
-        req.chain_id,
-        req.seal_height,
-        &period_anchors,
-        req.previous_seal,
-        req.key_epoch,
-        req.key_index,
-        signer,
-    )?;
-    let seal_proof =
-        build_seal_anchor_inclusion_proof(req.seal_height, &period_anchors, anchor_idx)?;
-
-    Ok(NotaryTimestampProof {
-        anchor_mode: req.mode,
-        notary_proof,
-        anchor,
-        anchor_proof,
-        seal,
-        seal_proof,
-        seal_chain: Vec::new(),
-    })
-}
-
-/// Verify a [`NotaryTimestampProof`] completely offline using only SHA3-256 and
-/// SLH-DSA-SHAKE-256s (zero lattice assumptions, zero network calls).
-///
-/// # Errors
-///
-/// Fails closed on any tampered digest, invalid Merkle proof geometry, wrong
-/// chain/epoch/period, non-hash anchor class, invalid SLH-DSA signature, or
-/// broken Root Seal hash chain.
-pub fn verify_notary_proof_offline(
-    proof: &NotaryTimestampProof,
-    expected_digest: Option<[u8; 32]>,
-    chain_id: u64,
-    keys: &dyn SealKeys,
-    current_key_epoch: u32,
-) -> Result<VerifiedNotaryTimestamp, NotaryError> {
-    if proof.seal_chain.len() > MAX_NOTARY_CHAIN_EXTENSIONS {
-        return Err(NotaryError::TooManyChainExtensions {
-            presented: proof.seal_chain.len(),
-        });
-    }
-
-    // 1. Validate entry invariants and optional caller-supplied digest match.
-    proof.notary_proof.entry.validate()?;
-    if let Some(expected) = expected_digest {
-        if bool::from(expected.ct_eq(&[0u8; 32])) {
-            return Err(NotaryError::ZeroDigest {
-                field: "expected_digest",
-            });
+    #[test]
+    fn every_entry_of_a_batch_proves_against_its_root() {
+        for n in 1..=9u8 {
+            let batch = build_notary_batch(&entries(n)).unwrap();
+            for p in &batch.proofs {
+                verify_sha3_merkle_inclusion(
+                    p.entry.leaf_digest(),
+                    p.leaf_index,
+                    p.leaf_count,
+                    &p.siblings,
+                    &batch.root,
+                    MAX_NOTARY_MERKLE_DEPTH,
+                )
+                .unwrap();
+            }
         }
-        if !bool::from(proof.notary_proof.entry.document_digest.ct_eq(&expected)) {
-            return Err(NotaryError::DigestMismatch);
-        }
+        assert_eq!(build_notary_batch(&[]), Err(NotaryError::EmptyBatch));
     }
 
-    // 2. Anchor leaf must declare hash-only security and commit to notary_root.
-    if proof.anchor_proof.leaf.quantum_class != QuantumClass::Hash {
-        return Err(NotaryError::NonHashAnchorClass);
+    #[test]
+    fn the_registry_anchors_once_and_proves() {
+        let mut r = NotaryRegistry::default();
+        let before = r.root();
+        r.anchor([1; 32], 3, 10).unwrap();
+        assert_ne!(r.root(), before);
+        assert!(matches!(
+            r.anchor([1; 32], 3, 11),
+            Err(NotaryError::AlreadyAnchored(_))
+        ));
+        assert!(matches!(
+            r.anchor([0; 32], 3, 11),
+            Err(NotaryError::ZeroDigest { .. })
+        ));
+        let (rec, proof) = r.prove(&[1; 32]).unwrap();
+        assert!(verify_keyed(
+            NOTARY_REGISTRY_DOMAIN,
+            &r.root(),
+            &[1; 32],
+            &rec.leaf_value(),
+            &proof
+        ));
     }
-    let notary_root = proof.anchor_proof.leaf.finality_digest;
-    if bool::from(notary_root.ct_eq(&[0u8; 32])) {
-        return Err(NotaryError::ZeroDigest {
-            field: "notary_root",
-        });
-    }
-    verify_sha3_merkle_inclusion(
-        proof.notary_proof.entry.leaf_digest(),
-        proof.notary_proof.leaf_index,
-        proof.notary_proof.leaf_count,
-        &proof.notary_proof.siblings,
-        &notary_root,
-        MAX_NOTARY_MERKLE_DEPTH,
-    )?;
-
-    // 3. Verify notary_root leaf inclusion in PqAnchor.aggregate_root (pure SHA3-256).
-    if proof.anchor.chain_id != chain_id {
-        return Err(NotaryError::AnchorWrongChain {
-            expected: chain_id,
-            got: proof.anchor.chain_id,
-        });
-    }
-    if proof.notary_proof.entry.height > proof.anchor.height {
-        return Err(NotaryError::EntryAfterAnchor {
-            entry_height: proof.notary_proof.entry.height,
-            anchor_height: proof.anchor.height,
-        });
-    }
-    verify_sha3_merkle_inclusion(
-        anchor_leaf_digest(&proof.anchor_proof.leaf),
-        proof.anchor_proof.leaf_index,
-        proof.anchor_proof.leaf_count,
-        &proof.anchor_proof.siblings,
-        &proof.anchor.aggregate_root,
-        MAX_ANCHOR_MERKLE_DEPTH,
-    )?;
-
-    // 4. Verify PqAnchor lies inside the Root Seal's 3,600-block period and
-    //    its leaf digest is included in RootSeal.anchors_root (pure SHA3-256).
-    if !seal_due(proof.seal.seal_height) {
-        return Err(NotaryError::Seal(SealError::HeightNotOnBoundary {
-            height: proof.seal.seal_height,
-        }));
-    }
-    let period_start = proof.seal.seal_height - ROOT_SEAL_INTERVAL;
-    if proof.anchor.height <= period_start || proof.anchor.height > proof.seal.seal_height {
-        return Err(NotaryError::AnchorOutsideSealPeriod {
-            anchor_height: proof.anchor.height,
-            seal_height: proof.seal.seal_height,
-        });
-    }
-    if proof.seal_proof.anchor_count != u64::from(proof.seal.anchor_count) {
-        return Err(NotaryError::SealCountMismatch {
-            seal_count: proof.seal.anchor_count,
-            proof_count: proof.seal_proof.anchor_count,
-        });
-    }
-    verify_sha3_merkle_inclusion(
-        anchor_leaf(&proof.anchor),
-        proof.seal_proof.anchor_index,
-        proof.seal_proof.anchor_count,
-        &proof.seal_proof.siblings,
-        &proof.seal.anchors_root,
-        MAX_SEAL_MERKLE_DEPTH,
-    )?;
-
-    // 5. Verify SLH-DSA-SHAKE-256s Root Seal signature (hash-only).
-    verify_root_seal(&proof.seal, chain_id, keys, current_key_epoch, None)?;
-
-    // 6. Verify any chained successor seals in strict ascending order.
-    let mut latest = &proof.seal;
-    for next in &proof.seal_chain {
-        if next.seal_height <= latest.seal_height {
-            return Err(NotaryError::BrokenSealChain {
-                seal_height: next.seal_height,
-            });
-        }
-        let expected_link = latest.digest();
-        if !bool::from(next.previous_seal.ct_eq(&expected_link)) {
-            return Err(NotaryError::BrokenSealChain {
-                seal_height: next.seal_height,
-            });
-        }
-        verify_root_seal(next, chain_id, keys, current_key_epoch, None)?;
-        latest = next;
-    }
-
-    Ok(VerifiedNotaryTimestamp {
-        document_digest: proof.notary_proof.entry.document_digest,
-        entry_height: proof.notary_proof.entry.height,
-        anchor_height: proof.anchor.height,
-        seal_height: proof.seal.seal_height,
-        latest_seal_height: latest.seal_height,
-        latest_seal_digest: latest.digest(),
-        label: proof.notary_proof.entry.label.clone(),
-        quantum_class: QuantumClass::Hash,
-        anchor_mode: proof.anchor_mode,
-    })
 }

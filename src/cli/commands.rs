@@ -384,10 +384,6 @@ pub struct NodeConfig {
     /// feature; without it there is nothing to suppress).
     #[arg(long)]
     pub features_archive_mode: bool,
-
-    /// `[anchor]` section: the PQ anchor emission of this node.
-    #[arg(skip)]
-    pub anchor: AnchorSection,
     // --- Outbound bridge (relayer) ---
     //
     // `RelayerWorker::with_adapters` existed and nothing called it, because
@@ -501,7 +497,6 @@ impl Default for NodeConfig {
             features_pruning: false,
             features_verify_merkle: false,
             features_archive_mode: false,
-            anchor: AnchorSection::default(),
         }
     }
 }
@@ -520,7 +515,6 @@ pub struct FileConfig {
     pub validator: Option<ValidatorSection>,
     pub features: Option<FeaturesSection>,
     pub consensus: Option<ConsensusSection>, // for integration of other sections
-    pub anchor: Option<AnchorSection>,
     pub compat: Option<CompatSection>,
 }
 
@@ -557,51 +551,6 @@ pub struct CompatGatewayListenerSection {
     pub enabled: Option<bool>,
     pub listener: Option<String>,
     pub rest_listener: Option<String>,
-}
-
-/// The `[anchor]` section: how this node emits PQ anchors.
-///
-/// `mode = "off"` (default) emits nothing. `"devnet"` signs with the public
-/// development keys and refuses any chain but devnet. `"production"` signs
-/// with the node's own HSM keys, needs the genesis `anchor_ledger`, a key
-/// ceremony record attested by the cold committee and a passing self-test.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorSection {
-    /// off | devnet | production
-    pub mode: Option<String>,
-    /// Node-local anchor log (JSONL); the seal log sits next to it.
-    pub log_path: Option<String>,
-    /// The ceremony record JSON file (production).
-    pub ceremony_file: Option<String>,
-    /// The cold wallet committee file that attests the ceremony (production).
-    pub cold_committee_file: Option<String>,
-    /// PKCS#11 token holding this node's anchor and seal keys (production).
-    pub pkcs11: Option<AnchorPkcs11Section>,
-}
-
-/// The token and the key objects of the anchor signers of this node.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorPkcs11Section {
-    pub module_path: Option<String>,
-    pub slot_id: Option<u64>,
-    pub token_pin_env: Option<String>,
-    /// One entry per ledger slot this node signs for.
-    pub anchor_keys: Option<Vec<AnchorKeyLabel>>,
-    /// Label of the SLH-DSA-SHAKE-256s Root Seal key object.
-    pub seal_key_label: Option<String>,
-}
-
-/// The key object of one anchor ledger slot.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorKeyLabel {
-    pub slot: u8,
-    pub label: String,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -1139,10 +1088,6 @@ impl NodeConfig {
             if let Some(mobile) = features.mobile_mode {
                 self.mobile_mode = mobile;
             }
-        }
-
-        if let Some(anchor) = fc.anchor {
-            self.anchor = anchor;
         }
 
         if let Some(consensus) = fc.consensus {

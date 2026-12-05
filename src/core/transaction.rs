@@ -4321,6 +4321,11 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 .unwrap_or_else(|_| b"budlum/object-layer/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
+        SettlementTx::NotaryAnchor { root, entry_count } => {
+            put_u8(out, 11);
+            put_fixed(out, root);
+            put_u64(out, *entry_count);
+        }
     }
 }
 

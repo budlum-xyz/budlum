@@ -64,21 +64,19 @@ between nodes.
 Evidence: pinned genesis digests of the canary set, commit and reveal tests,
 alarm effect tests per level.
 
-## A4 PUL-Lite, Seal Layer, regeneration
+## A4 PUL-Lite, LDF, regeneration
 
 Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the Handoff Certificate
-(`src/consensus/handoff.rs`), Anchor V2 and its ledger
-(`src/settlement/pq_anchor.rs`, `pq_anchor_verify.rs`, `anchor_ledger.rs`,
-`anchor_production.rs`), the Root Seal (`src/settlement/root_seal.rs`), the
-cold committee (`src/settlement/cold_quorum.rs`), resealing
-(`src/settlement/reseal.rs`), and regeneration
-(`src/domain/pq_canonical.rs`, `regen_health.rs`, `regen_mempool.rs`,
-`regeneration_stage.rs`).
+(`src/consensus/handoff.rs`), the LDF dual-lane finality
+(`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
+lock, echo, leak), the LMS signer (`crates/bpqs/src/lms.rs`), and
+regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
+`regen_mempool.rs`, `regeneration_stage.rs`).
 
-Threat: a witness deleted before finality, a below-threshold anchor or handoff
-accepted, a node regenerated onto a fork from a classical or unsigned source,
-an honest block lost during a lattice-alarm reseal.
+Threat: a witness deleted before finality, a one-lane certificate, a deep lock
+without its bridge, or a below-threshold handoff accepted, an LMS leaf reused,
+a node regenerated onto a fork from a classical or unsigned source.
 
 Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
 

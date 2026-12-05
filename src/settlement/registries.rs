@@ -78,6 +78,10 @@ pub struct SettlementRegistries {
     /// the Module Root Tree, not part of [`Self::root`].
     #[serde(default)]
     pub work_lane: crate::consensus::ldf::lanes::WorkLaneState,
+    /// Anchored notary batch roots. Its root is the `notary_v1` leaf of the
+    /// Module Root Tree, not part of [`Self::root`].
+    #[serde(default)]
+    pub notary: crate::settlement::notary::NotaryRegistry,
     /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
