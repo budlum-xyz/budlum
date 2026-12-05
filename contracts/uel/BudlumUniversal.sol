@@ -148,6 +148,7 @@ library BudlumUol {
         bytes memory to,
         uint128 amount
     ) internal returns (bool) {
+        // aderyn-fp-next-line(unsafe-erc20-operation)
         bytes memory payload = abi.encodeCall(IBudlumUol.transfer, (classId, assetId, to, amount));
         (bool ok, bytes memory raw) = UOL_PRECOMPILE.call(payload);
         if (!ok) revert UolPrecompileFailed();

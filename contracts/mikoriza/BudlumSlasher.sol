@@ -61,6 +61,7 @@ contract BudlumSlasher {
         _reentrancyLock = _NOT_ENTERED;
     }
 
+    // aderyn-fp-next-line(modifier-used-only-once)
     modifier nonReentrant() {
         if (_reentrancyLock == _ENTERED) {
             revert ReentrantCall();

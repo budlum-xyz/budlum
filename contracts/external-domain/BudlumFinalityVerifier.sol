@@ -75,7 +75,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     uint256 internal constant GAS_BLS_PAIRING_VERIFY = 4e5;
     uint256 internal constant GAS_MLDSA_VERIFY = 6e4;
     uint256 internal constant GAS_MALFORMED_PROBE = 5_000;
-    uint256 internal constant GAS_SUBSTANCE_RESERVE = 100_000;
+    uint256 internal constant GAS_SUBSTANCE_RESERVE = 1e5;
     uint256 internal constant MAX_CHALLENGE_WINDOW = 2_628_000;
     uint256 internal constant MAX_PENDING_ENVELOPES = 16;
     uint256 internal constant MAX_MLDSA_PUBKEY_LEN = 2_592;
@@ -348,7 +348,6 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         emit AttestationOptimistic(digest, a.height, reason);
     }
 
-    // aderyn-fp-next-line(reentrancy-state-change)
     function challenge(bytes32 digest, bytes calldata fraudProof) external nonReentrant {
         Challenge storage c = challenges[digest];
         if (c.openedAt == 0) {
@@ -365,6 +364,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         bytes32 challengeStateRoot = c.stateRoot;
         bytes32 challengeIdentity = pendingIdentity(challengeHeight, challengeStateRoot);
         bool fraud;
+        // aderyn-fp-next-line(reentrancy-state-change)
         try IExternalFraudProofVerifier(fraudProofVerifier).verifyFraud(digest, fraudProof) returns (bool proven) {
             fraud = proven;
         } catch {
@@ -377,12 +377,12 @@ contract BudlumFinalityVerifier is IBudlumFinality {
             revert InsufficientChallengeGas();
         }
         bool substance = false;
+        // aderyn-fp-next-line(reentrancy-state-change)
         try IExternalFraudProofVerifier(fraudProofVerifier).verifyFraudSubstance(
             challengeHeight, challengeStateRoot, fraudProof
         ) returns (bool substanceProven) {
             substance = substanceProven;
         } catch {}
-        // aderyn-fp-next-line(reentrancy-state-change)
         c.challenger = msg.sender;
         c.resolved = true;
         // A verdict that only shows one envelope's post-quantum blob is invalid

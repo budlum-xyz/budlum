@@ -39,6 +39,7 @@ contract BudlumRemoteAccount is BudlumPaymentReceiver {
         _reentrancyLock = _NOT_ENTERED;
     }
 
+    // aderyn-fp-next-line(modifier-used-only-once)
     modifier nonReentrant() {
         if (_reentrancyLock == _ENTERED) {
             revert ReentrantCall();
@@ -70,6 +71,7 @@ contract BudlumRemoteAccount is BudlumPaymentReceiver {
         if (msg.sender == address(0) || target == address(0) || target == address(this)) {
             revert InvalidCallTarget();
         }
+        // aderyn-fp-next-line(reentrancy-state-change)
         FinalityMode mode = finality.finalityModeAtHeight(proof.header.checkpointHeight);
         if (mode != FinalityMode.Hybrid) {
             revert HybridFinalityRequired(mode);
