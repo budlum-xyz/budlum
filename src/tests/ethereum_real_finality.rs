@@ -1,7 +1,7 @@
 //! Known-answer tests: real Ethereum mainnet sync-committee finality updates
 //! (Deneb, Electra, Fulu) against the evidence-v4 verifier.
 //!
-//! The vectors under `tests/vectors/ethereum/` are a beacon node's own SSZ
+//! The vectors under `tests/vectors/external/ethereum/` are a beacon node's own SSZ
 //! bytes (cross-checked against a second provider). Each aggregate signature
 //! was verified against its committee with the consensus-spec signing root by
 //! an independent reimplementation before it became a fixture here, so these
@@ -16,19 +16,19 @@ use crate::cross_domain::external::spec::{
 };
 
 const DENEB_UPDATE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/deneb-p1300-finality-update.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/deneb-p1300-finality-update.ssz");
 const DENEB_COMMITTEE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/deneb-p1300-committee.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/deneb-p1300-committee.ssz");
 const ELECTRA_UPDATE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/electra-p1500-finality-update.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/electra-p1500-finality-update.ssz");
 const ELECTRA_COMMITTEE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/electra-p1500-committee.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/electra-p1500-committee.ssz");
 const FULU_UPDATE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/fulu-p1915-finality-update.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/fulu-p1915-finality-update.ssz");
 const FULU_UPDATE_508: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/fulu-p1915-finality-update-508.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/fulu-p1915-finality-update-508.ssz");
 const FULU_COMMITTEE: &[u8] =
-    include_bytes!("../../tests/vectors/ethereum/fulu-p1915-committee.ssz");
+    include_bytes!("../../tests/vectors/external/ethereum/fulu-p1915-committee.ssz");
 
 const DENEB_ROOT: &str = "ceaf0d8babb03403606597e81e10c5cc89591f4c0a0200e172df3eb9706ef32d";
 const ELECTRA_ROOT: &str = "15e7917a921ab00efd599426971bd3589a9114ad9fc7e109e0d0ffd7397e5444";

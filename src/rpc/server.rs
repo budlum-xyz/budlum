@@ -3548,6 +3548,9 @@ impl BudlumApiServer for RpcServer {
             "valueOutflowOpen": value_outflow_open,
             "settlementComposition": to_val("Settlement composition", serde_json::to_value(composed_with_hub))?,
             "bottleneckReversibilityKind": reversibility_kind,
+            "wireCompatibility":
+                crate::cross_domain::external::wire_compatibility::wire_compatibility(&entry.spec)
+                    .label(),
         }))
     }
 

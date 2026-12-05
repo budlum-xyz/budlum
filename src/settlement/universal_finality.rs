@@ -174,6 +174,39 @@ pub struct FinalityGuarantee {
     pub fault_tolerance_bps: u16,
 }
 
+/// Whether the adapter `spec` builds derives the parent block digest from the
+/// evidence it verified (`ExternalFinalityAdapter::attested_parent`).
+///
+/// A guarantee may declare parent binding only for these families: a parent
+/// claim the adapter does not check is a claim no ancestry challenge can
+/// refute, so it is not made. No wildcard arm: a new family states its answer.
+const fn external_adapter_binds_parent(spec: &AdapterSpec) -> bool {
+    match spec {
+        AdapterSpec::BitcoinSpv { .. }
+        | AdapterSpec::BitcoinSpvTimestamped { .. }
+        | AdapterSpec::BitVmCovenant { .. }
+        | AdapterSpec::CasperFfg { .. }
+        | AdapterSpec::MysticetiDag { .. } => true,
+        AdapterSpec::EthereumSync { .. }
+        | AdapterSpec::ZkVm { .. }
+        | AdapterSpec::TendermintCommit { .. }
+        | AdapterSpec::DataAvailability { .. }
+        | AdapterSpec::HotStuffQc { .. }
+        | AdapterSpec::DagCertificate { .. }
+        | AdapterSpec::BabylonEots { .. }
+        | AdapterSpec::NipopowSuperblock { .. }
+        | AdapterSpec::Ghostdag { .. }
+        | AdapterSpec::HoneyBadgerBft { .. }
+        | AdapterSpec::SolanaTowerBft { .. }
+        | AdapterSpec::PoSpaceVdf { .. }
+        | AdapterSpec::AptosJolteonBft { .. }
+        | AdapterSpec::NearDoomslugBft { .. }
+        | AdapterSpec::ChainKeyNiDkg { .. }
+        | AdapterSpec::HeterogeneousMultiProver { .. }
+        | AdapterSpec::StarkValidityRollup { .. } => false,
+    }
+}
+
 impl FinalityGuarantee {
     /// Canonical guarantee of Budlum's hybrid BLS12-381 + ML-DSA-65 settlement hub.
     #[must_use]
@@ -349,6 +382,14 @@ impl FinalityGuarantee {
     /// the ceiling that the observed backing may only ever lower.
     #[must_use]
     fn for_external_spec_declared(spec: &AdapterSpec) -> Self {
+        let mut declared = Self::for_external_spec_family(spec);
+        declared.attestation.parent &= external_adapter_binds_parent(spec);
+        declared
+    }
+
+    /// The bundle each family's rules would give, before the parent claim is
+    /// held to what the family's adapter implements.
+    fn for_external_spec_family(spec: &AdapterSpec) -> Self {
         match spec {
             AdapterSpec::EthereumSync { committee, .. } => Self {
                 reversibility: FinalityReversibility::DeterministicQuorum,
@@ -2120,6 +2161,72 @@ mod tests {
         }
     }
 
+    /// A family declares parent binding only if its adapter source carries
+    /// an `attested_parent` implementation, and every such family is the one
+    /// the declaration names.
+    #[test]
+    fn a_parent_claim_is_made_only_by_an_adapter_that_checks_one() {
+        let implementing = [
+            include_str!("../cross_domain/external/bitcoin_spv.rs"),
+            include_str!("../cross_domain/external/bitvm_covenant.rs"),
+            include_str!("../cross_domain/external/casper_ffg.rs"),
+            include_str!("../cross_domain/external/mysticeti_dag.rs"),
+        ];
+        for source in implementing {
+            assert!(source.contains("fn attested_parent(&self, evidence: &RawConsensusEvidence)"));
+        }
+        let silent = [
+            include_str!("../cross_domain/external/hotstuff.rs"),
+            include_str!("../cross_domain/external/dag_bft.rs"),
+            include_str!("../cross_domain/external/ghostdag.rs"),
+            include_str!("../cross_domain/external/nipopow.rs"),
+            include_str!("../cross_domain/external/honeybadger_bft.rs"),
+            include_str!("../cross_domain/external/solana_tower_bft.rs"),
+            include_str!("../cross_domain/external/pospace_vdf.rs"),
+            include_str!("../cross_domain/external/aptos_jolteon_bft.rs"),
+            include_str!("../cross_domain/external/near_doomslug.rs"),
+            include_str!("../cross_domain/external/chain_key_ni_dkg.rs"),
+            include_str!("../cross_domain/external/heterogeneous_multiprover.rs"),
+            include_str!("../cross_domain/external/stark_validity_rollup.rs"),
+            include_str!("../cross_domain/external/tendermint.rs"),
+            include_str!("../cross_domain/external/da_sampling.rs"),
+            include_str!("../cross_domain/external/babylon_eots.rs"),
+        ];
+        for source in silent {
+            assert!(!source.contains("fn attested_parent("));
+        }
+        let hotstuff = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::HotStuffQc {
+            network: "hotstuff".into(),
+            committee: Some(crate::cross_domain::external::PinnedHotStuffCommittee {
+                epoch: 1,
+                members: vec![crate::cross_domain::external::HotStuffValidator {
+                    ed25519_pubkey: [0x31; 32],
+                    voting_weight: 100,
+                    pq_pubkey: vec![0x32; 1_952],
+                }],
+            }),
+        });
+        assert!(
+            hotstuff.attestation.state_root,
+            "the family still attests its roots"
+        );
+        assert!(
+            !hotstuff.attestation.parent,
+            "but not a parent it never checks"
+        );
+        let bitcoin = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::BitcoinSpv {
+            network: "bitcoin".into(),
+            anchor: Some(
+                crate::cross_domain::external::bitcoin_spv::PinnedBitcoinAnchor {
+                    height: 870_000,
+                    block_hash: [0x42; 32],
+                    bits: 0x1703_1abe,
+                },
+            ),
+        });
+        assert!(bitcoin.attestation.parent);
+    }
+
     #[test]
     fn universal_finality_classifies_all_consensus_families_and_enforces_weakest_link() {
         let hub = hub_guarantee();
@@ -2198,8 +2305,9 @@ mod tests {
         assert!(FinalityGuarantee::for_proof(&poh, &pos_proof, true).slashable_backing);
 
         // 3. Bonded stake-weighted PQ Bullshark DAG-BFT (`AdapterSpec::DagCertificate`)
-        //    and HotStuff 3-chain (`AdapterSpec::HotStuffQc`) genuinely attest all 4 roots
-        //    under slashable quorum -> admit value transfer and enforce economic ceiling.
+        //    and HotStuff 3-chain (`AdapterSpec::HotStuffQc`) attest the state, transaction
+        //    and event roots under slashable quorum -> admit value transfer and enforce the
+        //    economic ceiling. Neither adapter derives a parent, so neither declares one.
         let g_dag = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::DagCertificate {
             network: "sui-mysticeti".into(),
             committee: Some(crate::cross_domain::external::PinnedDagCommittee {

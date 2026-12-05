@@ -170,8 +170,8 @@ pub struct PinnedTendermintAnchor {
 /// (`ValidatorsByVotingPower`: voting power descending, then address
 /// ascending), and the tree is RFC-6962. A set of equal powers hides the
 /// order, because the tie-break alone is the address order; a real set with
-/// unequal powers does not, and the 180-validator `cosmoshub-4` vector under
-/// `tests/vectors/cosmos/` pins it. Using the chain's own rule rather than a
+/// unequal powers does not, and the 180-validator `cosmoshub-4` vectors under
+/// `tests/vectors/external/tendermint/` pin it. Using the chain's own rule rather than a
 /// Budlum-specific digest matters twice over: the value is the one the header
 /// commits to in `validators_hash`, so an operator can pin it straight off any
 /// explorer, and the adapter can check the set against the header instead of
@@ -2526,7 +2526,8 @@ mod tests {
     /// timestamps, which were e.g. `2026-11-18T07:18:55.949535266Z` for the
     /// first signer. They are carried numerically because the adapter's wire
     /// shape is numeric; nothing here parses calendar text.
-    const NOBLE_COMMIT_JSON: &str = r#"{"chain_id":"noble-1","height":64239414,"round":0,"block_hash":"8B3E0A7F14EF04EC5A3DE98CE214249D9F49711DAACD2BAB433BA9785583F394","parts_total":1,"app_hash":"789D3D6D36565DDA8721303A0CC1067E1D34F5A67800FB941ACB077382F3BED2","commit_time_seconds":1794986334,"commit_time_nanos":763902047,"version_block":11,"validators_hash":"963D149C5AE6A27D84F5CCC474C87BF7B6692AB343D30498A6AA57B05C4BA9F3","next_validators_hash":"963D149C5AE6A27D84F5CCC474C87BF7B6692AB343D30498A6AA57B05C4BA9F3","consensus_hash":"BF63703F8272504006C3E6DC34173DF3837F2ABA15DB8F50500A36E4AF2EAC0E","last_commit_hash":"11EECF9A418C2B6FDC0F3CB5D123002DB35BE55DF99C93D55917BE5FA87DA90E","data_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","last_results_hash":"098E3F4771A7E13B1A823EAA8C3957D749D63B0B4FAACCAB1B70708FC3A5FF0F","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"417E75EF24DE0207B9BFD235331F4897AD28738A","last_block_hash":"84749CA34E94DC82F5E9AFFD2DF8144EF036BAC79732246361B3CCC19C1DB56B","last_parts_total":1,"last_parts_hash":"30BEB5B9E10138A3E46B706C50184D741447BCB0D35519FCDD8E38DD6264FDAC","validators":[{"address":"417E75EF24DE0207B9BFD235331F4897AD28738A","public_key":"233B590A7507763A0583CE319077EE0AE134F7148091C25B25E814ED5A058D7E","voting_power":1},{"address":"4E4BF0D6B90FCEC903166CA9909EDA38871BC7C5","public_key":"41B7B382A21E603DE1309C95449F2DEA84A1ED7F9649840FE8DA6D0D7447BDDB","voting_power":1},{"address":"7259FA8ABEE6365224E8917262A077D8F21C215E","public_key":"A93CEEDCBB78EFBB56EBBC0962929D9D93F5DFCF0AC8AED7DA922334C1E791D3","voting_power":1},{"address":"913A87C9053EE31DC75DBC0711499841F4FE41D2","public_key":"C3FA937121CB48D92607E2813C9E11E664C5B25D4808C00A2FACA8D77887C279","voting_power":1},{"address":"9814A41D7ADECFC8686C1B551CFE12A5529CCF47","public_key":"EAC07122ADBDDEF6FE94FD95172E3189C30085D499645D9BABA6AD00FF01B4A3","voting_power":1},{"address":"D1AD8B58C084D0E6014ACEADD5B44E9458F11A58","public_key":"BF8F447AF3D9BE00578A370D001F843C89782025F886482751A2832E5320AEFF","voting_power":1},{"address":"F21F8BD8AB575EC5D5B3B691080830CCEC51BD1D","public_key":"49A8CD065495568AE199F166CF8F7F3170D0D036E8E9CEA8A2C869F79F1F3403","voting_power":1}],"signatures":[{"validator_address":"4E4BF0D6B90FCEC903166CA9909EDA38871BC7C5","timestamp":"2026-11-18T07:18:55.949535266Z","signature":"FA5C29908B26F44BEF52173B81F681D08681BE67044D30B7B6EA316B06DB665C82E26C656C275839A15DDBCD137F7430B5529545A75A5DABA4FACB42980DF407","timestamp_seconds":1794986335,"timestamp_nanos":949535266},{"validator_address":"7259FA8ABEE6365224E8917262A077D8F21C215E","timestamp":"2026-11-18T07:18:55.91613621Z","signature":"5CC6DDE372ECD598B1A2919CE182F837ED077F46FFD9729CC4E0E90649EADE070B4CD8E982F9BEEE4FF943AF66F55F4398414FEC0032160E13567A03153FF302","timestamp_seconds":1794986335,"timestamp_nanos":916136210},{"validator_address":"913A87C9053EE31DC75DBC0711499841F4FE41D2","timestamp":"2026-11-18T07:18:55.972621579Z","signature":"0DB93F558994717907001F0CDFFFBB774C09B136A67FCE121D711532DA87D45C4665D6C89011268EE0AE7C125A31893AC28E8B7EE2835C82E50B27166583310D","timestamp_seconds":1794986335,"timestamp_nanos":972621579},{"validator_address":"D1AD8B58C084D0E6014ACEADD5B44E9458F11A58","timestamp":"2026-11-18T07:18:55.975841154Z","signature":"BFC42102253DC47C97B1C3BE0978574C95AE0251B585083EA1B4501FC263A3AF34CA091914DB18FA816AB392CEF15C781E8B45482BA58D79B06C3F5BF596A703","timestamp_seconds":1794986335,"timestamp_nanos":975841154},{"validator_address":"F21F8BD8AB575EC5D5B3B691080830CCEC51BD1D","timestamp":"2026-11-18T07:18:55.920354751Z","signature":"A60C0AD32F60BA0B4D6923A0A39DDD4768AB6127415D601DFF56228CBD606264605B9946272E24ADFFA76DFD4F344EB981308A95925B262926A793160609A503","timestamp_seconds":1794986335,"timestamp_nanos":920354751}],"parts_hash":"8C02B74E3120E2416FD0016D96242719486ED754BF350E378ABD11751ABDB1DC"}"#;
+    const NOBLE_COMMIT_JSON: &str =
+        include_str!("../../../tests/vectors/external/tendermint/noble-1-64239414-commit.json");
 
     /// The canonical precommit sign bytes for the noble commit's first
     /// signature, computed independently and checked against the live
@@ -2592,8 +2593,11 @@ mod tests {
     }
 
     fn noble_commit() -> TendermintCommitEvidence {
-        let fixture: Fixture =
-            serde_json::from_str(NOBLE_COMMIT_JSON).expect("golden fixture parses");
+        commit_from_json(NOBLE_COMMIT_JSON)
+    }
+
+    fn commit_from_json(text: &str) -> TendermintCommitEvidence {
+        let fixture: Fixture = serde_json::from_str(text).expect("golden fixture parses");
         TendermintCommitEvidence {
             chain_id: fixture.chain_id,
             height: fixture.height,
@@ -3030,8 +3034,9 @@ mod tests {
     /// validators, 180 distinct voting powers, and the header's own
     /// `validators_hash`. The file lists the set in address order, so the
     /// canonical order is this function's work, not the fixture's.
-    const COSMOSHUB_SET_JSON: &str =
-        include_str!("../../../tests/vectors/cosmos/cosmoshub-4-34194000-validator-set.json");
+    const COSMOSHUB_SET_JSON: &str = include_str!(
+        "../../../tests/vectors/external/tendermint/cosmoshub-4-34194000-validator-set.json"
+    );
 
     fn hex_array<const N: usize>(text: &str) -> [u8; N] {
         let bytes = hex::decode(text).expect("vector hex decodes");
@@ -3131,6 +3136,76 @@ mod tests {
                 assert!(slashable, "a CometBFT commit is slashable evidence");
             }
             other => panic!("expected a signature-set backing, got {other:?}"),
+        }
+    }
+
+    /// Two real `cosmoshub-4` commits, 180 validators of unequal power, every
+    /// precommit present. Next to the `noble-1` commit they make three real
+    /// mainnet vectors from two networks.
+    const COSMOSHUB_COMMITS: [(&str, &str); 2] = [
+        (
+            "cosmoshub-4-34150000",
+            include_str!(
+                "../../../tests/vectors/external/tendermint/cosmoshub-4-34150000-commit.json"
+            ),
+        ),
+        (
+            "cosmoshub-4-34194000",
+            include_str!(
+                "../../../tests/vectors/external/tendermint/cosmoshub-4-34194000-commit.json"
+            ),
+        ),
+    ];
+
+    #[test]
+    fn real_cosmos_hub_commits_verify_and_attest_their_blocks() {
+        let adapter = TendermintFinalityAdapter::new("cosmoshub", "cosmoshub-4");
+        for (name, text) in COSMOSHUB_COMMITS {
+            let commit = commit_from_json(text);
+            assert_eq!(
+                validator_set_hash(&commit.validators),
+                commit.validators_hash,
+                "{name}: the set is the one the header commits to"
+            );
+            let evidence = RawConsensusEvidence {
+                network: "cosmoshub".to_string(),
+                ..evidence_for(&adapter, &commit)
+            };
+            let attestation = adapter
+                .verify(&evidence, &VerificationPolicy::strict(commit.commit_time))
+                .unwrap_or_else(|error| panic!("{name}: the real commit must verify: {error:?}"));
+            assert_eq!(attestation.height, commit.height, "{name}");
+            assert_eq!(attestation.state_root, commit.app_hash, "{name}");
+            assert_eq!(
+                attestation.attested_block_hash,
+                Some(commit.block_hash),
+                "{name}"
+            );
+            let total: u64 = commit.validators.iter().map(|v| v.voting_power).sum();
+            match attestation.security {
+                SecurityBacking::SignatureSet {
+                    signers,
+                    total_weight,
+                    ..
+                } => {
+                    assert_eq!(signers, 180, "{name}");
+                    assert_eq!(total_weight, u128::from(total), "{name}");
+                }
+                other => panic!("{name}: expected a signature-set backing, got {other:?}"),
+            }
+
+            let mut flipped = commit.clone();
+            flipped.app_hash[0] ^= 1;
+            let evidence = RawConsensusEvidence {
+                network: "cosmoshub".to_string(),
+                ..evidence_for(&adapter, &flipped)
+            };
+            assert!(
+                adapter
+                    .verify(&evidence, &VerificationPolicy::strict(commit.commit_time))
+                    .is_err(),
+                "{name}: one flipped header bit breaks the signed block hash"
+            );
         }
     }
 

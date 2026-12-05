@@ -154,6 +154,7 @@ pub mod symbiotic_vault;
 pub mod tendermint;
 pub mod ton_catchain;
 pub mod versioning;
+pub mod wire_compatibility;
 pub mod zkvm_proof;
 
 pub use algorand_stateproof::{
