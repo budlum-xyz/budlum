@@ -1364,7 +1364,7 @@ impl FinalityCert {
 mod tests {
     use crate::core::block::DEFAULT_CHAIN_ID;
 
-    /// The bytes the Mikoriza slasher (`contracts/mikoriza/BudlumSlasher.sol`)
+    /// The bytes the shared security slasher (`contracts/shared_security/BudlumSlasher.sol`)
     /// verifies must be the bytes this node signs. The Solidity test
     /// `test_the_slasher_signs_the_rust_checkpoint_message` asserts the same
     /// literal, so a change to the domain, the scheme name or the field order

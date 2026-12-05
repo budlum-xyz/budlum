@@ -1,7 +1,7 @@
 pub mod block_signature;
 pub mod budget;
 pub mod dag;
-pub mod filiz;
+pub mod hash_chain_election;
 pub mod handoff;
 pub mod merkle_tree;
 pub mod poa;

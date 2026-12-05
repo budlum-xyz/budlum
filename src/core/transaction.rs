@@ -796,12 +796,12 @@ pub enum TransactionType {
         canary: u8,
         proof: Vec<u8>,
     },
-    /// Register a Filiz Chain: the top link `commitment` of a
+    /// Register a HCLE Chain: the top link `commitment` of a
     /// hash chain of `length` links bound to `tx.from`. It becomes the
     /// validator's leader-election commitment three epoch boundaries later
-    /// (`consensus::filiz::FilizRegistration`). The sender must be a
+    /// (`consensus::hash_chain_election::HcleRegistration`). The sender must be a
     /// validator; the outer signature binds the commitment to it.
-    RegisterFiliz {
+    RegisterHcle {
         commitment: [u8; 32],
         length: u64,
     },
@@ -2545,15 +2545,15 @@ impl Transaction {
                     return false;
                 }
             }
-            TransactionType::RegisterFiliz { length, .. } => {
+            TransactionType::RegisterHcle { length, .. } => {
                 if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
                     debug!(
-                        "Filiz registration requires zero amount, zero recipient, and empty data"
+                        "HCLE registration requires zero amount, zero recipient, and empty data"
                     );
                     return false;
                 }
-                if *length == 0 || *length > crate::consensus::filiz::FILIZ_CHAIN_LENGTH {
-                    debug!("Filiz registration length {length} is out of range");
+                if *length == 0 || *length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH {
+                    debug!("HCLE registration length {length} is out of range");
                     return false;
                 }
             }
@@ -2663,7 +2663,7 @@ impl Transaction {
             | TransactionType::Redelegate { .. }
             | TransactionType::ClaimRewards { .. }
             | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterFiliz { .. } => schedule.stake_gas,
+            | TransactionType::RegisterHcle { .. } => schedule.stake_gas,
             TransactionType::Vote => schedule.vote_gas,
             TransactionType::ContractCall => schedule.contract_call_gas,
             TransactionType::BnsCreateOffer
@@ -3248,7 +3248,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::SetValidatorCommission { .. } => 61,
         TransactionType::CanaryCommit { .. } => 62,
         TransactionType::CanaryReveal { .. } => 63,
-        TransactionType::RegisterFiliz { .. } => 64,
+        TransactionType::RegisterHcle { .. } => 64,
         TransactionType::Redelegate { .. } => 65,
         TransactionType::ClaimRewards { .. } => 66,
         TransactionType::RoleUnbond { .. } => 67,
@@ -4270,7 +4270,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, *canary);
             put_bytes(out, proof);
         }
-        TransactionType::RegisterFiliz { commitment, length } => {
+        TransactionType::RegisterHcle { commitment, length } => {
             put_u8(out, 58);
             put_fixed(out, commitment);
             put_u64(out, *length);
@@ -4546,7 +4546,7 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             // Same convention as AppBinding: the bincode encoding of the whole
             // variant is the signed payload; the door bounds every field.
             let bytes = bincode::serialize(shared_tx)
-                .unwrap_or_else(|_| b"budlum/mikoriza/serialize-failed".to_vec());
+                .unwrap_or_else(|_| b"budlum/shared_security/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
         SettlementTx::DeliverMessage(delivery) => {

@@ -123,8 +123,8 @@ enum ProtoTransactionType {
     // Quantum canary claim, step two: the proof. The block that accepts a
     // valid reveal applies the alarm effect.
     CANARY_REVEAL = 65;
-    // Register a Filiz Chain commitment for leader election.
-    REGISTER_FILIZ = 66;
+    // Register a HCLE Chain commitment for leader election.
+    REGISTER_HCLE = 66;
     // Move an active delegation from one validator to another.
     REDELEGATE = 67;
     // Claim the delegator rewards an epoch close credited.
@@ -220,7 +220,7 @@ message ProtoTransaction {
         ProtoValidatorCommission validator_commission = 64;
         ProtoCanaryCommit canary_commit = 65;
         ProtoCanaryReveal canary_reveal = 66;
-        ProtoFilizRegistration register_filiz = 67;
+        ProtoHcleRegistration register_hcle = 67;
         ProtoRedelegate redelegate = 68;
         ProtoCrossDomainMessagePayload relay_cross_domain_message = 69;
         ProtoRoleBond role_unbond = 70;
@@ -636,8 +636,8 @@ message ProtoCanaryCommit {
     bytes commitment = 1;
 }
 
-// The Filiz registration payload: the chain's top link and its length.
-message ProtoFilizRegistration {
+// The HCLE registration payload: the chain's top link and its length.
+message ProtoHcleRegistration {
     bytes commitment = 1;
     uint64 length = 2;
 }

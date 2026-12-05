@@ -24,7 +24,7 @@ committee_pubkey_hash = ""
 g2_generator_hash = ""
 ml_dsa_pubkey_hash = ""
 
-[mikoriza]
+[shared_security]
 # EigenLayer Sepolia AllocationManager and the strategies the operator set
 # uses. Empty until an EigenLayer test operator exists (Ayaz).
 allocation_manager = ""

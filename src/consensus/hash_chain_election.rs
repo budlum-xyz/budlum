@@ -1,4 +1,4 @@
-//! Filiz Chain: hash-chain leader election.
+//! HCLE Chain: hash-chain leader election.
 //!
 //! Every validator commits to a hash chain `x_0 = s`, `x_{j+1} = H(link, x_j)`
 //! and registers `c = x_L`. Each proposal opens one link: the reveal `p` with
@@ -23,33 +23,33 @@ use sha3::{Digest, Sha3_256};
 use zeroize::Zeroize;
 
 /// Links in a full chain (`L = 2^20`).
-pub const FILIZ_CHAIN_LENGTH: u64 = 1 << 20;
+pub const HCLE_CHAIN_LENGTH: u64 = 1 << 20;
 /// One stored link per this many positions (32 KiB for a full chain).
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub const FILIZ_CHECKPOINT_INTERVAL: u64 = 1024;
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub const HCLE_CHECKPOINT_INTERVAL: u64 = 1024;
 /// A validator registers a new chain once fewer links than this remain.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub const FILIZ_EXHAUSTION_FLOOR: u64 = 1 << 16;
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub const HCLE_EXHAUSTION_FLOOR: u64 = 1 << 16;
 /// Epochs between a registration and the first proposal it can open.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub const FILIZ_ACTIVATION_DELAY_EPOCHS: u64 = 3;
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub const HCLE_ACTIVATION_DELAY_EPOCHS: u64 = 3;
 /// Links in the chain of a development or test key set. Mainnet registrations
-/// carry [`FILIZ_CHAIN_LENGTH`]; a full chain costs a million hashes to build.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub const FILIZ_DEV_CHAIN_LENGTH: u64 = 1 << 12;
+/// carry [`HCLE_CHAIN_LENGTH`]; a full chain costs a million hashes to build.
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub const HCLE_DEV_CHAIN_LENGTH: u64 = 1 << 12;
 /// Checkpoint interval of a development chain.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub const FILIZ_DEV_CHECKPOINT_INTERVAL: u64 = 1 << 6;
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub const HCLE_DEV_CHECKPOINT_INTERVAL: u64 = 1 << 6;
 
 const LINK_TAG: &[u8] = b"BDLM_HCLE_LINK_V1";
-const ELIG_TAG: &[u8] = b"BDLM_FILIZ_ELIG_V1";
-const EPOCH_TAG: &[u8] = b"BDLM_FILIZ_EPOCH_V1";
+const ELIG_TAG: &[u8] = b"BDLM_HCLE_ELIG_V1";
+const EPOCH_TAG: &[u8] = b"BDLM_HCLE_EPOCH_V1";
 
 /// One link of the chain.
 pub type Link = [u8; 32];
 
 /// The identity a chain is bound to: the validator address bytes.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub type ValidatorId = [u8; 32];
 
 fn absorb(hasher: &mut Sha3_256, field: &[u8]) {
@@ -59,7 +59,7 @@ fn absorb(hasher: &mut Sha3_256, field: &[u8]) {
 
 /// `x_{j+1}` from `x_j`, for one validator.
 #[must_use]
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub fn next_link(validator: &ValidatorId, x: &Link) -> Link {
     let mut hasher = Sha3_256::new();
     absorb(&mut hasher, LINK_TAG);
@@ -70,7 +70,7 @@ pub fn next_link(validator: &ValidatorId, x: &Link) -> Link {
 
 /// Whether `reveal` is the preimage of `commitment` for this validator.
 #[must_use]
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub fn reveal_matches(validator: &ValidatorId, commitment: &Link, reveal: &Link) -> bool {
     next_link(validator, reveal) == *commitment
 }
@@ -112,9 +112,9 @@ pub fn epoch_randomness(chain_id: u64, epoch: u64, reveals: &[Link]) -> [u8; 32]
 
 /// Why a chain could not be built or advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub enum FilizError {
-    /// The length is zero, above [`FILIZ_CHAIN_LENGTH`], or not a multiple of
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub enum HcleError {
+    /// The length is zero, above [`HCLE_CHAIN_LENGTH`], or not a multiple of
     /// the checkpoint interval.
     BadLength,
     /// Every link is spent; register a new chain.
@@ -130,7 +130,7 @@ pub enum FilizError {
 }
 
 /// The secret side: a validator's chain with its checkpoints.
-pub struct FilizChain {
+pub struct HcleChain {
     validator: ValidatorId,
     length: u64,
     interval: u64,
@@ -140,19 +140,19 @@ pub struct FilizChain {
     spent: u64,
 }
 
-impl FilizChain {
+impl HcleChain {
     /// A full chain (`L = 2^20`, checkpoint every 1,024 links) from `seed`.
     ///
     /// # Errors
     ///
     /// Never for the fixed parameters; the signature matches
     /// [`Self::with_parameters`].
-    pub fn new(validator: ValidatorId, seed: Link) -> Result<Self, FilizError> {
+    pub fn new(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
         Self::with_parameters(
             validator,
             seed,
-            FILIZ_CHAIN_LENGTH,
-            FILIZ_CHECKPOINT_INTERVAL,
+            HCLE_CHAIN_LENGTH,
+            HCLE_CHECKPOINT_INTERVAL,
         )
     }
 
@@ -162,13 +162,13 @@ impl FilizChain {
     /// # Errors
     ///
     /// Never for the fixed parameters.
-    /// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-    pub fn new_dev(validator: ValidatorId, seed: Link) -> Result<Self, FilizError> {
+    /// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+    pub fn new_dev(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
         Self::with_parameters(
             validator,
             seed,
-            FILIZ_DEV_CHAIN_LENGTH,
-            FILIZ_DEV_CHECKPOINT_INTERVAL,
+            HCLE_DEV_CHAIN_LENGTH,
+            HCLE_DEV_CHECKPOINT_INTERVAL,
         )
     }
 
@@ -177,21 +177,21 @@ impl FilizChain {
     ///
     /// # Errors
     ///
-    /// [`FilizError::BadLength`] unless `0 < length <= FILIZ_CHAIN_LENGTH`,
+    /// [`HcleError::BadLength`] unless `0 < length <= HCLE_CHAIN_LENGTH`,
     /// `interval > 0` and `interval` divides `length`.
-    /// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+    /// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
     pub fn with_parameters(
         validator: ValidatorId,
         seed: Link,
         length: u64,
         interval: u64,
-    ) -> Result<Self, FilizError> {
+    ) -> Result<Self, HcleError> {
         if length == 0
-            || length > FILIZ_CHAIN_LENGTH
+            || length > HCLE_CHAIN_LENGTH
             || interval == 0
             || !length.is_multiple_of(interval)
         {
-            return Err(FilizError::BadLength);
+            return Err(HcleError::BadLength);
         }
         let mut checkpoints = Vec::new();
         let mut x = seed;
@@ -228,18 +228,18 @@ impl FilizChain {
     #[must_use]
     /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
     pub fn needs_rotation(&self) -> bool {
-        self.remaining() < FILIZ_EXHAUSTION_FLOOR.min(self.length)
+        self.remaining() < HCLE_EXHAUSTION_FLOOR.min(self.length)
     }
 
     /// The reveal for the next proposal: the preimage of the commitment.
     ///
     /// # Errors
     ///
-    /// [`FilizError::Exhausted`] when no link is left.
-    /// WIRING: the reveal tick calls this through the health and authority loop - the production caller lands with the filiz wiring.
-    pub fn next_reveal(&self) -> Result<Link, FilizError> {
+    /// [`HcleError::Exhausted`] when no link is left.
+    /// WIRING: the reveal tick calls this through the health and authority loop - the production caller lands with the hcle wiring.
+    pub fn next_reveal(&self) -> Result<Link, HcleError> {
         if self.spent >= self.length {
-            return Err(FilizError::Exhausted);
+            return Err(HcleError::Exhausted);
         }
         Ok(self.link_at(self.length - self.spent - 1))
     }
@@ -252,14 +252,14 @@ impl FilizChain {
     ///
     /// # Errors
     ///
-    /// [`FilizError::Exhausted`] when `remaining` is zero and
-    /// [`FilizError::BadLength`] when it is above the chain length.
-    pub fn reveal_for_remaining(&self, remaining: u64) -> Result<Link, FilizError> {
+    /// [`HcleError::Exhausted`] when `remaining` is zero and
+    /// [`HcleError::BadLength`] when it is above the chain length.
+    pub fn reveal_for_remaining(&self, remaining: u64) -> Result<Link, HcleError> {
         if remaining == 0 {
-            return Err(FilizError::Exhausted);
+            return Err(HcleError::Exhausted);
         }
         if remaining > self.length {
-            return Err(FilizError::BadLength);
+            return Err(HcleError::BadLength);
         }
         Ok(self.link_at(remaining - 1))
     }
@@ -274,10 +274,10 @@ impl FilizChain {
     ///
     /// # Errors
     ///
-    /// [`FilizError::Exhausted`] when no link is left.
-    pub fn advance(&mut self) -> Result<(), FilizError> {
+    /// [`HcleError::Exhausted`] when no link is left.
+    pub fn advance(&mut self) -> Result<(), HcleError> {
         if self.spent >= self.length {
-            return Err(FilizError::Exhausted);
+            return Err(HcleError::Exhausted);
         }
         self.spent += 1;
         Ok(())
@@ -294,7 +294,7 @@ impl FilizChain {
     }
 }
 
-impl Drop for FilizChain {
+impl Drop for HcleChain {
     /// The seed and every unrevealed checkpoint let their holder compute all
     /// future reveals and eligibility values, so they are wiped on drop.
     fn drop(&mut self) {
@@ -304,9 +304,9 @@ impl Drop for FilizChain {
     }
 }
 
-impl std::fmt::Debug for FilizChain {
+impl std::fmt::Debug for HcleChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FilizChain")
+        f.debug_struct("HcleChain")
             .field("length", &self.length)
             .field("spent", &self.spent)
             .finish_non_exhaustive()
@@ -315,27 +315,27 @@ impl std::fmt::Debug for FilizChain {
 
 /// The chain side: one validator's registered commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
-pub struct FilizCommitment {
+/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+pub struct HcleCommitment {
     validator: ValidatorId,
     commitment: Link,
     remaining: u64,
 }
 
-impl FilizCommitment {
+impl HcleCommitment {
     /// A registration of `commitment` over a chain of `length` links.
     ///
     /// # Errors
     ///
-    /// [`FilizError::BadLength`] for a zero length or one above
-    /// [`FILIZ_CHAIN_LENGTH`].
+    /// [`HcleError::BadLength`] for a zero length or one above
+    /// [`HCLE_CHAIN_LENGTH`].
     pub fn register(
         validator: ValidatorId,
         commitment: Link,
         length: u64,
-    ) -> Result<Self, FilizError> {
-        if length == 0 || length > FILIZ_CHAIN_LENGTH {
-            return Err(FilizError::BadLength);
+    ) -> Result<Self, HcleError> {
+        if length == 0 || length > HCLE_CHAIN_LENGTH {
+            return Err(HcleError::BadLength);
         }
         Ok(Self {
             validator,
@@ -373,11 +373,11 @@ impl FilizCommitment {
     ///
     /// # Errors
     ///
-    /// [`FilizError::Exhausted`] when no link is left. A reveal that does not
+    /// [`HcleError::Exhausted`] when no link is left. A reveal that does not
     /// open the commitment leaves the state unchanged and returns `false`.
-    pub fn apply(&mut self, reveal: &Link) -> Result<bool, FilizError> {
+    pub fn apply(&mut self, reveal: &Link) -> Result<bool, HcleError> {
         if !self.is_eligible() {
-            return Err(FilizError::Exhausted);
+            return Err(HcleError::Exhausted);
         }
         if !reveal_matches(&self.validator, &self.commitment, reveal) {
             return Ok(false);
@@ -393,50 +393,50 @@ impl FilizCommitment {
 /// must authenticate registrations and persist this value in consensus state;
 /// merely receiving a proposal must not advance it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilizRegistration {
-    active: Option<FilizCommitment>,
-    pending: Option<PendingFilizCommitment>,
+pub struct HcleRegistration {
+    active: Option<HcleCommitment>,
+    pending: Option<PendingHcleCommitment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingFilizCommitment {
-    chain: FilizCommitment,
+struct PendingHcleCommitment {
+    chain: HcleCommitment,
     activation_epoch: u64,
 }
 
-impl FilizRegistration {
+impl HcleRegistration {
     /// Schedule a new chain, including a replacement for an exhausted chain.
     /// A previous active chain remains usable until the new chain activates.
     /// An unactivated replacement cannot itself be overwritten.
     ///
     /// # Errors
     ///
-    /// Returns [`FilizError::PendingRegistration`] for an outstanding rotation,
-    /// [`FilizError::EpochOverflow`] if activation cannot be represented,
-    /// [`FilizError::WrongValidator`] if the active chain has another owner,
-    /// or [`FilizError::BadLength`] for an invalid chain length.
+    /// Returns [`HcleError::PendingRegistration`] for an outstanding rotation,
+    /// [`HcleError::EpochOverflow`] if activation cannot be represented,
+    /// [`HcleError::WrongValidator`] if the active chain has another owner,
+    /// or [`HcleError::BadLength`] for an invalid chain length.
     pub fn register(
         &mut self,
         validator: ValidatorId,
         commitment: Link,
         length: u64,
         current_epoch: u64,
-    ) -> Result<(), FilizError> {
+    ) -> Result<(), HcleError> {
         if self.pending.is_some() {
-            return Err(FilizError::PendingRegistration);
+            return Err(HcleError::PendingRegistration);
         }
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.validator != validator)
         {
-            return Err(FilizError::WrongValidator);
+            return Err(HcleError::WrongValidator);
         }
         let activation_epoch = current_epoch
-            .checked_add(FILIZ_ACTIVATION_DELAY_EPOCHS)
-            .ok_or(FilizError::EpochOverflow)?;
-        let chain = FilizCommitment::register(validator, commitment, length)?;
-        self.pending = Some(PendingFilizCommitment {
+            .checked_add(HCLE_ACTIVATION_DELAY_EPOCHS)
+            .ok_or(HcleError::EpochOverflow)?;
+        let chain = HcleCommitment::register(validator, commitment, length)?;
+        self.pending = Some(PendingHcleCommitment {
             chain,
             activation_epoch,
         });
@@ -446,7 +446,7 @@ impl FilizRegistration {
     /// The commitment required of a proposal in this epoch. A mature pending
     /// rotation supersedes the old chain even if that chain has unused links.
     #[must_use]
-    pub fn at_epoch(&self, epoch: u64) -> Option<&FilizCommitment> {
+    pub fn at_epoch(&self, epoch: u64) -> Option<&HcleCommitment> {
         if let Some(pending) = &self.pending {
             if epoch >= pending.activation_epoch {
                 return Some(&pending.chain);
@@ -460,39 +460,39 @@ impl FilizRegistration {
     ///
     /// # Errors
     ///
-    /// Returns [`FilizError::NotActive`] when no chain is yet active and
-    /// [`FilizError::Exhausted`] when its final link has already been spent.
-    pub fn apply(&mut self, epoch: u64, reveal: &Link) -> Result<bool, FilizError> {
+    /// Returns [`HcleError::NotActive`] when no chain is yet active and
+    /// [`HcleError::Exhausted`] when its final link has already been spent.
+    pub fn apply(&mut self, epoch: u64, reveal: &Link) -> Result<bool, HcleError> {
         if self
             .pending
             .as_ref()
             .is_some_and(|pending| epoch >= pending.activation_epoch)
         {
-            let pending = self.pending.as_mut().ok_or(FilizError::NotActive)?;
+            let pending = self.pending.as_mut().ok_or(HcleError::NotActive)?;
             if !pending.chain.accepts(reveal) {
                 return if pending.chain.is_eligible() {
                     Ok(false)
                 } else {
-                    Err(FilizError::Exhausted)
+                    Err(HcleError::Exhausted)
                 };
             }
-            let mut activated = self.pending.take().ok_or(FilizError::NotActive)?.chain;
+            let mut activated = self.pending.take().ok_or(HcleError::NotActive)?.chain;
             activated.apply(reveal)?;
             self.active = Some(activated);
             return Ok(true);
         }
         self.active
             .as_mut()
-            .ok_or(FilizError::NotActive)?
+            .ok_or(HcleError::NotActive)?
             .apply(reveal)
     }
 }
 
-/// Environment variable naming the file that holds a validator's Filiz seed
+/// Environment variable naming the file that holds a validator's HCLE seed
 /// (64 hex characters). The seed never enters the tree or a log.
-pub const FILIZ_SEED_FILE_ENV: &str = "BUDLUM_FILIZ_SEED_FILE";
+pub const HCLE_SEED_FILE_ENV: &str = "BUDLUM_HCLE_SEED_FILE";
 
-/// Read a Filiz seed file: 64 hex characters, surrounding whitespace allowed.
+/// Read a HCLE seed file: 64 hex characters, surrounding whitespace allowed.
 ///
 /// # Errors
 ///
@@ -500,12 +500,12 @@ pub const FILIZ_SEED_FILE_ENV: &str = "BUDLUM_FILIZ_SEED_FILE";
 /// message never carries the file's content.
 pub fn read_seed_file(path: &std::path::Path) -> Result<Link, String> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the Filiz seed file {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot read the HCLE seed file {}: {e}", path.display()))?;
     let bytes = hex::decode(text.trim())
-        .map_err(|_| format!("the Filiz seed file {} is not hex", path.display()))?;
+        .map_err(|_| format!("the HCLE seed file {} is not hex", path.display()))?;
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
         format!(
-            "the Filiz seed file {} does not hold 32 bytes",
+            "the HCLE seed file {} does not hold 32 bytes",
             path.display()
         )
     })
@@ -522,11 +522,11 @@ pub fn chain_for_network(
     validator: ValidatorId,
     seed: Link,
     chain_id: u64,
-) -> Result<FilizChain, FilizError> {
+) -> Result<HcleChain, HcleError> {
     use crate::core::chain_config::Network;
     match Network::from_chain_id(chain_id) {
-        Some(Network::Mainnet | Network::Testnet) => FilizChain::new(validator, seed),
-        _ => FilizChain::new_dev(validator, seed),
+        Some(Network::Mainnet | Network::Testnet) => HcleChain::new(validator, seed),
+        _ => HcleChain::new_dev(validator, seed),
     }
 }
 
@@ -538,8 +538,8 @@ mod tests {
     const A: ValidatorId = [0xA1; 32];
     const B: ValidatorId = [0xB2; 32];
 
-    fn short() -> FilizChain {
-        FilizChain::with_parameters(A, SEED, 16, 4).unwrap()
+    fn short() -> HcleChain {
+        HcleChain::with_parameters(A, SEED, 16, 4).unwrap()
     }
 
     #[test]
@@ -595,7 +595,7 @@ mod tests {
         let mut reveal = chain.next_reveal().unwrap();
         reveal[0] ^= 1;
         assert!(!reveal_matches(&A, &chain.commitment(), &reveal));
-        let registered = FilizCommitment::register(A, chain.commitment(), 16).unwrap();
+        let registered = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
         assert!(!registered.accepts(&reveal));
     }
 
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn commitment_follows_the_reveals() {
         let mut chain = short();
-        let mut registered = FilizCommitment::register(A, chain.commitment(), 16).unwrap();
+        let mut registered = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
         for step in 0..16u64 {
             assert_eq!(registered.commitment(), &chain.commitment(), "step {step}");
             let reveal = chain.next_reveal().unwrap();
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn apply_with_a_bad_reveal_changes_nothing() {
         let chain = short();
-        let mut registered = FilizCommitment::register(A, chain.commitment(), 16).unwrap();
+        let mut registered = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
         let before = registered;
         assert_eq!(registered.apply(&[0u8; 32]), Ok(false));
         assert_eq!(registered, before);
@@ -637,23 +637,23 @@ mod tests {
 
     #[test]
     fn exhausted_chain_is_not_eligible() {
-        let mut chain = FilizChain::with_parameters(A, SEED, 4, 2).unwrap();
-        let mut registered = FilizCommitment::register(A, chain.commitment(), 4).unwrap();
+        let mut chain = HcleChain::with_parameters(A, SEED, 4, 2).unwrap();
+        let mut registered = HcleCommitment::register(A, chain.commitment(), 4).unwrap();
         for _ in 0..4 {
             let reveal = chain.next_reveal().unwrap();
             assert_eq!(registered.apply(&reveal), Ok(true));
             chain.advance().unwrap();
         }
-        assert_eq!(chain.next_reveal(), Err(FilizError::Exhausted));
-        assert_eq!(chain.advance(), Err(FilizError::Exhausted));
+        assert_eq!(chain.next_reveal(), Err(HcleError::Exhausted));
+        assert_eq!(chain.advance(), Err(HcleError::Exhausted));
         assert!(!registered.is_eligible());
         assert!(!registered.accepts(&SEED));
-        assert_eq!(registered.apply(&SEED), Err(FilizError::Exhausted));
+        assert_eq!(registered.apply(&SEED), Err(HcleError::Exhausted));
     }
 
     #[test]
     fn rotation_is_signalled_below_the_floor() {
-        let mut chain = FilizChain::with_parameters(A, SEED, 8, 4).unwrap();
+        let mut chain = HcleChain::with_parameters(A, SEED, 8, 4).unwrap();
         assert!(!chain.needs_rotation());
         for _ in 0..8 {
             chain.advance().unwrap();
@@ -664,20 +664,20 @@ mod tests {
     #[test]
     fn bad_parameters_are_refused() {
         assert_eq!(
-            FilizChain::with_parameters(A, SEED, 0, 4).unwrap_err(),
-            FilizError::BadLength
+            HcleChain::with_parameters(A, SEED, 0, 4).unwrap_err(),
+            HcleError::BadLength
         );
         assert_eq!(
-            FilizChain::with_parameters(A, SEED, 10, 4).unwrap_err(),
-            FilizError::BadLength
+            HcleChain::with_parameters(A, SEED, 10, 4).unwrap_err(),
+            HcleError::BadLength
         );
         assert_eq!(
-            FilizChain::with_parameters(A, SEED, FILIZ_CHAIN_LENGTH + 1024, 1024).unwrap_err(),
-            FilizError::BadLength
+            HcleChain::with_parameters(A, SEED, HCLE_CHAIN_LENGTH + 1024, 1024).unwrap_err(),
+            HcleError::BadLength
         );
         assert_eq!(
-            FilizCommitment::register(A, [0u8; 32], 0).unwrap_err(),
-            FilizError::BadLength
+            HcleCommitment::register(A, [0u8; 32], 0).unwrap_err(),
+            HcleError::BadLength
         );
     }
 
@@ -744,7 +744,7 @@ mod tests {
         let chain = short();
         let reveal = chain.next_reveal().unwrap();
         // B registers A's commitment verbatim.
-        let copied = FilizCommitment::register(B, chain.commitment(), 16).unwrap();
+        let copied = HcleCommitment::register(B, chain.commitment(), 16).unwrap();
         assert!(
             !copied.accepts(&reveal),
             "A's reveal does not open the same commitment for B"
@@ -766,8 +766,8 @@ mod tests {
 
     #[test]
     fn development_chain_uses_bounded_checkpoints() {
-        let chain = FilizChain::new_dev(A, SEED).unwrap();
-        assert_eq!(chain.length(), FILIZ_DEV_CHAIN_LENGTH);
+        let chain = HcleChain::new_dev(A, SEED).unwrap();
+        assert_eq!(chain.length(), HCLE_DEV_CHAIN_LENGTH);
         assert_eq!(chain.checkpoints.len(), 65);
         assert_eq!(
             chain.reveal_for_remaining(chain.length()),
@@ -780,28 +780,28 @@ mod tests {
         let chain = short();
         for remaining in 1..=chain.length() {
             let reveal = chain.reveal_for_remaining(remaining).unwrap();
-            let mut commitment = FilizCommitment::register(A, chain.commitment(), 16).unwrap();
+            let mut commitment = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
             for _ in remaining..16 {
                 let next = chain.reveal_for_remaining(commitment.remaining()).unwrap();
                 assert_eq!(commitment.apply(&next), Ok(true));
             }
             assert!(commitment.accepts(&reveal));
         }
-        assert_eq!(chain.reveal_for_remaining(0), Err(FilizError::Exhausted));
-        assert_eq!(chain.reveal_for_remaining(17), Err(FilizError::BadLength));
+        assert_eq!(chain.reveal_for_remaining(0), Err(HcleError::Exhausted));
+        assert_eq!(chain.reveal_for_remaining(17), Err(HcleError::BadLength));
     }
 
     #[test]
     fn registration_waits_three_epochs_and_rotates_at_the_boundary() {
-        let first = FilizChain::with_parameters(A, SEED, 4, 2).unwrap();
-        let second = FilizChain::with_parameters(A, [8; 32], 4, 2).unwrap();
-        let mut registration = FilizRegistration::default();
+        let first = HcleChain::with_parameters(A, SEED, 4, 2).unwrap();
+        let second = HcleChain::with_parameters(A, [8; 32], 4, 2).unwrap();
+        let mut registration = HcleRegistration::default();
         registration.register(A, first.commitment(), 4, 5).unwrap();
         for epoch in 5..8 {
             assert!(registration.at_epoch(epoch).is_none());
             assert_eq!(
                 registration.apply(epoch, &first.next_reveal().unwrap()),
-                Err(FilizError::NotActive)
+                Err(HcleError::NotActive)
             );
         }
         assert_eq!(registration.at_epoch(8).unwrap().remaining(), 4);
@@ -810,7 +810,7 @@ mod tests {
         let before_rotation = registration.clone();
         assert_eq!(
             registration.register(B, second.commitment(), 4, 8),
-            Err(FilizError::WrongValidator)
+            Err(HcleError::WrongValidator)
         );
         assert_eq!(registration, before_rotation);
         registration.register(A, second.commitment(), 4, 8).unwrap();
@@ -839,35 +839,35 @@ mod tests {
     #[test]
     fn unactivated_rotation_cannot_be_replaced_or_spent() {
         let chain = short();
-        let mut registration = FilizRegistration::default();
+        let mut registration = HcleRegistration::default();
         registration.register(A, chain.commitment(), 16, 1).unwrap();
         let before = registration.clone();
         assert_eq!(
             registration.register(A, [9; 32], 16, 2),
-            Err(FilizError::PendingRegistration)
+            Err(HcleError::PendingRegistration)
         );
         assert_eq!(registration, before);
         assert_eq!(
             registration.apply(3, &chain.next_reveal().unwrap()),
-            Err(FilizError::NotActive)
+            Err(HcleError::NotActive)
         );
         assert_eq!(registration, before);
         assert_eq!(
             registration.register(A, [9; 32], 16, u64::MAX),
-            Err(FilizError::PendingRegistration)
+            Err(HcleError::PendingRegistration)
         );
-        let mut fresh = FilizRegistration::default();
+        let mut fresh = HcleRegistration::default();
         assert_eq!(
             fresh.register(A, [9; 32], 16, u64::MAX),
-            Err(FilizError::EpochOverflow)
+            Err(HcleError::EpochOverflow)
         );
-        assert_eq!(fresh, FilizRegistration::default());
+        assert_eq!(fresh, HcleRegistration::default());
     }
 
     #[test]
     fn chains_of_two_validators_from_one_seed_differ() {
-        let a = FilizChain::with_parameters(A, SEED, 16, 4).unwrap();
-        let b = FilizChain::with_parameters(B, SEED, 16, 4).unwrap();
+        let a = HcleChain::with_parameters(A, SEED, 16, 4).unwrap();
+        let b = HcleChain::with_parameters(B, SEED, 16, 4).unwrap();
         assert_ne!(a.commitment(), b.commitment());
     }
 }

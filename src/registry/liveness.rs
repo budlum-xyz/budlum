@@ -220,7 +220,7 @@ impl LivenessTracker {
         // resume epoch (or the no-resume sentinel), not merely its address.
         //
         // Migration policy: see `BnsRegistry::root` (BDLM_BNS_REGISTRY_V2)
-        // for the shared rule - the V-bumped roots activate with the USL
+        // for the shared rule - the V-bumped roots activate with the hub
         // genesis, there is no pre-launch mainnet state to migrate, and a
         // post-launch bump needs its migration recorded in the same commit.
         hasher.update(b"BDLM_LIVENESS_TRACKER_V4");

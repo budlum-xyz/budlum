@@ -55,9 +55,9 @@ pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 pub const PEER_V1: &[u8] = b"BDLM/PEER/V1";
 /// Recovery key (SLH-DSA).
 pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
-/// Filiz commitment record.
+/// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const FILIZ_V1: &[u8] = b"BDLM/FILIZ/V1";
+pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
 /// Reseal certificate.
@@ -130,7 +130,7 @@ pub const TABLE: &[&[u8]] = &[
     IDENTITY_V2,
     PEER_V1,
     RECOVERY_V1,
-    FILIZ_V1,
+    HCLE_V1,
     CANARY_V1,
     RESEAL_V1,
     RELEASE_V1,

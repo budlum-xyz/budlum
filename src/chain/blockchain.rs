@@ -3635,7 +3635,7 @@ impl Blockchain {
                 // RFC 9380 PoP + PQ are all mandatory for the same stake set.
                 let entry = ValidatorEntry {
                     address: v.address,
-                    // Finality weight: stake plus Mikoriza restaked weight.
+                    // Finality weight: stake plus shared security restaked weight.
                     stake: v.voting_weight(),
                     bls_public_key: v.bls_public_key.clone(),
                     pop_signature: v.pop_signature.clone(),
@@ -5717,12 +5717,12 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Spend the producer's Filiz link. Only a block that is
+    /// Spend the producer's HCLE link. Only a block that is
     /// applied moves the commitment: a proposal that never lands consumes
     /// nothing. A producer with an active registration whose block does not
     /// open it never passed consensus validation, so a mismatch here refuses
     /// the block rather than leaving the commitment behind the chain.
-    fn apply_filiz_reveal(state: &mut AccountState, block: &Block) -> Result<(), String> {
+    fn apply_hcle_reveal(state: &mut AccountState, block: &Block) -> Result<(), String> {
         // A block with no election proof comes from an engine without leader
         // election (PoA, BFT); PoS validation requires the reveal.
         let Some(producer) = block
@@ -5735,18 +5735,18 @@ impl Blockchain {
         let Some(validator) = state.get_validator_mut(producer) else {
             return Ok(());
         };
-        let Some(registration) = validator.filiz.as_mut() else {
+        let Some(registration) = validator.hcle.as_mut() else {
             return Ok(());
         };
         if registration.at_epoch(block.epoch).is_none() {
             return Ok(());
         }
         let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice())
-            .map_err(|_| "Filiz producer block carries no 32-byte reveal".to_string())?;
+            .map_err(|_| "HCLE producer block carries no 32-byte reveal".to_string())?;
         match registration.apply(block.epoch, &reveal) {
             Ok(true) => Ok(()),
-            Ok(false) => Err("Filiz reveal does not open the producer's commitment".into()),
-            Err(e) => Err(format!("Filiz reveal refused: {e:?}")),
+            Ok(false) => Err("HCLE reveal does not open the producer's commitment".into()),
+            Err(e) => Err(format!("HCLE reveal refused: {e:?}")),
         }
     }
 
@@ -5791,7 +5791,7 @@ impl Blockchain {
             &claim_fees,
         )
         .map_err(|e| format!("Failed to apply block: {e}"))?;
-        Self::apply_filiz_reveal(&mut next_state, block)?;
+        Self::apply_hcle_reveal(&mut next_state, block)?;
         Self::apply_system_effects(&mut next_state, block);
         Self::apply_block_slashing_reports_in_state(&mut next_state, block)?;
         Self::apply_epoch_close_liveness(&mut next_state, block, preceding_chain);

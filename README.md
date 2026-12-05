@@ -52,7 +52,7 @@ value moves between domains without trusting an intermediary.
 
 | Problem | Budlum's answer |
 | --- | --- |
-| **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A settlement layer that verifies *any* domain's finality proof and records the result in one global header. |
+| **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A consensus of consensuses that verifies *any* domain's finality proof and records the result in one global header. |
 | **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | A `lock → mint → burn → unlock` lifecycle where every mint recomputes a bounded proof and re-derives the payload hash from `(asset_id, amount)` before crediting anything. |
 | **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures alongside a post-quantum scheme (ML-DSA-65 by default - FIPS 204 NIST final; legacy Dilithium5 available only for migration). <!-- claim:L-FINALITY-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
@@ -81,7 +81,7 @@ flowchart TB
     PA["PoA adapter<br/>(isolated, cannot forge into the permissionless set)"]
   end
 
-  subgraph USL["Universal Settlement Layer"]
+  subgraph HUB["Consensus of consensuses hub"]
     CONS["Heterogeneous Consensus engines<br/><code>src/consensus/</code>"]
     FIN["BLS + PQ finality, checkpoints<br/><code>src/chain/</code>"]
     EXEC["Executor + BudZKVM host<br/><code>src/execution/</code>"]
@@ -156,7 +156,7 @@ performance measurements.
    payload packer on a 96 x 65536 B corpus (6291456 B in, 7 repetitions,
    fastest reported): serial 39.7 MB/s (158352 us), rayon pool 97.5 MB/s
    (64539 us), speedup 2.45x. The packed outputs of the two paths are
-   byte-compared; a mismatch exits non-zero. Measured in CI at `usl@967acce4c`
+   byte-compared; a mismatch exits non-zero. Measured in CI at commit `967acce4c`
    (job `Timing-Safe Regression`, step `Ratio rayon vs serial throughput`,
    2026-08-30T06:18:49Z).
 
@@ -165,7 +165,7 @@ performance measurements.
 This repository is the whole stack. The layers below are **in-tree**, not separate
 dependencies, so the entire system builds, tests and ships as one tree.
 
-### The Universal Settlement Layer core: [`src/`](src)
+### The hub core: [`src/`](src)
 
 | Path | Role |
 | --- | --- |

@@ -81,7 +81,7 @@ flowchart TB
     PA["PoA adaptörü<br/>(yalıtılmış, izinsiz kümeye sahtecilik yapamaz)"]
   end
 
-  subgraph USL["Evrensel Uzlaşma Katmanı"]
+  subgraph HUB["Konsensüslerin konsensüsü merkezi"]
     CONS["Heterojen konsensüs motorları<br/><code>src/consensus/</code>"]
     FIN["BLS + PQ kesinlik, kontrol noktaları<br/><code>src/chain/</code>"]
     EXEC["Yürütücü + BudZKVM ana makinesi<br/><code>src/execution/</code>"]
@@ -158,7 +158,7 @@ performans ölçümü içermez.
    hızlısı bildirilir): seri 39.7 MB/s (158352 us), rayon havuzu 97.5 MB/s
    (64539 us), hızlanma 2.45x. İki yolun paketli çıktıları bayt bayt
    karşılaştırılır; uyuşmazlık sıfır olmayan çıkışla biter. CI'da
-   `usl@967acce4c` head'inde ölçüldü (`Timing-Safe Regression` işi,
+   `967acce4c` commit'inde ölçüldü (`Timing-Safe Regression` işi,
    `Ratio rayon vs serial throughput` adımı, 2026-08-30T06:18:49Z).
 
 ## Depo yerleşimi

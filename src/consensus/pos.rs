@@ -110,8 +110,8 @@ pub struct PoSEngine {
     validator_keys: Option<ValidatorKeys>,
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
-    /// This node's Filiz Chain, when it produces with one.
-    filiz_chain: Option<Arc<crate::consensus::filiz::FilizChain>>,
+    /// This node's HCLE Chain, when it produces with one.
+    hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
     round_prices: RoundPriceBook,
 }
 impl PoSEngine {
@@ -137,7 +137,7 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
         }
     }
@@ -157,7 +157,7 @@ impl PoSEngine {
             validator_keys,
             signer: Some(signer),
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
         }
     }
@@ -165,35 +165,35 @@ impl PoSEngine {
     /// Produce with `chain` once its commitment is registered and active.
     /// Until then the engine keeps the VRF path.
     #[must_use]
-    pub fn with_filiz_chain(mut self, chain: crate::consensus::filiz::FilizChain) -> Self {
-        self.filiz_chain = Some(Arc::new(chain));
+    pub fn with_hcle_chain(mut self, chain: crate::consensus::hash_chain_election::HcleChain) -> Self {
+        self.hcle_chain = Some(Arc::new(chain));
         self
     }
 
-    /// The Filiz reveal this node opens for `validator` at `epoch`: `None`
+    /// The HCLE reveal this node opens for `validator` at `epoch`: `None`
     /// when the validator has no active registration (the VRF path applies).
     ///
     /// # Errors
     ///
     /// The validator registered a chain this node does not hold, or the held
     /// chain does not open the registered commitment.
-    fn own_filiz_reveal(
+    fn own_hcle_reveal(
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
-    ) -> Result<Option<crate::consensus::filiz::Link>, ConsensusError> {
-        let Some(commitment) = validator.filiz.as_ref().and_then(|r| r.at_epoch(epoch)) else {
+    ) -> Result<Option<crate::consensus::hash_chain_election::Link>, ConsensusError> {
+        let Some(commitment) = validator.hcle.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.filiz_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a Filiz Chain this node does not hold".into())
+        let chain = self.hcle_chain.as_ref().ok_or_else(|| {
+            ConsensusError("The validator registered a HCLE Chain this node does not hold".into())
         })?;
         let reveal = chain
             .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("Filiz reveal unavailable: {e:?}")))?;
+            .map_err(|e| ConsensusError(format!("HCLE reveal unavailable: {e:?}")))?;
         if !commitment.accepts(&reveal) {
             return Err(ConsensusError(
-                "This node's Filiz Chain does not open the registered commitment".into(),
+                "This node's HCLE Chain does not open the registered commitment".into(),
             ));
         }
         Ok(Some(reveal))
@@ -601,7 +601,7 @@ impl PoSEngine {
         block.slot = slot;
 
         let active_validators = state.get_active_validators();
-        // Stake plus Mikoriza restaked weight; equal to the stake on
+        // Stake plus shared security restaked weight; equal to the stake on
         // a chain without allocations.
         let total_stake = state.get_total_voting_weight();
 
@@ -617,7 +617,7 @@ impl PoSEngine {
         }
 
         // The producer identity is the signing backend's when there is one
-        // (an HSM), else the local key set's. With an active Filiz Chain the
+        // (an HSM), else the local key set's. With an active HCLE Chain the
         // election needs no VRF key, so an HSM-only validator produces too
         //.
         let identity = self
@@ -661,7 +661,7 @@ impl PoSEngine {
                                 now_millis(),
                             )
                         });
-                        let filiz_reveal = self.own_filiz_reveal(validator, epoch)?;
+                        let hcle_reveal = self.own_hcle_reveal(validator, epoch)?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -671,13 +671,13 @@ impl PoSEngine {
                                 round,
                                 chain,
                             )?;
-                            // Filiz: the proof is the reveal and the
+                            // HCLE: the proof is the reveal and the
                             // output is bound to the seed of this round. The
                             // VRF path stays for a validator with no active
                             // registration.
-                            let (vrf_output, proof_bytes) = if let Some(reveal) = filiz_reveal {
+                            let (vrf_output, proof_bytes) = if let Some(reveal) = hcle_reveal {
                                 (
-                                    crate::consensus::filiz::eligibility_output(
+                                    crate::consensus::hash_chain_election::eligibility_output(
                                         &pubkey.0,
                                         &reveal,
                                         &seed,
@@ -689,7 +689,7 @@ impl PoSEngine {
                             } else {
                                 let keys = self.validator_keys.as_ref().ok_or_else(|| {
                                     ConsensusError(
-                                        "No VRF key and no active Filiz Chain for this validator"
+                                        "No VRF key and no active HCLE Chain for this validator"
                                             .into(),
                                     )
                                 })?;
@@ -1090,23 +1090,23 @@ impl ConsensusEngine for PoSEngine {
             }
 
             if let Some(commitment) = validator
-                .filiz
+                .hcle
                 .as_ref()
                 .and_then(|registration| registration.at_epoch(block.epoch))
             {
-                // Filiz: an active registration replaces the
+                // HCLE: an active registration replaces the
                 // VRF. The proof is the reveal opening the commitment, and the
                 // output is the eligibility value of that reveal for this
                 // round's seed. Nobody but the owner knew the reveal before.
                 let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
-                    ConsensusError("A Filiz block must carry a 32-byte reveal".into())
+                    ConsensusError("An HCLE block must carry a 32-byte reveal".into())
                 })?;
                 if !commitment.accepts(&reveal) {
                     return Err(ConsensusError(
-                        "Filiz reveal does not open the producer's registered commitment".into(),
+                        "HCLE reveal does not open the producer's registered commitment".into(),
                     ));
                 }
-                let expected = crate::consensus::filiz::eligibility_output(
+                let expected = crate::consensus::hash_chain_election::eligibility_output(
                     &producer.0,
                     &reveal,
                     &seed,
@@ -1115,7 +1115,7 @@ impl ConsensusEngine for PoSEngine {
                 );
                 if block.vrf_output.as_slice() != expected.as_slice() {
                     return Err(ConsensusError(
-                        "Filiz eligibility output does not match the reveal".into(),
+                        "HCLE eligibility output does not match the reveal".into(),
                     ));
                 }
             } else {
@@ -1123,7 +1123,7 @@ impl ConsensusEngine for PoSEngine {
                     == Some(crate::core::chain_config::Network::Mainnet)
                 {
                     return Err(ConsensusError(
-                        "A mainnet producer must elect itself with a registered Filiz Chain".into(),
+                        "A mainnet producer must elect itself with a registered HCLE Chain".into(),
                     ));
                 }
                 if validator.vrf_public_key.is_empty() {

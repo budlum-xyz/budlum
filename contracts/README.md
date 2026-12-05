@@ -26,8 +26,8 @@ awarded origin account recorded by that permit.
 | `app_binding/AppBindingExecutor.sol` (`BudlumAppBindingClaimer`) | What an origin application inherits to name its Budlum payout | `AppBindingTx::Claim`, `claim_payload_hash` |
 | `app_binding/BudlumPaymentReceiver.sol` | On-chain check of an AppBinding payment: finalized state root, global header, AppBinding root, payment window | `verify_app_binding_payment` |
 | `app_binding/BudlumRemoteAccountFactory.sol` | AppBinding level 3: CREATE2 accounts a Budlum user controls with Budlum payments | AppBinding payments with a call authorization as memo |
-| `mikoriza/BudlumRegistrar.sol` | The Mikoriza AVS: binds a Budlum validator and BLS key to an EigenLayer operator, reports allocations | `SharedSecurityTx::Observe`, `allocation_payload_hash` |
-| `mikoriza/BudlumSlasher.sol` | Slashes an operator for a Budlum finality double vote, verified with EIP-2537 | `checkpoint_signing_message` |
+| `shared_security/BudlumRegistrar.sol` | The shared security AVS: binds a Budlum validator and BLS key to an EigenLayer operator, reports allocations | `SharedSecurityTx::Observe`, `allocation_payload_hash` |
+| `shared_security/BudlumSlasher.sol` | Slashes an operator for a Budlum finality double vote, verified with EIP-2537 | `checkpoint_signing_message` |
 
 ## Speaking to Budlum
 
@@ -43,7 +43,7 @@ event BudlumOutbound(bytes kind, bytes32 indexed recipient,
 cross-domain message whose sender is the emitting contract. Payload hashes use
 the Budlum field hash (`lib/BudlumHash.sol`, `hash_fields_bytes` in Rust):
 SHA-256 over every field, each preceded by its little-endian u64 length. The
-known-answer tests on both sides (`test/AppBinding.t.sol`, `test/Mikoriza.t.sol`,
+known-answer tests on both sides (`test/AppBinding.t.sol`, `test/SharedSecurity.t.sol`,
 and the matching Rust tests) pin the same values.
 
 ## Deployment

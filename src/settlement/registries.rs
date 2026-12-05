@@ -67,7 +67,7 @@ pub struct SettlementRegistries {
     /// The finality checkpoint headers: built by the transition of
     /// every checkpoint block from the state at its end.
     pub global_headers: GlobalHeaderWindow,
-    /// Mikoriza: registrar contracts, restaked validators and the
+    /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
     /// anything.
@@ -215,7 +215,7 @@ impl SettlementRegistries {
             &app_binding,
             &headers,
         ];
-        // Mikoriza joins only once it holds something, like the canary book.
+        // Shared security joins only once it holds something, like the canary book.
         let shared_security = self.shared_security.root();
         if !self.shared_security.is_empty() {
             fields.push(b"BDLM_SHARED_SECURITY_V1");

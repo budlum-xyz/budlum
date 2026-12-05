@@ -1,6 +1,6 @@
 //! NIPoPoW succinct proof-of-work finality verification adapter for Budlum.
 //!
-//! Budlum is a Universal Settlement Layer: it ingests the finality proofs of
+//! Budlum is the consensus of consensuses: it ingests the finality proofs of
 //! many external consensus domains and records them in a single
 //! `GlobalBlockHeader`. For Nakamoto/PoW-style chains the canonical succinct
 //! client is NIPoPoW (Non-Interactive Proofs of Proof-of-Work, Kiayias et al.

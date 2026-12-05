@@ -241,13 +241,13 @@ impl Executor {
         })
     }
 
-    /// Active bond floor for `validator` on `chain_id`, honoring both Filiz
+    /// Active bond floor for `validator` on `chain_id`, honoring both HCLE
     /// seat registration and `ValidatorClass::Full` directory records alongside
     /// any governance-raised registry `min_stake`.
     fn validator_active_floor(state: &AccountState, validator: &Address, chain_id: u64) -> u64 {
         let is_full_seat = state
             .get_validator(validator)
-            .is_some_and(|v| v.filiz.is_some())
+            .is_some_and(|v| v.hcle.is_some())
             || state
                 .validator_directory
                 .get(validator)
@@ -991,7 +991,7 @@ impl Executor {
                     validator.stake = new_stake;
                 }
 
-                // Enforce both aggregate and self-bond floors across Filiz and
+                // Enforce both aggregate and self-bond floors across HCLE and
                 // ValidatorClass::Full directory seats, clamp snapshotted vote
                 // weight on open proposals, and sync the reduced bond into the
                 // permissionless registry.
@@ -5121,34 +5121,34 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
+            TransactionType::RegisterHcle { commitment, length } => {
                 // /: schedule the chain; it activates three epoch
                 // boundaries later and never replaces a pending rotation.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
-                        "filiz_registration_shape",
-                        "a Filiz registration requires zero amount, zero recipient and empty data",
+                        "hcle_registration_shape",
+                        "a HCLE registration requires zero amount, zero recipient and empty data",
                     ));
                 }
                 if state.spendable_balance(&tx.from) < tx.fee {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the Filiz registration fee",
+                        "insufficient balance for the HCLE registration fee",
                     ));
                 }
                 let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
-                        "filiz_not_validator",
-                        "only a validator can register a Filiz Chain",
+                        "hcle_not_validator",
+                        "only a validator can register a HCLE Chain",
                     )
                 })?;
                 validator
-                    .filiz
+                    .hcle
                     .get_or_insert_with(Default::default)
                     .register(tx.from.0, *commitment, *length, epoch)
                     .map_err(|e| {
-                        BudlumError::validation("filiz_registration_refused", format!("{e:?}"))
+                        BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
                     })?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -7381,7 +7381,7 @@ mod tests {
         state.add_balance(&val, 1_000);
         state.add_validator_with_floor(val, floor, floor);
         if let Some(entry) = state.get_validator_mut(&val) {
-            entry.filiz = Some(crate::consensus::filiz::FilizRegistration::default());
+            entry.hcle = Some(crate::consensus::hash_chain_election::HcleRegistration::default());
             entry.active = true;
         }
         let unstake = Transaction::new_with_chain_id(

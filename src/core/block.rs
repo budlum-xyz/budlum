@@ -142,13 +142,13 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
     //
     // Hash-format activation policy (this header hash, the full-block
     // hash below, and the settlement global header alike):
-    // `BDLM_BLOCK_V4` is the only hash domain from the USL genesis
+    // `BDLM_BLOCK_V4` is the only hash domain from the hub genesis
     // onward. There is no V3-imaged chain state to carry over - mainnet
     // has not launched (its genesis timestamp is still TBD) and
     // devnet/testnet data resets with its genesis - so no dual-path
     // verification, persisted hash-format version or activation height
     // exists or is needed. The cost is deliberate: any node holding
-    // pre-USL blocks must resync from the new genesis. A format change
+    // pre-hub-genesis blocks must resync from the new genesis. A format change
     // AFTER launch is a different matter: it needs an explicit
     // activation height, a persisted format version, and verification
     // routed through the preimage of the block's own format, recorded

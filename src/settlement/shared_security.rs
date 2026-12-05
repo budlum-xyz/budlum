@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Event kind the registrar contract emits for an allocation change.
-pub const ALLOCATION_KIND: &[u8] = b"budlum/mikoriza/allocation/v1";
+pub const ALLOCATION_KIND: &[u8] = b"budlum/shared_security/allocation/v1";
 /// Restaked validators held in state.
 pub const MAX_RESTAKED_VALIDATORS: usize = 10_000;
 /// Allocation messages remembered for replay protection.
@@ -73,7 +73,7 @@ pub const MAX_SAFE_BFT_RESTAKED_SHARE_PPM: u32 = 333_333;
 /// Parts per million.
 const PPM: u128 = 1_000_000;
 
-/// The Mikoriza parameters of a profile (genesis parameters).
+/// The shared security parameters of a profile (genesis parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSecurityParams {
     /// The genesis flag (10.7).
@@ -333,7 +333,7 @@ pub struct RestakedValidator {
     pub bls_public_key: Vec<u8>,
 }
 
-/// The Mikoriza state: registrar contracts per external domain, the
+/// The shared security state: registrar contracts per external domain, the
 /// restaked validators, and the allocation messages already used.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedSecurityRegistry {
@@ -412,11 +412,11 @@ impl SharedSecurityRegistry {
     }
 }
 
-/// `H("BDLM_MIKORIZA_ALLOCATION_V1", source, [scope], validator, operator, units, epoch, bls)`:
+/// `H("BDLM_SHARED_SECURITY_ALLOCATION_V1", source, [scope], validator, operator, units, epoch, bls)`:
 /// canonical allocation payload digest committed by each source registrar.
 #[must_use]
 pub fn allocation_payload_hash(source: RestakeSource, allocation: &AllocationClaim) -> [u8; 32] {
-    let domain_tag = b"BDLM_MIKORIZA_ALLOCATION_V1";
+    let domain_tag = b"BDLM_SHARED_SECURITY_ALLOCATION_V1";
     let tag = [source.tag()];
     let scope = source.domain_scope().to_le_bytes();
     let units = allocation.allocated_units.to_le_bytes();
@@ -448,10 +448,10 @@ pub fn allocation_payload_hash(source: RestakeSource, allocation: &AllocationCla
 /// The correlation id of an operator's allocation events.
 #[must_use]
 pub fn operator_correlation(eth_operator: &[u8; 20]) -> [u8; 32] {
-    hash_fields_bytes(&[b"BDLM_MIKORIZA_OPERATOR_V1", eth_operator])
+    hash_fields_bytes(&[b"BDLM_SHARED_SECURITY_OPERATOR_V1", eth_operator])
 }
 
-/// State-rooted Mikoriza writes, carried by a signed settlement transaction.
+/// State-rooted shared security writes, carried by a signed settlement transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SharedSecurityTx {
     /// Name the registrar contract of an external domain (that domain's
@@ -471,7 +471,7 @@ fn refused(reason: impl Into<String>) -> SettlementTxError {
     SettlementTxError::Refused(reason.into())
 }
 
-/// Apply one Mikoriza transaction.
+/// Apply one shared security transaction.
 ///
 /// # Errors
 ///
@@ -485,7 +485,7 @@ pub fn execute_shared_security_tx(
     let params = crate::core::chain_config::shared_security_for_chain_id(ctx.chain_id);
     if !params.enabled {
         return Err(refused(
-            "shared security (Mikoriza) is not enabled at this chain's genesis",
+            "shared security is not enabled at this chain's genesis",
         ));
     }
     match tx {
@@ -497,7 +497,7 @@ pub fn execute_shared_security_tx(
                 .settlement
                 .domains
                 .get(*domain_key)
-                .ok_or_else(|| refused("Mikoriza registrar names an unregistered domain"))?;
+                .ok_or_else(|| refused("shared security registrar names an unregistered domain"))?;
             if domain.status != crate::domain::types::DomainStatus::Active {
                 return Err(refused(
                     "shared-security registrar names an inactive domain",
@@ -505,11 +505,11 @@ pub fn execute_shared_security_tx(
             }
             if domain.operator != Some(ctx.sender) {
                 return Err(refused(
-                    "only the domain operator may name its Mikoriza registrar",
+                    "only the domain operator may name its shared security registrar",
                 ));
             }
             if registrar.is_empty() || registrar.len() > MAX_REGISTRAR_BYTES {
-                return Err(refused("Mikoriza registrar length is invalid"));
+                return Err(refused("shared security registrar length is invalid"));
             }
             state
                 .settlement
@@ -543,10 +543,10 @@ fn observe(
     evidence: &RelayerExternalResult,
 ) -> Result<(), SettlementTxError> {
     if allocation.budlum_validator == Address::zero() {
-        return Err(refused("Mikoriza allocation names no validator"));
+        return Err(refused("shared security allocation names no validator"));
     }
     if allocation.bls_public_key.len() != BLS_PUBLIC_KEY_BYTES {
-        return Err(refused("Mikoriza allocation BLS key has the wrong length"));
+        return Err(refused("shared security allocation BLS key has the wrong length"));
     }
     let domain = state
         .settlement
@@ -569,14 +569,14 @@ fn observe(
         .registrars
         .get(&domain_key)
         .cloned()
-        .ok_or_else(|| refused("the domain has no Mikoriza registrar"))?;
+        .ok_or_else(|| refused("the domain has no shared security registrar"))?;
     if evidence.chain.domain_id() != domain_key {
-        return Err(refused("Mikoriza evidence comes from another domain"));
+        return Err(refused("shared security evidence comes from another domain"));
     }
     let attested_on = source.external_chain();
     if evidence.chain != attested_on {
         return Err(refused(format!(
-            "Mikoriza allocation is claimed from {source:?}, which attests on {attested_on:?}, \
+            "shared security allocation is claimed from {source:?}, which attests on {attested_on:?}, \
              but the evidence comes from {:?}",
             evidence.chain
         )));
@@ -627,7 +627,7 @@ fn observe(
             && validator.bls_public_key != allocation.bls_public_key
         {
             return Err(refused(
-                "Mikoriza allocation BLS key is not the validator's registered key",
+                "shared security allocation BLS key is not the validator's registered key",
             ));
         }
     }
@@ -641,7 +641,7 @@ fn observe(
         || message.payload_hash != adapter.allocation_payload_hash(allocation)
     {
         return Err(refused(
-            "Mikoriza event does not bind the registrar, the validator and the allocation",
+            "shared security event does not bind the registrar, the validator and the allocation",
         ));
     }
     let message_id = message.message_id;
@@ -649,10 +649,10 @@ fn observe(
     let op_key = source.operator_map_key(&allocation.eth_operator);
     let registry = &mut state.settlement.shared_security;
     if registry.used_messages.contains(&message_id) {
-        return Err(refused("Mikoriza allocation event has already been used"));
+        return Err(refused("shared security allocation event has already been used"));
     }
     if registry.used_messages.len() >= MAX_USED_ALLOCATION_MESSAGES {
-        return Err(refused("Mikoriza replay set is full"));
+        return Err(refused("shared security replay set is full"));
     }
     // Enforce strict per-(source, eth_operator) epoch monotonicity across ALL
     // validators so an unconsumed older operator event cannot silently retire a
@@ -676,7 +676,7 @@ fn observe(
             }
             if allocation.observed_epoch <= previous.observed_epoch {
                 return Err(refused(
-                    "Mikoriza allocation is not newer than the recorded one",
+                    "shared security allocation is not newer than the recorded one",
                 ));
             }
             true
@@ -698,7 +698,7 @@ fn observe(
         ));
     }
     if !validator_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS {
-        return Err(refused("Mikoriza validator table is full"));
+        return Err(refused("shared security validator table is full"));
     }
     if !registry.operator_epochs.contains_key(&op_key)
         && registry.operator_epochs.len() >= MAX_USED_ALLOCATION_MESSAGES
@@ -1153,7 +1153,7 @@ mod tests {
             1,
         );
         // Domain 1 is Ethereum's id: only a domain that declares Ethereum's
-        // chain id may anchor the root the Mikoriza gate reads as Ethereum's.
+        // chain id may anchor the root the shared security gate reads as Ethereum's.
         domain.domain_chain_id = 1;
         domain.operator = Some(operator);
         state.add_balance(&operator, domain.operator_bond.saturating_add(FEE));
@@ -1602,11 +1602,11 @@ mod tests {
                 RestakeSource::EigenLayer,
                 &allocation
             )),
-            "c96d2795c2307e106fd9c6098059b2ad146ed8499feba20254d53775b209e1b2"
+            "d5845d8d71063fbd936c9b71800550acf00a8faae0be8e1bd12f77cb1eb63d21"
         );
         assert_eq!(
             hex::encode(operator_correlation(&[0x0A; 20])),
-            "1d4cf8803bf3fbf7ec0ac2dc3bd646223ffae6bd5a90caf226a8fcb80ac54b3e"
+            "a1dbc4be7b7247241e8a3bc6d0ddadf454088b4218ca448d731f60ef8e4f9e85"
         );
     }
 

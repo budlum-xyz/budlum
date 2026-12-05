@@ -154,15 +154,15 @@ fn plans(config: &Config, verifier: Option<&str>) -> Vec<Plan> {
         });
     }
     if let (Some(manager), Some(set), Some(strategies), Some(generator), Some(wad)) = (
-        config.get("mikoriza.allocation_manager"),
-        config.get("mikoriza.operator_set_id"),
-        config.get("mikoriza.strategies"),
+        config.get("shared_security.allocation_manager"),
+        config.get("shared_security.operator_set_id"),
+        config.get("shared_security.strategies"),
         config.get("verifier.g2_generator_hash"),
-        config.get("mikoriza.double_vote_wad"),
+        config.get("shared_security.double_vote_wad"),
     ) {
         plans.push(Plan {
             key: "budlum_registrar",
-            contract: "mikoriza/BudlumRegistrar.sol:BudlumRegistrar",
+            contract: "shared_security/BudlumRegistrar.sol:BudlumRegistrar",
             args: vec![
                 manager.to_string(),
                 set.to_string(),

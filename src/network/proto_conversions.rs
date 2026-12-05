@@ -424,10 +424,10 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::RegisterFiliz { commitment, length } => (
-                pb::ProtoTransactionType::RegisterFiliz as i32,
-                Some(pb::proto_transaction::TypePayload::RegisterFiliz(
-                    pb::ProtoFilizRegistration {
+            TransactionType::RegisterHcle { commitment, length } => (
+                pb::ProtoTransactionType::RegisterHcle as i32,
+                Some(pb::proto_transaction::TypePayload::RegisterHcle(
+                    pb::ProtoHcleRegistration {
                         commitment: commitment.to_vec(),
                         length: *length,
                     },
@@ -1515,14 +1515,14 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .map_err(|_| "CanaryCommit commitment is not 32 bytes".to_string())?;
                 TransactionType::CanaryCommit { commitment }
             }
-            pb::ProtoTransactionType::RegisterFiliz => {
+            pb::ProtoTransactionType::RegisterHcle => {
                 let payload = match proto.type_payload {
-                    Some(pb::proto_transaction::TypePayload::RegisterFiliz(p)) => p,
-                    _ => return Err("Missing or mismatched RegisterFiliz payload".into()),
+                    Some(pb::proto_transaction::TypePayload::RegisterHcle(p)) => p,
+                    _ => return Err("Missing or mismatched RegisterHcle payload".into()),
                 };
                 let commitment = <[u8; 32]>::try_from(payload.commitment.as_slice())
-                    .map_err(|_| "RegisterFiliz commitment is not 32 bytes".to_string())?;
-                TransactionType::RegisterFiliz {
+                    .map_err(|_| "RegisterHCLE commitment is not 32 bytes".to_string())?;
+                TransactionType::RegisterHcle {
                     commitment,
                     length: payload.length,
                 }

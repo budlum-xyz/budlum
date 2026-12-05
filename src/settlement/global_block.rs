@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// deserialize with the optional roots `None` thanks to `#[serde(default)]`.
 /// V4->V5 follows the same pre-launch rule as V3->V4: there is no launched
 /// global-chain state to migrate, so the bump itself is the activation and
-/// one hash domain covers everything from the USL genesis forward.
+/// one hash domain covers everything from the hub genesis forward.
 ///
 /// V6: the header is a consensus object. Every node
 /// builds it inside the transition of each finality checkpoint block from the
@@ -224,7 +224,7 @@ impl GlobalBlockHeader {
         //
         // Hash-format activation policy: see
         // `BlockHeader::calculate_hash_bytes` (src/core/block.rs) - V4 is
-        // the only hash domain from the USL genesis onward; there is no
+        // the only hash domain from the hub genesis onward; there is no
         // pre-launch global-chain state to migrate. `version` below is the
         // settlement protocol version, NOT a hash-format discriminator; a
         // post-launch hash change must introduce its own persisted format

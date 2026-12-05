@@ -2,7 +2,7 @@
 
 ## 1. Multi-Consensus Settlement
 
-Budlum acts as a **Global Settlement Layer** for heterogeneous consensus domains. It ensures that state transitions across these domains are archived, verified, and settled deterministically.
+Budlum is the **consensus of consensuses**: a hub for heterogeneous consensus domains. It ensures that state transitions across these domains are archived, verified, and settled deterministically.
 
 ### 1.1 Registry-First Archival
 All domain commitments (headers, state roots, proofs) are first archived in the `DomainCommitmentRegistry`. This ensures that even if a domain is later frozen due to equivocation, the history remains available for audit and replay.

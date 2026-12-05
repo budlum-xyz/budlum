@@ -1063,15 +1063,15 @@ async fn async_main() {
         }
         ConsensusType::PoS => {
             println!("PoS mode - min stake: {}", config.min_stake);
-            // mainnet elects leaders with the Filiz Chain, which needs
+            // mainnet elects leaders with the HCLE Chain, which needs
             // no VRF key in the HSM. A mainnet validator must hold its chain.
             if mainnet_signs_consensus
-                && !std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
+                && !std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                     .is_ok_and(|path| !path.is_empty())
             {
                 eprintln!(
-                    "CRITICAL: a mainnet PoS validator elects itself with a Filiz Chain; set {} to its seed file",
-                    budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV
+                    "CRITICAL: a mainnet PoS validator elects itself with a HCLE Chain; set {} to its seed file",
+                    budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV
                 );
                 std::process::exit(1);
             }
@@ -1112,9 +1112,9 @@ async fn async_main() {
             } else {
                 None
             };
-            // Filiz Chain: the seed comes from the file the
+            // HCLE Chain: the seed comes from the file the
             // environment names, never from the config or a log.
-            let filiz_chain = std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
+            let hcle_chain = std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                 .ok()
                 .filter(|path| !path.is_empty())
                 .and_then(|path| {
@@ -1124,9 +1124,9 @@ async fn async_main() {
                         .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
                         .0;
                     let built =
-                        budlum_core::consensus::filiz::read_seed_file(std::path::Path::new(&path))
+                        budlum_core::consensus::hash_chain_election::read_seed_file(std::path::Path::new(&path))
                             .and_then(|seed| {
-                                budlum_core::consensus::filiz::chain_for_network(
+                                budlum_core::consensus::hash_chain_election::chain_for_network(
                                     address,
                                     seed,
                                     config.network.chain_id().0,
@@ -1136,7 +1136,7 @@ async fn async_main() {
                     match built {
                         Ok(chain) => Some(chain),
                         Err(e) => {
-                            eprintln!("Filiz Chain not loaded: {e}");
+                            eprintln!("HCLE Chain not loaded: {e}");
                             None
                         }
                     }
@@ -1146,8 +1146,8 @@ async fn async_main() {
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            Arc::new(match filiz_chain {
-                Some(chain) => engine.with_filiz_chain(chain),
+            Arc::new(match hcle_chain {
+                Some(chain) => engine.with_hcle_chain(chain),
                 None => engine,
             })
         }

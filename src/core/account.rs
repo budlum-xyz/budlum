@@ -551,18 +551,18 @@ pub struct Validator {
     pub pop_signature: Vec<u8>,
     #[serde(default)]
     pub pq_public_key: Vec<u8>,
-    /// Mikoriza restaked weight: written only by
+    /// Shared security restaked weight: written only by
     /// `settlement::shared_security::apply_restaked_weights` at the epoch
     /// boundary, already capped. Zero for a validator with no allocation.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
     pub restaked_weight: u64,
-    /// Filiz Chain leader-election commitment: written by the
-    /// `RegisterFiliz` door and advanced by each canonical block the
+    /// HCLE Chain leader-election commitment: written by the
+    /// `RegisterHcle` door and advanced by each canonical block the
     /// validator produced. `None` until the validator registers a chain.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
-    pub filiz: Option<crate::consensus::filiz::FilizRegistration>,
+    pub hcle: Option<crate::consensus::hash_chain_election::HcleRegistration>,
     /// Multi-role architecture: tracks which roles this validator has bonded for.
     /// A single validator can simultaneously serve as:
     /// - VALIDATOR (`RoleId` 1): consensus block production + finality
@@ -595,7 +595,7 @@ impl Validator {
             pop_signature: Vec::new(),
             pq_public_key: Vec::new(),
             restaked_weight: 0,
-            filiz: None,
+            hcle: None,
             roles,
         }
     }
@@ -729,7 +729,7 @@ impl Validator {
     }
 
     /// Leader-election and finality weight: the bonded BUD stake plus the
-    /// Mikoriza restaked weight, capped and recomputed at every epoch
+    /// Shared security restaked weight, capped and recomputed at every epoch
     /// boundary.
     #[must_use]
     pub fn voting_weight(&self) -> u64 {
@@ -2265,7 +2265,7 @@ impl AccountState {
             .max(1);
         let mut signers = std::collections::BTreeSet::new();
         for (address, validator) in &self.validators {
-            let needed = if validator.filiz.is_some() {
+            let needed = if validator.hcle.is_some() {
                 full_floor
             } else {
                 base_floor
@@ -2348,7 +2348,7 @@ impl AccountState {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
     /// The total leader-election and finality weight of the eligible
-    /// validators: stake plus Mikoriza restaked weight.
+    /// validators: stake plus shared security restaked weight.
     #[must_use]
     pub fn get_total_voting_weight(&self) -> u64 {
         let total = self
@@ -3281,20 +3281,20 @@ impl AccountState {
                     return Err("Claiming rewards needs a validator".into());
                 }
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
+            TransactionType::RegisterHcle { commitment, length } => {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(
-                        "Filiz registration requires zero amount/recipient and empty data".into(),
+                        "HCLE registration requires zero amount/recipient and empty data".into(),
                     );
                 }
                 let validator = self
                     .validators
                     .get(&tx.from)
-                    .ok_or_else(|| "Only a validator can register a Filiz Chain".to_string())?;
-                let mut probe = validator.filiz.clone().unwrap_or_default();
+                    .ok_or_else(|| "Only a validator can register a HCLE Chain".to_string())?;
+                let mut probe = validator.hcle.clone().unwrap_or_default();
                 probe
                     .register(tx.from.0, commitment, length, self.epoch_index)
-                    .map_err(|e| format!("Filiz registration refused: {e:?}"))?;
+                    .map_err(|e| format!("HCLE registration refused: {e:?}"))?;
             }
             TransactionType::AiOperatorBond => {
                 let required = self.required_ai_bond(tx.chain_id);
@@ -4056,7 +4056,7 @@ impl AccountState {
         {
             return Err("leader commitment epoch or chain length out of range".into());
         }
-        let mut leader_reg = crate::consensus::filiz::FilizRegistration::default();
+        let mut leader_reg = crate::consensus::hash_chain_election::HcleRegistration::default();
         leader_reg
             .register(
                 owner.0,
@@ -4080,7 +4080,7 @@ impl AccountState {
             && validator.is_consensus_ready()
             && validator.verify_pop_is_valid(chain_id)
             && !validator.jailed;
-        validator.filiz = Some(leader_reg);
+        validator.hcle = Some(leader_reg);
         self.sync_validator_registration_with_floor(&owner, floor);
         self.keys_dirty = true;
         Ok(())
@@ -4215,7 +4215,7 @@ impl AccountState {
             }
         }
 
-        // Mikoriza weights move only here, at the boundary.
+        // Shared security weights move only here, at the boundary.
         let shared_security = crate::core::chain_config::shared_security_for_chain_id(chain_id);
         crate::settlement::shared_security::apply_restaked_weights(self, &shared_security);
 
@@ -6218,17 +6218,17 @@ impl AccountState {
                 &val.pop_signature,
                 &val.pq_public_key,
             );
-            // Only once it is non-zero, so a chain without Mikoriza keeps its
+            // Only once it is non-zero, so a chain without shared security keeps its
             // pinned roots.
             if val.restaked_weight != 0 {
                 h.update(b"restaked_weight_v1");
                 h.update(val.restaked_weight.to_le_bytes());
             }
-            // Same rule: only a validator that registered a Filiz Chain adds
+            // Same rule: only a validator that registered a HCLE Chain adds
             // the field, length-prefixed.
-            if let Some(filiz) = &val.filiz {
-                let encoded = bincode::serialize(filiz).unwrap_or_default();
-                h.update(b"filiz_v1");
+            if let Some(hcle) = &val.hcle {
+                let encoded = bincode::serialize(hcle).unwrap_or_default();
+                h.update(b"hcle_v1");
                 h.update((encoded.len() as u64).to_le_bytes());
                 h.update(&encoded);
             }

@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn an_outbound_log_becomes_the_message_the_doors_check() {
         let message =
-            message_from_log(&log(b"budlum/mikoriza/allocation/v1"), position()).expect("decodes");
+            message_from_log(&log(b"budlum/shared_security/allocation/v1"), position()).expect("decodes");
         assert_eq!(
             message.sender,
             crate::settlement::app_binding::origin_emitter(&[0xEE; 20])
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(message.payload_hash, [0x04; 32]);
         assert_eq!(
             message.kind,
-            MessageKind::Custom(b"budlum/mikoriza/allocation/v1".to_vec())
+            MessageKind::Custom(b"budlum/shared_security/allocation/v1".to_vec())
         );
         assert!(message.verify_id());
     }
