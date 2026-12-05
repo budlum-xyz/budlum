@@ -14,5 +14,4 @@
 # the context `merge-block-default-branch` and no workflow produced it, so the
 # delivery pull request sat blocked with every other check green. The gate that
 # produces it now reads this file.
-testnet-50
-ortak-teslim
+fix/security-and-quality
