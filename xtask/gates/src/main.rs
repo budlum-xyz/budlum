@@ -192,6 +192,7 @@ mod gates {
     pub mod rust_syntax_is_parseable;
     pub mod scan_roots_exist;
     pub mod scheme_is_never_inferred;
+    pub mod scheme_state_is_live;
     pub mod seals_move_with_their_tree;
     pub mod section_references_are_ratcheted;
     pub mod security_parameters;
@@ -573,6 +574,14 @@ const GATES: &[Gate] = &[
         run: gates::history_comments_are_ratcheted::run,
         run_args: Some(gates::history_comments_are_ratcheted::run_args),
         self_test: gates::history_comments_are_ratcheted::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scheme-state-is-live",
+        replaces: None,
+        run: gates::scheme_state_is_live::run,
+        run_args: Some(gates::scheme_state_is_live::run_args),
+        self_test: gates::scheme_state_is_live::self_test,
         run_log: None,
     },
     Gate {

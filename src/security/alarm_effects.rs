@@ -20,7 +20,10 @@
 //! A broken signature family is separate from the level: a lattice or hash
 //! signature break takes the scheme family along the status ladder to
 //! `Disabled` in the same block, which is also what opens the recovery
-//! path of.
+//! path. A hash break closes cross-domain value and messages for every class
+//! ([`cross_domain_value_open`]); the message doors
+//! (`enforce_classical_message_intake`), the bridge intake
+//! (`ensure_domain_class_intake`) and the relayer route gate read it.
 
 use super::quantum_canary::{AlarmKind, AlarmLevel, QuantumAlarmState};
 use crate::core::account::AccountState;
@@ -62,6 +65,19 @@ pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
 #[must_use]
 pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Isolate
+}
+
+/// Whether value and messages may still cross between domains.
+///
+/// A hash break is a collision in a hash function the chain commits with.
+/// Every Merkle path, commitment and digest built on it can then be forged, so
+/// no cross-domain intake or outflow can be told apart from a forgery,
+/// whatever the class of the source. The door closes for every class in the
+/// block that accepted the proof. No cryptographic remedy reopens it: only a
+/// protocol decision that replaces the hash does.
+#[must_use]
+pub fn cross_domain_value_open(alarm: &QuantumAlarmState) -> bool {
+    !alarm.has(AlarmKind::HashBreak)
 }
 
 /// The signature schemes a broken family takes with it.
@@ -179,6 +195,15 @@ mod tests {
         let isolate = alarm_with(&[CanaryId::EccK1]);
         assert_eq!(classical_intake(&isolate), ClassicalIntake::Stopped);
         assert!(!bls_required_for_finality(&isolate));
+    }
+
+    #[test]
+    fn only_a_hash_break_closes_cross_domain_value() {
+        assert!(cross_domain_value_open(&alarm_with(&[])));
+        assert!(cross_domain_value_open(&alarm_with(&[CanaryId::EccK1])));
+        assert!(cross_domain_value_open(&alarm_with(&[CanaryId::Lat87])));
+        assert!(cross_domain_value_open(&alarm_with(&[CanaryId::Slh256s])));
+        assert!(!cross_domain_value_open(&alarm_with(&[CanaryId::HashSha3])));
     }
 
     #[test]

@@ -247,3 +247,52 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $value }} relayer reservations need an operator on {{ $labels.node }}"
+
+  - name: budlum-quantum
+    rules:
+      - alert: BudlumQuantumCanaryTriggered
+        # A canary puzzle was solved on chain: someone holds a machine that
+        # breaks the puzzle's key size or family. Every solve pages, whatever
+        # level it moves the alarm to.
+        expr: increase(budlum_quantum_canaries_solved[1h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "A quantum canary was solved on chain ({{ $value }} in the last hour) on {{ $labels.node }}"
+
+      - alert: BudlumQuantumAlarmRaised
+        # The curve alarm is above clear: TEE shortcuts are closed, and
+        # classical-class messages wait (1) or stop (2 and 3).
+        expr: budlum_quantum_alarm_level > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Quantum alarm level {{ $value }} on {{ $labels.node }}"
+
+      - alert: BudlumQuantumFamilyBroken
+        # A lattice, hash-signature or hash break is raised. The schemes of the
+        # family are disabled in the block that accepted the proof.
+        expr: max by (node, kind) (budlum_quantum_alarm_kinds) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Quantum alarm kind {{ $labels.kind }} raised on {{ $labels.node }}"
+
+      - alert: BudlumCrossDomainClosedByHashBreak
+        # Degradation mode 3: a hash the chain commits with collides, and no
+        # cross-domain value or message moves until a protocol decision
+        # replaces the hash.
+        expr: budlum_quantum_degradation_mode >= 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cross-domain value is closed by a hash break on {{ $labels.node }}"
+
+      - alert: BudlumSignatureSchemeDisabled
+        # Status byte 3 is disabled: signatures under the scheme are refused.
+        expr: budlum_scheme_status == 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Signature scheme {{ $labels.scheme }} is disabled on {{ $labels.node }}"

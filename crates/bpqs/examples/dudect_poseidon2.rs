@@ -837,7 +837,9 @@ fn main() {
     let mut flagged: Vec<(u64, f64)> = Vec::new();
     let mut worst_current = 0.0_f64;
     for k in 0..8u64 {
-        let seed = 0x5EED_0000_0000_0001 ^ (k * 0x9E37_79B9_7F4A_7C15);
+        // Wrapping: the golden-ratio stride overflows u64 from k = 2, and a debug
+        // build would abort the measurement there instead of sweeping.
+        let seed = 0x5EED_0000_0000_0001 ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let t = measure(
             &format!("pair {k}"),
             current::permute16,

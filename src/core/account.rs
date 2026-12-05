@@ -981,13 +981,19 @@ pub struct AccountState {
 }
 /// Shared quantum-alarm intake gate for cross-domain message registration doors
 /// (`AccountState::register_relayed_cross_domain_message` and
-/// `settlement::domains::deliver_message`).
+/// `settlement::domains::deliver_message`). A hash break stops every class; the
+/// curve levels then hold or stop classical-class messages.
 pub(crate) fn enforce_classical_message_intake(
     message: &crate::cross_domain::message::CrossDomainMessage,
     alarm: &crate::security::quantum_canary::QuantumAlarmState,
     anchored_budlum_height: Option<u64>,
     current_block_height: u64,
 ) -> Result<(), String> {
+    if !crate::security::alarm_effects::cross_domain_value_open(alarm) {
+        return Err(
+            "a hash break has stopped the intake of cross-domain messages of every class".into(),
+        );
+    }
     if message.source_quantum_class == Some(crate::crypto::facts::QuantumClass::Classical) {
         use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
         match classical_intake(alarm) {

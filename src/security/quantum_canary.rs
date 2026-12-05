@@ -616,6 +616,12 @@ impl QuantumAlarmState {
             .filter(|claim| claim.claimer != Address::zero())
     }
 
+    /// How many canaries are solved.
+    #[must_use]
+    pub fn solved_count(&self) -> usize {
+        self.solved.len()
+    }
+
     /// Whether any canary is solved.
     #[must_use]
     /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
@@ -839,6 +845,8 @@ pub struct QuantumAlarmView {
     pub classical_intake: &'static str,
     /// Whether finality still needs the BLS certificate.
     pub bls_required_for_finality: bool,
+    /// Whether value and messages may still cross between domains (closed by a hash break).
+    pub cross_domain_value_open: bool,
 }
 
 impl CanaryBook {
@@ -846,7 +854,8 @@ impl CanaryBook {
     #[must_use]
     pub fn view(&self) -> QuantumAlarmView {
         use super::alarm_effects::{
-            bls_required_for_finality, classical_intake, tee_shortcuts_open, ClassicalIntake,
+            bls_required_for_finality, classical_intake, cross_domain_value_open,
+            tee_shortcuts_open, ClassicalIntake,
         };
         QuantumAlarmView {
             level: self.alarm.level().name(),
@@ -871,6 +880,7 @@ impl CanaryBook {
                 ClassicalIntake::Stopped => "stopped",
             },
             bls_required_for_finality: bls_required_for_finality(&self.alarm),
+            cross_domain_value_open: cross_domain_value_open(&self.alarm),
         }
     }
 

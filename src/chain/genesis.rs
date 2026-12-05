@@ -14,16 +14,6 @@ pub const GENESIS_ALLOCATION: u64 = 1_000_000_000;
 
 pub const GENESIS_TIMESTAMP: u128 = 0;
 
-/// Post-quantum signature scheme the shipped networks launched with.
-///
-/// Fixed here rather than read from `crate::crypto::primitives::PQ_SCHEME_ID`:
-/// that constant names whatever backend this binary was compiled with, so a
-/// genesis built from it follows the build instead of the chain, and the
-/// startup comparison in `GenesisConfig::validate_pq_scheme` passes for every
-/// build. The shipped `config/*-genesis.json` files declare this same word,
-/// and `Blockchain::new_with_genesis` refuses to start a binary built for any
-/// other scheme. Custom chains (`GenesisConfig::new`) still record the scheme
-/// of the build that created them.
 /// Minimum per-header difficulty (leading zero bits) of a mainnet
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
 /// for a self-mined forgery; the cumulative minimum scales with the
@@ -33,7 +23,39 @@ pub const GENESIS_TIMESTAMP: u128 = 0;
 /// mainnet floor the genesis parameters in this file are built with.
 pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
 
-const LAUNCHED_PQ_SCHEME: &str = "ml-dsa-65";
+/// Post-quantum signature scheme the shipped networks launched with.
+///
+/// Read from the scheme registry, not typed here: it is the post-quantum half
+/// of the validator suite, the suite a fresh genesis activates. A string kept
+/// beside the registry could drift from it while both still compiled.
+///
+/// It is not read from `crate::crypto::primitives::PQ_SCHEME_ID`: that constant
+/// names whatever backend this binary was compiled with, so a genesis built
+/// from it would follow the build instead of the chain, and the startup
+/// comparison in `GenesisConfig::validate_pq_scheme` would pass for every
+/// build. The shipped `config/*-genesis.json` files declare this same word,
+/// and `Blockchain::new_with_genesis` refuses to start a binary built for any
+/// other scheme. Custom chains (`GenesisConfig::new`) still record the scheme
+/// of the build that created them.
+const LAUNCHED_PQ_SCHEME: &str = launched_pq_scheme();
+
+/// The registry's answer for [`LAUNCHED_PQ_SCHEME`]. Evaluated at compile time:
+/// a registry without an active validator suite, or whose suite names an
+/// unlisted scheme, does not build.
+const fn launched_pq_scheme() -> &'static str {
+    use crate::crypto::scheme::{SchemeStatus, SuiteId};
+    let Some(suite) = SuiteId::VALIDATOR.info() else {
+        panic!("the suite table has no validator suite");
+    };
+    assert!(
+        matches!(suite.genesis_status, SchemeStatus::Active),
+        "the validator suite is not active at genesis"
+    );
+    let Some(name) = suite.pq.short_name() else {
+        panic!("the validator suite names a scheme the registry does not list");
+    };
+    name
+}
 
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
@@ -2069,6 +2091,17 @@ mod tests {
                 other => panic!("{kind} placeholder must refuse, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_launched_scheme_is_the_pq_half_of_the_validator_suite() {
+        use crate::crypto::scheme::SuiteId;
+        let from_registry = SuiteId::VALIDATOR
+            .info()
+            .and_then(|suite| suite.pq.short_name());
+        assert_eq!(from_registry, Some(LAUNCHED_PQ_SCHEME));
+        // The word the shipped genesis files carry.
+        assert_eq!(LAUNCHED_PQ_SCHEME, "ml-dsa-65");
     }
 
     #[test]

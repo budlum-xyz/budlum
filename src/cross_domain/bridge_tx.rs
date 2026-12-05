@@ -1032,7 +1032,14 @@ fn ensure_domain_class_intake(
     domain_height: u64,
 ) -> Result<(), String> {
     use crate::crypto::facts::QuantumClass;
-    use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
+    use crate::security::alarm_effects::{
+        classical_intake, cross_domain_value_open, ClassicalIntake,
+    };
+    if !cross_domain_value_open(state.settlement.quantum.alarm()) {
+        return Err(format!(
+            "a hash break has stopped the intake of value from domain {domain_id}"
+        ));
+    }
     let domain = state
         .settlement
         .domains

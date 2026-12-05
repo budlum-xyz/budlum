@@ -2442,12 +2442,14 @@ jobs:
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-internal-ids
       # A gate whose scan root is missing reads nothing and reports success,
       # and a comment that narrates a change or points at an outline section
-      # explains nothing. The roots must exist; the silent-skip, history
-      # comment and section reference counts only go down.
-      - name: scan roots, history comments and section references + canary
+      # explains nothing. A verification path that builds the genesis scheme
+      # table does not see a scheme the chain disabled. The roots must exist;
+      # the silent-skip, history comment, section reference and genesis scheme
+      # table counts only go down.
+      - name: scan roots, history comments, section references and live scheme state + canary
         run: |
           set -euo pipefail
-          for g in scan-roots-exist history-comments-are-ratcheted section-references-are-ratcheted; do
+          for g in scan-roots-exist history-comments-are-ratcheted section-references-are-ratcheted scheme-state-is-live; do
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g"
           done

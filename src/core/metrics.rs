@@ -9,6 +9,9 @@ pub fn histogram_seconds_from_u64(seconds: u64) -> f64 {
     u32::try_from(seconds).map_or(f64::from(u32::MAX), f64::from)
 }
 
+/// The `kind` label of every quantum alarm kind, in the order the alarm lists them.
+const QUANTUM_ALARM_KIND_LABELS: [&str; 3] = ["lattice_break", "hash_sig_break", "hash_break"];
+
 #[derive(Clone)]
 pub struct Metrics {
     pub registry: Arc<Registry>,
@@ -352,6 +355,20 @@ pub struct Metrics {
     /// much of the network's custody sits on phones, and a single total
     /// hides it.
     pub bud3_custody_bytes: IntGaugeVec,
+    /// Quantum canary alarm level: 0 clear, 1 watch, 2 restrict, 3 isolate.
+    pub quantum_alarm_level: IntGauge,
+    /// Canaries solved on chain. Any rise is a canary trigger.
+    pub quantum_canaries_solved: IntGauge,
+    /// Raised alarm kinds, one series per kind (`lattice_break`,
+    /// `hash_sig_break`, `hash_break`), 1 while raised.
+    pub quantum_alarm_kinds: IntGaugeVec,
+    /// The degradation mode the alarm puts the chain in: 0 open, 1 classical
+    /// messages held, 2 classical messages stopped, 3 cross-domain value closed
+    /// by a hash break.
+    pub quantum_degradation_mode: IntGauge,
+    /// Status of every listed signature scheme, by its registry byte
+    /// (0 reserved, 1 active, 2 deprecated, 3 disabled), labelled by its short name.
+    pub scheme_status: IntGaugeVec,
 }
 
 impl Metrics {
@@ -951,6 +968,35 @@ impl Metrics {
         bud3_custody_bytes
             .with_label_values(&["mobile_opportunistic"])
             .set(0);
+        let quantum_alarm_level = IntGauge::new(
+            "budlum_quantum_alarm_level",
+            "Quantum canary alarm level: 0 clear, 1 watch, 2 restrict, 3 isolate",
+        )?;
+        let quantum_canaries_solved = IntGauge::new(
+            "budlum_quantum_canaries_solved",
+            "Quantum canaries solved on chain",
+        )?;
+        let quantum_alarm_kinds = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "budlum_quantum_alarm_kinds",
+                "Raised quantum alarm kinds, 1 while raised",
+            ),
+            &["kind"],
+        )?;
+        for kind in QUANTUM_ALARM_KIND_LABELS {
+            quantum_alarm_kinds.with_label_values(&[kind]).set(0);
+        }
+        let quantum_degradation_mode = IntGauge::new(
+            "budlum_quantum_degradation_mode",
+            "Quantum degradation mode: 0 open, 1 classical held, 2 classical stopped, 3 cross-domain closed",
+        )?;
+        let scheme_status = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "budlum_scheme_status",
+                "Signature scheme status byte: 0 reserved, 1 active, 2 deprecated, 3 disabled",
+            ),
+            &["scheme"],
+        )?;
 
         registry.register(Box::new(chain_height.clone()))?;
         registry.register(Box::new(account_rows.clone()))?;
@@ -1103,6 +1149,11 @@ impl Metrics {
         registry.register(Box::new(bud3_repair_backlog.clone()))?;
         registry.register(Box::new(bud3_audit_latency_seconds.clone()))?;
         registry.register(Box::new(bud3_custody_bytes.clone()))?;
+        registry.register(Box::new(quantum_alarm_level.clone()))?;
+        registry.register(Box::new(quantum_canaries_solved.clone()))?;
+        registry.register(Box::new(quantum_alarm_kinds.clone()))?;
+        registry.register(Box::new(quantum_degradation_mode.clone()))?;
+        registry.register(Box::new(scheme_status.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1257,7 +1308,61 @@ impl Metrics {
             bud3_repair_backlog,
             bud3_audit_latency_seconds,
             bud3_custody_bytes,
+            quantum_alarm_level,
+            quantum_canaries_solved,
+            quantum_alarm_kinds,
+            quantum_degradation_mode,
+            scheme_status,
         })
+    }
+
+    /// Publish the quantum posture of the chain state: the alarm level, the
+    /// solved canaries, the raised kinds, the degradation mode and the status
+    /// of every listed scheme. The alert rules in `ops/monitoring/alerts.yml`
+    /// read these series.
+    pub fn record_quantum_posture(
+        &self,
+        alarm: &crate::security::quantum_canary::QuantumAlarmState,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+    ) {
+        use crate::security::alarm_effects::{
+            classical_intake, cross_domain_value_open, ClassicalIntake,
+        };
+        use crate::security::quantum_canary::{AlarmKind, AlarmLevel};
+        self.quantum_alarm_level.set(match alarm.level() {
+            AlarmLevel::Clear => 0,
+            AlarmLevel::Watch => 1,
+            AlarmLevel::Restrict => 2,
+            AlarmLevel::Isolate => 3,
+        });
+        self.quantum_canaries_solved
+            .set(i64::try_from(alarm.solved_count()).unwrap_or(i64::MAX));
+        for (label, kind) in QUANTUM_ALARM_KIND_LABELS.into_iter().zip([
+            AlarmKind::LatticeBreak,
+            AlarmKind::HashSigBreak,
+            AlarmKind::HashBreak,
+        ]) {
+            self.quantum_alarm_kinds
+                .with_label_values(&[label])
+                .set(i64::from(alarm.has(kind)));
+        }
+        let mode = if cross_domain_value_open(alarm) {
+            match classical_intake(alarm) {
+                ClassicalIntake::Open => 0,
+                ClassicalIntake::Wait(_) => 1,
+                ClassicalIntake::Stopped => 2,
+            }
+        } else {
+            3
+        };
+        self.quantum_degradation_mode.set(mode);
+        for info in crate::crypto::scheme::SCHEMES {
+            if let Some(status) = schemes.scheme_status(info.id) {
+                self.scheme_status
+                    .with_label_values(&[info.short])
+                    .set(i64::from(status.to_byte()));
+            }
+        }
     }
 
     #[must_use]
@@ -1297,6 +1402,57 @@ mod tests {
         assert!(encoded.contains("budlum_chain_height 42"));
         assert!(encoded.contains("budlum_blocks_produced 1"));
         assert!(encoded.contains("budlum_rpc_request_duration_seconds"));
+    }
+
+    #[test]
+    fn the_quantum_posture_follows_the_alarm_and_the_registry() {
+        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+        use crate::security::quantum_canary::{CanaryBook, CanaryClaim, CanaryId};
+        let metrics = Metrics::new().expect("metric names are literals in this file");
+        let registry = SchemeStatusRegistry::genesis();
+
+        let clear = CanaryBook::new();
+        metrics.record_quantum_posture(clear.alarm(), &registry);
+        assert_eq!(metrics.quantum_alarm_level.get(), 0);
+        assert_eq!(metrics.quantum_canaries_solved.get(), 0);
+        assert_eq!(metrics.quantum_degradation_mode.get(), 0);
+        let ml_dsa_65 = SchemeId::ML_DSA_65.short_name().unwrap_or_default();
+        assert_eq!(
+            metrics.scheme_status.with_label_values(&[ml_dsa_65]).get(),
+            1,
+            "active at genesis"
+        );
+
+        let mut book = CanaryBook::new();
+        for id in [CanaryId::Ecc224, CanaryId::HashSha3] {
+            book.force_solved(
+                id,
+                CanaryClaim {
+                    commit_height: 1,
+                    claimer: crate::core::address::Address([1; 32]),
+                    accepted_height: 2,
+                },
+            );
+        }
+        metrics.record_quantum_posture(book.alarm(), &registry);
+        assert_eq!(metrics.quantum_alarm_level.get(), 2);
+        assert_eq!(metrics.quantum_canaries_solved.get(), 2);
+        assert_eq!(metrics.quantum_degradation_mode.get(), 3);
+        assert_eq!(
+            metrics
+                .quantum_alarm_kinds
+                .with_label_values(&["hash_break"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .quantum_alarm_kinds
+                .with_label_values(&["lattice_break"])
+                .get(),
+            0
+        );
+        assert!(metrics.encode().contains("budlum_scheme_status"));
     }
 
     /// Every series bound in the metrics-are-written pass must appear in a
@@ -1469,6 +1625,10 @@ mod tests {
             "budlum_bud3_repair_backlog",
             "budlum_bud3_audit_latency_seconds",
             "budlum_bud3_custody_bytes",
+            "budlum_quantum_alarm_level",
+            "budlum_quantum_canaries_solved",
+            "budlum_quantum_alarm_kinds",
+            "budlum_quantum_degradation_mode",
         ] {
             assert!(
                 scrape.contains(name),

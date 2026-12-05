@@ -398,6 +398,10 @@ impl Blockchain {
             m.bridge_relayer_fee_ppm
                 .set(i64::try_from(fee_params.bridge_relayer_fee_ppm).unwrap_or(i64::MAX));
             m.finalized_height.set(self.finalized_height as i64);
+            m.record_quantum_posture(
+                self.state.settlement.quantum.alarm(),
+                &self.state.scheme_registry,
+            );
             m.active_validators.set(
                 i64::try_from(
                     self.state
