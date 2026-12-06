@@ -8642,7 +8642,7 @@ mod c3_validator_readiness_tests {
     }
 
     #[test]
-    fn c3_validator_with_leader_commitment_and_bls_still_needs_pq() {
+    fn a_validator_with_leader_commitment_and_bls_still_needs_pq() {
         let mut v = Validator::new(test_addr(2), 2000);
         v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
             v.address.0,

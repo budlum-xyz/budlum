@@ -14,7 +14,6 @@
 .github/workflows/ci.yml	1
 .github/workflows/security-audit.yml	1
 .github/workflows/semgrep.yml	1
-budzero/bud-pul/src/lib.rs	1
 config/naming/concept_map.toml	1
 crates/ai-inference/crates/ai-core/src/manifest.rs	1
 crates/ai-inference/crates/ai-tune/src/plan.rs	1
@@ -26,11 +25,9 @@ crates/budlum-types/src/presence.rs	7
 crates/uel-abi/src/types.rs	1
 docs/EVM_MIGRATION.md	1
 docs/EXECUTION.md	3
-docs/EXECUTION_LIMITS.md	2
 docs/NAMING.md	1
 docs/RPC_COMPAT.md	11
 docs/pq/RECURSION_PLAN.md	1
-docs/pq/THREAT_MODEL.md	1
 execution/budzero/src/lib.rs	1
 execution/cairo/Cargo.toml	1
 execution/cairo/src/lib.rs	4

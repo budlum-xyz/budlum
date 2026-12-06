@@ -757,7 +757,7 @@ mod tests {
             reg.scheme_status(SchemeId::ML_DSA_44),
             Some(SchemeStatus::Reserved)
         );
-        // 0x0003 named the sr25519 VRF; leader election no longer has a key.
+        // 0x0003 is unassigned: leader election uses no signing or proving scheme.
         assert_eq!(reg.scheme_status(SchemeId(0x0003)), None);
         assert_eq!(
             reg.scheme_status(SchemeId(0x0512)),

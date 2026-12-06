@@ -31,7 +31,7 @@
 .gitleaks.toml	1
 .quality/deny-fuzz.toml	2
 .quality/deny-mobile-ffi.toml	2
-.quality/deny.toml	3
+.quality/deny.toml	2
 .quality/typos.toml	1
 benches/micro/erasure_rows.rs	1
 benches/micro/ratio_rayon.rs	1
@@ -50,13 +50,11 @@ budzero/bud-proof/benches/canonical_programs.rs	1
 budzero/bud-proof/src/adapter.rs	1
 budzero/bud-proof/src/bud_stark/config.rs	1
 budzero/bud-proof/src/bud_stark/verifier.rs	1
-budzero/bud-proof/src/chips/batch.rs	1
 budzero/bud-proof/src/plonky3_air.rs	11
 budzero/bud-proof/src/plonky3_prover.rs	15
 budzero/bud-proof/src/sigagg.rs	2
 budzero/bud-proof/src/trace_layout_tests.rs	4
 budzero/bud-proof/tests/regression.rs	1
-budzero/bud-pul/src/pul_air.rs	1
 budzero/bud-state/src/lib.rs	1
 budzero/bud-vm/src/lib.rs	1
 budzero/deny.toml	1

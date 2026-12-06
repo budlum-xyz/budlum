@@ -67,7 +67,7 @@ opened trace values and compare with the quotient opening. The child AIR is
 fixed per recursion level, so its constraint evaluator is compiled into the
 parent AIR (no interpreter in the circuit).
 
-Accept: for the PulAir child, the parent accepts a valid child proof and
+Accept: for the bound batch child, the parent accepts a valid child proof and
 rejects a child proof whose trace opening is changed by one field element.
 
 ### R-6 Single-child recursion
