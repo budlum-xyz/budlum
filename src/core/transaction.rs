@@ -4905,6 +4905,34 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
                 None => put_u8(out, 0),
             }
         }
+        BudTx::RegisterBoardKey { kem_public, lane } => {
+            put_u8(out, 19);
+            put_bytes(out, kem_public);
+            put_u8(
+                out,
+                match lane {
+                    None => 0,
+                    Some(crate::consensus::ldf::sig::Lane::A) => 1,
+                    Some(crate::consensus::ldf::sig::Lane::B) => 2,
+                },
+            );
+        }
+        BudTx::ConsumeGrant {
+            grant_tag,
+            ephemeral_public,
+            fee_atoms,
+            height,
+        } => {
+            put_u8(out, 20);
+            put_fixed(out, grant_tag);
+            put_bytes(out, ephemeral_public);
+            put_u64(out, *fee_atoms);
+            put_u64(out, *height);
+        }
+        BudTx::ReportRelease { grant_tag } => {
+            put_u8(out, 21);
+            put_fixed(out, grant_tag);
+        }
     }
 }
 

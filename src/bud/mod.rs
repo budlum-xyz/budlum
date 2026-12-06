@@ -51,6 +51,7 @@ pub mod fountain;
 pub mod frame;
 pub mod grants;
 pub mod holdings;
+pub mod key_release;
 pub mod keys;
 pub mod limits;
 pub mod lineage;
@@ -77,6 +78,7 @@ pub mod upload;
 pub mod varint;
 pub mod video;
 pub mod view;
+pub mod visibility;
 pub mod volume;
 pub mod wallet_data;
 

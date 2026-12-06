@@ -53,6 +53,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetLineage",
     "bud_storageGetNftObject",
     "bud_storageGetCatalog",
+    "bud_storageGetBoard",
     "bud_storagePlan",
     "bud_storageGetSymbols",
     "bud_storageGetContent",
@@ -488,6 +489,42 @@ impl BudRpcService {
             "bud_storageGetCatalog" => {
                 let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
                 Ok(registry.query_json(&BudQuery::Catalog(tag)))
+            }
+            "bud_storageGetBoard" => {
+                // The members a board capsule for this tag must name under
+                // the current epoch seed, with the keys a wallet seals the
+                // shares to; and, once consumed, what members release to.
+                let grant_tag: [u8; 32] = parse_hex32(params.get("grant_tag"), "grant_tag")?;
+                let members = match registry.board_selection(&grant_tag) {
+                    Ok(members) => members
+                        .iter()
+                        .filter_map(|m| {
+                            registry.board_key(m).map(|k| {
+                                json!({
+                                    "member": hex::encode(m),
+                                    "lane": format!("{:?}", k.lane),
+                                    "kem_public": hex::encode(&k.kem_public),
+                                })
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let consumption = registry.consumption(&grant_tag).map(|c| {
+                    json!({
+                        "ephemeral_public": hex::encode(&c.ephemeral_public),
+                        "height": c.height,
+                        "fee_atoms": c.fee_atoms,
+                        "reported": c.reported.iter().map(hex::encode).collect::<Vec<_>>(),
+                    })
+                });
+                Ok(json!({
+                    "grant_tag": hex::encode(grant_tag),
+                    "epoch": registry.epoch(),
+                    "threshold": super::key_release::BOARD_THRESHOLD,
+                    "members": members,
+                    "consumption": consumption,
+                }))
             }
             "bud_storagePrepareBurn"
             | "bud_storagePrepareRenew"

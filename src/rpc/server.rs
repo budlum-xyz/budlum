@@ -8797,6 +8797,13 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageGetCatalog", request).await
     }
 
+    async fn storage_get_board(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetBoard", request).await
+    }
+
     async fn storage_get_nft_object(
         &self,
         request: serde_json::Value,

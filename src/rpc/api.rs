@@ -1472,6 +1472,15 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The Key Release Board for one grant: `{"grant_tag"}` answers the
+    /// members a board capsule must name under the current epoch seed, their
+    /// receive keys, and the consumption once the grant was claimed.
+    #[method(name = "bud_storageGetBoard")]
+    async fn storage_get_board(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The B.U.D. object an NFT names. `{"nft"}` is a `SocialFi` id (a number
     /// or its decimal string) or a 32-byte `NftId` in hex; null when unbound.
     #[method(name = "bud_storageGetNftObject")]

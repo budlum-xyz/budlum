@@ -258,6 +258,36 @@ the grantee:
   decrements the object reference count, and records a tombstone once zero
   references remain.
 
+### Visibility and the Key Release Board
+
+`src/bud/visibility.rs` is the state machine an object and its NFT card move
+through: `Sealed` (the owner opens it), `Granted` (grant holders too), `Once`
+(one claimant, through the board), `Listed` (a buyer), `Public` (anyone).
+Grants, revocations, a one-time claim, a listing and a purchase move a state in
+place; `publish` and `reseal` always make a new object, so public content is
+never made secret again, only no longer served. Every state but `Public` shows
+the neutral sealed card and keeps zero plaintext on chain (`K3Confidential` of
+`src/privacy/data_layering.rs`).
+
+`src/bud/key_release/` is the board that releases a capsule while its owner is
+away (a one-time view, an offline sale, a time lock); direct sharing never
+reaches it.
+
+| step | rule |
+|---|---|
+| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
+| selection | per capsule, 7 members ranked by `H(tag, epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
+| capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
+| claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
+| release | a member opens its share and seals it again to the ephemeral key only once a final checkpoint covers that height (`release_share`); five shares rebuild the mask and the key (`open_released`) |
+| fee | escrowed in an account of its own per grant (`escrow_account`), paid in equal parts to the first five members that send `ReportRelease`; after the grant ends the payer takes back the rest. There is no pool |
+
+The board never sees the content or who asked. Its open risk is stated: five
+members drawn from both lanes acting together can rebuild a mask before the
+condition holds; two lanes, stake, the 90-day bound and the owner's choice are
+the mitigations. `bud_storageGetBoard` answers the selection a wallet seals to
+and the consumption members release to.
+
 ## 3. Domain transforms, shared compression context and private deduplication
 
 ### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)
@@ -498,6 +528,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
 | `bud_storageGetNftObject` | the record an NFT names |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
+| `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
 | `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |

@@ -38,6 +38,7 @@ use budlum_core::bud::registry::ObjectKey;
 use budlum_core::bud::segment::{commit_object, Segmentation};
 use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
 use budlum_core::bud::tx::BudTx;
+use budlum_core::bud::visibility::{self, Visibility};
 use budlum_core::bud::wallet_data::{
     Catalog, CatalogEntry, CatalogGrant, CatalogOp, CatalogView, DataRoot, EntryVisibility,
     GrantOrigin,
@@ -1455,8 +1456,15 @@ fn change_visibility(
         .entry
         .clone()
         .ok_or("the wallet catalog does not list this object")?;
-    if entry.visibility == to {
-        return Err(format!("the object is already {to:?}"));
+    // Publishing and resealing always make a new object: what was public
+    // is only no longer served, never secret again.
+    let step = match to {
+        EntryVisibility::Public => visibility::Move::Publish,
+        EntryVisibility::Sealed => visibility::Move::Reseal,
+    };
+    match visibility::step(visibility_of(&cat.view(), &entry), step) {
+        Ok(visibility::Landing::NewObject(_)) => {}
+        _ => return Err(format!("the object is already {to:?}")),
     }
     // The content passes through a private file in the state directory,
     // removed when this returns: one segment in memory at each step.
@@ -1545,19 +1553,34 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a catalog entry stands: public, granted while the wallet has
+/// given a grant over it, sealed otherwise.
+fn visibility_of(view: &CatalogView, entry: &CatalogEntry) -> Visibility {
+    match entry.visibility {
+        EntryVisibility::Public => Visibility::Public,
+        EntryVisibility::Sealed if view.given.values().any(|g| g.object == entry.object) => {
+            Visibility::Granted
+        }
+        EntryVisibility::Sealed => Visibility::Sealed,
+    }
+}
+
 fn print_catalog(view: &CatalogView, head: Option<ObjectKey>) {
     match head {
         Some(head) => println!("catalog: {}", hex::encode(head)),
         None => println!("catalog: none yet"),
     }
     for entry in view.entries.values() {
+        let state = visibility_of(view, entry);
         println!(
-            "{}  {:>12}  {:<6}  {}  {}{}",
+            "{}  {:>12}  {:<7}  {:<6}  {}  {}{}",
             hex::encode(entry.object),
             entry.len,
-            match entry.visibility {
-                EntryVisibility::Sealed => "sealed",
-                EntryVisibility::Public => "public",
+            format!("{state:?}").to_lowercase(),
+            match visibility::card(state, false) {
+                visibility::Card::Open => "open",
+                visibility::Card::Preview => "preview",
+                visibility::Card::Sealed => "sealed",
             },
             entry.kind,
             entry.name,

@@ -154,6 +154,32 @@ pub enum BudTx {
         /// The latest catalog object, a sealed object the signer owns.
         object: ObjectKey,
     },
+    /// Seat a Key Release Board receive key. The executor sets `lane` from
+    /// the validator sets, never from the signer.
+    RegisterBoardKey {
+        /// The member's X-Wing receive key.
+        kem_public: Vec<u8>,
+        /// The member's lane, filled by the executor.
+        lane: Option<crate::consensus::ldf::sig::Lane>,
+    },
+    /// Claim a board grant with an ephemeral receive key and escrow the
+    /// release fee. The executor sets `height` to the including block's.
+    ConsumeGrant {
+        /// The grant claimed.
+        grant_tag: [u8; 32],
+        /// The requester's ephemeral X-Wing receive key.
+        ephemeral_public: Vec<u8>,
+        /// The fee escrowed for the members that release.
+        fee_atoms: u64,
+        /// The including block's height, filled by the executor.
+        height: u64,
+    },
+    /// A board member reports its release and takes its part of the fee;
+    /// after the grant ends, the payer takes back the rest.
+    ReportRelease {
+        /// The consumed grant.
+        grant_tag: [u8; 32],
+    },
     /// Pay on-chain for a G8 validator fallback decode receipt (`bud_storageGetContent`).
     PayFallbackView {
         /// Target public object commitment.
@@ -202,6 +228,12 @@ pub enum Applied {
     CatalogSet,
     /// The NFT moved; the object it named before.
     NftMoved(ObjectKey),
+    /// A board key was seated.
+    BoardKeySeated,
+    /// A board grant was consumed; the fee to escrow.
+    GrantConsumed(u64),
+    /// A release report paid this many atoms from the grant's escrow.
+    ReleaseReported(u64),
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -373,6 +405,25 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::SetCatalog { tag, object } => registry
             .set_catalog(tag, signer, &object, epoch)
             .map(|()| Applied::CatalogSet),
+        BudTx::RegisterBoardKey { kem_public, lane } => registry
+            .register_board_key(signer, lane, kem_public)
+            .map(|()| Applied::BoardKeySeated),
+        BudTx::ConsumeGrant {
+            grant_tag,
+            ephemeral_public,
+            fee_atoms,
+            height,
+        } => registry
+            .consume_grant(
+                signer,
+                &grant_tag,
+                ephemeral_public,
+                (fee_atoms, height, epoch),
+            )
+            .map(|()| Applied::GrantConsumed(fee_atoms)),
+        BudTx::ReportRelease { grant_tag } => registry
+            .report_release(&signer, &grant_tag, epoch)
+            .map(Applied::ReleaseReported),
     }
 }
 

@@ -36,16 +36,21 @@ use super::fees::{
     distribute_object_endowment_epoch, renewal_fee_epochs, split_storage_fee,
     storage_fee_for_epochs, FeeRecord, ObjectEndowment, ShareRewardInput, PRESENCE_PPM_SCALE,
 };
-use super::grants::{GrantBudError, GrantRow};
+use super::grants::{GrantBudError, GrantPolicy, GrantRow};
 pub use super::holdings::{
     Custody, HolderFlag, LiveShare, ObjectRoots, OpenAudit, Placement, Renewal, SegmentSpace,
     ShareHealth, SymbolRoot, View,
+};
+use super::key_release::{
+    check_board_capsule, select_members, BoardKey, Consumption, KeyReleaseError,
+    MAX_BOARD_CAPSULE_DAYS,
 };
 use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{renewal_holder, Class, Directory, Share};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
+use crate::consensus::ldf::sig::Lane;
 use crate::core::hash::hash_fields_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -645,6 +650,12 @@ pub struct BudRegistry {
     /// Wallet catalog pointers by catalog tag.
     #[serde(with = "crate::core::map_keys")]
     catalogs: BTreeMap<[u8; 32], CatalogPointer>,
+    /// Seated Key Release Board keys.
+    board_keys: BTreeMap<Address, BoardKey>,
+    /// The members a board grant's capsule names, by grant tag.
+    board_grants: BTreeMap<[u8; 32], Vec<Address>>,
+    /// Consumed board grants and their release fees, by grant tag.
+    consumptions: BTreeMap<[u8; 32], Consumption>,
     /// The chain's B.U.D. parameters, from genesis and governance.
     params: BudParams,
     /// The custodian directory of the current epoch.
@@ -690,6 +701,12 @@ struct FlatRegistry {
     #[serde(default)]
     catalogs: Vec<([u8; 32], CatalogPointer)>,
     #[serde(default)]
+    board_keys: Vec<(Address, BoardKey)>,
+    #[serde(default)]
+    board_grants: Vec<([u8; 32], Vec<Address>)>,
+    #[serde(default)]
+    consumptions: Vec<([u8; 32], Consumption)>,
+    #[serde(default)]
     params: BudParams,
     #[serde(default)]
     directory: Directory,
@@ -725,6 +742,9 @@ impl From<BudRegistry> for FlatRegistry {
             replacements: r.replacements.into_iter().collect(),
             paid_views: r.paid_views.into_iter().collect(),
             catalogs: r.catalogs.into_iter().collect(),
+            board_keys: r.board_keys.into_iter().collect(),
+            board_grants: r.board_grants.into_iter().collect(),
+            consumptions: r.consumptions.into_iter().collect(),
             params: r.params,
             directory: r.directory,
             snapshots: r.snapshots.into_iter().collect(),
@@ -758,6 +778,9 @@ impl From<FlatRegistry> for BudRegistry {
             replacements: f.replacements.into_iter().collect(),
             paid_views: f.paid_views.into_iter().collect(),
             catalogs: f.catalogs.into_iter().collect(),
+            board_keys: f.board_keys.into_iter().collect(),
+            board_grants: f.board_grants.into_iter().collect(),
+            consumptions: f.consumptions.into_iter().collect(),
             params: f.params,
             directory: f.directory,
             snapshots: f.snapshots.into_iter().collect(),
@@ -1153,6 +1176,12 @@ impl BudRegistry {
     #[must_use]
     pub const fn epoch_seed(&self) -> [u8; 32] {
         self.epoch_seed
+    }
+
+    /// The current epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// The view that expands `obj`'s custody into shares, once it is placed.
@@ -2207,6 +2236,12 @@ impl BudRegistry {
         epoch: u64,
     ) -> Result<(), RegistryError> {
         self.validate_view_grant(nft, grant_nonce, signer, (&row, capsule), epoch)?;
+        if row.policy.contains(GrantPolicy::BOARD) {
+            let members = self
+                .board_selection(&row.grant_tag)
+                .map_err(|_| RegistryError::Grant(GrantBudError::InvalidCapsule))?;
+            self.board_grants.insert(row.grant_tag, members);
+        }
         self.grants.insert(row.grant_tag, row);
         Ok(())
     }
@@ -2241,8 +2276,159 @@ impl BudRegistry {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
         row.validate_for_issue(epoch)?;
-        super::grants::check_capsule(row, capsule)?;
+        let capsule = super::grants::check_capsule(row, capsule)?;
+        if capsule.is_board() {
+            // A board capsule names exactly the members the rule selects for
+            // its tag under this epoch's seed, and lives a bounded time.
+            let selected = self
+                .board_selection(&row.grant_tag)
+                .map_err(|_| RegistryError::Grant(GrantBudError::InvalidCapsule))?;
+            check_board_capsule(&capsule, &selected)
+                .map_err(|_| RegistryError::Grant(GrantBudError::InvalidCapsule))?;
+            let longest = MAX_BOARD_CAPSULE_DAYS.saturating_mul(self.epochs_per_day());
+            if row.expires_at_epoch.saturating_sub(epoch) > longest {
+                return Err(RegistryError::BadLifetime);
+            }
+        }
         Ok(())
+    }
+
+    /// Epochs in one day under the chain's epoch length.
+    fn epochs_per_day(&self) -> u64 {
+        (86_400 / self.params.epoch_secs.max(1)).max(1)
+    }
+
+    /// The board members a capsule for `grant_tag` names under the current
+    /// epoch seed, in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyReleaseError::TooFewMembers`] when the lanes seat too few.
+    pub fn board_selection(&self, grant_tag: &[u8; 32]) -> Result<Vec<Address>, KeyReleaseError> {
+        select_members(&self.board_keys, grant_tag, &self.epoch_seed)
+    }
+
+    /// A seated board key.
+    #[must_use]
+    pub fn board_key(&self, member: &Address) -> Option<&BoardKey> {
+        self.board_keys.get(member)
+    }
+
+    /// The consumption of a board grant, if it was consumed.
+    #[must_use]
+    pub fn consumption(&self, grant_tag: &[u8; 32]) -> Option<&Consumption> {
+        self.consumptions.get(grant_tag)
+    }
+
+    /// `RegisterBoardKey`: seat (or replace) `member`'s board receive key.
+    /// `lane` is the member's lane as the executor read it from the
+    /// validator sets; an account in neither lane is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::NotAuthorized`] without a lane,
+    /// [`RegistryError::BadRecord`] for a key that is not X-Wing.
+    pub fn register_board_key(
+        &mut self,
+        member: Address,
+        lane: Option<Lane>,
+        kem_public: Vec<u8>,
+    ) -> Result<(), RegistryError> {
+        let lane = lane.ok_or(RegistryError::NotAuthorized)?;
+        if kem_public.len() != crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN {
+            return Err(RegistryError::BadRecord(
+                "a board key is an X-Wing receive key",
+            ));
+        }
+        self.board_keys
+            .insert(member, BoardKey { lane, kem_public });
+        Ok(())
+    }
+
+    /// `ConsumeGrant`: claim a live board grant with an ephemeral receive
+    /// key and escrow `fee_atoms` for the members that release. A grant is
+    /// consumed once: a `ONCE` row's second request is refused, and so is
+    /// any board row's.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Grant`] for an unknown, expired or non-board grant,
+    /// or one already consumed; [`RegistryError::BadRecord`] for an
+    /// ephemeral key that is not X-Wing.
+    pub fn consume_grant(
+        &mut self,
+        payer: Address,
+        grant_tag: &[u8; 32],
+        ephemeral_public: Vec<u8>,
+        (fee_atoms, height, epoch): (u64, u64, u64),
+    ) -> Result<(), RegistryError> {
+        let row = self
+            .active_grant(grant_tag, epoch)
+            .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
+        if !row.policy.contains(GrantPolicy::BOARD) || !self.board_grants.contains_key(grant_tag) {
+            return Err(RegistryError::Grant(GrantBudError::PolicyNeedsBoard));
+        }
+        if self.consumptions.contains_key(grant_tag) {
+            return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
+        }
+        if ephemeral_public.len() != crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN {
+            return Err(RegistryError::BadRecord(
+                "an ephemeral key is an X-Wing receive key",
+            ));
+        }
+        self.consumptions.insert(
+            *grant_tag,
+            Consumption {
+                payer,
+                ephemeral_public,
+                height,
+                fee_atoms,
+                reported: Vec::new(),
+                paid: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// `ReportRelease`: a member of the grant's capsule reports that it
+    /// released its share and takes its part of the fee; or, once the grant
+    /// has ended, the payer takes back what no member earned. Returns the
+    /// atoms the signer is paid from the grant's escrow account.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Grant`] for a grant never consumed;
+    /// [`RegistryError::NotAuthorized`] for a signer that is neither a
+    /// member that has not reported nor the payer of an ended grant.
+    pub fn report_release(
+        &mut self,
+        signer: &Address,
+        grant_tag: &[u8; 32],
+        epoch: u64,
+    ) -> Result<u64, RegistryError> {
+        let live = self.active_grant(grant_tag, epoch).is_some();
+        let members = self
+            .board_grants
+            .get(grant_tag)
+            .cloned()
+            .unwrap_or_default();
+        let consumption = self
+            .consumptions
+            .get_mut(grant_tag)
+            .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
+        if members.contains(signer) && !consumption.reported.contains(signer) {
+            let payout = consumption.next_payout();
+            consumption.reported.push(*signer);
+            consumption.paid = consumption.paid.saturating_add(payout);
+            return Ok(payout);
+        }
+        if !live && *signer == consumption.payer {
+            let rest = consumption.fee_atoms.saturating_sub(consumption.paid);
+            self.consumptions.remove(grant_tag);
+            self.board_grants.remove(grant_tag);
+            return Ok(rest);
+        }
+        Err(RegistryError::NotAuthorized)
     }
 
     /// Return a grant only while it is live at `current_epoch`.
@@ -2601,6 +2787,11 @@ impl BudRegistry {
         }
         // A revocation record is kept only until the grant would have ended.
         self.revoked_grants.retain(|_, until| *until > epoch);
+        // A board grant's members are kept while the grant lives or while
+        // its consumption still owes reports or a refund.
+        let (grants, consumptions) = (&self.grants, &self.consumptions);
+        self.board_grants
+            .retain(|tag, _| grants.contains_key(tag) || consumptions.contains_key(tag));
         // Deletions and expiries keep their tombstone for the retention time;
         // a takedown keeps its own.
         let ttl = self.params.tombstone_ttl_epochs();
@@ -5306,6 +5497,161 @@ mod tests {
             r.issue_view_grant(&nft, &nonce, &addr(1), (row, &capsule), 10),
             Err(RegistryError::Grant(GrantBudError::ExpiredGrant))
         );
+    }
+
+    /// Seat four lane A and four lane B board keys; returns their key pairs.
+    fn seat_board(r: &mut BudRegistry) -> BTreeMap<Address, crate::crypto::hpke::HpkeKeyPair> {
+        use crate::consensus::ldf::sig::Lane;
+        let mut pairs = BTreeMap::new();
+        for i in 1..=8u8 {
+            let pair = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x80 + i; 32]).unwrap();
+            let lane = if i <= 4 { Lane::A } else { Lane::B };
+            r.register_board_key(addr(0x80 + i), Some(lane), pair.public_key().to_vec())
+                .unwrap();
+            pairs.insert(addr(0x80 + i), pair);
+        }
+        pairs
+    }
+
+    #[test]
+    fn a_once_grant_is_released_by_the_board_once_and_pays_who_answered() {
+        use super::super::content_id::ContentKey;
+        use super::super::grants::{build_grant, compute_grant_tag, GrantBudError, GrantTerms};
+        use super::super::key_release::{
+            open_released, release_share, seal_board_capsule, BOARD_THRESHOLD,
+        };
+
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"one look only");
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
+        let nft = [0x32; 32];
+        r.bind_nft(nft, addr(1), Some(addr(1)), &key).unwrap();
+        // A member outside both lanes is refused; a bad key too.
+        assert_eq!(
+            r.register_board_key(addr(0x70), None, vec![0; 1216]),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert!(r
+            .register_board_key(
+                addr(0x70),
+                Some(crate::consensus::ldf::sig::Lane::A),
+                vec![0; 3]
+            )
+            .is_err());
+        let pairs = seat_board(&mut r);
+
+        let nonce = [0x45; 32];
+        let tag = compute_grant_tag(&nft, &nonce);
+        let members = r.board_selection(&tag).unwrap();
+        let with_keys: Vec<(Address, Vec<u8>)> = members
+            .iter()
+            .map(|m| (*m, r.board_key(m).unwrap().kem_public.clone()))
+            .collect();
+        let content_key = ContentKey([0x99; 32]);
+        let mut n = 1u8;
+        let mut fill = |buf: &mut [u8]| {
+            for b in buf {
+                n = n.wrapping_mul(37).wrapping_add(5);
+                *b = n;
+            }
+        };
+        let capsule =
+            seal_board_capsule(&with_keys, &tag, (&key, &content_key), &mut fill).unwrap();
+        let secret = [0x46; 32];
+        let policy = GrantPolicy::ONCE.with(GrantPolicy::BOARD);
+        let terms = GrantTerms {
+            revoke_secret: &secret,
+            capsule: &capsule,
+            policy,
+            expires_at_epoch: 50,
+        };
+        let (row, bytes) = build_grant(&nft, &nonce, &terms, 1).unwrap();
+
+        // A capsule for other members is refused at the door.
+        let mut wrong = with_keys.clone();
+        wrong[0].0 = addr(0x7F);
+        wrong.sort_by(|a, b| a.0.cmp(&b.0));
+        let stray = seal_board_capsule(&wrong, &tag, (&key, &content_key), &mut fill).unwrap();
+        let stray_terms = GrantTerms {
+            capsule: &stray,
+            ..terms
+        };
+        let (stray_row, stray_bytes) = build_grant(&nft, &nonce, &stray_terms, 1).unwrap();
+        assert_eq!(
+            r.issue_view_grant(&nft, &nonce, &addr(1), (stray_row, &stray_bytes), 1),
+            Err(RegistryError::Grant(GrantBudError::InvalidCapsule))
+        );
+        r.issue_view_grant(&nft, &nonce, &addr(1), (row, &bytes), 1)
+            .unwrap();
+
+        // First request consumes; a second is refused.
+        let ephemeral = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x5E; 32]).unwrap();
+        r.consume_grant(
+            addr(9),
+            &tag,
+            ephemeral.public_key().to_vec(),
+            (1000, 40, 2),
+        )
+        .unwrap();
+        assert_eq!(
+            r.consume_grant(
+                addr(8),
+                &tag,
+                ephemeral.public_key().to_vec(),
+                (1000, 41, 2)
+            ),
+            Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag))
+        );
+
+        // Members release once the request is final; five rebuild the key.
+        let consumption = r.consumption(&tag).unwrap().clone();
+        assert!(release_share(
+            &capsule,
+            (&members[0], &pairs[&members[0]]),
+            &tag,
+            &consumption,
+            39
+        )
+        .is_err());
+        let released: Vec<(Address, Vec<u8>)> = members
+            .iter()
+            .take(usize::from(BOARD_THRESHOLD))
+            .map(|m| {
+                (
+                    *m,
+                    release_share(&capsule, (m, &pairs[m]), &tag, &consumption, 40).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            open_released(&capsule, &ephemeral, &tag, &released).unwrap(),
+            (key, content_key)
+        );
+
+        // Reports pay the answering members; a stranger is refused, and so
+        // is the payer while the grant lives.
+        let mut paid = 0;
+        for m in members.iter().take(usize::from(BOARD_THRESHOLD) - 1) {
+            paid += r.report_release(m, &tag, 2).unwrap();
+        }
+        assert_eq!(
+            r.report_release(&members[0], &tag, 2),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            r.report_release(&addr(0x7F), &tag, 2),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            r.report_release(&addr(9), &tag, 2),
+            Err(RegistryError::NotAuthorized)
+        );
+        // After the grant ends the payer takes back what no member earned.
+        r.expire(50);
+        let refund = r.report_release(&addr(9), &tag, 50).unwrap();
+        assert_eq!(paid + refund, 1000);
+        assert!(r.consumption(&tag).is_none());
     }
 
     #[test]

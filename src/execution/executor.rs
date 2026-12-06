@@ -4465,6 +4465,8 @@ impl Executor {
                     {
                         *amount_atoms
                     }
+                    // The release fee is escrowed for the board members.
+                    BudTx::ConsumeGrant { fee_atoms, .. } => *fee_atoms,
                     _ => 0,
                 };
 
@@ -4566,9 +4568,37 @@ impl Executor {
 
                 let epoch = state.epoch_index;
                 let mut verified_storage_tx = storage_tx.as_ref().clone();
-                if let BudTx::ReplaceObject { proposer_stake, .. } = &mut verified_storage_tx {
-                    // Derive proposer stake from consensus validator state, never trusting caller input.
-                    *proposer_stake = state.get_validator(&tx.from).map_or(0, |v| v.stake);
+                match &mut verified_storage_tx {
+                    BudTx::ReplaceObject { proposer_stake, .. } => {
+                        // Derive proposer stake from consensus validator state, never trusting caller input.
+                        *proposer_stake = state.get_validator(&tx.from).map_or(0, |v| v.stake);
+                    }
+                    BudTx::RegisterBoardKey { lane, .. } => {
+                        // A board member's lane is read from the validator
+                        // sets: a bonded work-lane member sits in lane B, an
+                        // eligible staked validator in lane A.
+                        use crate::consensus::ldf::sig::Lane;
+                        let in_b = state
+                            .settlement
+                            .work_lane
+                            .members
+                            .get(&tx.from.0)
+                            .is_some_and(|m| m.bond > 0);
+                        let in_a = state
+                            .get_validator(&tx.from)
+                            .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index));
+                        *lane = match (in_a, in_b) {
+                            (_, true) => Some(Lane::B),
+                            (true, false) => Some(Lane::A),
+                            (false, false) => None,
+                        };
+                    }
+                    BudTx::ConsumeGrant { height, .. } => {
+                        // Members release once a final checkpoint covers
+                        // this block, so the height is the chain's own.
+                        *height = state.current_block_height;
+                    }
+                    _ => {}
                 }
                 let verified_nft_owner = match &verified_storage_tx {
                     BudTx::BindNft { nft, .. } | BudTx::MoveNft { nft, .. } => state
@@ -4609,15 +4639,52 @@ impl Executor {
                     | Applied::PaidFallbackView => pre_storage_fee,
                     _ => 0,
                 };
-                let final_debit = total_cost.checked_add(charged_storage_fee).ok_or_else(|| {
-                    BudlumError::validation("bud_fee_overflow", "storage fee overflow")
-                })?;
+                // A board grant's release fee sits in that grant's own
+                // escrow account until the members report.
+                let board_escrow = match storage_tx.as_ref() {
+                    BudTx::ConsumeGrant { grant_tag, .. } | BudTx::ReportRelease { grant_tag } => {
+                        Some(Address::from(crate::bud::key_release::escrow_account(
+                            grant_tag,
+                        )))
+                    }
+                    _ => None,
+                };
+                let (escrow_deposit, escrow_payout) = match applied {
+                    Applied::GrantConsumed(fee) => (fee, 0),
+                    Applied::ReleaseReported(paid) => (0, paid),
+                    _ => (0, 0),
+                };
+                let final_debit = total_cost
+                    .checked_add(charged_storage_fee)
+                    .and_then(|d| d.checked_add(escrow_deposit))
+                    .ok_or_else(|| {
+                        BudlumError::validation("bud_fee_overflow", "storage fee overflow")
+                    })?;
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(final_debit).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+
+                if let Some(escrow) = board_escrow {
+                    if escrow_deposit > 0 {
+                        let acc = state.get_or_create(&escrow);
+                        acc.balance = acc.balance.checked_add(escrow_deposit).ok_or_else(|| {
+                            BudlumError::validation("balance_overflow", "escrow balance overflow")
+                        })?;
+                    }
+                    if escrow_payout > 0 {
+                        let acc = state.get_or_create(&escrow);
+                        acc.balance = acc.balance.checked_sub(escrow_payout).ok_or_else(|| {
+                            BudlumError::validation("balance_underflow", "escrow holds less than owed")
+                        })?;
+                        let to = state.get_or_create(&tx.from);
+                        to.balance = to.balance.checked_add(escrow_payout).ok_or_else(|| {
+                            BudlumError::validation("balance_overflow", "balance overflow")
+                        })?;
+                    }
+                }
 
                 if charged_storage_fee > 0 {
                     let split = split_storage_fee(charged_storage_fee);
