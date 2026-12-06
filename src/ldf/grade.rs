@@ -87,6 +87,32 @@ pub struct EchoRules {
     pub overlap_cap_bps: u64,
 }
 
+impl EchoRules {
+    /// The rules the lane parameters select.
+    #[must_use]
+    pub fn from_params(params: &super::params::LaneParams) -> Self {
+        use super::params::LaneParam;
+        Self {
+            stale_checkpoints: params.get(LaneParam::EchoStaleCheckpoints),
+            work_min_conf: params.get(LaneParam::WorkEchoMinConf),
+            overlap_cap_bps: params.get(LaneParam::OverlapCapBps),
+        }
+    }
+}
+
+impl FinalityGrade {
+    /// The grade's wire name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dual => "dual",
+            Self::DualFamily => "dual-family",
+            Self::Triple => "triple",
+            Self::TripleFamily => "triple-family",
+        }
+    }
+}
+
 impl EchoLeg {
     /// Whether this echo counts toward the grade.
     #[must_use]

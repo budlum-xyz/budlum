@@ -5380,7 +5380,21 @@ impl Blockchain {
                 })
                 .cloned()
                 .collect();
-            state.apply_slashing(&own_chain, slash_ratio_fixed);
+            // While a hash-based signature is broken, a second signature may
+            // be a forgery that frames an honest validator. The evidence stays
+            // in the block, so it is recorded and can be brought again once
+            // the alarm is resolved by a version upgrade; it is not executed
+            // now.
+            if crate::security::alarm_effects::double_signature_slashing_suspended(
+                state.settlement.quantum.alarm(),
+            ) {
+                tracing::warn!(
+                    "double-signature slashing suspended by a hash-signature alarm: {} evidence item(s) recorded, not executed",
+                    own_chain.len()
+                );
+            } else {
+                state.apply_slashing(&own_chain, slash_ratio_fixed);
+            }
         }
 
         let epoch_length = crate::core::chain_config::epoch_len_for_chain_id(block.chain_id);

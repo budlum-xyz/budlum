@@ -840,7 +840,7 @@ mod tests {
         // A domain left out, a signature moved to another transaction or
         // another chain, and a key outside the policy all refuse.
         assert_eq!(
-            verify_transaction(&reg, &policy, 1, &tx, &[ed_sig.clone()]),
+            verify_transaction(&reg, &policy, 1, &tx, std::slice::from_ref(&ed_sig)),
             Err(AuthError::MissingDomain(0x0410))
         );
         assert!(verify_transaction(

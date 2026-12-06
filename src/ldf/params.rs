@@ -383,10 +383,9 @@ mod params_tests {
             params.set(LaneParam::DeepLockIntervalSecs, 3_610, 50, 3_000),
             Err(ParamError::Relation(_))
         ));
-        assert!(matches!(
-            params.set(LaneParam::EpochBlobTtlEpochs, 24, 50, 3_000),
-            Err(_)
-        ));
+        assert!(params
+            .set(LaneParam::EpochBlobTtlEpochs, 24, 50, 3_000)
+            .is_err());
     }
 
     #[test]

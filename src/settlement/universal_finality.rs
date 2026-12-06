@@ -117,6 +117,10 @@ fn quantum_meet(a: QuantumClass, b: QuantumClass) -> QuantumClass {
     }
 }
 
+/// The hub's per-checkpoint record under locked dual finality: both lanes
+/// kept apart, the derived grade and the absolute break condition.
+pub use crate::ldf::grade::{CoFinality, FinalityGrade};
+
 /// Exact finality guarantee of a single registered consensus domain or external adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityGuarantee {
