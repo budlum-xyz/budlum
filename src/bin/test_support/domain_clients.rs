@@ -43,6 +43,7 @@ impl Files {
                 state_updates: Default::default(),
                 hub_echo: None,
                 echo_opening: None,
+                delivered: Vec::new(),
             },
             proof,
         };

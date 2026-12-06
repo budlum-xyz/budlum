@@ -20,10 +20,11 @@
 //!
 //! - registering an asset: the operator of the asset's home domain;
 //! - a lock: the owner whose balance it debits;
-//! - a mint, an unlock and a relay proof: any account holding an active
-//!   RELAYER bond. The verdict comes from the proof against the committed
-//!   event root, not from the carrier; the bond is what a carrier risks,
-//!   and the mint's relayer fee is paid to it;
+//! - a mint, an unlock and a relay proof: any account, with no bond. The
+//!   verdict comes from the proof against the committed event root, not
+//!   from the carrier, who brings a self-verifying proof and promises
+//!   nothing; the mint's relayer fee is paid to it, and a carriage that
+//!   took effect earns it the inclusion share of its own fee;
 //! - a burn: the transfer's recipient, who holds the minted units.
 //!
 //! The door bodies are pub, exposed for the `Blockchain` test harness, which
@@ -138,8 +139,6 @@ pub struct BridgeTxContext {
 pub enum BridgeTxError {
     #[error("only the operator of domain {0} may register its bridge assets")]
     NotTheOperator(DomainId),
-    #[error("the carrier must hold an active RELAYER bond")]
-    CarrierNotBonded,
     #[error("only the transfer's recipient may burn it")]
     BurnerIsNotSender,
     #[error("the sender holds {balance}, and the transfer plus the fee need {needed}")]
@@ -1042,17 +1041,6 @@ fn ensure_relay_credits_fit(
     Ok(())
 }
 
-fn ensure_carrier(state: &AccountState, sender: &Address) -> Result<(), BridgeTxError> {
-    if state
-        .registry
-        .is_active(sender, crate::registry::role::roles::RELAYER)
-    {
-        Ok(())
-    } else {
-        Err(BridgeTxError::CarrierNotBonded)
-    }
-}
-
 /// The quantum-alarm intake rule for a bridge door. The class of the source
 /// domain is the one its finality adapter observed, never one a proof claims;
 /// a domain nothing has been observed for falls back to the class its
@@ -1339,8 +1327,9 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Mint(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)
+            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::BurnWithEvent(request) => {
             let recipient = state
@@ -1356,15 +1345,15 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Unlock(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)
+            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::RelayProof {
             message_id,
             source_domain,
             proof,
         } => {
-            ensure_carrier(state, &ctx.sender)?;
             submit_relay_proof(
                 state,
                 *message_id,
@@ -1373,8 +1362,9 @@ pub fn execute_bridge_tx(
                 *source_domain,
                 ctx.height,
             )
-            .map(|_| ())
-            .map_err(refused)
+            .map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
     }
 }
@@ -1558,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_without_a_relayer_bond_is_refused_before_any_check() {
+    fn a_carrier_without_a_bond_is_judged_by_the_proof_alone() {
         let (mut state, _) = bridged();
         let carrier = Address::from([0xCA; 32]);
         state.add_balance(&carrier, 1_000_000);
@@ -1572,10 +1562,12 @@ mod tests {
                 proof: proven().proof,
             },
         ] {
-            assert_eq!(
+            // No bond is asked for; the proof names no accepted
+            // commitment, and that is what refuses it.
+            assert!(matches!(
                 execute_bridge_tx(&mut state, &ctx(carrier), &tx).unwrap_err(),
-                BridgeTxError::CarrierNotBonded
-            );
+                BridgeTxError::Refused(_)
+            ));
         }
         assert_eq!(state.settlement.root(), root_before);
     }
@@ -1682,6 +1674,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
@@ -1737,6 +1730,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d11_comm).unwrap();
 
@@ -1797,6 +1791,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -1911,6 +1906,7 @@ mod tests {
             state_updates: BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -2096,6 +2092,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let comm_b = DomainCommitment {
             domain_block_hash: [0xB2; 32],

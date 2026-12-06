@@ -84,8 +84,11 @@ gates are met (`docs/MAINNET_READINESS.md`).
 A consensus domain is registered with `bud domain register-pow` (PoW,
 header-chain adapter) or a `SettlementTx::RegisterDomain` transaction built
 by the domain's own tooling. The operator must be the sender and its bond
-is escrowed. Commitments come from a sender with an active RELAYER bond and
-carry a finality proof the registered adapter checks in the block.
+is escrowed. Any account may carry a commitment, with no bond: the finality
+proof the registered adapter checks in the block decides. The block proposer
+also carries the commitments it gathers from gossip itself, as signed
+settlement transactions in its own block (see `docs/SETTLEMENT.md`,
+"Carriage without relayers").
 Equivocation or a parent mismatch freezes the domain in the block; a
 governance unfreeze is applied in a later block. Custom plugin domains that
 cannot be verified in a block are refused.

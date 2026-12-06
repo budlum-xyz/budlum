@@ -6811,27 +6811,32 @@ impl Node {
                                         continue;
                                     }
                                     NetworkMessage::VerifiedDomainCommitment(payload) => {
-                                        // Consensus-state isolation, same rule as
-                                        // the raw `DomainCommitment` arm above:
-                                        // applying a commitment writes
-                                        // `external_roots`, which
-                                        // `AccountState::calculate_state_root`
-                                        // folds into the state root, and no
-                                        // block-execution path reproduces that
-                                        // write. A commitment enters through the
-                                        // `Settlement` transaction (its verified
-                                        // finality plus its in-block state
-                                        // update); the gossip form is refused
-                                        // here, reported, and not forwarded.
-                                        warn!(
-                                            "Ignoring gossiped VerifiedDomainCommitment from {} for domain {}; commitments travel as Settlement transactions",
-                                            peer_id, payload.commitment.domain_id
-                                        );
-                                        {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_bad_behavior(&peer_id);
+                                        // Built-in carriage. Gossip never applies
+                                        // a commitment (that would write state no
+                                        // block reproduces): the node checks the
+                                        // finality proof and gathers it, and its
+                                        // next block carries it as a signed
+                                        // Settlement transaction. No relayer and
+                                        // no bond: the proof decides.
+                                        let rate_limit_ok = self.peer_manager_lock().check_blob_rate_limit(&peer_id);
+                                        if !rate_limit_ok {
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
                                         }
-                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                        let domain = payload.commitment.domain_id;
+                                        match self.chain.gather_carriage(payload).await {
+                                            Ok(true) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            }
+                                            Err(e) => {
+                                                warn!("VerifiedDomainCommitment from {peer_id} for domain {domain} refused: {e}");
+                                                self.peer_manager_lock().report_bad_behavior(&peer_id);
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                            }
+                                        }
                                         continue;
                                     }
                                     NetworkMessage::CrossDomainMessage(msg_obj) => {

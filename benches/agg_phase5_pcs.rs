@@ -98,6 +98,7 @@ fn sample_bud_domain_proof(
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
     let batch_digest = [0xAB; 32];
     prove_domain_transition(

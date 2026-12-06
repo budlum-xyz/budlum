@@ -4003,6 +4003,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
 
         let decoded = decode_external_evidence(&proof).expect("carrier round trips");

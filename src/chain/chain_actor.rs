@@ -131,6 +131,11 @@ pub enum ChainCommand {
     /// This node's lane B attestation of the checkpoint at the height.
     ProduceLaneBAttestation(u64, oneshot::Sender<Option<LdfAttestation>>),
     ProduceDeepLockBridge(oneshot::Sender<Option<LdfAttestation>>),
+    /// Gather a domain commitment for built-in carriage; `true` when new.
+    GatherCarriage(
+        Box<crate::domain::VerifiedDomainCommitment>,
+        oneshot::Sender<Result<bool, String>>,
+    ),
     /// Take a lane B lock from gossip; `true` when it is new.
     HandleBlockLock(
         Box<crate::consensus::ldf::lock::BlockLock>,
@@ -238,6 +243,11 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), String>>,
     ),
     GetSettlementInfo(oneshot::Sender<serde_json::Value>),
+    /// The hub messages waiting for an in-tree domain.
+    GetPendingDeliveries(
+        crate::domain::types::DomainId,
+        oneshot::Sender<serde_json::Value>,
+    ),
     GetGlobalHeader(
         u64,
         oneshot::Sender<Option<crate::settlement::GlobalBlockHeader>>,
@@ -1036,6 +1046,21 @@ impl ChainHandle {
         res_rx.await.unwrap_or(None)
     }
 
+    /// Gather a domain commitment from the wire for this node's next block.
+    pub async fn gather_carriage(
+        &self,
+        payload: crate::domain::VerifiedDomainCommitment,
+    ) -> Result<bool, String> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GatherCarriage(Box::new(payload), res_tx))
+            .await;
+        res_rx
+            .await
+            .unwrap_or_else(|_| Err("the chain actor stopped".into()))
+    }
+
     /// Take a lane B lock from gossip into the pool.
     pub async fn handle_block_lock(
         &self,
@@ -1467,6 +1492,21 @@ impl ChainHandle {
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The hub messages waiting for `domain`, with their due heights, and
+    /// the delivery list its next block takes in.
+    pub async fn get_pending_deliveries(
+        &self,
+        domain: crate::domain::types::DomainId,
+    ) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetPendingDeliveries(domain, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
     pub async fn get_settlement_info(&self) -> serde_json::Value {
@@ -2896,6 +2936,9 @@ impl ChainActor {
                 ChainCommand::ProduceDeepLockBridge(res_tx) => {
                     let _ = res_tx.send(self.blockchain.produce_deep_lock_bridge());
                 }
+                ChainCommand::GatherCarriage(payload, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.gather_carriage(*payload));
+                }
                 ChainCommand::HandleBlockLock(lock, res_tx) => {
                     let _ = res_tx.send(self.blockchain.handle_block_lock(*lock));
                 }
@@ -3123,6 +3166,13 @@ impl ChainActor {
                 ChainCommand::ApplySnapshot(snapshot, res_tx) => {
                     let res = self.blockchain.apply_state_snapshot(snapshot);
                     let _ = res_tx.send(res.map_err(|e: String| e.clone()));
+                }
+                ChainCommand::GetPendingDeliveries(domain, tx) => {
+                    let _ = tx.send(crate::settlement::delivery::pending_deliveries_json(
+                        &self.blockchain.state,
+                        self.blockchain.chain_id,
+                        domain,
+                    ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
                     let header = self.blockchain.build_global_header(None);

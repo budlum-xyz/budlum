@@ -3644,6 +3644,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 
@@ -5341,6 +5342,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let raw_proof = FinalityProof::Raw(vec![0xAA; 64]);
         let dag_status = DagFinalityAdapter
@@ -6502,6 +6504,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 
@@ -6581,6 +6584,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 

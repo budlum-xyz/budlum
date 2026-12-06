@@ -18,7 +18,7 @@ pub struct PoSConfig {
 impl Default for PoSConfig {
     /// Devnet-shaped defaults.
     ///
-    /// C-12: `epoch_length` must always agree with
+    /// `epoch_length` must always agree with
     /// `chain_config::epoch_len_for_chain_id`, because the chain layer derives
     /// Epoch boundaries from that function while this engine validates
     /// `block.epoch == block.index / self.config.epoch_length` (see
@@ -1774,7 +1774,7 @@ mod tests {
         );
     }
 
-    /// C-12 regression: the `PoS` engine validates `block.epoch == block.index /
+    /// Regression: the `PoS` engine validates `block.epoch == block.index /
     /// Config.epoch_length`, while the chain layer derives epoch boundaries
     /// From `chain_config::epoch_len_for_chain_id`. If the default drifts away
     /// From every real network, a caller that forgets to override it silently

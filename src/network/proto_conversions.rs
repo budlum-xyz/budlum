@@ -3945,6 +3945,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let msg = NetworkMessage::DomainCommitment(commitment.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
@@ -3979,6 +3980,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let payload = crate::domain::VerifiedDomainCommitment {
             commitment: commitment.clone(),

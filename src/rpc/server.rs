@@ -3178,6 +3178,20 @@ impl BudlumApiServer for RpcServer {
         ))
     }
 
+    async fn get_pending_deliveries(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain_id 0 is reserved",
+                None::<()>,
+            ));
+        }
+        Ok(self.chain.get_pending_deliveries(domain_id).await)
+    }
+
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let domains = if self.mode == RpcMode::Operator {
             self.chain.get_consensus_domains_with_garden().await
@@ -4157,17 +4171,18 @@ impl BudlumApiServer for RpcServer {
         payload: crate::domain::VerifiedDomainCommitment,
     ) -> Result<String, ErrorObjectOwned> {
         // a commitment is a signed `Settlement` transaction
-        // (`SettlementTx::SubmitCommitment`) from a bonded RELAYER, applied in
-        // block. It used to advance the domain registry and the external
+        // (`SettlementTx::SubmitCommitment`) from any account, applied in
+        // block, or a gossiped `VerifiedDomainCommitment` the proposer
+        // carries itself. It used to advance the domain registry and the external
         // roots on this node, then gossip the payload so every peer applied
         // it again whenever it arrived.
         self.require_operator("bud_submitVerifiedDomainCommitment")?;
         let _ = payload;
         Err(Self::door_refusal(
             "Out-of-block domain commitments are refused: they advanced the domain registry on \
-             this node alone. A bonded RELAYER sends a signed Settlement transaction \
+             this node alone. Any account sends a signed Settlement transaction \
              (SettlementTx::SubmitCommitment) carrying the commitment and its finality proof \
-             through bud_sendRawTransaction.",
+             through bud_sendRawTransaction; no bond is needed, the proof decides.",
         ))
     }
 

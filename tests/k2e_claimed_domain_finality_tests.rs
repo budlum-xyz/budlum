@@ -116,6 +116,7 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
 
     let stark_obj = must(

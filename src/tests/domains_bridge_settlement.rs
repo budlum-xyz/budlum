@@ -89,6 +89,7 @@ fn make_commitment(
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     }
 }
 

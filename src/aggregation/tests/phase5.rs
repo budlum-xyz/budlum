@@ -172,6 +172,7 @@ fn prove_single_bud_domain_proof(
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
     let stark_obj = prove_domain_transition(
         &compiled,

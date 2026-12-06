@@ -21,9 +21,15 @@
 //!
 //! - registering a domain: the account the domain names as its operator,
 //!   whose balance escrows the operator bond;
-//! - a commitment: any account holding an active RELAYER bond. Finality is
-//!   decided by the proof, not by the carrier; the bond is what a carrier
-//!   risks for spamming the chain with refused work;
+//! - a commitment, and a message proven under one: any account, with no
+//!   bond. Finality is decided by the proof, not by the carrier: a carrier
+//!   brings a self-verifying proof and promises nothing, so it risks nothing
+//!   beyond its fee. A refused proof is never in a block, and a stale one
+//!   pays its whole fee; a commitment that advances its domain, or a
+//!   message it delivers, earns its carrier the inclusion share
+//!   ([`AccountState::note_useful_carriage`]). The block proposer carries
+//!   the commitments it gathered itself, the same way. Only a party that
+//!   promises something (a relayer bidding on an intent) holds a bond;
 //! - a sovereign template, and the domain's ZK program allowlist: the
 //!   domain's operator;
 //! - a ZK proof: the submitter the proof's message names;
@@ -165,22 +171,16 @@ pub struct DeliverMessage {
     pub proof: crate::cross_domain::event_tree::MerkleProof,
 }
 
-/// The `DeliverMessage` door. The carrier is an active RELAYER (the
-/// reporter role is bonded); the event must be included under the named
-/// commitment, carry a message, come from that domain, and the message's
-/// sender must be the event's emitter. The message's source class must be
-/// the class the chain derives for the domain.
+/// The `DeliverMessage` door. Any account may carry: the event must be
+/// included under the named commitment, carry a message, come from that
+/// domain, and the message's sender must be the event's emitter. The
+/// message's source class must be the class the chain derives for the
+/// domain.
 fn deliver_message(
     state: &mut AccountState,
-    ctx: &SettlementTxContext,
+    _ctx: &SettlementTxContext,
     delivery: &DeliverMessage,
 ) -> Result<(), SettlementTxError> {
-    if !state
-        .registry
-        .is_active(&ctx.sender, crate::registry::role::roles::RELAYER)
-    {
-        return Err(SettlementTxError::CarrierNotBonded);
-    }
     let message = delivery
         .event
         .message
@@ -274,8 +274,16 @@ fn deliver_message(
     )
     .map_err(|e| SettlementTxError::Refused(format!("event proof: {e:?}")))?;
     let height = state.current_block_height;
+    let target = message.target_domain;
+    let id = message.message_id;
     crate::cross_domain::bridge_tx::register_bridge_message(state, message, height)
-        .map_err(SettlementTxError::Refused)
+        .map_err(SettlementTxError::Refused)?;
+    // An in-tree target takes the message in by its own block rule.
+    if state.settlement.domains.get(target).is_some() {
+        state.settlement.delivery.enqueue(target, id, height);
+    }
+    state.note_useful_carriage();
+    Ok(())
 }
 
 /// What the executor hands the door.
@@ -297,8 +305,6 @@ pub enum SettlementTxError {
     OperatorIsNotSender,
     #[error("only the operator of domain {0} may change its template or allowlist")]
     NotTheOperator(DomainId),
-    #[error("the commitment carrier must hold an active RELAYER bond")]
-    CarrierNotBonded,
     #[error("the proof submitter must be the transaction sender")]
     SubmitterIsNotSender,
     #[error("the sender holds {balance}, and the bond plus the fee need {needed}")]
@@ -2026,13 +2032,22 @@ pub fn execute_settlement_tx(
                 .map_err(SettlementTxError::Refused)
         }
         SettlementTx::SubmitCommitment(payload) => {
-            if !state
-                .registry
-                .is_active(&ctx.sender, crate::registry::role::roles::RELAYER)
-            {
-                return Err(SettlementTxError::CarrierNotBonded);
-            }
             refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
+            // Mandatory inclusion: a block of an in-tree domain that leaves
+            // out a due hub message is invalid.
+            crate::settlement::delivery::check_domain_block_delivery(
+                state,
+                ctx.chain_id,
+                payload.commitment.domain_id,
+                &payload.commitment.delivered,
+            )
+            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            crate::settlement::delivery::check_delivery_binding(
+                state,
+                &payload.commitment,
+                &payload.proof,
+            )
+            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
             let mut observed = crate::crypto::facts::CryptoFacts::new();
             verify_commitment_finality_observed(
                 state,
@@ -2048,6 +2063,11 @@ pub fn execute_settlement_tx(
             // domain: a frozen domain or an old resubmission verified nothing
             // new.
             if outcome == CommitmentOutcome::Advanced {
+                state.note_useful_carriage();
+                state
+                    .settlement
+                    .delivery
+                    .take(payload.commitment.domain_id, &payload.commitment.delivered);
                 state
                     .settlement
                     .domains
@@ -4639,7 +4659,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commitment_carrier_must_hold_a_relayer_bond() {
+    fn a_commitment_carrier_needs_no_bond_and_the_proof_still_decides() {
         let mut state = AccountState::new();
         let domain = pow(1);
         register_domain(&mut state, domain.clone()).unwrap();
@@ -4656,7 +4676,8 @@ mod tests {
             &SettlementTx::SubmitCommitment(Box::new(payload)),
         )
         .unwrap_err();
-        assert_eq!(err, SettlementTxError::CarrierNotBonded);
+        // No bond is asked for: the empty header chain is what refuses it.
+        assert!(matches!(err, SettlementTxError::Refused(_)), "{err:?}");
         assert_eq!(
             state
                 .settlement
@@ -5525,6 +5546,7 @@ mod tests {
                 state_updates: std::collections::BTreeMap::new(),
                 hub_echo: None,
                 echo_opening: None,
+                delivered: Vec::new(),
             };
             state
                 .settlement
@@ -6072,6 +6094,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let out = accept_commitment(&mut state, commitment).expect("accept bitcoin-spv commitment");
         assert!(matches!(out, CommitmentOutcome::Advanced));
@@ -6249,6 +6272,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
 
         state.current_block_height = 5;

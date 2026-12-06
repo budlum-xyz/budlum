@@ -31,6 +31,26 @@ pub struct PowBlockContent {
     /// producer verified the checkpoint's LDF certificate.
     #[serde(default)]
     pub hub_echo: Option<crate::domain::types::HubEcho>,
+    /// The hub messages the block takes in (target block only; see
+    /// [`crate::settlement::delivery::deliveries_for_block`]). The echo
+    /// commits their root, so a block that delivers carries an echo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<crate::cross_domain::message::MessageId>,
+}
+
+/// A block's delivery list must be the one its echo commits: a list needs
+/// an echo, and the echo's `delivered_root` is the list's root.
+fn check_delivered(
+    echo: Option<&crate::domain::types::HubEcho>,
+    delivered: &[crate::cross_domain::message::MessageId],
+) -> Result<(), String> {
+    let root = crate::settlement::delivery::delivered_root(delivered);
+    match echo {
+        None if delivered.is_empty() => Ok(()),
+        None => Err("a block that takes in hub messages must carry a hub echo".into()),
+        Some(echo) if echo.delivered_root == root => Ok(()),
+        Some(_) => Err("the hub echo commits another delivery list".into()),
+    }
 }
 
 /// What a producer needs to build one `PoW` commitment: the registered domain,
@@ -138,6 +158,7 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
             .ok_or_else(|| "PoW header height overflows".to_string())?;
     }
 
+    check_delivered(target.hub_echo.as_ref(), &target.delivered)?;
     let echo_opening = target
         .hub_echo
         .and(headers.first().cloned())
@@ -161,6 +182,7 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
         state_updates: std::collections::BTreeMap::new(),
         hub_echo: target.hub_echo,
         echo_opening,
+        delivered: target.delivered.clone(),
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
@@ -287,6 +309,7 @@ pub fn build_bitcoin_spv_commitment(
         state_updates: std::collections::BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
@@ -313,6 +336,9 @@ pub struct QuorumBlockSpec {
     /// it. Required with `hub_echo`.
     #[serde(default)]
     pub echo_header: Option<crate::core::block::BlockHeader>,
+    /// The hub messages the block takes in; the echo commits their root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<crate::cross_domain::message::MessageId>,
 }
 
 /// The echo of a quorum block and how the hub opens it: the header must
@@ -326,6 +352,7 @@ fn quorum_echo(
     ),
     String,
 > {
+    check_delivered(spec.hub_echo.as_ref(), &spec.delivered)?;
     match (&spec.hub_echo, &spec.echo_header) {
         (None, _) => Ok((None, None)),
         (Some(_), None) => Err("a hub echo needs the block header that carries it".into()),
@@ -377,6 +404,7 @@ fn commitment_for(
         state_updates: std::collections::BTreeMap::new(),
         hub_echo,
         echo_opening,
+        delivered: spec.delivered.clone(),
     })
 }
 
@@ -585,6 +613,7 @@ fn unsigned_commitment_for(
         state_updates: std::collections::BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     }
 }
 
@@ -999,6 +1028,7 @@ mod tests {
                         event_root: [seed; 32],
                         timestamp_ms: 1_000 + u128::from(seed),
                         hub_echo: None,
+                        delivered: Vec::new(),
                     }
                 })
                 .collect(),
@@ -1056,6 +1086,7 @@ mod tests {
             producer: None,
             hub_echo: None,
             echo_header: None,
+            delivered: Vec::new(),
         }
     }
 

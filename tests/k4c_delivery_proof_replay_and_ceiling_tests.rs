@@ -380,6 +380,7 @@ fn k4c_oc10_refuses_pending_domain_leg_and_enforces_certificate_outflow_ceiling(
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         }),
         "insert verified commitment",
     );

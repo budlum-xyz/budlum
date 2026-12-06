@@ -111,6 +111,13 @@ pub struct SettlementRegistries {
         skip_serializing_if = "ClaimedDomainFinalityAdapter::is_empty"
     )]
     pub claimed_domain_finality: ClaimedDomainFinalityAdapter,
+    /// Hub messages waiting for their in-tree target domain (mandatory
+    /// inclusion). Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::delivery::DeliveryQueue::is_empty"
+    )]
+    pub delivery: crate::settlement::delivery::DeliveryQueue,
 }
 
 impl SettlementRegistries {
@@ -272,6 +279,11 @@ impl SettlementRegistries {
         if !self.claimed_domain_finality.is_empty() {
             fields.push(b"BDLM_CLAIMED_DOMAIN_FINALITY_V1");
             fields.push(&claimed_domain_finality);
+        }
+        let delivery = self.delivery.root();
+        if !self.delivery.is_empty() {
+            fields.push(b"BDLM_DELIVERY_V1");
+            fields.push(&delivery);
         }
         hash_fields_bytes(&fields)
     }
@@ -695,6 +707,7 @@ mod tests {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         };
         let c15 = DomainCommitment {
             domain_height: 15,
@@ -803,6 +816,7 @@ mod tests {
                 state_updates: std::collections::BTreeMap::new(),
                 hub_echo: None,
                 echo_opening: None,
+                delivered: Vec::new(),
             })
             .expect("insert commitment for domain 1");
 

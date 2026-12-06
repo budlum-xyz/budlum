@@ -291,19 +291,35 @@ pub struct HubEcho {
     pub checkpoint_hash: Hash32,
     /// The digest of the checkpoint's LDF certificate.
     pub certificate_digest: Hash32,
+    /// The root of the hub messages the block takes in
+    /// ([`crate::settlement::delivery::delivered_root`]); zero when it takes
+    /// in none. The block's header commits it through [`HubEcho::digest`],
+    /// so the domain's finality proof binds the delivery list.
+    #[serde(default, skip_serializing_if = "is_zero_hash")]
+    pub delivered_root: Hash32,
+}
+
+fn is_zero_hash(hash: &Hash32) -> bool {
+    *hash == [0u8; 32]
 }
 
 impl HubEcho {
     /// The 32 bytes a domain header carries for this echo.
     #[must_use]
     pub fn digest(&self) -> Hash32 {
-        hash_fields_bytes(&[
+        let height = self.checkpoint_height.to_le_bytes();
+        let chain = self.hub_chain_id.to_le_bytes();
+        let mut fields: Vec<&[u8]> = vec![
             b"BDLM_HUB_ECHO_V1",
-            &self.hub_chain_id.to_le_bytes(),
-            &self.checkpoint_height.to_le_bytes(),
+            &chain,
+            &height,
             &self.checkpoint_hash,
             &self.certificate_digest,
-        ])
+        ];
+        if !is_zero_hash(&self.delivered_root) {
+            fields.push(&self.delivered_root);
+        }
+        hash_fields_bytes(&fields)
     }
 }
 
@@ -331,16 +347,27 @@ impl EchoOpening {
         height: u64,
         block_hash: &Hash32,
     ) -> Option<Hash32> {
+        self.header_echo(domain, height, block_hash).flatten()
+    }
+
+    /// What the header says about an echo: `Some(Some(digest))` when the
+    /// header hashes to `block_hash` at `height` and carries an echo,
+    /// `Some(None)` when it hashes and carries none, `None` when it is not
+    /// the certified header.
+    #[must_use]
+    pub fn header_echo(
+        &self,
+        domain: &ConsensusDomain,
+        height: u64,
+        block_hash: &Hash32,
+    ) -> Option<Option<Hash32>> {
         match self {
             Self::BlockHeader(header) => (header.index == height
                 && header.calculate_hash_bytes() == *block_hash)
-                .then_some(header.hub_echo)
-                .flatten(),
+                .then_some(header.hub_echo),
             Self::PowHeader(header) => {
                 let hash = crate::domain::finality_adapter::hash_pow_header(domain, header).ok()?;
-                (header.height == height && hash == *block_hash)
-                    .then_some(header.hub_echo)
-                    .flatten()
+                (header.height == height && hash == *block_hash).then_some(header.hub_echo)
             }
         }
     }
@@ -370,6 +397,12 @@ pub struct DomainCommitment {
     /// part of the commitment digest.
     #[serde(default)]
     pub echo_opening: Option<EchoOpening>,
+    /// The hub messages this domain block takes in (in-tree domains,
+    /// mandatory inclusion: see `crate::settlement::delivery`). Bound by
+    /// `hub_echo.delivered_root`, which the block header commits: the hub
+    /// checks the list against it through `echo_opening`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<crate::cross_domain::message::MessageId>,
 }
 
 impl DomainCommitment {
@@ -422,6 +455,7 @@ impl DomainCommitment {
             state_updates: std::collections::BTreeMap::new(),
             hub_echo: None,
             echo_opening: None,
+            delivered: Vec::new(),
         })
     }
 

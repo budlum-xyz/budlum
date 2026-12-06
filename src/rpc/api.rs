@@ -147,6 +147,16 @@ pub trait BudlumApi {
     #[method(name = "bud_getDomainCommitments")]
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The hub messages waiting for an in-tree domain (mandatory inclusion):
+    /// each id with the hub height it becomes due at, and the list the
+    /// domain's next block takes in. The domain producer reads it, as its
+    /// hub light client would, before it seals a block.
+    #[method(name = "bud_getPendingDeliveries")]
+    async fn get_pending_deliveries(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     #[method(name = "bud_getConsensusDomains")]
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
@@ -378,9 +388,9 @@ pub trait BudlumApi {
         commitment: crate::domain::DomainCommitment,
     ) -> Result<String, ErrorObjectOwned>;
 
-    /// Refused: a bonded RELAYER carries a commitment and its
-    /// finality proof in a signed `Settlement` transaction
-    /// (`SettlementTx::SubmitCommitment`).
+    /// Refused: any account carries a commitment and its finality proof
+    /// in a signed `Settlement` transaction
+    /// (`SettlementTx::SubmitCommitment`), with no bond.
     #[method(name = "bud_submitVerifiedDomainCommitment")]
     async fn submit_verified_domain_commitment(
         &self,

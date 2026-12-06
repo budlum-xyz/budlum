@@ -5034,8 +5034,12 @@ impl Executor {
                     fee: tx.fee,
                     bls: crate::cross_domain::external::IntakeState::production_bls,
                 };
+                state.useful_carriage = false;
                 crate::settlement::domains::execute_settlement_tx(state, &ctx, settlement_tx)
                     .map_err(|e| BudlumError::validation("settlement_tx_failed", e.to_string()))?;
+                if std::mem::take(&mut state.useful_carriage) {
+                    state.carriage_credits.insert(tx.hash.clone());
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5064,8 +5068,12 @@ impl Executor {
                     fee: tx.fee,
                     height: state.current_block_height,
                 };
+                state.useful_carriage = false;
                 crate::cross_domain::bridge_tx::execute_bridge_tx(state, &ctx, bridge_tx)
                     .map_err(|e| BudlumError::validation("bridge_tx_failed", e.to_string()))?;
+                if std::mem::take(&mut state.useful_carriage) {
+                    state.carriage_credits.insert(tx.hash.clone());
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5384,7 +5392,23 @@ impl Executor {
                             .map_err(|e| BudlumError::validation("application_fee_overflow", &e))?;
                     }
                 }
-                // The work lane's share of the protocol fee (U-09) goes to the
+                // Carriage without relayers: a transaction that
+                // carried a commitment advancing its domain, or delivered a
+                // message, earns its carrier the inclusion share, the
+                // protocol portion of its own fee. The carrier is whoever
+                // signed it: the proposer carrying what it gathered, a
+                // domain producer, or any account. A stale or duplicate
+                // carriage pays its whole fee, which is what keeps unwanted
+                // load out; the metabolic burn is paid either way.
+                if state.carriage_credits.contains(&tx.hash) {
+                    if split.protocol > 0 {
+                        state
+                            .try_add_balance(&tx.from, split.protocol)
+                            .map_err(|e| BudlumError::validation("carriage_share_overflow", &e))?;
+                    }
+                    continue;
+                }
+                // The work lane's share of the protocol fee goes to the
                 // lane B leader whose lock this block carries; one eighth of
                 // that share stays with the proposer that carried the lock.
                 // No new issuance and no new pool: it is a split of the same
@@ -5436,6 +5460,7 @@ impl Executor {
                 })?;
             state.record_destroyed(destroyed);
         }
+        state.carriage_credits.clear();
 
         // Execute passed governance proposals
         // (e.g. whitelist/dewhitelist verifiers) and apply their actions.

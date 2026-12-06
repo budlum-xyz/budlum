@@ -857,6 +857,7 @@ mod tests {
                 event_root: [0x55; 32],
                 hub_echo: None,
                 echo_header: None,
+                delivered: Vec::new(),
             }
         };
 

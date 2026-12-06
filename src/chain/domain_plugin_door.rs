@@ -114,10 +114,20 @@ pub fn validate_domain_block_with_plugin(
                 digest,
                 &chain.state,
                 chain.chain_id,
+                &[],
             )
         })
         .transpose()
         .map_err(|e| format!("domain {domain_id} block refused: {e}"))?;
+    // A block of the hub's type carries no delivery list: it takes in
+    // nothing, and is invalid once a hub message for it is due.
+    crate::settlement::delivery::check_domain_block_delivery(
+        &chain.state,
+        chain.chain_id,
+        domain_id,
+        &[],
+    )
+    .map_err(|e| format!("domain {domain_id} block refused: {e}"))?;
     let mut commitment = plugin.extract_commitment(block, ctx).map_err(|e| {
         format!("domain {domain_id} commitment refused by the registered plugin: {e}")
     })?;

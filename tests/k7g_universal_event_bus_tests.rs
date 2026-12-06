@@ -60,6 +60,7 @@ fn finalized_commitment(domain_id: u32, height: u64, event_root: [u8; 32]) -> Do
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     }
 }
 

@@ -148,6 +148,9 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
     id & GARDEN_DOMAIN_PREFIX == GARDEN_DOMAIN_PREFIX
 }
 
+/// Gathered domain commitments a node holds for its next block at most.
+pub const MAX_PENDING_CARRIAGE: usize = 64;
+
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub consensus: Arc<dyn ConsensusEngine>,
@@ -193,6 +196,10 @@ pub struct Blockchain {
     /// subjects, trimmed to the members who signed both, waiting to go on
     /// chain as evidence against both lanes.
     pub pending_certificate_conflicts: Vec<crate::consensus::ldf::lane_tx::ConflictingCertificates>,
+    /// Domain commitments with their finality proofs this node gathered
+    /// (from gossip) for its next block: the proposer carries them itself,
+    /// as signed settlement transactions, with no relayer in between.
+    pub pending_carriage: Vec<crate::domain::VerifiedDomainCommitment>,
     /// Bridge signatures gathered for the pending deep lock, by height and
     /// member: the previous deep lock's committee signing the hand-over.
     pub deep_lock_bridges: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
@@ -1372,6 +1379,7 @@ impl Blockchain {
             lock_wait_started: BTreeMap::new(),
             pending_lock_equivocations: Vec::new(),
             pending_certificate_conflicts: Vec::new(),
+            pending_carriage: Vec::new(),
             deep_lock_bridges: BTreeMap::new(),
             deep_locks_submitted: BTreeSet::new(),
             validator_snapshots,
@@ -1691,9 +1699,19 @@ impl Blockchain {
                     digest,
                     &self.state,
                     self.chain_id,
+                    &[],
                 )
             })
             .transpose()?;
+        // A block of the hub's type carries no delivery list: it takes in
+        // nothing, and is invalid once a hub message for it is due.
+        crate::settlement::delivery::check_domain_block_delivery(
+            &self.state,
+            self.chain_id,
+            domain_id,
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let mut commitment = plugin
             .extract_commitment(block, ctx)
             .map_err(|e| e.to_string())?;
@@ -4633,6 +4651,100 @@ impl Blockchain {
         submitted
     }
 
+    /// Gather a domain commitment and its finality proof for built-in
+    /// carriage. The proof is checked against this node's state first; a
+    /// commitment the domain already holds, or one already gathered, is
+    /// dropped. `Ok(true)` when it was gathered.
+    ///
+    /// # Errors
+    ///
+    /// The finality proof does not verify against the domain.
+    pub fn gather_carriage(
+        &mut self,
+        payload: crate::domain::VerifiedDomainCommitment,
+    ) -> Result<bool, String> {
+        let commitment = &payload.commitment;
+        let held = self
+            .state
+            .settlement
+            .domains
+            .get(commitment.domain_id)
+            .is_some_and(|d| d.last_committed_height >= commitment.domain_height);
+        if held
+            || self.pending_carriage.iter().any(|p| {
+                p.commitment.domain_id == commitment.domain_id
+                    && p.commitment.domain_height == commitment.domain_height
+                    && p.commitment.domain_block_hash == commitment.domain_block_hash
+            })
+        {
+            return Ok(false);
+        }
+        crate::settlement::domains::verify_commitment_finality(
+            &self.state,
+            commitment,
+            &payload.proof,
+            crate::cross_domain::external::IntakeState::production_bls,
+        )?;
+        if self.pending_carriage.len() >= MAX_PENDING_CARRIAGE {
+            self.pending_carriage.remove(0);
+        }
+        self.pending_carriage.push(payload);
+        Ok(true)
+    }
+
+    /// Carry the gathered commitments: one signed `SubmitCommitment` each
+    /// from this validator, into the pool its next block draws from. The
+    /// carrier pays the fee and, when the commitment advances its domain,
+    /// earns the inclusion share back. Returns how many were admitted.
+    pub fn submit_carriage(&mut self) -> usize {
+        let Some(sender) = self.consensus.validator_address() else {
+            return 0;
+        };
+        let mut nonce = self.state.get_nonce(&sender);
+        nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
+        let mut submitted = 0;
+        let mut payloads: Vec<_> = self.pending_carriage.drain(..).collect();
+        // Lower heights first: a domain advances one commitment at a time.
+        payloads.sort_by_key(|p| (p.commitment.domain_id, p.commitment.domain_height));
+        for payload in payloads {
+            let held = self
+                .state
+                .settlement
+                .domains
+                .get(payload.commitment.domain_id)
+                .is_some_and(|d| d.last_committed_height >= payload.commitment.domain_height);
+            if held {
+                continue;
+            }
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                0,
+                nonce,
+                Vec::new(),
+                self.chain_id,
+                crate::core::transaction::TransactionType::Settlement(
+                    crate::settlement::domains::SettlementTx::SubmitCommitment(Box::new(payload)),
+                ),
+            );
+            tx.fee = self.state.required_fee(&tx);
+            tx.max_fee = tx.fee;
+            let admitted = self
+                .consensus
+                .sign_transaction(&mut tx)
+                .and_then(|()| self.add_transaction(tx));
+            match admitted {
+                Ok(()) => {
+                    submitted += 1;
+                    nonce = nonce.saturating_add(1);
+                }
+                Err(e) => warn!("gathered commitment not carried: {e}"),
+            }
+        }
+        submitted
+    }
+
     /// A stored LDF certificate must name the same checkpoint block as the
     /// BLS certificate. After a reorg `get_ldf_certificate` can still return
     /// the certificate of the old fork from disk.
@@ -6396,6 +6508,11 @@ impl Blockchain {
         if self.state.settlement.ldf.pending_deep_lock.is_some() {
             self.produce_deep_lock_bridge();
             self.submit_deep_lock();
+        }
+        // Built-in carriage: the domain commitments this node gathered go
+        // into its own block.
+        if !self.pending_carriage.is_empty() {
+            self.submit_carriage();
         }
         let index = self.chain.len() as u64;
         let previous_hash = self
@@ -10747,6 +10864,7 @@ impl Clone for Blockchain {
             lock_wait_started: self.lock_wait_started.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             pending_certificate_conflicts: self.pending_certificate_conflicts.clone(),
+            pending_carriage: self.pending_carriage.clone(),
             deep_lock_bridges: self.deep_lock_bridges.clone(),
             deep_locks_submitted: self.deep_locks_submitted.clone(),
             validator_snapshots: self.validator_snapshots.clone(),

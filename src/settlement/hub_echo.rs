@@ -190,17 +190,20 @@ fn chain_id_requires_pq(chain_id: u64) -> bool {
 /// checkpoint the hub has no certificate for, or names it with another
 /// block or certificate, is invalid under the domain's own rules. The domain
 /// node runs the hub's light client, here the hub state it validates
-/// against. Returns the echo the block's digest opens to.
+/// against. `delivered` is the list of hub messages the block takes in: the
+/// echo commits its root. Returns the echo the block's digest opens to.
 ///
 /// # Errors
 ///
 /// The block's echo digest matches no recorded checkpoint of the hub's
-/// window.
+/// window with that delivery list.
 pub fn check_domain_block_echo(
     digest: &[u8; 32],
     hub: &AccountState,
     hub_chain_id: u64,
+    delivered: &[crate::cross_domain::message::MessageId],
 ) -> Result<crate::domain::types::HubEcho, String> {
+    let delivered_root = crate::settlement::delivery::delivered_root(delivered);
     let ldf = &hub.settlement.ldf;
     ldf.certificates
         .iter()
@@ -212,6 +215,7 @@ pub fn check_domain_block_echo(
                 checkpoint_height: *height,
                 checkpoint_hash: *hash,
                 certificate_digest: *certificate,
+                delivered_root,
             };
             (echo.digest() == *digest).then_some(echo)
         })
@@ -238,6 +242,7 @@ mod tests {
             checkpoint_height: 10,
             checkpoint_hash: [6; 32],
             certificate_digest: [7; 32],
+            delivered_root: [0; 32],
         }
     }
 
@@ -289,10 +294,87 @@ mod tests {
                     event_root: [i + 2; 32],
                     timestamp_ms: 1_000 + u128::from(i),
                     hub_echo: if i == 0 { echo } else { None },
+                    delivered: Vec::new(),
                 })
                 .collect(),
         })
         .unwrap()
+    }
+
+    /// A work commitment whose target block echoes `echo` and takes in
+    /// `delivered`.
+    fn mined_delivering(
+        domain: &crate::domain::types::ConsensusDomain,
+        echo: HubEcho,
+        delivered: Vec<[u8; 32]>,
+    ) -> Result<VerifiedDomainCommitment, String> {
+        build_pow_commitment(&PowChainSpec {
+            domain: domain.clone(),
+            parent_hash: [1; 32],
+            height: 1,
+            difficulty_bits: 4,
+            sequence: 1,
+            producer: None,
+            blocks: (0..7u8)
+                .map(|i| PowBlockContent {
+                    state_root: [i + 2; 32],
+                    tx_root: [i + 2; 32],
+                    event_root: [i + 2; 32],
+                    timestamp_ms: 1_000 + u128::from(i),
+                    hub_echo: (i == 0).then_some(echo),
+                    delivered: if i == 0 {
+                        delivered.clone()
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn the_delivery_list_is_bound_by_the_echo_the_header_commits() {
+        use crate::settlement::delivery::{check_delivery_binding, delivered_root, DeliveryError};
+        let (mut state, domain) = hub();
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1);
+        let list = vec![[5u8; 32]];
+        let mut bound = echo();
+        bound.delivered_root = delivered_root(&list);
+        let built = mined_delivering(&domain, bound, list.clone()).unwrap();
+        assert_eq!(built.commitment.delivered, list);
+        assert_eq!(
+            check_delivery_binding(&state, &built.commitment, &built.proof),
+            Ok(())
+        );
+        // The domain-side rule reconstructs the same echo from the list.
+        assert_eq!(
+            check_domain_block_echo(&bound.digest(), &state, DEV, &list),
+            Ok(bound)
+        );
+        assert!(check_domain_block_echo(&bound.digest(), &state, DEV, &[]).is_err());
+        // A carrier that swaps the list is refused.
+        let mut swapped = built.clone();
+        swapped.commitment.delivered = vec![[6; 32]];
+        assert_eq!(
+            check_delivery_binding(&state, &swapped.commitment, &swapped.proof),
+            Err(DeliveryError::Unbound(DOMAIN))
+        );
+        // A carrier that keeps the echo but drops the list is refused too.
+        let mut stripped = built.clone();
+        stripped.commitment.delivered.clear();
+        assert_eq!(
+            check_delivery_binding(&state, &stripped.commitment, &stripped.proof),
+            Err(DeliveryError::Unbound(DOMAIN))
+        );
+        // A list without the opening that proves the header is refused.
+        let mut unopened = built;
+        unopened.commitment.echo_opening = None;
+        assert_eq!(
+            check_delivery_binding(&state, &unopened.commitment, &unopened.proof),
+            Err(DeliveryError::Unbound(DOMAIN))
+        );
+        // The producer refuses a list its echo does not commit.
+        assert!(mined_delivering(&domain, echo(), list).is_err());
     }
 
     #[test]
@@ -374,12 +456,12 @@ mod tests {
     fn a_domain_block_may_echo_only_a_recorded_checkpoint() {
         let (state, _) = hub();
         assert_eq!(
-            check_domain_block_echo(&echo().digest(), &state, DEV),
+            check_domain_block_echo(&echo().digest(), &state, DEV, &[]),
             Ok(echo())
         );
         let mut unknown = echo();
         unknown.checkpoint_height = 15;
-        assert!(check_domain_block_echo(&unknown.digest(), &state, DEV).is_err());
-        assert!(check_domain_block_echo(&echo().digest(), &state, 1).is_err());
+        assert!(check_domain_block_echo(&unknown.digest(), &state, DEV, &[]).is_err());
+        assert!(check_domain_block_echo(&echo().digest(), &state, 1, &[]).is_err());
     }
 }

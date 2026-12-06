@@ -25,6 +25,7 @@
 //! | `[u8; 32]` (`Hash32`, `MessageId`) | 64 lowercase hex characters |
 //! | `AiModelId`, `AiRequestId`, `ContentId` | the inner 32 bytes as hex |
 //! | `(DomainId, Address)` | `"<domain>:<address hex>"` |
+//! | `(DomainId, [u8; 32])` (domain, message) | `"<domain>:<id hex>"` |
 //! | `(DomainId, DomainId, Address)` | `"<src>:<dst>:<address hex>"` |
 //! | `(DomainId, u64, u64)` | `"<domain>:<height>:<index>"` |
 //! | `(u64, u32)` (height, evidence version) | `"<height>:<version>"` |
@@ -160,6 +161,16 @@ impl MapKey for ([u8; 32], u64) {
     fn from_key_string(s: &str) -> Result<Self, String> {
         let [hash, idx] = parts::<2>(s)?;
         Ok((parse_hex32(hash)?, parse_uint(idx, "index")?))
+    }
+}
+
+impl MapKey for (DomainId, [u8; 32]) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{}", self.0, hex::encode(self.1))
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [domain, id] = parts::<2>(s)?;
+        Ok((parse_uint(domain, "domain")?, parse_hex32(id)?))
     }
 }
 

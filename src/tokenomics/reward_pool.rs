@@ -339,7 +339,7 @@ pub fn pay_epoch(
         .collect();
     let pool_balance = state.get_balance(&pool);
     let mut payouts = reward_for_epoch(*schedule, closed_epoch, pool_balance, &eligible);
-    // The work lane's share of the consensus payout (U-09), by the work
+    // The work lane's share of the consensus payout, by the work
     // credit its members earned with locks this epoch.
     let mut paid = pay_work_lane_share(state, &mut payouts);
     for (address, raw_amount) in payouts {

@@ -151,6 +151,7 @@ fn domain_and_commitment(
         state_updates: std::collections::BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
     (domain, commitment)
 }

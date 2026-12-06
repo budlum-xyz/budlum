@@ -97,6 +97,7 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
 
     let (first, first_hash) = mine_header(
@@ -293,6 +294,7 @@ fn commitment_for_window(
         state_updates: BTreeMap::new(),
         hub_echo: None,
         echo_opening: None,
+        delivered: Vec::new(),
     };
     (commitment, proof)
 }
