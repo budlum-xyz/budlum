@@ -90,6 +90,7 @@ fn register_bind_and_view_through_the_executor() {
             record: up.record.clone(),
             shares,
             lifetime_epochs: 100,
+            gateway: None,
         },
     );
 
@@ -112,13 +113,15 @@ fn register_bind_and_view_through_the_executor() {
         8_999,
         "tx fee (1) + min storage fee (1_000) are charged"
     );
+    // No gateway is named, so its share stays in the endowment; nothing
+    // goes to a general reward pool.
     assert_eq!(
         state.get_balance(&crate::bud::fees::custody_endowment_account()),
-        950
+        1_000
     );
     assert_eq!(
         state.get_balance(&crate::tokenomics::reward_pool::reward_pool_account()),
-        50
+        0
     );
 
     apply(
@@ -214,6 +217,7 @@ fn the_epoch_boundary_expires_and_audits() {
             record: up.record,
             shares,
             lifetime_epochs: 2,
+            gateway: None,
         },
     );
     apply(&mut state, &t).unwrap();
@@ -283,6 +287,7 @@ fn closed_codecs_refuse_on_testnet() {
                 record,
                 shares: shares.clone(),
                 lifetime_epochs: 100,
+                gateway: None,
             })),
         );
         let err = Executor::apply_transaction(&mut state, &tx)
@@ -350,6 +355,7 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
                 record: up.record,
                 shares,
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -460,6 +466,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
                 record: up.record.clone(),
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -647,6 +654,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
                 record: up.record,
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -797,6 +805,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: pub_up.record.clone(),
                 shares: shares.clone(),
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -826,6 +835,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: pub_up.record,
                 shares: shares.clone(),
                 lifetime_epochs: 15,
+                gateway: None,
             },
         ),
     )
@@ -925,6 +935,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: alice_sealed.record,
                 shares: shares.clone(),
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -953,6 +964,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: bob_sealed.record,
                 shares: shares.clone(),
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -986,6 +998,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: alice_delta.record,
                 shares,
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -1083,6 +1096,7 @@ fn bud_decline_content_reassigns_and_release_shares_lowers_quota_without_penalty
                 record: up.record.clone(),
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -1263,6 +1277,7 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
                 record: up.record,
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -1568,6 +1583,7 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
                 record: old_up.record.clone(),
                 shares: old_shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -2022,6 +2038,7 @@ fn non_validator_share_holder_and_custody_ack_are_refused() {
                     record: up.record.clone(),
                     shares: fake_shares,
                     lifetime_epochs: 10,
+                    gateway: None,
                 },
             ),
         )
@@ -2052,6 +2069,7 @@ fn non_validator_share_holder_and_custody_ack_are_refused() {
                     record: up.record.clone(),
                     shares: solo_shares,
                     lifetime_epochs: 10,
+                    gateway: None,
                 },
             ),
         )
@@ -2092,6 +2110,7 @@ fn non_validator_share_holder_and_custody_ack_are_refused() {
                 record: up.record,
                 shares: valid_shares,
                 lifetime_epochs: 10,
+                gateway: None,
             },
         ),
     )
@@ -2157,6 +2176,7 @@ fn bind_nft_through_executor_requires_minted_nft_ownership() {
                 record: up.record,
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -2276,6 +2296,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record.clone(),
                 shares: shares.clone(),
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -2293,6 +2314,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record.clone(),
                 shares: shares.clone(),
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -2314,6 +2336,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record,
                 shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )
@@ -2397,6 +2420,7 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
                 record: old_up.record.clone(),
                 shares: old_shares,
                 lifetime_epochs: 20,
+                gateway: None,
             },
         ),
     )

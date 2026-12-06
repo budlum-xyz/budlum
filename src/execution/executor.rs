@@ -4319,13 +4319,13 @@ impl Executor {
                 };
                 use crate::bud::registry::{Registered, ShareStatus};
                 use crate::bud::tx::{Applied, BudTx};
-                use crate::tokenomics::reward_pool::reward_pool_account;
 
                 let pre_storage_fee = match storage_tx.as_ref() {
                     BudTx::RegisterObject {
                         record,
                         shares,
                         lifetime_epochs,
+                        ..
                     } => {
                         let codec_ok = crate::bud::bof1::codec_is_registered(record.codec)
                             && bud_codec::is_open(record.codec)
@@ -4464,7 +4464,18 @@ impl Executor {
                     ));
                 }
                 let endowment_acct = custody_endowment_account();
-                let gateway_acct = reward_pool_account();
+                // The gateway share is paid to the gateway the upload's
+                // receipt names; without one it stays in the endowment. It
+                // never goes to a general reward pool.
+                let gateway_acct = match storage_tx.as_ref() {
+                    BudTx::RegisterObject {
+                        gateway: Some(gateway),
+                        ..
+                    } if *gateway != [0u8; 32] && gateway != tx.from.as_bytes() => {
+                        Address::from(*gateway)
+                    }
+                    _ => endowment_acct,
+                };
                 if pre_storage_fee > 0 {
                     let split = split_storage_fee(pre_storage_fee);
                     state
@@ -4482,7 +4493,7 @@ impl Executor {
                         .ok_or_else(|| {
                             BudlumError::validation(
                                 "balance_overflow",
-                                "gateway reward pool balance overflow",
+                                "gateway balance overflow",
                             )
                         })?;
                 }
@@ -4719,7 +4730,7 @@ impl Executor {
                             .ok_or_else(|| {
                                 BudlumError::validation(
                                     "balance_overflow",
-                                    "gateway reward pool balance overflow",
+                                    "gateway balance overflow",
                                 )
                             })?;
                     }
@@ -7343,6 +7354,7 @@ mod tests {
                 record: up.record,
                 shares,
                 lifetime_epochs: 10,
+                gateway: None,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();

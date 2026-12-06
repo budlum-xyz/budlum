@@ -4767,6 +4767,7 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             record,
             shares,
             lifetime_epochs,
+            gateway,
         } => {
             put_u8(out, 0);
             encode_bud_record(record, out);
@@ -4776,6 +4777,8 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
                 encode_bud_share(share, out);
             }
             put_u64(out, *lifetime_epochs);
+            // The gateway is signed: a relay cannot redirect its share.
+            put_option_fixed32(out, *gateway);
         }
         BudTx::CustodyAck { object } => {
             put_u8(out, 1);

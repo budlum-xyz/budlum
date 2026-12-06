@@ -141,6 +141,7 @@ fn registered(content: &[u8]) -> (BudRegistry, ObjectKey, ObjectRecord, Vec<(u64
                 record: record.clone(),
                 shares: shares.clone(),
                 lifetime_epochs: 100,
+                gateway: None,
             },
             0,
         ),
@@ -400,6 +401,7 @@ fn bud_object_replacement_needs_a_full_validator_of_the_group() {
             record: record.clone(),
             shares: mobile_shares,
             lifetime_epochs: 100,
+            gateway: None,
         },
         0,
     )
@@ -446,6 +448,7 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
             record: record.clone(),
             shares: placement(1),
             lifetime_epochs: 100,
+            gateway: None,
         },
         0,
     )
@@ -545,6 +548,7 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
                 record: record.clone(),
                 shares: placement(1),
                 lifetime_epochs: 100,
+                gateway: None,
             },
             0,
         )
@@ -560,6 +564,7 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
             record: live.clone(),
             shares: shares.clone(),
             lifetime_epochs: 100,
+            gateway: None,
         },
         0,
     )
@@ -666,6 +671,7 @@ fn bud_object_replacement_is_the_signed_door_path() {
                 record: record.clone(),
                 shares,
                 lifetime_epochs: 100,
+                gateway: None,
             },
         ),
     )
@@ -774,6 +780,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
                 record: record.clone(),
                 shares,
                 lifetime_epochs: 100,
+                gateway: None,
             },
         ),
     )

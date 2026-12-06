@@ -4433,6 +4433,7 @@ fn prepare_publish_site_payloads(
         record: prepared.record,
         shares,
         lifetime_epochs,
+        gateway: None,
     };
     let set_content_data =
         bincode::serialize(&(name.to_string(), Some(cref))).map_err(|e| e.to_string())?;

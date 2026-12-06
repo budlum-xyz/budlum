@@ -167,6 +167,7 @@ impl EducationDomainRegistry {
             record,
             shares,
             lifetime_epochs,
+            gateway: None,
         }
     }
 

@@ -11,7 +11,7 @@ use super::frame::BudFrame;
 use super::limits::{BudLimits, LimitError, Profile};
 use super::pipeline::ObjectRecord;
 use super::placement::{place, segment_key, Candidate, PlacementError, PlacementRow, Share};
-use super::qr::{frame_to_png, png_to_frame, BudQrError};
+use super::qr::BudQrError;
 use super::registry::{Address, BudRegistry, ObjectKey, ShareStatus};
 use super::seal::{MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN};
 use super::segment::{commit_object, Segmentation};
@@ -562,6 +562,7 @@ impl UploadSessionManager {
                             record: record.clone(),
                             shares: Vec::new(),
                             lifetime_epochs: session.lifetime_epochs,
+                            gateway: None,
                         },
                         record,
                         segments: Vec::new(),
@@ -606,8 +607,9 @@ impl UploadSessionManager {
             peak_working_bytes = peak_working_bytes.max(working);
 
             // Verify every frame of a small object, or the deterministic sample
-            // for each large-object segment. Do not materialize all frames (or
-            // silently truncate the sample) just to verify pixels.
+            // for each large-object segment, by its wire bytes: the frame
+            // decodes back to itself. Rendering pixels is a compatibility
+            // test, never work the upload path does before it is paid.
             let seg_len = u32::try_from(len).map_err(|_| UploadError::TooLarge)?;
             verify_pixel_samples(
                 payload_len,
@@ -617,11 +619,10 @@ impl UploadSessionManager {
                 k,
                 &syms,
                 |frame| {
-                    let png = frame_to_png(frame)?;
-                    let mut sample_meter = super::meter::Meter::for_object(
-                        (frame.data.len() as u64).saturating_add(128),
-                    );
-                    png_to_frame(&png, &mut sample_meter)
+                    let wire = frame.encode_wire();
+                    let mut sample_meter =
+                        super::meter::Meter::for_object((wire.len() as u64).saturating_add(128));
+                    BudFrame::decode_wire(&wire, &mut sample_meter).map_err(BudQrError::Frame)
                 },
             )?;
 
@@ -650,6 +651,7 @@ impl UploadSessionManager {
             record: record.clone(),
             shares: all_shares,
             lifetime_epochs: session.lifetime_epochs,
+            gateway: None,
         };
         Ok(FinishedUploadSession {
             deduplicated_existing,
@@ -901,6 +903,7 @@ mod tests {
             record,
             shares,
             lifetime_epochs,
+            gateway: None,
         } = finished.unsigned_tx
         else {
             panic!("deduplicated uploads must produce a registration transaction");

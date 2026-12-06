@@ -28,6 +28,11 @@ pub enum BudTx {
         shares: Vec<(u64, Share)>,
         /// Paid lifetime in epochs.
         lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it: the
+        /// fee's gateway share is paid to it. None: the share stays in the
+        /// Custody Endowment.
+        #[serde(default)]
+        gateway: Option<Address>,
     },
     /// Confirm the signer's shares of an object. Signed by the holder.
     CustodyAck {
@@ -223,6 +228,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             record,
             shares,
             lifetime_epochs,
+            ..
         } => registry
             .register_object(signer, record, shares, epoch, lifetime_epochs)
             .map(Applied::Registered),
@@ -363,6 +369,7 @@ mod tests {
                 record: up.record,
                 shares,
                 lifetime_epochs: 50,
+                gateway: None,
             },
             key,
         )

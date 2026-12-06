@@ -266,6 +266,7 @@ pub fn cli_storage_upload_optical(
         record: prepared.record.clone(),
         shares,
         lifetime_epochs: params.lifetime_epochs,
+        gateway: None,
     };
     Ok((prepared, video_commitment, tx))
 }
