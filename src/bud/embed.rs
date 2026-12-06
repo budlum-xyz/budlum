@@ -25,6 +25,14 @@
 //! the same way and correlates; the link's check refuses a picture that
 //! carries none. No learned model is involved.
 //!
+//! The marker is informed: a picture's own content pulls on every bit's
+//! correlation, and in a busy photograph that pull can outweigh a fixed
+//! mark. The marker measures the pull, gives each bit the amplitude that
+//! brings it to one margin, reads its mark back from the rounded pixels
+//! and strengthens every bit still short. The reader, when the picture is
+//! not its own frame (a screenshot cut by hand, a little inside or outside
+//! the edges), looks for the frame around the edges before it gives up.
+//!
 //! WIRING: the preview renderer calls `embed_mark`, and a scanner `read_mark`,
 //! once [`MARK_OPEN`] is set. It stays unset until the read rate under
 //! re-encoding, half-size downscaling and screenshots is measured at 99 % or
@@ -86,8 +94,24 @@ const DCT_Q14: [[i64; 8]; 8] = [
     [3135, -7568, 7568, -3135, -3135, 7568, -7568, 3135],
     [1598, -4551, 6811, -8035, 8035, -6811, 4551, -1598],
 ];
-/// How far each bit moves a coefficient, in 1/256 of a grey level.
+/// The amplitude a bit starts at, in 1/256 of a grey level per chip.
 const STRENGTH_Q8: i64 = 256;
+/// The least amplitude a bit keeps where the picture already works for it.
+const MIN_AMPLITUDE_Q8: i64 = STRENGTH_Q8 / 2;
+/// The most amplitude a bit takes where the picture works against it.
+const MAX_AMPLITUDE_Q8: i64 = STRENGTH_Q8 * 6;
+/// How many times the marker reads its own mark back and strengthens the
+/// bits that fall short.
+const ROUNDS: usize = 6;
+/// The side of the fine square a reader looks for a picture's frame on.
+pub const FINE_SIDE: usize = CANON_SIDE * 4;
+/// How far past each edge a reader looks for the frame, either way, in
+/// samples of the fine square: about 2.9 % of a side.
+pub const FRAME_REACH: i64 = 30;
+/// The grid step of the even search, in fine samples.
+const EVEN_STEP: i64 = 5;
+/// The steps each pair of edges then takes, coarse to fine.
+const FRAME_STEPS: [i64; 3] = [3, 2, 1];
 
 /// Why a link or a mark does not hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -315,7 +339,136 @@ fn check_picture(luma: &[u8], width: usize, height: usize, min: usize) -> Result
     Ok(())
 }
 
+/// The coefficients one bit spreads over: every block, twelve each.
+fn spread() -> i64 {
+    i64::try_from(BLOCKS * COEFFS.len()).unwrap_or(i64::MAX)
+}
+
+/// The margin every bit must clear when its mark is read back: what the
+/// starting amplitude gives on a picture that neither helps nor hinders.
+fn margin() -> i64 {
+    spread().saturating_mul(STRENGTH_Q8)
+}
+
+/// `a / b` rounded up, for `b > 0`.
+const fn div_up(a: i64, b: i64) -> i64 {
+    (a + b - 1).div_euclid(b)
+}
+
+/// The chip words of every bit over every block, block after block: the
+/// words of block `b` are `table[b * LINK_BITS..(b + 1) * LINK_BITS]`.
+fn chip_table() -> Vec<u64> {
+    let seed = mark_seed();
+    (0..BLOCKS)
+        .flat_map(|block| (0..LINK_BITS).map(move |bit| chips(seed, bit, block)))
+        .collect()
+}
+
+/// The luminance resampled by area onto the canonical square, in 1/256 of
+/// a grey level.
+fn canonical(luma: &[u8], width: usize, height: usize) -> Vec<i64> {
+    let src: Vec<i64> = luma.iter().map(|v| i64::from(*v) * 256).collect();
+    resample(&src, (width, height), (CANON_SIDE, CANON_SIDE))
+}
+
+/// The twelve coefficients of every block of the canonical square.
+fn coefficients(canon: &[i64], patterns: &[[i64; BLOCK * BLOCK]]) -> Vec<[i64; COEFFS.len()]> {
+    (0..BLOCKS)
+        .map(|block| {
+            let (bx, by) = (block % BLOCKS_PER_SIDE, block / BLOCKS_PER_SIDE);
+            let mut coeffs = [0i64; COEFFS.len()];
+            for (f, p) in coeffs.iter_mut().zip(patterns) {
+                let mut acc = 0i64;
+                for (i, weight) in p.iter().enumerate() {
+                    let (y, x) = (by * BLOCK + i / BLOCK, bx * BLOCK + i % BLOCK);
+                    acc += canon.get(y * CANON_SIDE + x).copied().unwrap_or(0) * weight;
+                }
+                *f = div_round(acc, 1 << 14);
+            }
+            coeffs
+        })
+        .collect()
+}
+
+/// Each bit's correlation with its chips over every block.
+///
+/// A bit's chips over a block are twelve signs, so the twelve coefficients
+/// split into three runs of four, each with a table of its sixteen signed
+/// sums; a bit then costs three lookups a block.
+fn correlations(coeffs: &[[i64; COEFFS.len()]], table: &[u64]) -> Vec<i64> {
+    let mut corr = vec![0i64; LINK_BITS];
+    for (f, words) in coeffs.iter().zip(table.chunks_exact(LINK_BITS)) {
+        let mut sums = [[0i64; 16]; COEFFS.len() / 4];
+        for (run, sum) in sums.iter_mut().enumerate() {
+            let quad = f.get(run * 4..run * 4 + 4).unwrap_or(&[]);
+            for (m, slot) in sum.iter_mut().enumerate() {
+                *slot = quad
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| if (m >> i) & 1 == 1 { *v } else { -*v })
+                    .sum();
+            }
+        }
+        for (total, word) in corr.iter_mut().zip(words) {
+            for (run, sum) in sums.iter().enumerate() {
+                let nibble = usize::try_from((word >> (run * 4)) & 0xF).unwrap_or(0);
+                *total += sum.get(nibble).copied().unwrap_or(0);
+            }
+        }
+    }
+    corr
+}
+
+/// The mark on the canonical square: each bit's amplitude spread by its
+/// chips over the twelve coefficients of every block.
+fn mark_delta(amplitudes: &[i64], table: &[u64], patterns: &[[i64; BLOCK * BLOCK]]) -> Vec<i64> {
+    let mut delta = vec![0i64; CANON_SIDE * CANON_SIDE];
+    for block in 0..BLOCKS {
+        let mut weights = [0i64; COEFFS.len()];
+        let words = table
+            .get(block * LINK_BITS..(block + 1) * LINK_BITS)
+            .unwrap_or(&[]);
+        for (amplitude, word) in amplitudes.iter().zip(words) {
+            for (c, w) in weights.iter_mut().enumerate() {
+                *w += amplitude * chip(*word, c);
+            }
+        }
+        let (bx, by) = (block % BLOCKS_PER_SIDE, block / BLOCKS_PER_SIDE);
+        for i in 0..BLOCK * BLOCK {
+            let value: i64 = weights
+                .iter()
+                .zip(patterns)
+                .map(|(w, p)| w * p.get(i).copied().unwrap_or(0))
+                .sum();
+            let (y, x) = (by * BLOCK + i / BLOCK, bx * BLOCK + i % BLOCK);
+            if let Some(slot) = delta.get_mut(y * CANON_SIDE + x) {
+                *slot = div_round(value, 1 << 14);
+            }
+        }
+    }
+    delta
+}
+
+/// The picture with the canonical mark spread over it, rounded to whole
+/// grey levels.
+fn apply(luma: &[u8], width: usize, height: usize, delta: &[i64]) -> Vec<u8> {
+    let spread = resample(delta, (CANON_SIDE, CANON_SIDE), (width, height));
+    luma.iter()
+        .zip(spread)
+        .map(|(px, d)| {
+            let v = (i64::from(*px) + div_round(d, 256)).clamp(0, 255);
+            u8::try_from(v).unwrap_or(*px)
+        })
+        .collect()
+}
+
 /// Mark `link` into a picture's luminance (row-major, `width` by `height`).
+///
+/// The marker is informed: it knows the picture, so it measures how the
+/// picture itself correlates with each bit's chips, gives each bit the
+/// amplitude that brings it to the same margin, then reads its own mark
+/// back from the rounded pixels and strengthens every bit still short.
+/// A busy picture therefore carries its link as well as a plain one.
 ///
 /// # Errors
 ///
@@ -338,71 +491,57 @@ pub fn embed_mark(
             }
         })
         .collect();
-    let seed = mark_seed();
+    let table = chip_table();
     let patterns = basis();
-    let mut delta = vec![0i64; CANON_SIDE * CANON_SIDE];
-    for block in 0..BLOCKS {
-        let mut weights = [0i64; COEFFS.len()];
-        for (j, sign) in signs.iter().enumerate() {
-            let word = chips(seed, j, block);
-            for (c, w) in weights.iter_mut().enumerate() {
-                *w += sign * chip(word, c);
+    let (n, target) = (spread(), margin());
+    let host = correlations(
+        &coefficients(&canonical(luma, width, height), &patterns),
+        &table,
+    );
+    let mut amplitudes: Vec<i64> = signs
+        .iter()
+        .zip(&host)
+        .map(|(s, h)| s * div_up(target - s * h, n).clamp(MIN_AMPLITUDE_Q8, MAX_AMPLITUDE_Q8))
+        .collect();
+    let mut marked = apply(
+        luma,
+        width,
+        height,
+        &mark_delta(&amplitudes, &table, &patterns),
+    );
+    for _ in 0..ROUNDS {
+        let read = correlations(
+            &coefficients(&canonical(&marked, width, height), &patterns),
+            &table,
+        );
+        let mut raised = false;
+        for ((amplitude, s), c) in amplitudes.iter_mut().zip(&signs).zip(&read) {
+            let short = target - s * c;
+            let held = s * *amplitude;
+            if short > 0 && held < MAX_AMPLITUDE_Q8 {
+                let more = div_up(short.saturating_mul(5) / 4, n).max(1);
+                *amplitude = s * held.saturating_add(more).min(MAX_AMPLITUDE_Q8);
+                raised = true;
             }
         }
-        let (bx, by) = (block % BLOCKS_PER_SIDE, block / BLOCKS_PER_SIDE);
-        for i in 0..BLOCK * BLOCK {
-            let value: i64 = weights
-                .iter()
-                .zip(&patterns)
-                .map(|(w, p)| w * STRENGTH_Q8 * p.get(i).copied().unwrap_or(0))
-                .sum();
-            let (y, x) = (by * BLOCK + i / BLOCK, bx * BLOCK + i % BLOCK);
-            if let Some(slot) = delta.get_mut(y * CANON_SIDE + x) {
-                *slot = div_round(value, 1 << 14);
-            }
+        if !raised {
+            break;
         }
+        marked = apply(
+            luma,
+            width,
+            height,
+            &mark_delta(&amplitudes, &table, &patterns),
+        );
     }
-    let spread = resample(&delta, (CANON_SIDE, CANON_SIDE), (width, height));
-    for (px, d) in luma.iter_mut().zip(spread) {
-        let v = (i64::from(*px) + div_round(d, 256)).clamp(0, 255);
-        *px = u8::try_from(v).unwrap_or(*px);
+    for (dst, src) in luma.iter_mut().zip(marked) {
+        *dst = src;
     }
     Ok(())
 }
 
-/// Read the link a picture's luminance carries.
-///
-/// # Errors
-///
-/// [`LinkError::Size`], [`LinkError::Geometry`], or [`LinkError::NoMark`]
-/// when the bits read fail the link's version or check.
-pub fn read_mark(luma: &[u8], width: usize, height: usize) -> Result<EmbeddedLink, LinkError> {
-    check_picture(luma, width, height, MIN_READ_SIDE)?;
-    let src: Vec<i64> = luma.iter().map(|v| i64::from(*v) * 256).collect();
-    let canon = resample(&src, (width, height), (CANON_SIDE, CANON_SIDE));
-    let seed = mark_seed();
-    let patterns = basis();
-    let mut corr = vec![0i64; LINK_BITS];
-    for block in 0..BLOCKS {
-        let (bx, by) = (block % BLOCKS_PER_SIDE, block / BLOCKS_PER_SIDE);
-        let mut coeffs = [0i64; COEFFS.len()];
-        for (f, p) in coeffs.iter_mut().zip(&patterns) {
-            let mut acc = 0i64;
-            for (i, weight) in p.iter().enumerate() {
-                let (y, x) = (by * BLOCK + i / BLOCK, bx * BLOCK + i % BLOCK);
-                acc += canon.get(y * CANON_SIDE + x).copied().unwrap_or(0) * weight;
-            }
-            *f = div_round(acc, 1 << 14);
-        }
-        for (j, total) in corr.iter_mut().enumerate() {
-            let word = chips(seed, j, block);
-            *total += coeffs
-                .iter()
-                .enumerate()
-                .map(|(c, f)| f * chip(word, c))
-                .sum::<i64>();
-        }
-    }
+/// The link the bits of `corr` spell, if they pass its version and check.
+fn decode(corr: &[i64]) -> Option<EmbeddedLink> {
     let mut bytes = [0u8; LINK_BYTES];
     for (j, total) in corr.iter().enumerate() {
         if *total > 0 {
@@ -411,7 +550,201 @@ pub fn read_mark(luma: &[u8], width: usize, height: usize) -> Result<EmbeddedLin
             }
         }
     }
-    EmbeddedLink::from_bytes(&bytes).map_err(|_| LinkError::NoMark)
+    EmbeddedLink::from_bytes(&bytes).ok()
+}
+
+/// Resample the columns `[x0, x1)` of every row of `src` (`width` wide)
+/// onto [`CANON_SIDE`] columns by area; past an edge the edge sample stands
+/// in. The sums stay unnormalised: `x1 - x0` units to a sample.
+fn pass_x(src: &[i64], width: usize, (x0, x1): (i64, i64)) -> Vec<i64> {
+    let last = i64::try_from(width.saturating_sub(1)).unwrap_or(0);
+    let cols: Vec<usize> = (x0..x1)
+        .map(|v| usize::try_from(v.clamp(0, last)).unwrap_or(0))
+        .collect();
+    let weights = area_weights(cols.len(), CANON_SIDE);
+    let mut out = Vec::with_capacity(src.len() / width.max(1) * CANON_SIDE);
+    for row in src.chunks_exact(width.max(1)) {
+        for ws in &weights {
+            out.push(
+                ws.iter()
+                    .map(|(k, w)| {
+                        let col = cols.get(*k).copied().unwrap_or(0);
+                        row.get(col).copied().unwrap_or(0) * w
+                    })
+                    .sum(),
+            );
+        }
+    }
+    out
+}
+
+/// `src`, `width` wide and `height` tall, turned on its diagonal.
+fn transpose(src: &[i64], width: usize, height: usize) -> Vec<i64> {
+    let mut out = vec![0i64; width.saturating_mul(height)];
+    for (y, row) in src.chunks_exact(width.max(1)).enumerate() {
+        for (x, v) in row.iter().enumerate() {
+            if let Some(slot) = out.get_mut(x * height + y) {
+                *slot = *v;
+            }
+        }
+    }
+    out
+}
+
+/// One frame being tried: the fine square resampled along the axis that
+/// stays (`pre`, `CANON_SIDE` rows of `FINE_SIDE`), the range it spans,
+/// and the range of the axis that moves.
+struct Frame<'a> {
+    pre: &'a [i64],
+    fixed: (i64, i64),
+    moving: (i64, i64),
+    moving_x: bool,
+}
+
+/// Each bit's correlation in one frame.
+fn frame_correlations(
+    frame: &Frame<'_>,
+    table: &[u64],
+    patterns: &[[i64; BLOCK * BLOCK]],
+) -> Vec<i64> {
+    let out = pass_x(frame.pre, FINE_SIDE, frame.moving);
+    let out = if frame.moving_x {
+        out
+    } else {
+        transpose(&out, CANON_SIDE, CANON_SIDE)
+    };
+    let norm = (frame.fixed.1 - frame.fixed.0)
+        .saturating_mul(frame.moving.1 - frame.moving.0)
+        .max(1);
+    let canon: Vec<i64> = out.iter().map(|v| div_round(*v, norm)).collect();
+    correlations(&coefficients(&canon, patterns), table)
+}
+
+/// The fine square resampled along one axis over `fixed`, ready for the
+/// other axis to move: along y when x moves, along x when y moves.
+fn fixed_pass(fine: &[i64], fine_t: &[i64], fixed: (i64, i64), moving_x: bool) -> Vec<i64> {
+    let source = if moving_x { fine_t } else { fine };
+    transpose(&pass_x(source, FINE_SIDE, fixed), CANON_SIDE, FINE_SIDE)
+}
+
+/// Look for the picture's own frame around its edges: a screenshot cut a
+/// little inside the picture, or a little outside it. The picture is
+/// resampled once onto a fine square. The frame first grows or shrinks
+/// evenly, left with right and top with bottom, over a grid; then each
+/// pair of edges moves on its own, coarse to fine. Each step keeps the
+/// frame whose bits stand clearest, and every frame tried is read. A frame
+/// costs one pass along the axis that moves and one correlation.
+fn search_frame(luma: &[u8], width: usize, height: usize) -> Option<EmbeddedLink> {
+    let (table, patterns, cap) = (chip_table(), basis(), margin());
+    let src: Vec<i64> = luma.iter().map(|v| i64::from(*v) * 256).collect();
+    let fine = resample(&src, (width, height), (FINE_SIDE, FINE_SIDE));
+    let fine_t = transpose(&fine, FINE_SIDE, FINE_SIDE);
+    let side = i64::try_from(FINE_SIDE).unwrap_or(0);
+    // A clipped sum: a picture's own pull on a bit, which a wrong frame
+    // leaves uncancelled, counts no more than the margin a right frame
+    // gives every bit.
+    let score = |corr: &[i64]| -> i64 { corr.iter().map(|c| c.abs().min(cap)).sum() };
+    // How far the frame reaches past each edge: left, right, top, bottom.
+    let mut best = [0i64; 4];
+    let mut best_score = i64::MIN;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(best);
+    let even: Vec<i64> = (-FRAME_REACH..=FRAME_REACH)
+        .filter(|o| o % EVEN_STEP == 0)
+        .collect();
+    for ey in &even {
+        let fixed = (-ey, side + ey);
+        let pre = fixed_pass(&fine, &fine_t, fixed, true);
+        for ex in &even {
+            let edges = [*ex, *ex, *ey, *ey];
+            if !seen.insert(edges) {
+                continue;
+            }
+            let frame = Frame {
+                pre: &pre,
+                fixed,
+                moving: (-ex, side + ex),
+                moving_x: true,
+            };
+            let corr = frame_correlations(&frame, &table, &patterns);
+            if let Some(link) = decode(&corr) {
+                return Some(link);
+            }
+            let here = score(&corr);
+            if here > best_score {
+                best_score = here;
+                best = edges;
+            }
+        }
+    }
+    for step in FRAME_STEPS {
+        let offsets = [-step, 0, step];
+        for axis in [0usize, 2] {
+            let base = best;
+            let [left, right, top, bottom] = base;
+            let moving_x = axis == 0;
+            let fixed = if moving_x {
+                (-top, side + bottom)
+            } else {
+                (-left, side + right)
+            };
+            let pre = fixed_pass(&fine, &fine_t, fixed, moving_x);
+            for a in offsets {
+                for b in offsets {
+                    let mut edges = base;
+                    for (slot, by) in edges.iter_mut().skip(axis).take(2).zip([a, b]) {
+                        *slot += by;
+                    }
+                    if !seen.insert(edges) {
+                        continue;
+                    }
+                    let near = edges.get(axis).copied().unwrap_or(0);
+                    let far = edges.get(axis + 1).copied().unwrap_or(0);
+                    let frame = Frame {
+                        pre: &pre,
+                        fixed,
+                        moving: (-near, side + far),
+                        moving_x,
+                    };
+                    let corr = frame_correlations(&frame, &table, &patterns);
+                    if let Some(link) = decode(&corr) {
+                        return Some(link);
+                    }
+                    let here = score(&corr);
+                    if here > best_score {
+                        best_score = here;
+                        best = edges;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read the link a picture's luminance carries.
+///
+/// The picture is read first as its own frame. When that fails the reader
+/// looks for the frame a little inside or outside the picture's edges (up
+/// to [`FRAME_REACH`] fine samples of [`FINE_SIDE`] each way), which is how
+/// a screenshot cut by hand lands. Each frame tried is one more chance for
+/// random bits to pass the 32 bits of version and check; the search tries
+/// about two hundred and twenty, so an unmarked picture reads as marked with odds
+/// under one in ten million.
+///
+/// # Errors
+///
+/// [`LinkError::Size`], [`LinkError::Geometry`], or [`LinkError::NoMark`]
+/// when no frame's bits pass the link's version and check.
+pub fn read_mark(luma: &[u8], width: usize, height: usize) -> Result<EmbeddedLink, LinkError> {
+    check_picture(luma, width, height, MIN_READ_SIDE)?;
+    let corr = correlations(
+        &coefficients(&canonical(luma, width, height), &basis()),
+        &chip_table(),
+    );
+    decode(&corr)
+        .or_else(|| search_frame(luma, width, height))
+        .ok_or(LinkError::NoMark)
 }
 
 #[cfg(test)]
@@ -437,6 +770,113 @@ mod tests {
             .into_iter()
             .map(|v| u8::try_from(v.clamp(0, 255)).unwrap())
             .collect()
+    }
+
+    /// A busy picture: tiles of 7 pixels at random levels over a ripple,
+    /// so every block holds strong edges at low frequencies.
+    fn busy(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let tile =
+                    hash_fields_bytes(&[b"busy", &(x / 7).to_le_bytes(), &(y / 7).to_le_bytes()]);
+                let ripple = if (x / 5 + y / 3) % 2 == 0 { 12 } else { 0 };
+                u8::try_from(20 + usize::from(tile[0] % 204) + ripple).unwrap()
+            })
+            .collect()
+    }
+
+    /// Cut `m` pixels from every side.
+    fn cut(luma: &[u8], w: usize, h: usize, m: usize) -> Vec<u8> {
+        (m..h - m)
+            .flat_map(|y| luma[y * w + m..y * w + w - m].iter().copied())
+            .collect()
+    }
+
+    /// Put the picture inside a grey border `m` pixels wide.
+    fn border(luma: &[u8], w: usize, h: usize, m: usize) -> Vec<u8> {
+        let bw = w + 2 * m;
+        (0..bw * (h + 2 * m))
+            .map(|i| {
+                let (x, y) = (i % bw, i / bw);
+                if x < m || y < m || x >= w + m || y >= h + m {
+                    128
+                } else {
+                    luma[(y - m) * w + x - m]
+                }
+            })
+            .collect()
+    }
+
+    fn signs(link: &EmbeddedLink) -> Vec<i64> {
+        let bytes = link.to_bytes();
+        (0..LINK_BITS)
+            .map(|j| {
+                if (bytes[j / 8] >> (7 - j % 8)) & 1 == 1 {
+                    1
+                } else {
+                    -1
+                }
+            })
+            .collect()
+    }
+
+    fn pulls(luma: &[u8], w: usize, h: usize) -> Vec<i64> {
+        correlations(
+            &coefficients(&canonical(luma, w, h), &basis()),
+            &chip_table(),
+        )
+    }
+
+    #[test]
+    fn a_busy_picture_carries_its_link_as_well_as_a_plain_one() {
+        let (w, h) = (640, 480);
+        let cover = busy(w, h);
+        let link = EmbeddedLink::for_object(&hash_fields_bytes(&[b"busy object"]));
+        let signs = signs(&link);
+        // The picture's own pull outweighs a fixed mark on some bit, and
+        // works against it: a plain spread spectrum would lose that bit.
+        let against = signs
+            .iter()
+            .zip(pulls(&cover, w, h))
+            .map(|(s, p)| -s * p)
+            .max()
+            .unwrap();
+        assert!(against > margin(), "{against} {}", margin());
+        let mut marked = cover;
+        embed_mark(&mut marked, w, h, &link).unwrap();
+        // Read back, every bit stands clear on its own side.
+        let least = signs
+            .iter()
+            .zip(pulls(&marked, w, h))
+            .map(|(s, p)| s * p)
+            .min()
+            .unwrap();
+        assert!(least > margin() / 2, "{least} {}", margin());
+        assert_eq!(read_mark(&marked, w, h), Ok(link));
+        assert_eq!(read_mark(&halve(&marked, w, h), w / 2, h / 2), Ok(link));
+    }
+
+    #[test]
+    fn a_screenshot_cut_by_hand_still_reads_its_link() {
+        let (w, h) = (640, 480);
+        let cover = picture(w, h);
+        let link = EmbeddedLink::for_object(&hash_fields_bytes(&[b"shot object"]));
+        let mut marked = cover.clone();
+        embed_mark(&mut marked, w, h, &link).unwrap();
+        // Cut 1 % inside the edges, or taken 1 % wide with a border: the
+        // picture is not its own frame, and the reader finds the frame.
+        let m = h / 100;
+        assert_eq!(
+            read_mark(&cut(&marked, w, h, m), w - 2 * m, h - 2 * m),
+            Ok(link)
+        );
+        assert_eq!(
+            read_mark(&border(&marked, w, h, m), w + 2 * m, h + 2 * m),
+            Ok(link)
+        );
+        // The cover itself, searched the same way, carries none.
+        assert_eq!(read_mark(&cover, w, h), Err(LinkError::NoMark));
     }
 
     #[test]

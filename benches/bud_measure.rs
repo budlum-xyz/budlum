@@ -305,6 +305,55 @@ fn halve(luma: &[u8], w: usize, h: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Scale by bilinear interpolation, a filter other than the reader's.
+fn scale(luma: &[u8], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<u8> {
+    let at = |x: usize, y: usize| {
+        u64::from(
+            luma.get(y.min(h - 1) * w + x.min(w - 1))
+                .copied()
+                .unwrap_or(0),
+        )
+    };
+    (0..nw * nh)
+        .map(|i| {
+            // Source position of the sample centre, in 1/256 of a pixel.
+            let sx = ((2 * (i % nw) + 1) * w * 256 / (2 * nw)).saturating_sub(128);
+            let sy = ((2 * (i / nw) + 1) * h * 256 / (2 * nh)).saturating_sub(128);
+            let (x, y, fx, fy) = (sx / 256, sy / 256, (sx % 256) as u64, (sy % 256) as u64);
+            let top = at(x, y) * (256 - fx) + at(x + 1, y) * fx;
+            let bottom = at(x, y + 1) * (256 - fx) + at(x + 1, y + 1) * fx;
+            u8::try_from((top * (256 - fy) + bottom * fy + 32768) >> 16).unwrap_or(255)
+        })
+        .collect()
+}
+
+/// Cut `l`, `t`, `r` and `b` pixels from the left, top, right and bottom.
+fn cut(luma: &[u8], (w, h): (usize, usize), (l, t, r, b): (usize, usize, usize, usize)) -> Vec<u8> {
+    (t..h - b)
+        .flat_map(|y| {
+            luma.get(y * w + l..y * w + w - r)
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+/// Put the picture inside a grey border `m` pixels wide.
+fn border(luma: &[u8], (w, h): (usize, usize), m: usize) -> Vec<u8> {
+    let bw = w + 2 * m;
+    (0..bw * (h + 2 * m))
+        .map(|i| {
+            let (x, y) = (i % bw, i / bw);
+            if x < m || y < m || x >= w + m || y >= h + m {
+                128
+            } else {
+                luma.get((y - m) * w + x - m).copied().unwrap_or(0)
+            }
+        })
+        .collect()
+}
+
 /// Read a binary PGM (`P5`, 8-bit) picture.
 fn read_pgm(path: &Path) -> Option<(Vec<u8>, usize, usize)> {
     let bytes = std::fs::read(path).ok()?;
@@ -378,11 +427,27 @@ fn covers(dir: Option<&Path>) -> Vec<(String, Vec<u8>, usize, usize)> {
 fn embedded_link() {
     let dir = std::env::var_os("BUD_MEASURE_MARK_DIR").map(PathBuf::from);
     let pictures = covers(dir.as_deref());
-    let mut read = [0u32; 5];
+    let mut read = [0u32; 12];
+    let mut psnr: Vec<f64> = Vec::new();
+    // Unmarked covers that read as carrying a link.
+    let mut false_reads = 0u64;
     // Reads of marked pictures an external encoder re-encoded, by quality.
     let mut reencoded: std::collections::BTreeMap<u32, (u32, u32)> =
         std::collections::BTreeMap::new();
+    // An optional slice of the pictures, `start,count`, so a long run can
+    // be split; a picture keeps its index (and so its link) in every slice.
+    let slice: Option<(usize, usize)> =
+        std::env::var("BUD_MEASURE_MARK_SLICE").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        });
+    let mut measured = 0u64;
     for (index, (_, cover, w, h)) in (0u32..).zip(&pictures) {
+        let at = usize::try_from(index).unwrap_or(usize::MAX);
+        if slice.is_some_and(|(start, count)| at < start || at >= start.saturating_add(count)) {
+            continue;
+        }
+        measured += 1;
         let (w, h) = (*w, *h);
         let link = EmbeddedLink::for_object(&hash_fields_bytes(&[
             b"bud-measure object",
@@ -392,6 +457,15 @@ fn embedded_link() {
         if embed_mark(&mut marked, w, h, &link).is_err() {
             fail("a picture of a markable size was refused");
         }
+        let squares: u64 = cover
+            .iter()
+            .zip(&marked)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2))
+            .sum();
+        let pixels = u64::try_from(cover.len()).unwrap_or(u64::MAX).max(1);
+        // Peak signal to noise of the marked picture against its cover.
+        let mse = (squares as f64 / pixels as f64).max(f64::MIN_POSITIVE);
+        psnr.push(10.0 * (255.0f64 * 255.0 / mse).log10());
         if let Some(dir) = &dir {
             write_pgm(&dir.join(format!("marked-{index}.pgm")), &marked, w, h);
             for quality in [95u32, 90, 85, 75, 60, 50] {
@@ -418,13 +492,36 @@ fn embedded_link() {
             .map(|v| u8::try_from(u16::from(*v) * 9 / 10 + 16).unwrap_or(255))
             .collect();
         let quantised: Vec<u8> = marked.iter().map(|v| (v / 8) * 8 + 4).collect();
-        let cases: [(Vec<u8>, usize, usize); 5] = [
+        let (sw, sh) = (w * 4 / 5, h * 4 / 5);
+        let small_shot: Vec<u8> = scale(&marked, (w, h), (sw, sh))
+            .iter()
+            .map(|v| u8::try_from(u16::from(*v) * 9 / 10 + 16).unwrap_or(255))
+            .collect();
+        let (lw, lh) = (w * 3 / 2, h * 3 / 2);
+        let short = w.min(h);
+        let even = |m: usize| (cut(&marked, (w, h), (m, m, m, m)), w - 2 * m, h - 2 * m);
+        let uneven = (short / 100, short / 200, short * 3 / 200, 0);
+        let (uw, uh) = (w - uneven.0 - uneven.2, h - uneven.1 - uneven.3);
+        let (vw, vh) = (uw * 4 / 5, uh * 4 / 5);
+        let uneven_shot = scale(&cut(&marked, (w, h), uneven), (uw, uh), (vw, vh));
+        let wide = short / 100;
+        let cases: [(Vec<u8>, usize, usize); 12] = [
             (marked.clone(), w, h),
             (halve(&marked, w, h), w / 2, h / 2),
             (grain, w, h),
             (screenshot, w, h),
             (quantised, w, h),
+            (small_shot, sw, sh),
+            (scale(&marked, (w, h), (lw, lh)), lw, lh),
+            even(short / 200),
+            even(short / 100),
+            even(short / 50),
+            (uneven_shot, vw, vh),
+            (border(&marked, (w, h), wide), w + 2 * wide, h + 2 * wide),
         ];
+        if read_mark(cover, w, h).is_ok() {
+            false_reads += 1;
+        }
         for (slot, (luma, cw, ch)) in read.iter_mut().zip(cases) {
             if read_mark(&luma, cw, ch) == Ok(link) {
                 *slot += 1;
@@ -437,24 +534,42 @@ fn embedded_link() {
         "grain of 7 levels",
         "screenshot (contrast 0.9, +16 levels)",
         "8-level quantisation",
+        "screenshot at 80% size (bilinear, contrast 0.9, +16 levels)",
+        "shown at 150% size (bilinear)",
+        "edges cut by 0.5% of the short side",
+        "edges cut by 1% of the short side",
+        "edges cut by 2% of the short side",
+        "cut unevenly (left 1%, top 0.5%, right 1.5%), then 80% size",
+        "inside a grey border of 1% (a screenshot cut wide)",
     ];
-    let total = u64::try_from(pictures.len()).unwrap_or(u64::MAX);
+    let total = measured;
     let kind = if pictures
         .first()
         .is_some_and(|(n, ..)| n.starts_with("cover-"))
     {
-        "photographs (grey, from the corpus)"
+        "photographs (grey)"
     } else {
         "synthetic 640x480 pictures"
     };
     println!("## Embedded Link read rate");
     println!();
-    println!("{} marked {kind}.", pictures.len());
+    println!("{measured} marked {kind}.");
     println!();
+    if !psnr.is_empty() {
+        let mean = psnr.iter().sum::<f64>() / psnr.len() as f64;
+        let low = psnr.iter().copied().fold(f64::INFINITY, f64::min);
+        println!(
+            "Marked against cover: peak signal to noise {mean:.1} dB on average, {low:.1} dB at the lowest."
+        );
+        println!();
+    }
     println!("| Transform | Read back |");
     println!("|---|---:|");
     for (name, n) in names.iter().zip(read) {
-        println!("| {name} | {} |", percent(u64::from(n), total));
+        println!(
+            "| {name} | {} ({n} of {total}) |",
+            percent(u64::from(n), total)
+        );
     }
     for (quality, (ok, seen)) in reencoded.iter().rev() {
         println!(
@@ -465,6 +580,8 @@ fn embedded_link() {
     if reencoded.is_empty() {
         println!("| JPEG re-encode | not measured: no re-encoded picture given |");
     }
+    println!();
+    println!("Unmarked covers read as carrying a link: {false_reads} of {measured}.");
     println!();
 }
 
