@@ -351,6 +351,12 @@ const BUDGETS: &[Budget] = &[
         reason: "prost-build output is machine-written; nursery lints on generated doc comments (doc_markdown) are not actionable in OUT_DIR code",
     },
     Budget {
+        file: "src/network/proto_conversions.rs",
+        lint: "deprecated",
+        count: 1,
+        reason: "the retired VRF key field stays in the wire schema so the schema stays compatible, and the decoder reads it only to refuse a registration that still fills it",
+    },
+    Budget {
         file: "src/pollen/data_rights.rs",
         lint: "clippy::too_many_arguments",
         count: 3,

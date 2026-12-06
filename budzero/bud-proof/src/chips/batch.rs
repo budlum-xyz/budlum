@@ -269,10 +269,9 @@ mod tests {
             absorb_states(&encode_batch(std::slice::from_ref(&statement))).len(),
             1
         );
-        assert_eq!(
-            prove_bound_batch(Vec::new()).err(),
-            Some(KeccakChipError::Empty)
-        );
+        let refused = prove_bound_batch(Vec::new());
+        assert!(refused.is_err(), "an empty batch must be refused");
+        assert_eq!(refused.err(), Some(KeccakChipError::Empty));
     }
 
     fn keccak256_reference(bytes: &[u8]) -> [u8; 32] {

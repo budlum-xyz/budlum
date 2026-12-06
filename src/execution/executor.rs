@@ -857,7 +857,7 @@ impl Executor {
                     ));
                 }
                 crate::consensus::registration::verify_consensus_keys(
-                    &registration,
+                    registration,
                     tx.from,
                     tx.chain_id,
                 )

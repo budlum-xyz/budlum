@@ -10932,6 +10932,35 @@ mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
 
+    /// The fee floor moves by at most an eighth of itself per block: up
+    /// under load, down when blocks are light, never below one and never
+    /// above its cap, and not at all at the target.
+    #[test]
+    fn the_fee_floor_moves_at_most_an_eighth_per_block() {
+        let mut state = AccountState::new();
+        state.base_fee = 800;
+        Blockchain::adjust_base_fee(&mut state, 50);
+        assert_eq!(
+            state.base_fee, 800,
+            "a block at the target leaves the floor"
+        );
+        Blockchain::adjust_base_fee(&mut state, 51);
+        assert_eq!(state.base_fee, 900, "a full block raises it by an eighth");
+        Blockchain::adjust_base_fee(&mut state, 0);
+        assert_eq!(state.base_fee, 788, "a light block lowers it by an eighth");
+
+        state.base_fee = 1;
+        Blockchain::adjust_base_fee(&mut state, 0);
+        assert_eq!(state.base_fee, 1, "the floor never drops below one");
+
+        state.base_fee = 10_000_000;
+        Blockchain::adjust_base_fee(&mut state, usize::MAX);
+        assert_eq!(
+            state.base_fee, 10_000_000,
+            "the floor never rises past its cap"
+        );
+    }
+
     #[test]
     fn pruned_segment_witnesses_obey_the_local_retention_policy() {
         let mut chain = Blockchain::new(
