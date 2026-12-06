@@ -954,6 +954,11 @@ impl GenesisConfig {
                 .set_params(crate::registry::RegistryParams::testnet_defaults());
         }
         state.base_fee = self.base_fee;
+        // The bridge economic guard refuses a domain with no installed
+        // ceiling on mainnet and the public testnet from the first block; a
+        // default-constructed guard admits every domain, so the mode is part
+        // of genesis, not of a later call nobody makes.
+        crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode(&mut state, self.chain_id);
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
         state.tokenomics.block_reward = self.block_reward;
@@ -1874,6 +1879,22 @@ mod tests {
             devnet.registry.params(),
             &crate::registry::RegistryParams::default()
         );
+    }
+
+    /// The public testnet refuses a bridge flow for a domain no vote has
+    /// installed a ceiling for from its first block; a local devnet admits
+    /// its internal domains.
+    #[test]
+    fn the_public_testnet_guard_is_strict_from_genesis_and_the_devnet_is_not() {
+        let testnet = GenesisConfig::for_network(Network::Testnet).build_state();
+        let mut guard = testnet.bridge_state.economic_guard.clone();
+        assert!(guard.requires_configured_domains());
+        assert!(guard.check_and_record_flow(9, 1, 1).is_err());
+
+        let devnet = GenesisConfig::for_network(Network::Devnet).build_state();
+        let mut guard = devnet.bridge_state.economic_guard.clone();
+        assert!(!guard.requires_configured_domains());
+        assert!(guard.check_and_record_flow(9, 1, 1).is_ok());
     }
 
     #[test]

@@ -33,6 +33,32 @@ that the message says the specific thing it needs: the intent it executed,
 the payout an application names, or the call a fulfilment made. A real but
 unrelated anchored event settles nothing.
 
+## Bridge ceiling
+
+No value crosses to or from an external domain without a ceiling, and the
+ceiling has three on-chain doors, one per party:
+
+| Door | Who | Writes |
+|---|---|---|
+| `ProposalType::SetBridgeCeiling` | a governance vote, after the policy activation delay | the domain's ceiling policy: backing, haircuts, window, finder reward, prover keys, minimum route amount. A bond already held stays where it is |
+| `BridgeTx::BondCeilingProver` | the prover, from its own spendable balance | the slashable local bond behind the ceiling. Refused for a domain no vote has given a policy, and a live bond is never displaced by someone else |
+| `BridgeTx::RequestCeilingUnbond`, then `BridgeTx::WithdrawCeilingBond` | the bond's owner | the two-step exit: from the request the bond raises no ceiling, it stays slashable for two flow windows, and it cannot leave a domain frozen by a contradiction |
+| `BridgeTx::ReportCeilingContradiction` | anyone | two signed state roots for one height: the domain freezes, the bond is slashed and the reporter is paid the finder share. The same evidence is paid once |
+
+The ceiling is `min(bond cap, observed backing)`. A signature set whose stake
+is slashable only on its own chain counts for nothing without a local bond,
+because Budlum cannot slash it; with one, it counts up to the bond. The
+"honesty is cheap" inequality holds at both ends: a window never moves more
+than the bond behind it, and a non-zero ceiling always carries at least one
+minimum route. A flow smaller than the minimum route is refused before it
+touches the window.
+
+Mainnet and the public testnet set the guard to refuse a domain with no
+installed policy at genesis; a local devnet admits its internal domains.
+`bud_getBridgeCeiling` reads a domain's ceiling, window use, bond and unbond
+state. The prover fee is modeled (`prover_reward`) but no payment path is
+open, and the same answer says so (`proverFee.paid: false`).
+
 ## Remote App Binding (`app_binding`)
 
 In-block settlement transactions implement remote app binding (`docs/APP_BINDING.md`

@@ -423,6 +423,16 @@ pub trait BudlumApi {
         message_id_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Read a settlement domain's bridge ceiling: the installed policy's
+    /// window ceiling and use, the bond behind it with its unbond state, and
+    /// the prover fee, which is modeled but not paid and says so. `null` for
+    /// a domain with no installed ceiling; domain `0` is refused.
+    #[method(name = "bud_getBridgeCeiling")]
+    async fn get_bridge_ceiling(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Read the state-rooted relay queue and, when supplied, one relay record.
     /// `null` returns the bounded summary; relay mutations remain transaction
     /// doors.

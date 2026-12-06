@@ -243,7 +243,7 @@ impl IntakeState {
     }
 
     /// The proof that the attestation accepted for `domain` at external
-    /// `height` under `evidence_version` is inside [`Self::intake_root`].
+    /// `height` under `evidence_version` is inside the root [`Self::state_digest`] returns.
     /// `Ok(None)` when no such attestation was accepted.
     ///
     /// # Errors

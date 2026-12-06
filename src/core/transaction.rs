@@ -2807,6 +2807,11 @@ impl Transaction {
                 | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
                 | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
             ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
+            // A contradiction verifies two signed statements, and their
+            // post-quantum co-signatures when the prover key carries one.
+            TransactionType::Bridge(
+                crate::cross_domain::bridge_tx::BridgeTx::ReportCeilingContradiction { .. },
+            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 4,
             TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
         };
         let signature_gas = if self.signature.is_some() {
@@ -4370,6 +4375,56 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, message_id);
             put_u32(out, *source_domain);
             encode_merkle_proof(proof, out);
+        }
+        BridgeTx::BondCeilingProver { domain_id, atoms } => {
+            put_u8(out, 6);
+            put_u32(out, *domain_id);
+            put_u64(out, *atoms);
+        }
+        BridgeTx::RequestCeilingUnbond { domain_id } => {
+            put_u8(out, 7);
+            put_u32(out, *domain_id);
+        }
+        BridgeTx::WithdrawCeilingBond { domain_id } => {
+            put_u8(out, 8);
+            put_u32(out, *domain_id);
+        }
+        BridgeTx::ReportCeilingContradiction {
+            domain_id,
+            evidence,
+        } => {
+            put_u8(out, 9);
+            put_u32(out, *domain_id);
+            encode_contradiction_evidence(evidence, out);
+        }
+    }
+}
+
+/// Canonical preimage of bridge-ceiling contradiction evidence: every field
+/// of every variant, written explicitly.
+fn encode_contradiction_evidence(
+    evidence: &crate::cross_domain::economic_guard::ContradictionEvidence,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::economic_guard::ContradictionEvidence;
+    match evidence {
+        ContradictionEvidence::SignedProverDoubleRoot {
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            pq_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+            pq_sig_b,
+        } => {
+            put_u8(out, 0);
+            put_u64(out, *domain_height);
+            put_fixed(out, state_root_a);
+            put_bytes(out, ed25519_sig_a);
+            put_bytes(out, pq_sig_a);
+            put_fixed(out, state_root_b);
+            put_bytes(out, ed25519_sig_b);
+            put_bytes(out, pq_sig_b);
         }
     }
 }
@@ -7183,6 +7238,82 @@ mod v29_signing_tests {
                     ..proof
                 },
             }),
+        ]);
+
+        // The bridge-ceiling doors: every field, and the variant tag, moves
+        // the hash; the evidence is written field by field.
+        let evidence =
+            crate::cross_domain::economic_guard::ContradictionEvidence::SignedProverDoubleRoot {
+                domain_height: 7,
+                state_root_a: [1u8; 32],
+                ed25519_sig_a: vec![2u8; 64],
+                pq_sig_a: Vec::new(),
+                state_root_b: [3u8; 32],
+                ed25519_sig_b: vec![4u8; 64],
+                pq_sig_b: Vec::new(),
+            };
+        let report = |evidence: crate::cross_domain::economic_guard::ContradictionEvidence| {
+            BridgeTx::ReportCeilingContradiction {
+                domain_id: 1,
+                evidence: Box::new(evidence),
+            }
+        };
+        let with = |edit: fn(&mut crate::cross_domain::economic_guard::ContradictionEvidence)| {
+            let mut changed = evidence.clone();
+            edit(&mut changed);
+            changed
+        };
+        use crate::cross_domain::economic_guard::ContradictionEvidence as E;
+        distinct(vec![
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 10,
+            }),
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 2,
+                atoms: 10,
+            }),
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 11,
+            }),
+            hash_of(BridgeTx::RequestCeilingUnbond { domain_id: 1 }),
+            hash_of(BridgeTx::RequestCeilingUnbond { domain_id: 2 }),
+            hash_of(BridgeTx::WithdrawCeilingBond { domain_id: 1 }),
+            hash_of(BridgeTx::WithdrawCeilingBond { domain_id: 2 }),
+            hash_of(report(evidence.clone())),
+            hash_of(BridgeTx::ReportCeilingContradiction {
+                domain_id: 2,
+                evidence: Box::new(evidence.clone()),
+            }),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { domain_height, .. } = e;
+                *domain_height += 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { state_root_a, .. } = e;
+                state_root_a[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { ed25519_sig_a, .. } = e;
+                ed25519_sig_a[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { pq_sig_a, .. } = e;
+                pq_sig_a.push(1);
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { state_root_b, .. } = e;
+                state_root_b[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { ed25519_sig_b, .. } = e;
+                ed25519_sig_b[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { pq_sig_b, .. } = e;
+                pq_sig_b.push(1);
+            }))),
         ]);
     }
 

@@ -2,8 +2,8 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: 1d04513ff538fa616c031935dd41482ce09448156c65f85360147fccfd23280d
-entries: 101
+digest: 3528e98b0cebe90ef0da008795ee51c14fd145531dae752de1ff250981d3cc73
+entries: 102
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
 bin	src/bin/budlum-domain-producer.rs
@@ -95,6 +95,7 @@ workflow	.github/workflows/osv-scanner.yml
 workflow	.github/workflows/pkcs11-pq.yml
 workflow	.github/workflows/provenance.yml
 workflow	.github/workflows/release-signature.yml
+workflow	.github/workflows/release.yml
 workflow	.github/workflows/rust.yml
 workflow	.github/workflows/security-audit.yml
 workflow	.github/workflows/security-hardening.yml

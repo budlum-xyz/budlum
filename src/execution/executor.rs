@@ -5657,6 +5657,30 @@ impl Executor {
                         .set_base_cost(base_cost)
                         .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
                 }
+                crate::core::governance::GovernanceAction::SetBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => {
+                    // The policy was bounded when the vote was taken; what
+                    // can still fail here is the domain, which may have left
+                    // the settlement registry since. A ceiling that is not
+                    // installed leaves the domain closed to value, which is
+                    // the fail-closed outcome, so the vote is dropped and
+                    // logged rather than stopping every later block.
+                    match crate::cross_domain::bridge_tx::install_bridge_ceiling(
+                        state, domain_id, policy,
+                    ) {
+                        Ok(()) => tracing::info!(
+                            "Installed bridge ceiling: domain={} justification={}",
+                            domain_id,
+                            hex::encode(justification_hash)
+                        ),
+                        Err(e) => tracing::warn!(
+                            "Bridge ceiling vote for domain {domain_id} not installed: {e}"
+                        ),
+                    }
+                }
                 crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
                 | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
                 | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }

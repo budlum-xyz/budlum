@@ -1489,6 +1489,15 @@ mod rpc_tests {
             -32602,
             "a short id is refused, not padded"
         );
+        assert!(
+            server.get_bridge_ceiling(7).await.unwrap().is_null(),
+            "a domain with no installed ceiling is answered with null"
+        );
+        assert_eq!(
+            server.get_bridge_ceiling(0).await.unwrap_err().code(),
+            -32602,
+            "domain 0 is Budlum itself and has no bridge ceiling"
+        );
         let summary = server.get_relayer_status(None).await.unwrap();
         assert!(!summary.is_null(), "the queue summary always answers");
         assert_eq!(

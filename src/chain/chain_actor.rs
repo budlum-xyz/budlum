@@ -65,6 +65,13 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// A domain's bridge guard record and the modeled prover reward, or `None`
+/// for a domain with no installed ceiling.
+pub type BridgeCeilingAnswer = Option<(
+    crate::cross_domain::economic_guard::DomainEconomicRecord,
+    u64,
+)>;
+
 /// The intake root a node holds and the proof that it accepted one
 /// attestation; `Ok(None)` when it accepted no such attestation.
 pub type ExternalAcceptanceAnswer = Result<
@@ -287,6 +294,7 @@ pub enum ChainCommand {
         [u8; 32],
         oneshot::Sender<Option<crate::cross_domain::BridgeTransfer>>,
     ),
+    GetBridgeCeiling(u32, oneshot::Sender<BridgeCeilingAnswer>),
     GetRelayerStatus(Option<[u8; 32]>, oneshot::Sender<serde_json::Value>),
     GetRelayerIntent([u8; 32], oneshot::Sender<serde_json::Value>),
     GetSovereignTemplate(
@@ -2022,6 +2030,17 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
+    /// The guard record of `domain_id` and the modeled prover reward, read in
+    /// one actor turn.
+    pub async fn get_bridge_ceiling(&self, domain_id: u32) -> BridgeCeilingAnswer {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetBridgeCeiling(domain_id, tx))
+            .await;
+        rx.await.unwrap_or(None)
+    }
+
     pub async fn get_relayer_status(&self, message_id: Option<[u8; 32]>) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -3721,6 +3740,17 @@ impl ChainActor {
                             .bridge_state
                             .get_transfer(&message_id)
                             .cloned(),
+                    );
+                }
+                ChainCommand::GetBridgeCeiling(domain_id, tx) => {
+                    let state = &self.blockchain.state;
+                    let _ = tx.send(
+                        state
+                            .bridge_state
+                            .economic_guard
+                            .record(domain_id)
+                            .cloned()
+                            .map(|record| (record, state.registry.params().prover_reward)),
                     );
                 }
                 ChainCommand::GetRelayerStatus(message_id, tx) => {

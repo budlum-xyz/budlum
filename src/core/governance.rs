@@ -75,6 +75,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
+        | ProposalType::SetBridgeCeiling { .. }
         | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
@@ -350,6 +351,16 @@ pub enum ProposalType {
     /// touches no record: an existing registration keeps the term it paid for.
     BnsSetBaseCost {
         base_cost: u64,
+    },
+    /// Install or replace the bridge ceiling policy of a settlement domain.
+    ///
+    /// The ceiling is a network decision, so a vote is its only door: no
+    /// transaction sender writes it. A bond already held behind the domain
+    /// stays where it is; only the policy moves.
+    SetBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
     },
 }
 
@@ -748,6 +759,20 @@ impl GovernanceState {
                 // live price, which the proposal cannot know at submission.
                 crate::bns::BnsRegistry::check_base_cost_bounds(*base_cost)?;
             }
+            ProposalType::SetBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if *domain_id == 0 {
+                    return Err("SetBridgeCeiling domain_id 0 is reserved".into());
+                }
+                if justification_hash == &[0u8; 32] {
+                    return Err("SetBridgeCeiling justification_hash must be non-zero".into());
+                }
+                crate::cross_domain::economic_guard::validate_policy(policy)
+                    .map_err(|e| format!("SetBridgeCeiling: {e}"))?;
+            }
             _ => {}
         }
 
@@ -970,6 +995,15 @@ impl GovernanceState {
                         base_cost: *base_cost,
                     })
                 }
+                ProposalType::SetBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => Some(GovernanceAction::SetBridgeCeiling {
+                    domain_id: *domain_id,
+                    policy: policy.clone(),
+                    justification_hash: *justification_hash,
+                }),
                 // Applied (and marked Executed) by the account state at the
                 // epoch boundary, see the doc comment.
                 ProposalType::ChangeBaseFee(_)
@@ -1060,6 +1094,14 @@ pub enum GovernanceAction {
     /// Replace the `.bud` renewal base cost. Only the price moves.
     BnsSetBaseCost {
         base_cost: u64,
+    },
+    /// Install a settlement domain's bridge ceiling policy. Applied in block
+    /// execution by `execution::executor` through
+    /// `cross_domain::bridge_tx::install_bridge_ceiling`.
+    SetBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
     },
 }
 
@@ -1894,5 +1936,61 @@ mod l4_tests {
         assert!(gov
             .create_proposal(proposer, vote("noble-mainnet", real, [0x42; 32]), 0, 10)
             .is_ok());
+    }
+
+    /// A bridge ceiling vote waits the policy delay and installs the policy
+    /// it carries; a vote naming Budlum itself, carrying no justification or
+    /// an out-of-bounds policy is refused before it takes a slot.
+    #[test]
+    fn a_bridge_ceiling_vote_is_checked_then_installed_after_the_policy_delay() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([0x01; 32]);
+        let policy = DomainCeilingPolicy {
+            window_blocks: 100,
+            ..DomainCeilingPolicy::default()
+        };
+        let vote = |domain_id: u32, policy: DomainCeilingPolicy, justification: [u8; 32]| {
+            ProposalType::SetBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash: justification,
+            }
+        };
+        assert!(gov
+            .create_proposal(proposer, vote(0, policy.clone(), [0x42; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, vote(3, policy.clone(), [0u8; 32]), 0, 10)
+            .is_err());
+        let broken = DomainCeilingPolicy {
+            window_blocks: 0,
+            ..policy.clone()
+        };
+        assert!(gov
+            .create_proposal(proposer, vote(3, broken, [0x42; 32]), 0, 10)
+            .is_err());
+        assert!(gov.proposals.is_empty());
+
+        let p_type = vote(3, policy.clone(), [0x42; 32]);
+        assert_eq!(
+            activation_delay_epochs(&p_type),
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        );
+        gov.create_proposal(proposer, p_type, 0, 10)
+            .expect("a checked ceiling vote is accepted");
+        let proposal = gov.find_proposal_mut(0).expect("stored");
+        proposal.add_vote(proposer, 100_000, true, 0).expect("vote");
+        proposal.status = ProposalStatus::Passed;
+        assert!(gov.execute_passed_proposals(0).is_empty());
+        assert_eq!(
+            gov.execute_passed_proposals(u64::MAX),
+            vec![GovernanceAction::SetBridgeCeiling {
+                domain_id: 3,
+                policy,
+                justification_hash: [0x42; 32],
+            }]
+        );
     }
 }

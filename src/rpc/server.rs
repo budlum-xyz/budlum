@@ -4441,6 +4441,59 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn get_bridge_ceiling(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::cross_domain::economic_guard::{
+            effective_ceiling_atoms, unbond_ready_at, DomainGuardStatus,
+        };
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain 0 is Budlum itself and has no bridge ceiling",
+                None::<()>,
+            ));
+        }
+        let Some((record, prover_reward)) = self.chain.get_bridge_ceiling(domain_id).await else {
+            return Ok(serde_json::Value::Null);
+        };
+        let bond = record.prover_bond.as_ref().map(|bond| {
+            serde_json::json!({
+                "prover": format!("0x{}", bond.prover.to_hex()),
+                "liveAtoms": bond.live_atoms().to_string(),
+                "slashedAtoms": bond.slashed_atoms.to_string(),
+                "unbondRequestedAt": record.unbond_requested_at,
+                "withdrawableFrom": unbond_ready_at(&record),
+            })
+        });
+        let frozen = match record.status {
+            DomainGuardStatus::Active => serde_json::Value::Null,
+            DomainGuardStatus::FrozenByContradiction {
+                frozen_at_height,
+                evidence_digest,
+            } => serde_json::json!({
+                "frozenAtHeight": frozen_at_height,
+                "evidenceDigest": format!("0x{}", hex::encode(evidence_digest)),
+            }),
+        };
+        Ok(serde_json::json!({
+            "domainId": domain_id,
+            "ceilingAtoms": effective_ceiling_atoms(&record).to_string(),
+            "windowBlocks": record.policy.window_blocks,
+            "activeWindow": record.active_window,
+            "windowUsedAtoms": record.window_used_atoms.to_string(),
+            "minRouteAtoms": record.policy.min_route_atoms.to_string(),
+            "frozen": frozen,
+            "bond": bond,
+            "proverFee": {
+                "modeledAtoms": prover_reward,
+                "paid": false,
+                "note": "the prover fee is modeled but not paid: no payment path is open yet",
+            },
+        }))
+    }
+
     async fn get_bridge_transfer(
         &self,
         message_id_hex: String,

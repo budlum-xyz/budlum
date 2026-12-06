@@ -150,6 +150,11 @@ pub struct DomainCeilingPolicy {
     /// Optional ML-DSA-65 public key paired with `prover_ed25519_pubkey`.
     #[serde(default)]
     pub prover_pq_pubkey: Vec<u8>,
+    /// Smallest flow, in atoms, one route may carry. A smaller flow is
+    /// refused before it touches the window, so the window cannot be spent in
+    /// dust that is not worth a challenger's evidence. `0` sets no floor.
+    #[serde(default)]
+    pub min_route_atoms: u128,
 }
 
 impl Default for DomainCeilingPolicy {
@@ -166,6 +171,7 @@ impl Default for DomainCeilingPolicy {
             window_blocks: DEFAULT_GUARD_WINDOW_BLOCKS,
             prover_ed25519_pubkey: None,
             prover_pq_pubkey: Vec::new(),
+            min_route_atoms: 0,
         }
     }
 }
@@ -302,6 +308,34 @@ pub struct DomainEconomicRecord {
     /// authority on how much has moved.
     #[serde(default)]
     pub window_breach: Option<WindowBreach>,
+    /// Height at which the bond's owner asked to unbond. From that height the
+    /// bond raises no ceiling, and it stays slashable until it is withdrawn
+    /// ([`BridgeEconomicGuard::request_unbond`],
+    /// [`BridgeEconomicGuard::check_withdrawal`]).
+    #[serde(default)]
+    pub unbond_requested_at: Option<u64>,
+}
+
+/// Flow windows a requested unbond waits before the bond can be withdrawn.
+/// Two, so every flow the bond backed is past its window and a contradiction
+/// about it can still land while the bond is held.
+const GUARD_UNBOND_WINDOWS: u64 = 2;
+
+/// The first height at which a requested unbond may be withdrawn, or `None`
+/// when no unbond was requested.
+#[must_use]
+pub const fn unbond_ready_at(record: &DomainEconomicRecord) -> Option<u64> {
+    match record.unbond_requested_at {
+        Some(requested) => Some(
+            requested.saturating_add(
+                record
+                    .policy
+                    .window_blocks
+                    .saturating_mul(GUARD_UNBOND_WINDOWS),
+            ),
+        ),
+        None => None,
+    }
 }
 
 /// A refused flow that put its window past the policy ceiling.
@@ -386,6 +420,8 @@ pub struct ContradictionOutcome {
 pub enum EconomicGuardError {
     /// Domain is not registered in the economic guard.
     UnknownDomain(DomainId),
+    /// A bond cannot be unbonded or withdrawn as asked.
+    Unbond(String),
     /// Policy parameter lies outside valid protocol bounds.
     InvalidPolicy(String),
     /// Domain is frozen due to a previously verified contradiction proof.
@@ -453,6 +489,15 @@ pub enum EconomicGuardError {
     UnknownQueuedWithdrawal(Hash32),
     /// Contradiction or external adapter proof failed verification.
     InvalidEvidence(String),
+    /// The flow is smaller than the domain's minimum route amount.
+    BelowRouteMinimum {
+        /// Guarded domain identifier.
+        domain_id: DomainId,
+        /// Requested flow amount in atoms.
+        requested_atoms: u128,
+        /// The policy's minimum route amount.
+        min_route_atoms: u128,
+    },
 }
 
 impl std::fmt::Display for EconomicGuardError {
@@ -460,6 +505,15 @@ impl std::fmt::Display for EconomicGuardError {
         match self {
             Self::UnknownDomain(id) => write!(f, "domain {id} has no economic guard record"),
             Self::InvalidPolicy(msg) => write!(f, "invalid economic guard policy: {msg}"),
+            Self::Unbond(msg) => write!(f, "economic guard bond: {msg}"),
+            Self::BelowRouteMinimum {
+                domain_id,
+                requested_atoms,
+                min_route_atoms,
+            } => write!(
+                f,
+                "domain {domain_id} routes at least {min_route_atoms} atoms; {requested_atoms} requested"
+            ),
             Self::DomainFrozen {
                 domain_id,
                 evidence_digest,
@@ -561,7 +615,7 @@ const fn mul_bps_floor(amount: u128, bps: u64) -> u128 {
         .saturating_add(r.saturating_mul(b) / BPS_DEN)
 }
 
-fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardError> {
+pub(crate) fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardError> {
     if policy.shared_consumer_count == 0 {
         return Err(EconomicGuardError::InvalidPolicy(
             "shared_consumer_count must be at least 1".into(),
@@ -714,6 +768,31 @@ fn hash_prover_bond(bond: &ProverBond) -> Hash32 {
     hash_fields_bytes(&fields)
 }
 
+/// The "honesty is cheap" inequality, held at both ends of a route.
+///
+/// - Ceiling: what one window may move is never more than the bond Budlum can
+///   slash for it. [`effective_ceiling_atoms`] bounds every bonded arm by
+///   `bond_cap`, and `bond_haircut_bps <= 10_000`, so this end holds by
+///   construction; the unit test
+///   `the_window_ceiling_never_exceeds_the_bond_behind_it` pins it.
+/// - Floor: a non-zero ceiling carries at least one minimum route, so an
+///   honest route always fits a window that is open at all. Checked here, on
+///   every policy or bond change.
+///
+/// # Errors
+///
+/// [`EconomicGuardError::InvalidPolicy`] when the floor end does not hold.
+fn check_honesty_inequality(record: &DomainEconomicRecord) -> Result<(), EconomicGuardError> {
+    let ceiling = effective_ceiling_atoms(record);
+    if ceiling > 0 && ceiling < record.policy.min_route_atoms {
+        return Err(EconomicGuardError::InvalidPolicy(format!(
+            "a window ceiling of {ceiling} atoms cannot carry one minimum route of {} atoms",
+            record.policy.min_route_atoms
+        )));
+    }
+    Ok(())
+}
+
 /// Pure-integer computation of a domain's per-window bridge ceiling in atoms.
 ///
 /// WIRING: enforced on every inbound bridge mint and unlock through
@@ -724,9 +803,11 @@ fn hash_prover_bond(bond: &ProverBond) -> Hash32 {
 /// - Unslashable `SignatureSet` or `Authority` -> `0` without a live
 ///   [`ProverBond`], or `floor(live_bond * bond_haircut_bps / 10_000)` when
 ///   backed by slashable prover collateral.
-/// - Slashable `SignatureSet` ->
-///   `floor(floor(total_weight / shared_consumer_count) * stake_haircut_bps / 10_000)`,
-///   bounded above by `bond_cap` whenever a prover bond is also attached.
+/// - Slashable `SignatureSet` -> `0` without a live [`ProverBond`]; with one,
+///   `floor(floor(total_weight / shared_consumer_count) * stake_haircut_bps / 10_000)`
+///   bounded above by `bond_cap`. The external stake is slashable on its own
+///   chain only, so it counts no further than collateral Budlum can slash.
+/// - A bond whose owner requested an unbond counts as no bond.
 /// - Verified `PoW` / hash-STARK domains -> their configured window caps (zero
 ///   for classical-pairing SNARKs unless covered by a bond), bounded above by
 ///   `bond_cap` when a prover bond is attached.
@@ -741,9 +822,12 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
         return 0;
     }
     let policy = &record.policy;
+    // A bond whose owner asked to unbond backs nothing new: it is held only so
+    // it can still be slashed for what it backed before.
     let bond_cap = record
         .prover_bond
         .as_ref()
+        .filter(|_| record.unbond_requested_at.is_none())
         .map(|b| mul_bps_floor(b.live_atoms(), policy.bond_haircut_bps));
 
     match &policy.backing {
@@ -757,10 +841,13 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
             slashable: true,
             ..
         } => {
+            // Stake on the external chain is slashable there, not here: it
+            // counts only up to a local bond that Budlum itself can slash, and
+            // without one the ceiling is zero.
             let consumers = u128::from(policy.shared_consumer_count.max(1));
             let dedicated_stake = total_weight / consumers;
             let stake_cap = mul_bps_floor(dedicated_stake, policy.stake_haircut_bps);
-            bond_cap.map_or(stake_cap, |bc| stake_cap.min(bc))
+            bond_cap.map_or(0, |bc| stake_cap.min(bc))
         }
         SecurityBacking::Work { difficulty_bits } => {
             let work_cap = if *difficulty_bits >= policy.min_work_difficulty_bits {
@@ -1146,22 +1233,116 @@ impl BridgeEconomicGuard {
         prover_bond: Option<ProverBond>,
     ) -> Result<(), EconomicGuardError> {
         validate_policy(&policy)?;
-        if let Some(existing) = self.domains.get_mut(&domain_id) {
-            existing.policy = policy;
-            existing.prover_bond = prover_bond;
-            return Ok(());
-        }
-        self.domains.insert(
-            domain_id,
-            DomainEconomicRecord {
+        let candidate = match self.domains.get(&domain_id) {
+            Some(existing) => {
+                let mut next = existing.clone();
+                if next.prover_bond != prover_bond {
+                    // An unbond request is about the bond it was made for.
+                    next.unbond_requested_at = None;
+                }
+                next.policy = policy;
+                next.prover_bond = prover_bond;
+                next
+            }
+            None => DomainEconomicRecord {
                 policy,
                 status: DomainGuardStatus::Active,
                 active_window: 0,
                 window_used_atoms: 0,
                 prover_bond,
                 window_breach: None,
+                unbond_requested_at: None,
             },
-        );
+        };
+        check_honesty_inequality(&candidate)?;
+        self.domains.insert(domain_id, candidate);
+        Ok(())
+    }
+
+    /// Records that the bond's owner asked to unbond at `height`. From then on
+    /// the bond raises no ceiling; it stays slashable until it is withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::UnknownDomain`] for a domain with no record, and
+    /// [`EconomicGuardError::Unbond`] when the domain holds no bond, `owner`
+    /// does not own it, or an unbond was already requested.
+    pub fn request_unbond(
+        &mut self,
+        domain_id: DomainId,
+        owner: &crate::core::address::Address,
+        height: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let rec = self
+            .domains
+            .get_mut(&domain_id)
+            .ok_or(EconomicGuardError::UnknownDomain(domain_id))?;
+        let Some(bond) = rec.prover_bond.as_ref() else {
+            return Err(EconomicGuardError::Unbond(
+                "the domain holds no bond".into(),
+            ));
+        };
+        if bond.prover != *owner {
+            return Err(EconomicGuardError::Unbond(
+                "only the bond's owner may unbond it".into(),
+            ));
+        }
+        if rec.unbond_requested_at.is_some() {
+            return Err(EconomicGuardError::Unbond(
+                "an unbond was already requested".into(),
+            ));
+        }
+        rec.unbond_requested_at = Some(height);
+        Ok(())
+    }
+
+    /// Checks that `owner` may withdraw the domain's bond at `height`: the
+    /// owner asked to unbond, two flow windows have passed
+    /// since, and the domain is not frozen by a contradiction.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::UnknownDomain`], [`EconomicGuardError::DomainFrozen`],
+    /// or [`EconomicGuardError::Unbond`] naming what is missing.
+    pub fn check_withdrawal(
+        &self,
+        domain_id: DomainId,
+        owner: &crate::core::address::Address,
+        height: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let rec = self
+            .domains
+            .get(&domain_id)
+            .ok_or(EconomicGuardError::UnknownDomain(domain_id))?;
+        if let DomainGuardStatus::FrozenByContradiction {
+            evidence_digest, ..
+        } = rec.status
+        {
+            return Err(EconomicGuardError::DomainFrozen {
+                domain_id,
+                evidence_digest,
+            });
+        }
+        let Some(bond) = rec.prover_bond.as_ref() else {
+            return Err(EconomicGuardError::Unbond(
+                "the domain holds no bond".into(),
+            ));
+        };
+        if bond.prover != *owner {
+            return Err(EconomicGuardError::Unbond(
+                "only the bond's owner may withdraw it".into(),
+            ));
+        }
+        let Some(ready) = unbond_ready_at(rec) else {
+            return Err(EconomicGuardError::Unbond(
+                "no unbond was requested: request it, wait, then withdraw".into(),
+            ));
+        };
+        if height < ready {
+            return Err(EconomicGuardError::Unbond(format!(
+                "the bond can be withdrawn from height {ready}"
+            )));
+        }
         Ok(())
     }
 
@@ -1253,6 +1434,13 @@ impl BridgeEconomicGuard {
             return Err(EconomicGuardError::DomainFrozen {
                 domain_id,
                 evidence_digest,
+            });
+        }
+        if amount_atoms < rec.policy.min_route_atoms {
+            return Err(EconomicGuardError::BelowRouteMinimum {
+                domain_id,
+                requested_atoms: amount_atoms,
+                min_route_atoms: rec.policy.min_route_atoms,
             });
         }
         let win_len = rec.policy.window_blocks.max(1);
@@ -1359,6 +1547,13 @@ impl BridgeEconomicGuard {
             return Err(EconomicGuardError::DomainFrozen {
                 domain_id,
                 evidence_digest,
+            });
+        }
+        if amount_atoms < rec.policy.min_route_atoms {
+            return Err(EconomicGuardError::BelowRouteMinimum {
+                domain_id,
+                requested_atoms: amount_atoms,
+                min_route_atoms: rec.policy.min_route_atoms,
             });
         }
         let win_len = rec.policy.window_blocks.max(1);
@@ -1872,6 +2067,7 @@ impl BridgeEconomicGuard {
                 .prover_bond
                 .as_ref()
                 .map_or((0u8, [0u8; 32]), |b| (1u8, hash_prover_bond(b)));
+            let (has_unbond, unbond_at) = rec.unbond_requested_at.map_or((0u8, 0u64), |h| (1u8, h));
             domain_leaves.push(hash_fields_bytes(&[
                 b"BDLM_ECON_GUARD_DOMAIN_V1",
                 &domain_id.to_le_bytes(),
@@ -1887,6 +2083,7 @@ impl BridgeEconomicGuard {
                 &[has_ed],
                 &ed_pk,
                 &rec.policy.prover_pq_pubkey,
+                &rec.policy.min_route_atoms.to_le_bytes(),
                 &[status_tag],
                 &frozen_h.to_le_bytes(),
                 &frozen_ev,
@@ -1894,6 +2091,8 @@ impl BridgeEconomicGuard {
                 &rec.window_used_atoms.to_le_bytes(),
                 &[has_bond],
                 &bond_hash,
+                &[has_unbond],
+                &unbond_at.to_le_bytes(),
             ]));
         }
         let strict_flag = [u8::from(self.require_configured_domains)];
@@ -2067,7 +2266,17 @@ mod tests {
             window_blocks: 100,
             ..DomainCeilingPolicy::default()
         };
-        guard.configure_domain(12, slashable, None).unwrap();
+        // Stake slashable only on its own chain counts for nothing here
+        // without a local bond Budlum can slash.
+        guard.configure_domain(12, slashable.clone(), None).unwrap();
+        assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 0);
+        guard
+            .configure_domain(
+                12,
+                slashable,
+                Some(make_bond(Address::from([0xB2; 32]), 1_000_000)),
+            )
+            .unwrap();
         assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 9_999);
 
         guard.check_and_record_flow(12, 6_000, 10).unwrap();
@@ -2552,7 +2761,7 @@ mod tests {
                     window_blocks: 100,
                     ..DomainCeilingPolicy::default()
                 },
-                None,
+                Some(deep_bond()),
             )
             .expect("configure domain");
 
@@ -2871,10 +3080,10 @@ mod tests {
     fn the_window_breach_sweep_names_only_the_domains_whose_last_flow_was_refused() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(21, signature_set_policy(3_000, 100), None)
+            .configure_domain(21, signature_set_policy(3_000, 100), Some(deep_bond()))
             .expect("valid policy for the breached domain");
         guard
-            .configure_domain(22, signature_set_policy(3_000, 100), None)
+            .configure_domain(22, signature_set_policy(3_000, 100), Some(deep_bond()))
             .expect("valid policy for the quiet domain");
 
         assert!(
@@ -2892,6 +3101,12 @@ mod tests {
         assert_eq!(breaches[0].0, 21);
         assert_eq!(breaches[0].1.requested_atoms, 2_000);
         assert_eq!(breaches[0].1.ceiling_atoms, 999);
+    }
+
+    /// A local bond far above the stake cap, so tests about the stake bound
+    /// see the stake bound: external stake counts only behind a local bond.
+    fn deep_bond() -> ProverBond {
+        make_bond(Address::from([0xB9; 32]), 1_000_000_000_000)
     }
 
     fn signature_set_policy(total_weight: u128, window_blocks: u64) -> DomainCeilingPolicy {
@@ -2914,7 +3129,7 @@ mod tests {
         let mut guard = BridgeEconomicGuard::new();
         // 3_000 weight at the 33.33% stake haircut -> 999 atoms per window.
         guard
-            .configure_domain(11, signature_set_policy(3_000, 100), None)
+            .configure_domain(11, signature_set_policy(3_000, 100), Some(deep_bond()))
             .expect("valid signature-set policy");
 
         // A flow that fits leaves no breach behind: ordinary traffic is not an
@@ -2985,7 +3200,7 @@ mod tests {
     ) {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(12, signature_set_policy(3_000, 100), None)
+            .configure_domain(12, signature_set_policy(3_000, 100), Some(deep_bond()))
             .expect("valid signature-set policy");
 
         guard
@@ -3019,7 +3234,7 @@ mod tests {
     fn a_certificate_row_that_refuses_a_flow_also_witnesses_the_breach() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(13, signature_set_policy(3_000, 100), None)
+            .configure_domain(13, signature_set_policy(3_000, 100), Some(deep_bond()))
             .expect("valid signature-set policy");
         // A Pending row holds the domain's effective ceiling at strictly zero
         // for the block, so any non-zero flow is refused there. The row is
@@ -3251,5 +3466,214 @@ mod tests {
         ));
         let claimed = guard.claim_queued_withdrawal(wd_id, 20).unwrap();
         assert_eq!(claimed.amount_atoms, 300);
+    }
+
+    fn bonded_signature_set(bond_atoms: u128) -> (BridgeEconomicGuard, Address) {
+        let owner = Address::from([0xB0; 32]);
+        let mut guard = BridgeEconomicGuard::new();
+        guard
+            .configure_domain(
+                40,
+                signature_set_policy(3_000_000, 100),
+                Some(make_bond(owner, bond_atoms)),
+            )
+            .expect("valid bonded policy");
+        (guard, owner)
+    }
+
+    #[test]
+    fn a_slashable_signature_set_counts_only_up_to_a_local_bond() {
+        let mut guard = BridgeEconomicGuard::new();
+        guard
+            .configure_domain(41, signature_set_policy(3_000_000, 100), None)
+            .unwrap();
+        assert_eq!(
+            effective_ceiling_atoms(guard.record(41).unwrap()),
+            0,
+            "external stake with no local bond backs nothing"
+        );
+        assert!(guard.check_and_record_flow(41, 1, 5).is_err());
+
+        // 3_000_000 at the stake haircut is 999_900; a 10_000 bond at the
+        // bond haircut is 9_000: the ceiling is the smaller.
+        guard
+            .configure_domain(
+                41,
+                signature_set_policy(3_000_000, 100),
+                Some(make_bond(Address::from([0xB0; 32]), 10_000)),
+            )
+            .unwrap();
+        assert_eq!(effective_ceiling_atoms(guard.record(41).unwrap()), 9_000);
+    }
+
+    #[test]
+    fn the_window_ceiling_never_exceeds_the_bond_behind_it() {
+        let backings = [
+            SecurityBacking::Authority { count: 3 },
+            SecurityBacking::SignatureSet {
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+                signers: 4,
+                required: 3,
+                total_weight: u128::MAX,
+                slashable: true,
+            },
+            SecurityBacking::Work {
+                difficulty_bits: 80,
+            },
+        ];
+        for backing in backings {
+            let policy = DomainCeilingPolicy {
+                backing,
+                bond_haircut_bps: 10_000,
+                stake_haircut_bps: 10_000,
+                work_window_cap_atoms: u128::MAX,
+                ..DomainCeilingPolicy::default()
+            };
+            let mut guard = BridgeEconomicGuard::new();
+            guard
+                .configure_domain(
+                    42,
+                    policy,
+                    Some(make_bond(Address::from([0xB0; 32]), 7_777)),
+                )
+                .unwrap();
+            assert!(
+                effective_ceiling_atoms(guard.record(42).unwrap()) <= 7_777,
+                "a window never moves more than the bond Budlum can slash"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unbonding_bond_raises_no_ceiling_and_is_withdrawn_only_after_the_wait() {
+        let (mut guard, owner) = bonded_signature_set(10_000);
+        assert_eq!(effective_ceiling_atoms(guard.record(40).unwrap()), 9_000);
+
+        guard.request_unbond(40, &owner, 250).unwrap();
+        assert_eq!(
+            effective_ceiling_atoms(guard.record(40).unwrap()),
+            0,
+            "a bond on its way out backs no new flow"
+        );
+        assert!(
+            guard.check_and_record_flow(40, 1, 251).is_err(),
+            "no flow is admitted against an unbonding bond"
+        );
+        assert!(
+            guard.request_unbond(40, &owner, 260).is_err(),
+            "one unbond request at a time"
+        );
+
+        // Two windows of 100 blocks from height 250.
+        let ready = unbond_ready_at(guard.record(40).unwrap()).unwrap();
+        assert_eq!(ready, 450);
+        assert!(guard.check_withdrawal(40, &owner, ready - 1).is_err());
+        guard.check_withdrawal(40, &owner, ready).unwrap();
+    }
+
+    #[test]
+    fn only_the_owner_unbonds_and_a_frozen_domain_holds_its_bond() {
+        let (mut guard, owner) = bonded_signature_set(10_000);
+        let stranger = Address::from([0xEE; 32]);
+        assert!(guard.request_unbond(40, &stranger, 5).is_err());
+        assert!(
+            guard.check_withdrawal(40, &owner, 10_000).is_err(),
+            "a withdrawal needs an unbond request first"
+        );
+        assert!(
+            guard.request_unbond(99, &owner, 5).is_err(),
+            "unknown domain"
+        );
+
+        guard.request_unbond(40, &owner, 5).unwrap();
+        assert!(guard.check_withdrawal(40, &stranger, 10_000).is_err());
+
+        guard.domains.get_mut(&40).unwrap().status = DomainGuardStatus::FrozenByContradiction {
+            frozen_at_height: 6,
+            evidence_digest: [0xEF; 32],
+        };
+        assert!(
+            matches!(
+                guard.check_withdrawal(40, &owner, 10_000),
+                Err(EconomicGuardError::DomainFrozen { .. })
+            ),
+            "a bond behind a contradicted domain cannot leave"
+        );
+    }
+
+    #[test]
+    fn a_new_bond_clears_the_unbond_request_and_a_policy_change_keeps_it() {
+        let (mut guard, owner) = bonded_signature_set(10_000);
+        guard.request_unbond(40, &owner, 5).unwrap();
+        let bond = guard.record(40).unwrap().prover_bond.clone();
+        guard
+            .configure_domain(40, signature_set_policy(6_000_000, 100), bond)
+            .unwrap();
+        assert_eq!(
+            guard.record(40).unwrap().unbond_requested_at,
+            Some(5),
+            "a policy vote does not cancel the owner's unbond"
+        );
+        guard
+            .configure_domain(
+                40,
+                signature_set_policy(6_000_000, 100),
+                Some(make_bond(owner, 20_000)),
+            )
+            .unwrap();
+        assert_eq!(guard.record(40).unwrap().unbond_requested_at, None);
+    }
+
+    #[test]
+    fn the_unbond_request_moves_the_guard_root() {
+        let (mut guard, owner) = bonded_signature_set(10_000);
+        let before = guard.root();
+        guard.request_unbond(40, &owner, 5).unwrap();
+        assert_ne!(guard.root(), before);
+    }
+
+    #[test]
+    fn a_flow_below_the_minimum_route_is_refused_without_touching_the_window() {
+        let owner = Address::from([0xB0; 32]);
+        let mut guard = BridgeEconomicGuard::new();
+        let policy = DomainCeilingPolicy {
+            min_route_atoms: 500,
+            ..signature_set_policy(3_000_000, 100)
+        };
+        guard
+            .configure_domain(43, policy, Some(make_bond(owner, 10_000)))
+            .unwrap();
+        let root = guard.root();
+        assert!(matches!(
+            guard.check_and_record_flow(43, 499, 5),
+            Err(EconomicGuardError::BelowRouteMinimum {
+                requested_atoms: 499,
+                min_route_atoms: 500,
+                ..
+            })
+        ));
+        assert_eq!(guard.root(), root, "a refused dust flow leaves no trace");
+        guard.check_and_record_flow(43, 500, 5).unwrap();
+    }
+
+    #[test]
+    fn a_ceiling_that_cannot_carry_one_minimum_route_is_refused() {
+        let owner = Address::from([0xB0; 32]);
+        let mut guard = BridgeEconomicGuard::new();
+        let policy = DomainCeilingPolicy {
+            min_route_atoms: 10_000,
+            ..signature_set_policy(3_000_000, 100)
+        };
+        // No bond: the ceiling is zero, the domain is simply closed.
+        guard.configure_domain(44, policy.clone(), None).unwrap();
+        // A 10_000 bond gives a 9_000 ceiling: one minimum route never fits.
+        assert!(matches!(
+            guard.configure_domain(44, policy.clone(), Some(make_bond(owner, 10_000))),
+            Err(EconomicGuardError::InvalidPolicy(_))
+        ));
+        assert!(guard.record(44).unwrap().prover_bond.is_none());
+        guard
+            .configure_domain(44, policy, Some(make_bond(owner, 20_000)))
+            .unwrap();
     }
 }

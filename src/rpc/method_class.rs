@@ -143,6 +143,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_submitCrossDomainMessage", Public, Refused),
     row("bud_getCrossDomainMessage", Public, Read),
     row("bud_getBridgeTransfer", Public, Read),
+    row("bud_getBridgeCeiling", Public, Read),
     row("bud_getRelayerStatus", Public, Read),
     row("bud_getRelayerIntent", Public, Read),
     // Refused; the doors are the `BridgeTx` variants
