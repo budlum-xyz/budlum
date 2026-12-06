@@ -3211,7 +3211,11 @@ impl AccountState {
                 if validator.active {
                     return Err("Active validator key rotation is forbidden".into());
                 }
-                registration.validate(tx.from, tx.chain_id)?;
+                crate::consensus::registration::verify_consensus_keys(
+                    registration,
+                    tx.from,
+                    tx.chain_id,
+                )?;
             }
             TransactionType::Redelegate {
                 from_validator,
@@ -3975,18 +3979,18 @@ impl AccountState {
         seat: &crate::validators::SeatFields,
         chain_id: u64,
     ) -> Result<(), crate::validators::ValidatorError> {
-        crate::core::transaction::ConsensusKeyRegistration {
+        let registration = crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
             leader_commitment: seat.leader_commitment,
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
             pq_public_key: seat.pq_vote_key.clone(),
-        }
-        .validate(*owner, chain_id)
-        .map_err(|message| crate::validators::ValidatorError {
-            code: "validator_seat_keys_invalid",
-            message,
-        })
+        };
+        crate::consensus::registration::verify_consensus_keys(&registration, *owner, chain_id)
+            .map_err(|error| crate::validators::ValidatorError {
+                code: "validator_seat_keys_invalid",
+                message: error.to_string(),
+            })
     }
 
     /// Put a Full validator into the consensus set: keys, stake, readiness and

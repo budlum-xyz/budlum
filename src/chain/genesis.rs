@@ -765,14 +765,17 @@ impl GenesisConfig {
                     keys.validator
                 ));
             }
-            keys.registration
-                .validate(keys.validator, self.chain_id)
-                .map_err(|error| {
-                    format!(
-                        "Invalid genesis consensus keys for {}: {error}",
-                        keys.validator
-                    )
-                })?;
+            crate::consensus::registration::verify_consensus_keys(
+                &keys.registration,
+                keys.validator,
+                self.chain_id,
+            )
+            .map_err(|error: crate::consensus::registration::RegistrationError| {
+                format!(
+                    "Invalid genesis consensus keys for {}: {error}",
+                    keys.validator
+                )
+            })?;
         }
 
         if network == Network::Mainnet {
@@ -977,10 +980,12 @@ impl GenesisConfig {
                     .iter()
                     .find(|keys| keys.validator == *validator)
                 {
-                    if keys
-                        .registration
-                        .validate(*validator, self.chain_id)
-                        .is_ok()
+                    if crate::consensus::registration::verify_consensus_keys(
+                        &keys.registration,
+                        *validator,
+                        self.chain_id,
+                    )
+                    .is_ok()
                     {
                         // A genesis seat elects from the first block: there
                         // is no earlier epoch to wait out the activation delay.

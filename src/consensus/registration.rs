@@ -1,213 +1,241 @@
-//! WIRING: unwired - `verify_registration` is reached only from the registration tests in this tree.
+//! The validator key binding rule: the one check that decides whether a
+//! consensus key registration may be attached to a validator address.
 //!
-//! The block path validates registrations through its own inline check.
-//! This module defines the validator key binding of a registration.
+//! Mempool admission and block validation in `Blockchain`, the account-state
+//! transition and the executor all call [`verify_consensus_keys`]; there is no
+//! second definition. The sender's transaction signature binds the address to
+//! the registration it carries. This rule binds the rest:
 //!
-//! A validator's address is its Ed25519 public key. Its primary signing key is ML-DSA-65. The
-//! registration binds the two with two signatures over one payload: the Ed25519 key signs that
-//! it claims the ML-DSA-65 key, and the ML-DSA-65 key signs that it accepts the Ed25519 key. Either
-//! signature alone would let one key holder attach a key it does not control, so both are
-//! required, and the payload carries the chain id so a binding made for one chain is no use on
-//! another.
+//! - the BLS key is of the pinned RFC 9380 suite and proves possession of its
+//!   secret with a proof of possession over the validator address and the
+//!   chain id, so a key registered for one address or one chain is no use for
+//!   another;
+//! - the leader commitment is a chain head that is not all zero, over a chain
+//!   whose length is between one and the election chain length;
+//! - the PQ key is a well-formed key of the validator suite.
 
-use sha3::{Digest, Sha3_256};
+use crate::chain::finality::{verify_pop, ValidatorEntry, BLS_SCHEME_RFC9380_V1};
+use crate::consensus::hash_chain_election::ELECTION_CHAIN_LENGTH;
+use crate::core::address::Address;
+use crate::core::transaction::ConsensusKeyRegistration;
 
-use crate::crypto::ctx;
-use crate::crypto::pq;
-use crate::crypto::primitives::verify_signature;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
-
-const BINDING_TAG: &[u8] = b"BDLM_VALIDATOR_BINDING_V1";
-
-/// Why a registration was refused.
+/// Why a consensus key registration was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationError {
-    /// The chain id is zero (uninitialized network identifier).
-    InvalidChainId,
-    /// The Ed25519 address is not 32 bytes or is all zeros.
-    BadAddress,
-    /// The Ed25519 scheme is not active for verification in the status registry.
-    Ed25519SchemeDisabled,
-    /// The Ed25519 signature over the binding payload is invalid.
-    Ed25519Signature,
-    /// The ML-DSA-65 key or signature over the binding payload is invalid or not verifiable.
-    PqSignature(String),
+    /// The registration names a BLS suite other than the pinned one.
+    BlsScheme(String),
+    /// The leader commitment is all zero.
+    ZeroLeaderCommitment,
+    /// The leader chain length is zero or above the election chain length.
+    LeaderChainLength(u64),
+    /// The BLS key or its proof of possession does not verify for this
+    /// address and chain.
+    ProofOfPossession,
+    /// The PQ key is not a well-formed key of the validator suite.
+    PqKey(String),
 }
 
-/// A validator key registration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyRegistration {
-    /// The validator address: the Ed25519 public key.
-    pub ed25519_public_key: Vec<u8>,
-    /// The ML-DSA-65 public key.
-    pub pq_public_key: Vec<u8>,
-    /// Ed25519 signature over [`binding_payload`].
-    pub ed25519_signature: Vec<u8>,
-    /// ML-DSA-65 signature over [`binding_payload`], context `BDLM/KEY_BINDING/V1`.
-    pub pq_signature: Vec<u8>,
+impl std::fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BlsScheme(got) => {
+                write!(f, "Expected BLS scheme {BLS_SCHEME_RFC9380_V1}, got {got}")
+            }
+            Self::ZeroLeaderCommitment => f.write_str("The leader commitment must not be all zero"),
+            Self::LeaderChainLength(_) => {
+                f.write_str("The leader commitment chain length is out of range")
+            }
+            Self::ProofOfPossession => {
+                f.write_str("BLS public key or RFC 9380 proof of possession is invalid")
+            }
+            Self::PqKey(reason) => f.write_str(reason),
+        }
+    }
 }
 
-fn push_field(hasher: &mut Sha3_256, field: &[u8]) {
-    hasher.update((field.len() as u64).to_le_bytes());
-    hasher.update(field);
+impl std::error::Error for RegistrationError {}
+
+impl From<RegistrationError> for String {
+    fn from(error: RegistrationError) -> Self {
+        error.to_string()
+    }
 }
 
-/// The digest both keys sign: tag, chain id and the two public keys, length prefixed.
-#[must_use]
-pub fn binding_payload(chain_id: u64, ed25519_public_key: &[u8], pq_public_key: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha3_256::new();
-    push_field(&mut hasher, BINDING_TAG);
-    hasher.update(chain_id.to_le_bytes());
-    push_field(&mut hasher, ed25519_public_key);
-    push_field(&mut hasher, pq_public_key);
-    hasher.finalize().into()
-}
-
-/// Verifies both signatures of a registration under the scheme statuses of the chain.
+/// Checks a consensus key registration for `validator` on `chain_id`.
 ///
 /// # Errors
 ///
-/// [`RegistrationError`] naming the first check that failed. Both signatures are required.
-pub fn verify_registration(
-    registry: &SchemeStatusRegistry,
+/// [`RegistrationError`] naming the first check that failed, in the order the
+/// module header lists them.
+pub fn verify_consensus_keys(
+    registration: &ConsensusKeyRegistration,
+    validator: Address,
     chain_id: u64,
-    registration: &KeyRegistration,
 ) -> Result<(), RegistrationError> {
-    if chain_id == 0 {
-        return Err(RegistrationError::InvalidChainId);
+    if registration.scheme_id != BLS_SCHEME_RFC9380_V1 {
+        return Err(RegistrationError::BlsScheme(registration.scheme_id.clone()));
     }
-    if registration.ed25519_public_key.len() != 32
-        || registration.ed25519_public_key.iter().all(|&b| b == 0)
-    {
-        return Err(RegistrationError::BadAddress);
+    let leader = &registration.leader_commitment;
+    if leader.commitment == [0u8; 32] {
+        return Err(RegistrationError::ZeroLeaderCommitment);
     }
-    if !registry
-        .scheme_status(SchemeId::ED25519)
-        .is_some_and(crate::crypto::scheme::SchemeStatus::verifies)
-    {
-        return Err(RegistrationError::Ed25519SchemeDisabled);
+    if leader.length == 0 || leader.length > ELECTION_CHAIN_LENGTH {
+        return Err(RegistrationError::LeaderChainLength(leader.length));
     }
-    let payload = binding_payload(
-        chain_id,
-        &registration.ed25519_public_key,
-        &registration.pq_public_key,
-    );
-    verify_signature(
-        &payload,
-        &registration.ed25519_signature,
-        &registration.ed25519_public_key,
-    )
-    .map_err(|_| RegistrationError::Ed25519Signature)?;
-    pq::verify_in(
-        registry,
-        SchemeId::ML_DSA_65,
-        &registration.pq_public_key,
-        &payload,
-        ctx::KEY_BINDING_V1,
-        &registration.pq_signature,
-    )
-    .map_err(|e| RegistrationError::PqSignature(e.to_string()))
+    let entry = ValidatorEntry {
+        address: validator,
+        stake: 0,
+        bls_public_key: registration.bls_public_key.clone(),
+        pop_signature: registration.pop_signature.clone(),
+        pq_public_key: registration.pq_public_key.clone(),
+    };
+    if !verify_pop(&entry, chain_id) {
+        return Err(RegistrationError::ProofOfPossession);
+    }
+    crate::crypto::primitives::PqKeyPair::validate_public_key(&registration.pq_public_key)
+        .map_err(|error| RegistrationError::PqKey(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::crypto::primitives::ValidatorKeys;
 
-    const PQ_SEED: [u8; 32] = [21; 32];
+    const CHAIN: u64 = crate::core::transaction::DEFAULT_CHAIN_ID;
 
-    fn registration(chain_id: u64) -> KeyRegistration {
-        let ed = SigningKey::from_bytes(&[22; 32]);
-        let ed_pk = ed.verifying_key().to_bytes().to_vec();
-        let pq_pk = pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &PQ_SEED).expect("pq key");
-        let payload = binding_payload(chain_id, &ed_pk, &pq_pk);
-        let ed_sig = ed.sign(&payload).to_bytes().to_vec();
-        let pq_sig = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_65,
-            &PQ_SEED,
-            &payload,
-            ctx::KEY_BINDING_V1,
-            &[0; 32],
-        )
-        .expect("pq sig");
-        KeyRegistration {
-            ed25519_public_key: ed_pk,
-            pq_public_key: pq_pk,
-            ed25519_signature: ed_sig,
-            pq_signature: pq_sig,
+    fn honest() -> (Address, ConsensusKeyRegistration) {
+        let keys = ValidatorKeys::generate().expect("validator keys");
+        let registration = keys
+            .consensus_key_registration(CHAIN)
+            .expect("registration");
+        (keys.address(), registration)
+    }
+
+    /// Every way a registration can be wrong, and the honest one, with the
+    /// address and chain it is checked against.
+    fn corpus() -> Vec<(&'static str, Address, u64, ConsensusKeyRegistration)> {
+        let (address, good) = honest();
+        let (other_address, other) = honest();
+        let mut cases = vec![
+            ("honest", address, CHAIN, good.clone()),
+            ("other honest", other_address, CHAIN, other.clone()),
+            ("another address", other_address, CHAIN, good.clone()),
+            ("another chain", address, CHAIN + 1, good.clone()),
+            ("chain zero", address, 0, good.clone()),
+        ];
+        let mut case = good.clone();
+        case.scheme_id = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_".into();
+        cases.push(("another BLS suite", address, CHAIN, case));
+        let mut case = good.clone();
+        case.leader_commitment.commitment = [0; 32];
+        cases.push(("zero leader commitment", address, CHAIN, case));
+        let mut case = good.clone();
+        case.leader_commitment.length = 0;
+        cases.push(("empty leader chain", address, CHAIN, case));
+        let mut case = good.clone();
+        case.leader_commitment.length = ELECTION_CHAIN_LENGTH;
+        cases.push(("longest leader chain", address, CHAIN, case));
+        let mut case = good.clone();
+        case.leader_commitment.length = ELECTION_CHAIN_LENGTH + 1;
+        cases.push(("too long leader chain", address, CHAIN, case));
+        let mut case = good.clone();
+        case.bls_public_key = other.bls_public_key.clone();
+        cases.push(("borrowed BLS key", address, CHAIN, case));
+        let mut case = good.clone();
+        case.pop_signature = other.pop_signature.clone();
+        cases.push(("borrowed proof of possession", address, CHAIN, case));
+        let mut case = good.clone();
+        case.pop_signature.clear();
+        cases.push(("missing proof of possession", address, CHAIN, case));
+        let mut case = good.clone();
+        case.bls_public_key = vec![0; 96];
+        cases.push(("zero BLS key", address, CHAIN, case));
+        let mut case = good.clone();
+        case.pq_public_key.truncate(case.pq_public_key.len() - 1);
+        cases.push(("short PQ key", address, CHAIN, case));
+        let mut case = good.clone();
+        case.pq_public_key.clear();
+        cases.push(("missing PQ key", address, CHAIN, case));
+        let mut case = good;
+        case.pq_public_key = other.pq_public_key;
+        cases.push(("another validator's PQ key", address, CHAIN, case));
+        cases
+    }
+
+    /// The block path's own check and this rule give the same verdict, with
+    /// the same message, on every case of the corpus.
+    #[test]
+    fn the_rule_agrees_with_the_block_path_check_on_every_case() {
+        for (name, address, chain_id, registration) in corpus() {
+            let inline = registration.validate(address, chain_id);
+            let single =
+                verify_consensus_keys(&registration, address, chain_id).map_err(String::from);
+            assert_eq!(inline, single, "{name}");
         }
     }
 
     #[test]
-    fn a_registration_with_both_signatures_verifies() {
-        let reg = registration(7);
-        assert_eq!(
-            verify_registration(&SchemeStatusRegistry::genesis(), 7, &reg),
-            Ok(())
-        );
+    fn an_honest_registration_verifies() {
+        let (address, registration) = honest();
+        assert_eq!(verify_consensus_keys(&registration, address, CHAIN), Ok(()));
     }
 
     #[test]
-    fn a_binding_made_for_another_chain_is_refused() {
-        let reg = registration(7);
-        assert!(verify_registration(&SchemeStatusRegistry::genesis(), 8, &reg).is_err());
-    }
-
-    #[test]
-    fn a_missing_ed25519_signature_is_refused() {
-        let mut reg = registration(7);
-        reg.ed25519_signature = vec![0; 64];
-        assert_eq!(
-            verify_registration(&SchemeStatusRegistry::genesis(), 7, &reg),
-            Err(RegistrationError::Ed25519Signature)
-        );
-    }
-
-    #[test]
-    fn a_missing_pq_signature_is_refused() {
-        let mut reg = registration(7);
-        reg.pq_signature = vec![0; reg.pq_signature.len()];
-        assert!(matches!(
-            verify_registration(&SchemeStatusRegistry::genesis(), 7, &reg),
-            Err(RegistrationError::PqSignature(_))
-        ));
-    }
-
-    #[test]
-    fn a_swapped_pq_key_is_refused() {
-        let mut reg = registration(7);
-        reg.pq_public_key =
-            pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &[99; 32]).expect("other key");
-        assert!(verify_registration(&SchemeStatusRegistry::genesis(), 7, &reg).is_err());
-    }
-
-    #[test]
-    fn registration_refuses_zero_chain_id_and_retired_ed25519_scheme() {
-        let zero_chain = registration(0);
-        assert!(
-            verify_registration(&SchemeStatusRegistry::genesis(), 0, &zero_chain).is_err(),
-            "chain_id 0 must never be accepted for validator key registration"
-        );
-
-        let reg = registration(7);
-        let mut statuses = SchemeStatusRegistry::genesis();
-        statuses
-            .transition_scheme(
-                SchemeId::ED25519,
-                crate::crypto::scheme::SchemeStatus::Deprecated,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
-            )
-            .expect("deprecate ed25519");
-        statuses
-            .transition_scheme(
-                SchemeId::ED25519,
-                crate::crypto::scheme::SchemeStatus::Disabled,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
-            )
-            .expect("disable ed25519");
-        assert!(
-            verify_registration(&statuses, 7, &reg).is_err(),
-            "disabled Ed25519 scheme must refuse registration verification"
-        );
+    fn each_refusal_names_its_check() {
+        let expected = [
+            ("another address", RegistrationError::ProofOfPossession),
+            ("another chain", RegistrationError::ProofOfPossession),
+            (
+                "another BLS suite",
+                RegistrationError::BlsScheme("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_".into()),
+            ),
+            (
+                "zero leader commitment",
+                RegistrationError::ZeroLeaderCommitment,
+            ),
+            (
+                "empty leader chain",
+                RegistrationError::LeaderChainLength(0),
+            ),
+            (
+                "too long leader chain",
+                RegistrationError::LeaderChainLength(ELECTION_CHAIN_LENGTH + 1),
+            ),
+            ("borrowed BLS key", RegistrationError::ProofOfPossession),
+            (
+                "borrowed proof of possession",
+                RegistrationError::ProofOfPossession,
+            ),
+            (
+                "missing proof of possession",
+                RegistrationError::ProofOfPossession,
+            ),
+            ("zero BLS key", RegistrationError::ProofOfPossession),
+        ];
+        let corpus = corpus();
+        for (name, error) in expected {
+            let (_, address, chain_id, registration) = corpus
+                .iter()
+                .find(|(case, ..)| *case == name)
+                .expect("case in corpus");
+            assert_eq!(
+                verify_consensus_keys(registration, *address, *chain_id),
+                Err(error),
+                "{name}"
+            );
+        }
+        for name in ["short PQ key", "missing PQ key"] {
+            let (_, address, chain_id, registration) = corpus
+                .iter()
+                .find(|(case, ..)| *case == name)
+                .expect("case in corpus");
+            assert!(
+                matches!(
+                    verify_consensus_keys(registration, *address, *chain_id),
+                    Err(RegistrationError::PqKey(_))
+                ),
+                "{name}"
+            );
+        }
     }
 }

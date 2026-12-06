@@ -52,6 +52,17 @@ ctx::FILIZ_V1 | context constant renamed to `HCLE_V1` with the module rename | p
 key_set_preimage::update_consensus_keys_sha3 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
 key_set_preimage::update_consensus_keys_sha2 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
 
+# The validator key binding rule has one definition. The block path, the
+# account state, the executor and genesis call
+# `consensus::registration::verify_consensus_keys`; the inline method on the
+# registration type is gone from the public API, and the Ed25519 and ML-DSA
+# dual-signature binding that only tests reached is removed with its types.
+ConsensusKeyRegistration::validate | method removed; `consensus::registration::verify_consensus_keys` is the single binding rule | pull request #247
+consensus::registration::verify_registration | removed with the dual-signature binding no transaction carried; the transaction signature binds the sender address | pull request #247
+consensus::registration::KeyRegistration | removed with the dual-signature binding | pull request #247
+consensus::registration::binding_payload | removed with the dual-signature binding | pull request #247
+consensus::registration::RegistrationError | variants now name the checks of the single binding rule (BLS suite, leader commitment, chain length, proof of possession, PQ key) | pull request #247
+
 # PR12 intentional breakages: every entry is a security hardening fix
 # that changes a public API before mainnet, approved by the corresponding
 # BLG decision recorded on PR #9's decision comment (decision). The 0.x line

@@ -4743,7 +4743,13 @@ impl Blockchain {
                     }
                     Some(_) => {}
                 }
-                if registration.validate(tx.from, tx.chain_id).is_err() {
+                if crate::consensus::registration::verify_consensus_keys(
+                    registration,
+                    tx.from,
+                    tx.chain_id,
+                )
+                .is_err()
+                {
                     reasons.push("invalid_consensus_keys".to_string());
                 }
             }

@@ -500,8 +500,12 @@ pub struct ConsensusKeyRegistration {
     pub pq_public_key: Vec<u8>,
 }
 
+#[cfg(test)]
 impl ConsensusKeyRegistration {
-    pub fn validate(&self, validator: Address, chain_id: u64) -> Result<(), String> {
+    /// The check the block path ran inline before the binding rule moved to
+    /// `consensus::registration`. Kept only as the reference the agreement
+    /// test compares that rule against.
+    pub(crate) fn validate(&self, validator: Address, chain_id: u64) -> Result<(), String> {
         if self.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1 {
             return Err(format!(
                 "Expected BLS scheme {}, got {}",

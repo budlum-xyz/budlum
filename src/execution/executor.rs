@@ -856,9 +856,14 @@ impl Executor {
                         "Consensus key registration requires zero amount/recipient and empty data",
                     ));
                 }
-                registration
-                    .validate(tx.from, tx.chain_id)
-                    .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                crate::consensus::registration::verify_consensus_keys(
+                    &registration,
+                    tx.from,
+                    tx.chain_id,
+                )
+                .map_err(|error| {
+                    BudlumError::validation("invalid_consensus_keys", error.to_string())
+                })?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
                 let min_stake = if delegated_stake > 0 {
