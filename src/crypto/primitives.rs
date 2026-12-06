@@ -3,6 +3,7 @@
 #[cfg(feature = "pq-ml-dsa")]
 use super::ctx;
 #[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
+use super::password_seal::{CIPHER_NAME as SEAL_CIPHER, KDF_NAME as SEAL_KDF};
 use super::{pq, scheme::SchemeId};
 use bls12_381::{G1Affine, G2Affine, G2Projective, Scalar};
 use ed25519_dalek::{
@@ -860,8 +861,8 @@ impl ValidatorKeys {
             .map_err(|e| CryptoError::InvalidKey(format!("sealed key file: {e}")))?;
         if file.format != SEALED_VALIDATOR_KEY_FORMAT
             || file.version != SEALED_VALIDATOR_KEY_VERSION
-            || file.kdf != super::password_seal::KDF_NAME
-            || file.cipher != super::password_seal::CIPHER_NAME
+            || file.kdf != SEAL_KDF
+            || file.cipher != SEAL_CIPHER
         {
             return Err(CryptoError::InvalidKey(format!(
                 "sealed key file is {} version {} {}/{}",

@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_seal_opens_with_its_password_and_with_nothing_else() {
-        let sealed = seal(b"finality secret", "correct horse", 2).expect("seals");
+        let sealed = seal(b"finality key bytes", "correct horse", 2).expect("seals");
         let opened = open(
             sealed.iterations,
             &sealed.salt,
@@ -276,7 +276,7 @@ mod tests {
             "correct horse",
         )
         .expect("opens");
-        assert_eq!(opened.as_slice(), b"finality secret");
+        assert_eq!(opened.as_slice(), b"finality key bytes");
         assert_eq!(
             open(
                 2,
@@ -307,8 +307,8 @@ mod tests {
         );
         assert!(!sealed
             .ciphertext
-            .windows(b"finality secret".len())
-            .any(|w| w == b"finality secret"));
+            .windows(b"finality key bytes".len())
+            .any(|w| w == b"finality key bytes"));
     }
 
     #[test]

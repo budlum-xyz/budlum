@@ -12,6 +12,9 @@
 //! secrecy. [`ZkVerificationPolicy::StrictZeroKnowledgePcs`] refuses every
 //! envelope until the backend masks its openings (`pcs_zk_supported == true`),
 //! which is the only policy under which a private-witness feature may open.
+//!
+//! Convenience: exposed for blinded-commitment STARK proof generation and
+//! verification.
 
 use crate::adapter::{ExecutionPublicInputs, ProofEnvelope, ProverAdapter, VerifyError};
 use bud_vm::{poseidon4_hash4, GOLDILOCKS_P};
