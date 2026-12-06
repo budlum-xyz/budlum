@@ -474,6 +474,14 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     data: bincode_payload_or_log("LaneTx", lane_tx),
                 })),
             ),
+            TransactionType::AuthPolicy(policy_tx) => (
+                pb::ProtoTransactionType::AuthPolicy as i32,
+                Some(pb::proto_transaction::TypePayload::AuthPolicy(
+                    pb::ProtoAuthPolicyTx {
+                        data: bincode_payload_or_log("AuthPolicyTx", policy_tx.as_ref()),
+                    },
+                )),
+            ),
             TransactionType::VerifyStark(verify_tx) => (
                 pb::ProtoTransactionType::VerifyStark as i32,
                 Some(pb::proto_transaction::TypePayload::VerifyStark(
@@ -1586,6 +1594,16 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     decode_bounded_bincode(&payload.data, MAX_LANE_TX_BYTES)
                         .map_err(|e| format!("Invalid lane transaction payload: {e}"))?,
                 )
+            }
+            pb::ProtoTransactionType::AuthPolicy => {
+                let payload = match proto.type_payload {
+                    Some(pb::proto_transaction::TypePayload::AuthPolicy(p)) => p,
+                    _ => return Err("Missing or mismatched AuthPolicy payload".into()),
+                };
+                TransactionType::AuthPolicy(Box::new(
+                    decode_bounded_bincode(&payload.data, MAX_LANE_TX_BYTES)
+                        .map_err(|e| format!("Invalid policy change payload: {e}"))?,
+                ))
             }
             pb::ProtoTransactionType::VerifyStark => {
                 let payload = match proto.type_payload {

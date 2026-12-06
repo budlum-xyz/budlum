@@ -814,6 +814,10 @@ pub struct AccountState {
     /// rows roll over symmetrically (the note pool) use only the aggregate
     /// ledger above.
     pub pool_deposit_rows: BTreeMap<String, (Address, u64)>,
+    /// Account policies: the keys every policy-signed transaction is held
+    /// to, and each device's leaf counter. Rooted (`auth_policy_v1`) and
+    /// snapshotted (schema 18).
+    pub auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry,
     /// The settlement registries (the external-domain intake first): state
     /// that used to live on `Blockchain`, outside the state root, written by
     /// operator RPCs. Written only by block execution now, and folded into
@@ -1054,6 +1058,7 @@ impl AccountState {
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: BTreeMap::new(),
             pool_deposit_rows: BTreeMap::new(),
+            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
             fee_distributions: Vec::new(),
@@ -1127,6 +1132,7 @@ impl AccountState {
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: BTreeMap::new(),
             pool_deposit_rows: BTreeMap::new(),
+            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
             fee_distributions: Vec::new(),
@@ -1210,6 +1216,7 @@ impl AccountState {
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: BTreeMap::new(),
             pool_deposit_rows: BTreeMap::new(),
+            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
             fee_distributions: Vec::new(),
@@ -1354,6 +1361,7 @@ impl AccountState {
             external_bond_escrow: snapshot.external_bond_escrow.clone().unwrap_or_default(),
             pool_deposit_escrow: snapshot.pool_deposit_escrow.clone().unwrap_or_default(),
             pool_deposit_rows: snapshot.pool_deposit_rows.clone().unwrap_or_default(),
+            auth_policies: snapshot.auth_policies.clone().unwrap_or_default(),
             settlement: snapshot.settlement.clone().unwrap_or_default(),
             base_fee: snapshot.base_fee,
             fee_distributions: Vec::new(),
@@ -2676,6 +2684,17 @@ impl AccountState {
                 }
                 if !tx.verify_in(&self.scheme_registry) {
                     return Err("Invalid signature".into());
+                }
+                // A policy signature verified on its own; the state holds its
+                // keys to the sender's policy and its leaf to the device's
+                // counter.
+                if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V9 {
+                    let (keys, leaf) = tx
+                        .policy_witness()
+                        .ok_or_else(|| "malformed policy witness".to_string())?;
+                    self.auth_policies
+                        .check(&tx.from, &keys, leaf, tx.chain_id)
+                        .map_err(|e| format!("account policy: {e}"))?;
                 }
             }
         }
@@ -6400,6 +6419,7 @@ impl AccountState {
         tree.insert("validator_directory_v1", self.validator_directory.root());
         tree.insert("bud_v1", self.bud.state_root());
         tree.insert("key_release_v1", self.bud.key_release_root());
+        tree.insert("auth_policy_v1", self.auth_policies.root());
         tree.insert("uel_execution_v1", self.execution_state.execution_root());
         tree.insert(
             "external_roots_v1",

@@ -73,6 +73,15 @@ pub const V7_WITNESS_RECOVERY: u8 = 2;
 /// travels in `signer_public_key` (32 bytes).
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const SIGNATURE_VERSION_V8: u32 = 8;
+/// The account policy form (`crate::crypto::auth_policy`).
+///
+/// `signer_public_key` carries the policy keys the signature reveals (the
+/// Ed25519 key, the ML-DSA-87 key, the signing device's BPQS key and the root
+/// key digest) and `signature` carries one signature in each of the three
+/// domains with the device leaf it spends. The signature is checked here on
+/// its own; the account state holds the keys to the sender's policy and the
+/// leaf to the device's counter (`AuthPolicyRegistry::check`).
+pub const SIGNATURE_VERSION_V9: u32 = 9;
 /// The explicit profile id of V8 authorizations. Missing or different ids are
 /// refused; the verifier never infers the profile from a length.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -858,6 +867,12 @@ pub enum TransactionType {
     /// amount is the bond of a registration and zero otherwise. Appended last
     /// because `bincode` encodes the variant index.
     Lane(crate::consensus::ldf::lane_tx::LaneTx),
+    /// An account policy change, authorized by the account's root key: add
+    /// or remove a device, replace the Ed25519 and ML-DSA-87 keys, or replace
+    /// the root key. Any sender may carry it and pay its fee, so an account
+    /// that lost every device recovers through its root key alone. Appended
+    /// last because `bincode` encodes the variant index.
+    AuthPolicy(Box<crate::account_abstraction::auth_policy::AuthPolicyTx>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1512,7 +1527,9 @@ impl Transaction {
         encode_transaction_type_payload(&self.tx_type, &mut preimage);
 
         let mut hasher = Sha3_256::new();
-        let domain = if self.signature_version == SIGNATURE_VERSION_V8 {
+        let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
+            b"BDLM_TX_V9".as_slice()
+        } else if self.signature_version == SIGNATURE_VERSION_V8 {
             b"BDLM_TX_V8".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V7 {
             b"BDLM_TX_V7".as_slice()
@@ -1950,6 +1967,82 @@ impl Transaction {
         }
     }
 
+    /// Sign under the sender's account policy (V9) with the device leaf
+    /// `leaf`. `from` is kept: the caller names the account (its Address V4),
+    /// and the account state holds the revealed keys to it.
+    ///
+    /// # Errors
+    ///
+    /// A message when the leaf is spent or out of range, or a component
+    /// cannot sign.
+    pub fn sign_v9(
+        &mut self,
+        signer: &mut crate::crypto::auth_policy::PolicySigner,
+        leaf: u32,
+        rnd: &[u8; 32],
+    ) -> Result<(), String> {
+        self.signature_version = SIGNATURE_VERSION_V9;
+        self.authorization = None;
+        self.signer_public_key = signer.keys().encode();
+        let signing_hash = self.signing_hash();
+        let signature = signer
+            .sign(crate::crypto::ctx::TX_V9, &signing_hash, leaf, rnd)
+            .map_err(|e| e.to_string())?;
+        self.signature = Some(signature.encode());
+        self.hash = self.calculate_hash();
+        Ok(())
+    }
+
+    /// The policy keys and the device leaf of a V9 transaction, `None` for any
+    /// other form or a malformed witness.
+    #[must_use]
+    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
+        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
+        if self.signature_version != SIGNATURE_VERSION_V9 {
+            return None;
+        }
+        let keys = PolicyKeys::decode(&self.signer_public_key).ok()?;
+        let signature = PolicySignature::decode(self.signature.as_deref()?).ok()?;
+        Some((keys, signature.leaf))
+    }
+
+    /// The V9 verifier: the three domain signatures over the signing hash,
+    /// all required. A public network refuses the test device row.
+    fn verify_v9(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
+        use crate::crypto::auth_policy::{verify_in, DeviceRow, PolicyKeys, PolicySignature};
+        if self.authorization.is_some() {
+            debug!("a V9 transaction carries no multisig authorization");
+            return false;
+        }
+        let Ok(keys) = PolicyKeys::decode(&self.signer_public_key) else {
+            debug!("V9 policy keys are malformed");
+            return false;
+        };
+        let Some(Ok(signature)) = self.signature.as_deref().map(PolicySignature::decode) else {
+            debug!("V9 policy signature is missing or malformed");
+            return false;
+        };
+        if keys.device.row == DeviceRow::TestFast
+            && crate::account_abstraction::auth_policy::is_public_network(self.chain_id)
+        {
+            debug!("a public network refuses the test device row");
+            return false;
+        }
+        match verify_in(
+            registry,
+            &keys,
+            crate::crypto::ctx::TX_V9,
+            &self.signing_hash(),
+            &signature,
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                debug!("V9 policy signature refused: {e}");
+                false
+            }
+        }
+    }
+
     /// Sign as a V8 composite multisig transaction.
     ///
     /// `owners` is the whole owner set, `signers` the keys that sign (at most
@@ -2230,7 +2323,8 @@ impl Transaction {
         // free, so a crafted zero-address transaction with a recomputed hash
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
-        if self.signature_version != SIGNATURE_VERSION_V8
+        if self.signature_version != SIGNATURE_VERSION_V9
+            && self.signature_version != SIGNATURE_VERSION_V8
             && self.signature_version != SIGNATURE_VERSION_V7
             && self.signature_version != SIGNATURE_VERSION_V6
             && self.signature_version != SIGNATURE_VERSION_V5
@@ -2259,6 +2353,7 @@ impl Transaction {
         // They stay valid on devnet and testnet.
         if self.signature_version != SIGNATURE_VERSION_V7
             && self.signature_version != SIGNATURE_VERSION_V8
+            && self.signature_version != SIGNATURE_VERSION_V9
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
         {
@@ -2267,6 +2362,9 @@ impl Transaction {
                 self.signature_version
             );
             return false;
+        }
+        if self.signature_version == SIGNATURE_VERSION_V9 {
+            return self.verify_v9(registry);
         }
         if self.signature_version == SIGNATURE_VERSION_V7 {
             if self.signer_public_key.first() == Some(&V7_WITNESS_RECOVERY) {
@@ -2576,6 +2674,16 @@ impl Transaction {
                     return false;
                 }
             }
+            TransactionType::AuthPolicy(_) => {
+                if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
+                    debug!("A policy change requires zero amount, zero recipient and empty data");
+                    return false;
+                }
+                if self.fee == 0 {
+                    debug!("Policy change fee cannot be 0 (cost-floor)");
+                    return false;
+                }
+            }
             TransactionType::Lane(lane_tx) => {
                 // Only a registration carries value: its bond.
                 let bonded = matches!(
@@ -2851,6 +2959,11 @@ impl Transaction {
             // A lane write; evidence verifies two LMS signatures.
             TransactionType::Lane(_) => {
                 schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
+            }
+            // One policy write behind an SLH-DSA-SHAKE-256s verification, the
+            // costliest signature on any path.
+            TransactionType::AuthPolicy(_) => {
+                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 8
             }
             TransactionType::RoleBond { .. } => schedule.contract_call_gas,
             // One registry insert behind a relayer-bond lookup: priced like
@@ -3363,6 +3476,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::BnsSetSubdomainContent => 79,
         TransactionType::VerifyStark(_) => 80,
         TransactionType::Lane(_) => 81,
+        TransactionType::AuthPolicy(_) => 82,
     }
 }
 fn encode_chain(chain: ExternalChain, out: &mut Vec<u8>) {
@@ -4114,6 +4228,15 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         TransactionType::Lane(lane_tx) => {
             put_u8(out, 81);
             encode_lane_tx(lane_tx, out);
+        }
+        // The whole payload is signed: its canonical bincode bytes,
+        // length-prefixed.
+        TransactionType::AuthPolicy(policy_tx) => {
+            put_u8(out, 82);
+            put_bytes(
+                out,
+                &bincode::serialize(policy_tx.as_ref()).unwrap_or_default(),
+            );
         }
         TransactionType::ExternalDomain(external_tx) => {
             put_u8(out, 53);

@@ -626,7 +626,7 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// dropped a registered account would compute a different root, which is why
 /// the field enters the digest under the `>= 16` gate rather than being left
 /// for serde defaults to silently restore as empty.
-pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshotV2MigrationReport {
@@ -822,6 +822,11 @@ pub struct StateSnapshotV2 {
     /// aggregate escrow above).
     #[serde(default)]
     pub pool_deposit_rows: Option<BTreeMap<String, (Address, u64)>>,
+    /// Account policies (schema-18 bump). `#[serde(default)]` so pre-policy
+    /// snapshots load; the field enters the digest under the `>= 18` gate,
+    /// so a pre-18 pinned digest stays byte-exact.
+    #[serde(default)]
+    pub auth_policies: Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
 
     // --- C4 (P2): manifest signature (schema-4 wire). ---
     // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
@@ -1039,6 +1044,7 @@ impl StateSnapshotV2 {
             quantum_accounts: Some(account_state.quantum_accounts.clone()),
             pool_deposit_escrow: Some(account_state.pool_deposit_escrow.clone()),
             pool_deposit_rows: Some(account_state.pool_deposit_rows.clone()),
+            auth_policies: Some(account_state.auth_policies.clone()),
             // `Registry`, `liveness`, and `invalid_votes` are no longer
             // Fields on `AccountState` (ghost-hunted). The struct fields were
             // Already removed above; the live state is recovered by routing
@@ -1257,6 +1263,10 @@ impl StateSnapshotV2 {
         if self.schema_version >= 17 {
             hash_opt_serializable(&mut hasher, &self.pool_deposit_escrow);
             hash_opt_serializable(&mut hasher, &self.pool_deposit_rows);
+        }
+        // --- Account policies (schema-18 bump), gated the same way. ---
+        if self.schema_version >= 18 {
+            hash_opt_serializable(&mut hasher, &self.auth_policies);
         }
         // --- The PoA admission + compliance pair (schema-7 bump, /.
         // Same gate logic as identity and vault: at 6 and
@@ -2896,6 +2906,8 @@ mod tests {
     const SCHEMA16_KEYS: &[&str] = &["quantum_accounts"];
     /// Shared-pool deposit escrow: the schema-17 change.
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
+    /// Account policies: the schema-18 change.
+    const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
     /// the fields it must not lose. `snapshot_hash` is deliberately outside:
@@ -3062,6 +3074,8 @@ mod tests {
             // shared-pool deposit escrow (schema-17 bump: default-filled AND digested)
             "pool_deposit_escrow",
             "pool_deposit_rows",
+            // account policies (schema-18 bump: default-filled AND digested)
+            "auth_policies",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)
@@ -3108,6 +3122,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             2,
@@ -3129,6 +3144,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {
@@ -3247,6 +3263,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             3,
@@ -3266,6 +3283,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {
@@ -3360,6 +3378,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             4,
@@ -3378,6 +3397,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {

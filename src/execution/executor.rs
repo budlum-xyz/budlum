@@ -478,6 +478,19 @@ impl Executor {
         // arm can debit funds, touch a registry or escrow value.
         Self::checked_next_nonce(state.get_nonce(&tx.from))?;
 
+        // A policy-signed transaction spends its device leaf here, in the
+        // same copy of the state as the nonce: the policy opens on the
+        // account's first transaction and the device counter moves past the
+        // leaf. The signature itself was checked at admission.
+        if tx.auth_claim.is_none() {
+            if let Some((keys, leaf)) = tx.policy_witness() {
+                state
+                    .auth_policies
+                    .authorize(&tx.from, &keys, leaf, tx.chain_id)
+                    .map_err(|e| BudlumError::validation("auth_policy", e.to_string()))?;
+            }
+        }
+
         match tx.tx_type {
             TransactionType::Unstake => {
                 if tx.amount == 0 {
@@ -4823,6 +4836,24 @@ impl Executor {
                             })?;
                     }
                 }
+            }
+            TransactionType::AuthPolicy(policy_tx) => {
+                if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
+                    return Err(BudlumError::validation(
+                        "auth_policy_shape",
+                        "a policy change requires zero amount, zero recipient and empty data",
+                    ));
+                }
+                let registry = state.scheme_registry.clone();
+                state
+                    .auth_policies
+                    .apply(&registry, tx.chain_id, policy_tx)
+                    .map_err(|e| BudlumError::validation("auth_policy_refused", e.to_string()))?;
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::Lane(lane_tx) => {
                 if tx.to != Address::zero() || !tx.data.is_empty() {
