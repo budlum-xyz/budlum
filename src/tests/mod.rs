@@ -164,6 +164,8 @@ pub mod tendermint_bisection_door;
 #[cfg(test)]
 pub mod testnet_closed_features;
 #[cfg(test)]
+pub mod testnet_open_features;
+#[cfg(test)]
 pub mod tokenomics;
 pub mod tokenomics_proptest;
 #[cfg(test)]
