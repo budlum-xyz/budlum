@@ -66,7 +66,19 @@ async fn main() {
             .as_ref()
             .expect("validator keys carry BLS");
         let mut validator = budlum_core::core::account::Validator::new(producer_addr, 2_000);
-        validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
+        let chain = budlum_core::consensus::filiz::FilizChain::new_dev(
+            validator_keys.address().0,
+            *validator_keys.filiz_seed,
+        )
+        .expect("development chain");
+        validator.filiz = Some(
+            budlum_core::consensus::filiz::FilizRegistration::at_genesis(
+                validator_keys.address().0,
+                chain.commitment(),
+                chain.length(),
+            )
+            .expect("development chain length"),
+        );
         validator.bls_public_key = bls.public_key.clone();
         validator.pop_signature = bls.generate_pop(chain_id, &producer_addr);
         validator.pq_public_key = validator_keys

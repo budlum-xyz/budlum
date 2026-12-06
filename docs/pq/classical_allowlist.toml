@@ -24,8 +24,8 @@
 # It only falls: a higher count fails (a new classical use with no entry), a lower
 # count fails too and names the number to write. Phases 2 and 3 replace the
 # remaining classical-only uses (V4 transactions, Ed25519 block and snapshot
-# signatures, the sr25519 VRF, the libp2p identity); the cold committee was
-# removed with the anchor and the Root Seal. The baseline is locked at zero
+# signatures, the libp2p identity); the cold committee was removed with the
+# anchor and the Root Seal, and the sr25519 VRF with the Filiz election. The baseline is locked at zero
 # when Phase 3 ends.
 
 unregistered_baseline = 8

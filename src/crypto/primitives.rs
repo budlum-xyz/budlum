@@ -86,8 +86,6 @@ pub struct KeyPair {
     signing_key: SigningKey,
 }
 
-use schnorrkel::Keypair as SchnorrkelKeypair;
-
 #[derive(Clone)]
 pub struct BlsKeypair {
     pub secret_key: Scalar,
@@ -274,7 +272,9 @@ impl BlsKeypair {
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    pub vrf_key: SchnorrkelKeypair,
+    /// The seed of the validator's Filiz Chain, the hash chain it elects
+    /// itself with.
+    pub filiz_seed: Zeroizing<[u8; 32]>,
     pub pq_key: Option<PqKeyPair>,
     pub bls_key: Option<BlsKeypair>,
 }
@@ -459,13 +459,13 @@ impl ValidatorKeys {
     /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
-        let mut csprng = rand_core::OsRng;
-        let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
+        let mut filiz_seed = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, filiz_seed.as_mut());
         let pq_key = Some(PqKeyPair::generate());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
-            vrf_key,
+            filiz_seed,
             pq_key,
             bls_key,
         })
@@ -474,6 +474,20 @@ impl ValidatorKeys {
     #[must_use]
     pub fn address(&self) -> crate::core::address::Address {
         crate::core::address::Address::from(self.sig_key.public_key_bytes())
+    }
+
+    /// The Filiz Chain of these keys on `chain_id`: the full chain on mainnet
+    /// and testnet, the short development chain elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Never for the fixed chain parameters.
+    pub fn filiz_chain(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::consensus::filiz::FilizChain, CryptoError> {
+        crate::consensus::filiz::chain_for_network(self.address().0, *self.filiz_seed, chain_id)
+            .map_err(|e| CryptoError::InvalidKey(format!("Filiz Chain: {e:?}")))
     }
 
     /// The validator suite (`0x0002`) composite key of this key set: its
@@ -498,8 +512,40 @@ impl ValidatorKeys {
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))
     }
 
+    /// A Filiz registration of these keys' development chain, active from the
+    /// first block, for the tests that install a producer by hand.
+    #[cfg(test)]
+    pub(crate) fn dev_filiz(&self) -> crate::consensus::filiz::FilizRegistration {
+        let chain =
+            crate::consensus::filiz::FilizChain::new_dev(self.address().0, *self.filiz_seed)
+                .expect("the development chain parameters are fixed");
+        crate::consensus::filiz::FilizRegistration::at_genesis(
+            self.address().0,
+            chain.commitment(),
+            chain.length(),
+        )
+        .expect("the development chain length is valid")
+    }
+
+    /// The head of these keys' Filiz Chain on `chain_id`, as a genesis
+    /// record or a seat registration carries it.
+    ///
+    /// # Errors
+    ///
+    /// Never for the fixed chain parameters.
+    pub fn leader_commitment(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::validators::LeaderCommitment, CryptoError> {
+        let chain = self.filiz_chain(chain_id)?;
+        Ok(crate::validators::LeaderCommitment {
+            commitment: chain.commitment(),
+            length: chain.length(),
+        })
+    }
+
     /// The public consensus-key registration of these keys on `chain_id`:
-    /// the VRF key, the BLS key with its proof of possession bound to the
+    /// the BLS key with its proof of possession bound to the
     /// chain and the validator's address, and the PQ key. It is what an
     /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
     /// carries; it holds no secret.
@@ -522,7 +568,6 @@ impl ValidatorKeys {
         let address = self.address();
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: self.vrf_key.public.to_bytes().to_vec(),
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             pq_public_key: pq.public_key_bytes().to_vec(),
@@ -532,7 +577,7 @@ impl ValidatorKeys {
     /// Persist validator key material to disk.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional PQ + BLS).
+    /// Contents are **plaintext** (sig + Filiz seed + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
@@ -545,7 +590,7 @@ impl ValidatorKeys {
             path.as_ref().display()
         );
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        bytes.extend_from_slice(&self.vrf_key.to_bytes());
+        bytes.extend_from_slice(self.filiz_seed.as_ref());
         if let Some(pq_key) = &self.pq_key {
             bytes.extend_from_slice(pq_key.public_key_bytes());
             bytes.extend_from_slice(&pq_key.secret_key);
@@ -572,16 +617,16 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
-        if bytes.len() < 128 {
+        if bytes.len() < 64 {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
         let sig_key = KeyPair::from_bytes(&bytes[0..32])?;
-        let vrf_key = SchnorrkelKeypair::from_bytes(&bytes[32..128])
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let mut filiz_seed = Zeroizing::new([0u8; 32]);
+        filiz_seed.copy_from_slice(&bytes[32..64]);
 
         // `cursor` is only advanced by the PQ branch below; with the PQ
         // feature off nothing writes to it, so the `mut` is conditional too.
-        let mut cursor = 128;
+        let mut cursor = 64;
         let pq_key = {
             let pq_pk_len = pq_public_key_len();
             let pq_sk_len = pq::ML_DSA_SEED_LEN;
@@ -612,7 +657,7 @@ impl ValidatorKeys {
 
         Ok(Self {
             sig_key,
-            vrf_key,
+            filiz_seed,
             pq_key,
             bls_key,
         })

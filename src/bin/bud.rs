@@ -1827,6 +1827,10 @@ fn run_validator_init(
         registration: keys
             .consensus_key_registration(chain_id)
             .map_err(|e| format!("consensus keys: {e}"))?,
+        leader_commitment: Some(
+            keys.leader_commitment(chain_id)
+                .map_err(|e| format!("Filiz Chain: {e}"))?,
+        ),
         moniker: moniker.to_string(),
     };
     keys.save(key_file)

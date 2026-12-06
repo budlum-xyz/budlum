@@ -491,7 +491,6 @@ impl RelayerExternalResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusKeyRegistration {
     pub scheme_id: String,
-    pub vrf_public_key: Vec<u8>,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     pub pq_public_key: Vec<u8>,
@@ -506,11 +505,6 @@ impl ConsensusKeyRegistration {
                 self.scheme_id
             ));
         }
-        if self.vrf_public_key.iter().all(|&b| b == 0) {
-            return Err("VRF public key must not be the identity element".into());
-        }
-        schnorrkel::PublicKey::from_bytes(&self.vrf_public_key)
-            .map_err(|_| "VRF public key must be a valid 32-byte Ristretto key".to_string())?;
         let entry = crate::chain::finality::ValidatorEntry {
             address: validator,
             stake: 0,
@@ -2404,7 +2398,6 @@ impl Transaction {
                     return false;
                 }
                 if registration.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1
-                    || registration.vrf_public_key.len() != 32
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
                     || registration.pq_public_key.is_empty()
@@ -3704,7 +3697,6 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
     match seat {
         Some(seat) => {
             put_u8(out, 1);
-            put_bytes(out, &seat.vrf_key);
             put_bytes(out, &seat.pq_vote_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
@@ -3988,7 +3980,6 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         }
         TransactionType::RegisterConsensusKeys(registration) => {
             put_string(out, &registration.scheme_id);
-            put_bytes(out, &registration.vrf_public_key);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
             put_bytes(out, &registration.pq_public_key);
@@ -7494,7 +7485,6 @@ mod v29_signing_tests {
     fn consensus_key_payload_is_canonically_signed() {
         let registration = ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: vec![1; 32],
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
             pq_public_key: vec![4; 64],
@@ -7503,7 +7493,7 @@ mod v29_signing_tests {
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {
             unreachable!();
         };
-        keys.vrf_public_key[0] ^= 1;
+        keys.bls_public_key[0] ^= 1;
         assert!(!tx.verify());
     }
 

@@ -11917,7 +11917,7 @@ mod tests {
 
         let alice_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let alice_key = alice_keys.sig_key.clone();
-        let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
+        let alice_filiz = alice_keys.dev_filiz();
         let alice_bls = alice_keys.bls_key.as_ref().unwrap();
         let alice_bls_pub = alice_bls.public_key.clone();
         let alice_pub = Address::from(alice_key.public_key_bytes());
@@ -11939,7 +11939,7 @@ mod tests {
         blockchain.state.validators.clear();
         blockchain.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
+            v.filiz = Some(alice_filiz.clone());
             v.bls_public_key = alice_bls_pub.clone();
             v.pop_signature = alice_bls_pop.clone();
             v.pq_public_key = alice_pq_pub.clone();
@@ -11983,7 +11983,7 @@ mod tests {
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain2.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
+            v.filiz = Some(alice_filiz.clone());
             v.bls_public_key = alice_bls_pub;
             v.pop_signature = alice_bls_pop;
             v.pq_public_key = alice_pq_pub;
@@ -13400,11 +13400,11 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     // Configured DoubleSign ratio).
     let alice_keys = ValidatorKeys::generate().unwrap();
     let alice_key = alice_keys.sig_key.clone();
-    let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
+    let alice_filiz = alice_keys.dev_filiz();
     let alice_pub = Address::from(alice_key.public_key_bytes());
     blockchain.state.add_validator(alice_pub, 10_000);
     if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-        v.vrf_public_key = alice_vrf_pub;
+        v.filiz = Some(alice_filiz);
     }
 
     let mut b1 = Block::new(10, "prev".into(), vec![]);
@@ -14357,10 +14357,10 @@ mod bond_and_reorg_tests {
                 .to_compressed()
                 .to_vec();
             let support = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-            let vrf_pk = support.vrf_key.public.to_bytes().to_vec();
+            let filiz = support.dev_filiz();
             let pq_kp = support.pq_key.unwrap();
             let addr = Address::from([seed; 32]);
-            (addr, bls_sk, bls_pk, vrf_pk, pq_kp)
+            (addr, bls_sk, bls_pk, filiz, pq_kp)
         };
         let (v1, sk1, pk1, vrf1, pq1) = make_val(11);
         let (v2, sk2, pk2, vrf2, pq2) = make_val(12);
@@ -14368,7 +14368,7 @@ mod bond_and_reorg_tests {
 
         let mut state = AccountState::new();
         // v1 holds 80% of stake; v2 + v3 hold 20% combined (count quorum 2/3, stake < 2/3).
-        for (v, stake, sk, pk, vrf_pk, pq) in [
+        for (v, stake, sk, pk, filiz, pq) in [
             (v1, 8_000u64, &sk1, pk1, vrf1, &pq1),
             (v2, 1_000u64, &sk2, pk2, vrf2, &pq2),
             (v3, 1_000u64, &sk3, pk3, vrf3, &pq3),
@@ -14377,7 +14377,7 @@ mod bond_and_reorg_tests {
             state.add_validator(v, stake);
             let pop_msg = pop_signing_message(45262, &v, &pk);
             let val_entry = state.validators.get_mut(&v).unwrap();
-            val_entry.vrf_public_key = vrf_pk;
+            val_entry.filiz = Some(filiz);
             val_entry.bls_public_key = pk;
             val_entry.pop_signature = sign_bls_pop(sk, &pop_msg);
             val_entry.pq_public_key = pq.public_key_bytes().to_vec();
@@ -14798,7 +14798,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         v.pq_public_key = pq_kp.public_key_bytes().to_vec();
@@ -14871,7 +14870,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         v.pq_public_key = pq_kp.public_key_bytes().to_vec();
@@ -15094,10 +15092,10 @@ mod bond_and_reorg_tests {
                 .to_compressed()
                 .to_vec();
             let support = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-            let vrf_pk = support.vrf_key.public.to_bytes().to_vec();
+            let filiz = support.dev_filiz();
             let pq_kp = support.pq_key.unwrap();
             let addr = Address::from([seed; 32]);
-            (addr, bls_sk, bls_pk, vrf_pk, pq_kp)
+            (addr, bls_sk, bls_pk, filiz, pq_kp)
         };
         let (whale, w_sk, w_pk, w_vrf, _w_pq) = make_val(21);
         let (s1, sk1, pk1, vrf1, pq1) = make_val(22);
@@ -15111,7 +15109,7 @@ mod bond_and_reorg_tests {
         let mut state = AccountState::new();
         // Whale holds >50% of stake (capped at 8/32 seats); 7 small validators hold
         // 24/32 seats (>22 seat quorum) yet only 7/1007 stake (< 2/3 stake quorum).
-        for (v, stake, sk, pk, vrf_pk, pq) in [
+        for (v, stake, sk, pk, filiz, pq) in [
             (whale, 100_000u64, &w_sk, w_pk, w_vrf, &_w_pq),
             (s1, 100u64, &sk1, pk1, vrf1, &pq1),
             (s2, 100u64, &sk2, pk2, vrf2, &pq2),
@@ -15125,7 +15123,7 @@ mod bond_and_reorg_tests {
             state.add_validator(v, stake);
             let pop_msg = pop_signing_message(45262, &v, &pk);
             let entry = state.validators.get_mut(&v).unwrap();
-            entry.vrf_public_key = vrf_pk;
+            entry.filiz = Some(filiz);
             entry.bls_public_key = pk;
             entry.pop_signature = sign_bls_pop(sk, &pop_msg);
             entry.pq_public_key = pq.public_key_bytes().to_vec();

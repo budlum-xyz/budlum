@@ -272,6 +272,11 @@ machine steps, nine tenths of them in `Keccak-f[1600]`, against a prover of abou
 steps a proof, so proof compression of lattice signatures stopped being a target. The tick step
 of the aggregation proof tree is named by a label and its objects are verified natively.
 
+The sr25519 VRF is gone from the consensus key registration, the validator record, the seat
+fields and the key file. A proposer elects itself only with its Filiz Chain (the hash-chain
+leader election): a genesis validator's chain head is part of its genesis record and active
+from the first block, and a later validator registers one with its seat or `RegisterFiliz`.
+
 Not yet on the chain's live path: the block-header fields of the lock, `GlobalBlockHeader`
 version 12, the node running both lanes, the witness gossip channel and the deep-lock archive
 writer. Until they land, the chain's finality remains the BLS12-381 certificate with the

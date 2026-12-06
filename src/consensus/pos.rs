@@ -163,7 +163,7 @@ impl PoSEngine {
     }
 
     /// Produce with `chain` once its commitment is registered and active.
-    /// Until then the engine keeps the VRF path.
+    /// Without one the engine builds the chain of its validator keys.
     #[must_use]
     pub fn with_filiz_chain(mut self, chain: crate::consensus::filiz::FilizChain) -> Self {
         self.filiz_chain = Some(Arc::new(chain));
@@ -181,13 +181,25 @@ impl PoSEngine {
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
+        chain_id: u64,
     ) -> Result<Option<crate::consensus::filiz::Link>, ConsensusError> {
         let Some(commitment) = validator.filiz.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.filiz_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a Filiz Chain this node does not hold".into())
-        })?;
+        let derived;
+        let chain = if let Some(chain) = self.filiz_chain.as_deref() {
+            chain
+        } else {
+            let keys = self.validator_keys.as_ref().ok_or_else(|| {
+                ConsensusError(
+                    "The validator registered a Filiz Chain this node does not hold".into(),
+                )
+            })?;
+            derived = keys
+                .filiz_chain(chain_id)
+                .map_err(|e| ConsensusError(e.to_string()))?;
+            &derived
+        };
         let reveal = chain
             .reveal_for_remaining(commitment.remaining())
             .map_err(|e| ConsensusError(format!("Filiz reveal unavailable: {e:?}")))?;
@@ -661,7 +673,8 @@ impl PoSEngine {
                                 now_millis(),
                             )
                         });
-                        let filiz_reveal = self.own_filiz_reveal(validator, epoch)?;
+                        let filiz_reveal =
+                            self.own_filiz_reveal(validator, epoch, block.chain_id)?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -672,33 +685,19 @@ impl PoSEngine {
                                 chain,
                             )?;
                             // Filiz: the proof is the reveal and the
-                            // output is bound to the seed of this round. The
-                            // VRF path stays for a validator with no active
-                            // registration.
-                            let (vrf_output, proof_bytes) = if let Some(reveal) = filiz_reveal {
-                                (
-                                    crate::consensus::filiz::eligibility_output(
-                                        &pubkey.0,
-                                        &reveal,
-                                        &seed,
-                                        block.chain_id,
-                                        slot,
-                                    ),
-                                    reveal.to_vec(),
-                                )
-                            } else {
-                                let keys = self.validator_keys.as_ref().ok_or_else(|| {
-                                    ConsensusError(
-                                        "No VRF key and no active Filiz Chain for this validator"
-                                            .into(),
-                                    )
-                                })?;
-                                let (vrf_io, vrf_proof, _) = keys.vrf_key.vrf_sign(
-                                    schnorrkel::context::signing_context(b"BUDLUM_VRF")
-                                        .bytes(&seed),
-                                );
-                                (vrf_io.to_preout().to_bytes(), vrf_proof.to_bytes().to_vec())
-                            };
+                            // output is bound to the seed of this round. A
+                            // validator with no active chain is not elected.
+                            let reveal = filiz_reveal.ok_or_else(|| {
+                                ConsensusError("No active Filiz Chain for this validator".into())
+                            })?;
+                            let vrf_output = crate::consensus::filiz::eligibility_output(
+                                &pubkey.0,
+                                &reveal,
+                                &seed,
+                                block.chain_id,
+                                slot,
+                            );
+                            let proof_bytes = reveal.to_vec();
 
                             let threshold = self.calculate_vrf_threshold_for_round(
                                 validator.voting_weight(),
@@ -1025,56 +1024,54 @@ impl ConsensusEngine for PoSEngine {
             }
 
             // The block nonce carries the leader round. Read it before the
-            // VRF key is parsed: a round the verifier refuses must not depend
-            // on a later check passing.
+            // election proof is opened: a round the verifier refuses must not
+            // depend on a later check passing.
             let round = block.nonce;
-            if schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_ok() {
-                // The round is capped and time-priced: a block claiming round
-                // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
-                // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
-                // cannot be claimed on the cheap.
-                if round > MAX_LEADER_ROUNDS {
-                    return Err(ConsensusError(format!(
-                        "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
-                    )));
-                }
-                if round > 0 {
-                    if let Some(prev) = chain.last() {
-                        let floor = prev
-                            .timestamp
-                            .saturating_add(MIN_BLOCK_INTERVAL_MS)
-                            .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
-                        if block.timestamp < floor {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
-                                block.timestamp, floor
-                            )));
-                        }
-                        // The floor compares two values the producer writes,
-                        // so it does not price the round on its own: a
-                        // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
-                        // rounds 0..=5 affordable at once, and every validator
-                        // elected in one of those rounds could publish a valid
-                        // competing block for the slot (CWE-807).
-                        //
-                        // The price is therefore the shared parent stamp against
-                        // this node's clock, and *only* those two: a claim priced
-                        // from when this node adopted the parent split an
-                        // eight-validator network permanently (RT-001), because
-                        // the same block cleared the gate on the node that
-                        // committed the parent and was refused on the next one.
-                        // `affordable_leader_round` has no local input at all;
-                        // see its documentation for how the ladder is still
-                        // priced, and how the future bound keeps one producer
-                        // from running the ladder open.
-                        let now_ms = now_millis();
-                        let affordable = affordable_leader_round(prev.timestamp, now_ms);
-                        if round > affordable {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed before it elapsed: only \
-                                 round {affordable} has been reached since the parent"
-                            )));
-                        }
+            // The round is capped and time-priced: a block claiming round
+            // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
+            // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
+            // cannot be claimed on the cheap.
+            if round > MAX_LEADER_ROUNDS {
+                return Err(ConsensusError(format!(
+                    "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
+                )));
+            }
+            if round > 0 {
+                if let Some(prev) = chain.last() {
+                    let floor = prev
+                        .timestamp
+                        .saturating_add(MIN_BLOCK_INTERVAL_MS)
+                        .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
+                    if block.timestamp < floor {
+                        return Err(ConsensusError(format!(
+                            "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
+                            block.timestamp, floor
+                        )));
+                    }
+                    // The floor compares two values the producer writes,
+                    // so it does not price the round on its own: a
+                    // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
+                    // rounds 0..=5 affordable at once, and every validator
+                    // elected in one of those rounds could publish a valid
+                    // competing block for the slot (CWE-807).
+                    //
+                    // The price is therefore the shared parent stamp against
+                    // this node's clock, and *only* those two: a claim priced
+                    // from when this node adopted the parent split an
+                    // eight-validator network permanently (RT-001), because
+                    // the same block cleared the gate on the node that
+                    // committed the parent and was refused on the next one.
+                    // `affordable_leader_round` has no local input at all;
+                    // see its documentation for how the ladder is still
+                    // priced, and how the future bound keeps one producer
+                    // from running the ladder open.
+                    let now_ms = now_millis();
+                    let affordable = affordable_leader_round(prev.timestamp, now_ms);
+                    if round > affordable {
+                        return Err(ConsensusError(format!(
+                            "PoS leader round {round} claimed before it elapsed: only \
+                             round {affordable} has been reached since the parent"
+                        )));
                     }
                 }
             }
@@ -1094,8 +1091,7 @@ impl ConsensusEngine for PoSEngine {
                 .as_ref()
                 .and_then(|registration| registration.at_epoch(block.epoch))
             {
-                // Filiz: an active registration replaces the
-                // VRF. The proof is the reveal opening the commitment, and the
+                // Filiz: the proof is the reveal opening the commitment, and the
                 // output is the eligibility value of that reveal for this
                 // round's seed. Nobody but the owner knew the reveal before.
                 let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
@@ -1119,36 +1115,9 @@ impl ConsensusEngine for PoSEngine {
                     ));
                 }
             } else {
-                if crate::core::chain_config::Network::from_chain_id(block.chain_id)
-                    == Some(crate::core::chain_config::Network::Mainnet)
-                {
-                    return Err(ConsensusError(
-                        "A mainnet producer must elect itself with a registered Filiz Chain".into(),
-                    ));
-                }
-                if validator.vrf_public_key.is_empty() {
-                    return Err(ConsensusError(
-                        "Producer has no registered VRF public key".into(),
-                    ));
-                }
-                let public_key = schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key)
-                    .map_err(|_| ConsensusError("Invalid VRF public key format".into()))?;
-                let mut output_bytes = [0u8; 32];
-                output_bytes.copy_from_slice(&block.vrf_output);
-                let vrf_preout = schnorrkel::vrf::VRFPreOut::from_bytes(&output_bytes)
-                    .map_err(|_| ConsensusError("Invalid VRF output format".into()))?;
-                let vrf_proof = schnorrkel::vrf::VRFProof::from_bytes(&block.vrf_proof)
-                    .map_err(|_| ConsensusError("Invalid VRF proof format".into()))?;
-                if public_key
-                    .vrf_verify(
-                        schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed),
-                        &vrf_preout,
-                        &vrf_proof,
-                    )
-                    .is_err()
-                {
-                    return Err(ConsensusError("VRF proof verification failed".into()));
-                }
+                return Err(ConsensusError(
+                    "A producer must elect itself with a registered Filiz Chain".into(),
+                ));
             }
 
             let threshold = self.calculate_vrf_threshold_for_round(
@@ -1990,10 +1959,9 @@ mod tests {
 
         // User-approved policy: stake can exist before the validator completes
         // Its consensus key ceremony, but the validator stays bonded/inactive
-        // Until VRF + BLS + PoP + PQ are present.
+        // Until BLS + PoP + PQ are present.
         assert!(!engine.is_validator(&alice_addr, &state));
         let validator = state.get_validator_mut(&alice_addr).unwrap();
-        validator.vrf_public_key = vec![1, 2, 3];
         validator.bls_public_key = vec![4, 5, 6];
         validator.pop_signature = vec![7, 8, 9];
         validator.pq_public_key = vec![10, 11, 12];

@@ -38,7 +38,7 @@ mod consensus_round_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+            validator.filiz = Some(keys.dev_filiz());
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys
@@ -381,7 +381,7 @@ mod consensus_round_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        // A real VRF so validation reaches the evidence checks behind it.
+        // A real Filiz reveal so validation reaches the evidence checks behind it.
         let seed = engine
             .calculate_seed_with_chain(
                 block.chain_id,
@@ -391,11 +391,20 @@ mod consensus_round_tests {
                 std::slice::from_ref(&parent),
             )
             .expect("seed derivation succeeds");
-        let (vrf_io, vrf_proof, _) = keys
-            .vrf_key
-            .vrf_sign(schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed));
-        block.vrf_output = vrf_io.to_preout().to_bytes().to_vec();
-        block.vrf_proof = vrf_proof.to_bytes().to_vec();
+        let reveal =
+            crate::consensus::filiz::FilizChain::new_dev(keys.address().0, *keys.filiz_seed)
+                .expect("development chain")
+                .next_reveal()
+                .expect("a fresh chain has a reveal");
+        block.vrf_output = crate::consensus::filiz::eligibility_output(
+            &keys.address().0,
+            &reveal,
+            &seed,
+            block.chain_id,
+            block.slot,
+        )
+        .to_vec();
+        block.vrf_proof = reveal.to_vec();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -791,7 +800,7 @@ mod round_determinism_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+            validator.filiz = Some(keys.dev_filiz());
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys

@@ -1139,6 +1139,18 @@ async fn async_main() {
                             None
                         }
                     }
+                })
+                // Without a seed file the key file's own Filiz seed builds the
+                // chain: a proposer elects itself only with its Filiz Chain.
+                .or_else(|| {
+                    let keys = keys.as_ref()?;
+                    match keys.filiz_chain(config.network.chain_id().0) {
+                        Ok(chain) => Some(chain),
+                        Err(e) => {
+                            eprintln!("Filiz Chain not built from the key file: {e}");
+                            None
+                        }
+                    }
                 });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)

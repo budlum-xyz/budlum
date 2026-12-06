@@ -405,6 +405,24 @@ struct PendingFilizCommitment {
 }
 
 impl FilizRegistration {
+    /// The registration of a genesis validator: active from the first block.
+    /// Genesis is the trust root, so the activation delay a later rotation
+    /// waits out does not apply.
+    ///
+    /// # Errors
+    ///
+    /// [`FilizError::BadLength`] for an invalid chain length.
+    pub fn at_genesis(
+        validator: ValidatorId,
+        commitment: Link,
+        length: u64,
+    ) -> Result<Self, FilizError> {
+        Ok(Self {
+            active: Some(FilizCommitment::register(validator, commitment, length)?),
+            pending: None,
+        })
+    }
+
     /// Schedule a new chain, including a replacement for an exhausted chain.
     /// A previous active chain remains usable until the new chain activates.
     /// An unactivated replacement cannot itself be overwritten.

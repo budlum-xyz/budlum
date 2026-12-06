@@ -49,7 +49,6 @@ fn make_fixture(owner_byte: u8, chain_id: u64) -> ValFixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
             pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
             leader_commitment: LeaderCommitment {
                 commitment: [9u8; 32],
@@ -321,10 +320,10 @@ fn change_class_validates_seat_keys_and_failed_install_rolls_back() {
     .unwrap();
     let root_before = state.calculate_state_root();
 
-    // Seat with all-zero VRF key passes length==32 shape check, must be refused
-    // by `check_validator_tx` on `ChangeClass` without mutating state or charging fee.
+    // Seat with an all-zero PQ vote key must be refused by
+    // `check_validator_tx` on `ChangeClass` without mutating state or charging fee.
     let mut bad_seat = f.seat.clone();
-    bad_seat.vrf_key = vec![0u8; 32];
+    bad_seat.pq_vote_key = vec![0u8; 32];
     let bad_upgrade = vtx(
         f.owner,
         0,

@@ -308,7 +308,9 @@ message ProtoValidatorCommission {
 
 message ProtoConsensusKeyRegistration {
     string scheme_id = 1;
-    bytes vrf_public_key = 2;
+    // Field 2 carried the slot VRF key, removed with the VRF election.
+    reserved 2;
+    reserved "vrf_public_key";
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
     bytes pq_public_key = 5;

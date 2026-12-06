@@ -857,7 +857,6 @@ fn consensus_key_registration(
     let bls = keys.bls_key.as_ref().expect("BLS key");
     crate::core::transaction::ConsensusKeyRegistration {
         scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-        vrf_public_key: keys.vrf_key.public.to_bytes().to_vec(),
         bls_public_key: bls.public_key.clone(),
         pop_signature: bls.generate_pop(chain_id, address),
         pq_public_key: keys
@@ -902,15 +901,16 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     let registered = state.get_validator(&validator).unwrap();
     assert!(registered.active);
     assert!(registered.verify_pop_is_valid(Network::Devnet.chain_id().value()));
-    assert_eq!(
-        registered.vrf_public_key.as_slice(),
-        keys.vrf_key.public.to_bytes().as_slice(),
-    );
     assert_eq!(state.get_nonce(&validator), 1);
 
     let hash_before = state.consensus_validator_set_hash(45262).unwrap();
-    let alternate_vrf = ValidatorKeys::generate().unwrap().vrf_key.public.to_bytes();
-    state.get_validator_mut(&validator).unwrap().vrf_public_key = alternate_vrf.to_vec();
+    let alternate_pq = ValidatorKeys::generate()
+        .unwrap()
+        .pq_key
+        .unwrap()
+        .public_key_bytes()
+        .to_vec();
+    state.get_validator_mut(&validator).unwrap().pq_public_key = alternate_pq;
     let hash_after = state.consensus_validator_set_hash(45262).unwrap();
     assert_ne!(hash_before, hash_after);
 }

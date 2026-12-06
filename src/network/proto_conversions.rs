@@ -188,7 +188,6 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 Some(pb::proto_transaction::TypePayload::RegisterConsensusKeys(
                     pb::ProtoConsensusKeyRegistration {
                         scheme_id: registration.scheme_id.clone(),
-                        vrf_public_key: registration.vrf_public_key.clone(),
                         bls_public_key: registration.bls_public_key.clone(),
                         pop_signature: registration.pop_signature.clone(),
                         pq_public_key: registration.pq_public_key.clone(),
@@ -1269,7 +1268,6 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 TransactionType::RegisterConsensusKeys(
                     crate::core::transaction::ConsensusKeyRegistration {
                         scheme_id: payload.scheme_id,
-                        vrf_public_key: payload.vrf_public_key,
                         bls_public_key: payload.bls_public_key,
                         pop_signature: payload.pop_signature,
                         pq_public_key: payload.pq_public_key,
@@ -3216,7 +3214,6 @@ mod tests {
             TransactionType::RegisterConsensusKeys(
                 crate::core::transaction::ConsensusKeyRegistration {
                     scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-                    vrf_public_key: vec![1; 32],
                     bls_public_key: vec![2; 96],
                     pop_signature: vec![3; 48],
                     pq_public_key: vec![4; 64],

@@ -12,8 +12,8 @@ separately.
 ## 1. What delegation is
 
 A delegator moves BUD from its liquid balance into a position with one
-validator. The position adds to the validator's voting weight for VRF
-leadership and BLS finality, earns a share of the rewards the validator
+validator. The position adds to the validator's voting weight for leader
+election and BLS finality, earns a share of the rewards the validator
 actually receives, and carries the validator's slashing risk.
 
 There is no fixed yield. The chain pays what the reward pool pays for an
