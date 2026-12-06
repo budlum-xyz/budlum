@@ -525,15 +525,16 @@ message ProtoBlockHeader {
     bytes vrf_output = 13;
     bytes vrf_proof = 14;
     string validator_set_hash = 15;
-    bytes storage_root = 16;
+    // Field 16 carried the removed storage-tree root.
+    reserved 16;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
     // when sharding is not active for the block.
     bytes shards_root = 17;
     repeated bytes slashing_reports = 18;
     // Witness root. Empty when the block carries none.
     bytes witness_root = 19;
-    // Producer key of a composite (0x06) or ML-DSA-87 (0x05) block
-    // signature; empty for Ed25519.
+    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
+    // Ed25519.
     bytes producer_public_key = 20;
     // Seat participation record (directive section 7.5.1). Absent on a block
     // that is not a checkpoint.
@@ -541,6 +542,23 @@ message ProtoBlockHeader {
     // Hash of the claim frame of the block. Empty when the block carries no
     // frame.
     bytes frame_hash = 22;
+    // Block lock fields. All of them enter the block hash.
+    ProtoBlockLockFields lock_fields = 23;
+}
+
+// The block lock fields of a header: lane A's proposal commitment, the
+// parent lock, the ladder, the lane flags, the hub echo and the next set
+// commitments. A zero hash travels as 32 zero bytes; an absent optional hash
+// travels as empty bytes.
+message ProtoBlockLockFields {
+    bytes proposal_commit = 1;
+    bytes parent_lock_hash = 2;
+    uint64 ladder_index = 3;
+    bytes ladder_value = 4;
+    uint32 lane_flags = 5;
+    bytes hub_echo = 6;
+    bytes next_validator_set_hash = 7;
+    bytes next_lane_set_root = 8;
 }
 
 // The seats whose precommits for `checkpoint` the proposer collected. The
@@ -570,9 +588,10 @@ message ProtoBlock {
     bytes vrf_output = 16;
     bytes vrf_proof = 17;
     string validator_set_hash = 18;
-    bytes storage_root = 19;
-    // ML-DSA-87 (FIPS 204) public key for V5 block producer signatures.
-    // For legacy V3 blocks (Ed25519) this is empty.
+    // Field 19 carried the removed storage-tree root.
+    reserved 19;
+    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
+    // Ed25519.
     bytes producer_public_key = 20;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
     // when sharding is not active for the block.
@@ -589,6 +608,11 @@ message ProtoBlock {
     // The claim frame in its canonical encoding. Empty when the block
     // carries none.
     bytes claim_frame = 26;
+    // Block lock fields. All of them enter the block hash.
+    ProtoBlockLockFields lock_fields = 27;
+    // The lane B lock over the parent block, bincode-encoded. Empty when the
+    // block carries none.
+    bytes parent_lock = 28;
 }
 
 
@@ -741,7 +765,13 @@ message ProtoNetworkMessage {
         ProtoFinalityCertResponse finality_cert_response = 27;
         ProtoAggObject agg_object = 28;
         ProtoAggFrame agg_frame = 29;
+        ProtoBlockLock block_lock = 30;
     }
+}
+
+// A lane B lock over one block, bincode-encoded.
+message ProtoBlockLock {
+    bytes data = 1;
 }
 
 // agg/object: a heavy object on its way to the aggregators with the

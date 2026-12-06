@@ -491,9 +491,79 @@ pub fn work_hcle_opens(member: &[u8; 32], commitment: &[u8; 32], reveal: &[u8; 3
     work_hcle_link(member, reveal) == *commitment
 }
 
+/// A work-lane member's SHA-256 HCLE chain.
+///
+/// `x_N` is the seed and `x_i = work_hcle_link(member, x_{i+1})`; the
+/// member registers `x_0`, and each lock it leads opens the preimage of its
+/// current head, which becomes the new head. The chain holds `length` locks.
+#[derive(Clone)]
+pub struct WorkHcleChain {
+    member: [u8; 32],
+    /// `links[i]` is `x_i`; `links[0]` is the registered commitment.
+    links: Vec<[u8; 32]>,
+}
+
+impl std::fmt::Debug for WorkHcleChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkHcleChain")
+            .field("member", &self.member)
+            .field("length", &self.links.len().saturating_sub(1))
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkHcleChain {
+    /// The chain of `member` from `seed`, with room for `length` locks.
+    #[must_use]
+    pub fn new(member: [u8; 32], seed: [u8; 32], length: usize) -> Self {
+        let mut links = vec![[0u8; 32]; length.saturating_add(1)];
+        let last = links.len() - 1;
+        links[last] = seed;
+        for i in (0..last).rev() {
+            links[i] = work_hcle_link(&member, &links[i + 1]);
+        }
+        Self { member, links }
+    }
+
+    /// The member this chain belongs to.
+    #[must_use]
+    pub const fn member(&self) -> &[u8; 32] {
+        &self.member
+    }
+
+    /// The commitment the member registers (`x_0`).
+    #[must_use]
+    pub fn commitment(&self) -> [u8; 32] {
+        self.links[0]
+    }
+
+    /// The reveal that opens `head`: the next link, if `head` is a link of
+    /// this chain and not its seed.
+    #[must_use]
+    pub fn reveal_for(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
+        let i = self.links.iter().position(|x| x == head)?;
+        self.links.get(i + 1).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_hcle_chain_opens_each_head_in_turn_and_stops_at_the_seed() {
+        let member = [7u8; 32];
+        let chain = WorkHcleChain::new(member, [9u8; 32], 3);
+        let mut head = chain.commitment();
+        for _ in 0..3 {
+            let reveal = chain.reveal_for(&head).expect("a link remains");
+            assert!(work_hcle_opens(&member, &head, &reveal));
+            head = reveal;
+        }
+        assert_eq!(head, [9u8; 32]);
+        assert!(chain.reveal_for(&head).is_none());
+        assert!(chain.reveal_for(&[0u8; 32]).is_none());
+    }
     use crate::consensus::ldf::sig::LaneSigner;
     use budlum_bpqs::lms::LmsHeight;
 

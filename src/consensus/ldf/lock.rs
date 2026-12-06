@@ -65,13 +65,112 @@ impl LaneFlags {
     /// The block is the last checkpoint block of its epoch and carries the
     /// next epoch's set commitments.
     pub const EPOCH_LAST: u8 = 1 << 4;
+    /// Every bit that has a meaning.
+    pub const KNOWN: u8 =
+        Self::LOCKED | Self::PROVISIONAL | Self::CATCH_UP | Self::CHECKPOINT | Self::EPOCH_LAST;
 
     /// Whether `flag` is set.
     #[must_use]
     pub const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
+
+    /// The flags the height alone decides on the chain with `chain_id`:
+    /// [`Self::CHECKPOINT`] on a checkpoint block and [`Self::EPOCH_LAST`] on
+    /// the last checkpoint block of an epoch.
+    #[must_use]
+    pub fn positional(height: u64, chain_id: u64) -> Self {
+        let params = LdfParams::for_chain(chain_id);
+        let mut flags = 0;
+        if height > 0 && params.is_checkpoint(height) {
+            flags |= Self::CHECKPOINT;
+            if params.is_epoch_last_checkpoint(height) {
+                flags |= Self::EPOCH_LAST;
+            }
+        }
+        Self(flags)
+    }
+
+    /// The positional bits of these flags.
+    #[must_use]
+    pub const fn positional_bits(self) -> u8 {
+        self.0 & (Self::CHECKPOINT | Self::EPOCH_LAST)
+    }
 }
+
+/// The lock fields of a block as the chain rule reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockLockView<'a> {
+    /// The chain id.
+    pub chain_id: u64,
+    /// The block height.
+    pub height: u64,
+    /// The block slot.
+    pub slot: u64,
+    /// The header's parent lock hash.
+    pub parent_lock_hash: [u8; 32],
+    /// The header's ladder `(index, value)`.
+    pub ladder: (u64, [u8; 32]),
+    /// The header's lane flags.
+    pub lane_flags: LaneFlags,
+    /// The header's hub echo (domain blocks only).
+    pub hub_echo: Option<[u8; 32]>,
+    /// The header's next validator set hash.
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The header's next lane set root.
+    pub next_lane_set_root: Option<[u8; 32]>,
+    /// The lock over the parent block the body carries.
+    pub parent_lock: Option<&'a BlockLock>,
+}
+
+/// What the lock rule reads from the parent block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentView {
+    /// The parent height.
+    pub height: u64,
+    /// The parent slot.
+    pub slot: u64,
+    /// The parent's lane A proposal commitment.
+    pub proposal_commit: [u8; 32],
+}
+
+/// Why a block's lock fields were refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockLockRuleError {
+    /// The checkpoint or epoch-last bits do not match the height.
+    PositionalFlags { expected: u8, got: u8 },
+    /// A flag bit that has no meaning.
+    UnknownFlags(u8),
+    /// The locked, provisional or catch-up bit does not match the lock.
+    StatusFlags(&'static str),
+    /// A hub block carries a hub echo.
+    HubEchoOnHub,
+    /// The next set commitments are missing, present off the epoch's last
+    /// checkpoint, or do not match the lanes.
+    NextSets,
+    /// A lock while the committee holds no seat.
+    LocksInactive,
+    /// The lock names another chain or does not cover the parent.
+    WrongSubject,
+    /// The rule needs the parent block and was not given it.
+    MissingParent,
+    /// The lock's leader is not a work-lane member.
+    UnknownLeader,
+    /// The lock did not verify.
+    Lock(LockError),
+    /// The header's parent lock hash or ladder does not follow the lock.
+    HeaderMismatch(&'static str),
+    /// A lane write was refused (LMS leaf reuse).
+    Lane(crate::consensus::ldf::lanes::LaneError),
+}
+
+impl std::fmt::Display for BlockLockRuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "block lock refused: {self:?}")
+    }
+}
+
+impl std::error::Error for BlockLockRuleError {}
 
 /// A lane B lock over one block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -130,6 +130,13 @@ pub enum ChainCommand {
     ),
     /// This node's lane B attestation of the checkpoint at the height.
     ProduceLaneBAttestation(u64, oneshot::Sender<Option<LdfAttestation>>),
+    /// Take a lane B lock from gossip; `true` when it is new.
+    HandleBlockLock(
+        Box<crate::consensus::ldf::lock::BlockLock>,
+        oneshot::Sender<Result<bool, String>>,
+    ),
+    /// This node's lane B lock over the tip, if it is a ranked leader.
+    ProduceBlockLock(oneshot::Sender<Option<crate::consensus::ldf::lock::BlockLock>>),
     SubmitSlashingEvidence(
         crate::consensus::pos::SlashingEvidence,
         oneshot::Sender<Result<(), String>>,
@@ -1014,6 +1021,28 @@ impl ChainHandle {
             .tx
             .send(ChainCommand::ProduceLaneBAttestation(height, res_tx))
             .await;
+        res_rx.await.unwrap_or(None)
+    }
+
+    /// Take a lane B lock from gossip into the pool.
+    pub async fn handle_block_lock(
+        &self,
+        lock: crate::consensus::ldf::lock::BlockLock,
+    ) -> Result<bool, String> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::HandleBlockLock(Box::new(lock), res_tx))
+            .await;
+        res_rx
+            .await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// This node's lane B lock over the tip, when it is a ranked leader.
+    pub async fn produce_block_lock(&self) -> Option<crate::consensus::ldf::lock::BlockLock> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::ProduceBlockLock(res_tx)).await;
         res_rx.await.unwrap_or(None)
     }
 
@@ -2851,6 +2880,12 @@ impl ChainActor {
                 }
                 ChainCommand::ProduceLaneBAttestation(height, res_tx) => {
                     let _ = res_tx.send(self.blockchain.produce_lane_b_attestation(height));
+                }
+                ChainCommand::HandleBlockLock(lock, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.handle_block_lock(*lock));
+                }
+                ChainCommand::ProduceBlockLock(res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_block_lock());
                 }
                 ChainCommand::SubmitSlashingEvidence(evidence, res_tx) => {
                     let _ = res_tx.send(self.blockchain.submit_slashing_evidence(evidence));

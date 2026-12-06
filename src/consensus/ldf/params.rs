@@ -101,10 +101,13 @@ impl LdfParams {
     }
 
     /// The parameters of the network with `chain_id`: mainnet's for the
-    /// mainnet chain id, testnet's for every other.
+    /// mainnet chain id, testnet's for every other, with the epoch and the
+    /// checkpoint interval of the chain's own consensus profile, so the
+    /// lane A key window, the checkpoint subjects and the lane flags of the
+    /// headers all count the same checkpoints.
     #[must_use]
     pub fn for_chain(chain_id: u64) -> Self {
-        if chain_id
+        let base = if chain_id
             == crate::core::chain_config::Network::Mainnet
                 .chain_id()
                 .value()
@@ -112,6 +115,13 @@ impl LdfParams {
             Self::mainnet()
         } else {
             Self::testnet()
+        };
+        Self {
+            epoch_slots: crate::core::chain_config::epoch_len_for_chain_id(chain_id),
+            checkpoint_blocks: crate::core::chain_config::finality_checkpoint_interval_for_chain_id(
+                chain_id,
+            ),
+            ..base
         }
     }
 

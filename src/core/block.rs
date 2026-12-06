@@ -45,7 +45,36 @@ pub struct BlockHeader {
     pub vrf_output: Vec<u8>,
     pub vrf_proof: Vec<u8>,
     pub validator_set_hash: String,
-    pub storage_root: Option<crate::domain::types::Hash32>,
+    /// Lane A's commitment to the block (T0 block lock): the
+    /// [`Block::proposal_commitment`] of the block's content. The lane B lock
+    /// over this block signs it.
+    #[serde(default)]
+    pub proposal_commit: [u8; 32],
+    /// The hash of the latest lane B lock as of this block: the lock of the
+    /// parent when this block carries it, else the parent's own value.
+    #[serde(default)]
+    pub parent_lock_hash: [u8; 32],
+    /// The ladder index as of this block.
+    #[serde(default)]
+    pub ladder_index: u64,
+    /// The ladder value as of this block.
+    #[serde(default)]
+    pub ladder_value: [u8; 32],
+    /// The lock state of the block ([`crate::consensus::ldf::lock::LaneFlags`]).
+    #[serde(default)]
+    pub lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    /// The hub checkpoint a domain block in the tree echoes; `None` on every
+    /// hub block.
+    #[serde(default)]
+    pub hub_echo: Option<[u8; 32]>,
+    /// The next epoch's lane A seat table root; only on the last checkpoint
+    /// block of an epoch.
+    #[serde(default)]
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The next epoch's lane set root (lane A and the lane B committee);
+    /// only on the last checkpoint block of an epoch.
+    #[serde(default)]
+    pub next_lane_set_root: Option<[u8; 32]>,
     /// Shards commitment (state-machine sharding, Whitepaper v1.3). `None`
     /// when sharding is not active for this block. When present it is folded
     /// into the block hash, so the BLS finality certificate seals it.
@@ -101,11 +130,41 @@ struct BlockPreimage<'a> {
     vrf_output: &'a [u8],
     vrf_proof: &'a [u8],
     validator_set_hash: &'a str,
-    storage_root: Option<crate::domain::types::Hash32>,
+    lock: LockPreimage,
     shards_root: Option<&'a [u8; 32]>,
     witness_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
+}
+
+/// The lock fields of the header, as they enter the hash.
+#[derive(Clone, Copy)]
+struct LockPreimage {
+    proposal_commit: [u8; 32],
+    parent_lock_hash: [u8; 32],
+    ladder_index: u64,
+    ladder_value: [u8; 32],
+    lane_flags: u8,
+    hub_echo: Option<[u8; 32]>,
+    next_validator_set_hash: Option<[u8; 32]>,
+    next_lane_set_root: Option<[u8; 32]>,
+}
+
+impl LockPreimage {
+    /// The fixed-width encoding: every field always present, the optional
+    /// ones presence-tagged, so no two lock states share bytes.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 * 3 + 8 + 1 + 33 * 3);
+        out.extend_from_slice(&self.proposal_commit);
+        out.extend_from_slice(&self.parent_lock_hash);
+        out.extend_from_slice(&self.ladder_index.to_le_bytes());
+        out.extend_from_slice(&self.ladder_value);
+        out.push(self.lane_flags);
+        out.extend_from_slice(&presence_tagged(self.hub_echo));
+        out.extend_from_slice(&presence_tagged(self.next_validator_set_hash));
+        out.extend_from_slice(&presence_tagged(self.next_lane_set_root));
+        out
+    }
 }
 
 fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
@@ -132,12 +191,12 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
     // Presence-tagged: an absent root and a present all-zero root used to
     // fold into the same 32 zero bytes, so two distinct headers hashed
     // (and signed) identically. The tag byte keeps them apart, the way
-    // `shards_root` below already is; the domain tag moved to V4 so no
-    // V3 hash can be replayed as a V4 one.
+    // `shards_root` below already is. The domain tag is V5: the lock fields
+    // replaced the storage root, so no V4 hash can be replayed as a V5 one.
     //
     // Hash-format activation policy (this header hash, the full-block
     // hash below, and the settlement global header alike):
-    // `BDLM_BLOCK_V4` is the only hash domain from the hub genesis
+    // `BDLM_BLOCK_V5` is the only hash domain from the hub genesis
     // onward. There is no V3-imaged chain state to carry over - mainnet
     // has not launched (its genesis timestamp is still TBD) and
     // devnet/testnet data resets with its genesis - so no dual-path
@@ -152,7 +211,7 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         .slashing_reports
         .map(|r| bincode::serialize(r).unwrap_or_else(|_| EVIDENCE_SERIALIZE_FAILED.to_vec()));
 
-    let storage_root_bytes = presence_tagged(p.storage_root);
+    let lock_bytes = p.lock.encode();
     // The seat participation record is consensus data: the next seat table is
     // derived from it, so the block hash seals it. Encoded here beside the
     // other buffers so the borrow outlives `fields`.
@@ -166,7 +225,7 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         bytes
     });
     let mut fields: Vec<&[u8]> = vec![
-        b"BDLM_BLOCK_V4",
+        b"BDLM_BLOCK_V5",
         &index_bytes,
         &timestamp_bytes,
         p.previous_hash.as_bytes(),
@@ -181,7 +240,8 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         &p.vrf_output,
         &p.vrf_proof,
         p.validator_set_hash.as_bytes(),
-        &storage_root_bytes,
+        b"BDLM_BLOCK_LOCK_FIELDS_V1",
+        &lock_bytes,
     ];
     if let Some(shards_root) = &p.shards_root {
         fields.push(shards_root.as_slice());
@@ -231,7 +291,14 @@ impl BlockHeader {
             vrf_output: block.vrf_output.clone(),
             vrf_proof: block.vrf_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
-            storage_root: block.storage_root,
+            proposal_commit: block.proposal_commit,
+            parent_lock_hash: block.parent_lock_hash,
+            ladder_index: block.ladder_index,
+            ladder_value: block.ladder_value,
+            lane_flags: block.lane_flags,
+            hub_echo: block.hub_echo,
+            next_validator_set_hash: block.next_validator_set_hash,
+            next_lane_set_root: block.next_lane_set_root,
             shards_root: block.shards_root,
             witness_root: block.witness_root,
             seat_participation: block.seat_participation.clone(),
@@ -262,7 +329,16 @@ impl BlockHeader {
             vrf_output: &self.vrf_output,
             vrf_proof: &self.vrf_proof,
             validator_set_hash: &self.validator_set_hash,
-            storage_root: self.storage_root,
+            lock: LockPreimage {
+                proposal_commit: self.proposal_commit,
+                parent_lock_hash: self.parent_lock_hash,
+                ladder_index: self.ladder_index,
+                ladder_value: self.ladder_value,
+                lane_flags: self.lane_flags.0,
+                hub_echo: self.hub_echo,
+                next_validator_set_hash: self.next_validator_set_hash,
+                next_lane_set_root: self.next_lane_set_root,
+            },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
@@ -315,8 +391,36 @@ pub struct Block {
     pub vrf_output: Vec<u8>,
     pub vrf_proof: Vec<u8>,
     pub validator_set_hash: String,
+    /// Lane A's commitment to the block (T0 block lock): the
+    /// [`Block::proposal_commitment`] of the block's content. The lane B lock
+    /// over this block signs it.
     #[serde(default)]
-    pub storage_root: Option<crate::domain::types::Hash32>,
+    pub proposal_commit: [u8; 32],
+    /// The hash of the latest lane B lock as of this block: the lock of the
+    /// parent when this block carries it, else the parent's own value.
+    #[serde(default)]
+    pub parent_lock_hash: [u8; 32],
+    /// The ladder index as of this block.
+    #[serde(default)]
+    pub ladder_index: u64,
+    /// The ladder value as of this block.
+    #[serde(default)]
+    pub ladder_value: [u8; 32],
+    /// The lock state of the block ([`crate::consensus::ldf::lock::LaneFlags`]).
+    #[serde(default)]
+    pub lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    /// The hub checkpoint a domain block in the tree echoes; `None` on every
+    /// hub block.
+    #[serde(default)]
+    pub hub_echo: Option<[u8; 32]>,
+    /// The next epoch's lane A seat table root; only on the last checkpoint
+    /// block of an epoch.
+    #[serde(default)]
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The next epoch's lane set root (lane A and the lane B committee);
+    /// only on the last checkpoint block of an epoch.
+    #[serde(default)]
+    pub next_lane_set_root: Option<[u8; 32]>,
     /// Shards commitment (state-machine sharding, Whitepaper v1.3). `None`
     /// when sharding is not active for this block. When present it is folded
     /// into the block hash, so the BLS finality certificate seals it.
@@ -349,6 +453,10 @@ pub struct Block {
     /// body; the header commits to it through `frame_hash`.
     #[serde(default)]
     pub claim_frame: Option<crate::aggregation::frame::ClaimFrame>,
+    /// The lane B lock over the parent block. Part of the body; the header
+    /// commits to it through `parent_lock_hash`.
+    #[serde(default)]
+    pub parent_lock: Option<crate::consensus::ldf::lock::BlockLock>,
 }
 
 impl Block {
@@ -389,12 +497,20 @@ impl Block {
             vrf_output: Vec::new(),
             vrf_proof: Vec::new(),
             validator_set_hash: String::new(),
-            storage_root: None,
+            proposal_commit: [0u8; 32],
+            parent_lock_hash: [0u8; 32],
+            ladder_index: 0,
+            ladder_value: [0u8; 32],
+            lane_flags: crate::consensus::ldf::lock::LaneFlags::positional(index, chain_id),
+            hub_echo: None,
+            next_validator_set_hash: None,
+            next_lane_set_root: None,
             shards_root: None,
             witness_root: None,
             seat_participation: None,
             frame_hash: None,
             claim_frame: None,
+            parent_lock: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
@@ -406,6 +522,31 @@ impl Block {
         block.timestamp = 0;
         block.hash = block.calculate_hash();
         block
+    }
+
+    /// Lane A's commitment to this block's content, the value the lane B
+    /// lock signs: chain, height, slot, epoch, parent, producer, timestamp
+    /// and the transaction, state and witness roots. The lock fields are
+    /// not in it, so the commitment exists before the lock does.
+    #[must_use]
+    pub fn proposal_commitment(&self) -> [u8; 32] {
+        let producer = self
+            .producer
+            .map(|addr| *addr.as_bytes())
+            .unwrap_or([0u8; 32]);
+        hash_fields_bytes(&[
+            b"BDLM_PROPOSAL_COMMIT_V1",
+            &self.chain_id.to_le_bytes(),
+            &self.index.to_le_bytes(),
+            &self.slot.to_le_bytes(),
+            &self.epoch.to_le_bytes(),
+            self.previous_hash.as_bytes(),
+            &producer,
+            &self.timestamp.to_le_bytes(),
+            self.tx_root.as_bytes(),
+            self.state_root.as_bytes(),
+            &presence_tagged(self.witness_root),
+        ])
     }
 
     /// The witness root of this block's transactions: each
@@ -578,7 +719,16 @@ impl Block {
             vrf_output: &self.vrf_output,
             vrf_proof: &self.vrf_proof,
             validator_set_hash: &self.validator_set_hash,
-            storage_root: self.storage_root,
+            lock: LockPreimage {
+                proposal_commit: self.proposal_commit,
+                parent_lock_hash: self.parent_lock_hash,
+                ladder_index: self.ladder_index,
+                ladder_value: self.ladder_value,
+                lane_flags: self.lane_flags.0,
+                hub_echo: self.hub_echo,
+                next_validator_set_hash: self.next_validator_set_hash,
+                next_lane_set_root: self.next_lane_set_root,
+            },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
@@ -796,7 +946,8 @@ mod tests {
     fn header_and_block_share_one_hash_preimage() {
         let mut block = Block::new(3, "ab".repeat(32), vec![]);
         block.shards_root = Some([5u8; 32]);
-        block.storage_root = Some([6u8; 32]);
+        block.next_lane_set_root = Some([6u8; 32]);
+        block.ladder_index = 4;
         block.nonce = 9;
         let header = BlockHeader::from_block(&block);
         assert_eq!(header.calculate_hash(), block.calculate_hash());
@@ -929,42 +1080,44 @@ mod tests {
         assert!(block.verify_signature());
     }
 
+    /// Every lock field is sealed by the block hash, and an absent optional
+    /// commitment never hashes like a present all-zero one.
     #[test]
-    fn test_storage_root_hashing() {
-        let mut block = Block::new(1, "0".repeat(64), vec![]);
-        let hash_none = block.calculate_hash();
+    fn every_lock_field_enters_the_block_hash() {
+        let base = Block::new(1, "0".repeat(64), vec![]);
+        let h0 = base.calculate_hash();
+        let changes: Vec<Box<dyn Fn(&mut Block)>> = vec![
+            Box::new(|b| b.proposal_commit = [1; 32]),
+            Box::new(|b| b.parent_lock_hash = [1; 32]),
+            Box::new(|b| b.ladder_index = 1),
+            Box::new(|b| b.ladder_value = [1; 32]),
+            Box::new(|b| b.lane_flags.0 ^= crate::consensus::ldf::lock::LaneFlags::LOCKED),
+            Box::new(|b| b.hub_echo = Some([0; 32])),
+            Box::new(|b| b.next_validator_set_hash = Some([0; 32])),
+            Box::new(|b| b.next_lane_set_root = Some([0; 32])),
+        ];
+        let mut seen = std::collections::BTreeSet::from([h0.clone()]);
+        for change in &changes {
+            let mut block = base.clone();
+            change(&mut block);
+            let h = block.calculate_hash();
+            assert_eq!(h, BlockHeader::from_block(&block).calculate_hash());
+            assert!(seen.insert(h), "two lock states share a hash");
+        }
+    }
 
-        // An absent root and a present all-zero root are different headers
-        // and must not share a hash (or a producer signature).
-        block.storage_root = Some([0u8; 32]);
-        assert_ne!(
-            hash_none,
-            block.calculate_hash(),
-            "None and Some(zeros) storage_root must not collide"
-        );
-        assert_ne!(
-            BlockHeader::from_block(&block).calculate_hash_bytes(),
-            {
-                block.storage_root = None;
-                BlockHeader::from_block(&block).calculate_hash_bytes()
-            },
-            "the header preimage keeps the presence tag too"
-        );
-
-        block.storage_root = Some([42u8; 32]);
-        let hash_some = block.calculate_hash();
-
-        assert_ne!(
-            hash_none, hash_some,
-            "Different storage_root must produce different hash"
-        );
-
-        block.storage_root = Some([99u8; 32]);
-        let hash_other = block.calculate_hash();
-        assert_ne!(
-            hash_some, hash_other,
-            "Different storage_root values must produce different hash"
-        );
+    /// The proposal commitment binds the content and leaves the lock fields
+    /// out, so it exists before the lock.
+    #[test]
+    fn the_proposal_commitment_binds_content_not_lock_fields() {
+        let mut block = Block::new(2, "ab".repeat(32), vec![]);
+        block.state_root = "cd".repeat(32);
+        let c = block.proposal_commitment();
+        block.ladder_index = 9;
+        block.parent_lock_hash = [7; 32];
+        assert_eq!(block.proposal_commitment(), c);
+        block.state_root = "ce".repeat(32);
+        assert_ne!(block.proposal_commitment(), c);
     }
 }
 

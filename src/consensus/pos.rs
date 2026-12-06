@@ -119,6 +119,9 @@ pub struct PoSEngine {
     /// The lane B signer (LMS) of a node that is also a work-lane member,
     /// with its member id.
     lane_b: Arc<std::sync::Mutex<Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>>>,
+    /// The work-lane HCLE chain of that member: each lock it leads opens one
+    /// link.
+    lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
 }
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -147,6 +150,7 @@ impl PoSEngine {
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
         }
     }
 
@@ -169,20 +173,24 @@ impl PoSEngine {
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
         }
     }
 
-    /// Attest for the work lane (lane B) as member `member` with `signer`,
-    /// an LMS key whose leaf counter the operator restored.
+    /// Attest and lock for the work lane (lane B) as member `member` with
+    /// `signer`, an LMS key whose leaf counter the operator restored, and
+    /// `hcle`, the member's work-lane HCLE chain.
     #[must_use]
     pub fn with_lane_b_signer(
-        self,
+        mut self,
         member: [u8; 32],
         signer: crate::consensus::ldf::sig::LaneSigner,
+        hcle: crate::consensus::ldf::lanes::WorkHcleChain,
     ) -> Self {
         if let Ok(mut slot) = self.lane_b.lock() {
             *slot = Some((member, signer));
         }
+        self.lane_b_hcle = Some(Arc::new(hcle));
         self
     }
 
@@ -1266,6 +1274,19 @@ impl ConsensusEngine for PoSEngine {
                 Ok((*member, signature))
             }
         }
+    }
+    fn lane_b_member(&self) -> Option<[u8; 32]> {
+        self.lane_b
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+    }
+    fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
+        let chain = self.lane_b_hcle.as_ref()?;
+        if Some(*chain.member()) != self.lane_b_member() {
+            return None;
+        }
+        chain.reveal_for(head)
     }
     fn info(&self) -> String {
         format!(

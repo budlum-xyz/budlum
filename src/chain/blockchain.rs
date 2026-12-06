@@ -177,6 +177,15 @@ pub struct Blockchain {
     /// Heights this node signed a lane attestation for, with the subject it
     /// signed: a one-time key never signs a second subject at one height.
     pub ldf_signed: BTreeMap<u64, [u8; 32]>,
+    /// Verified lane B locks over recent blocks, by the height they cover:
+    /// the next producer carries the one over its parent.
+    pub pending_block_locks: BTreeMap<u64, crate::consensus::ldf::lock::BlockLock>,
+    /// Heights this node signed a lock for, with the proposal commitment it
+    /// signed: a leader never locks two proposals at one height.
+    pub block_locks_signed: BTreeMap<u64, [u8; 32]>,
+    /// Two locks by one leader for one height and round, seen on gossip and
+    /// verified, waiting to go on chain as evidence.
+    pub pending_lock_equivocations: Vec<crate::consensus::ldf::lock::LockEquivocation>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
     /// Cached current-epoch validator snapshot keyed by exact active-validator
     /// state tuple, so off-round votes do not repeat O(N) BLS `PoP` pairings when
@@ -1346,6 +1355,9 @@ impl Blockchain {
             ldf_subjects: BTreeMap::new(),
             ldf_rounds: BTreeMap::new(),
             ldf_signed: BTreeMap::new(),
+            pending_block_locks: BTreeMap::new(),
+            block_locks_signed: BTreeMap::new(),
+            pending_lock_equivocations: Vec::new(),
             validator_snapshots,
             current_epoch_snapshot_cache: None,
             max_validator_snapshots: MAX_VALIDATOR_SNAPSHOTS,
@@ -3978,6 +3990,170 @@ impl Blockchain {
         Some(att)
     }
 
+    /// How many heights of lane B locks the pool keeps behind the tip.
+    const LOCK_POOL_WINDOW: u64 = 8;
+
+    /// Take a lane B lock from gossip into the pool. Returns `true` when the
+    /// lock is new and worth relaying.
+    ///
+    /// A lock covers the tip: the next block carries it. A lock below the tip
+    /// is stale and ignored; a lock above it waits for a block this node has
+    /// not applied and is ignored too. A second lock by the same leader for
+    /// the same height and round over another proposal is equivocation: both
+    /// are kept as evidence.
+    ///
+    /// # Errors
+    ///
+    /// A lock of another chain, a lock that does not verify against this
+    /// node's state, or one over a proposal other than the tip's (unless it
+    /// is the second half of an equivocation, which is recorded).
+    pub fn handle_block_lock(
+        &mut self,
+        lock: crate::consensus::ldf::lock::BlockLock,
+    ) -> Result<bool, String> {
+        use crate::consensus::ldf::lock::LockEquivocation;
+        if lock.chain_id != self.chain_id {
+            return Err("Block lock of another chain".into());
+        }
+        let Some(tip) = self.chain.last() else {
+            return Ok(false);
+        };
+        if lock.height != tip.index {
+            return Ok(false);
+        }
+        if let Some(existing) = self.pending_block_locks.get(&lock.height) {
+            if *existing == lock {
+                return Ok(false);
+            }
+            if existing.leader == lock.leader
+                && existing.round == lock.round
+                && existing.proposal_commit != lock.proposal_commit
+            {
+                let evidence = LockEquivocation {
+                    first: existing.clone(),
+                    second: lock,
+                };
+                let committee = &self.state.settlement.ldf.committee;
+                if evidence.verify(committee).is_ok()
+                    && !self.pending_lock_equivocations.contains(&evidence)
+                {
+                    warn!(
+                        height = evidence.first.height,
+                        "lane B lock equivocation recorded"
+                    );
+                    self.pending_lock_equivocations.push(evidence);
+                }
+                return Err("Equivocating block lock".into());
+            }
+        }
+        if lock.proposal_commit != tip.proposal_commit {
+            return Err("Block lock over another proposal than the tip".into());
+        }
+        let settlement = &self.state.settlement;
+        settlement
+            .ldf
+            .check_lock(&settlement.work_lane, &lock)
+            .map_err(|e| e.to_string())?;
+        let better = self
+            .pending_block_locks
+            .get(&lock.height)
+            .is_none_or(|existing| lock.rank < existing.rank);
+        if better {
+            self.pending_block_locks.insert(lock.height, lock);
+        }
+        Ok(better)
+    }
+
+    /// This node's lane B lock over the tip, when it holds a work-lane key,
+    /// sits among the ranked lock leaders of the tip's height, and can open
+    /// its HCLE head. The lock enters the pool as well. A node signs at most
+    /// one proposal per height.
+    pub fn produce_block_lock(&mut self) -> Option<crate::consensus::ldf::lock::BlockLock> {
+        let ldf = &self.state.settlement.ldf;
+        if !ldf.locks_active() {
+            return None;
+        }
+        let member = self.consensus.lane_b_member()?;
+        let tip = self.chain.last()?;
+        let (height, proposal_commit) = (tip.index, tip.proposal_commit);
+        if let Some(signed) = self.block_locks_signed.get(&height) {
+            if *signed != proposal_commit {
+                warn!(height, "refusing to lock a second proposal at one height");
+                return None;
+            }
+            return self
+                .pending_block_locks
+                .get(&height)
+                .filter(|l| l.leader == member)
+                .cloned();
+        }
+        let rank = ldf.lock_rank(self.chain_id, height, &member)?;
+        let head = self
+            .state
+            .settlement
+            .work_lane
+            .members
+            .get(&member)?
+            .hcle_commitment;
+        let Some(reveal) = self.consensus.lane_b_hcle_reveal(&head) else {
+            warn!(
+                height,
+                "work-lane HCLE chain cannot open its head; register a new chain"
+            );
+            return None;
+        };
+        let mut lock =
+            ldf.unsigned_lock(self.chain_id, height, proposal_commit, rank, member, reveal);
+        let (signer, signature) = match self.consensus.lane_sign(
+            crate::consensus::ldf::sig::Lane::B,
+            self.chain_id,
+            height,
+            &lock.message(),
+        ) {
+            Ok(signed) => signed,
+            Err(e) => {
+                tracing::debug!(height, "no block lock from this node: {e}");
+                return None;
+            }
+        };
+        if signer != member {
+            return None;
+        }
+        lock.signature = signature;
+        self.block_locks_signed.insert(height, proposal_commit);
+        let floor = height.saturating_sub(Self::LOCK_POOL_WINDOW);
+        self.block_locks_signed = self.block_locks_signed.split_off(&floor);
+        if let Err(e) = self.handle_block_lock(lock.clone()) {
+            warn!(height, "own block lock was not taken: {e}");
+            return None;
+        }
+        Some(lock)
+    }
+
+    /// The lock over the parent of the block at `index` that the producer
+    /// carries: the best pooled lock over the tip that still verifies, after
+    /// this node signs its own if it is a ranked leader.
+    fn take_parent_lock(&mut self, index: u64) -> Option<crate::consensus::ldf::lock::BlockLock> {
+        let parent_height = index.checked_sub(1)?;
+        let floor = parent_height.saturating_sub(Self::LOCK_POOL_WINDOW);
+        self.pending_block_locks = self.pending_block_locks.split_off(&floor);
+        if !self.state.settlement.ldf.locks_active() {
+            return None;
+        }
+        let _ = self.produce_block_lock();
+        let tip = self.chain.last()?;
+        let lock = self.pending_block_locks.get(&parent_height)?;
+        if lock.proposal_commit != tip.proposal_commit {
+            return None;
+        }
+        let settlement = &self.state.settlement;
+        settlement
+            .ldf
+            .check_lock(&settlement.work_lane, lock)
+            .ok()
+            .map(|_| lock.clone())
+    }
+
     /// Whether a checkpoint needs its LDF certificate to finalize: always on
     /// testnet and mainnet, and on any chain whose state holds both lane sets.
     /// A devnet without lane sets finalizes on the BLS certificate alone.
@@ -5521,6 +5697,43 @@ impl Blockchain {
         }
     }
 
+    /// Apply the block lock rule (T0): flags, next set commitments and the
+    /// lane B lock over the parent, if the block carries one. The parent is
+    /// the last block of `preceding_chain` when it links to `block`.
+    fn apply_block_lock(
+        state: &mut AccountState,
+        block: &Block,
+        preceding_chain: &[Block],
+    ) -> Result<(), String> {
+        use crate::consensus::ldf::lock::{BlockLockView, ParentView};
+        let parent = preceding_chain
+            .last()
+            .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash)
+            .map(|p| ParentView {
+                height: p.index,
+                slot: p.slot,
+                proposal_commit: p.proposal_commit,
+            });
+        let view = BlockLockView {
+            chain_id: block.chain_id,
+            height: block.index,
+            slot: block.slot,
+            parent_lock_hash: block.parent_lock_hash,
+            ladder: (block.ladder_index, block.ladder_value),
+            lane_flags: block.lane_flags,
+            hub_echo: block.hub_echo,
+            next_validator_set_hash: block.next_validator_set_hash,
+            next_lane_set_root: block.next_lane_set_root,
+            parent_lock: block.parent_lock.as_ref(),
+        };
+        let settlement = &mut state.settlement;
+        settlement
+            .ldf
+            .apply_block_lock(&mut settlement.work_lane, &view, parent.as_ref())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     fn apply_block_effects(
         base_state: &AccountState,
         block: &Block,
@@ -5554,6 +5767,9 @@ impl Blockchain {
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         next_state.current_block_entropy =
             Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+        // The lock rule reads the parent's post-state, the state the lock
+        // leader signed against, so it runs before the block's transactions.
+        Self::apply_block_lock(&mut next_state, block, preceding_chain)?;
         Executor::apply_block_candidate_with_claims(
             &mut next_state,
             &block.transactions,
@@ -5955,6 +6171,39 @@ impl Blockchain {
             return None;
         }
 
+        // The lock fields (T0): the lock over the parent, if a ranked leader
+        // delivered one, else a provisional block from the round the rule
+        // allows; the ladder, the flags and the next set commitments.
+        let parent_lock = self.take_parent_lock(block.index);
+        let fields = self.state.settlement.ldf.header_lock_fields(
+            block.chain_id,
+            block.index,
+            parent_lock.as_ref(),
+        );
+        if fields
+            .lane_flags
+            .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
+        {
+            let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
+            let parent_slot = self.chain.last().map_or(0, |p| p.slot);
+            let round = u32::try_from(block.slot.saturating_sub(parent_slot).saturating_sub(1))
+                .unwrap_or(u32::MAX);
+            if round < params.provisional_min_round {
+                tracing::debug!(
+                    round,
+                    "no lane B lock over the parent yet; waiting for the provisional round"
+                );
+                return None;
+            }
+        }
+        block.parent_lock = parent_lock;
+        block.parent_lock_hash = fields.parent_lock_hash;
+        (block.ladder_index, block.ladder_value) = fields.ladder;
+        block.lane_flags = fields.lane_flags;
+        block.next_validator_set_hash = fields.next_validator_set_hash;
+        block.next_lane_set_root = fields.next_lane_set_root;
+        block.hub_echo = None;
+
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut committed_state, unfrozen_domains) = match Self::apply_block_effects_with_unfreezes(
             &self.state,
@@ -5999,6 +6248,9 @@ impl Blockchain {
                 self.sharding.num_shards,
             ));
         }
+        // Lane A's commitment to the block's content: what the next lock
+        // covers. Set last, once every field it binds is final.
+        block.proposal_commit = block.proposal_commitment();
 
         if let Err(error) =
             self.consensus
@@ -6556,6 +6808,15 @@ impl Blockchain {
                 "block hash mismatch: expected {}, got {}",
                 expected_hash, block.hash
             ));
+        }
+        // Lane A's proposal commitment is what the next lock covers, so it
+        // must commit this block's own content. While lane B locks, every
+        // block carries one; before that a block may leave it zero.
+        if block.index > 0
+            && (block.proposal_commit != [0u8; 32] || self.state.settlement.ldf.locks_active())
+            && block.proposal_commit != block.proposal_commitment()
+        {
+            return Err("proposal_commit does not commit the block's content".into());
         }
 
         // The claims of the block (aggregation layer): the ten block rules
@@ -9967,6 +10228,9 @@ impl Clone for Blockchain {
             ldf_subjects: self.ldf_subjects.clone(),
             ldf_rounds: self.ldf_rounds.clone(),
             ldf_signed: self.ldf_signed.clone(),
+            pending_block_locks: self.pending_block_locks.clone(),
+            block_locks_signed: self.block_locks_signed.clone(),
+            pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             validator_snapshots: self.validator_snapshots.clone(),
             current_epoch_snapshot_cache: self.current_epoch_snapshot_cache.clone(),
             max_validator_snapshots: self.max_validator_snapshots,

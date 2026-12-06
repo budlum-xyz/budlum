@@ -170,6 +170,9 @@ pub enum NetworkMessage {
     /// attestations travel only here).
     LdfAttestation(crate::consensus::ldf::aggregate::LdfAttestation),
 
+    /// A lane B lock over a block: the next producer carries it.
+    BlockLock(crate::consensus::ldf::lock::BlockLock),
+
     DomainCommitment(crate::domain::DomainCommitment),
     VerifiedDomainCommitment(crate::domain::VerifiedDomainCommitment),
     SlashingEvidence(crate::consensus::pos::SlashingEvidence),

@@ -16,6 +16,79 @@ fn decode_optional_hash32(bytes: Vec<u8>, field: &str) -> Result<Option<[u8; 32]
         .map_err(|_| format!("Invalid {field} length: expected 32 bytes, got {actual_len}"))
 }
 const MAX_TRANSACTION_TYPE_PAYLOAD_BYTES: usize = crate::network::protocol::MAX_TX_SIZE;
+
+/// Decode a hash that is always present: 32 bytes, or empty for zero.
+fn decode_hash32_or_zero(bytes: Vec<u8>, field: &str) -> Result<[u8; 32], String> {
+    Ok(decode_optional_hash32(bytes, field)?.unwrap_or([0u8; 32]))
+}
+
+/// The lock fields of a header or block, as they travel.
+struct LockFieldsRef<'a> {
+    proposal_commit: &'a [u8; 32],
+    parent_lock_hash: &'a [u8; 32],
+    ladder_index: u64,
+    ladder_value: &'a [u8; 32],
+    lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    hub_echo: &'a Option<[u8; 32]>,
+    next_validator_set_hash: &'a Option<[u8; 32]>,
+    next_lane_set_root: &'a Option<[u8; 32]>,
+}
+
+fn encode_lock_fields(f: LockFieldsRef<'_>) -> Option<pb::ProtoBlockLockFields> {
+    Some(pb::ProtoBlockLockFields {
+        proposal_commit: f.proposal_commit.to_vec(),
+        parent_lock_hash: f.parent_lock_hash.to_vec(),
+        ladder_index: f.ladder_index,
+        ladder_value: f.ladder_value.to_vec(),
+        lane_flags: u32::from(f.lane_flags.0),
+        hub_echo: f.hub_echo.map(Vec::from).unwrap_or_default(),
+        next_validator_set_hash: f.next_validator_set_hash.map(Vec::from).unwrap_or_default(),
+        next_lane_set_root: f.next_lane_set_root.map(Vec::from).unwrap_or_default(),
+    })
+}
+
+/// The decoded lock fields. An absent message decodes to the zero fields of
+/// a block that carries no lock.
+struct LockFields {
+    proposal_commit: [u8; 32],
+    parent_lock_hash: [u8; 32],
+    ladder_index: u64,
+    ladder_value: [u8; 32],
+    lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    hub_echo: Option<[u8; 32]>,
+    next_validator_set_hash: Option<[u8; 32]>,
+    next_lane_set_root: Option<[u8; 32]>,
+}
+
+fn decode_lock_fields(
+    proto: Option<pb::ProtoBlockLockFields>,
+    what: &str,
+) -> Result<LockFields, String> {
+    let p = proto.unwrap_or_default();
+    let lane_flags = u8::try_from(p.lane_flags).map_err(|_| {
+        format!(
+            "Invalid {what} lane_flags: {} exceeds one byte",
+            p.lane_flags
+        )
+    })?;
+    Ok(LockFields {
+        proposal_commit: decode_hash32_or_zero(p.proposal_commit, "proposal_commit")?,
+        parent_lock_hash: decode_hash32_or_zero(p.parent_lock_hash, "parent_lock_hash")?,
+        ladder_index: p.ladder_index,
+        ladder_value: decode_hash32_or_zero(p.ladder_value, "ladder_value")?,
+        lane_flags: crate::consensus::ldf::lock::LaneFlags(lane_flags),
+        hub_echo: decode_optional_hash32(p.hub_echo, "hub_echo")?,
+        next_validator_set_hash: decode_optional_hash32(
+            p.next_validator_set_hash,
+            "next_validator_set_hash",
+        )?,
+        next_lane_set_root: decode_optional_hash32(p.next_lane_set_root, "next_lane_set_root")?,
+    })
+}
+
+/// Ceiling for one encoded block lock: the fixed fields and an LMS H10
+/// signature, with room to spare.
+const MAX_BLOCK_LOCK_BYTES: usize = 16 * 1024;
 const MAX_SLASHING_REPORT_BYTES: usize = crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
 
 /// Encode the seat participation record for the wire. Absent stays absent.
@@ -2163,8 +2236,17 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             vrf_output: header.vrf_output.clone(),
             vrf_proof: header.vrf_proof.clone(),
             validator_set_hash: header.validator_set_hash.clone(),
-            storage_root: header.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
+            lock_fields: encode_lock_fields(LockFieldsRef {
+                proposal_commit: &header.proposal_commit,
+                parent_lock_hash: &header.parent_lock_hash,
+                ladder_index: header.ladder_index,
+                ladder_value: &header.ladder_value,
+                lane_flags: header.lane_flags,
+                hub_echo: &header.hub_echo,
+                next_validator_set_hash: &header.next_validator_set_hash,
+                next_lane_set_root: &header.next_lane_set_root,
+            }),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
@@ -2226,6 +2308,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
         } else {
             Some(reports)
         };
+        let lock = decode_lock_fields(proto.lock_fields, "block header")?;
         Ok(Self {
             index: proto.index,
             timestamp,
@@ -2244,8 +2327,15 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             vrf_output: proto.vrf_output,
             vrf_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
-            storage_root: decode_optional_hash32(proto.storage_root, "block header storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block header shards_root")?,
+            proposal_commit: lock.proposal_commit,
+            parent_lock_hash: lock.parent_lock_hash,
+            ladder_index: lock.ladder_index,
+            ladder_value: lock.ladder_value,
+            lane_flags: lock.lane_flags,
+            hub_echo: lock.hub_echo,
+            next_validator_set_hash: lock.next_validator_set_hash,
+            next_lane_set_root: lock.next_lane_set_root,
             witness_root: decode_optional_hash32(proto.witness_root, "block header witness_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
@@ -2286,8 +2376,22 @@ impl From<&Block> for pb::ProtoBlock {
             vrf_output: block.vrf_output.clone(),
             vrf_proof: block.vrf_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
-            storage_root: block.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
+            lock_fields: encode_lock_fields(LockFieldsRef {
+                proposal_commit: &block.proposal_commit,
+                parent_lock_hash: &block.parent_lock_hash,
+                ladder_index: block.ladder_index,
+                ladder_value: &block.ladder_value,
+                lane_flags: block.lane_flags,
+                hub_echo: &block.hub_echo,
+                next_validator_set_hash: &block.next_validator_set_hash,
+                next_lane_set_root: &block.next_lane_set_root,
+            }),
+            parent_lock: block
+                .parent_lock
+                .as_ref()
+                .and_then(|l| bincode::serialize(l).ok())
+                .unwrap_or_default(),
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
@@ -2368,6 +2472,18 @@ impl TryFrom<pb::ProtoBlock> for Block {
         for t in proto.transactions {
             transactions.push(Transaction::try_from(t)?);
         }
+        let lock = decode_lock_fields(proto.lock_fields, "block")?;
+        let parent_lock = if proto.parent_lock.is_empty() {
+            None
+        } else {
+            Some(
+                decode_bounded_bincode::<crate::consensus::ldf::lock::BlockLock>(
+                    &proto.parent_lock,
+                    MAX_BLOCK_LOCK_BYTES,
+                )
+                .map_err(|e| format!("Invalid block parent_lock: {e}"))?,
+            )
+        };
 
         Ok(Self {
             index: proto.index,
@@ -2389,8 +2505,16 @@ impl TryFrom<pb::ProtoBlock> for Block {
             vrf_output: proto.vrf_output,
             vrf_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
-            storage_root: decode_optional_hash32(proto.storage_root, "block storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block shards_root")?,
+            proposal_commit: lock.proposal_commit,
+            parent_lock_hash: lock.parent_lock_hash,
+            ladder_index: lock.ladder_index,
+            ladder_value: lock.ladder_value,
+            lane_flags: lock.lane_flags,
+            hub_echo: lock.hub_echo,
+            next_validator_set_hash: lock.next_validator_set_hash,
+            next_lane_set_root: lock.next_lane_set_root,
+            parent_lock,
             witness_root: decode_optional_hash32(proto.witness_root, "block witness_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
@@ -2634,6 +2758,11 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     subject_digest: att.subject_digest.to_vec(),
                     member: att.member.to_vec(),
                     signature: att.signature.clone(),
+                })
+            }
+            NetworkMessage::BlockLock(lock) => {
+                pb::proto_network_message::Payload::BlockLock(pb::ProtoBlockLock {
+                    data: bincode::serialize(lock).unwrap_or_default(),
                 })
             }
             NetworkMessage::DomainCommitment(commitment) => {
@@ -2908,6 +3037,14 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                         signature: a.signature,
                     },
                 ))
+            }
+            pb::proto_network_message::Payload::BlockLock(l) => {
+                let lock = decode_bounded_bincode::<crate::consensus::ldf::lock::BlockLock>(
+                    &l.data,
+                    MAX_BLOCK_LOCK_BYTES,
+                )
+                .map_err(|e| format!("Invalid block lock: {e}"))?;
+                Ok(Self::BlockLock(lock))
             }
             pb::proto_network_message::Payload::DomainCommitment(c) => {
                 let commitment = decode_bounded_json(&c.data, "domain commitment payload")?;
@@ -3610,7 +3747,17 @@ mod tests {
         let mut block = Block::new(10, "aa".repeat(32), vec![]);
         block.state_root = "STATE_ROOT".to_string();
         block.tx_root = "TX_ROOT".to_string();
-        block.storage_root = Some([0x11; 32]);
+        block.proposal_commit = [0x61; 32];
+        block.parent_lock_hash = [0x62; 32];
+        block.ladder_index = 9;
+        block.ladder_value = [0x63; 32];
+        block.lane_flags = crate::consensus::ldf::lock::LaneFlags(
+            crate::consensus::ldf::lock::LaneFlags::LOCKED
+                | crate::consensus::ldf::lock::LaneFlags::CHECKPOINT,
+        );
+        block.hub_echo = Some([0x64; 32]);
+        block.next_validator_set_hash = Some([0x65; 32]);
+        block.next_lane_set_root = Some([0x66; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
         block.vrf_output = vec![0x44; 32];
@@ -3647,7 +3794,19 @@ mod tests {
         let mut block = Block::new(10, "PREV_HASH".to_string(), vec![tx]);
         block.state_root = "STATE_ROOT".to_string();
         block.tx_root = "TX_ROOT".to_string();
-        block.storage_root = Some([0x5a; 32]);
+        block.parent_lock = Some(crate::consensus::ldf::lock::BlockLock {
+            chain_id: block.chain_id,
+            height: 9,
+            round: 0,
+            proposal_commit: [0x5a; 32],
+            parent_lock_hash: [0x5b; 32],
+            ladder_index: 3,
+            ladder_value: [0x5c; 32],
+            rank: 0,
+            leader: [0x5d; 32],
+            hcle_reveal: [0x5e; 32],
+            signature: vec![0x5f; 64],
+        });
         block.producer = Some(from);
         block.sign(&keypair);
 

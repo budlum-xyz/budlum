@@ -149,6 +149,21 @@ pub enum LdfError {
     Lane(LaneError),
 }
 
+/// The lock fields a producer writes into the next header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderLockFields {
+    /// The hash of the latest lock (the carried one, if any).
+    pub parent_lock_hash: [u8; 32],
+    /// The ladder `(index, value)` after the block.
+    pub ladder: (u64, [u8; 32]),
+    /// The lane flags.
+    pub lane_flags: lock::LaneFlags,
+    /// The next validator set hash (last checkpoint of an epoch).
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The next lane set root (last checkpoint of an epoch).
+    pub next_lane_set_root: Option<[u8; 32]>,
+}
+
 impl LdfState {
     /// Record the LDF certificate digest of `height` and raise
     /// `final_height`.
@@ -328,6 +343,296 @@ impl LdfState {
         }
     }
 
+    /// The set commitments the last checkpoint block of an epoch carries:
+    /// `(next_validator_set_hash, next_lane_set_root)`. The first is the
+    /// lane A seat table root, the second commits both lane roots. A light
+    /// client follows a set change by these two values.
+    #[must_use]
+    pub fn next_set_commitments(&self) -> ([u8; 32], [u8; 32]) {
+        let roots = self.lane_set_roots();
+        let lane_set_root =
+            hash_fields_bytes(&[b"BDLM_NEXT_LANE_SET_V1", &roots.lane_a, &roots.lane_b]);
+        (roots.lane_a, lane_set_root)
+    }
+
+    /// Whether lane B can lock blocks: the epoch's committee holds a seat,
+    /// so the lock order names a leader.
+    #[must_use]
+    pub fn locks_active(&self) -> bool {
+        !self.committee_seats.is_empty() && !self.committee.is_empty()
+    }
+
+    /// The randomness that orders lock leaders: the digest of the last LDF
+    /// certificate, which no proposer chooses.
+    #[must_use]
+    pub const fn lock_randomness(&self) -> &[u8; 32] {
+        &self.last_certificate
+    }
+
+    /// The height of the latest locked block, if any.
+    #[must_use]
+    pub fn last_locked_height(&self) -> Option<u64> {
+        self.locks.keys().next_back().copied()
+    }
+
+    /// Apply the block lock rule (T0) to one block and, when it carries a
+    /// lock over its parent, record the lock, spend the leader's LMS leaf
+    /// and HCLE link and credit the leader's work.
+    ///
+    /// The rule, for every block above genesis:
+    ///
+    /// * the checkpoint and epoch-last flags match the height; no unknown
+    ///   flag is set; a hub block carries no hub echo;
+    /// * the last checkpoint block of an epoch carries the next set
+    ///   commitments whenever the chain has lanes, and no other block does;
+    /// * a block that carries a lock: the committee holds a seat, the lock
+    ///   covers the parent's proposal commitment, it verifies against the
+    ///   lock order, the parent lock and the ladder, and the header names its
+    ///   hash and ladder step; the locked flag is set, and the catch-up flag
+    ///   is set exactly when the lock closes a run of provisional blocks;
+    /// * a block without a lock keeps the parent lock hash and ladder; while
+    ///   the committee holds a seat it is provisional, and only from
+    ///   `provisional_min_round` on.
+    ///
+    /// # Errors
+    ///
+    /// [`lock::BlockLockRuleError`] naming the broken clause. Nothing is
+    /// written when the rule refuses the block.
+    pub fn apply_block_lock(
+        &mut self,
+        work_lane: &mut WorkLaneState,
+        block: &lock::BlockLockView<'_>,
+        parent: Option<&lock::ParentView>,
+    ) -> Result<Option<lock::LockStatus>, lock::BlockLockRuleError> {
+        use lock::{BlockLockRuleError as E, LaneFlags as F};
+        if block.height == 0 {
+            return Ok(None);
+        }
+        let params = params::LdfParams::for_chain(block.chain_id);
+        let flags = block.lane_flags;
+        let expected = F::positional(block.height, block.chain_id).0;
+        if flags.positional_bits() != expected {
+            return Err(E::PositionalFlags {
+                expected,
+                got: flags.positional_bits(),
+            });
+        }
+        if flags.0 & !F::KNOWN != 0 {
+            return Err(E::UnknownFlags(flags.0 & !F::KNOWN));
+        }
+        if block.hub_echo.is_some() {
+            return Err(E::HubEchoOnHub);
+        }
+        let lanes_present = !self.lane_a.is_empty() || !self.committee.is_empty();
+        let expected_next = if flags.has(F::EPOCH_LAST) && lanes_present {
+            let (validators, lanes) = self.next_set_commitments();
+            (Some(validators), Some(lanes))
+        } else {
+            (None, None)
+        };
+        if (block.next_validator_set_hash, block.next_lane_set_root) != expected_next {
+            return Err(E::NextSets);
+        }
+
+        let Some(lock) = block.parent_lock else {
+            if block.parent_lock_hash != self.last_lock_hash() {
+                return Err(E::HeaderMismatch("parent_lock_hash"));
+            }
+            if block.ladder != self.ladder {
+                return Err(E::HeaderMismatch("ladder"));
+            }
+            if flags.has(F::LOCKED) || flags.has(F::CATCH_UP) {
+                return Err(E::StatusFlags("locked or catch-up without a lock"));
+            }
+            if self.locks_active() && block.height > 1 {
+                let parent = parent.ok_or(E::MissingParent)?;
+                let round = u32::try_from(block.slot.saturating_sub(parent.slot).saturating_sub(1))
+                    .unwrap_or(u32::MAX);
+                lock::block_status(round, None, &params).map_err(E::Lock)?;
+                if !flags.has(F::PROVISIONAL) {
+                    return Err(E::StatusFlags("provisional block without the flag"));
+                }
+                return Ok(Some(lock::LockStatus::Provisional));
+            }
+            if flags.has(F::PROVISIONAL) {
+                return Err(E::StatusFlags("provisional while locks are inactive"));
+            }
+            return Ok(None);
+        };
+
+        if !self.locks_active() {
+            return Err(E::LocksInactive);
+        }
+        if lock.chain_id != block.chain_id || lock.height.saturating_add(1) != block.height {
+            return Err(E::WrongSubject);
+        }
+        let parent = parent.ok_or(E::MissingParent)?;
+        if parent.height != lock.height || parent.proposal_commit != lock.proposal_commit {
+            return Err(E::WrongSubject);
+        }
+        let leaf = self.check_lock(work_lane, lock)?;
+        if block.parent_lock_hash != lock.hash() {
+            return Err(E::HeaderMismatch("parent_lock_hash"));
+        }
+        if block.ladder != (lock.ladder_index, lock.ladder_value) {
+            return Err(E::HeaderMismatch("ladder"));
+        }
+        if !flags.has(F::LOCKED) || flags.has(F::PROVISIONAL) {
+            return Err(E::StatusFlags("locked block flags"));
+        }
+        let closes_run = self
+            .last_locked_height()
+            .is_some_and(|last| lock.height > last.saturating_add(1));
+        if flags.has(F::CATCH_UP) != closes_run {
+            return Err(E::StatusFlags("catch-up flag"));
+        }
+        work_lane.accept_leaf(&lock.leader, leaf).map_err(E::Lane)?;
+        work_lane
+            .advance_hcle(&lock.leader, lock.hcle_reveal)
+            .map_err(E::Lane)?;
+        work_lane.credit(&lock.leader, 1);
+        self.record_lock(lock);
+        Ok(Some(lock::LockStatus::Locked))
+    }
+
+    /// Verify `lock` against this state: the lock order of the epoch's
+    /// committee, the latest lock and ladder, the leader's HCLE head and its
+    /// LMS key. Returns the LMS leaf the lock used. The caller checks what
+    /// the lock covers.
+    ///
+    /// # Errors
+    ///
+    /// [`lock::BlockLockRuleError::LocksInactive`] without a seat,
+    /// [`lock::BlockLockRuleError::UnknownLeader`] for a leader outside the
+    /// work lane, and [`lock::BlockLockRuleError::Lock`] for a lock that does
+    /// not verify.
+    pub fn check_lock(
+        &self,
+        work_lane: &WorkLaneState,
+        lock: &BlockLock,
+    ) -> Result<u32, lock::BlockLockRuleError> {
+        use lock::BlockLockRuleError as E;
+        if !self.locks_active() {
+            return Err(E::LocksInactive);
+        }
+        let params = params::LdfParams::for_chain(lock.chain_id);
+        let hcle_commitment = work_lane
+            .members
+            .get(&lock.leader)
+            .map(|m| m.hcle_commitment)
+            .ok_or(E::UnknownLeader)?;
+        let parent_lock_hash = self.last_lock_hash();
+        let ctx = lock::LockContext {
+            committee: &self.committee_seats,
+            committee_set: &self.committee,
+            randomness: &self.last_certificate,
+            parent_lock_hash: &parent_lock_hash,
+            parent_ladder: (self.ladder.0, &self.ladder.1),
+            params: &params,
+        };
+        lock::verify_lock(lock, &ctx, &hcle_commitment).map_err(E::Lock)
+    }
+
+    /// The unsigned lock `leader` (of `rank`) would sign over the block at
+    /// `height` with `proposal_commit`, opening its HCLE head with
+    /// `hcle_reveal`.
+    #[must_use]
+    pub fn unsigned_lock(
+        &self,
+        chain_id: u64,
+        height: u64,
+        proposal_commit: [u8; 32],
+        rank: u8,
+        leader: [u8; 32],
+        hcle_reveal: [u8; 32],
+    ) -> BlockLock {
+        let parent_lock_hash = self.last_lock_hash();
+        let (ladder_index, ladder_value) = lock::next_ladder(
+            self.ladder.0,
+            &self.ladder.1,
+            &parent_lock_hash,
+            &proposal_commit,
+        );
+        BlockLock {
+            chain_id,
+            height,
+            round: 0,
+            proposal_commit,
+            parent_lock_hash,
+            ladder_index,
+            ladder_value,
+            rank,
+            leader,
+            hcle_reveal,
+            signature: Vec::new(),
+        }
+    }
+
+    /// The rank of `member` in the lock order of `height` (round 0), if it
+    /// is one of the ranked leaders.
+    #[must_use]
+    pub fn lock_rank(&self, chain_id: u64, height: u64, member: &[u8; 32]) -> Option<u8> {
+        let params = params::LdfParams::for_chain(chain_id);
+        let order = lock::lock_order(
+            &self.committee_seats,
+            &self.last_certificate,
+            height,
+            0,
+            &params,
+        );
+        order
+            .iter()
+            .position(|m| m == member)
+            .and_then(|r| u8::try_from(r).ok())
+    }
+
+    /// The header lock fields the next block carries on top of this state,
+    /// given the lock over its parent (if the producer holds one) and the
+    /// parent's slot.
+    #[must_use]
+    pub fn header_lock_fields(
+        &self,
+        chain_id: u64,
+        height: u64,
+        parent_lock: Option<&BlockLock>,
+    ) -> HeaderLockFields {
+        use lock::LaneFlags as F;
+        let mut flags = F::positional(height, chain_id).0;
+        let lanes_present = !self.lane_a.is_empty() || !self.committee.is_empty();
+        let (next_validator_set_hash, next_lane_set_root) =
+            if height > 0 && flags & F::EPOCH_LAST != 0 && lanes_present {
+                let (v, l) = self.next_set_commitments();
+                (Some(v), Some(l))
+            } else {
+                (None, None)
+            };
+        let (parent_lock_hash, ladder) = match parent_lock {
+            Some(lock) => {
+                flags |= F::LOCKED;
+                if self
+                    .last_locked_height()
+                    .is_some_and(|last| lock.height > last.saturating_add(1))
+                {
+                    flags |= F::CATCH_UP;
+                }
+                (lock.hash(), (lock.ladder_index, lock.ladder_value))
+            }
+            None => {
+                if height > 1 && self.locks_active() {
+                    flags |= F::PROVISIONAL;
+                }
+                (self.last_lock_hash(), self.ladder)
+            }
+        };
+        HeaderLockFields {
+            parent_lock_hash,
+            ladder,
+            lane_flags: lock::LaneFlags(flags),
+            next_validator_set_hash,
+            next_lane_set_root,
+        }
+    }
+
     /// The lock window root.
     #[must_use]
     pub fn lock_root(&self) -> [u8; 32] {
@@ -379,6 +684,281 @@ mod tests {
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
     use crate::consensus::ldf::lanes::WorkMember;
     use crate::settlement::global_block::FINALITY_POLICY_ID as P;
+
+    mod block_lock_rule {
+        use super::super::lock::{
+            BlockLockRuleError as E, BlockLockView, LaneFlags as F, LockError, LockStatus,
+            ParentView,
+        };
+        use super::super::*;
+        use crate::consensus::ldf::lanes::{committee_set, select_committee, WorkHcleChain};
+        use crate::consensus::ldf::sig::{Lane, LaneSigner};
+        use budlum_bpqs::lms::LmsHeight;
+
+        /// Devnet: a checkpoint every 2 blocks, an epoch of 10.
+        const DEV: u64 = 45_262;
+
+        struct Lanes {
+            ldf: LdfState,
+            work: WorkLaneState,
+            keys: BTreeMap<[u8; 32], (LaneSigner, WorkHcleChain)>,
+        }
+
+        fn lanes_with_seats() -> Lanes {
+            let mut work = WorkLaneState::default();
+            let mut keys = BTreeMap::new();
+            for i in 1..=4u8 {
+                let id = [i; 32];
+                let signer = LaneSigner::lms(LmsHeight::H5, [i; 32], [i; 16]);
+                let chain = WorkHcleChain::new(id, [i.wrapping_add(100); 32], 8);
+                work.register(
+                    id,
+                    lanes::MIN_WORK_BOND,
+                    signer.key(),
+                    chain.commitment(),
+                    0,
+                    &LaneSet::new(Lane::A),
+                )
+                .unwrap();
+                keys.insert(id, (signer, chain));
+            }
+            let params = params::LdfParams::for_chain(DEV);
+            let lane_b = work.lane_set();
+            let seats = select_committee(&lane_b, &[1; 32], 0, &params);
+            let mut ldf = LdfState::default();
+            ldf.committee = committee_set(&lane_b, &seats);
+            ldf.committee_seats = seats;
+            Lanes { ldf, work, keys }
+        }
+
+        fn sign_lock(l: &mut Lanes, height: u64, commit: [u8; 32]) -> BlockLock {
+            let leader = l
+                .keys
+                .keys()
+                .copied()
+                .find(|m| l.ldf.lock_rank(DEV, height, m) == Some(0))
+                .expect("a rank-0 leader");
+            let head = l.work.members[&leader].hcle_commitment;
+            let (signer, chain) = l.keys.get_mut(&leader).unwrap();
+            let reveal = chain.reveal_for(&head).unwrap();
+            let mut lock = l.ldf.unsigned_lock(DEV, height, commit, 0, leader, reveal);
+            lock.signature = signer.sign(height, &lock.message()).unwrap();
+            lock
+        }
+
+        fn view<'a>(
+            ldf: &LdfState,
+            height: u64,
+            slot: u64,
+            lock: Option<&'a BlockLock>,
+        ) -> BlockLockView<'a> {
+            let f = ldf.header_lock_fields(DEV, height, lock);
+            BlockLockView {
+                chain_id: DEV,
+                height,
+                slot,
+                parent_lock_hash: f.parent_lock_hash,
+                ladder: f.ladder,
+                lane_flags: f.lane_flags,
+                hub_echo: None,
+                next_validator_set_hash: f.next_validator_set_hash,
+                next_lane_set_root: f.next_lane_set_root,
+                parent_lock: lock,
+            }
+        }
+
+        fn parent(height: u64, slot: u64, commit: [u8; 32]) -> ParentView {
+            ParentView {
+                height,
+                slot,
+                proposal_commit: commit,
+            }
+        }
+
+        #[test]
+        fn a_block_carrying_its_parents_lock_is_locked_and_moves_the_ladder() {
+            let mut l = lanes_with_seats();
+            let lock = sign_lock(&mut l, 2, [0x22; 32]);
+            let v = view(&l.ldf, 3, 3, Some(&lock));
+            assert!(v.lane_flags.has(F::LOCKED));
+            let leader = lock.leader;
+            let status = l
+                .ldf
+                .apply_block_lock(&mut l.work, &v, Some(&parent(2, 2, [0x22; 32])))
+                .unwrap();
+            assert_eq!(status, Some(LockStatus::Locked));
+            assert_eq!(l.ldf.last_lock_hash(), lock.hash());
+            assert_eq!(l.ldf.ladder, (lock.ladder_index, lock.ladder_value));
+            assert_eq!(l.work.members[&leader].hcle_commitment, lock.hcle_reveal);
+            assert!(l.work.members[&leader].last_leaf.is_some());
+            assert_eq!(l.work.members[&leader].work_credit, 1);
+        }
+
+        #[test]
+        fn a_lock_over_another_proposal_or_a_foreign_header_is_refused() {
+            let mut l = lanes_with_seats();
+            let lock = sign_lock(&mut l, 2, [0x22; 32]);
+            let v = view(&l.ldf, 3, 3, Some(&lock));
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(2, 2, [0x99; 32]))),
+                Err(E::WrongSubject)
+            );
+            assert_eq!(
+                l.ldf.apply_block_lock(&mut l.work, &v, None),
+                Err(E::MissingParent)
+            );
+            let mut wrong_hash = v;
+            wrong_hash.parent_lock_hash = [0; 32];
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &wrong_hash, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::HeaderMismatch("parent_lock_hash"))
+            );
+            let mut forged = lock.clone();
+            forged.signature[0] ^= 1;
+            let v = view(&l.ldf, 3, 3, Some(&forged));
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::Lock(LockError::BadSignature))
+            );
+            // Nothing was written by the refusals.
+            assert_eq!(l.ldf.last_lock_hash(), [0; 32]);
+        }
+
+        #[test]
+        fn a_block_without_a_lock_is_provisional_only_from_the_minimum_round() {
+            let mut l = lanes_with_seats();
+            let early = view(&l.ldf, 3, 3, None);
+            assert!(early.lane_flags.has(F::PROVISIONAL));
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &early, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::Lock(LockError::MissingLock { round: 0 }))
+            );
+            let late = view(&l.ldf, 3, 5, None);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &late, Some(&parent(2, 2, [0x22; 32]))),
+                Ok(Some(LockStatus::Provisional))
+            );
+            let mut unflagged = late;
+            unflagged.lane_flags = F(0);
+            assert!(matches!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &unflagged, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::StatusFlags(_))
+            ));
+        }
+
+        #[test]
+        fn a_lock_after_a_provisional_run_carries_the_catch_up_flag() {
+            let mut l = lanes_with_seats();
+            let first = sign_lock(&mut l, 2, [0x22; 32]);
+            let v = view(&l.ldf, 3, 3, Some(&first));
+            l.ldf
+                .apply_block_lock(&mut l.work, &v, Some(&parent(2, 2, [0x22; 32])))
+                .unwrap();
+            // Block 4 is provisional; block 5 carries the lock over block 4.
+            let v4 = view(&l.ldf, 4, 6, None);
+            l.ldf
+                .apply_block_lock(&mut l.work, &v4, Some(&parent(3, 3, [0x33; 32])))
+                .unwrap();
+            let lock4 = sign_lock(&mut l, 4, [0x44; 32]);
+            let v5 = view(&l.ldf, 5, 7, Some(&lock4));
+            assert!(v5.lane_flags.has(F::CATCH_UP));
+            let mut without = v5;
+            without.lane_flags = F(F::LOCKED);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &without, Some(&parent(4, 6, [0x44; 32]))),
+                Err(E::StatusFlags("catch-up flag"))
+            );
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v5, Some(&parent(4, 6, [0x44; 32]))),
+                Ok(Some(LockStatus::Locked))
+            );
+        }
+
+        #[test]
+        fn flags_echo_and_next_sets_follow_the_height() {
+            let mut l = lanes_with_seats();
+            let mut v = view(&l.ldf, 4, 6, None);
+            assert!(v.lane_flags.has(F::CHECKPOINT));
+            v.lane_flags = F(F::PROVISIONAL);
+            assert!(matches!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(3, 3, [1; 32]))),
+                Err(E::PositionalFlags { .. })
+            ));
+            let mut v = view(&l.ldf, 4, 6, None);
+            v.lane_flags = F(v.lane_flags.0 | 0x80);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(3, 3, [1; 32]))),
+                Err(E::UnknownFlags(0x80))
+            );
+            let mut v = view(&l.ldf, 4, 6, None);
+            v.hub_echo = Some([1; 32]);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(3, 3, [1; 32]))),
+                Err(E::HubEchoOnHub)
+            );
+            // Height 8 is the last checkpoint of the devnet epoch.
+            let v8 = view(&l.ldf, 8, 10, None);
+            assert!(v8.lane_flags.has(F::EPOCH_LAST));
+            assert_eq!((v8.next_validator_set_hash, v8.next_lane_set_root), {
+                let (a, b) = l.ldf.next_set_commitments();
+                (Some(a), Some(b))
+            });
+            let mut missing = v8;
+            missing.next_lane_set_root = None;
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &missing, Some(&parent(7, 7, [1; 32]))),
+                Err(E::NextSets)
+            );
+            let mut off_epoch = view(&l.ldf, 6, 9, None);
+            off_epoch.next_lane_set_root = Some([1; 32]);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &off_epoch, Some(&parent(5, 5, [1; 32]))),
+                Err(E::NextSets)
+            );
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v8, Some(&parent(7, 7, [1; 32]))),
+                Ok(Some(LockStatus::Provisional))
+            );
+        }
+
+        #[test]
+        fn without_committee_seats_no_lock_and_no_provisional_flag() {
+            let mut l = lanes_with_seats();
+            let lock = sign_lock(&mut l, 2, [0x22; 32]);
+            l.ldf.committee_seats.clear();
+            assert!(!l.ldf.locks_active());
+            let mut v = view(&l.ldf, 3, 3, Some(&lock));
+            v.lane_flags = F(F::LOCKED);
+            assert_eq!(
+                l.ldf
+                    .apply_block_lock(&mut l.work, &v, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::LocksInactive)
+            );
+            let plain = view(&l.ldf, 3, 3, None);
+            assert_eq!(plain.lane_flags, F(0));
+            assert_eq!(l.ldf.apply_block_lock(&mut l.work, &plain, None), Ok(None));
+            let mut flagged = plain;
+            flagged.lane_flags = F(F::PROVISIONAL);
+            assert!(matches!(
+                l.ldf.apply_block_lock(&mut l.work, &flagged, None),
+                Err(E::StatusFlags(_))
+            ));
+        }
+    }
 
     #[test]
     fn final_height_only_rises_and_a_second_certificate_is_a_conflict() {

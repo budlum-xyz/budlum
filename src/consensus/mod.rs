@@ -444,6 +444,16 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<([u8; 32], Vec<u8>), String> {
         Err("no lane key on this node".into())
     }
+    /// The work-lane member id of this node, when it holds a lane B key.
+    fn lane_b_member(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// The HCLE reveal that opens this node's work-lane chain head `head`,
+    /// for a lock it leads. `None` when the node holds no work-lane chain or
+    /// `head` is not a link of it.
+    fn lane_b_hcle_reveal(&self, _head: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
     fn validate_timestamp(
         &self,
         block: &Block,

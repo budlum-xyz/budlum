@@ -1361,6 +1361,8 @@ pub struct Node {
     pub validator_address: Option<crate::core::address::Address>,
     /// The last checkpoint height this node attested on lane B.
     pub last_lane_b_height: u64,
+    /// The last block height this node published a lane B lock for.
+    pub last_block_lock_height: Option<u64>,
     pub last_precommit_height: u64,
     /// Highest checkpoint height this node has already prevoted for.
     ///
@@ -3392,6 +3394,7 @@ impl Node {
             max_peers: MAX_PEERS,
             validator_address: None,
             last_lane_b_height: 0,
+            last_block_lock_height: None,
             last_precommit_height: 0,
             last_prevote_height: 0,
             last_prevote_hash: None,
@@ -4652,6 +4655,30 @@ impl Node {
                             }
                             Err(e) => {
                                 warn!("Failed to sign precommit: {e}");
+                            }
+                        }
+                    }
+                    // A ranked lock leader locks the tip once per height; the
+                    // next producer carries the lock (T0).
+                    if let Some(lock) = self.chain.produce_block_lock().await {
+                        if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
+                            let height = lock.height;
+                            let topic = gossipsub::IdentTopic::new("blocks");
+                            match self
+                                .swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
+                            {
+                                Ok(_) => self.last_block_lock_height = Some(height),
+                                Err(e) if publish_reached_the_mesh(&e) => {
+                                    self.last_block_lock_height = Some(height);
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "lane B lock for height {height} not gossiped yet: {e}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -6683,6 +6710,36 @@ impl Node {
                                         // No unsolicited or gossip-sourced certificates. Only a
                                         // matching /sync request ID may open an assembly.
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                        continue;
+                                    }
+
+                                    NetworkMessage::BlockLock(lock) => {
+                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
+                                        let rate_limit_ok = {
+                                            let mut pm = self.peer_manager_lock();
+                                            if authored {
+                                                pm.check_blob_rate_limit(&peer_id)
+                                            } else {
+                                                pm.check_blob_rate_limit_from(&peer_id, false)
+                                            }
+                                        };
+                                        if !rate_limit_ok {
+                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring BlockLock.");
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
+                                        }
+                                        match self.chain.handle_block_lock(lock).await {
+                                            Ok(true) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            }
+                                            Err(e) => {
+                                                tracing::debug!("block lock from {peer_id} refused: {e}");
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                            }
+                                        }
                                         continue;
                                     }
 
