@@ -144,6 +144,13 @@ pub struct SettlementRegistries {
         skip_serializing_if = "crate::settlement::content_facts::MirrorRegistry::is_empty"
     )]
     pub mirrors: crate::settlement::content_facts::MirrorRegistry,
+    /// Atomic bundles across domains, open and decided. Empty: absent from
+    /// the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::bundle::BundleBook::is_empty"
+    )]
+    pub bundles: crate::settlement::bundle::BundleBook,
 }
 
 impl SettlementRegistries {
@@ -206,6 +213,7 @@ impl SettlementRegistries {
         // Facts whose time ran out leave the ledger; the proof archive
         // proves them again.
         self.facts.expire(height);
+        self.bundles.prune(height);
     }
 
     /// The external intake's digest, for the RPC surface and the root below.
@@ -333,6 +341,11 @@ impl SettlementRegistries {
         if !self.mirrors.is_empty() {
             fields.push(b"BDLM_MIRRORS_V1");
             fields.push(&mirrors);
+        }
+        let bundles = self.bundles.root();
+        if !self.bundles.is_empty() {
+            fields.push(b"BDLM_BUNDLES_V1");
+            fields.push(&bundles);
         }
         hash_fields_bytes(&fields)
     }
@@ -648,6 +661,8 @@ pub enum FactKind {
     Identity,
     /// A hub checkpoint and its LDF certificate.
     HubCheckpoint,
+    /// The hub's decision on an atomic bundle.
+    BundleDecision,
 }
 
 impl FactKind {
@@ -665,6 +680,7 @@ impl FactKind {
             Self::Deletion => 8,
             Self::Identity => 9,
             Self::HubCheckpoint => 10,
+            Self::BundleDecision => 11,
         }
     }
 

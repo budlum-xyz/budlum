@@ -124,6 +124,27 @@ that block's header commits the Fact Ledger through the Module Root Tree.
   registry with their fact. `bud_getContentMirrors` lists an object's
   mirrors and notices.
 
+## Atomic bundles
+
+A bundle (`settlement::bundle`) is a set of steps on several domains that
+all happen or none does. It names its steps (a domain and the digest of
+the action there) and a hub deadline, and runs in three phases:
+
+1. **Prepare.** Each step locks on its own domain and emits an event whose
+   payload is the step's lock digest. Once that event is a live `Event`
+   fact, `BundleTx::Prepare` records it against the step, before the
+   deadline.
+2. **Decide.** Anyone may ask. With every step prepared and an LDF
+   certificate on the checkpoint that holds the last preparation, the hub
+   writes a `BundleDecision` fact that says committed. With the deadline
+   passed, a step missing and a checkpoint at or past the deadline LDF
+   final, it says aborted. Before LDF finality there is no decision.
+3. **Settle.** Each domain reads the decision fact and completes its step
+   or releases its lock. One missing step rolls every step back.
+
+At most 16 steps per bundle and 64 undecided bundles per opener; a decided
+bundle leaves the book with its decision fact. `bud_getBundle` reads one.
+
 ## External evidence
 
 A relayer intent, an AppBinding claim and an AppBinding fulfilment prove something that

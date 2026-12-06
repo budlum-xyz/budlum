@@ -259,6 +259,8 @@ pub enum ChainCommand {
     ),
     /// The mirrors of one B.U.D. object and its deletion notices.
     GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
+    /// One atomic bundle.
+    GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One open swap.
     GetSwap(
         crate::settlement::swap::SwapId,
@@ -1593,6 +1595,14 @@ impl ChainHandle {
             .tx
             .send(ChainCommand::GetContentMirrors(object, tx))
             .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// One atomic bundle (`bud_getBundle`).
+    pub async fn get_bundle(&self, id: [u8; 32]) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetBundle(id, tx)).await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
@@ -3399,6 +3409,12 @@ impl ChainActor {
                 }
                 ChainCommand::GetFact(id, tx) => {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
+                }
+                ChainCommand::GetBundle(id, tx) => {
+                    let _ = tx.send(crate::settlement::bundle::bundle_json(
                         &self.blockchain.state,
                         &id,
                     ));

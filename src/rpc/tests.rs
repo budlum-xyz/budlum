@@ -4965,6 +4965,20 @@ mod rpc_tests {
             -32602
         );
 
+        let bundle = server
+            .get_bundle(format!("0x{}", "22".repeat(32)))
+            .await
+            .expect("bud_getBundle answers for a well-formed id");
+        assert!(bundle["state"].is_null());
+        assert_eq!(
+            server
+                .get_bundle("0x22".to_string())
+                .await
+                .expect_err("bud_getBundle refuses an id that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
         let deliveries = server
             .get_pending_deliveries(1)
             .await

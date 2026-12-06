@@ -202,6 +202,10 @@ pub mod bud_door;
 #[cfg(test)]
 pub mod content_facts;
 
+// Atomic bundles across domains, decided under LDF finality.
+#[cfg(test)]
+pub mod atomic_bundle;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;

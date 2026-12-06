@@ -4050,6 +4050,12 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 .unwrap_or_else(|_| b"budlum/content-facts/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
+        SettlementTx::Bundle(bundle_tx) => {
+            put_u8(out, 17);
+            let bytes = bincode::serialize(bundle_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/bundle/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
     }
 }
 

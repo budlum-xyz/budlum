@@ -133,6 +133,8 @@ pub enum SettlementTx {
     /// Record a B.U.D. content fact, or name or drop a mirror of an object
     /// on another chain.
     ContentFacts(Box<crate::settlement::content_facts::ContentFactTx>),
+    /// Open, prepare or decide an atomic bundle across domains.
+    Bundle(Box<crate::settlement::bundle::BundleTx>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -2197,6 +2199,9 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::ContentFacts(content_tx) => {
             crate::settlement::content_facts::execute_content_fact_tx(state, ctx, content_tx)
+        }
+        SettlementTx::Bundle(bundle_tx) => {
+            crate::settlement::bundle::execute_bundle_tx(state, ctx, bundle_tx)
         }
     }
 }

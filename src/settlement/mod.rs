@@ -1,5 +1,6 @@
 pub mod app_binding;
 pub mod binding_proof;
+pub mod bundle;
 pub mod commitment_tree;
 pub mod content_facts;
 pub mod delivery;

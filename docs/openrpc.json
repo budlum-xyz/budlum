@@ -589,6 +589,27 @@
       "x-listener": "public"
     },
     {
+      "description": "One atomic bundle by its 32-byte id (hex): opener, deadline, each\nstep with the lock digest its domain event carries and the fact that\nprepared it, and the hub's decision once LDF finality allows one.",
+      "name": "bud_getBundle",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "bundle_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "One atomic bundle by its 32-byte id (hex): opener, deadline, each step with the lock digest its domain event carries and the fact that prepared it, and the hub's decision once LDF finality allows one.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "One open swap by its 32-byte id (hex): opener, counterparty, amount,\nhash lock, the other chain's payment it waits for, and whether its\ntimeout passed. `swap: null` once it closed or for an unknown id.",
       "name": "bud_getSwap",
       "paramStructure": "by-position",

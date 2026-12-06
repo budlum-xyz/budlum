@@ -170,6 +170,12 @@ pub trait BudlumApi {
         object: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// One atomic bundle by its 32-byte id (hex): opener, deadline, each
+    /// step with the lock digest its domain event carries and the fact that
+    /// prepared it, and the hub's decision once LDF finality allows one.
+    #[method(name = "bud_getBundle")]
+    async fn get_bundle(&self, bundle_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// One open swap by its 32-byte id (hex): opener, counterparty, amount,
     /// hash lock, the other chain's payment it waits for, and whether its
     /// timeout passed. `swap: null` once it closed or for an unknown id.
