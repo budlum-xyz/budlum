@@ -2,7 +2,7 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: 430317a9bd2e592ef8184d0cc86f296f30404c8896bc716309e6a7deb8bbed56
+digest: a0a6fac825a81e102f5c800318b006293e478ece993ffc7b406122c747b1330d
 entries: 102
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
@@ -37,8 +37,8 @@ manifest	crates/ai-inference/crates/ai-knowledge/Cargo.toml
 manifest	crates/ai-inference/crates/ai-ops/Cargo.toml
 manifest	crates/ai-inference/crates/ai-serve/Cargo.toml
 manifest	crates/ai-inference/crates/ai-tune/Cargo.toml
-manifest	crates/budl/Cargo.toml
 manifest	crates/bud-codec/Cargo.toml
+manifest	crates/budl/Cargo.toml
 manifest	crates/budlum-explorer/Cargo.toml
 manifest	crates/budlum-nipopow/Cargo.toml
 manifest	crates/budlum-types/Cargo.toml
