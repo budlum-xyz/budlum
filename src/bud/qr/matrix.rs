@@ -1,7 +1,7 @@
 //! Real ISO QR module matrix for B.U.D. optical frames.
 //!
 //! Pin: byte mode, EC=L, deterministic mask order 0..=7 - matrices come from
-//! our own `qr_encode`, so a recipe regenerates the exact same modules on every
+//! our own `qr_encode`, so an object regenerates the exact same modules on every
 //! machine and every future dependency bump.
 //! `block_len` 200 lab default stays on the carousel side; here we encode one
 //! A3 optical frame wire into one QR symbol.

@@ -60,12 +60,12 @@ pub mod consensus_safety;
 #[cfg(test)]
 pub mod constitution_engine;
 #[cfg(test)]
-pub mod deed;
-#[cfg(test)]
 pub mod disaster_recovery;
 #[cfg(test)]
 pub mod distributed_settlement;
 pub mod domain_edge_cases;
+#[cfg(test)]
+pub mod education_roles;
 #[cfg(test)]
 pub mod encryption_dao;
 #[cfg(test)]

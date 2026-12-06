@@ -22,8 +22,8 @@ Only its record is. The data itself sits on the validators' disks, encrypted
 when it is sealed.
 
 **What is the text under an NFT?**
-The content written as plain text. It is not a recipe: the content comes back
-from it byte for byte.
+The content written as plain text. It is the data itself, not instructions
+for rebuilding it: the content comes back from it byte for byte.
 
 **Where is the QR video stored?**
 Nowhere. The viewing device makes it on the spot.

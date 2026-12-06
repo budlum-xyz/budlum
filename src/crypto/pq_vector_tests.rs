@@ -1,6 +1,6 @@
 //! Known-answer and differential tests for the post-quantum facade.
 //!
-//! Vector sources (see `tests/vectors/pq/README.md` for the extraction recipe):
+//! Vector sources (see `tests/vectors/pq/README.md` for the extraction steps):
 //!
 //! * NIST ACVP: ML-DSA keyGen, sigGen, sigVer and SLH-DSA keyGen, sigGen, sigVer.
 //! * Wycheproof ML-DSA verify (C2SP).

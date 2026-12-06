@@ -2133,9 +2133,10 @@ impl AccountState {
             roles::ATTESTER => {
                 self.registry.register_attester(*address, amount, epoch)?;
             }
-            // DeEd participant roles: permissionless
-            // seats at the same floor; the artifact bytes live in B.U.D.
-            crate::deed::roles::INDUSTRY_SPONSOR | crate::deed::roles::RESEARCH_CONTRIBUTOR => {
+            // Education domain participant roles: permissionless seats at
+            // the same floor; the artifact bytes live in B.U.D.
+            crate::education_domain::ROLE_INDUSTRY_SPONSOR
+            | crate::education_domain::ROLE_RESEARCH_CONTRIBUTOR => {
                 self.registry.register(*address, role, amount, epoch)?;
             }
             other => {

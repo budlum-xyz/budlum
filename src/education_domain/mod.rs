@@ -180,7 +180,6 @@ impl EducationDomainRegistry {
         lifetime_epochs: u64,
         current_epoch: u64,
     ) -> Result<([u8; 32], Applied), EducationDomainError> {
-        let _ = (ROLE_INDUSTRY_SPONSOR, ROLE_RESEARCH_CONTRIBUTOR);
         if record.content_id != spec.content_id {
             return Err(EducationDomainError::ContentIdMismatch);
         }

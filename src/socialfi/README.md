@@ -48,7 +48,7 @@ commitment and epochs: no content type, name or tag can be read from it
   (`distribute_bud_boost_share_in_state` in `src/chain/blockchain.rs`, the F4
   fix). `NftBurn` triggers the storage pruning hook
   (`NodeCommand::StoragePrune`).
-- **Out of scope for mainnet v1** (debt M10: SocialFi, budlumxyz and the
+- **Out of scope for mainnet v1** (debt M10: SocialFi, the app registry and the
   marketplace are all post-launch). `nft_registry` stays empty on mainnet until
   governance activates it.
 - **The NftBoost integer overflow** (security review H3) is closed. The guard

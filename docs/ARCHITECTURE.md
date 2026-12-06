@@ -46,7 +46,7 @@
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
 - [40. SocialFi NFT lifecycle](#40-socialfi-nft-lifecycle)
-- [41. budlumxyz app registry](#41-budlumxyz-app-registry)
+- [41. App registry](#41-app-registry)
 - [42. Mempool internals](#42-mempool-internals)
 - [43. Project Manifest / SDK architecture](#43-project-manifest--sdk-architecture)
 - [44. Gateway: Atlas + Passport evidence](#44-gateway-atlas--passport-evidence)
@@ -100,7 +100,7 @@ flowchart TB
   Chain --> Net[P2P / Gossip]
   Exec --> ZK[BudZero / BudZKVM]
   State --> XD[Cross-domain / bridge state]
-  State --> Apps["BNS, B.U.D., Pollen, budlumxyz, SocialFi, AI"]
+  State --> Apps["BNS, B.U.D., Pollen, app registry, SocialFi, AI"]
 ```
 
 ## 2. Consensus-domain isolation
@@ -1325,7 +1325,7 @@ flowchart LR
   Guard[Luminance clamp i128 -> safe range] --> Luminance
 ```
 
-## 41. budlumxyz app registry
+## 41. App registry
 
 ```mermaid
 flowchart LR
@@ -2669,7 +2669,7 @@ same way:
    million supply ceiling. No production path called it - only tests. The ceiling was a document;
    every asset arriving over the bridge was minted directly with `try_add_balance`.
 2. **A limit that measures but is not itself measured.** `step_budget` bound how many steps a
-   generation recipe could spend. The budget itself was free across the `u32` range: a recipe
+   generation request could spend. The budget itself was free across the `u32` range: a request
    declaring close to four billion steps could make **every validator that recorded it** do that work.
 3. **A limit refused in one step and free in two.** The plugin registry refused re-registration. Next
    to it sat `remove`, and `remove` + `register` did exactly what was refused - without a trace.

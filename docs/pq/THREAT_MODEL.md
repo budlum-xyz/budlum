@@ -62,8 +62,8 @@ binds only within one proof.
 
 ## 5. Out of scope and where it stands
 
-- $LUM, DeEd, DeArt, SocialFi, Budlum Go, and the bridge and swap modules are not developed here. They inherit the
-  account layer's cryptography.
+- $LUM, DeArt and Budlum Go are not developed here. The education domain, SocialFi and the bridge and swap
+  modules carry no post-quantum claim of their own: they inherit the account layer's cryptography.
 - Budlum Network (mesh), Budweb and Lubot follow one rule from the first line: to apply.
 - TEE attestation is not on the security path. It carries the label "classical vendor signature" in the profile,
   and TEE shortcuts close on a Kiragi (Watch) alarm.

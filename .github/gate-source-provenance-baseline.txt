@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 892770963eeab3e3ef6c78f9f63871be207f0efbf453851d569bcb6f69faa04d
+digest: 20ce8976ab80609e03cbbd667c31e850919d1547d9f4448d910378afa8ee1186
 files: 186
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -100,7 +100,7 @@ src/gates/metrics_are_written.rs	694af7e6608557f1600cb544bfe1b5a8cd9374c1dc23dd1
 src/gates/minting_paths_are_counted.rs	6d31774889594345347635d5ead6bd389743e9c87b9dd906ea7350c94b83bc66
 src/gates/mobile_validator_apps.rs	be0ad969780f45decaf996fdf25b2758eaa1058b7845c85cedc3a28406c3b7ab
 src/gates/module_contract.rs	d9238e3e34170b24cc9f8ad26c0f57998613a649d638d25a8e4213dd559065b2
-src/gates/module_coverage.rs	90d8e0a0ee86eaa66898711e3ffd1f3b2919de9b7bfec47a506709c1853fc8f4
+src/gates/module_coverage.rs	89c0b35d06cb50b233e6b2879b1fa916415f85a47d3cb17338baa35b97b7c99e
 src/gates/multi_ratio_consensus.rs	71d17c683ef72154cb93388f7476c2007b3d832700681e01b44c95051a828175
 src/gates/named_tests.rs	6cdcbf96778a3dea3f2e2d0b326ccc95c65fecb3b76ca02e89c8c9c95e84fff2
 src/gates/native_security_review.rs	f6ecec4d13e88232af7d3a59f7daf3df5b6e4aa7fe71455ccd7c6c92a0bd9cd1

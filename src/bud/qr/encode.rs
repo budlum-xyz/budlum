@@ -1,7 +1,7 @@
 //! Byte-mode QR encoder pinned to EC level L with deterministic mask fallback.
 //!
-//! Budlum 3.0 renders recipes as QR video frames and every frame has to be
-//! reproducible byte-for-byte from the recipe, so the matrix must come from an
+//! B.U.D. renders objects as QR video frames and every frame has to be
+//! reproducible byte-for-byte from the object, so the matrix must come from an
 //! encoder whose every choice is fixed by us instead of a library whose mask
 //! selection or tie breaking may drift between versions. This module
 //! implements ISO/IEC 18004 for byte mode, error-correction level L and

@@ -122,7 +122,7 @@ fn honest_fixture(register_relayer: bool) -> Fixture {
 }
 
 /// Anchor the honest tree root on-chain via an applied sequence of domain
-/// commitments `1..=height` (same recipe as the positive E2E path).
+/// commitments `1..=height` (same construction as the positive E2E path).
 fn anchor_commitment(f: &mut Fixture, domain_idx: usize, height: u64) {
     let mut parent_hash = f.bc.last_block().hash.clone();
     for h in 1..=height {
