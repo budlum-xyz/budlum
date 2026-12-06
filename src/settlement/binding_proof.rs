@@ -449,8 +449,16 @@ pub fn apply_attachments(
                         .balance
                         .checked_sub(fee)
                         .ok_or_else(|| "fact usage fee underflow".to_string())?;
-                    let (to_prover, burned) = crate::settlement::registries::fact_usage_split(fee);
-                    state.try_add_balance(&prover, to_prover)?;
+                    // A fact the chain wrote itself (a deletion) has no
+                    // prover to pay: its whole usage fee is burned.
+                    let (to_prover, burned) = if prover == crate::core::address::Address::zero() {
+                        (0, fee)
+                    } else {
+                        crate::settlement::registries::fact_usage_split(fee)
+                    };
+                    if to_prover > 0 {
+                        state.try_add_balance(&prover, to_prover)?;
+                    }
                     state.record_destroyed(u128::from(burned));
                 }
                 state.tx_facts.insert(*id);

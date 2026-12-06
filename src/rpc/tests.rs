@@ -4951,6 +4951,20 @@ mod rpc_tests {
             -32602
         );
 
+        let mirrors = server
+            .get_content_mirrors(format!("0x{}", "11".repeat(32)))
+            .await
+            .expect("bud_getContentMirrors answers for a well-formed commitment");
+        assert_eq!(mirrors["mirrors"], serde_json::json!([]));
+        assert_eq!(
+            server
+                .get_content_mirrors("0x12".to_string())
+                .await
+                .expect_err("bud_getContentMirrors refuses a commitment that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
         let deliveries = server
             .get_pending_deliveries(1)
             .await

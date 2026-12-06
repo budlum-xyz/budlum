@@ -136,6 +136,14 @@ pub struct SettlementRegistries {
         skip_serializing_if = "crate::settlement::outbox::ExternalOutbox::is_empty"
     )]
     pub outbox: crate::settlement::outbox::ExternalOutbox,
+    /// Mirrors of B.U.D. objects on other chains and the deletion notices
+    /// waiting for them. Empty: absent from the serialization and from the
+    /// root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::content_facts::MirrorRegistry::is_empty"
+    )]
+    pub mirrors: crate::settlement::content_facts::MirrorRegistry,
 }
 
 impl SettlementRegistries {
@@ -320,6 +328,11 @@ impl SettlementRegistries {
         if !self.outbox.is_empty() {
             fields.push(b"BDLM_OUTBOX_V1");
             fields.push(&outbox);
+        }
+        let mirrors = self.mirrors.root();
+        if !self.mirrors.is_empty() {
+            fields.push(b"BDLM_MIRRORS_V1");
+            fields.push(&mirrors);
         }
         hash_fields_bytes(&fields)
     }

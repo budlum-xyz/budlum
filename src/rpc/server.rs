@@ -3271,6 +3271,20 @@ impl BudlumApiServer for RpcServer {
         Ok(self.chain.get_fact(id).await)
     }
 
+    async fn get_content_mirrors(
+        &self,
+        object: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = object.strip_prefix("0x").unwrap_or(&object);
+        let key: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "object must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_content_mirrors(key).await)
+    }
+
     async fn get_swap(&self, swap_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
         let clean = swap_id.strip_prefix("0x").unwrap_or(&swap_id);
         let id: [u8; 32] = hex::decode(clean)

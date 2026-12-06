@@ -568,6 +568,27 @@
       "x-listener": "public"
     },
     {
+      "description": "The mirrors other chains registered for one B.U.D. object (hex\ncommitment), and the deletion notices waiting for them: each names\nthe deletion fact the mirror's contract verifies before it burns or\nupdates its own record.",
+      "name": "bud_getContentMirrors",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "object",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The mirrors other chains registered for one B.U.D.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "One open swap by its 32-byte id (hex): opener, counterparty, amount,\nhash lock, the other chain's payment it waits for, and whether its\ntimeout passed. `swap: null` once it closed or for an unknown id.",
       "name": "bud_getSwap",
       "paramStructure": "by-position",

@@ -784,7 +784,24 @@ pub struct BudRegistry {
     epoch_seed: [u8; 32],
     /// Polen listings, sales in flight and sale locks.
     sales: SaleBook,
+    /// Objects removed since the block-end step last drained them
+    /// ([`BudRegistry::take_deletions`]).
+    deletions: PendingDeletions,
 }
+
+/// The objects a block removed, waiting for the block-end step that turns
+/// each into a `Deletion` fact. Not state: drained within the block that
+/// wrote it, never serialized, and equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct PendingDeletions(Vec<(ObjectKey, Tombstone)>);
+
+impl PartialEq for PendingDeletions {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PendingDeletions {}
 
 /// The serialized form of [`BudRegistry`].
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -919,6 +936,7 @@ impl From<FlatRegistry> for BudRegistry {
             epoch: f.epoch,
             epoch_seed: f.epoch_seed,
             sales: f.sales,
+            deletions: PendingDeletions::default(),
         }
     }
 }
@@ -2445,7 +2463,14 @@ impl BudRegistry {
             if obj.custody_confirmed || kind == TombstoneKind::Takedown {
                 self.tombstones.insert(*key, Tombstone { kind, epoch });
             }
+            self.deletions.0.push((*key, Tombstone { kind, epoch }));
         }
+    }
+
+    /// The objects removed since the last call, in removal order. The
+    /// block-end step drains them into `Deletion` facts.
+    pub fn take_deletions(&mut self) -> Vec<(ObjectKey, Tombstone)> {
+        std::mem::take(&mut self.deletions.0)
     }
 
     /// `BurnReference`. At zero references the object is deleted. Returns

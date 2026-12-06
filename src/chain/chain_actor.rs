@@ -257,6 +257,8 @@ pub enum ChainCommand {
         crate::settlement::registries::FactId,
         oneshot::Sender<serde_json::Value>,
     ),
+    /// The mirrors of one B.U.D. object and its deletion notices.
+    GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One open swap.
     GetSwap(
         crate::settlement::swap::SwapId,
@@ -1579,6 +1581,18 @@ impl ChainHandle {
     pub async fn get_fact(&self, id: crate::settlement::registries::FactId) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetFact(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The mirrors of one B.U.D. object and its deletion notices
+    /// (`bud_getContentMirrors`).
+    pub async fn get_content_mirrors(&self, object: [u8; 32]) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetContentMirrors(object, tx))
+            .await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
@@ -3387,6 +3401,12 @@ impl ChainActor {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
                         &self.blockchain.state,
                         &id,
+                    ));
+                }
+                ChainCommand::GetContentMirrors(object, tx) => {
+                    let _ = tx.send(crate::settlement::content_facts::mirrors_json(
+                        &self.blockchain.state,
+                        &object,
                     ));
                 }
                 ChainCommand::GetSwap(id, tx) => {

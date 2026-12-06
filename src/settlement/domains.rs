@@ -130,6 +130,9 @@ pub enum SettlementTx {
     /// Send a message to an external domain, or settle one by its delivery
     /// fact or its absence proof.
     Outbox(Box<crate::settlement::outbox::OutboxTx>),
+    /// Record a B.U.D. content fact, or name or drop a mirror of an object
+    /// on another chain.
+    ContentFacts(Box<crate::settlement::content_facts::ContentFactTx>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -2191,6 +2194,9 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::Outbox(outbox_tx) => {
             crate::settlement::outbox::execute_outbox_tx(state, ctx, outbox_tx)
+        }
+        SettlementTx::ContentFacts(content_tx) => {
+            crate::settlement::content_facts::execute_content_fact_tx(state, ctx, content_tx)
         }
     }
 }

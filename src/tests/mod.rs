@@ -198,6 +198,10 @@ pub mod validator_classes;
 #[cfg(test)]
 pub mod bud_door;
 
+// B.U.D. content facts, mirrors and deletion notices.
+#[cfg(test)]
+pub mod content_facts;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;

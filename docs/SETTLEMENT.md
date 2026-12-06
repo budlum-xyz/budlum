@@ -100,6 +100,30 @@ flag and the archive.
   the opening's public content id.
 - **Reads.** `bud_getFact` returns one fact by id.
 
+### Content facts and mirrors
+
+Two fact kinds come from the hub's own B.U.D. state
+(`settlement::content_facts`). Each rests on the hub block at its height:
+that block's header commits the Fact Ledger through the Module Root Tree.
+
+- **`ContentRecord`, on request.** `ContentFactTx::Prove` (a settlement
+  transaction) records what the chain holds for a live object: its
+  commitment, content id, owner, visibility class (`Public`, `Listed`,
+  `Sealed`), the last paid epoch and whether its custody fully stands. The
+  sender is the first prover. A light client reads the same record from a
+  finalized header's `bud_root` (`bud::registry::BudObjectInclusion`).
+- **`Deletion`, by the chain.** An object that leaves the registry (owner
+  deletion, expiry or takedown) becomes a `Deletion` fact at the end of the
+  block that removed it, before the state root. Its first prover is the
+  chain itself (the zero address), so its usage fee is burned whole.
+- **Mirrors.** The owner names the contracts on other chains that show an
+  object (`RegisterMirror`, `DropMirror`; at most 16 per object, each on a
+  registered domain). When the object is deleted, every mirror gets a
+  notice naming the deletion fact; its contract verifies the fact through
+  the hub verifier and burns or updates its own record. Notices leave the
+  registry with their fact. `bud_getContentMirrors` lists an object's
+  mirrors and notices.
+
 ## External evidence
 
 A relayer intent, an AppBinding claim and an AppBinding fulfilment prove something that

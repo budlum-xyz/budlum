@@ -1,6 +1,7 @@
 pub mod app_binding;
 pub mod binding_proof;
 pub mod commitment_tree;
+pub mod content_facts;
 pub mod delivery;
 pub mod domains;
 pub mod finality_gate;

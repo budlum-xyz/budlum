@@ -160,6 +160,16 @@ pub trait BudlumApi {
     #[method(name = "bud_getFact")]
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The mirrors other chains registered for one B.U.D. object (hex
+    /// commitment), and the deletion notices waiting for them: each names
+    /// the deletion fact the mirror's contract verifies before it burns or
+    /// updates its own record.
+    #[method(name = "bud_getContentMirrors")]
+    async fn get_content_mirrors(
+        &self,
+        object: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// One open swap by its 32-byte id (hex): opener, counterparty, amount,
     /// hash lock, the other chain's payment it waits for, and whether its
     /// timeout passed. `swap: null` once it closed or for an unknown id.

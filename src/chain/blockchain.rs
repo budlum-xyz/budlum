@@ -6753,6 +6753,9 @@ impl Blockchain {
                 }
             }
         }
+        // Objects the block removed become Deletion facts after the last
+        // B.U.D. change of the block and before the state root.
+        crate::settlement::content_facts::record_deletions(&mut next_state, block.index);
         next_state.settlement.on_block_end(block.index);
         // Enqueue bridge-burn relay requests inside the `(state, block) -> state`
         // transition before `calculate_state_root` runs: `enqueue_bridge_relay`
