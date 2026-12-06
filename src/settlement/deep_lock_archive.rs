@@ -173,7 +173,7 @@ mod tests {
                 chain_id: 5,
                 epoch: height / 10,
                 checkpoint_height: height,
-                checkpoint_hash: [height as u8; 32],
+                checkpoint_hash: [height.to_le_bytes()[0]; 32],
                 checkpoint_header_shake: [1; 32],
                 checkpoint_header_sha: [2; 32],
                 lock_tip: [3; 32],
@@ -232,7 +232,7 @@ mod tests {
             archive.write(5, record(200, [9; 32])),
             Err(ArchiveError::Chain(200))
         );
-        archive.write(5, second.clone()).expect("fills below");
+        archive.write(5, second).expect("fills below");
         archive.write(5, first).expect("fills below");
         assert_eq!(
             archive.write(5, record(300, [1; 32])),

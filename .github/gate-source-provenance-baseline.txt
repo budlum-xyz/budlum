@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 14d5359356009e4dd0f1f7e1fcabc57a14be80ca00a5d97d433fb14e7595adb5
+digest: 2590c9fdb703c55b7c40e17fd3a8c00bcbd5e72210ca09b8f324e65a44c6ab62
 files: 202
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -157,7 +157,7 @@ src/gates/scheme_is_never_inferred.rs	80c2699d460524a078589e2ac453aa2e88a828241a
 src/gates/seals_move_with_their_tree.rs	09b8621c4b1baa691f4cbd6396a2098c0861ef0be717f26d98ecb25888e2e930
 src/gates/security_parameters.rs	18e7b9cfa3f9e1ad84c9726abc7ae8f2074a3aa48f88bd164ef2d611261e2847
 src/gates/security_quality_wired.rs	2c944318c01da5c5c07f805646d765be3798f80fbfdd74983b470ac621264eba
-src/gates/security_scans_can_fail.rs	2cfc14c4b59f6832636c28b1039e10ff8223ee2df621bce52d52763a8922c3f9
+src/gates/security_scans_can_fail.rs	6667f924007a2c60c1cbcc0c2ebc6e415c74bc8196b92faff628b60cf439db27
 src/gates/self_derived_ids_cover_every_field.rs	ad75807ff3eb881b9fcb046e8a832c6efd1414f9cbb4f0fc004e64d51f94853d
 src/gates/self_interrogation.rs	c0a6e65bb54f63ff0d776fc006b89972378f2ffdc92b88a0d3a67c95143a1530
 src/gates/semver.rs	9802bdd08ae431a00595067316ec6c122c0a93ea8ffdc84793150345bf48d75a

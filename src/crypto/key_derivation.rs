@@ -461,6 +461,7 @@ impl WalletV2 {
 
 /// The role of a key in a first policy (mirrors `auth_policy::KeyRole`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub enum PolicyRole {
     /// Signs transactions.
@@ -492,6 +493,7 @@ fn sha3_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 /// The digest of a public key under a scheme in a policy (mirrors
 /// `auth_policy::key_digest`).
 #[must_use]
+///
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub fn policy_key_digest(scheme: u16, public_key: &[u8]) -> [u8; 32] {
     let len = u32::try_from(public_key.len()).unwrap_or(u32::MAX);
@@ -528,6 +530,7 @@ pub fn policy_digest(version: u32, entries: &[(u16, [u8; 32], PolicyRole)]) -> [
 /// The version-4 address of an account whose first policy has
 /// `policy_digest` (mirrors `AuthPolicy::address_v4`).
 #[must_use]
+///
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub fn address_v4(policy_digest: &[u8; 32]) -> [u8; 32] {
     sha3_tagged(ADDRESS_V4_TAG, &[policy_digest])
@@ -678,7 +681,7 @@ mod tests {
         let wallet = WalletV2::derive(&[0x42; 32], "", Some((&[0x43; 32], ""))).unwrap();
         let device = (SchemeId::BPQS2_L5_H12.0, vec![9u8; 64]);
         let profile = PolicyProfile::Default {
-            devices: vec![device.clone()],
+            devices: vec![device],
         };
         let a = wallet.policy_account(0, &profile).unwrap();
         assert_eq!(a, wallet.policy_account(0, &profile).unwrap());

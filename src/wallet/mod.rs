@@ -230,9 +230,10 @@ pub fn user_account_from_entropy(
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
 }
 
-/// The version-2 account `account` of `entropy`: the first policy of the
-/// default profile (Ed25519, ML-DSA-87 and the BPQS-2 h12 key of device 0;
-/// SLH-DSA-SHAKE-256s root) and its version-4 address. `root_entropy` is a
+/// The version-2 account `account` of `entropy` and its version-4 address.
+///
+/// The first policy is the default profile: Ed25519, ML-DSA-87 and the
+/// BPQS-2 h12 key of device 0, with an SLH-DSA-SHAKE-256s root. `root_entropy` is a
 /// separate root seed; without one the account carries
 /// [`crate::crypto::key_derivation::RootSource::warning`], which the wallet
 /// shows before it creates the account.

@@ -821,8 +821,8 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length (wallet/user signatures).
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 
-/// FIPS 204 ML-DSA-65 signature length in bytes (validator PQ backend behind
-/// the `pq-ml-dsa` feature).
+/// FIPS 204 ML-DSA-65 signature length in bytes (the retiring validator key,
+/// part of every build).
 pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 
 /// V5 user keypair backed by FIPS 204 ML-DSA-87.

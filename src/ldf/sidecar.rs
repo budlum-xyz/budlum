@@ -119,7 +119,7 @@ impl Sidecar {
     /// A vote opening's sidecar.
     ///
     /// WIRING: built by the signing lane for each vote, which lands with the
-    /// node running both lanes (docs/pq/LDF_DESIGN.md section 18).
+    /// node running both lanes (`docs/pq/LDF_DESIGN.md` section 18).
     #[must_use]
     pub const fn opening(chain_id: u64, opening: VoteOpening) -> Self {
         Self {
@@ -132,8 +132,8 @@ impl Sidecar {
     /// The sidecar of the open blob of the epoch ending at `height`.
     ///
     /// WIRING: built by the signing lane at each epoch-end checkpoint, which
-    /// lands with the node running both lanes (docs/pq/LDF_DESIGN.md
-    /// section 18); the intake already reads it.
+    /// lands with the node running both lanes
+    /// (`docs/pq/LDF_DESIGN.md` section 18); the intake already reads it.
     #[must_use]
     pub const fn epoch_blob(chain_id: u64, height: u64, blob: EpochBlob) -> Self {
         Self {

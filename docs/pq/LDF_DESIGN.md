@@ -326,8 +326,11 @@ post-quantum handoff committee to the epoch-end certificate; the removal of the 
 validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
 (replaced by `AuthPolicy`), and with it the version-3 address and the suites, which the account
 path of `BDLM/TX/V9` replaces on the executor; the segment attestation of
-the aggregation layer on LMS instead of ML-DSA-87; the producers of the sidecars, which come with
-the lanes. Until they land, the chain's finality remains the BLS12-381 certificate with the
+the aggregation layer on LMS instead of ML-DSA-87, which moves the aggregators to the work lane and
+so needs the work-validator role to carry its registered LMS key and counter in the state (an
+aggregator key bound only to a local seed would change the aggregator's address at every key
+rotation, so no interim scheme is introduced); the producers of the sidecars, which come with the
+lanes. Until they land, the chain's finality remains the BLS12-381 certificate with the
 ML-DSA-65 quorum certificate blob that `CLAIMS.md` describes, and no document may claim LDF
 finality on a running network.
 

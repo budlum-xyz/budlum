@@ -10918,7 +10918,7 @@ mod tests {
             .ldf
             .record(45262, &certificate, None)
             .expect("record");
-        let bare = Block::new(parent.index + 1, parent.hash.clone(), vec![]);
+        let bare = Block::new(parent.index + 1, parent.hash, vec![]);
         assert!(chain
             .check_block_lock_fields(&bare)
             .expect_err("fields required")

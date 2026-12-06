@@ -35,9 +35,9 @@
 //! | `ProofClaimKey` | `"<domain>:<target height>"` |
 //! | `IpAddr` | canonical IPv4/IPv6 string |
 //! | `([u8; 32], u64)` | `"<hash hex>:<index>"` |
-//! | `bud3::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
+//! | `bud3::ContentId` | `"<kind>:<digest hex>:<len>"`, kind `public` or `sealed` |
 //! | `LaneParam` | the variant name (impl in `ldf/params.rs`) |
-//! | `(u32, VotePhase)` | `"<voter>:<1|2>"` (impl in `ldf/vote.rs`) |
+//! | `(u32, VotePhase)` | `"<voter>:<phase>"`, phase `1` (prevote) or `2` (precommit) (impl in `ldf/vote.rs`) |
 //! | `([u8; 32], OffenceKind, u64)` | `"<offender hex>:<offence>:<height>"` (impl in `ldf/slashing.rs`) |
 //!
 //! The parser is strict: wrong length, non-hex characters, a missing tuple
