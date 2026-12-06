@@ -2535,30 +2535,6 @@ impl AccountState {
         distributions
     }
 
-    /// Refuse a validator transaction signed in the composite validator
-    /// suite.
-    ///
-    /// A validator's registered post-quantum key is its lane A key, a
-    /// stateful BPQS key that signs checkpoint subjects and nothing else; no
-    /// ML-DSA-65 half of a transaction can be held to it. Validator
-    /// transactions are therefore Ed25519-authorised (`bud validator join`,
-    /// or the genesis ceremony on mainnet), and the post-quantum guarantee
-    /// of the chain comes from the LDF certificate over every checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// The refusal of a composite validator transaction.
-    pub fn check_validator_v7_binding(&self, tx: &Transaction) -> Result<(), String> {
-        if tx.v7_validator_pq_key().is_some() {
-            return Err(
-                "a validator transaction is Ed25519-authorised; the composite validator \
-                 suite carries no key the chain holds"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
     /// Validate a claimed transaction of a block whose claim frame was
     /// checked: the frame proves that the signature behind the claim was
     /// verified, so the transaction carries none. Everything else (nonce,
@@ -2698,8 +2674,6 @@ impl AccountState {
                 }
             }
         }
-        self.check_validator_v7_binding(tx)?;
-
         match tx.tx_type {
             TransactionType::Transfer => {
                 if tx.to == Address::zero() {
@@ -8995,88 +8969,8 @@ mod c3_validator_readiness_tests {
 }
 
 #[cfg(test)]
-mod validator_v7_binding_tests {
+mod supply_and_governance_tests {
     use super::*;
-    use crate::crypto::composite::CompositeKeypair;
-    use crate::crypto::scheme::{SchemeStatusRegistry, SuiteId};
-
-    fn validator_key(tag: u8) -> CompositeKeypair {
-        CompositeKeypair::from_seeds(
-            SuiteId::VALIDATOR,
-            &[tag; crate::crypto::pq::ML_DSA_SEED_LEN],
-            &[tag.wrapping_add(1); 32],
-        )
-        .expect("validator suite seeds")
-    }
-
-    fn signed(key: &CompositeKeypair, tx_type: TransactionType) -> Transaction {
-        let mut tx = Transaction::new_with_chain_id(
-            Address::zero(),
-            Address::zero(),
-            0,
-            0,
-            0,
-            Vec::new(),
-            crate::core::transaction::DEFAULT_CHAIN_ID,
-            tx_type,
-        );
-        tx.sign_v7_validator(&SchemeStatusRegistry::genesis(), key, &[0u8; 32])
-            .expect("signs");
-        tx
-    }
-
-    #[test]
-    fn a_v7_validator_transaction_verifies_from_its_ed25519_address() {
-        let key = validator_key(3);
-        let tx = signed(&key, TransactionType::Stake);
-        assert!(tx.verify());
-        assert_eq!(
-            tx.from.as_bytes(),
-            &key.public_key().expect("public").ed,
-            "the sender is the Ed25519 half"
-        );
-        let mut moved = tx.clone();
-        moved.from = Address::from([9u8; 32]);
-        assert!(!moved.verify(), "another sender does not verify");
-    }
-
-    #[test]
-    fn every_composite_validator_transaction_is_refused() {
-        let mut state = AccountState::new();
-        let key = validator_key(3);
-        for tx_type in [
-            TransactionType::Stake,
-            TransactionType::Transfer,
-            TransactionType::Unstake,
-        ] {
-            let tx = signed(&key, tx_type);
-            let err = state
-                .check_validator_v7_binding(&tx)
-                .expect_err("a composite validator transaction must be refused");
-            assert!(err.contains("Ed25519-authorised"), "{err}");
-        }
-        // Not even a validator whose registered key bytes equal the
-        // ML-DSA-65 half: the registered key is a lane key.
-        let tx = signed(&key, TransactionType::Unstake);
-        let mut validator = Validator::new(tx.from, 1_000);
-        validator.lane_key = key.public_key().expect("public").pq;
-        state.validators.insert(tx.from, validator);
-        assert!(state.check_validator_v7_binding(&tx).is_err());
-        // An Ed25519 transaction passes the gate.
-        let classical = crate::crypto::primitives::KeyPair::generate().expect("key");
-        let mut plain = Transaction::new_with_chain_id(
-            Address::from(classical.public_key_bytes()),
-            Address::zero(),
-            0,
-            0,
-            0,
-            Vec::new(),
-            crate::core::transaction::DEFAULT_CHAIN_ID,
-            TransactionType::Stake,
-        );
-        plain.sign(&classical);
-        assert!(state.check_validator_v7_binding(&plain).is_ok());
-    }
 
     #[test]
     fn frac_attos_stays_below_1e12() {

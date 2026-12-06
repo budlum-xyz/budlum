@@ -891,10 +891,11 @@ pub enum AccountOwnershipProof {
     /// Unproven text record (e.g., raw `addr.eth` / `addr.sol` record without
     /// cryptographic ownership proof). Always evaluates to `Unverified`.
     UnprovenTextRecord,
-    /// Post-quantum hybrid composite signature from the keypair that owns the
-    /// Budlum address (`Address::from(pk.ed) == linked_address_bytes`).
-    BudlumCompositeSignature {
-        composite_pubkey: Vec<u8>,
+    /// An account policy signature by the keys that open the Budlum address
+    /// (`PolicyKeys::opening_address() == linked_address_bytes`): Ed25519,
+    /// ML-DSA-87 and the opening device's hash key, all required.
+    BudlumPolicySignature {
+        policy_keys: Vec<u8>,
         signature: Vec<u8>,
     },
     /// External-domain finalized state Merkle inclusion proof anchoring an
@@ -954,9 +955,9 @@ pub fn build_external_attestation_proof(
 /// Enforces fail-closed honesty:
 /// - Invalid `subject_name`, `account_label`, or empty `linked_address_bytes` -> `Unverified`.
 /// - [`AccountOwnershipProof::UnprovenTextRecord`] -> ALWAYS `Unverified`.
-/// - [`AccountOwnershipProof::BudlumCompositeSignature`] -> `Verified` only when
-///   `linked_address_bytes` equals the 32-byte `Address::from(pk.ed)` derived
-///   from `composite_pubkey` AND `composite::verify` succeeds over `claim.binding_digest()`.
+/// - [`AccountOwnershipProof::BudlumPolicySignature`] -> `Verified` only when
+///   `linked_address_bytes` equals the Address V4 the policy keys open AND
+///   `auth_policy::verify` succeeds over `claim.binding_digest()`.
 /// - [`AccountOwnershipProof::ExternalDomainAttestation`] -> `Verified` only when
 ///   `domain_id == claim.target_domain`, `finalized_state_root` and
 ///   `attestation_digest` are non-zero, and the Merkle inclusion proof verifies.
@@ -994,56 +995,36 @@ pub fn evaluate_linked_account_evidence(
                     .into(),
             ),
         },
-        AccountOwnershipProof::BudlumCompositeSignature {
-            composite_pubkey,
+        AccountOwnershipProof::BudlumPolicySignature {
+            policy_keys,
             signature,
         } => {
-            let Ok(pk) = crate::crypto::composite::CompositePublicKey::decode(composite_pubkey)
-            else {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Malformed composite public key".into()),
-                };
+            let refuse = |warning: &str| EvidenceCard {
+                subject: subject.clone(),
+                status: EvidenceStatus::Unverified,
+                source: "Account policy ownership signature".into(),
+                root: None,
+                warning: Some(warning.into()),
             };
-            let derived_addr = Address::from(pk.ed);
-            if claim.linked_address_bytes.as_slice() != derived_addr.as_bytes() {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some(
-                        "Composite public key does not derive the claimed linked address".into(),
-                    ),
-                };
+            let Ok(keys) = crate::crypto::auth_policy::PolicyKeys::decode(policy_keys) else {
+                return refuse("Malformed policy keys");
+            };
+            if claim.linked_address_bytes.as_slice() != keys.opening_address().as_slice() {
+                return refuse("Policy keys do not open the claimed linked address");
             }
-            let Ok(sig) = crate::crypto::composite::CompositeSignature::decode(signature) else {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Malformed composite signature".into()),
-                };
+            let Ok(sig) = crate::crypto::auth_policy::PolicySignature::decode(signature) else {
+                return refuse("Malformed policy signature");
             };
             let digest = claim.binding_digest();
-            if crate::crypto::composite::verify(&pk, IDENTITY_ADDR_LINK_CTX, &digest, &sig).is_err()
+            if crate::crypto::auth_policy::verify(&keys, IDENTITY_ADDR_LINK_CTX, &digest, &sig)
+                .is_err()
             {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Ownership binding signature verification failed".into()),
-                };
+                return refuse("Ownership binding signature verification failed");
             }
             EvidenceCard {
                 subject,
                 status: EvidenceStatus::Verified,
-                source: "PQ-hybrid ownership signature".into(),
+                source: "Account policy ownership signature".into(),
                 root: Some(hex32(&digest)),
                 warning: None,
             }

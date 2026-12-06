@@ -175,13 +175,13 @@ impl PrivateTransferSubmit {
                 );
             }
         }
-        // The transaction's signature version selects the verifier. Accept
-        // legacy single-scheme forms or a structurally valid composite encoding;
-        // the executor verifies the signature itself.
+        // The transaction's signature version selects the verifier: an
+        // Ed25519 or ML-DSA-87 authorization for V4 or V5, or none at all for
+        // a policy-signed transaction, whose own signature covers this
+        // submission. The executor verifies the signature itself.
         if self.authorization_sig.len() != ED25519_AUTH_SIG_LEN
             && self.authorization_sig.len() != ML_DSA_87_AUTH_SIG_LEN
-            && crate::crypto::composite::CompositeSignature::decode(&self.authorization_sig)
-                .is_err()
+            && !self.authorization_sig.is_empty()
         {
             return Err(
                 "private transfer: authorization_sig has an unsupported encoding or length".into(),
@@ -719,54 +719,17 @@ mod tests {
             .is_ok());
     }
 
+    /// A policy-signed transaction carries no separate authorization: its
+    /// own signature covers the submission.
     #[test]
-    fn a_composite_authorization_is_accepted() {
-        use crate::crypto::composite::{CompositeSignature, ED25519_SIGNATURE_LEN};
-        use crate::crypto::scheme::SuiteId;
-
-        let signature = CompositeSignature {
-            suite: SuiteId::USER,
-            pq: vec![0u8; ML_DSA_87_AUTH_SIG_LEN],
-            ed: [0u8; ED25519_SIGNATURE_LEN],
-        }
-        .encode();
-        assert_eq!(
-            signature.len(),
-            3 + ML_DSA_87_AUTH_SIG_LEN + ED25519_SIGNATURE_LEN
-        );
-        assert_eq!(
-            signature.len(),
-            CompositeSignature::encoded_len(SuiteId::USER).expect("known composite suite")
-        );
-        assert!(CompositeSignature::decode(&signature).is_ok());
-
-        let mut submit = submit_with_sig(signature.len());
-        submit.authorization_sig = signature;
-        assert!(submit.validate_shape().is_ok());
-    }
-
-    #[test]
-    fn a_composite_authorization_with_an_unknown_suite_is_refused() {
-        use crate::crypto::composite::{CompositeSignature, ED25519_SIGNATURE_LEN};
-        use crate::crypto::scheme::SuiteId;
-
-        let mut signature = CompositeSignature {
-            suite: SuiteId::USER,
-            pq: vec![0u8; ML_DSA_87_AUTH_SIG_LEN],
-            ed: [0u8; ED25519_SIGNATURE_LEN],
-        }
-        .encode();
-        signature[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
-
-        let mut submit = submit_with_sig(signature.len());
-        submit.authorization_sig = signature;
-        assert!(submit.validate_shape().is_err());
+    fn an_empty_authorization_is_the_policy_form() {
+        assert!(submit_with_sig(0).validate_shape().is_ok());
     }
 
     /// Unsupported signature lengths have to be refused.
     #[test]
     fn an_authorization_of_any_other_length_is_refused() {
-        for len in [0usize, 1, 63, 65, 4626, 4628, 4693, 4695] {
+        for len in [1usize, 63, 65, 4626, 4628, 4693, 4695] {
             let err = submit_with_sig(len)
                 .validate_shape()
                 .expect_err("an invalid length has to be refused");

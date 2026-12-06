@@ -3,8 +3,8 @@
 //! The cargo test log of the PQ core job must show every name followed by
 //! `ok`. The list carries the vector replays (NIST ACVP, Wycheproof, the
 //! explicit bug vectors), the differential test between the two ML-DSA
-//! libraries, the scheme registry, the context table, the composite signature
-//! and the wiping tests. A vector set that is not replayed by a named test here
+//! libraries, the scheme registry, the context table, the account policy and
+//! `PoA` authority signatures and the wiping tests. A vector set that is not replayed by a named test here
 //! is not a required vector set (`tests/vectors/pq/README.md`).
 
 use std::path::Path;
@@ -36,7 +36,6 @@ pub(crate) const TESTS: &[&str] = &[
     "unknown_and_disabled_schemes_do_not_verify",
     "the_ladder_has_no_shortcuts",
     "governance_may_only_activate",
-    "an_emergency_suite_opens_in_two_steps_of_its_own",
     "ctx_strings_are_unique_ascii_and_short",
     "ctx_is_registered_accepts_only_the_registry",
     "ml_dsa_round_trips_through_both_verifiers",
@@ -48,17 +47,14 @@ pub(crate) const TESTS: &[&str] = &[
     "a_split_verdict_is_invalid_and_counted",
     "slh_dsa_128s_round_trips_and_binds_the_context",
     "slh_dsa_refuses_a_wrong_seed_length",
-    "composite_round_trips_for_both_active_suites",
-    "composite_encodings_round_trip_and_have_fixed_length",
-    "composite_rejects_a_missing_component",
-    "composite_rejects_a_swapped_component",
-    "composite_rejects_a_changed_context",
-    "composite_rejects_a_changed_suite",
-    "composite_rejects_reuse_from_another_domain",
-    "composite_rejects_a_weak_ed25519_key",
-    "composite_respects_the_scheme_registry",
-    "composite_known_answer_pins_the_representative",
-    "composite_slh_dsa_emergency_suite_round_trips_once_activated",
+    "all_three_domains_must_verify",
+    "a_device_never_signs_a_leaf_twice_or_below_its_last",
+    "another_device_signs_for_the_same_policy_keys",
+    "encodings_round_trip_and_reject_other_lengths",
+    "the_address_commits_to_every_opening_key",
+    "the_root_signs_policy_changes_only_under_its_context",
+    "an_authority_signature_verifies_and_round_trips",
+    "each_half_is_required_and_the_context_is_bound",
     "zeroize_every_secret_holder_wipes_on_drop",
     "zeroize_wrapper_wipes_before_the_value_is_released",
     "pq_verifier_disagreement_is_exported",

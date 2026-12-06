@@ -30,6 +30,9 @@ use tracing::info;
 /// Rotating source addresses can turn rate limiting itself into a memory `DoS`.
 const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
 
+/// The most members one `bud_sendTxBundle` call admits.
+pub const MAX_BUNDLE_TXS: usize = 16;
+
 /// Retrieval challenges establish only that an operator responded for the
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
 /// Exhaust node memory is not a limit; anything above this is treated as a
@@ -2764,31 +2767,48 @@ impl BudlumApiServer for RpcServer {
 
     /// Admit a bundle, all or none.
     ///
-    /// The witness is checked against the bundle root first, then every member
-    /// for its own signature and the transport bound: a bundle that fails any
-    /// of those doors touches nothing. Only then are the members handed to the chain, one at a time -
-    /// the pool has no batch door - and a member the pool refuses takes the
-    /// ones already admitted back out, so a client never ends up with half a
-    /// bundle in the mempool and no witness to explain it.
+    /// The shape is checked first (one sender, nonces rising by one, at most
+    /// [`MAX_BUNDLE_TXS`] members), then every member for its own signature
+    /// and the transport bound: a bundle that fails any of those doors
+    /// touches nothing. Only then are the members handed to the chain in one
+    /// call, and a member the pool refuses takes the ones already admitted
+    /// back out, so a client never ends up with half a bundle in the mempool.
     async fn send_tx_bundle(
         &self,
-        bundle: crate::core::tx_bundle::TxBundle,
+        members: Vec<Transaction>,
     ) -> Result<Vec<String>, ErrorObjectOwned> {
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        bundle.verify_in(&registry).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Bundle refused: {e}"), None::<()>)
-        })?;
-        for member in &bundle.members {
+        let refuse = |why: String| ErrorObjectOwned::owned(-32602, why, None::<()>);
+        let Some(first) = members.first() else {
+            return Err(refuse(
+                "Bundle refused: a bundle has at least one member".into(),
+            ));
+        };
+        if members.len() > MAX_BUNDLE_TXS {
+            return Err(refuse(format!(
+                "Bundle refused: {} members, at most {MAX_BUNDLE_TXS}",
+                members.len()
+            )));
+        }
+        let (sender, first_nonce) = (first.from, first.nonce);
+        for (index, member) in members.iter().enumerate() {
+            let expected = u64::try_from(index)
+                .ok()
+                .and_then(|offset| first_nonce.checked_add(offset));
+            if member.from != sender || Some(member.nonce) != expected {
+                return Err(refuse(format!(
+                    "Bundle refused: member {index} is not the next nonce of the first sender"
+                )));
+            }
             if let Err(e) = crate::network::protocol::NetworkMessage::validate_tx_size(member) {
-                return Err(ErrorObjectOwned::owned(
-                    -32602,
-                    format!("Transaction too large: {e:?}"),
-                    None::<()>,
-                ));
+                return Err(refuse(format!("Transaction too large: {e:?}")));
+            }
+            if !member.verify() {
+                return Err(refuse(format!(
+                    "Bundle refused: member {index} has an invalid signature"
+                )));
             }
         }
 
-        let members = bundle.into_members();
         let hashes: Vec<String> = members
             .iter()
             .map(|member| Self::to_0x_hash(member.hash.clone()))

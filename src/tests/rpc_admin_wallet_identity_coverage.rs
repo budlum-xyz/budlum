@@ -9,7 +9,6 @@ use crate::chain::chain_actor::{ChainActor, ChainHandle};
 use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
-use crate::core::tx_bundle::TxBundle;
 use crate::cross_domain::external::ethereum::{build_deneb_update_payload, PinnedCommittee};
 use crate::cross_domain::external::intake::{AdapterSpec, IntakeState, RegistrationRequest};
 use crate::cross_domain::external::spec::{RawConsensusEvidence, VerificationPolicy};
@@ -21,7 +20,6 @@ use crate::cross_domain::external::tendermint::{
 use crate::cross_domain::external::VersionPolicy;
 use crate::crypto::key_derivation::RootSecret;
 use crate::crypto::primitives::KeyPair;
-use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::DomainId;
 use crate::network::node::Node;
 use crate::network::sentry::{SentryConfig, SentryPolicy};
@@ -556,11 +554,11 @@ async fn settlement_app_binding_external_domain_and_ethereum_inspect_endpoints_r
 async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_and_refusal() {
     let mut bc = fresh_blockchain();
 
-    // Fund a post-quantum composite account so its signed TxBundle is admitted atomically.
-    let acct = RootSecret::derive(&[0x39; 32], "")
+    // Fund a policy account so its signed bundle is admitted atomically.
+    let mut acct = RootSecret::derive(&[0x39; 32], "")
         .expect("derive root secret")
-        .user_account(0, 0)
-        .expect("derive user account");
+        .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        .expect("derive policy account");
     let sender_addr = Address::from(acct.address);
     let sender_hex = format!("0x{}", sender_addr.to_hex());
     let recipient = Address::from([0x55; 32]);
@@ -655,10 +653,10 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .unwrap_err();
     assert_eq!(purchase_bad.code(), -32602);
 
-    // 5. bud_sendTxBundle: atomic post-quantum bundle admission + tampered refusal.
-    let make_leg = |nonce: u64, amount: u64| {
-        Transaction::new_with_chain_id(
-            Address::zero(),
+    // 5. bud_sendTxBundle: atomic bundle admission + tampered refusal.
+    let mut leg = |nonce: u64, amount: u64, leaf: u32| {
+        let mut tx = Transaction::new_with_chain_id(
+            sender_addr,
             recipient,
             amount,
             1_000,
@@ -666,18 +664,13 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
             Vec::new(),
             TEST_CHAIN_ID,
             TransactionType::Transfer,
-        )
+        );
+        tx.sign_v9(&mut acct.signer, leaf, &[0x11; 32])
+            .expect("sign bundle member");
+        tx
     };
-    let registry = SchemeStatusRegistry::genesis();
-    let mut bad_bundle = TxBundle::sign(
-        &registry,
-        &acct.signing,
-        &acct.recovery_public_key,
-        vec![make_leg(0, 100), make_leg(1, 200)],
-        &[0x11; 32],
-    )
-    .expect("sign test bundle");
-    bad_bundle.members[1].amount = 999_999;
+    let mut bad_bundle = vec![leg(0, 100, 0), leg(1, 200, 1)];
+    bad_bundle[1].amount = 999_999;
     let bundle_err = server.send_tx_bundle(bad_bundle).await.unwrap_err();
     assert_eq!(bundle_err.code(), -32602);
     assert_eq!(
@@ -686,14 +679,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         "tampered bundle must leave mempool untouched"
     );
 
-    let good_bundle = TxBundle::sign(
-        &registry,
-        &acct.signing,
-        &acct.recovery_public_key,
-        vec![make_leg(0, 250)],
-        &[0x22; 32],
-    )
-    .expect("sign valid bundle");
+    let good_bundle = vec![leg(0, 250, 2)];
     let admitted = server
         .send_tx_bundle(good_bundle)
         .await

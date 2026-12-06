@@ -582,7 +582,7 @@ pub fn build_pospace_certificate_commitment(
     build_bft_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
-/// Build a `PoA` commitment with composite authority signatures
+/// Build a `PoA` commitment with authority signatures
 ///. `authorities` is the whole registered
 /// set; `signers` are the key pairs that sign (each must be in the set).
 ///
@@ -621,18 +621,18 @@ fn unsigned_commitment_for(
 /// a block hash whose derived `PoSpace` challenge meets `DAG_FAMILY_QUALITY_BITS`.
 const MAX_POSPACE_CHALLENGE_ATTEMPTS: u64 = 1_048_576;
 
-fn validate_composite_authority_set(
+fn validate_authority_set(
     domain: &ConsensusDomain,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
 ) -> Result<Hash32, String> {
     use crate::domain::finality_adapter::{poa_pq_authority_set_hash, DAG_FAMILY_MAX_AUTHORITIES};
 
     if authorities.is_empty() {
-        return Err("composite authority set cannot be empty".into());
+        return Err("authority set cannot be empty".into());
     }
     if authorities.len() > DAG_FAMILY_MAX_AUTHORITIES {
         return Err(format!(
-            "composite authority set size {} exceeds maximum {DAG_FAMILY_MAX_AUTHORITIES}",
+            "authority set size {} exceeds maximum {DAG_FAMILY_MAX_AUTHORITIES}",
             authorities.len()
         ));
     }
@@ -640,7 +640,7 @@ fn validate_composite_authority_set(
     for entry in authorities {
         if !seen.insert(entry.authority) {
             return Err(format!(
-                "duplicate authority {} in composite authority set",
+                "duplicate authority {} in authority set",
                 entry.authority
             ));
         }
@@ -648,7 +648,7 @@ fn validate_composite_authority_set(
     let set_hash = poa_pq_authority_set_hash(domain, authorities).map_err(|e| e.to_string())?;
     if domain.validator_set_hash != [0u8; 32] && domain.validator_set_hash != set_hash {
         return Err(format!(
-            "composite authority set hash {} does not match registered domain validator_set_hash {}",
+            "authority set hash {} does not match registered domain validator_set_hash {}",
             hex::encode(set_hash),
             hex::encode(domain.validator_set_hash)
         ));
@@ -656,13 +656,13 @@ fn validate_composite_authority_set(
     Ok(set_hash)
 }
 
-fn sign_composite_quorum(
+fn sign_authority_quorum(
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
-    signers: &[crate::crypto::composite::CompositeKeypair],
+    signers: &[crate::crypto::authority::AuthorityKeypair],
     digest: &[u8; 32],
 ) -> Result<Vec<crate::domain::finality_adapter::PoAAuthoritySignature>, String> {
     if signers.is_empty() {
-        return Err("at least one composite signing authority is required".into());
+        return Err("at least one authority signing authority is required".into());
     }
     let mut authority_keys = std::collections::BTreeMap::new();
     for entry in authorities {
@@ -671,25 +671,25 @@ fn sign_composite_quorum(
     let mut seen_signers = std::collections::BTreeSet::new();
     let mut signatures = Vec::with_capacity(signers.len());
     for keypair in signers {
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
+        let public = keypair.public_key();
         let authority = Address::from(public.ed);
         let Some(expected_pk) = authority_keys.get(&authority) else {
             return Err(format!("{authority} is not in the authority set"));
         };
         if public.encode().as_slice() != *expected_pk {
             return Err(format!(
-                "composite public key for {authority} disagrees with declared authority entry"
+                "authority public key for {authority} disagrees with declared authority entry"
             ));
         }
         if !seen_signers.insert(authority) {
-            return Err(format!("duplicate composite signing key for {authority}"));
+            return Err(format!("duplicate authority signing key for {authority}"));
         }
         let mut rnd = [0u8; 32];
         {
             use rand::Rng;
             rand::rng().fill_bytes(&mut rnd);
         }
-        let signature = crate::consensus::block_signature::sign_poa(keypair, digest, &rnd)
+        let signature = crate::consensus::authority_signature::sign_poa(keypair, digest, &rnd)
             .map_err(|e| e.to_string())?;
         signatures.push(crate::domain::finality_adapter::PoAAuthoritySignature {
             authority,
@@ -702,7 +702,7 @@ fn sign_composite_quorum(
 pub fn build_poa_commitment(
     spec: &QuorumBlockSpec,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
-    signers: &[crate::crypto::composite::CompositeKeypair],
+    signers: &[crate::crypto::authority::AuthorityKeypair],
 ) -> Result<VerifiedDomainCommitment, String> {
     if spec.domain.kind != crate::domain::ConsensusKind::PoA {
         return Err(format!(
@@ -710,14 +710,14 @@ pub fn build_poa_commitment(
             spec.domain.kind
         ));
     }
-    let set_hash = validate_composite_authority_set(&spec.domain, authorities)?;
+    let set_hash = validate_authority_set(&spec.domain, authorities)?;
     let unsigned_commitment = unsigned_commitment_for(spec, crate::domain::ConsensusKind::PoA);
     let digest = crate::domain::finality_adapter::poa_commit_digest(
         spec.domain.domain_chain_id,
         spec.domain.id,
         &unsigned_commitment,
     );
-    let signatures = sign_composite_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
     let proof = FinalityProof::PoAPq {
         authorities: authorities.to_vec(),
         signatures,
@@ -728,7 +728,7 @@ pub fn build_poa_commitment(
 
 /// Build a post-quantum DAG structural finality commitment (`FinalityProof::DagPq`):
 /// derives the causal anchor from `(chain_id, domain_id, round, parent_hash, block_hash)`
-/// and collects composite (`Ed25519 + ML-DSA-65`) authority signatures over the
+/// and collects (`Ed25519 + ML-DSA-87`) authority signatures over the
 /// domain-separated DAG PQ commit digest.
 ///
 /// # Errors
@@ -739,7 +739,7 @@ pub fn build_dag_commitment(
     spec: &QuorumBlockSpec,
     round: u64,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
-    signers: &[crate::crypto::composite::CompositeKeypair],
+    signers: &[crate::crypto::authority::AuthorityKeypair],
 ) -> Result<VerifiedDomainCommitment, String> {
     if spec.domain.kind != crate::domain::ConsensusKind::Dag {
         return Err(format!(
@@ -747,7 +747,7 @@ pub fn build_dag_commitment(
             spec.domain.kind
         ));
     }
-    let set_hash = validate_composite_authority_set(&spec.domain, authorities)?;
+    let set_hash = validate_authority_set(&spec.domain, authorities)?;
     let unsigned_commitment = unsigned_commitment_for(spec, crate::domain::ConsensusKind::Dag);
     let parent_anchor = spec.parent_hash;
     let anchor = crate::domain::finality_adapter::dag_anchor_hash(
@@ -768,7 +768,7 @@ pub fn build_dag_commitment(
         parent_anchor,
         &unsigned_commitment,
     );
-    let signatures = sign_composite_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
     let proof = FinalityProof::DagPq {
         round,
         anchor,
@@ -836,7 +836,7 @@ pub fn mine_pospace_block_hash(
 /// Build a post-quantum `PoH` structural finality commitment (`FinalityProof::PohPq`):
 /// computes the sequential hash ladder starting from `spec.parent_hash` (when
 /// `spec.height > 1`) or `seed_tick` (at height 0/1) for `tick_count` entries and
-/// collects composite (`Ed25519 + ML-DSA-65`) authority signatures over the ladder root.
+/// collects (`Ed25519 + ML-DSA-87`) authority signatures over the ladder root.
 ///
 /// # Errors
 ///
@@ -847,7 +847,7 @@ pub fn build_poh_commitment(
     seed_tick: Hash32,
     tick_count: usize,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
-    signers: &[crate::crypto::composite::CompositeKeypair],
+    signers: &[crate::crypto::authority::AuthorityKeypair],
 ) -> Result<VerifiedDomainCommitment, String> {
     if spec.domain.kind != crate::domain::ConsensusKind::Poh {
         return Err(format!(
@@ -861,7 +861,7 @@ pub fn build_poh_commitment(
             "PoH tick_count {tick_count} must be in 2..={max_ticks}"
         ));
     }
-    let set_hash = validate_composite_authority_set(&spec.domain, authorities)?;
+    let set_hash = validate_authority_set(&spec.domain, authorities)?;
     let unsigned_commitment = unsigned_commitment_for(spec, crate::domain::ConsensusKind::Poh);
     let seed = if spec.height > 1 {
         spec.parent_hash
@@ -899,7 +899,7 @@ pub fn build_poh_commitment(
         first,
         &unsigned_commitment,
     );
-    let signatures = sign_composite_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
     let proof = FinalityProof::PohPq {
         chain,
         authorities: authorities.to_vec(),
@@ -912,7 +912,7 @@ pub fn build_poh_commitment(
 /// Build a post-quantum `PoSpace` structural finality commitment (`FinalityProof::PospacePq`):
 /// derives the prover's plot id from `(prover, domain.config_hash)`, checks that the
 /// plot quality for the commitment challenge meets `DAG_FAMILY_QUALITY_BITS`, signs
-/// the digest with the prover's composite key and the authority quorum.
+/// the digest with the prover's authority key and the authority quorum.
 ///
 /// # Errors
 ///
@@ -922,7 +922,7 @@ pub fn build_pospace_commitment(
     spec: &QuorumBlockSpec,
     prover_index: usize,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
-    signers: &[crate::crypto::composite::CompositeKeypair],
+    signers: &[crate::crypto::authority::AuthorityKeypair],
 ) -> Result<VerifiedDomainCommitment, String> {
     if spec.domain.kind != crate::domain::ConsensusKind::Pospace {
         return Err(format!(
@@ -930,14 +930,14 @@ pub fn build_pospace_commitment(
             spec.domain.kind
         ));
     }
-    let set_hash = validate_composite_authority_set(&spec.domain, authorities)?;
+    let set_hash = validate_authority_set(&spec.domain, authorities)?;
     let prover_keypair = signers.get(prover_index).ok_or_else(|| {
         format!(
             "PoSpace prover_index {prover_index} is out of range for {} signers",
             signers.len()
         )
     })?;
-    let prover_public = prover_keypair.public_key().map_err(|e| e.to_string())?;
+    let prover_public = prover_keypair.public_key();
     let prover = Address::from(prover_public.ed);
     let Some(prover_entry) = authorities.iter().find(|a| a.authority == prover) else {
         return Err(format!(
@@ -946,7 +946,7 @@ pub fn build_pospace_commitment(
     };
     if prover_public.encode() != prover_entry.public_key {
         return Err(format!(
-            "PoSpace prover {prover} composite public key disagrees with authority entry"
+            "PoSpace prover {prover} authority public key disagrees with authority entry"
         ));
     }
     let unsigned_commitment = unsigned_commitment_for(spec, crate::domain::ConsensusKind::Pospace);
@@ -976,9 +976,9 @@ pub fn build_pospace_commitment(
         rand::rng().fill_bytes(&mut prover_rnd);
     }
     let prover_signature =
-        crate::consensus::block_signature::sign_poa(prover_keypair, &digest, &prover_rnd)
+        crate::consensus::authority_signature::sign_poa(prover_keypair, &digest, &prover_rnd)
             .map_err(|e| e.to_string())?;
-    let signatures = sign_composite_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
     let proof = FinalityProof::PospacePq {
         prover,
         plot_id,
@@ -1143,10 +1143,9 @@ mod tests {
     #[test]
     fn a_built_poa_commitment_with_composite_signatures_finalizes() {
         let mut spec = quorum_spec(crate::domain::ConsensusKind::PoA, "poa-authority-quorum");
-        let keypairs: Vec<crate::crypto::composite::CompositeKeypair> = (0..3u8)
+        let keypairs: Vec<crate::crypto::authority::AuthorityKeypair> = (0..3u8)
             .map(|i| {
-                crate::crypto::composite::CompositeKeypair::from_seeds(
-                    crate::crypto::scheme::SuiteId::VALIDATOR,
+                crate::crypto::authority::AuthorityKeypair::from_seeds(
                     &[i + 1; crate::crypto::pq::ML_DSA_SEED_LEN],
                     &[i + 9; 32],
                 )
@@ -1156,7 +1155,7 @@ mod tests {
         let authorities: Vec<crate::domain::finality_adapter::PoAAuthorityKey> = keypairs
             .iter()
             .map(|kp| {
-                let public = kp.public_key().expect("public");
+                let public = kp.public_key();
                 crate::domain::finality_adapter::PoAAuthorityKey {
                     authority: Address::from(public.ed),
                     public_key: public.encode(),
@@ -1228,31 +1227,30 @@ mod tests {
         assert_eq!(status, FinalityStatus::Finalized);
     }
 
-    /// Signer `i`'s composite key pair, re-derived from the fixed seeds
-    /// [`composite_quorum`] uses. Key material is deliberately not `Clone`
+    /// Signer `i`'s authority key pair, re-derived from the fixed seeds
+    /// [`authority_quorum`] uses. Key material is deliberately not `Clone`
     /// (wiped on drop), so a repeated signer is re-derived from its seeds
     /// instead of copied.
-    fn composite_keypair_at(i: u8) -> crate::crypto::composite::CompositeKeypair {
-        crate::crypto::composite::CompositeKeypair::from_seeds(
-            crate::crypto::scheme::SuiteId::VALIDATOR,
+    fn authority_keypair_at(i: u8) -> crate::crypto::authority::AuthorityKeypair {
+        crate::crypto::authority::AuthorityKeypair::from_seeds(
             &[i + 11; crate::crypto::pq::ML_DSA_SEED_LEN],
             &[i + 29; 32],
         )
         .expect("seeds")
     }
 
-    fn composite_quorum(
+    fn authority_quorum(
         count: u8,
     ) -> (
-        Vec<crate::crypto::composite::CompositeKeypair>,
+        Vec<crate::crypto::authority::AuthorityKeypair>,
         Vec<crate::domain::finality_adapter::PoAAuthorityKey>,
     ) {
-        let keypairs: Vec<crate::crypto::composite::CompositeKeypair> =
-            (0..count).map(composite_keypair_at).collect();
+        let keypairs: Vec<crate::crypto::authority::AuthorityKeypair> =
+            (0..count).map(authority_keypair_at).collect();
         let authorities: Vec<crate::domain::finality_adapter::PoAAuthorityKey> = keypairs
             .iter()
             .map(|kp| {
-                let public = kp.public_key().expect("public");
+                let public = kp.public_key();
                 crate::domain::finality_adapter::PoAAuthorityKey {
                     authority: Address::from(public.ed),
                     public_key: public.encode(),
@@ -1264,7 +1262,7 @@ mod tests {
 
     #[test]
     fn dag_poh_and_pospace_commitments_finalize_under_their_native_adapters() {
-        let (keypairs, authorities) = composite_quorum(3);
+        let (keypairs, authorities) = authority_quorum(3);
         let quorum = keypairs.get(..2).expect("two signers");
 
         // 1. DAG PQ commitment + fail-closed rejections
@@ -1285,7 +1283,7 @@ mod tests {
         // The same signer twice: signer 0 is re-derived from its seeds, so the
         // two key pairs hold identical public keys and the builder's
         // duplicate-signer rejection is exactly what this exercises.
-        let dup_signers = [composite_keypair_at(0), composite_keypair_at(0)];
+        let dup_signers = [authority_keypair_at(0), authority_keypair_at(0)];
         assert!(build_dag_commitment(&dag_spec, 7, &authorities, &dup_signers).is_err());
 
         // 2. PoH PQ commitment + fail-closed rejections

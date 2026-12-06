@@ -14,12 +14,11 @@ use budlum_bpqs::sign::BpqsSignature;
 use budlum_bpqs::ParamsL5;
 use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::consensus::ldf::wire::{ldf_certificate_max_bytes, LDF_CHUNK_BYTES};
-use budlum_core::crypto::composite::{
-    self, CompositeKeypair, CompositePublicKey, CompositeSignature,
-};
+use budlum_core::crypto::auth_policy::{self, DeviceRow, PolicySigner};
+use budlum_core::crypto::authority::{self, AuthorityKeypair};
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::pq;
-use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SuiteId, SCHEMES, SUITES};
+use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SCHEMES};
 use ed25519_dalek::{Signer, SigningKey};
 
 /// The body budget of, in bytes.
@@ -40,44 +39,36 @@ fn sizes_table(out: &mut String) {
     for s in SCHEMES {
         write_scheme_row(out, s);
     }
-    out.push_str("\n### Suite sizes (read from `SUITES`, encoded with the composite codec)\n\n");
-    out.push_str("| Suite | Id | PQ component | Genesis status | Composite public key | Composite signature | Recovery public key |\n");
-    out.push_str("|---|---|---|---|---|---|---|\n");
-    for suite in SUITES {
-        let pk = CompositePublicKey::encoded_len(suite.id).ok();
-        let sig = CompositeSignature::encoded_len(suite.id).ok();
-        let recovery = suite
-            .recovery
-            .and_then(budlum_core::crypto::scheme::SchemeId::info)
-            .and_then(|i| i.public_key_len);
-        let pq_name = suite.pq.info().map_or("unlisted", |i| i.short);
+    out.push_str("\n### Account policy and authority sizes (read from the encodings)\n\n");
+    out.push_str("| Form | Public key bytes | Signature bytes |\n");
+    out.push_str("|---|---|---|\n");
+    for (name, row) in [
+        ("account policy, device row", DeviceRow::L5),
+        ("account policy, test row", DeviceRow::TestFast),
+    ] {
         let _ = writeln!(
             out,
-            "| 0x{:04x} | {} | {} | {:?} | {} | {} | {} |",
-            suite.id.0,
-            suite_name(suite.id),
-            pq_name,
-            suite.genesis_status,
-            opt(pk),
-            opt(sig),
-            opt(recovery),
+            "| {name} | {} | {} |",
+            auth_policy::POLICY_KEYS_LEN,
+            policy_signature_len(row),
         );
     }
+    let _ = writeln!(
+        out,
+        "| PoA authority (Ed25519 + ML-DSA-87) | {} | {} |",
+        authority::PUBLIC_KEY_LEN,
+        authority::SIGNATURE_LEN,
+    );
     out.push('\n');
 }
 
-fn suite_name(id: SuiteId) -> &'static str {
-    if id == SuiteId::USER {
-        "user"
-    } else if id == SuiteId::VALIDATOR {
-        "validator"
-    } else if id == SuiteId::USER_FN_DSA {
-        "user-fn-dsa"
-    } else if id == SuiteId::EMERGENCY_VALIDATOR {
-        "emergency-validator"
-    } else {
-        "unlisted"
-    }
+/// The encoded length of a policy signature of `row`: version, Ed25519,
+/// ML-DSA-87, leaf, device signature.
+fn policy_signature_len(row: DeviceRow) -> usize {
+    1 + auth_policy::ED25519_SIGNATURE_LEN
+        + auth_policy::ML_DSA_87_SIGNATURE_LEN
+        + 4
+        + row.signature_len()
 }
 
 fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
@@ -98,28 +89,17 @@ fn signature_capacity_table(out: &mut String) {
     out.push_str("### Signature material per transaction\n\n");
     let _ = writeln!(
         out,
-        "Counts what a signed transaction must carry for its authorization: one composite public key and one composite signature. The rest of the envelope is not counted, so the transactions per body are an upper bound. Body budget: {BODY_BUDGET} bytes.\n"
+        "Counts what a signed transaction must carry for its authorization: the policy keys and one policy signature. The rest of the envelope is not counted, so the transactions per body are an upper bound. Body budget: {BODY_BUDGET} bytes.\n"
     );
     out.push_str(
-        "| Suite | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
+        "| Form | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
     );
-    for suite in SUITES {
-        let (Ok(pk), Ok(sig)) = (
-            CompositePublicKey::encoded_len(suite.id),
-            CompositeSignature::encoded_len(suite.id),
-        ) else {
-            continue;
-        };
-        let total = pk + sig;
-        let _ = writeln!(
-            out,
-            "| {} (0x{:04x}) | {} | {} |",
-            suite_name(suite.id),
-            suite.id.0,
-            total,
-            BODY_BUDGET / total
-        );
-    }
+    let total = auth_policy::POLICY_KEYS_LEN + policy_signature_len(DeviceRow::L5);
+    let _ = writeln!(
+        out,
+        "| account policy (version 9) | {total} | {} |",
+        BODY_BUDGET / total
+    );
     out.push('\n');
 }
 
@@ -241,42 +221,34 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     timing_row(out, "ed25519 verify_strict", 2000, || {
         let _ = ed_vk.verify_strict(message, &ed_sig);
     });
-    for suite in [SuiteId::USER, SuiteId::VALIDATOR] {
-        let info = suite.info().ok_or("suite is not listed")?;
-        let pq_seed = vec![3u8; pq_seed_len(info.pq)?];
-        let kp =
-            CompositeKeypair::from_seeds(suite, &pq_seed, &[4u8; 32]).map_err(|e| e.to_string())?;
-        let pk = kp.public_key().map_err(|e| e.to_string())?;
-        let sig = kp
-            .sign(ctx::TX_V7, message, &rnd)
+    let mut policy =
+        PolicySigner::fresh(&[4u8; 32], &[3u8; 32], [6u8; 32], DeviceRow::L5, [8u8; 32])
             .map_err(|e| e.to_string())?;
-        timing_row(
-            out,
-            &format!("composite {} sign", suite_name(suite)),
-            50,
-            || {
-                let _ = kp.sign(ctx::TX_V7, message, &rnd);
-            },
-        );
-        timing_row(
-            out,
-            &format!("composite {} verify", suite_name(suite)),
-            200,
-            || {
-                let _ = composite::verify(&pk, ctx::TX_V7, message, &sig);
-            },
-        );
-    }
+    let keys = policy.keys().clone();
+    let policy_sig = policy
+        .sign(ctx::TX_V9, message, 0, &rnd)
+        .map_err(|e| e.to_string())?;
+    let mut leaf = 1u32;
+    timing_row(out, "account policy sign (device row)", 50, || {
+        let _ = policy.sign(ctx::TX_V9, message, leaf, &rnd);
+        leaf += 1;
+    });
+    timing_row(out, "account policy verify (device row)", 200, || {
+        let _ = auth_policy::verify(&keys, ctx::TX_V9, message, &policy_sig);
+    });
+    let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
+    let auth_sig = kp
+        .sign(ctx::POA_V2, message, &rnd)
+        .map_err(|e| e.to_string())?;
+    let registry = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
+    timing_row(out, "PoA authority sign", 50, || {
+        let _ = kp.sign(ctx::POA_V2, message, &rnd);
+    });
+    timing_row(out, "PoA authority verify", 200, || {
+        let _ = authority::verify_in(&registry, kp.public_key(), ctx::POA_V2, message, &auth_sig);
+    });
     out.push('\n');
     Ok(())
-}
-
-fn pq_seed_len(scheme: SchemeId) -> Result<usize, String> {
-    if scheme == SchemeId::ML_DSA_65 || scheme == SchemeId::ML_DSA_87 {
-        Ok(pq::ML_DSA_SEED_LEN)
-    } else {
-        pq::slh_dsa_seed_len(scheme).map_err(|e| e.to_string())
-    }
 }
 
 fn main() {

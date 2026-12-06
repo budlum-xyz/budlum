@@ -1676,7 +1676,7 @@ fn bls_rejects_zero_scalar_and_identity_points() {
 ///   its length and its status, and a chain reads that registry rather than
 ///   trusting a length.
 ///
-/// Canary: pass `ctx::BLOCK_V6` where `ctx::TX_V7` is expected, or accept an
+/// Canary: pass `ctx::BLOCK_V6` where `ctx::TX_V9` is expected, or accept an
 /// empty context, and the corresponding assertion below fails.
 #[cfg(all(test, feature = "pq-ml-dsa"))]
 mod pq_identity_tests {
@@ -1697,8 +1697,8 @@ mod pq_identity_tests {
     #[test]
     fn a_context_is_part_of_the_signature() {
         let key = keypair();
-        let tx = key.sign(ctx::TX_V7, MESSAGE).expect("sign under TX_V7");
-        PqKeyPair::verify(key.public_key_bytes(), ctx::TX_V7, MESSAGE, &tx)
+        let tx = key.sign(ctx::TX_V9, MESSAGE).expect("sign under TX_V9");
+        PqKeyPair::verify(key.public_key_bytes(), ctx::TX_V9, MESSAGE, &tx)
             .expect("the same context verifies");
 
         // The same signature under another registered context, over the same
@@ -1706,12 +1706,12 @@ mod pq_identity_tests {
         for other in [ctx::BLOCK_V6, ctx::QC_V2, ctx::KEY_BINDING_V1] {
             assert!(
                 PqKeyPair::verify(key.public_key_bytes(), other, MESSAGE, &tx).is_err(),
-                "a TX_V7 signature must not verify under {}",
+                "a TX_V9 signature must not verify under {}",
                 String::from_utf8_lossy(other)
             );
         }
         // And under a different payload in the right context, for completeness.
-        assert!(PqKeyPair::verify(key.public_key_bytes(), ctx::TX_V7, b"other", &tx).is_err());
+        assert!(PqKeyPair::verify(key.public_key_bytes(), ctx::TX_V9, b"other", &tx).is_err());
     }
 
     #[test]
@@ -1722,7 +1722,7 @@ mod pq_identity_tests {
             .expect_err("signing with no context is refused");
         assert!(format!("{err}").contains("context"), "{err}");
 
-        let signed = key.sign(ctx::TX_V7, MESSAGE).expect("sign");
+        let signed = key.sign(ctx::TX_V9, MESSAGE).expect("sign");
         let err = PqKeyPair::verify(key.public_key_bytes(), b"", MESSAGE, &signed)
             .expect_err("verifying with no context is refused");
         assert!(format!("{err}").contains("context"), "{err}");
@@ -1759,7 +1759,7 @@ mod pq_identity_tests {
         // `verifiable` must be refused even with a valid signature, which is
         // how a chain that never launched ML-DSA-65 keeps rejecting it.
         let key = keypair();
-        let signature = key.sign(ctx::TX_V7, MESSAGE).expect("sign");
+        let signature = key.sign(ctx::TX_V9, MESSAGE).expect("sign");
         let genesis = crate::crypto::scheme::SchemeStatusRegistry::genesis();
         assert!(
             genesis.scheme_verifies(SchemeId::ML_DSA_65),
@@ -1769,18 +1769,18 @@ mod pq_identity_tests {
         // signature, and the refusal names the scheme rather than a length.
         // The entry list is fixed-width and counted, so "not verifiable" is a
         // status byte rather than a missing row.
-        let (mut schemes, suites) = genesis.entries();
+        let mut schemes = genesis.entries();
         let index = schemes
             .iter()
             .position(|(id, _)| *id == SchemeId::ML_DSA_65.0)
             .expect("the genesis registry lists this build's scheme");
         schemes[index].1 = crate::crypto::scheme::SchemeStatus::Disabled.to_byte();
-        let disabled = crate::crypto::scheme::SchemeStatusRegistry::from_entries(&schemes, &suites)
+        let disabled = crate::crypto::scheme::SchemeStatusRegistry::from_entries(&schemes)
             .expect("the entry list keeps its shape");
         let err = PqKeyPair::verify_in(
             &disabled,
             key.public_key_bytes(),
-            ctx::TX_V7,
+            ctx::TX_V9,
             MESSAGE,
             &signature,
         )

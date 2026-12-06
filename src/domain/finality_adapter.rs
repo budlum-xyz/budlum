@@ -255,10 +255,9 @@ pub enum FinalityProof {
         validator_snapshot: ValidatorSetSnapshot,
         lanes: Vec<crate::consensus::ldf::certificate::LaneAttestation>,
     },
-    /// `PoA` finality with composite authority signatures: each
-    /// authority signs with the validator suite (`0x0002`, ML-DSA-65 and
-    /// Ed25519, context `BDLM/POA/V2`), and the registered set hash commits
-    /// to every authority's composite key.
+    /// `PoA` finality with authority signatures: each authority signs with
+    /// its fixed Ed25519 and ML-DSA-87 pair (context `BDLM/POA/V2`), and the
+    /// registered set hash commits to every authority's key.
     PoAPq {
         authorities: Vec<PoAAuthorityKey>,
         signatures: Vec<PoAAuthoritySignature>,
@@ -312,7 +311,7 @@ pub enum FinalityProof {
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum DAG structural finality: causal-anchor verification plus a
-    /// composite validator-suite (`Ed25519 + ML-DSA-65`) authority quorum bound
+    /// (`Ed25519 + ML-DSA-87`) authority quorum bound
     /// via [`poa_pq_authority_set_hash`]. Appended after `Pospace` so existing
     /// bincode discriminants `0..=12` stay byte-exact.
     DagPq {
@@ -323,15 +322,15 @@ pub enum FinalityProof {
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum `PoH` structural finality: sequential `PoH` hash-ladder
-    /// verification plus a composite (`Ed25519 + ML-DSA-65`) authority quorum.
+    /// verification plus a (`Ed25519 + ML-DSA-87`) authority quorum.
     PohPq {
         chain: Vec<Hash32>,
         authorities: Vec<PoAAuthorityKey>,
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum `PoSpace` structural finality: recomputed plot quality, a
-    /// composite (`Ed25519 + ML-DSA-65`) plot-owner signature bound to
-    /// `prover` (a member of `authorities`), and a composite authority quorum.
+    /// (`Ed25519 + ML-DSA-87`) plot-owner signature bound to
+    /// `prover` (a member of `authorities`), and a authority quorum.
     PospacePq {
         prover: crate::core::address::Address,
         plot_id: Hash32,
@@ -494,16 +493,16 @@ impl FinalityProof {
     }
 }
 
-/// A `PoA` authority with its composite key. The address is the
-/// Ed25519 half of the key, as for a validator.
+/// A `PoA` authority with its key. The address is the Ed25519 half of the
+/// key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PoAAuthorityKey {
     pub authority: crate::core::address::Address,
-    /// `CompositePublicKey::encode` of the authority's validator-suite key.
+    /// `AuthorityPublicKey::encode` of the authority's key.
     pub public_key: Vec<u8>,
 }
 
-/// The digest a `PoA` authority signs with its composite key.
+/// The digest a `PoA` authority signs with its key.
 #[must_use]
 pub fn poa_commit_digest(
     chain_id: u64,
@@ -515,9 +514,9 @@ pub fn poa_commit_digest(
     )])
 }
 
-/// The set hash a `PoA` domain with composite authorities registers: the
-/// same derivation as [`poa_authority_set_hash`] with each authority's
-/// composite key in the entry's PQ key field.
+/// The set hash a `PoA` domain with post-quantum authorities registers: the
+/// same derivation as [`poa_authority_set_hash`] with each authority's key in
+/// the entry's PQ key field.
 ///
 /// # Errors
 ///
@@ -1357,8 +1356,8 @@ impl PoAFinalityAdapter {
         usize::try_from(required).unwrap_or(usize::MAX)
     }
 
-    /// The composite path: the declared keys must hash to the
-    /// registered set, every signature must be a composite signature by a
+    /// The post-quantum path: the declared keys must hash to the
+    /// registered set, every signature must be a authority signature by a
     /// declared authority's key over [`poa_commit_digest`], and distinct
     /// signers must reach the count quorum.
     fn verify_poa_pq(
@@ -1390,7 +1389,7 @@ impl PoAFinalityAdapter {
             .collect();
         if keys.is_empty() || keys.len() != authorities.len() {
             return Ok(FinalityStatus::Rejected(
-                "PoA composite authority set is empty or repeats an authority".into(),
+                "PoA authority set is empty or repeats an authority".into(),
             ));
         }
         if domain.validator_set_hash == [0u8; 32] {
@@ -1409,14 +1408,14 @@ impl PoAFinalityAdapter {
                 }
                 if keys.len() != admitted_set.len() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "PoA composite authority set does not match the admitted set for domain {}",
+                        "PoA authority set does not match the admitted set for domain {}",
                         domain.id
                     )));
                 }
             }
         } else if poa_pq_authority_set_hash(domain, authorities)? != domain.validator_set_hash {
             return Ok(FinalityStatus::Rejected(format!(
-                "PoA composite authority set does not match the set registered for domain {}",
+                "PoA authority set does not match the set registered for domain {}",
                 domain.id
             )));
         }
@@ -1427,7 +1426,7 @@ impl PoAFinalityAdapter {
                 .count();
             if count == 0 {
                 return Ok(FinalityStatus::Rejected(format!(
-                    "PoA domain {} has no admitted authorities in the registered composite set",
+                    "PoA domain {} has no admitted authorities in the registered authority set",
                     domain.id
                 )));
             }
@@ -1452,7 +1451,7 @@ impl PoAFinalityAdapter {
                     "PoA signature from a non-authority".into(),
                 ));
             };
-            if crate::consensus::block_signature::verify_poa(
+            if crate::consensus::authority_signature::verify_poa(
                 registry,
                 sig.authority.as_bytes(),
                 public_key,
@@ -1462,7 +1461,7 @@ impl PoAFinalityAdapter {
             .is_err()
             {
                 return Ok(FinalityStatus::Rejected(
-                    "PoA composite signature verification failed".into(),
+                    "PoA authority signature verification failed".into(),
                 ));
             }
             valid_signers.insert(sig.authority);
@@ -1675,14 +1674,14 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         "poa-authority-quorum"
     }
 
-    /// The authority signatures this adapter checks are Ed25519 today. The
-    /// composite `PoA` signature (suite 0x0002) adds ML-DSA-65 when lands.
+    /// The authority signatures this adapter checks: Ed25519, and ML-DSA-87
+    /// for the post-quantum `PoA` form.
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
         match proof {
             FinalityProof::PoA { .. } => vec![ObservedScheme::Scheme(SchemeId::ED25519)],
             FinalityProof::PoAPq { .. } => vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
@@ -2696,7 +2695,7 @@ pub fn pospace_commit_signing_message(
     msg
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest a post-quantum DAG authority signs.
+/// The (`Ed25519 + ML-DSA-87`) digest a post-quantum DAG authority signs.
 /// WIRING: domain producer signing surface paired with `verify_dag_pq_anchor_finality`.
 #[must_use]
 pub fn dag_pq_commit_digest(
@@ -2718,7 +2717,7 @@ pub fn dag_pq_commit_digest(
     crate::core::hash::hash_fields_bytes(&[b"BDLM_DAG_PQ_COMMIT_V1", &body])
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest a post-quantum `PoH` authority signs.
+/// The (`Ed25519 + ML-DSA-87`) digest a post-quantum `PoH` authority signs.
 /// WIRING: domain producer signing surface paired with `verify_poh_pq_ladder_finality`.
 #[must_use]
 pub fn poh_pq_commit_digest(
@@ -2732,7 +2731,7 @@ pub fn poh_pq_commit_digest(
     crate::core::hash::hash_fields_bytes(&[b"BDLM_POH_PQ_COMMIT_V1", &first_tick, &body])
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest signed by both the plot owner and
+/// The (`Ed25519 + ML-DSA-87`) digest signed by both the plot owner and
 /// the authority quorum in [`FinalityProof::PospacePq`], binding `prover` so a
 /// valid plot response cannot be transplanted across authority identities.
 /// WIRING: domain producer signing surface paired with `verify_pospace_pq_quality_finality`.
@@ -2751,7 +2750,7 @@ pub fn pospace_pq_commit_digest(
 }
 
 /// Post-quantum agreement half for `DagPq`, `PohPq`, and `PospacePq`: distinct
-/// validator-suite (`Ed25519 + ML-DSA-65`) authorities matching the domain's
+/// (`Ed25519 + ML-DSA-87`) authorities matching the domain's
 /// registered [`poa_pq_authority_set_hash`], verified against `registry`.
 fn dag_family_pq_quorum(
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -2764,24 +2763,24 @@ fn dag_family_pq_quorum(
 ) -> Result<FinalityStatus, FinalityError> {
     if domain.validator_set_hash == [0u8; 32] {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} domain {} has no registered composite authority set hash",
+            "{label} domain {} has no registered authority set hash",
             domain.id
         )));
     }
     if authorities.is_empty() {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set is empty"
+            "{label} authority set is empty"
         )));
     }
     if authorities.len() > DAG_FAMILY_MAX_AUTHORITIES {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set declares {} members, maximum is {DAG_FAMILY_MAX_AUTHORITIES}",
+            "{label} authority set declares {} members, maximum is {DAG_FAMILY_MAX_AUTHORITIES}",
             authorities.len()
         )));
     }
     if signatures.is_empty() {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite signature list is empty"
+            "{label} authority signature list is empty"
         )));
     }
     let mut keys: std::collections::BTreeMap<crate::core::address::Address, &[u8]> =
@@ -2792,19 +2791,19 @@ fn dag_family_pq_quorum(
             .is_some()
         {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite authority set repeats a member"
+                "{label} authority set repeats a member"
             )));
         }
     }
     let set_hash = poa_pq_authority_set_hash(domain, authorities)?;
     if set_hash != domain.validator_set_hash {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set does not match registered domain validator_set_hash"
+            "{label} authority set does not match registered domain validator_set_hash"
         )));
     }
     if commitment.validator_set_hash != [0u8; 32] && commitment.validator_set_hash != set_hash {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} commitment validator_set_hash disagrees with composite authority set"
+            "{label} commitment validator_set_hash disagrees with authority set"
         )));
     }
     let mut valid_signers: std::collections::BTreeSet<crate::core::address::Address> =
@@ -2812,15 +2811,15 @@ fn dag_family_pq_quorum(
     for sig in signatures {
         let Some(public_key) = keys.get(&sig.authority) else {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite signature from a non-authority"
+                "{label} authority signature from a non-authority"
             )));
         };
         if !valid_signers.insert(sig.authority) {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} duplicate composite authority signature"
+                "{label} duplicate authority signature"
             )));
         }
-        if let Err(err) = crate::consensus::block_signature::verify_poa(
+        if let Err(err) = crate::consensus::authority_signature::verify_poa(
             registry,
             sig.authority.as_bytes(),
             public_key,
@@ -2828,7 +2827,7 @@ fn dag_family_pq_quorum(
             &sig.signature,
         ) {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite signature verification failed: {err:?}"
+                "{label} authority signature verification failed: {err:?}"
             )));
         }
     }
@@ -3299,7 +3298,7 @@ fn verify_pospace_pq_quality_finality(
     }
     let Some(prover_entry) = authorities.iter().find(|entry| entry.authority == *prover) else {
         return Ok(FinalityStatus::Rejected(
-            "PoSpace PQ prover is not a member of the declared composite authority set".into(),
+            "PoSpace PQ prover is not a member of the declared authority set".into(),
         ));
     };
     let digest = pospace_pq_commit_digest(
@@ -3310,7 +3309,7 @@ fn verify_pospace_pq_quality_finality(
         *quality_bits,
         commitment,
     );
-    if let Err(err) = crate::consensus::block_signature::verify_poa(
+    if let Err(err) = crate::consensus::authority_signature::verify_poa(
         registry,
         prover.as_bytes(),
         &prover_entry.public_key,
@@ -3318,7 +3317,7 @@ fn verify_pospace_pq_quality_finality(
         prover_signature,
     ) {
         return Ok(FinalityStatus::Rejected(format!(
-            "PoSpace PQ prover composite signature failed: {err:?}"
+            "PoSpace PQ prover authority signature failed: {err:?}"
         )));
     }
     dag_family_pq_quorum(
@@ -3350,7 +3349,7 @@ impl DomainFinalityAdapter for DagFinalityAdapter {
             }
             FinalityProof::DagPq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => BftFinalityAdapter::default().observed_schemes(proof),
         }
@@ -3423,7 +3422,7 @@ impl DomainFinalityAdapter for PohFinalityAdapter {
             }
             FinalityProof::PohPq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
@@ -3536,7 +3535,7 @@ impl DomainFinalityAdapter for PospaceFinalityAdapter {
             }
             FinalityProof::PospacePq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
@@ -6252,21 +6251,17 @@ mod tests {
 
     #[test]
     fn dag_poh_pospace_and_attestation_pq_proofs_finalize_observe_ml_dsa_and_refuse_tampering() {
-        use crate::consensus::block_signature::sign_poa;
-        use crate::crypto::composite::CompositeKeypair;
-        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry, SuiteId};
+        use crate::consensus::authority_signature::sign_poa;
+        use crate::crypto::authority::AuthorityKeypair;
+        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 
         let make_pq_set = |domain: &mut ConsensusDomain, seeds: &[[u8; 32]; 4]| {
             let mut kps = Vec::with_capacity(4);
             let mut auths = Vec::with_capacity(4);
             for (idx, ed_seed) in seeds.iter().enumerate() {
-                let kp = CompositeKeypair::from_seeds(
-                    SuiteId::VALIDATOR,
-                    &[(idx as u8) + 0x41; 32],
-                    ed_seed,
-                )
-                .expect("validator composite keypair");
-                let pub_key = kp.public_key().expect("composite pubkey");
+                let kp = AuthorityKeypair::from_seeds(&[(idx as u8) + 0x41; 32], ed_seed)
+                    .expect("validator authority keypair");
+                let pub_key = kp.public_key();
                 let pub_enc = pub_key.encode();
                 let addr = crate::core::address::Address::from(pub_key.ed);
                 auths.push(PoAAuthorityKey {
@@ -6278,7 +6273,7 @@ mod tests {
             domain.validator_set_hash = poa_pq_authority_set_hash(domain, &auths).expect("pq hash");
             (kps, auths)
         };
-        let sign_quorum = |kps: &[CompositeKeypair], auths: &[PoAAuthorityKey], digest: &Hash32| {
+        let sign_quorum = |kps: &[AuthorityKeypair], auths: &[PoAAuthorityKey], digest: &Hash32| {
             [0usize, 1, 2]
                 .into_iter()
                 .map(|i| PoAAuthoritySignature {
@@ -6330,10 +6325,10 @@ mod tests {
             DagFinalityAdapter.observed_schemes(&dag_proof),
             vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ]
         );
-        // Flip one byte in the ML-DSA-65 half of signature 0 -> Rejected.
+        // Flip one byte in the ML-DSA-87 half of signature 0 -> Rejected.
         let mut bad_dag = dag_proof.clone();
         if let FinalityProof::DagPq { signatures, .. } = &mut bad_dag {
             let last = signatures[0].signature.len() - 1;
@@ -6442,7 +6437,7 @@ mod tests {
             FinalityStatus::Finalized
         );
 
-        // 4. AiInference accepts composite PoAPq for mainnet finality.
+        // 4. AiInference accepts PoAPq for mainnet finality.
         let mut ai_domain = default_domain(
             34,
             ConsensusKind::AiInference,
@@ -6474,7 +6469,7 @@ mod tests {
             AiInferenceFinalityAdapter.observed_schemes(&ai_proof),
             vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ]
         );
     }

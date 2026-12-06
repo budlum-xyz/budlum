@@ -1,6 +1,5 @@
-pub mod address_v3;
 pub mod auth_policy;
-pub mod composite;
+pub mod authority;
 pub mod ctx;
 pub mod domain_tags;
 pub mod facts;

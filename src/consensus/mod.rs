@@ -1,4 +1,4 @@
-pub mod block_signature;
+pub mod authority_signature;
 pub mod budget;
 pub mod dag;
 pub mod hash_chain_election;

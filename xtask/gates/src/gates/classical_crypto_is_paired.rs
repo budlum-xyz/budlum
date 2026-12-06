@@ -1,8 +1,8 @@
 //! Every classical cryptographic use in production code is on the list.
 //!
 //! no object is accepted on a classical signature alone. The
-//! only classical components allowed are (a) the Ed25519 half of a composite
-//! signature, (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
+//! only classical components allowed are (a) the Ed25519 component of a
+//! paired signature (the account policy, the `PoA` authority pair), (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
 //! (d) proofs of external networks, marked in the profile, (e) TEE
 //! attestation, which is not on a security path, and (f) the UEL foreign
 //! Compatibility Lane (`src/execution/coordinator/foreign/`), where a

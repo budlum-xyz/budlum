@@ -55,8 +55,8 @@ pub mod bns;
 /// Wallet-side blinded consent confirmation screen, Padme buckets, and Shamir escrow.
 pub mod consent_screen;
 /// The cryptographic core shared with the node: scheme registry, FIPS 204 and
-/// FIPS 205 context strings, the dual-verifier facade and the composite
-/// signature. The files are the node's own (`src/crypto`), mounted by path.
+/// FIPS 205 context strings, the dual-verifier facade and the account policy
+/// keys. The files are the node's own (`src/crypto`), mounted by path.
 pub mod crypto;
 /// B.U.D. data keys under the Data Root, the same bytes the node derives.
 pub mod data_root;
@@ -68,11 +68,11 @@ mod privacy_transfer;
 #[cfg(feature = "rpc")]
 pub mod rpc;
 mod tee;
-/// V5 transfers the node accepts, and the V7 composite transfer.
+/// V5 transfers the node accepts, and the policy (version 9) transfer.
 pub mod transfer;
 /// Pre-sign stale simulation guard, agent spending caps, and sender-bound proof nullifiers.
 pub mod tx_safety;
-/// The V3 wallet: 24 words, SHAKE256 branches, Address V3.
+/// The V3 wallet: 24 words, SHAKE256 branches, Address V4.
 pub mod wallet_v3;
 
 pub use privacy_crypto::{
@@ -3323,8 +3323,8 @@ mod tests {
         let v3_decomposed =
             WalletV3::from_mnemonic(&compat, "resum\u{0065}\u{0301}").expect("v3 NFKD");
         assert_eq!(
-            v3_canonical.account(0, 0).unwrap().address,
-            v3_decomposed.account(0, 0).unwrap().address
+            v3_canonical.account(0, 0, 0, 0).unwrap().address,
+            v3_decomposed.account(0, 0, 0, 0).unwrap().address
         );
     }
 

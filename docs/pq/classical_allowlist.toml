@@ -2,7 +2,9 @@
 #
 # no object is accepted on a classical signature alone. The only
 # classical components allowed are
-#   a  the Ed25519 half of a composite signature,
+#   a  the Ed25519 component of a paired signature: the account policy
+#      (Ed25519, ML-DSA-87 and a device BPQS key) and the PoA authority pair
+#      (Ed25519 and ML-DSA-87),
 #   b  the BLS12-381 finality peer, required together with the ML-DSA-65 QC,
 #   c  X25519 inside a hybrid KEM,
 #   d  proofs of external networks, marked in the domain profile,
@@ -27,9 +29,15 @@
 unregistered_baseline = 8
 
 [[entry]]
-path = "src/crypto/composite.rs"
+path = "src/crypto/auth_policy.rs"
 function = "*"
-pq_companion = "ML-DSA-87 (suite 0x0001), ML-DSA-65 (suite 0x0002) or SLH-DSA-SHAKE-128s (suite 0x0004) over the same message representative"
+pq_companion = "ML-DSA-87 and the device BPQS key over the same message representative; all three are required"
+category = "a"
+
+[[entry]]
+path = "src/crypto/authority.rs"
+function = "*"
+pq_companion = "ML-DSA-87 over the same message representative; both are required"
 category = "a"
 
 [[entry]]

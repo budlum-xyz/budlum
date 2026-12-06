@@ -19,11 +19,11 @@ use budlum_core::consensus::ldf::sig::LaneSigner;
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
-use budlum_core::crypto::composite::{CompositeError, CompositeKeypair};
+use budlum_core::crypto::authority::{AuthorityError, AuthorityKeypair};
 use budlum_core::crypto::facts::{ObservedScheme, QuantumClass};
 use budlum_core::crypto::pq::ML_DSA_SEED_LEN;
 use budlum_core::crypto::primitives::BlsKeypair;
-use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry, SuiteId};
+use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::finality_adapter::{poa_pq_authority_set_hash, PoAAuthorityKey};
 use budlum_core::domain::producer::{
     build_bft_commitment, build_dag_commitment, build_poh_commitment, build_pospace_commitment,
@@ -59,28 +59,22 @@ fn tx_ctx(sender: Address) -> SettlementTxContext {
     }
 }
 
-fn composite_authorities(
+fn poa_authorities(
     count: u8,
-) -> Result<(Vec<CompositeKeypair>, Vec<PoAAuthorityKey>), CompositeError> {
+) -> Result<(Vec<AuthorityKeypair>, Vec<PoAAuthorityKey>), AuthorityError> {
     let keypairs = (0..count)
-        .map(|i| {
-            CompositeKeypair::from_seeds(
-                SuiteId::VALIDATOR,
-                &[i + 0x31; ML_DSA_SEED_LEN],
-                &[i + 0x71; 32],
-            )
-        })
+        .map(|i| AuthorityKeypair::from_seeds(&[i + 0x31; ML_DSA_SEED_LEN], &[i + 0x71; 32]))
         .collect::<Result<Vec<_>, _>>()?;
     let authorities = keypairs
         .iter()
         .map(|kp| {
-            let public = kp.public_key()?;
-            Ok(PoAAuthorityKey {
+            let public = kp.public_key();
+            PoAAuthorityKey {
                 authority: Address::from(public.ed),
                 public_key: public.encode(),
-            })
+            }
         })
-        .collect::<Result<Vec<_>, CompositeError>>()?;
+        .collect::<Vec<_>>();
     Ok((keypairs, authorities))
 }
 
@@ -223,8 +217,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     )
     .unwrap();
 
-    // Shared composite authority pool for DAG, PoH, and PoSpace structural families
-    let (comp_keys, comp_authorities) = composite_authorities(4).unwrap();
+    // Shared authority pool for DAG, PoH, and PoSpace structural families
+    let (comp_keys, comp_authorities) = poa_authorities(4).unwrap();
 
     // 3. Domain 103: Post-quantum causal DAG (`dag-tip-vote-v1`)
     let mut dag_domain = default_domain(103, ConsensusKind::Dag, 9_103, "dag-tip-vote-v1", 1);
@@ -384,12 +378,13 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     for id in 102u32..=105 {
         let facts = state.settlement.domains.observed(id);
         assert!(
-            facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)) > 0,
-            "domain {id} must record verified ML-DSA-65 post-quantum signatures"
+            facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)) > 0
+                || facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_87)) > 0,
+            "domain {id} must record verified ML-DSA post-quantum signatures"
         );
         // Flat multiset `CryptoFacts::quantum_class()` takes `min()` across observed
-        // schemes, so hybrid `BLS12-381 + ML-DSA-65` and `Ed25519 + ML-DSA-65` report
-        // `Classical` alongside positive `ML_DSA_65` counts while classical schemes remain active.
+        // schemes, so hybrid `BLS12-381 + ML-DSA-65` and `Ed25519 + ML-DSA-87` report
+        // `Classical` alongside positive ML-DSA counts while classical schemes remain active.
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
     }
 

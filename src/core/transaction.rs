@@ -47,32 +47,6 @@ pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// which set spends is bound to the address itself; an attacker cannot spend
 /// somebody else's address with their own owner set.
 pub const SIGNATURE_VERSION_V6: u32 = 6;
-/// The composite single-signature form.
-///
-/// `from` is the Address V3 of the account ([`crate::crypto::address_v3`]). The
-/// witness is split from the body: `signer_public_key` carries the composite
-/// public key (ML-DSA-87 and Ed25519) followed by the digest of the SLH-DSA
-/// recovery key, `signature` carries the composite signature. Both halves must
-/// verify, and no classical signature stands alone. The signing hash
-/// covers the body only, so the transaction id does not depend on the witness
-/// and a node may drop the witness after the block is final.
-pub const SIGNATURE_VERSION_V7: u32 = 7;
-/// First byte of a V7 recovery witness. A composite key blob starts with
-/// its encoding version (1); the recovery witness starts with 2, so the two
-/// forms are told apart by an explicit byte, never by a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const V7_WITNESS_RECOVERY: u8 = 2;
-/// The composite multi-signature form.
-///
-/// The account is a set of composite owners and a threshold. `authorization`
-/// carries the owner set as 32 byte leaves (a leaf is the suite and the digests
-/// of an owner's two keys), so the set stays small however many owners it has.
-/// Only the owners that sign reveal their keys, inside their signature entry,
-/// and each revealed key must hash to a leaf of the set. `from` commits to the
-/// suite, the threshold, the sorted leaves and the recovery key digest, which
-/// travels in `signer_public_key` (32 bytes).
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const SIGNATURE_VERSION_V8: u32 = 8;
 /// The account policy form (`crate::crypto::auth_policy`).
 ///
 /// `signer_public_key` carries the policy keys the signature reveals (the
@@ -82,15 +56,6 @@ pub const SIGNATURE_VERSION_V8: u32 = 8;
 /// its own; the account state holds the keys to the sender's policy and the
 /// leaf to the device's counter (`AuthPolicyRegistry::check`).
 pub const SIGNATURE_VERSION_V9: u32 = 9;
-/// The explicit profile id of V8 authorizations. Missing or different ids are
-/// refused; the verifier never infers the profile from a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const COMPOSITE_MULTISIG_SCHEME_ID: &str = "composite-0001-multisig-v1";
-/// The most owner signatures one V8 transaction carries. Each entry is about
-/// 7.3 KB (composite key and signature), which keeps the transaction under
-/// `MAX_TX_SIZE`.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const MAX_V8_SIGNERS: usize = 16;
 /// Explicit wire/profile identifier for V6 authorizations. The feature gate
 /// selects whether this verifier exists; this identifier selects the exact
 /// algorithm and encoding on the wire. Missing or different values refuse at
@@ -1004,9 +969,7 @@ fn deserialize_bounded_owners<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_bounded_vec::<D, Vec<u8>, { crate::crypto::address_v3::MAX_MULTISIG_OWNERS }>(
-        deserializer,
-    )
+    deserialize_bounded_vec::<D, Vec<u8>, { MAX_V6_THRESHOLD_OWNERS }>(deserializer)
 }
 
 type RawOwnerSignatures = Vec<(Vec<u8>, Vec<u8>)>;
@@ -1032,7 +995,7 @@ pub struct MultisigAuthorizationV6 {
     /// Explicit algorithm/profile id. Empty or unknown ids are refused; the
     /// verifier must never infer a scheme from a key length alone.
     pub scheme_id: String,
-    /// The owner ML-DSA-87 public keys (or V8 32-byte owner leaves).
+    /// The owner ML-DSA-87 public keys.
     #[serde(deserialize_with = "deserialize_bounded_owners")]
     pub owners: Vec<Vec<u8>>,
     /// The number of valid signatures required.
@@ -1049,11 +1012,11 @@ pub struct MultisigAuthorizationV6 {
 /// a block commits to the exact witnesses without the body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxWitness {
-    /// V5 key, or the V7 composite public key followed by the recovery digest.
+    /// The V5 key, or the V9 policy keys.
     pub signer_public_key: Vec<u8>,
-    /// The single signature (V5, V7) or empty.
+    /// The single signature (V4, V5, V9) or empty.
     pub signature: Vec<u8>,
-    /// The V6/V8 owner signatures, empty for other versions.
+    /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
     pub authorization_signatures: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -1092,41 +1055,6 @@ impl TxWitness {
         }
         hasher.finalize().into()
     }
-}
-
-/// The V7 `signer_public_key` blob: the composite public key encoding, then
-/// the 32-byte digest of the recovery key. The suite is inside the encoding.
-#[must_use]
-pub fn encode_v7_signer_key(
-    public: &crate::crypto::composite::CompositePublicKey,
-    recovery_digest: &[u8; 32],
-) -> Vec<u8> {
-    let mut out = public.encode();
-    out.extend_from_slice(recovery_digest);
-    out
-}
-
-/// Decode a V7 `signer_public_key` blob, demanding the exact length of the
-/// suite it names.
-///
-/// # Errors
-///
-/// A static reason when the blob is shorter than a header, names an unlisted
-/// suite or has the wrong length.
-pub fn decode_v7_signer_key(
-    bytes: &[u8],
-) -> Result<(crate::crypto::composite::CompositePublicKey, [u8; 32]), &'static str> {
-    use crate::crypto::composite::CompositePublicKey;
-    let header = bytes.get(..3).ok_or("shorter than the header")?;
-    let suite = crate::crypto::scheme::SuiteId(u16::from_be_bytes([header[1], header[2]]));
-    let key_len = CompositePublicKey::encoded_len(suite).map_err(|_| "unknown suite")?;
-    if bytes.len() != key_len + 32 {
-        return Err("length differs from the suite");
-    }
-    let (key, digest) = bytes.split_at(key_len);
-    let public = CompositePublicKey::decode(key).map_err(|_| "malformed composite key")?;
-    let recovery_digest = <[u8; 32]>::try_from(digest).map_err(|_| "recovery digest")?;
-    Ok((public, recovery_digest))
 }
 
 impl Transaction {
@@ -1529,10 +1457,6 @@ impl Transaction {
         let mut hasher = Sha3_256::new();
         let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
             b"BDLM_TX_V9".as_slice()
-        } else if self.signature_version == SIGNATURE_VERSION_V8 {
-            b"BDLM_TX_V8".as_slice()
-        } else if self.signature_version == SIGNATURE_VERSION_V7 {
-            b"BDLM_TX_V7".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V6 {
             b"BDLM_TX_V6".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V5 {
@@ -1679,294 +1603,6 @@ impl Transaction {
         self.hash = self.calculate_hash();
     }
 
-    /// Sign as a V7 composite transaction: ML-DSA-87 and Ed25519 over
-    /// one message representative, under the `BDLM/TX/V7` context.
-    ///
-    /// `from` is derived from the keys, never taken from the caller, and the
-    /// witness (composite public key, recovery key digest, composite
-    /// signature) is attached after the signing hash is taken. `rnd` is 32
-    /// bytes of fresh randomness for the hedged ML-DSA signature.
-    ///
-    /// # Errors
-    ///
-    /// A message when the suite is not a user suite, cannot sign under the
-    /// registry, or the recovery key length is wrong.
-    pub fn sign_v7(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        recovery_public_key: &[u8],
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        let recovery_digest = crate::crypto::address_v3::key_digest(recovery_public_key);
-        let auth = crate::crypto::address_v3::account_auth_v3(
-            public.suite,
-            &public.pq,
-            &public.ed,
-            recovery_public_key,
-        )
-        .map_err(|e| e.to_string())?;
-        self.from = Address::from(crate::crypto::address_v3::address_from_auth(&auth));
-        self.signature_version = SIGNATURE_VERSION_V7;
-        self.authorization = None;
-        self.signer_public_key = encode_v7_signer_key(&public, &recovery_digest);
-        let signing_hash = self.signing_hash();
-        let signature = keypair
-            .sign_in(registry, crate::crypto::ctx::TX_V7, &signing_hash, rnd)
-            .map_err(|e| e.to_string())?;
-        self.signature = Some(signature.encode());
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// Sign as a V7 validator transaction: the validator suite
-    /// (`0x0002`, ML-DSA-65 and Ed25519) over the same `BDLM/TX/V7` message
-    /// representative. The sender is the Ed25519 half, the validator address,
-    /// and the recovery digest is all zero: a validator key has no recovery
-    /// path. The account layer holds the ML-DSA-65 half to the key the
-    /// validator registered (`AccountState::check_validator_v7_binding`).
-    ///
-    /// # Errors
-    ///
-    /// A message when the key is not of the validator suite or cannot sign
-    /// under the registry.
-    pub fn sign_v7_validator(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        if keypair.suite() != crate::crypto::scheme::SuiteId::VALIDATOR {
-            return Err("a validator transaction is signed with the validator suite".into());
-        }
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        self.from = Address::from(public.ed);
-        self.signature_version = SIGNATURE_VERSION_V7;
-        self.authorization = None;
-        self.signer_public_key = encode_v7_signer_key(&public, &[0u8; 32]);
-        let signing_hash = self.signing_hash();
-        let signature = keypair
-            .sign_in(registry, crate::crypto::ctx::TX_V7, &signing_hash, rnd)
-            .map_err(|e| e.to_string())?;
-        self.signature = Some(signature.encode());
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The ML-DSA-65 half of a V7 validator transaction's key, or `None` for
-    /// any other transaction form.
-    #[must_use]
-    pub fn v7_validator_pq_key(&self) -> Option<Vec<u8>> {
-        if self.signature_version != SIGNATURE_VERSION_V7 {
-            return None;
-        }
-        let (public, _) = decode_v7_signer_key(&self.signer_public_key).ok()?;
-        (public.suite == crate::crypto::scheme::SuiteId::VALIDATOR).then_some(public.pq)
-    }
-
-    /// Sign a recovery sweep: a V7 transfer authorized by the
-    /// SLH-DSA-SHAKE-256s recovery key instead of the composite key.
-    ///
-    /// The witness reveals the recovery public key and the digests of the two
-    /// composite keys, which together derive `from` (Address V3). The path is
-    /// open only while the ML-DSA family of the suite is `Disabled` in the
-    /// registry; before that the verifier refuses it, so a leaked recovery
-    /// seed cannot spend an account whose ML-DSA keys still stand.
-    ///
-    /// # Errors
-    ///
-    /// A message when the transaction is not a transfer, the recovery seed or
-    /// the context is wrong, or signing fails.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn sign_recovery(
-        &mut self,
-        suite: crate::crypto::scheme::SuiteId,
-        pq_key_digest: &[u8; 32],
-        ed_key_digest: &[u8; 32],
-        recovery_seed: &[u8],
-        randomizer: Option<&[u8]>,
-    ) -> Result<(), String> {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
-        if !matches!(self.tx_type, TransactionType::Transfer) {
-            return Err("a recovery transaction is a transfer".into());
-        }
-        let recovery_public_key = crate::crypto::pq::slh_dsa_public_key(
-            crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_seed,
-        )
-        .map_err(|e| e.to_string())?;
-        let auth = account_auth_v3_from_digests(
-            suite,
-            pq_key_digest,
-            ed_key_digest,
-            &key_digest(&recovery_public_key),
-        )
-        .map_err(|e| e.to_string())?;
-        self.from = Address::from(address_from_auth(&auth));
-        self.signature_version = SIGNATURE_VERSION_V7;
-        self.authorization = None;
-        let mut witness = vec![V7_WITNESS_RECOVERY];
-        witness.extend_from_slice(&suite.to_be_bytes());
-        witness.extend_from_slice(&recovery_public_key);
-        witness.extend_from_slice(pq_key_digest);
-        witness.extend_from_slice(ed_key_digest);
-        self.signer_public_key = witness;
-        let signature = crate::crypto::pq::slh_dsa_sign(
-            crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_seed,
-            &self.signing_hash(),
-            crate::crypto::ctx::RECOVERY_V1,
-            randomizer,
-        )
-        .map_err(|e| e.to_string())?;
-        self.signature = Some(signature);
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The recovery verifier: the revealed recovery key and the two digests
-    /// must derive `from`, the suite's ML-DSA family must be `Disabled`, and
-    /// the SLH-DSA signature must verify under `BDLM/RECOVERY/V1`.
-    fn verify_v7_recovery(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
-        use crate::crypto::scheme::{SchemeId, SchemeStatus, SuiteId};
-        if self.authorization.is_some() || !matches!(self.tx_type, TransactionType::Transfer) {
-            debug!("a recovery transaction is a plain transfer");
-            return false;
-        }
-        let Some(signature) = &self.signature else {
-            debug!("recovery transaction has no signature");
-            return false;
-        };
-        let Ok(recovery_key_len) = crate::crypto::pq::public_key_len(SchemeId::SLH_DSA_SHAKE_256S)
-        else {
-            return false;
-        };
-        let blob = &self.signer_public_key;
-        if blob.len() != 3 + recovery_key_len + 64 {
-            debug!("recovery witness has the wrong length");
-            return false;
-        }
-        let suite = SuiteId(u16::from_be_bytes([blob[1], blob[2]]));
-        let Some(info) = suite.info() else {
-            return false;
-        };
-        if info.recovery != Some(SchemeId::SLH_DSA_SHAKE_256S) {
-            debug!("the suite does not name SLH-DSA-SHAKE-256s as its recovery scheme");
-            return false;
-        }
-        // the path opens only while the ML-DSA family is Disabled.
-        if registry.scheme_status(info.pq) != Some(SchemeStatus::Disabled) {
-            debug!("recovery is closed: the post-quantum family of the suite is not disabled");
-            return false;
-        }
-        let recovery_key = &blob[3..3 + recovery_key_len];
-        let (Ok(pq_digest), Ok(ed_digest)) = (
-            <[u8; 32]>::try_from(&blob[3 + recovery_key_len..3 + recovery_key_len + 32]),
-            <[u8; 32]>::try_from(&blob[3 + recovery_key_len + 32..]),
-        ) else {
-            return false;
-        };
-        let Ok(auth) =
-            account_auth_v3_from_digests(suite, &pq_digest, &ed_digest, &key_digest(recovery_key))
-        else {
-            return false;
-        };
-        if address_from_auth(&auth) != *self.from.as_bytes() {
-            debug!("recovery key does not derive the from address");
-            return false;
-        }
-        match crate::crypto::pq::verify_in(
-            registry,
-            SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_key,
-            &self.signing_hash(),
-            crate::crypto::ctx::RECOVERY_V1,
-            signature,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                debug!("recovery signature refused: {e}");
-                false
-            }
-        }
-    }
-
-    /// The V7 verifier: both components of the composite signature must
-    /// verify, and the keys must hash to the `from` address (Address V3).
-    fn verify_v7(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
-        if self.authorization.is_some() {
-            debug!("a V7 transaction carries no multisig authorization");
-            return false;
-        }
-        let Some(signature) = &self.signature else {
-            debug!("V7 transaction has no signature");
-            return false;
-        };
-        let (public, recovery_digest) = match decode_v7_signer_key(&self.signer_public_key) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                debug!("V7 signer key is malformed: {e}");
-                return false;
-            }
-        };
-        if public.suite == crate::crypto::scheme::SuiteId::VALIDATOR {
-            // A validator transaction: the sender is the Ed25519 half
-            // and there is no recovery key. The ML-DSA-65 half is held to the
-            // registered key by the account layer, which has the state.
-            if recovery_digest != [0u8; 32] {
-                debug!("a V7 validator transaction carries no recovery digest");
-                return false;
-            }
-            if public.ed != *self.from.as_bytes() {
-                debug!("V7 validator key is not the from address");
-                return false;
-            }
-        } else {
-            let Ok(auth) = account_auth_v3_from_digests(
-                public.suite,
-                &key_digest(&public.pq),
-                &key_digest(&public.ed),
-                &recovery_digest,
-            ) else {
-                debug!("V7 suite is not a user suite");
-                return false;
-            };
-            if address_from_auth(&auth) != *self.from.as_bytes() {
-                debug!("V7 signer keys do not derive the from address");
-                return false;
-            }
-        }
-        let signature = match crate::crypto::composite::CompositeSignature::decode(signature) {
-            Ok(s) => s,
-            Err(e) => {
-                debug!("V7 signature is malformed: {e}");
-                return false;
-            }
-        };
-        match crate::crypto::composite::verify_in(
-            registry,
-            &public,
-            crate::crypto::ctx::TX_V7,
-            &self.signing_hash(),
-            &signature,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                debug!("V7 composite signature refused: {e}");
-                false
-            }
-        }
-    }
-
     /// Sign under the sender's account policy (V9) with the device leaf
     /// `leaf`. `from` is kept: the caller names the account (its Address V4),
     /// and the account state holds the revealed keys to it.
@@ -2041,178 +1677,6 @@ impl Transaction {
                 false
             }
         }
-    }
-
-    /// Sign as a V8 composite multisig transaction.
-    ///
-    /// `owners` is the whole owner set, `signers` the keys that sign (at most
-    /// [`MAX_V8_SIGNERS`]). `from` is derived from the set, the threshold and
-    /// the recovery key, never taken from the caller. Fewer signers than the
-    /// threshold produce a transaction that does not verify: the gap is not
-    /// filled silently.
-    ///
-    /// # Errors
-    ///
-    /// A message for an owner set or signer list out of range, a suite that
-    /// cannot sign, or a signing failure.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn sign_v8(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        owners: &[crate::crypto::composite::CompositePublicKey],
-        threshold: u32,
-        recovery_public_key: &[u8],
-        signers: &[&crate::crypto::composite::CompositeKeypair],
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        use crate::crypto::address_v3::{
-            key_digest, multisig_address_v3, multisig_owner_leaf, MAX_MULTISIG_OWNERS,
-        };
-        if owners.is_empty() || owners.len() > MAX_MULTISIG_OWNERS {
-            return Err("owner set size is out of range".into());
-        }
-        if signers.len() > MAX_V8_SIGNERS {
-            return Err("too many signers for one transaction".into());
-        }
-        let suite = crate::crypto::scheme::SuiteId::USER;
-        let mut leaves = Vec::with_capacity(owners.len());
-        for owner in owners {
-            if owner.suite != suite {
-                return Err("every owner must use the user suite".into());
-            }
-            leaves.push(
-                multisig_owner_leaf(owner.suite, &owner.pq, &owner.ed)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        leaves.sort_unstable();
-        let recovery_digest = key_digest(recovery_public_key);
-        self.from = Address::from(
-            multisig_address_v3(suite, &leaves, threshold, &recovery_digest)
-                .map_err(|e| e.to_string())?,
-        );
-        self.signature_version = SIGNATURE_VERSION_V8;
-        self.signature = None;
-        self.signer_public_key = recovery_digest.to_vec();
-        self.authorization = Some(MultisigAuthorizationV6 {
-            scheme_id: COMPOSITE_MULTISIG_SCHEME_ID.to_string(),
-            owners: leaves.iter().map(|l| l.to_vec()).collect(),
-            threshold,
-            signatures: Vec::new(),
-        });
-        let signing_hash = self.signing_hash();
-        let mut entries = Vec::with_capacity(signers.len());
-        for signer in signers {
-            let public = signer.public_key().map_err(|e| e.to_string())?;
-            let signature = signer
-                .sign_in(registry, crate::crypto::ctx::TX_V8, &signing_hash, rnd)
-                .map_err(|e| e.to_string())?;
-            entries.push((public.encode(), signature.encode()));
-        }
-        if let Some(auth) = &mut self.authorization {
-            auth.signatures = entries;
-        }
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The V8 verifier. The owner leaves, the threshold and the recovery digest
-    /// must derive `from`; each entry reveals a composite key that hashes to a
-    /// leaf of the set, an owner counts once, every composite signature must
-    /// verify, and the count must reach the threshold.
-    fn verify_v8(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            multisig_address_v3, multisig_owner_leaf, MAX_MULTISIG_OWNERS,
-        };
-        use crate::crypto::composite::{CompositePublicKey, CompositeSignature};
-        let Some(auth) = &self.authorization else {
-            debug!("V8 transaction carries no authorization");
-            return false;
-        };
-        if auth.scheme_id != COMPOSITE_MULTISIG_SCHEME_ID {
-            debug!("V8 authorization profile is not the composite multisig profile");
-            return false;
-        }
-        if self.signature.is_some() {
-            debug!("V8 transaction must not carry a single signature");
-            return false;
-        }
-        let Ok(recovery_digest) = <[u8; 32]>::try_from(self.signer_public_key.as_slice()) else {
-            debug!("V8 recovery digest must be 32 bytes");
-            return false;
-        };
-        if auth.owners.is_empty() || auth.owners.len() > MAX_MULTISIG_OWNERS {
-            debug!("V8 owner set size is out of range");
-            return false;
-        }
-        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(auth.owners.len());
-        for owner in &auth.owners {
-            let Ok(leaf) = <[u8; 32]>::try_from(owner.as_slice()) else {
-                debug!("V8 owner leaf must be 32 bytes");
-                return false;
-            };
-            leaves.push(leaf);
-        }
-        let mut sorted = leaves.clone();
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|w| w[0] == w[1]) {
-            debug!("V8 owner set repeats a leaf");
-            return false;
-        }
-        if auth.threshold == 0 || auth.threshold as usize > leaves.len() {
-            debug!("V8 threshold is unsatisfiable");
-            return false;
-        }
-        let suite = crate::crypto::scheme::SuiteId::USER;
-        match multisig_address_v3(suite, &leaves, auth.threshold, &recovery_digest) {
-            Ok(address) if address == *self.from.as_bytes() => {}
-            _ => {
-                debug!("V8 owner set does not derive the from address");
-                return false;
-            }
-        }
-        if auth.signatures.len() > MAX_V8_SIGNERS {
-            debug!("V8 carries too many signatures");
-            return false;
-        }
-        let signing_hash = self.signing_hash();
-        let mut seen: Vec<[u8; 32]> = Vec::with_capacity(auth.signatures.len());
-        for (key, sig) in &auth.signatures {
-            let (Ok(public), Ok(signature)) = (
-                CompositePublicKey::decode(key),
-                CompositeSignature::decode(sig),
-            ) else {
-                debug!("V8 signature entry is malformed");
-                return false;
-            };
-            if public.suite != suite {
-                debug!("V8 signer is not under the user suite");
-                return false;
-            }
-            let Ok(leaf) = multisig_owner_leaf(public.suite, &public.pq, &public.ed) else {
-                return false;
-            };
-            if sorted.binary_search(&leaf).is_err() {
-                debug!("V8 signer is not an owner");
-                return false;
-            }
-            if seen.contains(&leaf) {
-                debug!("V8 owner signs twice");
-                return false;
-            }
-            if let Err(e) = crate::crypto::composite::verify_in(
-                registry,
-                &public,
-                crate::crypto::ctx::TX_V8,
-                &signing_hash,
-                &signature,
-            ) {
-                debug!("V8 composite signature refused: {e}");
-                return false;
-            }
-            seen.push(leaf);
-        }
-        seen.len() >= auth.threshold as usize
     }
 
     /// The canonical bytes of this transaction's witness, as the block's
@@ -2324,8 +1788,6 @@ impl Transaction {
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
         if self.signature_version != SIGNATURE_VERSION_V9
-            && self.signature_version != SIGNATURE_VERSION_V8
-            && self.signature_version != SIGNATURE_VERSION_V7
             && self.signature_version != SIGNATURE_VERSION_V6
             && self.signature_version != SIGNATURE_VERSION_V5
             && self.signature_version != SIGNATURE_VERSION_V4
@@ -2347,13 +1809,11 @@ impl Transaction {
             debug!("a claimed transaction cannot be verified on its own");
             return false;
         }
-        // a mainnet genesis accepts the composite formats alone. V4
-        // (Ed25519 only), V5 (ML-DSA-87 only) and V6 (ML-DSA-87 multisig) have
-        // no Ed25519 half or no PQ half, so none of them may stand on mainnet.
-        // They stay valid on devnet and testnet.
-        if self.signature_version != SIGNATURE_VERSION_V7
-            && self.signature_version != SIGNATURE_VERSION_V8
-            && self.signature_version != SIGNATURE_VERSION_V9
+        // A mainnet genesis accepts the account policy form alone. V4
+        // (Ed25519 only), V5 (ML-DSA-87 only) and V6 (ML-DSA-87 multisig) lack
+        // a domain of the policy, so none of them may stand on mainnet. They
+        // stay valid on devnet and testnet.
+        if self.signature_version != SIGNATURE_VERSION_V9
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
         {
@@ -2365,15 +1825,6 @@ impl Transaction {
         }
         if self.signature_version == SIGNATURE_VERSION_V9 {
             return self.verify_v9(registry);
-        }
-        if self.signature_version == SIGNATURE_VERSION_V7 {
-            if self.signer_public_key.first() == Some(&V7_WITNESS_RECOVERY) {
-                return self.verify_v7_recovery(registry);
-            }
-            return self.verify_v7(registry);
-        }
-        if self.signature_version == SIGNATURE_VERSION_V8 {
-            return self.verify_v8(registry);
         }
         // Authorization belongs to V6 only. A V4/V5 transaction carrying it is
         // refused: with two authority sources side by side which one binds is left to
@@ -8197,22 +7648,19 @@ mod relayer_result_leaf_tests {
 }
 
 #[cfg(test)]
-mod v7_tests {
+mod v9_tests {
     use super::*;
+    use crate::crypto::auth_policy::DeviceRow;
     use crate::crypto::key_derivation::RootSecret;
     use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
 
-    fn account() -> crate::crypto::key_derivation::UserAccount {
-        RootSecret::derive(&[7u8; 32], "")
+    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
+        let mut account = RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .user_account(0, 0)
-            .unwrap()
-    }
-
-    fn signed(chain_id: u64) -> (Transaction, crate::crypto::key_derivation::UserAccount) {
-        let acct = account();
+            .policy_account(0, 0, 0, row, 0)
+            .unwrap();
         let mut tx = Transaction::new_with_chain_id(
-            Address::from(acct.address),
+            Address::from(account.address),
             test_addr_from_byte(9),
             5,
             1,
@@ -8221,20 +7669,14 @@ mod v7_tests {
             chain_id,
             TransactionType::Transfer,
         );
-        tx.sign_v7(
-            &SchemeStatusRegistry::genesis(),
-            &acct.signing,
-            &acct.recovery_public_key,
-            &[3u8; 32],
-        )
-        .unwrap();
-        (tx, acct)
+        tx.sign_v9(&mut account.signer, 0, &[3u8; 32]).unwrap();
+        tx
     }
 
     #[test]
-    fn a_v7_transaction_verifies_and_its_id_ignores_the_witness() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
-        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V7);
+    fn a_v9_transaction_verifies_and_its_id_ignores_the_witness() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
+        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V9);
         assert!(tx.verify());
         let id = tx.hash.clone();
         let (body, witness) = tx.clone().split_witness();
@@ -8250,39 +7692,37 @@ mod v7_tests {
     }
 
     #[test]
-    fn a_v7_transaction_refuses_a_tampered_body_witness_or_address() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_refuses_a_tampered_body_signature_or_key() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut body = tx.clone();
         body.amount += 1;
         body.hash = body.calculate_hash();
         assert!(!body.verify());
 
-        let mut sig = tx.clone();
-        if let Some(s) = &mut sig.signature {
-            let last = s.len() - 1;
-            s[last] ^= 1; // Ed25519 half
+        // One byte in each domain: Ed25519, ML-DSA-87, the device leaf
+        // signature.
+        for at in [1usize, 100, 0] {
+            let mut sig = tx.clone();
+            if let Some(s) = &mut sig.signature {
+                let index = if at == 0 { s.len() - 1 } else { at };
+                s[index] ^= 1;
+            }
+            assert!(!sig.verify(), "a flipped signature byte at {at}");
         }
-        assert!(!sig.verify());
-        let mut sig = tx.clone();
-        if let Some(s) = &mut sig.signature {
-            s[10] ^= 1; // ML-DSA half
-        }
-        assert!(!sig.verify());
 
         let mut other = tx.clone();
         other.from = test_addr_from_byte(1);
         other.hash = other.calculate_hash();
         assert!(!other.verify());
 
-        let mut digest = tx.clone();
-        let n = digest.signer_public_key.len();
-        digest.signer_public_key[n - 1] ^= 1; // recovery digest
-        assert!(!digest.verify());
+        let mut key = tx.clone();
+        key.signer_public_key[40] ^= 1;
+        assert!(!key.verify());
     }
 
     #[test]
-    fn a_v7_transaction_is_refused_when_its_suite_is_disabled() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_is_refused_when_ml_dsa_is_disabled() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut registry = SchemeStatusRegistry::genesis();
         assert!(tx.verify_in(&registry));
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
@@ -8294,12 +7734,15 @@ mod v7_tests {
     }
 
     #[test]
-    fn legacy_versions_are_refused_on_mainnet_and_v7_is_not() {
+    fn only_the_policy_form_stands_on_mainnet() {
         let mainnet = crate::core::chain_config::Network::Mainnet
             .chain_id()
             .value();
-        let (v7, _) = signed(mainnet);
-        assert!(v7.verify());
+        assert!(signed(mainnet, DeviceRow::L5).verify());
+        assert!(
+            !signed(mainnet, DeviceRow::TestFast).verify(),
+            "the test device row never signs on a public network"
+        );
 
         let kp = KeyPair::generate().unwrap();
         let mut v4 = Transaction::new_with_chain_id(
@@ -8323,8 +7766,8 @@ mod v7_tests {
     }
 
     #[test]
-    fn a_v7_transaction_cannot_carry_a_multisig_authorization_or_a_v5_key() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut with_auth = tx.clone();
         with_auth.authorization = Some(MultisigAuthorizationV6 {
             scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
@@ -8340,171 +7783,8 @@ mod v7_tests {
 }
 
 #[cfg(test)]
-mod v8_tests {
+mod signing_bytes_tests {
     use super::*;
-    use crate::crypto::key_derivation::{RootSecret, UserAccount};
-    use crate::crypto::scheme::SchemeStatusRegistry;
-
-    fn owners() -> Vec<UserAccount> {
-        let root = RootSecret::derive(&[8u8; 32], "").unwrap();
-        (0..3).map(|i| root.user_account(1, i).unwrap()).collect()
-    }
-
-    fn signed(threshold: u32, signer_ids: &[usize]) -> Transaction {
-        let accounts = owners();
-        let publics: Vec<_> = accounts.iter().map(|a| a.public.clone()).collect();
-        let signers: Vec<_> = signer_ids.iter().map(|i| &accounts[*i].signing).collect();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::zero(),
-            test_addr_from_byte(9),
-            5,
-            1,
-            0,
-            vec![],
-            DEFAULT_CHAIN_ID,
-            TransactionType::Transfer,
-        );
-        tx.sign_v8(
-            &SchemeStatusRegistry::genesis(),
-            &publics,
-            threshold,
-            &accounts[0].recovery_public_key,
-            &signers,
-            &[4u8; 32],
-        )
-        .unwrap();
-        tx
-    }
-
-    #[test]
-    fn two_of_three_verifies_and_one_of_three_signatures_does_not() {
-        assert!(signed(2, &[0, 2]).verify());
-        assert!(!signed(2, &[1]).verify(), "below the threshold");
-        assert!(signed(1, &[1]).verify());
-    }
-
-    #[test]
-    fn the_owner_set_is_small_and_bound_to_the_address() {
-        let tx = signed(2, &[0, 1]);
-        let auth = tx.authorization.as_ref().unwrap();
-        assert!(auth.owners.iter().all(|o| o.len() == 32));
-        // Three leaves, not three 2.6 KB keys.
-        let mut other_set = tx.clone();
-        other_set.authorization.as_mut().unwrap().owners.pop();
-        assert!(!other_set.verify());
-        let mut lower = tx.clone();
-        lower.authorization.as_mut().unwrap().threshold = 1;
-        assert!(!lower.verify(), "the threshold is part of the address");
-    }
-
-    #[test]
-    fn a_repeated_owner_a_stranger_and_a_bad_signature_are_refused() {
-        let tx = signed(2, &[0, 1]);
-        let mut twice = tx.clone();
-        let first = twice.authorization.as_ref().unwrap().signatures[0].clone();
-        twice.authorization.as_mut().unwrap().signatures[1] = first;
-        assert!(!twice.verify());
-
-        let mut bad = tx.clone();
-        let sig = &mut bad.authorization.as_mut().unwrap().signatures[0].1;
-        let last = sig.len() - 1;
-        sig[last] ^= 1;
-        assert!(!bad.verify());
-
-        let stranger = RootSecret::derive(&[9u8; 32], "")
-            .unwrap()
-            .user_account(0, 0)
-            .unwrap();
-        let mut foreign = tx;
-        let mut entry = foreign.authorization.as_ref().unwrap().signatures[0].clone();
-        entry.0 = stranger.public.encode();
-        foreign.authorization.as_mut().unwrap().signatures[0] = entry;
-        assert!(!foreign.verify());
-    }
-
-    #[test]
-    fn a_v8_transaction_stays_under_the_wire_cap_at_the_signer_limit() {
-        // The cap arrives with (160 KiB); sixteen entries are about 117 KB.
-        let per_entry = 3 + 2592 + 32 + 3 + 4627 + 64;
-        assert!(MAX_V8_SIGNERS * per_entry < 160 * 1024);
-    }
-}
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    use crate::crypto::address_v3::key_digest;
-    use crate::crypto::key_derivation::RootSecret;
-    use crate::crypto::scheme::{
-        SchemeId, SchemeStatus, SchemeStatusRegistry, SuiteId, TransitionSource,
-    };
-
-    fn sweep() -> (Transaction, crate::crypto::key_derivation::UserAccount) {
-        let acct = RootSecret::derive(&[5u8; 32], "")
-            .unwrap()
-            .user_account(0, 0)
-            .unwrap();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::from(acct.address),
-            test_addr_from_byte(7),
-            5,
-            1,
-            0,
-            vec![],
-            DEFAULT_CHAIN_ID,
-            TransactionType::Transfer,
-        );
-        tx.sign_recovery(
-            SuiteId::USER,
-            &key_digest(&acct.public.pq),
-            &key_digest(&acct.public.ed),
-            acct.recovery_seed.as_slice(),
-            None,
-        )
-        .unwrap();
-        (tx, acct)
-    }
-
-    fn disabled() -> SchemeStatusRegistry {
-        let mut registry = SchemeStatusRegistry::genesis();
-        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
-            registry
-                .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
-                .unwrap();
-        }
-        registry
-    }
-
-    #[test]
-    fn recovery_is_closed_while_ml_dsa_stands_and_open_when_it_is_disabled() {
-        let (tx, acct) = sweep();
-        assert_eq!(tx.from, Address::from(acct.address));
-        assert!(
-            !tx.verify(),
-            "ML-DSA-87 is active: the recovery path is closed"
-        );
-        assert!(tx.verify_in(&disabled()));
-    }
-
-    #[test]
-    fn recovery_refuses_a_tampered_body_a_foreign_key_and_non_transfers() {
-        let registry = disabled();
-        let (tx, _) = sweep();
-        let mut body = tx.clone();
-        body.amount += 1;
-        body.hash = body.calculate_hash();
-        assert!(!body.verify_in(&registry));
-
-        let mut digest = tx.clone();
-        let n = digest.signer_public_key.len();
-        digest.signer_public_key[n - 1] ^= 1;
-        assert!(!digest.verify_in(&registry));
-
-        let mut kind = tx;
-        kind.tx_type = TransactionType::Stake;
-        kind.hash = kind.calculate_hash();
-        assert!(!kind.verify_in(&registry));
-    }
 
     #[test]
     fn objective_fault_proof_preimage_covers_dag_and_tendermint_fields() {

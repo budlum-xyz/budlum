@@ -2207,19 +2207,10 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             signer_public_key: proto.signer_public_key,
             authorization: match proto.authorization {
                 Some(auth) => {
-                    let (max_owners, max_sigs) = if proto.signature_version
-                        == crate::core::transaction::SIGNATURE_VERSION_V8
-                    {
-                        (
-                            crate::crypto::address_v3::MAX_MULTISIG_OWNERS,
-                            crate::core::transaction::MAX_V8_SIGNERS,
-                        )
-                    } else {
-                        (
-                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
-                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
-                        )
-                    };
+                    let (max_owners, max_sigs) = (
+                        crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                        crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                    );
                     if auth.owners.len() > max_owners {
                         return Err(format!(
                             "authorization carries {} owners; maximum is {max_owners}",

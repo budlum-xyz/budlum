@@ -1645,13 +1645,14 @@ const OFFLINE_VOUCHER_TAG: &[u8] = b"BDLM_OFFLINE_VOUCHER_V1";
 const MAX_OFFLINE_VOUCHERS_PER_BATCH: usize = 256;
 
 /// Pre-authorized spend account backed by an on-chain escrow cap so an offline
-/// POS terminal can verify PQ-hybrid signed vouchers in sub-second latency and
+/// POS terminal can verify policy-signed vouchers in sub-second latency and
 /// settle them in batch when connectivity resumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreauthorizedSpendAccount {
     pub account_id: Hash32,
-    /// Encoded [`crate::crypto::composite::CompositePublicKey`] of the payer.
-    pub payer_composite_pubkey: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of the payer's
+    /// voucher device.
+    pub payer_policy_keys: Vec<u8>,
     pub asset_id: Hash32,
     /// Hard upper bound on cumulative offline spend backed by escrow.
     pub spend_cap_atoms: u128,
@@ -1663,8 +1664,9 @@ pub struct PreauthorizedSpendAccount {
     pub used_nonces: BTreeSet<u64>,
 }
 
-/// Offline-verifiable payment voucher signed by the payer's PQ-hybrid composite
-/// keypair against a [`PreauthorizedSpendAccount`].
+/// Offline-verifiable payment voucher signed under the payer's account policy
+/// (Ed25519, ML-DSA-87 and a device leaf) against a
+/// [`PreauthorizedSpendAccount`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedOfflineVoucher {
     pub account_id: Hash32,
@@ -1672,7 +1674,7 @@ pub struct SignedOfflineVoucher {
     pub merchant_id: Hash32,
     pub amount_atoms: u128,
     pub valid_until_unix_secs: u64,
-    /// Encoded [`crate::crypto::composite::CompositeSignature`].
+    /// Encoded [`crate::crypto::auth_policy::PolicySignature`].
     pub signature: Vec<u8>,
 }
 
@@ -1699,13 +1701,13 @@ impl SignedOfflineVoucher {
     /// without mutating state.
     ///
     /// Convenience: enables sub-second offline POS verification using Budlum's
-    /// PQ-hybrid composite signature verification.
+    /// account policy signature verification.
     ///
     /// # Errors
     ///
     /// Returns [`PaymentError`] if the account mismatches, the voucher or account
     /// is expired, the amount is zero or exceeds remaining escrow, the nonce was
-    /// already spent, or the PQ-hybrid signature fails verification.
+    /// already spent, or the policy signature fails verification.
     pub fn verify_offline(
         &self,
         account: &PreauthorizedSpendAccount,
@@ -1748,18 +1750,15 @@ impl SignedOfflineVoucher {
             });
         }
 
-        let pk =
-            crate::crypto::composite::CompositePublicKey::decode(&account.payer_composite_pubkey)
-                .map_err(|err| {
-                PaymentError::InvalidIntent(format!("invalid payer composite public key: {err}"))
+        let keys = crate::crypto::auth_policy::PolicyKeys::decode(&account.payer_policy_keys)
+            .map_err(|err| {
+                PaymentError::InvalidIntent(format!("invalid payer policy keys: {err}"))
             })?;
-        let sig = crate::crypto::composite::CompositeSignature::decode(&self.signature).map_err(
-            |err| {
-                PaymentError::InvalidIntent(format!("invalid voucher composite signature: {err}"))
-            },
+        let sig = crate::crypto::auth_policy::PolicySignature::decode(&self.signature).map_err(
+            |err| PaymentError::InvalidIntent(format!("invalid voucher policy signature: {err}")),
         )?;
         let digest = self.signing_payload();
-        crate::crypto::composite::verify(&pk, OFFLINE_VOUCHER_CTX, &digest, &sig).map_err(
+        crate::crypto::auth_policy::verify(&keys, OFFLINE_VOUCHER_CTX, &digest, &sig).map_err(
             |err| {
                 PaymentError::InvalidIntent(format!(
                     "offline voucher signature verification failed: {err}"

@@ -7,9 +7,9 @@
 //!
 //! 1. Per scheme: the canonical name, the public key bytes, the signature
 //!    bytes and the time one verification takes. The schemes are the ones a
-//!    transaction witness can carry: ML-DSA-87 (user suite, V5 and V7),
-//!    ML-DSA-65 (validator suite) and SLH-DSA-SHAKE-256s (recovery).
-//! 2. Per block of 100 and of 1000 transfers, for the V5 and the V7 form: the
+//!    transaction witness can carry: ML-DSA-87 (V5 and the lattice third of
+//!    the account policy, V9) and SLH-DSA-SHAKE-256s (the policy root key).
+//! 2. Per block of 100 and of 1000 transfers, for the V5 and the V9 form: the
 //!    protobuf size of the block with and without witnesses, the share of the
 //!    witness section, and the time to verify every transaction.
 //!
@@ -32,8 +32,9 @@ use budlum_core::consensus::budget::{BODY_BUDGET_BYTES, WITNESS_BUDGET_BYTES};
 use budlum_core::core::address::Address;
 use budlum_core::core::block::Block;
 use budlum_core::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+use budlum_core::crypto::auth_policy::DeviceRow;
 use budlum_core::crypto::ctx;
-use budlum_core::crypto::key_derivation::{RootSecret, UserAccount};
+use budlum_core::crypto::key_derivation::{PolicyAccount, RootSecret};
 use budlum_core::crypto::pq;
 use budlum_core::crypto::primitives::WalletKeyPair;
 use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
@@ -162,12 +163,12 @@ fn lattice_row(scheme: SchemeId) -> SchemeRow {
     let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..LATTICE_SAMPLES)
         .map(|i| {
             let msg = message(i);
-            let sig = pq::ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V7, &[0x11_u8; 32])
+            let sig = pq::ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V9, &[0x11_u8; 32])
                 .unwrap_or_else(|_| fail("ML-DSA signing failed"));
             (msg, sig)
         })
         .collect();
-    measure_scheme(scheme, ctx::TX_V7, &public_key, &signed)
+    measure_scheme(scheme, ctx::TX_V9, &public_key, &signed)
 }
 
 fn hash_row(scheme: SchemeId) -> SchemeRow {
@@ -179,41 +180,41 @@ fn hash_row(scheme: SchemeId) -> SchemeRow {
     let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..HASH_SAMPLES)
         .map(|i| {
             let msg = message(i);
-            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::RECOVERY_V1, None)
+            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::AUTH_POLICY_V1, None)
                 .unwrap_or_else(|_| fail("SLH-DSA signing failed"));
             (msg, sig)
         })
         .collect();
-    measure_scheme(scheme, ctx::RECOVERY_V1, &public_key, &signed)
+    measure_scheme(scheme, ctx::AUTH_POLICY_V1, &public_key, &signed)
 }
 
 #[derive(Clone, Copy)]
 enum TxForm {
     /// ML-DSA-87 alone; `from` is the hash of the key.
     V5,
-    /// Composite ML-DSA-87 and Ed25519 with a recovery key digest.
-    V7,
+    /// The account policy: Ed25519, ML-DSA-87 and a device BPQS key.
+    V9,
 }
 
 impl TxForm {
     const fn label(self) -> &'static str {
         match self {
             Self::V5 => "v5 ml-dsa-87",
-            Self::V7 => "v7 ml-dsa-87+ed25519",
+            Self::V9 => "v9 policy ed+mldsa+bpqs",
         }
     }
 
     const fn key(self) -> &'static str {
         match self {
             Self::V5 => "v5",
-            Self::V7 => "v7",
+            Self::V9 => "v9",
         }
     }
 }
 
 struct Signers {
     wallets: Vec<WalletKeyPair>,
-    accounts: Vec<UserAccount>,
+    accounts: Vec<PolicyAccount>,
     registry: SchemeStatusRegistry,
 }
 
@@ -227,8 +228,8 @@ impl Signers {
             let low = u8::try_from(index).unwrap_or(u8::MAX);
             wallets.push(WalletKeyPair::from_seed(&[low.wrapping_add(1); 32]));
             accounts.push(
-                root.user_account(0, index)
-                    .unwrap_or_else(|_| fail("a user account could not be derived")),
+                root.policy_account(0, index, 0, DeviceRow::L5, 0)
+                    .unwrap_or_else(|_| fail("a policy account could not be derived")),
             );
         }
         Self {
@@ -238,7 +239,7 @@ impl Signers {
         }
     }
 
-    fn transfer(&self, form: TxForm, position: usize) -> Transaction {
+    fn transfer(&mut self, form: TxForm, position: usize) -> Transaction {
         let slot = position % self.wallets.len();
         let nonce = u64::try_from(position / self.wallets.len()).unwrap_or(u64::MAX);
         let to = Address::from([0x09_u8; 32]);
@@ -258,8 +259,11 @@ impl Signers {
                 tx.sign_v5(wallet);
                 tx
             }
-            TxForm::V7 => {
-                let account = &self.accounts[slot];
+            TxForm::V9 => {
+                let leaf = u32::try_from(nonce).unwrap_or(u32::MAX);
+                let Some(account) = self.accounts.get_mut(slot) else {
+                    fail("a signer slot is missing");
+                };
                 let mut tx = Transaction::new_with_chain_id(
                     Address::from(account.address),
                     to,
@@ -271,15 +275,10 @@ impl Signers {
                     TransactionType::Transfer,
                 );
                 if tx
-                    .sign_v7(
-                        &self.registry,
-                        &account.signing,
-                        &account.recovery_public_key,
-                        &[0x33_u8; 32],
-                    )
+                    .sign_v9(&mut account.signer, leaf, &[0x33_u8; 32])
                     .is_err()
                 {
-                    fail("a V7 transfer could not be signed");
+                    fail("a V9 transfer could not be signed");
                 }
                 tx
             }
@@ -296,7 +295,7 @@ struct BlockRow {
     verify_all: Duration,
 }
 
-fn measure_block(signers: &Signers, form: TxForm, count: usize) -> BlockRow {
+fn measure_block(signers: &mut Signers, form: TxForm, count: usize) -> BlockRow {
     let transactions: Vec<Transaction> = (0..count).map(|i| signers.transfer(form, i)).collect();
 
     let start = Instant::now();
@@ -402,16 +401,16 @@ fn print_blocks(rows: &[BlockRow]) {
 fn main() {
     let schemes = [
         lattice_row(SchemeId::ML_DSA_87),
-        lattice_row(SchemeId::ML_DSA_65),
         hash_row(SchemeId::SLH_DSA_SHAKE_256S),
     ];
     print_schemes(&schemes);
 
-    let signers = Signers::new();
     let mut blocks = Vec::new();
-    for form in [TxForm::V5, TxForm::V7] {
+    for form in [TxForm::V5, TxForm::V9] {
         for count in BLOCK_SIZES {
-            blocks.push(measure_block(&signers, form, count));
+            // Fresh signers per block: a device leaf signs once.
+            let mut signers = Signers::new();
+            blocks.push(measure_block(&mut signers, form, count));
         }
     }
     print_blocks(&blocks);

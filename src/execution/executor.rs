@@ -3627,29 +3627,13 @@ impl Executor {
                         )
                         .is_ok()
                     }
-                    // a V7 sender authorizes with the composite signature of its
-                    // account suite under the private transfer context. `Transaction::verify`
-                    // has already derived `from` from this key.
-                    crate::core::transaction::SIGNATURE_VERSION_V7 => {
-                        match crate::core::transaction::decode_v7_signer_key(&tx.signer_public_key)
-                        {
-                            Ok((public, _recovery_digest)) => {
-                                match crate::crypto::composite::CompositeSignature::decode(
-                                    &sub.authorization_sig,
-                                ) {
-                                    Ok(signature) => crate::crypto::composite::verify_in(
-                                        &state.scheme_registry,
-                                        &public,
-                                        crate::crypto::ctx::PRIVATE_TRANSFER_V1,
-                                        &auth_msg,
-                                        &signature,
-                                    )
-                                    .is_ok(),
-                                    Err(_) => false,
-                                }
-                            }
-                            Err(_) => false,
-                        }
+                    // A policy-signed sender authorizes with the transaction
+                    // itself: its signing hash covers the whole submission, the
+                    // chain id, the sender and the nonce, and a second policy
+                    // signature would spend a second leaf for nothing. The
+                    // separate field stays empty.
+                    crate::core::transaction::SIGNATURE_VERSION_V9 => {
+                        sub.authorization_sig.is_empty()
                     }
                     // The Ed25519 key of `from` authorizes only on V4, a devnet format that
                     // mainnet refuses. No other version falls back to a classical

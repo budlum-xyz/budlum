@@ -1949,13 +1949,13 @@ mod pkcs11_pq_tests {
                 "account-0",
                 HsmPqAlgorithm::MlDsa87,
                 SchemeId::ML_DSA_87,
-                crate::crypto::ctx::TX_V7,
+                crate::crypto::ctx::TX_V9,
             ),
             (
                 "recovery-0",
                 HsmPqAlgorithm::SlhDsaShake256s,
                 SchemeId::SLH_DSA_SHAKE_256S,
-                crate::crypto::ctx::RECOVERY_V1,
+                crate::crypto::ctx::AUTH_POLICY_V1,
             ),
         ] {
             let key = token

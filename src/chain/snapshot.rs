@@ -859,29 +859,29 @@ pub enum SnapshotTrustPolicy {
 }
 
 /// The scheme registry as a snapshot stores it: `(identifier, status byte)`
-/// pairs for schemes and for suites, in ascending identifier order.
+/// pairs in ascending identifier order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct SchemeRegistrySnapshot {
     pub schemes: Vec<(u16, u8)>,
-    pub suites: Vec<(u16, u8)>,
 }
 
 impl SchemeRegistrySnapshot {
     /// The snapshot form of a registry.
     #[must_use]
     pub fn of(registry: &crate::crypto::scheme::SchemeStatusRegistry) -> Self {
-        let (schemes, suites) = registry.entries();
-        Self { schemes, suites }
+        Self {
+            schemes: registry.entries(),
+        }
     }
 
     /// The registry these entries describe.
     ///
     /// # Errors
     ///
-    /// A message when the entries are not exactly the scheme and suite tables.
+    /// A message when the entries are not exactly the scheme table.
     pub fn restore(&self) -> Result<crate::crypto::scheme::SchemeStatusRegistry, String> {
-        crate::crypto::scheme::SchemeStatusRegistry::from_entries(&self.schemes, &self.suites)
+        crate::crypto::scheme::SchemeStatusRegistry::from_entries(&self.schemes)
     }
 }
 

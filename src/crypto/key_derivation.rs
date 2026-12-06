@@ -30,11 +30,9 @@
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
 //! mounts the same source.
 
-use super::address_v3::{self, AddressV3Error};
-use super::auth_policy::{self, DeviceKey, DeviceRow, PolicyError, PolicySigner};
-use super::composite::{CompositeError, CompositeKeypair, CompositePublicKey, ED25519_SEED_LEN};
+use super::auth_policy::{self, DeviceKey, DeviceRow, PolicyError, PolicySigner, ED25519_SEED_LEN};
 use super::pq::{self, PqError};
-use super::scheme::{SchemeId, SuiteId};
+use super::scheme::SchemeId;
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
@@ -76,14 +74,8 @@ pub const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
 pub enum KdfError {
     /// The entropy is not 32 bytes (24 words).
     EntropyLength(usize),
-    /// The suite is not one a user can own (it needs a recovery scheme).
-    Suite(SuiteId),
     /// A post-quantum component failed.
     Pq(PqError),
-    /// The composite key pair failed.
-    Composite(CompositeError),
-    /// The address derivation failed.
-    Address(AddressV3Error),
     /// A policy key failed.
     Policy(PolicyError),
 }
@@ -94,10 +86,7 @@ impl core::fmt::Display for KdfError {
             Self::EntropyLength(n) => {
                 write!(f, "entropy must be {ENTROPY_LEN} bytes (24 words), got {n}")
             }
-            Self::Suite(s) => write!(f, "suite {:#06x} is not a user suite", s.0),
             Self::Pq(e) => write!(f, "{e}"),
-            Self::Composite(e) => write!(f, "{e}"),
-            Self::Address(e) => write!(f, "{e}"),
             Self::Policy(e) => write!(f, "{e}"),
         }
     }
@@ -110,19 +99,9 @@ impl From<PqError> for KdfError {
         Self::Pq(e)
     }
 }
-impl From<CompositeError> for KdfError {
-    fn from(e: CompositeError) -> Self {
-        Self::Composite(e)
-    }
-}
 impl From<PolicyError> for KdfError {
     fn from(e: PolicyError) -> Self {
         Self::Policy(e)
-    }
-}
-impl From<AddressV3Error> for KdfError {
-    fn from(e: AddressV3Error) -> Self {
-        Self::Address(e)
     }
 }
 
@@ -274,54 +253,6 @@ impl RootSecret {
             address,
         })
     }
-
-    /// The signing key pair, the recovery seed and the address of `(account,
-    /// index)` under the user suite.
-    ///
-    /// # Errors
-    ///
-    /// [`KdfError`] when a component cannot be derived.
-    pub fn user_account(&self, account: u32, index: u32) -> Result<UserAccount, KdfError> {
-        let suite = SuiteId::USER;
-        let signing = CompositeKeypair::from_seeds(
-            suite,
-            self.xi_mldsa87(account, index).as_slice(),
-            &self.seed_ed25519(account, index),
-        )?;
-        let recovery_seed = self.seed_slh_dsa_256s(account, index);
-        let public = signing.public_key()?;
-        let recovery_public_key =
-            pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, recovery_seed.as_slice())?;
-        let address = address_v3::address_v3(suite, &public.pq, &public.ed, &recovery_public_key)?;
-        Ok(UserAccount {
-            account,
-            index,
-            signing,
-            public,
-            recovery_seed,
-            recovery_public_key,
-            address,
-        })
-    }
-}
-
-/// The keys and the address of one `(account, index)`.
-pub struct UserAccount {
-    /// The account number `a`.
-    pub account: u32,
-    /// The index `i`.
-    pub index: u32,
-    /// The composite signing key pair (ML-DSA-87 and Ed25519).
-    pub signing: CompositeKeypair,
-    /// The composite public key.
-    pub public: CompositePublicKey,
-    /// The SLH-DSA-SHAKE-256s recovery seed. Kept cold: it signs only in the
-    /// recovery path.
-    pub recovery_seed: Zeroizing<[u8; SLH_SEED_LEN]>,
-    /// The recovery public key.
-    pub recovery_public_key: Vec<u8>,
-    /// The V3 address.
-    pub address: [u8; 32],
 }
 
 /// The policy keys of one device of `(account, index)`.
@@ -416,28 +347,6 @@ mod tests {
                 Some(KdfError::EntropyLength(n))
             );
         }
-    }
-
-    #[test]
-    fn user_account_is_deterministic_and_matches_the_address_rule() {
-        let r = root("");
-        let a = r.user_account(0, 0).unwrap();
-        let b = r.user_account(0, 0).unwrap();
-        assert_eq!(a.address, b.address);
-        assert_eq!(a.public, b.public);
-        assert_eq!(
-            a.address,
-            address_v3::address_v3(
-                SuiteId::USER,
-                &a.public.pq,
-                &a.public.ed,
-                &a.recovery_public_key
-            )
-            .unwrap()
-        );
-        assert_ne!(a.address, r.user_account(0, 1).unwrap().address);
-        assert_ne!(a.address, r.user_account(1, 0).unwrap().address);
-        assert_ne!(a.address, root("pw").user_account(0, 0).unwrap().address);
     }
 
     #[test]

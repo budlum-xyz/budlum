@@ -394,7 +394,7 @@ fn fixture(scheme: SchemeId) -> Fixture {
     Fixture {
         scheme,
         pk: ml_dsa_public_key(scheme, &seed).unwrap(),
-        sig: ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V7, &[0u8; 32]).unwrap(),
+        sig: ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
         msg,
     }
 }
@@ -407,7 +407,7 @@ fn schemes() -> [SchemeId; 2] {
 /// disagreeing.
 fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
     for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
-        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V7, sig)
+        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig)
             .unwrap_or(false);
         assert!(
             !verdict,
@@ -415,7 +415,7 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
         );
     }
     assert_eq!(
-        verify(f.scheme, &f.pk, &f.msg, ctx::TX_V7, sig),
+        verify(f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig),
         Err(PqError::Rejected),
         "{what}: the facade must reject, not report a disagreement"
     );
@@ -442,7 +442,7 @@ fn pq_vectors_bug_control_signature_verifies() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(f.sig.len(), signature_len(scheme).unwrap());
-        assert_eq!(verify(scheme, &f.pk, &f.msg, ctx::TX_V7, &f.sig), Ok(()));
+        assert_eq!(verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &f.sig), Ok(()));
     }
 }
 
@@ -525,12 +525,12 @@ fn pq_vectors_bug_wrong_lengths() {
         let short = f.sig.get(..f.sig.len() - 1).unwrap().to_vec();
         for sig in [long, short, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &f.pk, &f.msg, ctx::TX_V7, &sig),
+                verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &sig),
                 Err(PqError::SignatureLength { .. })
             ));
             for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
                 assert!(
-                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V7, &sig).is_err()
+                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V9, &sig).is_err()
                 );
             }
         }
@@ -539,7 +539,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short_pk = f.pk.get(..f.pk.len() - 1).unwrap().to_vec();
         for pk in [long_pk, short_pk, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &pk, &f.msg, ctx::TX_V7, &f.sig),
+                verify(scheme, &pk, &f.msg, ctx::TX_V9, &f.sig),
                 Err(PqError::PublicKeyLength { .. })
             ));
         }

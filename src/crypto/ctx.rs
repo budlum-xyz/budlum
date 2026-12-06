@@ -22,9 +22,10 @@
 /// The longest context FIPS 204 and FIPS 205 accept, in bytes.
 pub const MAX_CONTEXT_LEN: usize = 255;
 
-/// User transaction and bundle (`TxV7`).
+/// Retired with the composite transaction. Kept for the frozen table indices.
 pub const TX_V7: &[u8] = b"BDLM/TX/V7";
-/// Multisig transaction (`TxV8`).
+/// Retired with the composite multisig transaction. Kept for the frozen table
+/// indices.
 pub const TX_V8: &[u8] = b"BDLM/TX/V8";
 /// Block.
 pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
@@ -55,7 +56,8 @@ pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 /// Peer identity.
 pub const PEER_V1: &[u8] = b"BDLM/PEER/V1";
-/// Recovery key (SLH-DSA).
+/// Retired with the composite recovery key; the account policy root key signs
+/// under [`AUTH_POLICY_V1`]. Kept for the frozen table indices.
 pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -107,10 +109,10 @@ pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
 pub const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
-/// An address owner's PQ-hybrid signature binding the address to a Budlum
+/// An address owner's policy signature binding the address to a Budlum
 /// identity (`wallet::identity_profile::LinkedAccountClaim`).
 pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
-/// A payer's PQ-hybrid signature over a pre-authorized offline spend voucher
+/// A payer's policy signature over a pre-authorized offline spend voucher
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
 /// A transaction signed under the sender's account policy (`TxV9`): Ed25519,
@@ -194,7 +196,6 @@ mod tests {
 
     #[test]
     fn ctx_is_registered_accepts_only_the_registry() {
-        assert!(is_registered(TX_V7));
         assert!(is_registered(TX_V5));
         assert!(!is_registered(b""));
         assert!(is_registered(TX_V9));
