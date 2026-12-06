@@ -29,6 +29,7 @@ pub(crate) mod hash;
 pub mod keys;
 pub mod lock;
 pub mod params;
+pub mod policy;
 pub mod slashing;
 pub mod vote;
 pub mod witness;

@@ -16,6 +16,11 @@ pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 /// needs time to react before it takes effect.
 pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 
+/// Activation delay for version-upgrade proposals: a new lane kind, a
+/// classical cut-off or a protocol version needs a client release to reach
+/// the operators before it takes effect.
+pub const GOVERNANCE_UPGRADE_ACTIVATION_DELAY_EPOCHS: u64 = 40;
+
 /// Activation delay for proposals that take stake or verifier standing away
 /// from a specific account.
 ///
@@ -65,7 +70,11 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         ProposalType::ChangeBaseFee(_)
         | ProposalType::ChangeBlockReward(_)
         | ProposalType::BnsSetBaseCost { .. }
-        | ProposalType::ParameterUpdate(_, _) => GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS,
+        | ProposalType::ParameterUpdate(_, _)
+        | ProposalType::SetLaneParameter { .. }
+        | ProposalType::SetWitnessArchiveParameters { .. } => {
+            GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS
+        }
 
         // Rules the rest of the system is written against.
         ProposalType::VerifyHubApp { .. }
@@ -75,7 +84,18 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
-        | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
+        | ProposalType::BnsSetPrimarySellers { .. }
+        | ProposalType::SetSchemeStatus { .. }
+        | ProposalType::SetMinimumPolicyRule(_)
+        | ProposalType::SetEvidenceMode { .. }
+        | ProposalType::ActivateProofParameterSet { .. } => {
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        }
+
+        // Version upgrades: a client change has to reach the operators.
+        ProposalType::RegisterNativeLaneKind { .. }
+        | ProposalType::SetClassicalCutoff { .. }
+        | ProposalType::UpgradeProtocolVersion(_) => GOVERNANCE_UPGRADE_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
         ProposalType::SlashValidator { .. }
@@ -351,6 +371,54 @@ pub enum ProposalType {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Move a signature scheme one rung along its lifecycle. The scheme
+    /// table refuses a step that skips a rung or disables the LDF domain.
+    SetSchemeStatus {
+        scheme: u16,
+        /// `SchemeStatus::to_byte` of the target status.
+        status: u8,
+    },
+    /// Replace the network minimum of account policies. The hash-family
+    /// requirement cannot be dropped.
+    SetMinimumPolicyRule(crate::ldf::policy::MinimumPolicyRule),
+    /// Change one lane parameter inside its coded bounds.
+    SetLaneParameter {
+        param: crate::ldf::params::LaneParam,
+        value: u64,
+    },
+    /// Move the epoch-evidence mode. A move to `Proven` carries the digests
+    /// of its evidence, which the code checks.
+    SetEvidenceMode {
+        mode: crate::ldf::evidence_mode::LdfEvidenceMode,
+        evidence: Option<crate::ldf::policy::ProvenEvidence>,
+    },
+    /// Record and activate a proof parameter set.
+    ActivateProofParameterSet {
+        set_id: u32,
+        verifier_key_digest: [u8; 32],
+    },
+    /// Register a native lane kind. The hash family is derived from the
+    /// scheme table; there is no declaration.
+    RegisterNativeLaneKind {
+        kind: u16,
+        class: crate::ldf::policy::LaneKindClass,
+        scheme: u16,
+    },
+    /// Decide the cut-off of a classical scheme (BLS12-381 or Ed25519).
+    SetClassicalCutoff {
+        scheme: u16,
+        deprecated_epoch: u64,
+        disabled_epoch: u64,
+    },
+    /// Upgrade the protocol version.
+    UpgradeProtocolVersion(crate::ldf::policy::ProtocolUpgrade),
+    /// Set the witness retention, the epoch-blob lifetime and the sample
+    /// count together.
+    SetWitnessArchiveParameters {
+        retention_blocks: u64,
+        epoch_blob_ttl_epochs: u64,
+        sample_openings: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -600,6 +668,11 @@ pub struct GovernanceState {
     /// validator more than once.
     #[serde(default)]
     pub consumed_slash_evidence: std::collections::BTreeSet<[u8; 32]>,
+    /// The decision-controlled LDF state: lane parameters, evidence mode,
+    /// minimum policy rule, proof sets, lane kinds, classical cut-offs and
+    /// the protocol version.
+    #[serde(default)]
+    pub ldf: crate::ldf::policy::LdfPolicyState,
 }
 
 mod proposer_epoch_count_as_seq {
@@ -695,6 +768,10 @@ impl GovernanceState {
             for digest in &self.consumed_slash_evidence {
                 hasher.update(digest);
             }
+        }
+        if !self.ldf.is_genesis() {
+            hasher.update(b"ldf_policy_v1");
+            hasher.update(self.ldf.commitment());
         }
         hasher.finalize().into()
     }
@@ -831,6 +908,88 @@ impl GovernanceState {
                 // The absolute bounds only: the tenfold step is relative to the
                 // live price, which the proposal cannot know at submission.
                 crate::bns::BnsRegistry::check_base_cost_bounds(*base_cost)?;
+            }
+            ProposalType::SetSchemeStatus { scheme, status } => {
+                use crate::crypto::scheme::{SchemeId, SchemeStatus};
+                let to = SchemeStatus::from_byte(*status)
+                    .ok_or("SetSchemeStatus status byte is not a status")?;
+                if SchemeId(*scheme).info().is_none() {
+                    return Err("SetSchemeStatus names no registered scheme".into());
+                }
+                if *scheme == SchemeId::LDF_V1.0 && to == SchemeStatus::Disabled {
+                    return Err("the LDF domain is never disabled".into());
+                }
+            }
+            ProposalType::SetMinimumPolicyRule(rule) => {
+                rule.validate().map_err(|e| e.to_string())?;
+            }
+            ProposalType::SetLaneParameter { param, value } => {
+                let bound = param.bound();
+                if !(bound.min..=bound.max).contains(value) {
+                    return Err(format!(
+                        "SetLaneParameter {param:?} must be between {} and {}",
+                        bound.min, bound.max
+                    ));
+                }
+            }
+            ProposalType::SetEvidenceMode { mode, evidence } => {
+                if *mode == crate::ldf::evidence_mode::LdfEvidenceMode::Proven {
+                    evidence
+                        .as_ref()
+                        .ok_or("a Proven decision carries its evidence digests")?
+                        .validate()
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            ProposalType::ActivateProofParameterSet {
+                verifier_key_digest,
+                ..
+            } => {
+                if verifier_key_digest == &[0u8; 32] {
+                    return Err("ActivateProofParameterSet verifier key digest is zero".into());
+                }
+            }
+            ProposalType::RegisterNativeLaneKind { scheme, .. } => {
+                if crate::ldf::policy::hash_family_of(crate::crypto::scheme::SchemeId(*scheme))
+                    .is_none()
+                {
+                    return Err("a native lane signs with a hash-based scheme".into());
+                }
+            }
+            ProposalType::SetClassicalCutoff {
+                scheme,
+                deprecated_epoch,
+                disabled_epoch,
+            } => {
+                crate::ldf::policy::check_classical_cutoff(
+                    *scheme,
+                    *deprecated_epoch,
+                    *disabled_epoch,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            ProposalType::UpgradeProtocolVersion(upgrade) => {
+                crate::ldf::policy::check_protocol_upgrade(upgrade).map_err(|e| e.to_string())?;
+            }
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks,
+                epoch_blob_ttl_epochs,
+                sample_openings,
+            } => {
+                use crate::ldf::params::LaneParam;
+                for (param, value) in [
+                    (LaneParam::WitnessRetentionBlocks, retention_blocks),
+                    (LaneParam::EpochBlobTtlEpochs, epoch_blob_ttl_epochs),
+                    (LaneParam::SampleOpenings, sample_openings),
+                ] {
+                    let bound = param.bound();
+                    if !(bound.min..=bound.max).contains(value) {
+                        return Err(format!(
+                            "SetWitnessArchiveParameters {param:?} must be between {} and {}",
+                            bound.min, bound.max
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -1064,7 +1223,16 @@ impl GovernanceState {
                 | ProposalType::PoaAddAdmin { .. }
                 | ProposalType::PoaRemoveAdmin { .. }
                 | ProposalType::FreezePoaAccount { .. }
-                | ProposalType::UnfreezePoaAccount { .. } => None,
+                | ProposalType::UnfreezePoaAccount { .. }
+                | ProposalType::SetSchemeStatus { .. }
+                | ProposalType::SetMinimumPolicyRule(_)
+                | ProposalType::SetLaneParameter { .. }
+                | ProposalType::SetEvidenceMode { .. }
+                | ProposalType::ActivateProofParameterSet { .. }
+                | ProposalType::RegisterNativeLaneKind { .. }
+                | ProposalType::SetClassicalCutoff { .. }
+                | ProposalType::UpgradeProtocolVersion(_)
+                | ProposalType::SetWitnessArchiveParameters { .. } => None,
             };
             if let Some(a) = action {
                 proposal.status = ProposalStatus::Executed;

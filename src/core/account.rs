@@ -4173,7 +4173,7 @@ impl AccountState {
         }
 
         for proposal in to_execute {
-            self.execute_proposal(&proposal);
+            self.execute_proposal_on_chain(&proposal, chain_id);
             if let Some(p) = self.governance.find_proposal_mut(proposal.id) {
                 p.status = crate::core::governance::ProposalStatus::Executed;
             }
@@ -4336,8 +4336,22 @@ impl AccountState {
         }
     }
 
+    /// Apply a proposal under the default network profile (unknown chain
+    /// id), for tests that drive one proposal outside an epoch transition.
+    #[cfg(test)]
     pub(crate) fn execute_proposal(&mut self, proposal: &crate::core::governance::Proposal) {
+        self.execute_proposal_on_chain(proposal, 0);
+    }
+
+    pub(crate) fn execute_proposal_on_chain(
+        &mut self,
+        proposal: &crate::core::governance::Proposal,
+        chain_id: u64,
+    ) {
         use crate::core::governance::ProposalType;
+        let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(chain_id);
+        let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(chain_id);
+        let current_epoch = self.epoch_index;
         match &proposal.p_type {
             ProposalType::ChangeBaseFee(new_fee) => {
                 // Clamp to protocol bounds (never accept unbounded fee).
@@ -4675,6 +4689,98 @@ impl AccountState {
                     }
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
+            }
+            ProposalType::SetSchemeStatus { scheme, status } => {
+                let outcome = crate::crypto::scheme::SchemeStatus::from_byte(*status)
+                    .ok_or_else(|| "not a status byte".to_string())
+                    .and_then(|to| {
+                        self.scheme_transition_by_decision(
+                            crate::crypto::scheme::SchemeId(*scheme),
+                            to,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                log_ldf_decision("SetSchemeStatus", outcome);
+            }
+            ProposalType::SetMinimumPolicyRule(rule) => {
+                let outcome = self.governance.ldf.set_minimum_rule(*rule);
+                log_ldf_decision("SetMinimumPolicyRule", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetLaneParameter { param, value } => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .set_lane_param(*param, *value, epoch_len, slot_ms);
+                log_ldf_decision("SetLaneParameter", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetEvidenceMode { mode, evidence } => {
+                let outcome =
+                    self.governance
+                        .ldf
+                        .set_evidence_mode(*mode, evidence.as_ref(), current_epoch);
+                log_ldf_decision("SetEvidenceMode", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::ActivateProofParameterSet {
+                set_id,
+                verifier_key_digest,
+            } => {
+                let outcome = self.governance.ldf.activate_proof_set(
+                    *set_id,
+                    *verifier_key_digest,
+                    current_epoch,
+                );
+                log_ldf_decision(
+                    "ActivateProofParameterSet",
+                    outcome.map_err(|e| e.to_string()),
+                );
+            }
+            ProposalType::RegisterNativeLaneKind {
+                kind,
+                class,
+                scheme,
+            } => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .register_lane_kind(*kind, *class, *scheme);
+                log_ldf_decision("RegisterNativeLaneKind", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetClassicalCutoff {
+                scheme,
+                deprecated_epoch,
+                disabled_epoch,
+            } => {
+                let outcome = self.governance.ldf.set_classical_cutoff(
+                    *scheme,
+                    *deprecated_epoch,
+                    *disabled_epoch,
+                    current_epoch,
+                );
+                log_ldf_decision("SetClassicalCutoff", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::UpgradeProtocolVersion(upgrade) => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .upgrade_protocol(*upgrade, current_epoch);
+                log_ldf_decision("UpgradeProtocolVersion", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks,
+                epoch_blob_ttl_epochs,
+                sample_openings,
+            } => {
+                let outcome = self.governance.ldf.set_witness_archive(
+                    *retention_blocks,
+                    *epoch_blob_ttl_epochs,
+                    *sample_openings,
+                    epoch_len,
+                    slot_ms,
+                );
+                log_ldf_decision(
+                    "SetWitnessArchiveParameters",
+                    outcome.map_err(|e| e.to_string()),
+                );
             }
         }
     }
@@ -5887,7 +5993,6 @@ impl AccountState {
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
     /// forward or would disable the ldf-v1 domain.
-    /// WIRING: unwired - the governance executor's scheme-decision arm is the caller; kept as the one decision door of the registry.
     pub fn scheme_transition_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
@@ -6714,6 +6819,15 @@ mod redelegation_and_claim_tests {
         assert_eq!(state.get_balance(&addr(9)), 442);
         assert!(state.claim_delegator_rewards(&addr(9), &addr(1)).is_err());
         assert_eq!(state.get_balance(&addr(9)), 442);
+    }
+}
+
+/// Log the outcome of an LDF decision. A refused decision changes nothing:
+/// the vote passed, but the state the code guards stays inside its bounds.
+fn log_ldf_decision(kind: &str, outcome: Result<(), String>) {
+    match outcome {
+        Ok(()) => tracing::info!("Executing Governance: {kind} applied"),
+        Err(e) => tracing::warn!("Rejecting {kind}: {e}"),
     }
 }
 
@@ -8305,6 +8419,161 @@ mod tests {
             state.execute_proposal(&proposal);
             assert_eq!(state.tokenomics.block_reward, 0);
         }
+    }
+
+    #[test]
+    fn the_ldf_proposal_types_change_the_decision_state_inside_its_bounds() {
+        use crate::core::governance::{Proposal, ProposalType};
+        use crate::crypto::scheme::{SchemeId, SchemeStatus};
+        use crate::ldf::evidence_mode::LdfEvidenceMode;
+        use crate::ldf::params::LaneParam;
+        use crate::ldf::policy::{LaneKindClass, MinimumPolicyRule, ProtocolUpgrade};
+
+        let mut state = AccountState::new();
+        state.epoch_index = 5;
+        let proposer = test_addr_from_byte(4u8);
+        let root_before = state.governance.root();
+        let mut id = 0;
+        let mut apply = |state: &mut AccountState, p_type: ProposalType| {
+            id += 1;
+            state.execute_proposal(&Proposal::new(id, proposer, p_type, 0, 10));
+        };
+
+        apply(
+            &mut state,
+            ProposalType::SetLaneParameter {
+                param: LaneParam::WorkCommitteeSeats,
+                value: 64,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::WorkCommitteeSeats),
+            64
+        );
+        assert_ne!(state.governance.root(), root_before);
+        apply(
+            &mut state,
+            ProposalType::SetLaneParameter {
+                param: LaneParam::WorkCommitteeSeats,
+                value: 1,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::WorkCommitteeSeats),
+            64,
+            "a value outside the coded bounds changes nothing"
+        );
+
+        apply(
+            &mut state,
+            ProposalType::SetMinimumPolicyRule(MinimumPolicyRule {
+                live_hash: false,
+                ..MinimumPolicyRule::default()
+            }),
+        );
+        assert!(state.governance.ldf.minimum_rule.live_hash);
+
+        apply(
+            &mut state,
+            ProposalType::ActivateProofParameterSet {
+                set_id: 1,
+                verifier_key_digest: [7; 32],
+            },
+        );
+        apply(
+            &mut state,
+            ProposalType::SetEvidenceMode {
+                mode: LdfEvidenceMode::Shadow,
+                evidence: None,
+            },
+        );
+        assert_eq!(state.governance.ldf.evidence.mode, LdfEvidenceMode::Shadow);
+        apply(
+            &mut state,
+            ProposalType::SetEvidenceMode {
+                mode: LdfEvidenceMode::Proven,
+                evidence: None,
+            },
+        );
+        assert_eq!(
+            state.governance.ldf.evidence.mode,
+            LdfEvidenceMode::Shadow,
+            "proven without evidence is refused"
+        );
+
+        apply(
+            &mut state,
+            ProposalType::RegisterNativeLaneKind {
+                kind: 3,
+                class: LaneKindClass::WorkCommittee,
+                scheme: SchemeId::LMS_SHA256_M32_H20_W8.0,
+            },
+        );
+        assert!(state.governance.ldf.lane_kinds.contains_key(&3));
+
+        apply(
+            &mut state,
+            ProposalType::SetClassicalCutoff {
+                scheme: SchemeId::BLS12381_MINSIG.0,
+                deprecated_epoch: 100,
+                disabled_epoch: 200,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .classical_status(SchemeId::BLS12381_MINSIG.0, 150),
+            Some(SchemeStatus::Deprecated)
+        );
+
+        apply(
+            &mut state,
+            ProposalType::UpgradeProtocolVersion(ProtocolUpgrade {
+                version: 2,
+                activation_epoch: 50,
+                artifact_digest: [3; 32],
+            }),
+        );
+        assert_eq!(state.governance.ldf.protocol.map(|p| p.version), Some(2));
+
+        apply(
+            &mut state,
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks: 200_000,
+                epoch_blob_ttl_epochs: 2_000,
+                sample_openings: 32,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::SampleOpenings),
+            32
+        );
+
+        apply(
+            &mut state,
+            ProposalType::SetSchemeStatus {
+                scheme: SchemeId::LDF_V1.0,
+                status: SchemeStatus::Disabled.to_byte(),
+            },
+        );
+        assert_ne!(
+            state.scheme_registry.scheme_status(SchemeId::LDF_V1),
+            Some(SchemeStatus::Disabled),
+            "the LDF domain is never disabled"
+        );
     }
 
     #[test]
