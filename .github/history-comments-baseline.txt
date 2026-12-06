@@ -156,7 +156,6 @@ src/cross_domain/bridge_tx.rs	1
 src/cross_domain/economic_guard.rs	3
 src/cross_domain/evm/adapter.rs	7
 src/cross_domain/evm/sync_committee.rs	2
-src/cross_domain/external/algorand_stateproof.rs	1
 src/cross_domain/external/babylon_eots.rs	1
 src/cross_domain/external/ethereum.rs	2
 src/cross_domain/external/external_tx.rs	2
@@ -164,12 +163,9 @@ src/cross_domain/external/intake.rs	4
 src/cross_domain/external/intake_guard.rs	2
 src/cross_domain/external/intake_quorum.rs	1
 src/cross_domain/external/mod.rs	1
-src/cross_domain/external/ouroboros_mithril.rs	1
 src/cross_domain/external/profile.rs	1
 src/cross_domain/external/sentry.rs	1
-src/cross_domain/external/simplex_bft.rs	1
 src/cross_domain/external/spec.rs	2
-src/cross_domain/external/stellar_fba.rs	1
 src/cross_domain/external/tendermint.rs	4
 src/cross_domain/external/versioning.rs	2
 src/cross_domain/message.rs	1

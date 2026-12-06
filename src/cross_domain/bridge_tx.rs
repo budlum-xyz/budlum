@@ -1173,31 +1173,6 @@ pub fn configure_domain_economic_guard(
     Ok(())
 }
 
-/// Refresh a guarded external domain's verified `SecurityBacking` from a
-/// cryptographic consensus proof (`restaking-avs-v1`, `auxpow-pop-v1`, or
-/// `simplex-bft-v1`).
-///
-/// WIRING: production bridge adapter-backing refresh entry point updating the
-/// consensus-committed [`crate::cross_domain::bridge::BridgeState::economic_guard`].
-///
-/// # Errors
-///
-/// Returns an error string when the domain is unknown, frozen, or the adapter
-/// rejects `evidence` under `verification_policy`.
-pub fn refresh_domain_economic_backing(
-    state: &mut AccountState,
-    domain_id: DomainId,
-    adapter_cfg: &crate::cross_domain::economic_guard::GuardedExternalAdapter,
-    evidence: &crate::cross_domain::external::spec::RawConsensusEvidence,
-    verification_policy: &crate::cross_domain::external::spec::VerificationPolicy,
-) -> Result<crate::cross_domain::external::spec::FinalityAttestation, String> {
-    state
-        .bridge_state
-        .economic_guard
-        .refresh_backing_from_adapter(domain_id, adapter_cfg, evidence, verification_policy)
-        .map_err(|e| e.to_string())
-}
-
 /// Verify permissionless contradiction or equivocation evidence against a
 /// guarded bridge domain, freeze its bridge flows without any admin key, slash
 /// its attached prover bond, and credit the challenger's bounded reward.

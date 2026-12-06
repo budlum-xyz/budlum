@@ -145,3 +145,33 @@ trait_missing | PR #126: legacy BlockchainStorage and superseded traits retired 
 # pre-mainnet 0.1.0 changes made inside this PR, not accidental drift.
 enum_changed_kind | PR #126: `network::peer_manager::SubnetKey` is now a struct with a private 16-byte bucket key instead of an enum, because the enum bucketed IPv4-mapped IPv6 peers as a bare IPv6 address and left IPv6 peers unbucketed, so the eclipse bound was enforced on one family and on neither mapped form (1 item) | Budlum core specification v1.0 approval (126)
 inherent_associated_pub_const_missing | PR #126: `BnsRegistry::MAX_NAMES` moved from an associated constant to a stored `max_names` field seeded from `registry::params::DEFAULT_MAX_NAMES`, so the capacity is genesis-configurable instead of compiled in (2 items) | Budlum core specification v1.0 approval (126)
+
+# The eleven external consensus families that no `AdapterSpec` variant names
+# leave the tree: their finality could be verified but never recorded, and the
+# economic guard's second path for them (`refresh_backing_from_adapter` and
+# the seven family fault variants of `ContradictionEvidence`) ran beside the
+# intake door instead of through it. A family returns through `AdapterSpec`.
+cross_domain/external/algorand_stateproof.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/arweave_spora.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/auxpow_pop.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/based_preconf.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/mina_recursive.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/ouroboros_mithril.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/restaking_avs.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/simplex_bft.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/stellar_fba.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/symbiotic_vault.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/ton_catchain.rs | family with no AdapterSpec variant removed | pull request #247
+GuardedExternalAdapter | removed with the guard's second backing path; intake is the one producer | pull request #247
+refresh_backing_from_adapter | removed: a backing update that bypassed intake | pull request #247
+refresh_domain_economic_backing | removed with the guard path it wrapped; it had no caller | pull request #247
+pinned_adapter | DomainCeilingPolicy field removed with GuardedExternalAdapter | pull request #247
+external_slashed_weight | ContradictionOutcome field removed: the signed prover double root, the one remaining contradiction, never set it | pull request #247
+ContradictionEvidence::RestakingFault | removed with its family | pull request #247
+ContradictionEvidence::AuxPowPopFault | removed with its family | pull request #247
+ContradictionEvidence::SimplexFault | removed with its family | pull request #247
+ContradictionEvidence::AlgorandFault | removed with its family | pull request #247
+ContradictionEvidence::BasedPreconfFault | removed with its family | pull request #247
+ContradictionEvidence::TonCatchainFault | removed with its family | pull request #247
+ContradictionEvidence::StellarFbaFault | removed with its family | pull request #247
+EconomicGuardError::AdapterPinMismatch | removed with the pinned adapter it compared against | pull request #247
