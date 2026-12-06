@@ -10,7 +10,13 @@
 //! seed_ed(a, i)    = SHAKE256("BDLM_KDF_ED25519_V1"    || E || u32 a || u32 i, 32)
 //! seed_slh(a, i)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || E || u32 a || u32 i, 96)
 //! seed_xwing(a, i) = SHAKE256("BDLM_KDF_XWING_V1"      || E || u32 a || u32 i, 32)
+//! seed_dev(a, i, d) = SHAKE256("BDLM_KDF_BPQS_DEVICE_V1" || E || u32 a || u32 i || u32 d, 32)
 //! ```
+//!
+//! An account signs under its policy (`super::auth_policy`): the Ed25519 and
+//! ML-DSA-87 keys of `(a, i)`, the BPQS key of device `d`, and the SLH-DSA
+//! root key of `(a, i)`. Every device has its own hash key; the address
+//! commits to device 0, the device the policy was opened with.
 //!
 //! `a` is the account and `i` the index (both `u32`, big endian). No branch is
 //! derived from the secret key of another branch, so one leaked branch seed
@@ -25,6 +31,7 @@
 //! mounts the same source.
 
 use super::address_v3::{self, AddressV3Error};
+use super::auth_policy::{self, DeviceKey, DeviceRow, PolicyError, PolicySigner};
 use super::composite::{CompositeError, CompositeKeypair, CompositePublicKey, ED25519_SEED_LEN};
 use super::pq::{self, PqError};
 use super::scheme::{SchemeId, SuiteId};
@@ -60,6 +67,9 @@ pub const SLHDSA256S_TAG: &[u8] = b"BDLM_KDF_SLHDSA256S_V1";
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 
+/// The tag of a device's BPQS seed.
+pub const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
+
 /// Why a derivation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -74,6 +84,8 @@ pub enum KdfError {
     Composite(CompositeError),
     /// The address derivation failed.
     Address(AddressV3Error),
+    /// A policy key failed.
+    Policy(PolicyError),
 }
 
 impl core::fmt::Display for KdfError {
@@ -86,6 +98,7 @@ impl core::fmt::Display for KdfError {
             Self::Pq(e) => write!(f, "{e}"),
             Self::Composite(e) => write!(f, "{e}"),
             Self::Address(e) => write!(f, "{e}"),
+            Self::Policy(e) => write!(f, "{e}"),
         }
     }
 }
@@ -100,6 +113,11 @@ impl From<PqError> for KdfError {
 impl From<CompositeError> for KdfError {
     fn from(e: CompositeError) -> Self {
         Self::Composite(e)
+    }
+}
+impl From<PolicyError> for KdfError {
+    fn from(e: PolicyError) -> Self {
+        Self::Policy(e)
     }
 }
 impl From<AddressV3Error> for KdfError {
@@ -182,6 +200,81 @@ impl RootSecret {
         self.branch::<32>(XWING_TAG, account, index)
     }
 
+    /// The BPQS seed of device `device` of `(account, index)`.
+    #[must_use]
+    pub fn seed_bpqs_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
+        shake::<32>(&[
+            BPQS_DEVICE_TAG,
+            self.0.as_slice(),
+            &account.to_be_bytes(),
+            &index.to_be_bytes(),
+            &device.to_be_bytes(),
+        ])
+    }
+
+    /// The policy keys, the root key and the Address V4 of `(account, index)`
+    /// as device `device` holds them, its signer resumed at `next_leaf`.
+    ///
+    /// The address commits to device 0, so a later device derives device 0's
+    /// key once to name the address.
+    ///
+    /// # Errors
+    ///
+    /// [`KdfError`] when a component cannot be derived.
+    pub fn policy_account(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        row: DeviceRow,
+        next_leaf: u32,
+    ) -> Result<PolicyAccount, KdfError> {
+        let root_seed = self.seed_slh_dsa_256s(account, index);
+        let root_public_key =
+            pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, root_seed.as_slice())?;
+        let root_digest = auth_policy::key_digest(&root_public_key);
+        let ed_seed = self.seed_ed25519(account, index);
+        let ml_dsa_seed = self.xi_mldsa87(account, index);
+        let signer = PolicySigner::resume(
+            &ed_seed,
+            &ml_dsa_seed,
+            *self.seed_bpqs_device(account, index, device),
+            row,
+            root_digest,
+            next_leaf,
+        )?;
+        let first_device = if device == 0 {
+            signer.keys().device
+        } else {
+            PolicySigner::fresh(
+                &ed_seed,
+                &ml_dsa_seed,
+                *self.seed_bpqs_device(account, index, 0),
+                row,
+                root_digest,
+            )?
+            .keys()
+            .device
+        };
+        let keys = signer.keys();
+        let address = auth_policy::address_v4(&auth_policy::policy_commitment(
+            &keys.ed25519,
+            &keys.ml_dsa_87_digest(),
+            &root_digest,
+            &first_device.digest(),
+        ));
+        Ok(PolicyAccount {
+            account,
+            index,
+            device,
+            signer,
+            root_seed,
+            root_public_key,
+            first_device,
+            address,
+        })
+    }
+
     /// The signing key pair, the recovery seed and the address of `(account,
     /// index)` under the user suite.
     ///
@@ -228,6 +321,28 @@ pub struct UserAccount {
     /// The recovery public key.
     pub recovery_public_key: Vec<u8>,
     /// The V3 address.
+    pub address: [u8; 32],
+}
+
+/// The policy keys of one device of `(account, index)`.
+pub struct PolicyAccount {
+    /// The account number `a`.
+    pub account: u32,
+    /// The index `i`.
+    pub index: u32,
+    /// The device number `d`.
+    pub device: u32,
+    /// The device's signer: the shared Ed25519 and ML-DSA-87 keys and the
+    /// device's own BPQS key.
+    pub signer: PolicySigner,
+    /// The SLH-DSA-SHAKE-256s root seed. Kept apart: it signs only policy
+    /// changes and recovery.
+    pub root_seed: Zeroizing<[u8; SLH_SEED_LEN]>,
+    /// The root public key.
+    pub root_public_key: Vec<u8>,
+    /// The device the policy was opened with.
+    pub first_device: DeviceKey,
+    /// The Address V4.
     pub address: [u8; 32],
 }
 
@@ -323,5 +438,19 @@ mod tests {
         assert_ne!(a.address, r.user_account(0, 1).unwrap().address);
         assert_ne!(a.address, r.user_account(1, 0).unwrap().address);
         assert_ne!(a.address, root("pw").user_account(0, 0).unwrap().address);
+    }
+
+    #[test]
+    fn every_device_of_an_account_names_the_same_address() {
+        let r = root("");
+        let first = r.policy_account(0, 0, 0, DeviceRow::TestFast, 0).unwrap();
+        let second = r.policy_account(0, 0, 1, DeviceRow::TestFast, 0).unwrap();
+        assert_eq!(first.address, second.address);
+        assert_eq!(first.first_device, second.first_device);
+        assert_ne!(first.signer.keys().device, second.signer.keys().device);
+        assert_eq!(first.signer.keys().opening_address(), first.address);
+        assert_ne!(second.signer.keys().opening_address(), second.address);
+        let other = r.policy_account(0, 1, 0, DeviceRow::TestFast, 0).unwrap();
+        assert_ne!(other.address, first.address);
     }
 }

@@ -88,6 +88,7 @@ dependencies = [
 name = "budlum-wallet-core"
 version = "0.1.0"
 dependencies = [
+ "budlum-bpqs",
  "budlum-note-packing",
  "budlum-types",
  "ed25519-dalek",
