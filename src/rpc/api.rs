@@ -206,12 +206,26 @@ pub trait BudlumApi {
     #[method(name = "bud_getExternalDomains")]
     async fn get_external_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The deterministic digest of the external-intake state. Two nodes that
-    /// applied the same registrations and attestations return the same value;
-    /// this is the cross-node commitment until the header earns a root (see
-    /// `cross_domain::external::intake`).
+    /// The external intake root this node holds now: the sorted-key Merkle
+    /// root a global header carries as `externalIntakeRoot`. Two nodes that
+    /// applied the same registrations and attestations return the same value
+    /// (see `cross_domain::external::intake_root`).
     #[method(name = "bud_getExternalIntakeDigest")]
     async fn get_external_intake_digest(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The proof that the external intake accepted the attestation for
+    /// `domainKey` at external `height` under `evidenceVersion`, against the
+    /// intake root this node holds now: `{ root, proof }`. A light client
+    /// checks it with `LightClient::verify_external_acceptance` against a
+    /// verified global header whose `externalIntakeRoot` equals `root`. Null
+    /// when no such attestation was accepted.
+    #[method(name = "bud_getExternalAcceptanceProof")]
+    async fn get_external_acceptance_proof(
+        &self,
+        domain_key_hex: String,
+        height: u64,
+        evidence_version: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Refused: readmission is a signed `ExternalDomainTx::Readmit`
     /// transaction from the domain's registrant.

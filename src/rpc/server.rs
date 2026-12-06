@@ -3578,6 +3578,32 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn get_external_acceptance_proof(
+        &self,
+        domain_key_hex: String,
+        height: u64,
+        evidence_version: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let key = Self::parse_external_domain_key(&domain_key_hex)?;
+        let answer = self
+            .chain
+            .get_external_acceptance_proof(key, height, evidence_version)
+            .await
+            .map_err(|e| {
+                ErrorObjectOwned::owned(-32603, format!("Intake proof failed: {e}"), None::<()>)
+            })?;
+        let Some((root, proof)) = answer else {
+            return Ok(serde_json::Value::Null);
+        };
+        let proof = serde_json::to_value(&proof).map_err(|e| {
+            ErrorObjectOwned::owned(-32603, format!("Intake proof failed: {e}"), None::<()>)
+        })?;
+        Ok(serde_json::json!({
+            "root": Self::bytes32_to_0x(root),
+            "proof": proof,
+        }))
+    }
+
     async fn readmit_external_domain(
         &self,
         domain_key_hex: String,

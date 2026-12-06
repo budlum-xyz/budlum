@@ -2814,6 +2814,21 @@ mod rpc_tests {
             "bud_getExternalIntakeDigest"
         );
         assert!(
+            server
+                .get_external_acceptance_proof("00".repeat(32), 1, 1)
+                .await
+                .unwrap()
+                .is_null(),
+            "bud_getExternalAcceptanceProof answers null for an attestation never accepted"
+        );
+        assert!(
+            server
+                .get_external_acceptance_proof("zz".to_string(), 1, 1)
+                .await
+                .is_err(),
+            "bud_getExternalAcceptanceProof refuses a malformed domain key"
+        );
+        assert!(
             !server.syncing().await.unwrap(),
             "{name} is false before any peer has handed a block",
             name = "bud_syncing"

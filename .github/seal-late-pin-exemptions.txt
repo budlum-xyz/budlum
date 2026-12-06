@@ -16,3 +16,4 @@ edba8a3c3e4a7861f319ab74e9c6bae4f3aa40229be54c990e720924c273c4b0 .github/gate-so
 e0f622ba0899c4f0afe577feba86c8f35c5a8cc4aa74fba2213b141bedd3519e xtask/gates/pins/budzero-tree.pins budzero/ budzero tree pin regenerated one commit after the manifest and lock moved in a shared history
 6b32600094d850fcf994ecd58d8a315c20f59002a66f019d470d9c9669c28133 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured two commits after the rustfmt pass changed the gate sources
 70782789c9a3392066f490c9dd010cd27f6a9f56602189f1c638948561e6c81f xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the equality derives moved the proof sources
+9b2252bbf91fb6afbe11c88f09e7fd9ba15c23955033d90446f80b6b7b3e0c12 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured one commit after the budzero hiding note moved the budzero tree pins

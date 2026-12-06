@@ -34,7 +34,6 @@
 //! not choose to build.
 
 use crate::core::address::Address;
-use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::external::bitcoin_spv::{
     BitcoinSpvAdapter, PinnedBitcoinAnchor, PinnedBitcoinTimestamps,
 };
@@ -2974,22 +2973,6 @@ impl IntakeState {
             .map(|reg| reg.record.descriptor.clone())
     }
 
-    /// A deterministic digest over the whole intake state. This is the
-    /// commitment consumers compare until a header root is earned (see the
-    /// module docs for why the header is not extended yet). Bincode over a
-    /// `BTreeMap`-backed structure is order-stable, so two nodes that applied
-    /// the same events fold the same bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns the serializer's message when the state cannot be encoded;
-    /// callers surface it rather than substituting a default digest, because
-    /// a digest that silently becomes constant is worse than an error.
-    pub fn state_digest(&self) -> Result<[u8; 32], String> {
-        let bytes = bincode::serialize(self).map_err(|e| e.to_string())?;
-        Ok(hash_fields_bytes(&[b"BDLM_EXTERNAL_INTAKE_V1", &bytes]))
-    }
-
     /// Constructs the node's production BLS verifier. One function, so the
     /// call sites (chain actor, RPC) cannot end up with two different pairing
     /// configurations for the same chain.
@@ -3549,7 +3532,7 @@ impl IntakeState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::ethereum::layout;
     use crate::cross_domain::external::quorum::{DisputeBehavior, LowParticipantsBehavior};
@@ -7066,5 +7049,28 @@ mod tests {
             .has_pinned_trust_anchor(),
             "BabylonEots without epoch keys must remain fail-closed"
         );
+    }
+
+    /// An intake holding one domain and one attestation it accepted through
+    /// the evidence door: a registered domain, a bonded prover, and that
+    /// prover's golden evidence. The intake tree tests and the light client
+    /// tests open the acceptance leaf of this state.
+    pub(crate) fn accepted_intake() -> (IntakeState, DomainKey, FinalityAttestation) {
+        let mut state = IntakeState::new();
+        let key = register(&mut state);
+        state
+            .bond_prover(&key, addr(2), economics_bond())
+            .expect("bond");
+        let evidence = quorum_evidence(&eth_spec(), addr(2));
+        state
+            .submit_evidence(&evidence, Some(Box::new(StrictTestBls)))
+            .expect("a bonded prover's golden evidence is accepted");
+        let attestation = state
+            .registry
+            .domain(&key)
+            .and_then(|registration| registration.latest_attestation())
+            .cloned()
+            .expect("the accepted attestation is in the registry");
+        (state, key, attestation)
     }
 }

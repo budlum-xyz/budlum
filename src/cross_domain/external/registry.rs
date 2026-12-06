@@ -173,6 +173,14 @@ impl ExternalDomainRegistry {
         self.domains.values()
     }
 
+    /// The registry's height and its domain map, for the intake tree. The
+    /// destructuring names every field, so a field added to the registry
+    /// fails to compile here until the intake tree commits it.
+    pub(crate) fn root_parts(&self) -> (u64, &BTreeMap<DomainKey, DomainRegistration>) {
+        let Self { domains, height } = self;
+        (*height, domains)
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.domains.len()

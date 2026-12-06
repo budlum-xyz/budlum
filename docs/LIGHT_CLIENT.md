@@ -105,6 +105,20 @@ a guard for the consumer that becomes observable only if composition is ever
 relaxed. A read does not re-derive the adapter evidence behind a row: it trusts the
 checkpoint that commits the certificate and checks what that commitment says.
 
+### Acceptance reads: one external proof, from the header alone
+
+The global header's `external_intake_root` is a sorted-key Merkle root over the
+external intake: one leaf for the intake's shared state, one per registered
+domain, and one per accepted attestation, keyed by domain, external height and
+evidence version (`src/cross_domain/external/intake_root.rs`). An
+`acceptance_reads` entry carries proofs that each open one acceptance leaf,
+from `bud_getExternalAcceptanceProof`; `LightClient::verify_external_acceptance`
+checks the checkpoint, the header opening and the path, and prints
+`EXTERNAL ACCEPTANCE VERIFIED` with the external height, state root and evidence
+digest. A header with no intake root refuses every proof. The proof shows that
+the intake accepted the attestation at that block; whether the attestation's
+domain is trustworthy is the domain's profile, which the read does not change.
+
 ## What it costs a phone
 
 The sizes below are computed from the signature sizes, not measured. They

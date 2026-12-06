@@ -65,6 +65,16 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// The intake root a node holds and the proof that it accepted one
+/// attestation; `Ok(None)` when it accepted no such attestation.
+pub type ExternalAcceptanceAnswer = Result<
+    Option<(
+        [u8; 32],
+        crate::cross_domain::external::ExternalAcceptanceProof,
+    )>,
+    String,
+>;
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -312,6 +322,12 @@ pub enum ChainCommand {
         oneshot::Sender<Vec<(crate::cross_domain::external::DomainProfile, String)>>,
     ),
     GetExternalIntakeDigest(oneshot::Sender<Result<[u8; 32], String>>),
+    GetExternalAcceptanceProof(
+        crate::cross_domain::external::DomainKey,
+        u64,
+        u32,
+        oneshot::Sender<ExternalAcceptanceAnswer>,
+    ),
     GetExternalQuorumRound(
         crate::cross_domain::external::DomainKey,
         u64,
@@ -2111,6 +2127,28 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
+    /// The proof that the intake accepted one attestation, with the intake
+    /// root it opens; `Ok(None)` when no such attestation was accepted.
+    pub async fn get_external_acceptance_proof(
+        &self,
+        domain: crate::cross_domain::external::DomainKey,
+        height: u64,
+        evidence_version: u32,
+    ) -> ExternalAcceptanceAnswer {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetExternalAcceptanceProof(
+                domain,
+                height,
+                evidence_version,
+                tx,
+            ))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
     /// The quorum round for one external height of one domain, if retained.
     pub async fn external_quorum_round(
         &self,
@@ -3753,6 +3791,19 @@ impl ChainActor {
                 }
                 ChainCommand::GetExternalIntakeDigest(res_tx) => {
                     let _ = res_tx.send(self.blockchain.state.settlement.external_intake_digest());
+                }
+                ChainCommand::GetExternalAcceptanceProof(key, height, version, res_tx) => {
+                    let intake = &self.blockchain.state.settlement.external_intake;
+                    // The root comes from the same state the proof was cut
+                    // from, inside one actor turn, so the pair never straddles
+                    // a block.
+                    let answer = intake
+                        .prove_acceptance(&key, height, version)
+                        .and_then(|proof| match proof {
+                            None => Ok(None),
+                            Some(proof) => intake.state_digest().map(|root| Some((root, proof))),
+                        });
+                    let _ = res_tx.send(answer);
                 }
                 ChainCommand::GetExternalQuorumRound(key, height, res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_quorum_round(&key, height));

@@ -51,10 +51,13 @@
 //!    `settlement.external_intake` ([`IntakeState`]), written only by the
 //!    `ExternalDomain` transaction door ([`external_tx`]), folded into the
 //!    state root, and clocked at block end.
-//! 2. An accepted attestation is committed through the intake's
-//!    deterministic state digest (`IntakeState::state_digest`, exposed as
-//!    `bud_getExternalIntakeDigest`); the `GlobalBlockHeader` gains a root
-//!    when the first real external domain earns one.
+//! 2. An accepted attestation is committed through the intake root
+//!    (`IntakeState::state_digest`, exposed as `bud_getExternalIntakeDigest`),
+//!    a sorted-key Merkle tree with one leaf per accepted attestation
+//!    ([`intake_root`]). `bud_getExternalAcceptanceProof` opens one leaf, and
+//!    `LightClient::verify_external_acceptance` checks it against the
+//!    header's `external_intake_root`, so a light client proves one
+//!    acceptance without downloading the intake.
 //!
 //! The production entry points are the `ExternalDomain` transaction variants
 //! (registration, evidence, prover bond, readmission, version fork, quorum
@@ -127,6 +130,7 @@ pub mod hotstuff;
 pub mod intake;
 pub mod intake_guard;
 pub mod intake_quorum;
+pub mod intake_root;
 pub mod mysticeti_dag;
 pub mod near_doomslug;
 pub mod nipopow;
@@ -232,6 +236,7 @@ pub use intake_quorum::{
     QuorumRound, QuorumRounds, RoundEntry, RoundError, RoundKey, RoundProgress, RoundState,
     ROUND_RETENTION_BLOCKS,
 };
+pub use intake_root::{ExternalAcceptanceProof, IntakeLeafKey};
 pub use mysticeti_dag::{
     decode_mysticeti_evidence, encode_mysticeti_evidence, verify_mysticeti_equivocation,
     MysticetiAnchorCommitment, MysticetiDagAdapter, MysticetiEquivocationProof, MysticetiMember,
