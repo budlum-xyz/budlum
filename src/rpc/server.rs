@@ -713,8 +713,6 @@ pub struct RpcServer {
     node: NodeClient,
     security: RpcSecurityConfig,
     mode: RpcMode,
-    /// Bounded node-local replay tracker for G8 `bud_storageGetContent` paid view receipts.
-    consumed_paid_views: Arc<Mutex<ConsumedPaidViews>>,
     /// Bounded, expiring, per-peer filter table of the Ethereum gateway
     /// . It is node-local bookkeeping, never consensus state.
     eth_filters: Arc<Mutex<ethereum::filters::FilterPool>>,
@@ -732,90 +730,6 @@ pub struct RpcServer {
     solana_listener: Option<String>,
     /// Optional full-node proxy target. `None` preserves local named refusals.
     aptos_upstream: Option<String>,
-}
-
-const MAX_CONSUMED_PAID_VIEWS: usize = 65_536;
-const MAX_IN_FLIGHT_PAID_VIEWS: usize = 4_096;
-
-#[derive(Default)]
-struct ConsumedPaidViews {
-    seen: std::collections::BTreeSet<[u8; 32]>,
-    in_flight: std::collections::BTreeSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
-}
-
-impl ConsumedPaidViews {
-    fn record(&mut self, receipt_id: [u8; 32]) {
-        if !self.seen.insert(receipt_id) {
-            return;
-        }
-        self.order.push_back(receipt_id);
-        while self.order.len() > MAX_CONSUMED_PAID_VIEWS {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
-            }
-        }
-    }
-}
-
-/// RAII reservation preventing concurrent `bud_storageGetContent` replay of the
-/// same `receipt_id` across `.await` points. On error or task cancellation the
-/// reservation releases the in-flight slot without burning an unserved receipt.
-struct PaidViewReservation {
-    cache: Arc<Mutex<ConsumedPaidViews>>,
-    receipt_id: Option<[u8; 32]>,
-}
-
-impl PaidViewReservation {
-    fn acquire(
-        cache: &Arc<Mutex<ConsumedPaidViews>>,
-        receipt_id: [u8; 32],
-    ) -> Result<Self, ErrorObjectOwned> {
-        let mut guard = cache.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "paid view cache lock poisoned", None::<()>)
-        })?;
-        if guard.seen.contains(&receipt_id) || guard.in_flight.contains(&receipt_id) {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "paid view receipt already consumed on this node",
-                None::<()>,
-            ));
-        }
-        if guard.in_flight.len() >= MAX_IN_FLIGHT_PAID_VIEWS {
-            return Err(ErrorObjectOwned::owned(
-                -32005,
-                "too many in-flight paid view requests",
-                None::<()>,
-            ));
-        }
-        guard.in_flight.insert(receipt_id);
-        Ok(Self {
-            cache: Arc::clone(cache),
-            receipt_id: Some(receipt_id),
-        })
-    }
-
-    fn commit(mut self) -> Result<(), ErrorObjectOwned> {
-        let Some(receipt_id) = self.receipt_id.take() else {
-            return Ok(());
-        };
-        let mut guard = self.cache.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "paid view cache lock poisoned", None::<()>)
-        })?;
-        guard.in_flight.remove(&receipt_id);
-        guard.record(receipt_id);
-        Ok(())
-    }
-}
-
-impl Drop for PaidViewReservation {
-    fn drop(&mut self) {
-        if let Some(receipt_id) = self.receipt_id.take() {
-            if let Ok(mut guard) = self.cache.lock() {
-                guard.in_flight.remove(&receipt_id);
-            }
-        }
-    }
 }
 
 /// One dedicated, loopback-only Aptos HTTP listener. It reuses the RPC
@@ -1036,6 +950,91 @@ impl RpcServer {
         self.chain.pollen_asset_for_content(content).await.is_some()
     }
 
+    /// Forward one `bud_storage*` request to the node's B.U.D. RPC service
+    /// in the chain actor. The request is one JSON object.
+    async fn forward_bud(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if !request.is_object() {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                format!("{method} takes one JSON object of named fields"),
+                None::<()>,
+            ));
+        }
+        self.chain
+            .bud_rpc(method, request)
+            .await
+            .map_err(|_| bud_actor_unavailable())?
+            .map_err(bud_refusal)
+    }
+
+    /// Forward a paid public decode (`bud_storageGetContent`,
+    /// `bud_storageGetText`). Market-listed content is sold through a grant
+    /// and never leaves through the paid storage view, so a listed object or
+    /// content digest is refused before the receipt is spent; an object this
+    /// node holds too few symbols of is pulled from its holders and the
+    /// request answered once more.
+    async fn forward_bud_paid(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let object = parse_hex32_field(
+            request
+                .get("object")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            "object",
+        )?;
+        let fee = request
+            .get("fee_paid_atoms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if fee < crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                format!(
+                    "fee_paid_atoms must be at least {}",
+                    crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS
+                ),
+                None::<()>,
+            ));
+        }
+        if self
+            .content_is_listed(crate::bud::ContentId::from_public_digest(object, 0))
+            .await
+        {
+            return Err(listed_content_grant_required());
+        }
+        if let Some(record) = self.chain.bud_object_record(object).await {
+            if self.content_is_listed(record.content_id).await {
+                return Err(listed_content_grant_required());
+            }
+        }
+        let first = self
+            .chain
+            .bud_rpc(method, request.clone())
+            .await
+            .map_err(|_| bud_actor_unavailable())?;
+        let answer = match first {
+            Err(refusal)
+                if refusal.contains("InsufficientNetworkSymbols")
+                    || refusal.contains("SegmentMissing") =>
+            {
+                self.hydrate_bud_object_from_peers(object).await;
+                self.chain
+                    .bud_rpc(method, request)
+                    .await
+                    .map_err(|_| bud_actor_unavailable())?
+            }
+            other => other,
+        };
+        answer.map_err(bud_refusal)
+    }
+
     #[must_use]
     pub fn new(chain: ChainHandle, node: NodeClient) -> Self {
         Self {
@@ -1043,7 +1042,6 @@ impl RpcServer {
             node,
             security: RpcSecurityConfig::default(),
             mode: RpcMode::Public,
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -1064,7 +1062,6 @@ impl RpcServer {
             node,
             security,
             mode: RpcMode::Public,
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -1086,7 +1083,6 @@ impl RpcServer {
             node,
             security,
             mode,
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -2377,6 +2373,25 @@ fn text_response(status: StatusCode, body: &'static str) -> HttpResponse {
         // Every argument is a literal, so the builder cannot reject this.
         // An RPC error response must never be what kills a node.
         .unwrap_or_else(|_| HttpResponse::new(HttpBody::from(body)))
+}
+
+/// A refusal of the B.U.D. RPC service: a malformed or missing field is an
+/// invalid parameter, anything else the service declining the request.
+fn bud_refusal(refusal: String) -> ErrorObjectOwned {
+    const REQUEST_FAULTS: &[&str] = &[
+        "must be 32 bytes",
+        "takes one JSON object",
+        "already consumed",
+        "expired or unpaid",
+        "SealedFallbackForbidden",
+        "UnpaidFallbackView",
+        "UnknownObject",
+        "not UTF-8 text",
+    ];
+    let invalid = refusal.starts_with("missing")
+        || refusal.starts_with("invalid")
+        || REQUEST_FAULTS.iter().any(|fault| refusal.contains(fault));
+    ErrorObjectOwned::owned(if invalid { -32602 } else { -32000 }, refusal, None::<()>)
 }
 
 fn bud_actor_unavailable() -> ErrorObjectOwned {
@@ -8685,288 +8700,108 @@ impl BudlumApiServer for RpcServer {
 
     async fn storage_get_object(
         &self,
-        commitment: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&commitment, "object commitment")?;
-        self.chain
-            .bud(crate::bud::registry::BudQuery::Object(key))
-            .await
-            .map_err(|_| bud_actor_unavailable())
+        self.forward_bud("bud_storageGetObject", request).await
     }
 
     async fn storage_get_custody(
         &self,
-        validator: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&validator, "validator")?;
-        self.chain
-            .bud(crate::bud::registry::BudQuery::Custody(key))
-            .await
-            .map_err(|_| bud_actor_unavailable())
+        self.forward_bud("bud_storageGetCustody", request).await
     }
 
     async fn storage_get_content(
         &self,
-        payer: String,
-        object: String,
-        receipt_id: String,
-        fee_paid_atoms: u64,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let payer = parse_hex32_field(&payer, "payer")?;
-        let object = parse_hex32_field(&object, "object")?;
-        let receipt_id = parse_hex32_field(&receipt_id, "receipt_id")?;
-        if fee_paid_atoms < crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "fee_paid_atoms must be at least {}",
-                    crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS
-                ),
-                None::<()>,
-            ));
-        }
-        // The right to read market-listed bytes is sold through an
-        // AccessGrant; the paid storage view is a storage-fee door, not a
-        // grant, and the public web gateway serves over this method. Listed
-        // content therefore never leaves through here.
-        if self
-            .content_is_listed(crate::bud::ContentId::from_public_digest(object, 0))
+        self.forward_bud_paid("bud_storageGetContent", request)
             .await
-        {
-            return Err(listed_content_grant_required());
-        }
-        let reservation = PaidViewReservation::acquire(&self.consumed_paid_views, receipt_id)?;
-        let receipt = crate::bud::view::PaidViewReceipt {
-            payer,
-            object,
-            receipt_id,
-            fee_paid_atoms,
-        };
-        let mut decode_res = self
-            .chain
-            .bud_get_content(receipt)
-            .await
-            .map_err(|_| bud_actor_unavailable())?;
-        if matches!(
-            decode_res,
-            Err(crate::bud::view::ViewBudError::InsufficientNetworkSymbols(
-                _
-            )) | Err(crate::bud::view::ViewBudError::Pipeline(
-                crate::bud::pipeline::PipelineError::SegmentMissing(_)
-            ))
-        ) {
-            self.hydrate_bud_object_from_peers(object).await;
-            decode_res = self
-                .chain
-                .bud_get_content(receipt)
-                .await
-                .map_err(|_| bud_actor_unavailable())?;
-        }
-        let bytes = decode_res.map_err(|e| match e {
-            crate::bud::view::ViewBudError::SealedFallbackForbidden => ErrorObjectOwned::owned(
-                -32602,
-                "G8 paid fallback decode is forbidden for sealed objects",
-                None::<()>,
-            ),
-            crate::bud::view::ViewBudError::UnpaidFallbackView => ErrorObjectOwned::owned(
-                -32602,
-                "paid view receipt missing, expired, or insufficient",
-                None::<()>,
-            ),
-            crate::bud::view::ViewBudError::UnknownObject => {
-                ErrorObjectOwned::owned(-32602, "unknown or tombstoned B.U.D. object", None::<()>)
-            }
-            other => ErrorObjectOwned::owned(
-                -32000,
-                format!("B.U.D. fallback decode failed: {other:?}"),
-                None::<()>,
-            ),
-        })?;
-        // A binding may key the content digest rather than the commitment;
-        // the digest is only known once the bytes exist, so it is checked
-        // here, before the receipt is burned or anything is returned.
-        if self
-            .content_is_listed(crate::bud::ContentId::public(&bytes))
-            .await
-        {
-            return Err(listed_content_grant_required());
-        }
-        reservation.commit()?;
-        Ok(serde_json::json!({
-            "object": hex::encode(object),
-            "content_hex": hex::encode(&bytes),
-            "content_len": bytes.len(),
-        }))
+    }
+
+    async fn storage_get_text(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud_paid("bud_storageGetText", request).await
     }
 
     async fn storage_get_symbols(
         &self,
-        holder: String,
-        object: String,
-        segment: u64,
-        first_esi: u32,
-        count: u32,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let holder = parse_hex32_field(&holder, "holder")?;
-        let object = parse_hex32_field(&object, "object")?;
-        if count == 0 || count > crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "count must be within 1..={}",
-                    crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST
-                ),
-                None::<()>,
-            ));
+        let first = self
+            .forward_bud("bud_storageGetSymbols", request.clone())
+            .await?;
+        let empty = first
+            .get("symbols")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if !empty {
+            return Ok(first);
         }
-        let mut page = self
-            .chain
-            .bud_get_symbols(holder, object, segment, first_esi, count)
-            .await
-            .map_err(|_| bud_actor_unavailable())?
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        if page.items.is_empty() {
-            if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
-                if let Ok(peer_id) =
-                    crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes)
-                {
-                    if peer_id != self.node.peer_id {
-                        if let Ok(remote_items) = self
-                            .node
-                            .bud_fetch_symbols(
-                                peer_id,
-                                crate::network::bud_protocol::BudSymbolsRequest {
-                                    holder,
-                                    range: crate::bud::symbol_protocol::SymbolRangeRequest {
-                                        object,
-                                        segment,
-                                        first_esi,
-                                        count,
-                                    },
-                                },
-                                page.symbol_size,
-                                page.roots.clone(),
-                            )
-                            .await
-                        {
-                            page.items = remote_items;
-                        }
-                    }
-                }
-            }
+        // Nothing held here: pull the object from its holders over the
+        // custody protocol, then answer from what arrived.
+        let object = request
+            .get("object")
+            .and_then(serde_json::Value::as_str)
+            .map(|hex| parse_hex32_field(hex, "object"))
+            .transpose()?;
+        if let Some(object) = object {
+            self.hydrate_bud_object_from_peers(object).await;
+            return self.forward_bud("bud_storageGetSymbols", request).await;
         }
-        let items: Vec<serde_json::Value> = page
-            .items
-            .into_iter()
-            .map(|item| {
-                let sym_hex = hex::encode(&item.symbol.data);
-                serde_json::json!({
-                    "symbol": item.symbol,
-                    "proof": item.proof,
-                    "symbol_hex": sym_hex,
-                })
-            })
-            .collect();
-        Ok(serde_json::json!({
-            "holder": hex::encode(holder),
-            "object": hex::encode(object),
-            "segment": segment,
-            "first_esi": first_esi,
-            "count": count,
-            "symbol_size": page.symbol_size,
-            "roots": crate::bud::registry::roots_json(&page.roots),
-            "items": items,
-        }))
+        Ok(first)
     }
 
     async fn storage_get_placement(
         &self,
-        commitment: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&commitment, "object commitment")?;
-        self.chain
-            .bud(crate::bud::registry::BudQuery::Placement(key))
-            .await
-            .map_err(|_| bud_actor_unavailable())
+        self.forward_bud("bud_storageGetPlacement", request).await
+    }
+
+    async fn storage_plan(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePlan", request).await
+    }
+
+    async fn storage_get_lineage(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetLineage", request).await
+    }
+
+    async fn storage_prepare_burn(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePrepareBurn", request).await
+    }
+
+    async fn storage_prepare_renew(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePrepareRenew", request).await
     }
 
     async fn storage_get_nft_object(
         &self,
-        nft_id: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        if nft_id.is_empty() || nft_id != nft_id.trim() {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "Invalid nft_id: empty or padded identifier",
-                None::<()>,
-            ));
-        }
-        let (bud_nft, social_id) = if nft_id.starts_with("0x")
-            || (nft_id.len() == 64 && nft_id.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            (parse_hex32_field(&nft_id, "nft_id")?, None)
-        } else {
-            let id = nft_id.parse::<u64>().map_err(|e| {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    format!("Invalid nft_id (expected u64 or 32-byte hex): {e}"),
-                    None::<()>,
-                )
-            })?;
-            (
-                crate::socialfi::nft_folders::derive_bud_nft_id(id),
-                Some(id),
-            )
-        };
-        let mut val = self
-            .chain
-            .bud(crate::bud::registry::BudQuery::Nft(bud_nft))
-            .await
-            .map_err(|_| bud_actor_unavailable())?;
-        if let Some(id) = social_id {
-            let social_nft = self.chain.nft_get(id).await;
-            if let Some(map) = val.as_object_mut() {
-                map.insert("socialfi_id".to_string(), serde_json::json!(id));
-                if let Some(nft) = social_nft {
-                    map.insert(
-                        "socialfi_nft".to_string(),
-                        serde_json::json!({
-                            "id": nft.id,
-                            "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                            "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
-                            "minted_at": nft.minted_at_epoch,
-                            "author": nft.author_name(),
-                            "object": Self::bytes32_to_0x(nft.object),
-                            "visibility": nft.visibility.label(),
-                        }),
-                    );
-                }
-            } else if let Some(nft) = social_nft {
-                val = serde_json::json!({
-                    "status": "socialfi_only",
-                    "nft_id": hex::encode(bud_nft),
-                    "socialfi_id": id,
-                    "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
-                    "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name(),
-                    "object": Self::bytes32_to_0x(nft.object),
-                    "visibility": nft.visibility.label(),
-                });
-            }
-        }
-        Ok(val)
+        self.forward_bud("bud_storageGetNftObject", request).await
     }
 
     async fn storage_get_grant(
         &self,
-        grant_tag: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let tag = parse_hex32_field(&grant_tag, "grant_tag")?;
-        self.chain
-            .bud(crate::bud::registry::BudQuery::Grant(tag))
-            .await
-            .map_err(|_| bud_actor_unavailable())
+        self.forward_bud("bud_storageGetGrant", request).await
     }
 
     async fn storage_store_verified_symbols(
@@ -11180,50 +11015,6 @@ mod rate_limit_tests {
         assert!(
             limiter.per_source.lock().unwrap().is_empty(),
             "released sources must leave zero residual entries"
-        );
-    }
-}
-
-#[cfg(test)]
-mod paid_view_reservation_tests {
-    use super::{ConsumedPaidViews, PaidViewReservation};
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn paid_view_reservation_blocks_concurrent_replay_and_rolls_back_on_drop() {
-        let cache = Arc::new(Mutex::new(ConsumedPaidViews::default()));
-        let receipt_id = [0x42u8; 32];
-
-        // First caller reserves the receipt before awaiting backend decode.
-        let first = PaidViewReservation::acquire(&cache, receipt_id)
-            .expect("initial reservation must succeed");
-
-        // A concurrent caller presenting the same receipt_id must be rejected
-        // before the first request completes.
-        let dup_err = PaidViewReservation::acquire(&cache, receipt_id)
-            .err()
-            .expect("concurrent duplicate receipt_id must fail closed");
-        assert!(
-            dup_err.message().contains("already consumed"),
-            "unexpected concurrent error: {}",
-            dup_err.message()
-        );
-
-        // If the first call errors or is cancelled, dropping releases in-flight
-        // without burning the unserved receipt.
-        drop(first);
-        let retry = PaidViewReservation::acquire(&cache, receipt_id)
-            .expect("cancelled/errored reservation must roll back cleanly");
-        retry.commit().expect("commit must mark receipt consumed");
-
-        // Once committed, subsequent replay is permanently refused.
-        let replay_err = PaidViewReservation::acquire(&cache, receipt_id)
-            .err()
-            .expect("committed receipt_id must be rejected on replay");
-        assert!(
-            replay_err.message().contains("already consumed"),
-            "unexpected replay error: {}",
-            replay_err.message()
         );
     }
 }

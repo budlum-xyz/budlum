@@ -44,7 +44,7 @@ pub(crate) enum Effect {
     /// a block carries the transaction.
     TxSubmit,
     /// Changes node-local state that is not consensus state: peer bans,
-    /// pruning of this node's own history, reveal sessions.
+    /// pruning of this node's own history, the paid-view replay cache.
     LocalAdmin,
     /// The method exists and refuses every call, saying which door to use.
     Refused,
@@ -274,6 +274,11 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageGetPlacement", Public, Read),
     row("bud_storageGetNftObject", Public, Read),
     row("bud_storageGetGrant", Public, Read),
+    row("bud_storageGetText", Public, LocalAdmin),
+    row("bud_storagePlan", Public, Read),
+    row("bud_storageGetLineage", Public, Read),
+    row("bud_storagePrepareBurn", Public, TxSubmit),
+    row("bud_storagePrepareRenew", Public, TxSubmit),
     row("bud_storageStoreVerifiedSymbols", Operator, LocalAdmin),
     row("bud_listRelays", Public, Read),
     row("bud_listGateways", Public, Read),
@@ -644,6 +649,38 @@ mod tests {
             assert!(
                 !classified.contains(name),
                 "{name} remains in METHOD_CLASSES"
+            );
+        }
+    }
+
+    /// The public RPC serves exactly the storage service's methods: every
+    /// `bud_storage*` method api.rs declares is one `BudRpcService` answers,
+    /// apart from the operator door that stores custody symbols, and none of
+    /// the service's node-local methods is declared.
+    ///
+    /// Canary: declare a hand-written `bud_storageGetFoo` in api.rs, or drop
+    /// a name from `BUD_RPC_METHODS`, and this fails.
+    #[test]
+    fn every_storage_method_is_answered_by_the_storage_service() {
+        const OPERATOR_ONLY: &[&str] = &["bud_storageStoreVerifiedSymbols"];
+        let declared: BTreeSet<String> = declared_methods().into_iter().collect();
+        let service: BTreeSet<&str> = crate::bud::BUD_RPC_METHODS.iter().copied().collect();
+        for name in declared.iter().filter(|n| n.starts_with("bud_storage")) {
+            assert!(
+                service.contains(name.as_str()) || OPERATOR_ONLY.contains(&name.as_str()),
+                "{name} is declared in api.rs but not answered by BudRpcService"
+            );
+        }
+        for name in crate::bud::BUD_RPC_METHODS {
+            assert!(
+                declared.contains(*name),
+                "{name} is a storage service method the RPC does not declare"
+            );
+        }
+        for name in crate::bud::BUD_LOCAL_METHODS {
+            assert!(
+                !declared.contains(*name),
+                "{name} is node-local and must not be on the public RPC"
             );
         }
     }

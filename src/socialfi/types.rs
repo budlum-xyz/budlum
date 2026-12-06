@@ -4,6 +4,7 @@ use crate::core::hash::hash_fields_bytes;
 use serde::{Deserialize, Serialize};
 
 /// Domain tag of a public NFT's metadata commitment.
+/// WIRING: exposed for a client recomputing the commitment a record carries.
 pub const NFT_META_DOMAIN: &[u8] = b"BDLM_NFT_META_V1";
 
 /// Whether an NFT's metadata is open on chain.
@@ -92,8 +93,12 @@ pub struct Nft {
     /// sealed metadata block inside the object, opaque to the chain.
     pub meta_commitment: [u8; 32],
     pub minted_at_epoch: u64,
-    /// The newest object of the NFT's lineage; the minted object at first.
+    /// The head of the NFT's lineage chain
+    /// ([`crate::bud::lineage`]): the mint link first, then every rebind,
+    /// succession, publish or reseal.
     pub lineage_head: [u8; 32],
+    /// Raised by every succession that makes this NFT's object a new base.
+    pub generation: u32,
     /// Open metadata, present exactly when `visibility` is public.
     pub public_meta: Option<PublicMeta>,
 }
@@ -206,4 +211,6 @@ pub enum NftError {
     MetaMismatch,
     #[error("A sealed NFT has no open metadata")]
     SealedMetadata,
+    #[error("The lineage chain refuses this link")]
+    LineageRefused,
 }

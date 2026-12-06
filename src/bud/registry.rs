@@ -371,6 +371,44 @@ pub struct Tombstone {
     pub epoch: u64,
 }
 
+/// One priced layout of a storage plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanQuote {
+    /// The object bytes stored.
+    pub object_len: u64,
+    /// Its segments.
+    pub segments: u64,
+    /// The source symbols of its largest segment.
+    pub max_source_symbols: u32,
+    /// The physical bytes the placement rule can take, which the fee prices.
+    pub user_physical_bytes: u64,
+    /// The storage fee for the lifetime.
+    pub fee_atoms: u64,
+}
+
+/// What [`BudRegistry::storage_plan`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoragePlan {
+    /// Stored on its own.
+    pub standalone: PlanQuote,
+    /// Stored as a delta against a base, when asked.
+    pub derivative: Option<PlanQuote>,
+    /// Full custodians in the current directory.
+    pub full_holders: u32,
+    /// The Full custodians a registration needs.
+    pub needed_holders: u32,
+    /// Whether a registration would be admitted now.
+    pub registrable: bool,
+    /// Holders that may vanish while every segment still decodes.
+    pub fault_tolerance: u32,
+    /// Symbols each Full holder keeps of the largest segment.
+    pub symbols_per_holder: u32,
+    /// The epoch whose seed draws the placement.
+    pub placement_epoch: u64,
+    /// The lifetime priced.
+    pub lifetime_epochs: u64,
+}
+
 /// One object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectEntry {
@@ -980,6 +1018,68 @@ impl BudRegistry {
             &self.params.fee_schedule(),
         )
         .unwrap_or(0)
+    }
+
+    /// The canonical plan for storing an object of `object_len` bytes for
+    /// `lifetime_epochs`, asked at `epoch`: the layout, the fault base the
+    /// current directory gives, the epoch whose seed draws the placement and
+    /// the storage fee. With `delta_len`, the same for the object stored as a
+    /// derivative of a base (its delta object), so a client picks the cheaper.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::BadRecord`] for a length no segmentation holds or a
+    /// zero lifetime.
+    pub fn storage_plan(
+        &self,
+        object_len: u64,
+        lifetime_epochs: u64,
+        epoch: u64,
+        delta_len: Option<u64>,
+    ) -> Result<StoragePlan, RegistryError> {
+        let profile = super::limits::Profile::P0;
+        if lifetime_epochs == 0 {
+            return Err(RegistryError::BadLifetime);
+        }
+        let quote = |len: u64| -> Result<PlanQuote, RegistryError> {
+            let seg = Segmentation::new(len, &profile).ok_or(RegistryError::BadRecord(
+                "no segmentation holds this length",
+            ))?;
+            let max_k = (0..seg.count())
+                .map(|i| seg.source_symbols(i).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            let physical = FeeRecord::from_layout(len, &profile).user_physical_bytes;
+            Ok(PlanQuote {
+                object_len: len,
+                segments: seg.count(),
+                max_source_symbols: u32::try_from(max_k).unwrap_or(u32::MAX),
+                user_physical_bytes: physical,
+                fee_atoms: storage_fee_for_epochs(
+                    physical,
+                    lifetime_epochs,
+                    &self.params.fee_schedule(),
+                )
+                .unwrap_or(0),
+            })
+        };
+        let standalone = quote(object_len)?;
+        let derivative = delta_len.map(quote).transpose()?;
+        let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
+        let needed = self.params.placement.min_full_holders.max(4);
+        let (fault_tolerance, symbols_per_holder) =
+            super::placement::fault_base(full, standalone.max_source_symbols);
+        Ok(StoragePlan {
+            standalone,
+            derivative,
+            full_holders: full,
+            needed_holders: needed,
+            registrable: full >= needed,
+            fault_tolerance,
+            symbols_per_holder,
+            placement_epoch: epoch.saturating_add(self.params.placement.seed_lag_epochs),
+            lifetime_epochs,
+        })
     }
 
     /// Refuse a registration while the directory has fewer Full custodians

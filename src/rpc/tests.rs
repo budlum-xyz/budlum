@@ -1934,18 +1934,25 @@ mod rpc_tests {
     async fn rpc_bud_reads_consensus_state_and_validate_identifiers() {
         let (server, _chain) = setup().await;
         let id = format!("0x{}", hex::encode([3u8; 32]));
-        let custody = server.storage_get_custody(id.clone()).await.unwrap();
+        let custody = server
+            .storage_get_custody(serde_json::json!({"validator": id.clone()}))
+            .await
+            .unwrap();
         assert_eq!(custody["validator"], hex::encode([3u8; 32]));
         assert_eq!(custody["count"], 0);
         assert!(custody["shares"].as_array().is_some_and(Vec::is_empty));
-        assert!(server.storage_get_object(id).await.unwrap().is_null());
+        assert!(server
+            .storage_get_object(serde_json::json!({"object": id}))
+            .await
+            .unwrap()
+            .is_null());
         for err in [
             server
-                .storage_get_custody("0x1234".to_string())
+                .storage_get_custody(serde_json::json!({"validator": "0x1234".to_string()}))
                 .await
                 .unwrap_err(),
             server
-                .storage_get_object("0x1234".to_string())
+                .storage_get_object(serde_json::json!({"object": "0x1234".to_string()}))
                 .await
                 .unwrap_err(),
         ] {
@@ -2180,12 +2187,7 @@ mod rpc_tests {
         // Before symbols are admitted, G8 paid decode fails without burning the receipt.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    pub_hex.clone(),
-                    receipt_hex.clone(),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2208,7 +2210,7 @@ mod rpc_tests {
 
         // Read verified symbols via Public RPC and authenticate Merkle paths client-side.
         let syms_page = pub_server
-            .storage_get_symbols(full_hex.clone(), pub_hex.clone(), 0, first_esi_a, count_a)
+            .storage_get_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "first_esi": first_esi_a, "count": count_a}))
             .await
             .unwrap();
         let page_items: Vec<VerifiedSymbolItem> = syms_page["items"]
@@ -2247,7 +2249,7 @@ mod rpc_tests {
         .unwrap();
         assert_eq!(
             pub_server
-                .storage_get_symbols(full_hex, pub_hex.clone(), 0, 0, 65)
+                .storage_get_symbols(serde_json::json!({"holder": full_hex, "object": pub_hex.clone(), "segment": 0, "first_esi": 0, "count": 65}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2256,7 +2258,7 @@ mod rpc_tests {
 
         // Placement telemetry reflects live Full + Mobile split.
         let placement = pub_server
-            .storage_get_placement(pub_hex.clone())
+            .storage_get_placement(serde_json::json!({"object": pub_hex.clone()}))
             .await
             .unwrap();
         assert_eq!(placement["status"], "live");
@@ -2264,7 +2266,7 @@ mod rpc_tests {
         assert_eq!(placement["n_mobile"], 0);
         assert_eq!(
             pub_server
-                .storage_get_placement("0x1234".to_string())
+                .storage_get_placement(serde_json::json!({"object": "0x1234".to_string()}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2273,23 +2275,13 @@ mod rpc_tests {
 
         // Paid fallback decodes public payload once, refuses replay, and refuses sealed objects.
         let decoded = pub_server
-            .storage_get_content(
-                payer_hex.clone(),
-                pub_hex.clone(),
-                receipt_hex.clone(),
-                MIN_PAID_VIEW_FEE_ATOMS,
-            )
+            .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
             .await
             .unwrap();
         assert_eq!(decoded["content_hex"], hex::encode(&payload));
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    pub_hex.clone(),
-                    receipt_hex.clone(),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2297,12 +2289,7 @@ mod rpc_tests {
         );
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    sealed_hex,
-                    format!("0x{}", hex::encode([0x88u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": sealed_hex, "receipt_id": format!("0x{}", hex::encode([0x88u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2313,12 +2300,7 @@ mod rpc_tests {
         // commitment-bound refusal fires before any decode or receipt burn.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex,
-                    format!("0x{}", hex::encode([0x77u8; 32])),
-                    format!("0x{}", hex::encode([0x99u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex, "object": format!("0x{}", hex::encode([0x77u8; 32])), "receipt_id": format!("0x{}", hex::encode([0x99u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2334,19 +2316,21 @@ mod rpc_tests {
 
         // NFT object query accepts both SocialFi u64 id and 32-byte hex NftId, refuses malformed.
         let by_id = pub_server
-            .storage_get_nft_object(social_id.to_string())
+            .storage_get_nft_object(serde_json::json!({"nft": social_id}))
             .await
             .unwrap();
         assert_eq!(by_id["commitment"], hex::encode(pub_key));
         assert_eq!(by_id["socialfi_id"], social_id);
         let by_hex = pub_server
-            .storage_get_nft_object(format!("0x{}", hex::encode(bud_nft)))
+            .storage_get_nft_object(
+                serde_json::json!({"nft": format!("0x{}", hex::encode(bud_nft))}),
+            )
             .await
             .unwrap();
         assert_eq!(by_hex["commitment"], hex::encode(pub_key));
         assert_eq!(
             pub_server
-                .storage_get_nft_object("not-an-nft".to_string())
+                .storage_get_nft_object(serde_json::json!({"nft": "not-an-nft"}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2555,21 +2539,21 @@ mod rpc_tests {
 
         // Bob resolves the NFT metadata and reads his unlinkable grant row over RPC.
         let nft_obj = pub_server
-            .storage_get_nft_object(social_id.to_string())
+            .storage_get_nft_object(serde_json::json!({"nft": social_id}))
             .await
             .unwrap();
         assert_eq!(nft_obj["sealed"], true);
         assert_eq!(nft_obj["commitment"], hex::encode(sealed_key));
 
         let grant_res = pub_server
-            .storage_get_grant(grant_hex.clone())
+            .storage_get_grant(serde_json::json!({"grant_tag": grant_hex.clone()}))
             .await
             .unwrap();
         assert_eq!(grant_res["status"], "active");
         assert_eq!(grant_res["expires_at_epoch"], 25);
         assert_eq!(
             pub_server
-                .storage_get_grant("0x12".to_string())
+                .storage_get_grant(serde_json::json!({"grant_tag": "0x12".to_string()}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2592,7 +2576,7 @@ mod rpc_tests {
             (holder_b_hex, first_b, count_b),
         ] {
             let page = pub_server
-                .storage_get_symbols(holder_hex, obj_hex.clone(), 0, first, count)
+                .storage_get_symbols(serde_json::json!({"holder": holder_hex, "object": obj_hex.clone(), "segment": 0, "first_esi": first, "count": count}))
                 .await
                 .unwrap();
             let page_items: Vec<VerifiedSymbolItem> = page["items"]
@@ -2647,12 +2631,7 @@ mod rpc_tests {
         // G8 paid fallback decode must refuse sealed objects unconditionally.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    format!("0x{}", hex::encode(payer.0)),
-                    obj_hex,
-                    format!("0x{}", hex::encode([0x99u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": format!("0x{}", hex::encode(payer.0)), "object": obj_hex, "receipt_id": format!("0x{}", hex::encode([0x99u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2688,7 +2667,10 @@ mod rpc_tests {
             )
             .unwrap();
         let (exp_server, _) = setup_with_blockchain(expired_bc).await;
-        let expired_grant = exp_server.storage_get_grant(grant_hex).await.unwrap();
+        let expired_grant = exp_server
+            .storage_get_grant(serde_json::json!({"grant_tag": grant_hex}))
+            .await
+            .unwrap();
         assert_eq!(expired_grant["status"], "expired");
     }
 
@@ -4348,12 +4330,7 @@ mod rpc_tests {
             RpcMode::Operator,
         );
         let res = server
-            .storage_get_content(
-                format!("0x{}", hex::encode(payer)),
-                format!("0x{}", hex::encode(old_key)),
-                format!("0x{}", hex::encode(receipt_id)),
-                MIN_PAID_VIEW_FEE_ATOMS,
-            )
+            .storage_get_content(serde_json::json!({"payer": format!("0x{}", hex::encode(payer)), "object": format!("0x{}", hex::encode(old_key)), "receipt_id": format!("0x{}", hex::encode(receipt_id)), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
             .await
             .expect("storage_get_content must hydrate verified symbols from remote peer");
         assert_eq!(res["content_hex"], hex::encode(&payload));

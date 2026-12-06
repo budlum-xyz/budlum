@@ -52,6 +52,7 @@ pub mod grants;
 pub mod holdings;
 pub mod keys;
 pub mod limits;
+pub mod lineage;
 pub mod live;
 pub mod live_broadcast;
 pub mod maintenance;
@@ -154,7 +155,7 @@ pub use replace::{
     ReplaceAttestation, ReplaceError, VerifiedCodecCandidate, FAST_PROBE_MIN_SAVINGS_BPS,
     MIN_REPLACE_ATTESTATIONS,
 };
-pub use rpc::{BudRpcService, BUD_RPC_METHODS};
+pub use rpc::{BudRpcService, BudRpcView, BUD_LOCAL_METHODS, BUD_RPC_METHODS};
 pub use seal::{
     open_sealed_chunk, open_sealed_object, open_sealed_object_with_profile,
     owner_consent_public_key, padme_padded_len, seal_object, seal_object_with_profile,
@@ -189,7 +190,7 @@ pub use video::{
 };
 pub use view::{
     collect_symbols_full_then_mobile, fallback_decode_public, view_from_network,
-    MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, RevealSessionManager, ViewBudError,
+    MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, ViewBudError,
     MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{

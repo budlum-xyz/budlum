@@ -477,3 +477,35 @@ refused for this reason.
 Trautwein et al., *A Closer Look into IPFS: Accessibility, Content, and
 Performance*, ACM POMACS 2024 (DOI 10.1145/3656015): measured corpus
 composition, by file count and by volume.
+
+## 6. User doors
+
+### RPC
+
+The chain actor owns one `BudRpcService` (`src/bud/rpc.rs`), and the server
+answers every `bud_storage*` method through it: the server only forwards, so
+there is no second copy of a storage read. Each method takes one JSON object
+as its single positional parameter, for example
+`{"method":"bud_storageGetObject","params":[{"object":"0x…"}]}`. A malformed
+or refused request answers `-32602`; any other refusal `-32000`.
+
+| method | answers |
+|---|---|
+| `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
+| `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight |
+| `bud_storageGetCustody` | what one validator holds |
+| `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
+| `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
+| `bud_storageGetNftObject` | the record an NFT names |
+| `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
+| `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
+| `bud_storageGetContent` | a paid public decode, refused for sealed objects |
+| `bud_storageGetText` | a line range of public text, at most 10 000 lines |
+| `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
+
+Writes are ordinary signed transactions (`BudTx`). The upload-gateway session
+methods, `bud_storageFetchBundle` and `bud_storageAuditRepairSymbol` are
+node-local and not served on the public RPC. The node never assembles frames
+of an object for a viewer and never holds a sealed object's plaintext: coding
+and sealing happen on the client. `every_storage_method_is_answered_by_the_storage_service`
+(`src/rpc/method_class.rs`) holds the declared set equal to the service's.

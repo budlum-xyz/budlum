@@ -516,7 +516,10 @@ mod tests {
             nft.content_id, cid,
             "the record's content id, length included"
         );
-        assert_eq!(nft.lineage_head, key);
+        assert_eq!(
+            nft_reg.lineage(minted.id).map(crate::bud::lineage::head_of),
+            Some(nft.lineage_head)
+        );
     }
 
     #[test]

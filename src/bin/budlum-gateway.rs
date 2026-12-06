@@ -860,7 +860,7 @@ impl BudRpcSource {
             let result = self.call_rpc(
                 url,
                 "bud_storageGetObject",
-                &serde_json::json!([commitment_hex]),
+                &serde_json::json!([{ "object": commitment_hex }]),
             )?;
             let status = result
                 .get("status")
@@ -982,12 +982,14 @@ impl ContentSource for BudRpcSource {
         let commitment_hex = hex::encode(content.object_commitment);
         self.verify_object_record(content, &commitment_hex)?;
 
-        let params = serde_json::json!({
+        // Every `bud_storage*` method takes one JSON object as its single
+        // positional parameter.
+        let params = serde_json::json!([{
             "payer": self.payer_hex,
             "object": commitment_hex,
             "receipt_id": self.receipt_id_hex,
             "fee_paid_atoms": self.fee_paid_atoms,
-        });
+        }]);
         let mut last_err = String::from("no rpc endpoint returned B.U.D. content");
         for url in &self.endpoints {
             match self.call_rpc(url, "bud_storageGetContent", &params) {
@@ -1046,7 +1048,7 @@ impl ContentSource for BudRpcSource {
             let result = self.call_rpc(
                 url,
                 "bud_storageGetObject",
-                &serde_json::json!([commitment_hex]),
+                &serde_json::json!([{ "object": commitment_hex }]),
             )?;
             let live = result.get("status").and_then(serde_json::Value::as_str) == Some("live");
             let sealed = result

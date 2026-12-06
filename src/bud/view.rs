@@ -1,27 +1,25 @@
-//! B.U.D. view flow, network reveal sessions, and paid fallback decoding.
+//! B.U.D. view flow and paid fallback decoding.
 //!
-//! Covers G1-G8 views (`bud_storageOpenReveal`, `bud_storageRevealFrames`,
-//! `bud_storageCloseReveal`) and paid public G8 fallback decoding (Section 6.5).
+//! A viewer collects symbols from the network and decodes on its own device
+//! (`view_from_network`); the node assembles nothing for it. The paid public
+//! fallback (`bud_storageGetContent`) is the one server-side decode.
 //! exposed for `BudRpcService`, `BudContentGateway`, and BNS/SocialFi viewers.
 //!
 //! Security invariants enforced here:
-//! 1. ** closure**: reveal sessions NEVER accept caller-supplied content bytes.
-//!    `open_reveal` fetches `>= k + 2` symbols strictly through [`NetworkSymbolSource`]
-//!    (querying Full holders first, then Mobile holders per G3) and verifies the
-//!    reconstructed object against `record.commitment` before emitting frames.
+//! 1. **Network closure**: a view never accepts caller-supplied content
+//!    bytes. Symbols come strictly through [`NetworkSymbolSource`] (Full
+//!    holders first, then Mobile holders) and the reconstructed object is
+//!    checked against `record.commitment`.
 //! 2. **G8 Paid Public Fallback (`bud-paid-view`)**: server-side fallback decoding
 //!    (`fallback_decode_public`) requires a [`PaidViewReceipt`] covering at least
 //!    `MIN_PAID_VIEW_FEE_ATOMS` and unconditionally refuses `ContentIdKind::Sealed`
 //!    (`ViewBudError::SealedFallbackForbidden`).
 
-use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
 use super::custody::{prove_segment_root, verify_segment_root, PathStep};
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::{FountainError, Symbol};
-use super::frame::{frames_for_object_bytes, BudFrame};
-use super::meter::Meter;
-use super::pipeline::{decode_object, view_public, view_sealed, ObjectRecord, PipelineError};
+use super::pipeline::{view_public, view_sealed, ObjectRecord, PipelineError};
 use super::placement::{Class, Share};
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots};
 use super::segment::Segmentation;
@@ -30,9 +28,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Minimum fee in BUD base units required for G8 validator fallback decoding
 /// (`0.0001 BUD` = `100` base units at `10^6` scale, Section 6.5 G8).
 pub const MIN_PAID_VIEW_FEE_ATOMS: u64 = 100;
-
-/// Maximum concurrent reveal sessions held in memory on one node.
-pub const MAX_REVEAL_SESSIONS: usize = 128;
 
 /// Proof of fee payment authorizing a G8 public fallback decode (`bud_storageGetContent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +67,19 @@ pub trait NetworkSymbolSource {
         _segment: u64,
     ) -> Option<([u8; 32], Vec<PathStep>)> {
         None
+    }
+
+    /// The same range as [`Self::fetch_holder_symbols`], each symbol with
+    /// its custody proof, when the source keeps proofs. Empty otherwise.
+    fn fetch_proven_symbols(
+        &self,
+        _holder: &Address,
+        _object: &ObjectKey,
+        _segment: u64,
+        _first_esi: u32,
+        _count: u32,
+    ) -> Vec<super::symbol_protocol::VerifiedSymbolItem> {
+        Vec::new()
     }
 }
 
@@ -202,10 +210,6 @@ pub enum ViewBudError {
     SealedFallbackForbidden,
     /// G8 fallback decode requires `fee_paid_atoms >= MIN_PAID_VIEW_FEE_ATOMS` for the target object.
     UnpaidFallbackView,
-    /// Too many open reveal sessions on this node.
-    TooManyRevealSessions,
-    /// Unknown reveal session ID.
-    UnknownRevealSession,
     /// Network holders did not return `k + 2` valid symbols to rebuild segment `u64`.
     InsufficientNetworkSymbols(u64),
     /// Pipeline commitment or content-id verification failed.
@@ -529,116 +533,6 @@ pub fn fallback_decode_public<N: NetworkSymbolSource>(
     Ok(view_public(&record, symbols)?)
 }
 
-const MAX_REVEAL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-
-struct RevealSession {
-    object: ObjectKey,
-    frames: Vec<BudFrame>,
-    retained_bytes: usize,
-}
-
-/// Node-local reveal session manager (`bud_storageOpenReveal`, `bud_storageRevealFrames`,
-/// `bud_storageCloseReveal`). Collects strictly from [`NetworkSymbolSource`].
-#[derive(Default)]
-pub struct RevealSessionManager {
-    next_id: u64,
-    sessions: BTreeMap<u64, RevealSession>,
-    retained_bytes: usize,
-}
-
-impl RevealSessionManager {
-    /// `bud_storageOpenReveal`: collect verified symbols from the network,
-    /// rebuild the BOF-1 object in memory (without writing to disk, G7), verify
-    /// `commit_object == object`, and prepare logical `BUDF` frames for paging.
-    ///
-    /// # Errors
-    ///
-    /// [`ViewBudError`] if `object` is unknown, session table is full, or
-    /// network holders do not supply enough valid symbols.
-    pub fn open_reveal<N: NetworkSymbolSource>(
-        &mut self,
-        registry: &BudRegistry,
-        object: &ObjectKey,
-        repair_per_segment: u32,
-        network: &N,
-    ) -> Result<u64, ViewBudError> {
-        if self.sessions.len() >= MAX_REVEAL_SESSIONS
-            || self.retained_bytes >= MAX_REVEAL_TOTAL_BYTES
-        {
-            return Err(ViewBudError::TooManyRevealSessions);
-        }
-        let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
-        let object_bytes = decode_object(&record, symbols).map_err(|e| match e {
-            PipelineError::SegmentMissing(idx) => ViewBudError::InsufficientNetworkSymbols(idx),
-            other => ViewBudError::Pipeline(other),
-        })?;
-        let mut parse_meter = Meter::for_object(record.object_len);
-        let _ = Object::decode(&object_bytes, &mut parse_meter).map_err(PipelineError::Object)?;
-        let frames = frames_for_object_bytes(&object_bytes, &record.profile, repair_per_segment)
-            .map_err(|_| ViewBudError::Pipeline(PipelineError::TooLarge))?;
-        let session_bytes = frames.iter().fold(0usize, |acc, f| {
-            acc.saturating_add(f.data.len())
-                .saturating_add(core::mem::size_of::<BudFrame>())
-        });
-        if self.retained_bytes.saturating_add(session_bytes) > MAX_REVEAL_TOTAL_BYTES {
-            return Err(ViewBudError::TooManyRevealSessions);
-        }
-
-        self.next_id = self.next_id.saturating_add(1);
-        let id = self.next_id;
-        self.retained_bytes = self.retained_bytes.saturating_add(session_bytes);
-        self.sessions.insert(
-            id,
-            RevealSession {
-                object: *object,
-                frames,
-                retained_bytes: session_bytes,
-            },
-        );
-        Ok(id)
-    }
-
-    /// `bud_storageRevealFrames`: read a bounded page of self-describing `BUDF`
-    /// frames (`offset..offset + limit`) from an open reveal session.
-    ///
-    /// # Errors
-    ///
-    /// [`ViewBudError::UnknownRevealSession`].
-    pub fn reveal_frames(
-        &self,
-        session_id: u64,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(ObjectKey, Vec<BudFrame>, usize), ViewBudError> {
-        let s = self
-            .sessions
-            .get(&session_id)
-            .ok_or(ViewBudError::UnknownRevealSession)?;
-        let capped = limit.min(64);
-        let total = s.frames.len();
-        let page = s
-            .frames
-            .get(offset..)
-            .map(|tail| tail.iter().take(capped).cloned().collect())
-            .unwrap_or_default();
-        Ok((s.object, page, total))
-    }
-
-    /// `bud_storageCloseReveal`: drop the reveal session from memory immediately.
-    ///
-    /// # Errors
-    ///
-    /// [`ViewBudError::UnknownRevealSession`].
-    pub fn close_reveal(&mut self, session_id: u64) -> Result<(), ViewBudError> {
-        let removed = self
-            .sessions
-            .remove(&session_id)
-            .ok_or(ViewBudError::UnknownRevealSession)?;
-        self.retained_bytes = self.retained_bytes.saturating_sub(removed.retained_bytes);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::fountain::SegmentEncoder;
@@ -705,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn bud_e2e_reveal_collects_from_network_and_enforces_paid_public_fallback() {
+    fn bud_e2e_view_collects_from_network_and_enforces_paid_public_fallback() {
         let mut reg = BudRegistry::with_full_custodians(4);
         let mut net = MemorySymbolNetwork::default();
 
@@ -715,23 +609,16 @@ mod tests {
             .unwrap();
         assert!(net.push_object(&reg, &pub_key, &pub_up.segments, &pub_up.segment_roots) >= 4);
 
-        // Reveal session fails if network has no symbols, succeeds when network holders serve.
+        // A view collects from the network: nothing without holders, the
+        // content once they serve.
         let empty_net = MemorySymbolNetwork::default();
-        let mut reveal_mgr = RevealSessionManager::default();
         assert!(matches!(
-            reveal_mgr.open_reveal(&reg, &pub_key, 2, &empty_net),
+            view_from_network(&reg, &pub_key, None, &empty_net),
             Err(ViewBudError::InsufficientNetworkSymbols(0))
         ));
-
-        let sid = reveal_mgr.open_reveal(&reg, &pub_key, 2, &net).unwrap();
-        let (obj, frames, total) = reveal_mgr.reveal_frames(sid, 0, 16).unwrap();
-        assert_eq!(obj, pub_key);
-        assert!(!frames.is_empty());
-        assert_eq!(frames.len(), total.min(16));
-        reveal_mgr.close_reveal(sid).unwrap();
         assert_eq!(
-            reveal_mgr.reveal_frames(sid, 0, 4),
-            Err(ViewBudError::UnknownRevealSession)
+            view_from_network(&reg, &pub_key, None, &net).unwrap(),
+            b"network-collected reveal payload"
         );
 
         let receipt_id = [0xA5; 32];
@@ -828,10 +715,14 @@ mod tests {
 
         assert_eq!(view_from_network(&reg, &key, None, &net).unwrap(), payload);
 
-        let mut reveal_mgr = RevealSessionManager::default();
-        let sid = reveal_mgr.open_reveal(&reg, &key, 2, &net).unwrap();
-        let (_, frames, _) = reveal_mgr.reveal_frames(sid, 0, 64).unwrap();
-        let mut meter = Meter::for_object(1 << 20);
+        // The optical path is built on the viewer's device from the same
+        // collected symbols: object bytes, then frames, then back.
+        let (record, symbols) = collect_symbols_full_then_mobile(&reg, &key, &net).unwrap();
+        let object_bytes = super::super::pipeline::decode_object(&record, symbols).unwrap();
+        let frames =
+            super::super::frame::frames_for_object_bytes(&object_bytes, &record.profile, 2)
+                .unwrap();
+        let mut meter = super::super::meter::Meter::for_object(1 << 20);
         let extracted = super::super::two_path::extract_object_from_frames(
             &frames,
             &up.record.commitment,
@@ -947,9 +838,6 @@ mod tests {
             view_from_network(&reg, &old_key, None, &net).unwrap(),
             payload
         );
-        let mut reveal = RevealSessionManager::default();
-        let sid = reveal.open_reveal(&reg, &old_key, 1, &net).unwrap();
-        reveal.close_reveal(sid).unwrap();
         assert_eq!(
             fallback_decode_public(
                 &reg,

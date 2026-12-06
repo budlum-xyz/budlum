@@ -77,6 +77,10 @@ pub struct NftRegistry {
     /// Owner -> set of `nft_ids`
     pub ownership: BTreeMap<Address, Vec<u64>>,
     pub next_id: u64,
+    /// The links of every live NFT's lineage chain, mint first. A burned
+    /// NFT leaves nothing behind: its links go with it.
+    #[serde(default)]
+    pub lineages: BTreeMap<u64, Vec<crate::bud::lineage::Transition>>,
 }
 
 impl NftRegistry {
@@ -153,6 +157,14 @@ impl NftRegistry {
         if self.nfts.contains_key(&id) {
             return Err(NftError::DuplicateId);
         }
+        let mint_link = crate::bud::lineage::Transition {
+            kind: crate::bud::lineage::TransitionKind::Mint,
+            old_object: [0u8; 32],
+            new_object: object,
+            content_id,
+            epoch,
+            generation: 0,
+        };
         let nft = Nft {
             id,
             owner,
@@ -161,10 +173,15 @@ impl NftRegistry {
             visibility,
             meta_commitment,
             minted_at_epoch: epoch,
-            lineage_head: object,
+            lineage_head: crate::bud::lineage::next_head(
+                &crate::bud::lineage::GENESIS_HEAD,
+                &mint_link,
+            ),
+            generation: 0,
             public_meta,
         };
         self.nfts.insert(id, nft);
+        self.lineages.insert(id, vec![mint_link]);
         self.ownership.entry(owner).or_default().push(id);
         // The counter saturates at the terminal id instead of wrapping: at
         // `u64::MAX` the increment stays put, the terminal id remains live
@@ -269,8 +286,10 @@ impl NftRegistry {
         let cid = nft.content_id;
 
         // Remove from everywhere; an emptied ownership list drops its key
-        // for the same reason `transfer` drops it.
+        // for the same reason `transfer` drops it. The lineage goes too: an
+        // NFT burned without a successor leaves nothing behind.
         self.nfts.remove(&id);
+        self.lineages.remove(&id);
         if let Some(list) = self.ownership.get_mut(owner) {
             list.retain(|&x| x != id);
             if list.is_empty() {
@@ -284,6 +303,87 @@ impl NftRegistry {
     #[must_use]
     pub fn get_nft(&self, id: u64) -> Option<&Nft> {
         self.nfts.get(&id)
+    }
+
+    /// The links of an NFT's lineage chain, mint first.
+    #[must_use]
+    pub fn lineage(&self, id: u64) -> Option<&[crate::bud::lineage::Transition]> {
+        self.lineages.get(&id).map(Vec::as_slice)
+    }
+
+    /// Move an NFT to another object and add the link to its lineage: a
+    /// rebind or a succession keeps the content id (a succession also
+    /// raises the generation), a publish goes from sealed to public and a
+    /// reseal from public to sealed. The new content id must fit the
+    /// metadata: a publish opens empty public metadata, a reseal takes the
+    /// sealed block's commitment.
+    ///
+    /// # Errors
+    ///
+    /// [`NftError::NotFound`], [`NftError::LineageRefused`] for a link the
+    /// chain rules refuse or a chain at its bound, and
+    /// [`NftError::MetaMismatch`] for a reseal without a commitment.
+    ///
+    /// WIRING: the publish, reseal and succession transactions call this;
+    /// until they land no transaction moves an NFT.
+    pub fn rebind(
+        &mut self,
+        id: u64,
+        kind: crate::bud::lineage::TransitionKind,
+        new_object: [u8; 32],
+        new_content_id: ContentId,
+        epoch: u64,
+        sealed_meta: Option<[u8; 32]>,
+    ) -> Result<[u8; 32], NftError> {
+        use crate::bud::lineage::{next_head, verify_chain, Transition, TransitionKind};
+        let nft = self.nfts.get(&id).ok_or(NftError::NotFound)?;
+        let links = self.lineages.get(&id).cloned().unwrap_or_default();
+        let generation = if kind == TransitionKind::Succession {
+            nft.generation.saturating_add(1)
+        } else {
+            nft.generation
+        };
+        let link = Transition {
+            kind,
+            old_object: nft.object,
+            new_object,
+            content_id: new_content_id,
+            epoch,
+            generation,
+        };
+        if matches!(kind, TransitionKind::Mint | TransitionKind::Burn) {
+            return Err(NftError::LineageRefused);
+        }
+        let head = next_head(&nft.lineage_head, &link);
+        let mut extended = links;
+        extended.push(link);
+        verify_chain(&extended, &head).map_err(|_| NftError::LineageRefused)?;
+        let (visibility, meta_commitment, public_meta) = match kind {
+            TransitionKind::Publish => {
+                let meta = PublicMeta {
+                    luminance: 1000,
+                    ..PublicMeta::default()
+                };
+                (NftVisibility::Public, meta.commitment(), Some(meta))
+            }
+            TransitionKind::Reseal => {
+                let commitment = sealed_meta
+                    .filter(|c| *c != [0u8; 32] && new_content_id.len == 0)
+                    .ok_or(NftError::MetaMismatch)?;
+                (NftVisibility::Sealed, commitment, None)
+            }
+            _ => (nft.visibility, nft.meta_commitment, nft.public_meta.clone()),
+        };
+        let nft = self.nfts.get_mut(&id).ok_or(NftError::NotFound)?;
+        nft.object = new_object;
+        nft.content_id = new_content_id;
+        nft.lineage_head = head;
+        nft.generation = generation;
+        nft.visibility = visibility;
+        nft.meta_commitment = meta_commitment;
+        nft.public_meta = public_meta;
+        self.lineages.insert(id, extended);
+        Ok(head)
     }
 
     /// Return whether `signer` currently owns a live `SocialFi` NFT whose
@@ -341,6 +441,7 @@ impl NftRegistry {
             hasher.update(nft.meta_commitment);
             hasher.update(nft.minted_at_epoch.to_le_bytes());
             hasher.update(nft.lineage_head);
+            hasher.update(nft.generation.to_le_bytes());
             // The None/Some distinction and every variable-length field carry
             // an explicit marker and a u64 length prefix (not usize: four
             // bytes on a 32-bit target, eight on a 64-bit one).
@@ -847,7 +948,10 @@ mod tests {
         assert_eq!(nft.author_name(), None);
         assert_eq!(nft.luminance(), None);
         assert_eq!(nft.meta_commitment, meta_commitment);
-        assert_eq!(nft.lineage_head, nft.object);
+        assert_eq!(
+            reg.lineage(id).map(crate::bud::lineage::head_of),
+            Some(nft.lineage_head)
+        );
 
         // Nothing open can be added to it afterwards, and the refusals leave
         // the registry root where it was.

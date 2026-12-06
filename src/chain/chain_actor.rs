@@ -209,6 +209,13 @@ pub enum ChainCommand {
         Vec<crate::bud::registry::NftId>,
         oneshot::Sender<Vec<serde_json::Value>>,
     ),
+    /// One `bud_storage*` request, answered by the actor's
+    /// [`crate::bud::rpc::BudRpcService`].
+    BudRpc {
+        method: String,
+        params: serde_json::Value,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     BudStoreVerifiedSymbols {
         holder: [u8; 32],
         object: [u8; 32],
@@ -1328,6 +1335,26 @@ impl ChainHandle {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// Answer one `bud_storage*` request through the node's B.U.D. RPC
+    /// service. The outer error means the actor is gone; the inner one is
+    /// the service's refusal.
+    pub async fn bud_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Result<serde_json::Value, String>, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudRpc {
+                method: method.to_string(),
+                params,
+                reply,
+            })
+            .await
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// Resolve a batch of B.U.D. NFT bindings (`NftId`) in a single actor turn.
@@ -2766,6 +2793,9 @@ impl ChainHandle {
 pub struct ChainActor {
     blockchain: Blockchain,
     rx: mpsc::Receiver<ChainCommand>,
+    /// The node's B.U.D. RPC service: the one answer to every
+    /// `bud_storage*` method the server declares.
+    bud_rpc: crate::bud::rpc::BudRpcService,
 }
 
 impl ChainActor {
@@ -2787,7 +2817,14 @@ impl ChainActor {
 
     pub fn new(blockchain: Blockchain) -> (Self, ChainHandle) {
         let (tx, rx) = mpsc::channel(1000);
-        (Self { blockchain, rx }, ChainHandle { tx })
+        (
+            Self {
+                blockchain,
+                rx,
+                bud_rpc: crate::bud::rpc::BudRpcService::default(),
+            },
+            ChainHandle { tx },
+        )
     }
 
     /// Proof for one account, drawn from the consensus accounts tree the
@@ -3174,6 +3211,33 @@ impl ChainActor {
                         other => other,
                     };
                     let _ = tx.send(self.blockchain.state.bud.query_json(&query));
+                }
+                ChainCommand::BudRpc {
+                    method,
+                    params,
+                    reply,
+                } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let view = crate::bud::rpc::BudRpcView {
+                        registry: &self.blockchain.state.bud,
+                        nfts: Some(&self.blockchain.state.nft_registry),
+                        epoch: self.blockchain.state.epoch_index,
+                    };
+                    // The handle is the RPC server's door: only the methods
+                    // the public RPC serves pass. The upload sessions and the
+                    // custody streams stay with the node-local gateway.
+                    let res = if crate::bud::BUD_RPC_METHODS.contains(&method.as_str()) {
+                        let source = self.blockchain.bud_symbol_source();
+                        self.bud_rpc
+                            .handle_in(&method, &params, view, &source, now_sec)
+                    } else if crate::bud::BUD_LOCAL_METHODS.contains(&method.as_str()) {
+                        Err(format!("`{method}` is node-local and not served here"))
+                    } else {
+                        Err(format!("unknown B.U.D. RPC method `{method}`"))
+                    };
+                    let _ = reply.send(res);
                 }
                 ChainCommand::GetBudNfts(nfts, tx) => {
                     let values = nfts

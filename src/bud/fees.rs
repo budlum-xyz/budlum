@@ -125,9 +125,15 @@ impl FeeRecord {
     /// redundancy the network adds and are not charged to the uploader.
     #[must_use]
     pub fn from_rule(record: &ObjectRecord) -> Self {
-        let symbol_bytes = u64::from(record.profile.symbol_size);
-        let Some(seg) = super::segment::Segmentation::new(record.object_len, &record.profile)
-        else {
+        Self::from_layout(record.object_len, &record.profile)
+    }
+
+    /// [`Self::from_rule`] for an object of `object_len` bytes under
+    /// `profile`, before any record exists: what a storage plan quotes.
+    #[must_use]
+    pub fn from_layout(object_len: u64, profile: &super::limits::Profile) -> Self {
+        let symbol_bytes = u64::from(profile.symbol_size);
+        let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
             return Self::default();
         };
         let symbols = (0..seg.count()).fold(0u64, |acc, i| {

@@ -1528,8 +1528,8 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
     };
     use crate::bud::{
         open_sealed_object_with_profile, seal_proof_witness, sealed_key_commitment,
-        sealed_plaintext_root, BudRpcService, ConsentProof, ContentKey, DeletionSet, Meter,
-        ObjectVisibility, SealBudError, SEAL_SALT_LEN,
+        sealed_plaintext_root, ConsentProof, ContentKey, DeletionSet, Meter, ObjectVisibility,
+        SealBudError, SEAL_SALT_LEN,
     };
     use crate::light_client::{RemoteMerkleStep, RemoteStateView, VerifiedCheckpoint};
     use crate::privacy::{EscrowCommittee, ThresholdEscrow, THRESHOLD_ESCROW_N};
@@ -1553,8 +1553,6 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         open_sealed_object_with_profile(&obj, &manifest, &key, &mut meter).unwrap(),
         raw
     );
-    let rpc = BudRpcService::default();
-    assert!(rpc.archival_candidates(100).is_empty());
 
     // 2. ThresholdEscrow open on testnet committee.
     let testnet_chain = crate::core::chain_config::Network::Testnet

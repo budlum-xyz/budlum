@@ -11001,6 +11001,20 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
         first_esi: u32,
         count: u32,
     ) -> Vec<crate::bud::fountain::Symbol> {
+        self.fetch_proven_symbols(holder, object, segment, first_esi, count)
+            .into_iter()
+            .map(|item| item.symbol)
+            .collect()
+    }
+
+    fn fetch_proven_symbols(
+        &self,
+        holder: &crate::bud::registry::Address,
+        object: &crate::bud::registry::ObjectKey,
+        segment: u64,
+        first_esi: u32,
+        count: u32,
+    ) -> Vec<crate::bud::symbol_protocol::VerifiedSymbolItem> {
         use crate::bud::symbol_protocol::{verify_item_against_entry, MAX_SYMBOLS_PER_REQUEST};
         let Some((live_key, _)) = self.registry.resolve_live_object(object) else {
             return Vec::new();
@@ -11025,7 +11039,7 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
                 chunk,
             );
             for item in mem_resp.items {
-                collected.insert(item.symbol.esi, item.symbol);
+                collected.insert(item.symbol.esi, item);
             }
             if let Some(store) = self.storage {
                 if let Ok(disk_items) =
@@ -11035,7 +11049,7 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
                         if !collected.contains_key(&item.symbol.esi)
                             && verify_item_against_entry(&view, holder, segment, &item).is_ok()
                         {
-                            collected.insert(item.symbol.esi, item.symbol);
+                            collected.insert(item.symbol.esi, item);
                         }
                     }
                 }
