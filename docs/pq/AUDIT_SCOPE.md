@@ -77,17 +77,15 @@ alarm effect tests per level.
 
 Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the Handoff Certificate
-(`src/consensus/handoff.rs`), Anchor V2 and its ledger
-(`src/settlement/pq_anchor.rs`, `pq_anchor_verify.rs`, `anchor_ledger.rs`,
-`anchor_production.rs`), the Root Seal (`src/settlement/root_seal.rs`), the
-cold committee (`src/settlement/cold_quorum.rs`), resealing
-(`src/settlement/reseal.rs`), and regeneration
-(`src/domain/pq_canonical.rs`, `regen_health.rs`, `regen_mempool.rs`,
-`regeneration_stage.rs`).
+(`src/consensus/handoff.rs`), and regeneration from the three levels of locked
+dual finality (`src/domain/pq_canonical.rs`: deep lock, LDF certificate, block
+lock), `regen_health.rs`, `regen_mempool.rs`, `regeneration_stage.rs`. Anchor
+V2, the Root Seal, the cold committee and resealing were removed; the deep lock
+of package A10 replaces them.
 
-Threat: a witness deleted before finality, a below-threshold anchor or handoff
-accepted, a node regenerated onto a fork from a classical or unsigned source,
-an honest block lost during a lattice-alarm reseal.
+Threat: a witness deleted before finality, a below-threshold handoff accepted,
+a node regenerated onto a fork from a classical or unsigned source, a deep lock
+taken without the bridge rule.
 
 Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
 

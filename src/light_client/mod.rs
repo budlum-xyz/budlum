@@ -275,8 +275,9 @@ pub enum TrustMode {
     /// The validator majority: the trusted set's finality certificates (BLS
     /// and ML-DSA-65 QC) and, across set changes, the handoff chain.
     Committee,
-    /// The Budlum anchor key ledger: the last PQ anchor and the root seal.
-    Anchor,
+    /// The deep lock chain: the hourly deep lock followed through the
+    /// bridge rule (`crate::ldf::deep_lock::LightClient`).
+    DeepLock,
 }
 
 impl TrustMode {
@@ -285,7 +286,9 @@ impl TrustMode {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::Committee => "committee mode: trusts a two-thirds majority of the validator set",
-            Self::Anchor => "anchor mode: trusts the Budlum anchor key ledger",
+            Self::DeepLock => {
+                "deep lock mode: trusts the chain of deep locks from its first record"
+            }
         }
     }
 }

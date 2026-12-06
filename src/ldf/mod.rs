@@ -36,7 +36,7 @@ pub mod witness;
 pub mod work_lane;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use core::fmt;
 

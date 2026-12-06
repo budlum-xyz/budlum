@@ -1,7 +1,7 @@
 //! The post-quantum measurement tables.
 //!
 //! `cargo run --release --example pq_measure -- tables` prints the deterministic tables
-//! (sizes, QC blobs, signature capacity, daily seal traffic) as Markdown. `-- timings`
+//! (sizes, QC blobs, signature capacity, daily deep lock traffic) as Markdown. `-- timings`
 //! prints the timing table, which depends on the machine and is therefore uploaded as a
 //! CI artifact and never compared by `pq-measure --check`. The `pq-measure` tool in
 //! `xtask/tools` splices the first output into `docs/pq/MEASUREMENTS.md`.
@@ -16,16 +16,13 @@ use budlum_core::crypto::composite::{
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::pq;
 use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SuiteId, SCHEMES, SUITES};
-use budlum_core::settlement::pq_anchor::ANCHOR_INTERVAL;
-use budlum_core::settlement::root_seal::ROOT_SEAL_INTERVAL;
+use budlum_core::ldf::params::{quorum, LaneParam, LaneParams};
 use ed25519_dalek::{Signer, SigningKey};
 
 /// The body budget of, in bytes.
 const BODY_BUDGET: usize = 1_000_000;
-/// The shortest block interval the consensus accepts (`MIN_BLOCK_INTERVAL_MS`).
-const MIN_BLOCK_INTERVAL_MS: u64 = 1_000;
-/// Anchor signatures per anchor.
-const ANCHOR_SIGNATURES: usize = 2;
+/// Lane sizes the deep lock table covers (both lanes the same size).
+const LANE_SIZES: [u64; 4] = [50, 100, 200, 512];
 /// Hot validator counts the QC table covers.
 const VALIDATOR_COUNTS: [usize; 6] = [50, 100, 200, 512, 750, 1000];
 
@@ -140,40 +137,31 @@ fn qc_table(out: &mut String) {
 }
 
 fn daily_table(out: &mut String) {
-    out.push_str("### Daily seal traffic\n\n");
-    let blocks_per_day = 86_400_000 / MIN_BLOCK_INTERVAL_MS;
-    let anchors = blocks_per_day / ANCHOR_INTERVAL;
-    let seals = blocks_per_day / ROOT_SEAL_INTERVAL;
-    let ml87 = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::ML_DSA_87)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let slh = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::SLH_DSA_SHAKE_256S)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let anchor_sig_bytes = ANCHOR_SIGNATURES * ml87;
+    out.push_str("### Daily deep lock traffic\n\n");
+    let interval_secs = LaneParams::default().get(LaneParam::DeepLockIntervalSecs);
+    let per_day = 86_400 / interval_secs.max(1);
+    let sig_len = |id: SchemeId| {
+        SCHEMES
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.signature_len)
+            .unwrap_or(0) as u64
+    };
+    let bpqs2 = sig_len(SchemeId::BPQS2_L5_H24);
+    let lms = sig_len(SchemeId::LMS_SHA256_M32_H20_W8);
     let _ = writeln!(
         out,
-        "At the shortest accepted block interval ({MIN_BLOCK_INTERVAL_MS} ms) a day has {blocks_per_day} blocks, so the figures are the most a day can carry. The anchor interval is {ANCHOR_INTERVAL} blocks and the Root Seal interval {ROOT_SEAL_INTERVAL} blocks.\n"
+        "A deep lock closes every {interval_secs} s, so a day has {per_day}. A record carries the quorum of each lane: one BPQS-2 opening ({bpqs2} bytes) per signing-lane signer and one LMS attestation ({lms} bytes) per work-lane seat. Computed from the scheme table, not measured.\n"
     );
     out.push_str(
-        "| Item | Per day | Signature bytes each | Signature bytes per day |\n|---|---|---|---|\n",
+        "| Lane size | Quorum | Signature bytes per record | Signature bytes per day |\n|---|---|---|---|\n",
     );
-    let _ = writeln!(
-        out,
-        "| Anchor (2 x ML-DSA-87) | {anchors} | {anchor_sig_bytes} | {} |",
-        anchors * anchor_sig_bytes as u64
-    );
-    let _ = writeln!(
-        out,
-        "| Root Seal (SLH-DSA-SHAKE-256s) | {seals} | {slh} | {} |",
-        seals * slh as u64
-    );
-    out.push_str("| Handoff Certificate | n/a | n/a | n/a |\n\n");
-    out.push_str("Signature bytes only: the digests, indices and headers of each record are not counted.\n\n");
+    for n in LANE_SIZES {
+        let q = quorum(n);
+        let record = q * (bpqs2 + lms);
+        let _ = writeln!(out, "| {n} | {q} | {record} | {} |", record * per_day);
+    }
+    out.push_str("\nSignature bytes only: the snapshots, digests and bridge signatures of each record are not counted.\n\n");
 }
 
 fn median(mut samples: Vec<f64>) -> f64 {
@@ -219,13 +207,13 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     let slh = SchemeId::SLH_DSA_SHAKE_256S;
     let slh_seed = vec![9u8; pq::slh_dsa_seed_len(slh).map_err(|e| e.to_string())?];
     let slh_pk = pq::slh_dsa_public_key(slh, &slh_seed).map_err(|e| e.to_string())?;
-    let slh_sig =
-        pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None).map_err(|e| e.to_string())?;
+    let slh_sig = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::RECOVERY_V1, None)
+        .map_err(|e| e.to_string())?;
     timing_row(out, "slh-dsa-shake-256s sign", 3, || {
-        let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None);
+        let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::RECOVERY_V1, None);
     });
     timing_row(out, "slh-dsa-shake-256s verify", 100, || {
-        let _ = pq::verify(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
+        let _ = pq::verify(slh, &slh_pk, message, ctx::RECOVERY_V1, &slh_sig);
     });
     let ed = SigningKey::from_bytes(&[5u8; 32]);
     let ed_sig = ed.sign(message);

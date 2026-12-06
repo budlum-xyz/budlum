@@ -1715,8 +1715,8 @@ impl ChainHandle {
         rx.await.unwrap_or(serde_json::Value::Null)
     }
 
-    /// The latest Root Seal height and the latest verified anchor at or below
-    /// `live`.
+    /// The latest deep lock height and the latest verified LDF certificate at
+    /// or below `live`.
     pub async fn pq_sealed_heights(&self, live: u64) -> (Option<u64>, Option<u64>) {
         let (tx, rx) = oneshot::channel();
         let _ = self

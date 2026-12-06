@@ -195,7 +195,7 @@ fn deliver_message(
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind))
+                .unwrap_or_else(|| domain_quantum_class(&domain.kind))
         });
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
@@ -317,6 +317,34 @@ pub enum CommitmentOutcome {
 /// # Errors
 ///
 /// The rule that failed.
+/// The quantum class of one domain by its consensus kind: the composite
+/// classical plus post-quantum blocks of `PoS`, BFT and `PoA` are lattice based,
+/// proof of work and zk proofs are hash based, and a kind the node cannot
+/// assess counts as classical (the weakest reading, never the strongest).
+#[must_use]
+pub const fn domain_quantum_class(
+    kind: &crate::domain::ConsensusKind,
+) -> crate::crypto::facts::QuantumClass {
+    use crate::crypto::facts::QuantumClass;
+    use crate::domain::ConsensusKind;
+    match kind {
+        ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::PoA => QuantumClass::Lattice,
+        ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
+        _ => QuantumClass::Classical,
+    }
+}
+
+/// The weakest class among the given consensus kinds. With no domain at all
+/// the chain's own composite signatures are the only evidence: lattice.
+pub fn weakest_domain_class<'a>(
+    kinds: impl Iterator<Item = &'a crate::domain::ConsensusKind>,
+) -> crate::crypto::facts::QuantumClass {
+    kinds
+        .map(domain_quantum_class)
+        .min()
+        .unwrap_or(crate::crypto::facts::QuantumClass::Lattice)
+}
+
 pub fn validate_domain_registration(domain: &ConsensusDomain) -> Result<(), String> {
     if domain.id == 0 {
         return Err("Consensus domain id 0 is reserved".into());

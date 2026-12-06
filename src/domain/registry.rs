@@ -609,9 +609,10 @@ impl ConsensusDomainRegistry {
             if domain.status != DomainStatus::Active {
                 continue;
             }
-            let class = self.observed(id).quantum_class().unwrap_or_else(|| {
-                crate::settlement::pq_anchor::domain_quantum_class(&domain.kind)
-            });
+            let class = self
+                .observed(id)
+                .quantum_class()
+                .unwrap_or_else(|| crate::settlement::domains::domain_quantum_class(&domain.kind));
             if class == QuantumClass::Classical {
                 if let Some(domain) = self.domains.get_mut(&id) {
                     domain.status = DomainStatus::Frozen;

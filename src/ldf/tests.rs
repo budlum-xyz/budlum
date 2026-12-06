@@ -43,7 +43,7 @@ use crate::crypto::lms::counter::CounterState;
 use crate::crypto::lms::params::{LmsType, OtsType};
 use crate::crypto::lms::tree::{PrivateKey as LmsPrivateKey, PublicKey as LmsPublicKey};
 
-const CHAIN: u64 = 7;
+pub(crate) const CHAIN: u64 = 7;
 const WEIGHT: u64 = 10;
 const LOCK_TIP: [u8; 32] = [9; 32];
 
@@ -51,13 +51,13 @@ fn profile() -> Profile {
     Profile::test_only(7).expect("test profile")
 }
 
-struct SigningValidator {
+pub(crate) struct SigningValidator {
     id: [u8; 32],
     key: ConsensusKey,
     signer: Signer<MemoryStore>,
 }
 
-fn signing_validator(n: u8, era: u32, era_start: u64) -> SigningValidator {
+pub(crate) fn signing_validator(n: u8, era: u32, era_start: u64) -> SigningValidator {
     let era_key = EraKey::generate(profile(), &[n; 32], era);
     let pk = era_key.public_key();
     let signer = Signer::open(era_key, MemoryStore::default(), None).expect("open signer");
@@ -68,13 +68,13 @@ fn signing_validator(n: u8, era: u32, era_start: u64) -> SigningValidator {
     }
 }
 
-struct WorkMember {
+pub(crate) struct WorkMember {
     id: [u8; 32],
     sk: LmsPrivateKey,
-    pk: LmsPublicKey,
+    pub(crate) pk: LmsPublicKey,
 }
 
-fn work_member(n: u8) -> WorkMember {
+pub(crate) fn work_member(n: u8) -> WorkMember {
     let mut i = [0u8; 16];
     i[0] = n;
     let sk = LmsPrivateKey::generate(LmsType::H5, OtsType::W8, i, &[n.wrapping_add(100); 32]);
@@ -86,7 +86,7 @@ fn work_member(n: u8) -> WorkMember {
     }
 }
 
-fn members(set: &[SigningValidator]) -> Vec<SigningMember> {
+pub(crate) fn members(set: &[SigningValidator]) -> Vec<SigningMember> {
     set.iter()
         .map(|v| SigningMember {
             weight: WEIGHT,
@@ -95,7 +95,7 @@ fn members(set: &[SigningValidator]) -> Vec<SigningMember> {
         .collect()
 }
 
-fn seats(committee: &[WorkMember]) -> Vec<WorkSeat> {
+pub(crate) fn seats(committee: &[WorkMember]) -> Vec<WorkSeat> {
     committee
         .iter()
         .enumerate()
@@ -116,7 +116,7 @@ fn bitmap(signers: &[u32]) -> Vec<u8> {
 
 /// Build a certificate for `height` signed by `signers` (signing-lane set
 /// indices) and attested by `attesters` (committee seats).
-fn certify(
+pub(crate) fn certify(
     set: &mut [SigningValidator],
     committee: &mut [WorkMember],
     signers: &[u32],
@@ -188,7 +188,7 @@ fn certify(
     (cert, openings)
 }
 
-fn four_and_four() -> (Vec<SigningValidator>, Vec<WorkMember>) {
+pub(crate) fn four_and_four() -> (Vec<SigningValidator>, Vec<WorkMember>) {
     (
         (0..4).map(|n| signing_validator(n, 0, 0)).collect(),
         (0..4).map(work_member).collect(),
@@ -371,14 +371,14 @@ fn a_second_attestation_is_evidence_only_for_another_checkpoint_hash() {
     assert_eq!(conflicting.check(&committee[0].pk), Ok(0));
 }
 
-fn small_ladder() -> LadderParams {
+pub(crate) fn small_ladder() -> LadderParams {
     LadderParams {
         ticks: 1 << 16,
         checkpoints: 16,
     }
 }
 
-fn lock_for(
+pub(crate) fn lock_for(
     member: &mut WorkMember,
     signer: u32,
     rank: u8,
@@ -727,7 +727,7 @@ fn hash_double_signatures_wait_out_the_delay_and_any_alarm() {
     assert!(q.is_empty());
 }
 
-fn record(
+pub(crate) fn record(
     set: &mut [SigningValidator],
     committee: &mut [WorkMember],
     height: u64,

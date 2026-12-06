@@ -62,7 +62,7 @@ yet carries `planned:` and status `none`.
 
 | ID | Layer | Rung | Status | Evidence | Statement |
 |---|---|---|---|---|---|
-| INV-01 | signatures | I-1 | none | `planned: ` | No transaction, block, vote, evidence, anchor, certificate or snapshot is accepted on a classical signature alone on mainnet. |
+| INV-01 | signatures | I-1 | none | `planned: ` | No transaction, block, vote, evidence, certificate, deep lock or snapshot is accepted on a classical signature alone on mainnet. |
 | INV-02 | signatures | I-1 | none | `planned: ` | Every signed payload signs its scheme id, its suite and its domain tag. |
 | INV-03 | signatures | I-1 | none | `planned: ` | A scheme is never inferred from a length. |
 | INV-04 | hashes | I-1 | none | `planned: ` | Every hash output that binds security is at least 256 bits wide. |
@@ -71,10 +71,10 @@ yet carries `planned:` and status `none`.
 | INV-07 | signatures | I-1 | none | `planned: ` | The recovery path is open only while the ML-DSA family is `Disabled`. |
 | INV-08 | transport | I-2 | none | `planned: ` | No TLS or Noise session on mainnet is established with X25519 alone. |
 | INV-09 | consensus | I-3 | none | `planned: ` | A verified canary proof changes the state in the same block on every node. |
-| INV-10 | consensus | I-1 | none | `planned: ` | An anchor and a handover certificate are never accepted with fewer signatures than the threshold. |
+| INV-10 | consensus | I-1 | none | `planned: ` | A deep lock and a handover certificate are never accepted with fewer signatures than the threshold. |
 | INV-11 | claims | I-0 | I-0 | `gate:pq-claims-are-backed` | No quantum claim stands in the repository without a claim id. |
 | INV-12 | code | I-0 | I-0 | `gate:no-constant-security-verdicts` | No security verdict function returns a constant result. |
-| INV-13 | regeneration | I-3 | none | `planned: ` | A regeneration target is only a stage that matches a post-quantum seal valid under the current alarm state. |
+| INV-13 | regeneration | I-3 | none | `planned: ` | A regeneration target is only a stage that matches a hash-based LDF seal (deep lock, LDF certificate or block lock) valid under the current alarm state. |
 | INV-14 | regeneration | I-3 | none | `planned: ` | Regeneration never deletes a canonical block, a sealable block or a valid mempool transaction. |
 | INV-15 | consensus | I-0 | I-0 | `test:neither_lane_alone_finalises_and_both_quorums_bind` | A certificate without the quorum of either lane is refused. |
 | INV-16 | signatures | I-0 | I-0 | `test:file_store_survives_a_crash_drops_a_torn_tail_and_detects_a_restored_backup`, `test:sign_once_returns_the_stored_signature_and_refuses_a_second_message` | A BPQS-2 leaf never signs two messages, across a crash and a restored backup. |

@@ -472,42 +472,6 @@ const BUDGETS: &[Budget] = &[
         reason: "the scheme registry row (id, lengths, family) mirrors the table format; an alias would add a second name for the same wire shape",
     },
     Budget {
-        file: "src/domain/pq_canonical.rs",
-        lint: "clippy::expect_used",
-        count: 2,
-        reason: "canonical fixtures are fixed constants written at authoring time; every adversary-facing read in this module still returns Result, and a fixture that fails to parse is a repository bug the panic should name loudly",
-    },
-    Budget {
-        file: "src/settlement/anchor_ledger.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the embedded anchor ledger parses at construction where there is no Result channel yet; the runtime entries all arrive through the verified emission path that returns errors",
-    },
-    Budget {
-        file: "src/settlement/anchor_production.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the production envelope tuple is fixed by the ceremony format; an alias would name the same shape twice and drift from the format table",
-    },
-    Budget {
-        file: "src/settlement/cold_quorum.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the cold-quorum roster shape (signers, keys, threshold) is fixed by the protocol table; a local alias would be a second definition",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the reseal fixture constants parse at authoring time; the adversarial path through this module returns Result",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the reseal envelope tuple mirrors the wire format field for field",
-    },
-    Budget {
         file: "src/persistence/db.rs",
         lint: "dead_code",
         count: 1,

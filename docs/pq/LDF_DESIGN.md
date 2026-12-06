@@ -251,7 +251,15 @@ The authoritative table is `LaneParam::bound` in `src/ldf/params.rs`; this table
 
 Implemented in this tree with tests: BPQS-2, LMS, the delay ladder, the LDF core in `src/ldf`,
 the scheme registry rows, `AuthPolicy`, the dual-lane decision rule, the guardrails, the new
-proposal types and their state, the canary puzzles and alarm rows.
+proposal types and their state, the canary puzzles and alarm rows, and the mainnet lane key
+types (`src/crypto/mainnet_policy.rs`).
+
+Removed: Anchor V2 with its key ledger and production pipeline, the Root Seal, resealing,
+the cold committee and cold wallet, the notary built on anchors and seals, and their context
+strings. The state recovery source (`src/domain/pq_canonical.rs`) is bound to the three LDF
+levels instead: Polyp is the deep lock, taken only from the start of the chain of deep locks
+and through the bridge rule; Ephyra is the LDF certificate; Medusa is the block lock. A level
+the chain does not produce yet has no entry, so the recovery tick alarms instead of reverting.
 
 Not yet on the chain's live path: the block-header fields of the lock, `GlobalBlockHeader`
 version 12, the node running both lanes, the witness gossip channel and the deep-lock archive

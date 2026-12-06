@@ -1,13 +1,17 @@
-//! Mainnet validator key / HSM admission policy (Hardening H4).
+//! Mainnet validator key admission policy.
 //!
 //! Pure checks - no process exit - so CI can lock the fail-closed surface.
 //! Runtime CLI (`NodeConfig::validate_strict_rules`) and `main` map these
 //! violations to hard process termination.
-
-use std::collections::BTreeSet;
+//!
+//! Under locked dual finality a signing-lane validator announces a BLS key and
+//! a BPQS-2 key, and a work-lane validator an LMS key
+//! ([`check_mainnet_lane_keys`]). Whether mainnet requires those keys to be
+//! held in hardware is decided at the external audit; until then the custody
+//! rules below stay as they are and the README makes no hardware claim.
 
 use crate::crypto::{pq, scheme::SchemeId};
-use crate::settlement::anchor_ledger::{ANCHOR_KEY_COUNT, MIN_ANCHOR_VENDORS};
+use crate::ldf::work_lane::Lane;
 
 /// Known software PKCS#11 tokens, including the PKCS#11 3.2 CI token.
 fn is_software_token(value: &str) -> bool {
@@ -39,10 +43,10 @@ pub fn is_software_token_path(path: &str) -> bool {
 /// reviewed and tested against.
 ///
 /// Empty means nothing is sanctioned. Mainnet then refuses to start a validator
-/// or an anchor keystore until a release fills this in, which is the
+/// until a release fills this in, which is the
 /// fail-closed direction: an unpinned module is an unknown module, not a
 /// probably-hardware one.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const SANCTIONED_MODULE_DIGESTS: &[[u8; 32]] = &[];
 
 /// Whether `digest` is one of the module digests the release sanctions.
@@ -50,7 +54,7 @@ pub const SANCTIONED_MODULE_DIGESTS: &[[u8; 32]] = &[];
 /// Split from [`is_sanctioned_module_path`] so the membership rule can be
 /// tested without a module file on disk.
 #[must_use]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub fn module_digest_is_sanctioned(digest: &[u8; 32], sanctioned: &[[u8; 32]]) -> bool {
     sanctioned.iter().any(|pinned| pinned == digest)
 }
@@ -61,7 +65,7 @@ pub fn module_digest_is_sanctioned(digest: &[u8; 32], sanctioned: &[[u8; 32]]) -
 /// The digest is taken over the *resolved* file so a symlink, a copy or a
 /// renamed module is judged by its bytes and not by its name.
 #[must_use]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub fn module_digest(path: &str) -> Option<[u8; 32]> {
     use sha3::Digest;
     let resolved = std::fs::canonicalize(path).ok()?;
@@ -74,7 +78,7 @@ pub fn module_digest(path: &str) -> Option<[u8; 32]> {
 
 /// Whether the PKCS#11 module at `path` is a module the release sanctions.
 ///
-/// This is the custody gate on the mainnet validator and anchor key paths. It
+/// This is the custody gate on the mainnet validator key path. It
 /// answers `false` for anything the release has not pinned, including every
 /// module while [`SANCTIONED_MODULE_DIGESTS`] is empty.
 #[must_use]
@@ -119,14 +123,11 @@ pub enum MainnetKeyPolicyViolation {
     InvalidValidatorPqKey,
     /// The ML-DSA-65 key cannot sign inside the HSM without software fallback.
     ValidatorPqNotInHsm,
-    /// The anchor must have exactly three HSM-backed keys.
-    AnchorKeyCount,
-    /// An anchor HSM has no vendor label.
-    AnchorVendorMissing,
-    /// A software token cannot hold an anchor key on mainnet.
-    AnchorSoftwareToken,
-    /// Three anchor HSM keys must span at least two vendors.
-    AnchorVendorDiversity,
+    /// A lane validator does not announce a key its lane requires.
+    LaneKeyMissing,
+    /// A lane validator announces a key type its lane does not use (a lattice
+    /// key, or the other lane's key).
+    LaneKeyForeign,
 }
 
 impl std::fmt::Display for MainnetKeyPolicyViolation {
@@ -164,10 +165,11 @@ impl std::fmt::Display for MainnetKeyPolicyViolation {
             Self::MissingValidatorPqKey => write!(f, "mainnet validator HSM has no ML-DSA-65 public key"),
             Self::InvalidValidatorPqKey => write!(f, "mainnet validator HSM public key is not ML-DSA-65"),
             Self::ValidatorPqNotInHsm => write!(f, "mainnet validator ML-DSA-65 signing must be performed inside the HSM"),
-            Self::AnchorKeyCount => write!(f, "mainnet anchors require exactly three HSM keys"),
-            Self::AnchorVendorMissing => write!(f, "mainnet anchor HSM vendor labels must not be empty"),
-            Self::AnchorSoftwareToken => write!(f, "software tokens cannot hold mainnet anchor keys"),
-            Self::AnchorVendorDiversity => write!(f, "mainnet anchor keys require at least two HSM vendors"),
+            Self::LaneKeyMissing => write!(
+                f,
+                "a signing-lane validator announces a BLS and a BPQS-2 key, a work-lane validator an LMS key"
+            ),
+            Self::LaneKeyForeign => write!(f, "the validator announces a key type its lane does not use"),
         }
     }
 }
@@ -281,34 +283,30 @@ pub fn check_mainnet_validator_pq_hsm_policy(
     Ok(())
 }
 
-/// Check the anchor ceremony's three HSM vendor declarations.
-/// Separate physical devices must also be attested by the ceremony; vendor
-/// labels alone cannot establish physical separation.
+/// The key types a mainnet validator of `lane` announces: a BLS key and a
+/// BPQS-2 key of the validator profile on the signing lane, an LMS key on the
+/// work lane, and nothing else. No lattice key is part of finality.
+///
+/// exposed for: the lane registration door of the node, which lands when the
+/// two lanes become the live finality path; the rule is fixed here first.
 ///
 /// # Errors
 ///
-/// Returns an error if the operation fails.
-pub fn check_mainnet_anchor_vendor_policy(
-    vendors: &[&str],
+/// [`MainnetKeyPolicyViolation::LaneKeyMissing`] or
+/// [`MainnetKeyPolicyViolation::LaneKeyForeign`].
+pub fn check_mainnet_lane_keys(
+    lane: Lane,
+    announced: &[SchemeId],
 ) -> Result<(), MainnetKeyPolicyViolation> {
-    if vendors.len() != ANCHOR_KEY_COUNT {
-        return Err(MainnetKeyPolicyViolation::AnchorKeyCount);
+    let required: &[SchemeId] = match lane {
+        Lane::Signing => &[SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24],
+        Lane::Work => &[SchemeId::LMS_SHA256_M32_H20_W8],
+    };
+    if announced.iter().any(|scheme| !required.contains(scheme)) {
+        return Err(MainnetKeyPolicyViolation::LaneKeyForeign);
     }
-    if vendors.iter().any(|vendor| vendor.trim().is_empty()) {
-        return Err(MainnetKeyPolicyViolation::AnchorVendorMissing);
-    }
-    if vendors.iter().any(|vendor| is_software_token(vendor)) {
-        return Err(MainnetKeyPolicyViolation::AnchorSoftwareToken);
-    }
-    // A case or surrounding whitespace change does not create a new vendor.
-    if vendors
-        .iter()
-        .map(|vendor| vendor.trim().to_ascii_lowercase())
-        .collect::<BTreeSet<_>>()
-        .len()
-        < MIN_ANCHOR_VENDORS
-    {
-        return Err(MainnetKeyPolicyViolation::AnchorVendorDiversity);
+    if required.iter().any(|scheme| !announced.contains(scheme)) {
+        return Err(MainnetKeyPolicyViolation::LaneKeyMissing);
     }
     Ok(())
 }
@@ -567,30 +565,33 @@ mod tests {
     }
 
     #[test]
-    fn anchor_requires_three_keys_across_two_hardware_vendors() {
-        assert!(check_mainnet_anchor_vendor_policy(&["nfast", "nfast", "utimaco"]).is_ok());
+    fn each_lane_announces_its_own_key_types_and_no_lattice_key() {
+        let signing = [SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24];
+        assert!(check_mainnet_lane_keys(Lane::Signing, &signing).is_ok());
+        assert!(check_mainnet_lane_keys(Lane::Work, &[SchemeId::LMS_SHA256_M32_H20_W8]).is_ok());
         assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "utimaco"]),
-            Err(MainnetKeyPolicyViolation::AnchorKeyCount)
+            check_mainnet_lane_keys(Lane::Signing, &[SchemeId::BLS12381_MINSIG]),
+            Err(MainnetKeyPolicyViolation::LaneKeyMissing)
         );
         assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", " ", "utimaco"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorMissing)
+            check_mainnet_lane_keys(
+                Lane::Signing,
+                &[
+                    SchemeId::BLS12381_MINSIG,
+                    SchemeId::BPQS2_L5_H24,
+                    SchemeId::ML_DSA_65
+                ]
+            ),
+            Err(MainnetKeyPolicyViolation::LaneKeyForeign)
         );
         assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "nfast", "nfast"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorDiversity)
+            check_mainnet_lane_keys(Lane::Work, &signing),
+            Err(MainnetKeyPolicyViolation::LaneKeyForeign)
         );
         assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "NFAST ", "nFast"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorDiversity)
+            check_mainnet_lane_keys(Lane::Work, &[]),
+            Err(MainnetKeyPolicyViolation::LaneKeyMissing)
         );
-        for token in ["kryoptic", "SoftHSM"] {
-            assert_eq!(
-                check_mainnet_anchor_vendor_policy(&["nfast", "utimaco", token]),
-                Err(MainnetKeyPolicyViolation::AnchorSoftwareToken)
-            );
-        }
     }
 
     #[cfg(unix)]
