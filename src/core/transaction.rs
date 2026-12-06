@@ -500,44 +500,6 @@ pub struct ConsensusKeyRegistration {
     pub pq_public_key: Vec<u8>,
 }
 
-#[cfg(test)]
-impl ConsensusKeyRegistration {
-    /// The check the block path ran inline before the binding rule moved to
-    /// `consensus::registration`. Kept only as the reference the agreement
-    /// test compares that rule against.
-    pub(crate) fn validate(&self, validator: Address, chain_id: u64) -> Result<(), String> {
-        if self.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1 {
-            return Err(format!(
-                "Expected BLS scheme {}, got {}",
-                crate::chain::finality::BLS_SCHEME_RFC9380_V1,
-                self.scheme_id
-            ));
-        }
-        if self.leader_commitment.commitment == [0u8; 32] {
-            return Err("The leader commitment must not be all zero".into());
-        }
-        if self.leader_commitment.length == 0
-            || self.leader_commitment.length
-                > crate::consensus::hash_chain_election::ELECTION_CHAIN_LENGTH
-        {
-            return Err("The leader commitment chain length is out of range".into());
-        }
-        let entry = crate::chain::finality::ValidatorEntry {
-            address: validator,
-            stake: 0,
-            bls_public_key: self.bls_public_key.clone(),
-            pop_signature: self.pop_signature.clone(),
-            pq_public_key: self.pq_public_key.clone(),
-        };
-        if !crate::chain::finality::verify_pop(&entry, chain_id) {
-            return Err("BLS public key or RFC 9380 proof of possession is invalid".into());
-        }
-        crate::crypto::primitives::PqKeyPair::validate_public_key(&self.pq_public_key)
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TransactionType {
     Transfer,

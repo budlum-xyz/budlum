@@ -162,15 +162,25 @@ mod tests {
         cases
     }
 
-    /// The block path's own check and this rule give the same verdict, with
-    /// the same message, on every case of the corpus.
+    /// Every case of the corpus gets the verdict written here. The PQ key is
+    /// checked for form only, so a registration carrying another validator's
+    /// well-formed PQ key passes this rule; the BLS key is the one bound to
+    /// the address by a proof of possession.
     #[test]
-    fn the_rule_agrees_with_the_block_path_check_on_every_case() {
+    fn the_rule_decides_every_case_of_the_corpus() {
+        const ACCEPTED: [&str; 4] = [
+            "honest",
+            "other honest",
+            "longest leader chain",
+            "another validator's PQ key",
+        ];
         for (name, address, chain_id, registration) in corpus() {
-            let inline = registration.validate(address, chain_id);
-            let single =
-                verify_consensus_keys(&registration, address, chain_id).map_err(String::from);
-            assert_eq!(inline, single, "{name}");
+            let verdict = verify_consensus_keys(&registration, address, chain_id);
+            assert_eq!(
+                verdict.is_ok(),
+                ACCEPTED.contains(&name),
+                "{name}: {verdict:?}"
+            );
         }
     }
 
