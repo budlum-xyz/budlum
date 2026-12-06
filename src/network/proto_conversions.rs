@@ -3827,7 +3827,6 @@ mod tests {
             replay_nonce_root: [6u8; 32],
             proposer: None,
             settlement_finality_root: [7u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 70,
@@ -3839,6 +3838,16 @@ mod tests {
             proven_height: 7,
             ulp_domains_root: Some([13u8; 32]),
             finality_certificate_root: Some([14u8; 32]),
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         let msg = NetworkMessage::GlobalHeader(header.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);

@@ -2060,6 +2060,17 @@ impl Blockchain {
                 );
                 break;
             }
+            let link = match valid.last() {
+                Some(previous) => header.check_successor(previous),
+                None => header.check_self(),
+            };
+            if let Err(e) = link {
+                warn!(
+                    "Skipping stored global header that does not follow its predecessor: height={}, {e}",
+                    header.global_height
+                );
+                break;
+            }
 
             expected_prev_hash = header.calculate_hash_bytes();
             valid.push(header);
@@ -2197,7 +2208,7 @@ impl Blockchain {
         chain_id: u64,
     ) -> GlobalBlockHeader {
         let previous = state.settlement.global_headers.latest();
-        GlobalBlockHeader {
+        let mut header = GlobalBlockHeader {
             version: 2,
             global_height: previous.map_or(0, |h| h.global_height.saturating_add(1)),
             previous_global_hash: previous
@@ -2211,11 +2222,6 @@ impl Blockchain {
             replay_nonce_root: state.bridge_state.replay_root(),
             proposer: block.producer,
             settlement_finality_root: state.settlement_root,
-            storage_root: if state.storage_registry.is_empty() {
-                None
-            } else {
-                Some(state.storage_registry.root())
-            },
             ai_root: if state.ai_registry.is_empty() {
                 None
             } else {
@@ -2231,7 +2237,7 @@ impl Blockchain {
                 // Three states, not two: an intake that cannot be encoded is
                 // not an absent intake (B-10108 #1/#2).
                 crate::settlement::registries::SettlementRegistries::intake_root_for_header(
-                    state.settlement.external_intake_digest(),
+                    state.settlement.external_intake_keyed_root(),
                 )
             } else {
                 None
@@ -2262,7 +2268,19 @@ impl Blockchain {
                 .settlement
                 .universal_finality_certificate(block.index)
                 .map(|cert| cert.certificate_digest),
-        }
+            bud_root: state.bud3_registry.state_root(),
+            module_tree_root: [0u8; 32],
+            ldf_root: state.settlement.ldf.root(),
+            prev_ldf_root: previous.and_then(|h| h.ldf_root),
+            final_height: state.settlement.ldf.final_height(),
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: state.settlement.ldf.lane_set_roots(),
+            deep_lock_digest: state.settlement.ldf.deep_lock_digest(),
+            echo_root: None,
+            sidecar_hash: state.settlement.ldf.sidecar_hash(block.index),
+        };
+        header.module_tree_root = header.module_tree_root_of();
+        header
     }
 
     /// Bring the node-local header archive in line with the headers the
@@ -2537,7 +2555,7 @@ impl Blockchain {
             merkle_root(&settlement_window)
         };
 
-        GlobalBlockHeader {
+        let mut header = GlobalBlockHeader {
             version: 2,
             global_height,
             previous_global_hash,
@@ -2550,11 +2568,6 @@ impl Blockchain {
             replay_nonce_root: self.state.bridge_state.replay_root(),
             proposer,
             settlement_finality_root,
-            storage_root: if self.state.storage_registry.is_empty() {
-                None
-            } else {
-                Some(self.state.storage_registry.root())
-            },
             // Anchor AI Inference Layer into global settlement.
             // When AiRegistry has any state, its root is committed here;
             // When empty, None ensures no bloat. This fulfills Paradigma
@@ -2583,7 +2596,7 @@ impl Blockchain {
                 // Three states, not two: an intake that cannot be encoded is
                 // not an absent intake (B-10108 #1/#2).
                 crate::settlement::registries::SettlementRegistries::intake_root_for_header(
-                    self.state.settlement.external_intake_digest(),
+                    self.state.settlement.external_intake_keyed_root(),
                 )
             } else {
                 None
@@ -2614,7 +2627,23 @@ impl Blockchain {
                 .state
                 .settlement
                 .finality_certificate_root(self.chain.last().map_or(0, |b| b.index)),
-        }
+            bud_root: self.state.bud3_registry.state_root(),
+            module_tree_root: [0u8; 32],
+            ldf_root: self.state.settlement.ldf.root(),
+            prev_ldf_root: previous.and_then(|h| h.ldf_root),
+            final_height: self.state.settlement.ldf.final_height(),
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: self.state.settlement.ldf.lane_set_roots(),
+            deep_lock_digest: self.state.settlement.ldf.deep_lock_digest(),
+            echo_root: None,
+            sidecar_hash: self
+                .state
+                .settlement
+                .ldf
+                .sidecar_hash(self.chain.last().map_or(0, |b| b.index)),
+        };
+        header.module_tree_root = header.module_tree_root_of();
+        header
     }
 
     /// Test harness only: append the preview header to the node-local

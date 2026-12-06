@@ -802,14 +802,43 @@ mod tests {
             epoch: 1,
             state_root: "33".repeat(32),
         };
-        let z = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
-        let json = format!(
-            "{{\"version\":7,\"global_height\":1,\"previous_global_hash\":{z},\
-             \"chain_id\":45261,\"timestamp_ms\":1000,\"domain_registry_root\":{z},\
-             \"domain_commitment_root\":{z},\"message_root\":{z},\"bridge_state_root\":{z},\
-             \"replay_nonce_root\":{z},\"proposer\":null,\"settlement_finality_root\":{z},\
-             \"checkpoint_height\":10}}"
-        );
+        let mut header = GlobalBlockHeader {
+            version: 7,
+            global_height: 1,
+            previous_global_hash: [0u8; 32],
+            chain_id: 45261,
+            timestamp_ms: 1000,
+            domain_registry_root: [0u8; 32],
+            domain_commitment_root: [0u8; 32],
+            message_root: [0u8; 32],
+            bridge_state_root: [0u8; 32],
+            replay_nonce_root: [0u8; 32],
+            proposer: None,
+            settlement_finality_root: [0u8; 32],
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: 10,
+            external_intake_root: None,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: budlum_core::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
+        };
+        header.module_tree_root = header.module_tree_root_of();
+        let json = serde_json::to_string(&header).expect("encode header");
         let header: GlobalBlockHeader =
             serde_json::from_str(&json).expect("valid GlobalBlockHeader JSON");
         let o1 = GlobalHeaderOpening {
@@ -889,7 +918,6 @@ mod finality_read_tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: HEIGHT,
@@ -901,6 +929,16 @@ mod finality_read_tests {
             proven_height: 0,
             ulp_domains_root: None,
             finality_certificate_root: Some(committed.certificate_digest),
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: budlum_core::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         }
     }
 

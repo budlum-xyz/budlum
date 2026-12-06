@@ -20,6 +20,14 @@ use super::grade::HashFamily;
 use super::params::{LaneParam, LaneParams, ParamError};
 use crate::crypto::scheme::SchemeId;
 
+/// The finality policy of the chain, as the global header names it in
+/// `finality_policy_id`: a checkpoint is final only with the LDF certificate
+/// of both lanes, each at `floor(2T/3) + 1` of its own total, in every mode.
+/// The id moves only with a protocol version, never by a parameter, so a
+/// header naming another policy is refused instead of lowering a threshold
+/// silently.
+pub const FINALITY_POLICY_LDF_V1: u32 = 1;
+
 /// The network minimum every account policy must meet. Each flag requires
 /// one key family; the hash-family flag can never be cleared (guardrail 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

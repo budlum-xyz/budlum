@@ -3,6 +3,7 @@ pub mod commitment_tree;
 pub mod domains;
 pub mod finality_gate;
 pub mod global_block;
+pub mod ldf_ledger;
 pub mod liquidation_proof;
 pub mod merge_rule;
 pub mod proof_market;

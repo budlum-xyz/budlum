@@ -277,8 +277,18 @@ fields and the key file. A proposer elects itself only with its leader chain (th
 leader election, HCLE): a genesis validator's chain head is part of its genesis record and active
 from the first block, and a later validator registers one with its seat or the leader chain registration transaction.
 
-Not yet done, in this order of dependence: the block-header fields of the lock and
-`GlobalBlockHeader` version 12; the node running both lanes; the reduction of the separate
+The global header is version 12 (`src/settlement/global_block.rs`, tag `BDLM_GLOBAL_BLOCK_V12`):
+it carries `ldf_root`, `prev_ldf_root`, `final_height`, `finality_policy_id`, `lane_set_roots`,
+`deep_lock_digest`, `echo_root`, `sidecar_hash`, `bud_root` and `module_tree_root`; the storage
+registry root is gone, `external_intake_root` is a sorted-key Merkle root, and no decoder of an
+earlier version remains. The LDF fields are read from the LDF ledger of the settlement registries
+(`src/settlement/ldf_ledger.rs`), which keeps the certificate digests of a window, the final height
+(it never moves back, and a stored header whose final height moves back is refused), the lane set
+roots and the latest deep lock. `echo_root` stays absent until the echo attestations land with the
+architecture work.
+
+Not yet done, in this order of dependence: the block-header fields of the lock; the node running
+both lanes, which is also the writer of the LDF ledger; the reduction of the separate
 post-quantum handoff committee to the epoch-end certificate; the removal of the ML-DSA-65
 validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
 (replaced by `AuthPolicy`); address version 4 with a separate root; the segment attestation of

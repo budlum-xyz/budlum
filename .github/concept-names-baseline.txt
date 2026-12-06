@@ -21,7 +21,7 @@ Living Threshold|6|16
 Mikoriza|19|65
 Mobile Self|10|69
 PUL|12|97
-Pollen|62|722
+Pollen|62|720
 Regeneration|24|103
 Sera|0|0
 Tarif|51|1408
