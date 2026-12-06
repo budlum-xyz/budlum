@@ -4153,16 +4153,17 @@ impl AccountState {
 
     pub fn advance_epoch(&mut self, current_timestamp: u128, chain_id: u64) {
         let total_stake = self.get_total_stake();
-        let quorum_pct = 33; // 33% stake required for quorum
+        // The work lane's bond registry is not part of the account state
+        // yet: its eligible weight is zero, which no certificate can form
+        // over either, so the condition on it holds vacuously until then.
+        let work_total = 0;
 
         let current_epoch = self.epoch_index;
         let mut to_execute = Vec::new();
 
         for proposal in &mut self.governance.proposals {
-            if proposal.status == crate::core::governance::ProposalStatus::Active
-                && current_epoch >= proposal.end_epoch
-            {
-                proposal.finalize(total_stake, quorum_pct, current_epoch);
+            if proposal.status == crate::core::governance::ProposalStatus::Active {
+                proposal.finalize(total_stake, work_total, current_epoch);
             }
             if proposal.status == crate::core::governance::ProposalStatus::Passed
                 && proposal.activation_ready(current_epoch)

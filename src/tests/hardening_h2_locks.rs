@@ -15,16 +15,42 @@ mod tests {
         Address::from([b; 32])
     }
 
-    /// REGRESSION: finalize before `end_epoch` is a no-op.
+    /// Before `end_epoch` only two thirds of the whole weight in both lanes
+    /// closes a proposal early; a smaller yes waits and then expires.
     #[test]
-    fn finalize_before_end_epoch_noop() {
+    fn early_close_needs_two_thirds_of_each_lane() {
         let proposer = addr(1);
         let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
-        p.add_vote(proposer, 1_000_000, true, 0).unwrap();
-        p.finalize(1_000_000, 50, 5);
+        p.add_vote(proposer, 600_000, true, 0).unwrap();
+        p.finalize(1_000_000, 0, 5);
         assert_eq!(p.status, ProposalStatus::Active);
-        p.finalize(1_000_000, 50, 10);
-        assert_eq!(p.status, ProposalStatus::Passed);
+        p.finalize(1_000_000, 0, 10);
+        assert_eq!(p.status, ProposalStatus::Failed);
+
+        let mut q = Proposal::new(1, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
+        q.add_vote(proposer, 700_000, true, 0).unwrap();
+        q.finalize(1_000_000, 300, 5);
+        assert_eq!(
+            q.status,
+            ProposalStatus::Active,
+            "the work lane has not voted"
+        );
+        q.add_work_vote(addr(2), 200, true, 5).unwrap();
+        q.finalize(1_000_000, 300, 5);
+        assert_eq!(q.status, ProposalStatus::Passed);
+        assert!(
+            q.activation_epoch() < 10 + 10,
+            "the wait starts at the early close"
+        );
+
+        let mut r = Proposal::new(2, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
+        r.add_work_vote(addr(3), 101, false, 1).unwrap();
+        r.finalize(1_000_000, 300, 1);
+        assert_eq!(
+            r.status,
+            ProposalStatus::Failed,
+            "more than a third against in one lane"
+        );
     }
 
     /// REGRESSION/H2: votes rejected after voting window.

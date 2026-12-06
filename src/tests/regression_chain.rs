@@ -223,7 +223,7 @@ fn closed_proposals_are_pruned_and_slots_are_capped() {
 
     let mut gov = GovernanceState::default();
     let first = gov.create_proposal(proposer, param(), 0, 10).unwrap();
-    gov.find_proposal_mut(first).unwrap().finalize(100, 67, 10);
+    gov.find_proposal_mut(first).unwrap().finalize(100, 0, 10);
     assert_eq!(
         gov.proposals.len(),
         1,

@@ -1139,12 +1139,16 @@ impl Executor {
                         // The full escalating proposal price checked above. Do
                         // Not levy a second hidden debit: the fee-only protocol
                         // Must route the charged amount through block settlement.
-                        state
+                        let id = state
                             .governance
                             .create_proposal(tx.from, p_type, state.epoch_index, duration)
                             .map_err(|e| {
                                 BudlumError::validation("governance_proposal_creation_failed", e)
                             })?;
+                        // Snapshot both lanes' whole eligible weight now:
+                        // moving stake later does not change the outcome.
+                        let signing_total = state.get_total_stake();
+                        state.governance.snapshot_lane_totals(id, signing_total, 0);
                     }
                 }
 

@@ -381,6 +381,31 @@ pub struct Proposal {
     /// Optional delayed activation epoch after a proposal passes.
     #[serde(default)]
     pub activation_epoch: Option<u64>,
+    /// The two lanes' whole eligible weight when the proposal opened
+    /// (signing lane, work lane). Moving stake later does not change the
+    /// outcome.
+    #[serde(default)]
+    pub lane_totals: Option<(u64, u64)>,
+    /// Work-lane bond voting for.
+    #[serde(default)]
+    pub work_votes_for: u64,
+    /// Work-lane bond voting against.
+    #[serde(default)]
+    pub work_votes_against: u64,
+}
+
+/// Whether `yes` is at least two thirds of the lane's whole eligible weight
+/// `total`. Abstaining counts as no: the denominator is never the turnout.
+#[must_use]
+pub fn two_thirds_of(yes: u64, total: u64) -> bool {
+    u128::from(yes) * 3 >= u128::from(total) * 2
+}
+
+/// Whether `no` exceeds one third of the lane's whole eligible weight: the
+/// proposal can no longer pass.
+#[must_use]
+pub fn more_than_a_third_of(no: u64, total: u64) -> bool {
+    u128::from(no) * 3 > u128::from(total)
 }
 
 /// Stand-in bytes hashed when a governance record cannot be serialized.
@@ -410,7 +435,44 @@ impl Proposal {
             voters: BTreeMap::new(),
             voter_weights: BTreeMap::new(),
             activation_epoch: None,
+            lane_totals: None,
+            work_votes_for: 0,
+            work_votes_against: 0,
         }
+    }
+
+    /// Record a work-lane validator's vote, weighted by its bond. An address
+    /// votes once, in its own lane.
+    ///
+    /// # Errors
+    ///
+    /// When the proposal is closed, the window has ended or the address
+    /// already voted.
+    /// WIRING: the executor's governance-vote arm calls it once the work lane's bond registry is part of the account state; signing-lane votes take `add_vote`.
+    pub fn add_work_vote(
+        &mut self,
+        voter: Address,
+        bond: u64,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        if self.status != ProposalStatus::Active {
+            return Err("Proposal is not active".into());
+        }
+        if current_epoch >= self.end_epoch {
+            return Err("Voting period has ended".into());
+        }
+        if self.voters.contains_key(&voter) {
+            return Err("Already voted".into());
+        }
+        if vote_for {
+            self.work_votes_for = self.work_votes_for.saturating_add(bond);
+        } else {
+            self.work_votes_against = self.work_votes_against.saturating_add(bond);
+        }
+        self.voters.insert(voter, vote_for);
+        self.voter_weights.insert(voter, bond);
+        Ok(())
     }
 
     #[must_use]
@@ -481,25 +543,37 @@ impl Proposal {
             .insert(*voter, current.saturating_sub(applied));
     }
 
-    /// Finalize proposal - now requires `current_epoch` >= `end_epoch`.
-    /// Previously, finalize could be called at any time, allowing early-finalize
-    /// Attacks where a proposal with sufficient votes could be forced through
-    /// Before the voting period ended.
-    pub fn finalize(&mut self, total_stake: u64, quorum_pct: u64, current_epoch: u64) {
+    /// Decide the proposal by the dual-lane rule (the same threshold and
+    /// the same sets as finality):
+    ///
+    /// - accepted as soon as yes is at least two thirds of the whole
+    ///   eligible weight in **both** lanes; the waiting period starts then;
+    /// - rejected as soon as no exceeds one third in **either** lane;
+    /// - expired (failed) once the voting window has ended.
+    ///
+    /// The totals are the snapshot taken when the proposal opened, when one
+    /// was taken; otherwise the totals passed in.
+    pub fn finalize(&mut self, signing_total: u64, work_total: u64, current_epoch: u64) {
         if self.status != ProposalStatus::Active {
             return;
         }
-        // Voting period must have elapsed before finalization
-        if current_epoch < self.end_epoch {
+        let (total_a, total_b) = self.lane_totals.unwrap_or((signing_total, work_total));
+        if more_than_a_third_of(self.votes_against, total_a)
+            || more_than_a_third_of(self.work_votes_against, total_b)
+        {
+            self.status = ProposalStatus::Failed;
             return;
         }
-        // Use u128 to prevent overflow in the quorum calculation
-        let total_votes = u128::from(self.votes_for) + u128::from(self.votes_against);
-        let quorum_threshold = u128::from(total_stake) * u128::from(quorum_pct);
-        let reached_quorum = total_votes * 100 >= quorum_threshold;
-        if reached_quorum && self.votes_for > self.votes_against {
+        if two_thirds_of(self.votes_for, total_a) && two_thirds_of(self.work_votes_for, total_b) {
             self.status = ProposalStatus::Passed;
-        } else {
+            if current_epoch < self.end_epoch {
+                // Early close: the waiting period starts now.
+                let delay = activation_delay_epochs(&self.p_type);
+                self.activation_epoch = Some(current_epoch.saturating_add(delay));
+            }
+            return;
+        }
+        if current_epoch >= self.end_epoch {
             self.status = ProposalStatus::Failed;
         }
     }
@@ -623,6 +697,16 @@ impl GovernanceState {
             }
         }
         hasher.finalize().into()
+    }
+
+    /// Record the two lanes' whole eligible weight at the opening of a
+    /// proposal.
+    pub fn snapshot_lane_totals(&mut self, id: u64, signing_total: u64, work_total: u64) {
+        if let Some(p) = self.find_proposal_mut(id) {
+            if p.lane_totals.is_none() {
+                p.lane_totals = Some((signing_total, work_total));
+            }
+        }
     }
 
     /// Performs the requested operation.
