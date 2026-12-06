@@ -118,13 +118,17 @@ impl ContentId {
     /// so a preimage that carries these bytes commits the whole id.
     #[must_use]
     pub fn canonical_bytes(&self) -> [u8; 41] {
-        let mut out = [0u8; 41];
-        out[0] = match self.kind {
+        let kind = match self.kind {
             ContentIdKind::Public => 0,
             ContentIdKind::Sealed => 1,
         };
-        out[1..33].copy_from_slice(&self.digest);
-        out[33..].copy_from_slice(&self.len.to_le_bytes());
+        let mut out = [0u8; 41];
+        let bytes = core::iter::once(kind)
+            .chain(self.digest)
+            .chain(self.len.to_le_bytes());
+        for (slot, byte) in out.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         out
     }
 

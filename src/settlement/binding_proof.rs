@@ -166,7 +166,9 @@ impl BindingProof {
         let opening: [u8; 32] = Sha256::digest(&self.opening.bytes).into();
         let archive = self.archive.map_or([0u8; 33], |a| {
             let mut tagged = [1u8; 33];
-            tagged[1..].copy_from_slice(&a);
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(a) {
+                *slot = byte;
+            }
             tagged
         });
         hash_fields_bytes(&[

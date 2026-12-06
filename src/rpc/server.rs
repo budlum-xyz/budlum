@@ -6554,7 +6554,9 @@ impl BudlumApiServer for RpcServer {
                 "owner": Self::to_0x_hash(nft.owner.to_hex()),
                 "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                 "minted_at": nft.minted_at_epoch,
-                "author": nft.author_name,
+                "author": nft.author_name(),
+                "object": Self::bytes32_to_0x(nft.object),
+                "visibility": nft.visibility.label(),
                 "author_bud_name": author_bud_name,
                 "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
                 "bud": bud,
@@ -6601,7 +6603,9 @@ impl BudlumApiServer for RpcServer {
                     "id": nft.id,
                     "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
+                    "author": nft.author_name(),
+                    "object": Self::bytes32_to_0x(nft.object),
+                    "visibility": nft.visibility.label(),
                     "author_bud_name": author_bud_name,
                     "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
                     "bud": bud,
@@ -6641,7 +6645,9 @@ impl BudlumApiServer for RpcServer {
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
                     "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
+                    "author": nft.author_name(),
+                    "object": Self::bytes32_to_0x(nft.object),
+                    "visibility": nft.visibility.label(),
                     "author_bud_name": author_bud_name,
                     "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
                     "bud": bud,
@@ -6654,31 +6660,42 @@ impl BudlumApiServer for RpcServer {
     async fn social_prepare_post(
         &self,
         author: String,
-        cid: String,
+        object: String,
         author_name: Option<String>,
+        sealed_meta: Option<String>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let clean_author = author.strip_prefix("0x").unwrap_or(&author);
         let author_addr = Address::from_hex(clean_author).map_err(|e| {
             ErrorObjectOwned::owned(-32602, format!("Invalid author address: {e}"), None::<()>)
         })?;
+        let object_key = parse_hex32_field(&object, "object")?;
+        // A sealed NFT carries no open metadata: its name and tags live in
+        // the sealed metadata block inside the object, and the chain keeps
+        // only that block's commitment.
+        let meta = match &sealed_meta {
+            Some(commitment) => {
+                if author_name.is_some() {
+                    return Err(ErrorObjectOwned::owned(
+                        -32602,
+                        "a sealed NFT has no open author name",
+                        None::<()>,
+                    ));
+                }
+                crate::socialfi::NftMeta::Sealed {
+                    meta_commitment: parse_hex32_field(commitment, "sealed_meta")?,
+                }
+            }
+            None => crate::socialfi::NftMeta::Public {
+                author_name: author_name.clone(),
+                tags: Vec::new(),
+            },
+        };
 
-        let clean_cid = cid.strip_prefix("0x").unwrap_or(&cid);
-        let cid_bytes = hex::decode(clean_cid).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Invalid CID hex: {e}"), None::<()>)
-        })?;
-        if cid_bytes.len() != 32 {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "CID must be 32 bytes",
-                None::<()>,
-            ));
-        }
-        let mut cid_arr = [0u8; 32];
-        cid_arr.copy_from_slice(&cid_bytes);
-        let cid_obj = crate::bud::ContentId::from_public_digest(cid_arr, 0);
-
-        let data = bincode::serialize(&(cid_obj, author_name.clone()))
-            .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
+        let data = bincode::serialize(&crate::socialfi::NftMintData {
+            object: object_key,
+            meta,
+        })
+        .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
 
         let tx = crate::core::transaction::Transaction {
             from: author_addr,
@@ -6708,8 +6725,9 @@ impl BudlumApiServer for RpcServer {
 
         Ok(serde_json::json!({
             "author": author,
-            "cid": cid,
+            "object": object,
             "author_name": author_name,
+            "sealed": sealed_meta.is_some(),
             "tx_template": tx,
         }))
     }
@@ -8917,7 +8935,9 @@ impl BudlumApiServer for RpcServer {
                             "owner": Self::to_0x_hash(nft.owner.to_hex()),
                             "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                             "minted_at": nft.minted_at_epoch,
-                            "author": nft.author_name,
+                            "author": nft.author_name(),
+                            "object": Self::bytes32_to_0x(nft.object),
+                            "visibility": nft.visibility.label(),
                         }),
                     );
                 }
@@ -8929,7 +8949,9 @@ impl BudlumApiServer for RpcServer {
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
                     "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
+                    "author": nft.author_name(),
+                    "object": Self::bytes32_to_0x(nft.object),
+                    "visibility": nft.visibility.label(),
                 });
             }
         }

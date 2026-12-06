@@ -58,15 +58,33 @@ fn place(state: &mut AccountState) {
     state.step_bud_epoch(epoch);
 }
 
+/// Mint a SocialFi NFT over the registered object `key`: sealed metadata over
+/// a sealed object, public metadata over a public one.
 fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8; 32] {
+    let content_id = state
+        .bud
+        .object(&key)
+        .expect("registered object")
+        .record
+        .content_id;
+    let meta = if content_id.kind == crate::bud::ContentIdKind::Sealed {
+        crate::socialfi::NftMeta::Sealed {
+            meta_commitment: [0x4d; 32],
+        }
+    } else {
+        crate::socialfi::NftMeta::Public {
+            author_name: None,
+            tags: Vec::new(),
+        }
+    };
+    let req = crate::socialfi::NftMint {
+        object: key,
+        content_id,
+        meta,
+    };
     let id = state
         .nft_registry
-        .mint(
-            owner,
-            crate::bud::ContentId::from_public_digest(key, 0),
-            state.epoch_index,
-            None,
-        )
+        .mint(owner, req, state.epoch_index)
         .expect("mint nft");
     crate::socialfi::nft_folders::derive_bud_nft_id(id)
 }

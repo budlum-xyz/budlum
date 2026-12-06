@@ -614,7 +614,11 @@ fn boost_pays_the_creator_sixteen_percent_and_holds_nothing_back() {
     let cid = ContentId::from_public_digest([0xABu8; 32], 0);
     let nft_id = state
         .nft_registry
-        .mint(creator, cid, 1, None)
+        .mint(
+            creator,
+            crate::socialfi::NftMint::public(cid.digest, cid, None),
+            1,
+        )
         .expect("a fresh registry has no id to collide with");
 
     // Boost the NFT with 1000: 160 to the creator, 840 to the protocol.

@@ -42,7 +42,11 @@ mod tests {
             // Mint an NFT directly in state
             bc.state
                 .nft_registry
-                .mint(alice, cid, 0, Some("ayaz.bud".to_string()))
+                .mint(
+                    alice,
+                    crate::socialfi::NftMint::public(cid.digest, cid, Some("ayaz.bud".to_string())),
+                    0,
+                )
                 .expect("a fresh registry has no id to collide with");
 
             // Produce a block to persist state to storage
@@ -97,14 +101,31 @@ mod tests {
         // Create keypair for Alice
         let alice_keypair = crate::crypto::primitives::KeyPair::generate().unwrap();
         let alice = Address::from(alice_keypair.public_key_bytes());
-        let cid = crate::bud::ContentId::from_public_digest([0xEE; 32], 0);
-        // Funding must be part of canonical genesis so restart replay starts
-        // From the same state. Direct in-memory add_balance creates a block
-        // That cannot be replayed from the persisted default genesis.
-        let genesis = crate::chain::genesis::GenesisConfig::for_network(
+        // An NFT names a live B.U.D. object, so the chain first registers
+        // one. Funding and the custodians that object is placed on are part
+        // of canonical genesis so restart replay starts from the same state;
+        // a direct in-memory write creates a block that cannot be replayed
+        // from the persisted genesis.
+        let profile = crate::bud::limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let upload = crate::bud::pipeline::prepare_public_upload(
+            &b"an nft burned before a restart stays burned".repeat(4),
+            &profile,
+            &crate::bud::limits::BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .expect("public upload");
+        let object = upload.record.commitment;
+        let mut genesis = crate::chain::genesis::GenesisConfig::for_network(
             crate::core::chain_config::Network::Devnet,
         )
-        .with_allocation(alice, 1_000);
+        .with_allocation(alice, 1_000_000_000);
+        genesis.poa_authorities = (0xC1u8..=0xC4).map(|b| Address::from([b; 32])).collect();
 
         // 1. Create NFT
         {
@@ -120,14 +141,43 @@ mod tests {
             bc.state.base_fee = 0;
             bc.mempool.set_min_fee(0);
 
-            let nft_data = bincode::serialize(&(cid, None::<String>)).unwrap();
+            let mut register_tx = Transaction::new_with_chain_id(
+                alice,
+                Address::zero(),
+                0,
+                1,
+                bc.state.get_nonce(&alice),
+                Vec::new(),
+                bc.chain_id,
+                TransactionType::Bud(Box::new(crate::bud::tx::BudTx::RegisterObject {
+                    record: upload.record.clone(),
+                    lifetime_epochs: 100,
+                    gateway: None,
+                })),
+            );
+            register_tx.sign(&alice_keypair);
+            bc.mempool.add_transaction(register_tx).unwrap();
+            bc.produce_block(Address::zero())
+                .expect("object registration block must commit");
+            assert!(bc.state.bud.object(&object).is_some());
+
+            let nft_data = bincode::serialize(&crate::socialfi::NftMintData {
+                object,
+                meta: crate::socialfi::NftMeta::Public {
+                    author_name: None,
+                    tags: Vec::new(),
+                },
+            })
+            .unwrap();
             let mut nft_tx = Transaction::new(alice, Address::zero(), 0, nft_data);
             nft_tx.tx_type = TransactionType::NftMint;
             nft_tx.fee = 1;
+            nft_tx.nonce = bc.state.get_nonce(&alice);
             nft_tx.sign(&alice_keypair);
             bc.mempool.add_transaction(nft_tx).unwrap();
             bc.produce_block(Address::zero())
                 .expect("NFT mint block must commit");
+            assert_eq!(bc.state.nft_registry.nfts.len(), 1);
         }
 
         // 2. Burn NFT and Simulate Pruning Signal

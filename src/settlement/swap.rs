@@ -91,13 +91,17 @@ impl Swap {
     fn row(&self, id: &SwapId) -> [u8; 32] {
         let lock = self.hash_lock.map_or([0u8; 33], |h| {
             let mut tagged = [1u8; 33];
-            tagged[1..].copy_from_slice(&h);
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(h) {
+                *slot = byte;
+            }
             tagged
         });
         let payment = self.payment.map_or([0u8; 37], |p| {
             let mut tagged = [1u8; 37];
-            tagged[1..5].copy_from_slice(&p.domain.to_le_bytes());
-            tagged[5..].copy_from_slice(&p.value_hash);
+            let bytes = p.domain.to_le_bytes().into_iter().chain(p.value_hash);
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(bytes) {
+                *slot = byte;
+            }
             tagged
         });
         hash_fields_bytes(&[

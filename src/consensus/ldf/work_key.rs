@@ -47,7 +47,9 @@ fn hex32(value: &str, what: &str) -> Result<[u8; 32], String> {
 pub fn lms_identifier(seed: &[u8; 32]) -> [u8; 16] {
     let digest = hash_fields_bytes(&[b"BDLM_WORK_LMS_ID_V1", seed]);
     let mut id = [0u8; 16];
-    id.copy_from_slice(&digest[..16]);
+    for (slot, byte) in id.iter_mut().zip(digest) {
+        *slot = byte;
+    }
     id
 }
 

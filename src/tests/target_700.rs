@@ -35,7 +35,11 @@ fn nft_mint_table_distinct_ids() {
     let mut ids = Vec::new();
     for i in 1..=10u8 {
         let id = r
-            .mint(addr(i), cid(i), u64::from(i), None)
+            .mint(
+                addr(i),
+                crate::socialfi::NftMint::public([0x0Bu8; 32], cid(i), None),
+                u64::from(i),
+            )
             .expect("an incrementing counter cannot collide");
         ids.push(id);
     }

@@ -82,7 +82,7 @@ pub use access_tiering::{
 };
 pub use bof1::{Bof1Error, Flags, Header, Object};
 pub use content_gateway::{BudContentGateway, GatewaySymbolBundle};
-pub use content_id::{ContentId, ContentKey};
+pub use content_id::{ContentId, ContentIdKind, ContentKey};
 pub use content_ref::{ContentRef, ContentRefError};
 pub use custody::{prove_symbol_root_path, verify_symbol_root_path};
 pub use delete::{

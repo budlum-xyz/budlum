@@ -554,9 +554,12 @@ mod tests {
         let minted_id = nfts
             .mint(
                 alice,
-                crate::bud::ContentId::from_public_digest([0xAA; 32], 0),
+                crate::socialfi::NftMint::public(
+                    [0xAA; 32],
+                    crate::bud::ContentId::from_public_digest([0xAA; 32], 0),
+                    None,
+                ),
                 1,
-                None,
             )
             .unwrap();
         let derived = crate::socialfi::derive_bud_nft_id(minted_id);

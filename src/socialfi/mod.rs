@@ -5,7 +5,9 @@ pub mod types;
 
 use crate::bud::ContentId;
 use crate::core::address::Address;
-pub use crate::socialfi::types::{Nft, NftError};
+pub use crate::socialfi::types::{
+    Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -47,6 +49,27 @@ const fn is_disallowed_metadata_char(c: char) -> bool {
         )
 }
 
+fn check_author_name(name: Option<&String>) -> Result<(), NftError> {
+    if name.is_some_and(|n| {
+        n.trim().is_empty()
+            || n.len() > MAX_AUTHOR_NAME_BYTES
+            || n.chars().any(is_disallowed_metadata_char)
+    }) {
+        return Err(NftError::InvalidName);
+    }
+    Ok(())
+}
+
+fn check_tag(tag: &str) -> Result<(), NftError> {
+    if tag.trim().is_empty()
+        || tag.len() > MAX_TAG_BYTES
+        || tag.chars().any(is_disallowed_metadata_char)
+    {
+        return Err(NftError::InvalidTag);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NftRegistry {
     /// Id -> nft
@@ -81,20 +104,43 @@ impl NftRegistry {
     /// are separate fields of that structure: a snapshot whose counter sits
     /// below its highest live id produces exactly this. Refusing here is
     /// cheap; reconciling the two after the fact is not.
-    pub fn mint(
-        &mut self,
-        owner: Address,
-        cid: ContentId,
-        epoch: u64,
-        name: Option<String>,
-    ) -> Result<u64, NftError> {
-        if name.as_ref().is_some_and(|n| {
-            n.trim().is_empty()
-                || n.len() > MAX_AUTHOR_NAME_BYTES
-                || n.chars().any(is_disallowed_metadata_char)
-        }) {
-            return Err(NftError::InvalidName);
+    ///
+    /// A sealed NFT is minted over sealed content with only a metadata
+    /// commitment: its record carries no name, tag or luminance, and its
+    /// content id carries no length. A public NFT keeps its metadata open.
+    /// [`NftError::MetaMismatch`] refuses sealed metadata over public content
+    /// and the reverse.
+    pub fn mint(&mut self, owner: Address, req: NftMint, epoch: u64) -> Result<u64, NftError> {
+        if !req.fits() {
+            return Err(NftError::MetaMismatch);
         }
+        let NftMint {
+            object,
+            content_id,
+            meta,
+        } = req;
+        let (visibility, meta_commitment, public_meta) = match meta {
+            NftMeta::Sealed { meta_commitment } => (NftVisibility::Sealed, meta_commitment, None),
+            NftMeta::Public { author_name, tags } => {
+                check_author_name(author_name.as_ref())?;
+                let mut kept: Vec<String> = Vec::with_capacity(tags.len());
+                for tag in tags {
+                    check_tag(&tag)?;
+                    if !kept.contains(&tag) {
+                        if kept.len() >= MAX_TAGS_PER_NFT {
+                            return Err(NftError::TooManyTags);
+                        }
+                        kept.push(tag);
+                    }
+                }
+                let meta = PublicMeta {
+                    author_name,
+                    luminance: 1000, // Starts with 1 cd
+                    tags: kept,
+                };
+                (NftVisibility::Public, meta.commitment(), Some(meta))
+            }
+        };
         if self.nfts.len() >= MAX_TOTAL_NFTS
             || self
                 .ownership
@@ -110,11 +156,13 @@ impl NftRegistry {
         let nft = Nft {
             id,
             owner,
-            content_id: cid,
+            object,
+            content_id,
+            visibility,
+            meta_commitment,
             minted_at_epoch: epoch,
-            author_name: name,
-            luminance: 1000, // B04: Starts with 1 cd
-            tags: Vec::new(),
+            lineage_head: object,
+            public_meta,
         };
         self.nfts.insert(id, nft);
         self.ownership.entry(owner).or_default().push(id);
@@ -128,36 +176,37 @@ impl NftRegistry {
         Ok(id)
     }
 
-    /// Performs the requested operation.
+    /// Add an open tag to a public NFT and recommit its metadata.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// [`NftError::InvalidTag`], [`NftError::NotFound`],
+    /// [`NftError::TooManyTags`], or [`NftError::SealedMetadata`]: a sealed
+    /// NFT's tags live in its sealed metadata block, never on chain.
     pub fn add_tag(&mut self, id: u64, tag: String) -> Result<(), NftError> {
-        if tag.trim().is_empty()
-            || tag.len() > MAX_TAG_BYTES
-            || tag.chars().any(is_disallowed_metadata_char)
-        {
-            return Err(NftError::InvalidTag);
-        }
+        check_tag(&tag)?;
         let nft = self.nfts.get_mut(&id).ok_or(NftError::NotFound)?;
-        if !nft.tags.contains(&tag) {
-            if nft.tags.len() >= MAX_TAGS_PER_NFT {
+        let meta = nft.public_meta.as_mut().ok_or(NftError::SealedMetadata)?;
+        if !meta.tags.contains(&tag) {
+            if meta.tags.len() >= MAX_TAGS_PER_NFT {
                 return Err(NftError::TooManyTags);
             }
-            nft.tags.push(tag);
+            meta.tags.push(tag);
+            nft.meta_commitment = meta.commitment();
         }
         Ok(())
     }
 
-    /// Performs the requested operation.
+    /// Move a public NFT's luminance by `delta_mcd`, clamped to `0..=u64::MAX`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// [`NftError::NotFound`], or [`NftError::SealedMetadata`]: a sealed NFT
+    /// shows no luminance on chain.
     pub fn update_luminance(&mut self, id: u64, delta_mcd: i64) -> Result<(), NftError> {
         let nft = self.nfts.get_mut(&id).ok_or(NftError::NotFound)?;
-        let mut new_val = i128::from(nft.luminance) + i128::from(delta_mcd);
+        let meta = nft.public_meta.as_mut().ok_or(NftError::SealedMetadata)?;
+        let mut new_val = i128::from(meta.luminance) + i128::from(delta_mcd);
         if new_val < 0 {
             new_val = 0;
         }
@@ -166,7 +215,7 @@ impl NftRegistry {
         if new_val > i128::from(u64::MAX) {
             new_val = i128::from(u64::MAX);
         }
-        nft.luminance = new_val as u64;
+        meta.luminance = new_val as u64;
         Ok(())
     }
 
@@ -277,37 +326,44 @@ impl NftRegistry {
         // for the shared rule - the V-bumped roots activate with the hub
         // genesis, there is no pre-launch mainnet state to migrate, and a
         // post-launch bump needs its migration recorded in the same commit.
-        hasher.update(b"BDLM_NFT_REGISTRY_V6");
+        hasher.update(b"BDLM_NFT_REGISTRY_V7");
         hasher.update(self.next_id.to_le_bytes());
         hasher.update((self.nfts.len() as u64).to_le_bytes());
         for (id, nft) in &self.nfts {
             hasher.update(id.to_le_bytes());
             hasher.update(nft.id.to_le_bytes());
             hasher.update(nft.owner.0);
+            hasher.update(nft.object);
+            hasher.update([nft.content_id.kind as u8]);
             hasher.update(nft.content_id.digest);
-            hasher.update(nft.luminance.to_le_bytes());
+            hasher.update(nft.content_id.len.to_le_bytes());
+            hasher.update([nft.visibility.tag()]);
+            hasher.update(nft.meta_commitment);
             hasher.update(nft.minted_at_epoch.to_le_bytes());
-            // Security review (MEDIUM): a length-unprefixed metadata hash
-            // produced ambiguous boundaries, because the name and the label sat
-            // adjacent in the byte stream. V5 adds a field marker plus a length
-            // prefix, and the None/Some distinction is carried by an explicit
-            // marker.
-            match nft.author_name.as_ref() {
-                Some(name) => {
-                    hasher.update(b"name:");
-                    // u64, not usize: `usize::to_le_bytes` is four bytes on
-                    // a 32-bit target and eight on a 64-bit one, so the two
-                    // would hash different roots for the same registry.
-                    hasher.update((name.len() as u64).to_le_bytes());
-                    hasher.update(name.as_bytes());
+            hasher.update(nft.lineage_head);
+            // The None/Some distinction and every variable-length field carry
+            // an explicit marker and a u64 length prefix (not usize: four
+            // bytes on a 32-bit target, eight on a 64-bit one).
+            match nft.public_meta.as_ref() {
+                None => hasher.update(b"sealed"),
+                Some(meta) => {
+                    hasher.update(b"public");
+                    hasher.update(meta.luminance.to_le_bytes());
+                    match meta.author_name.as_ref() {
+                        Some(name) => {
+                            hasher.update(b"name:");
+                            hasher.update((name.len() as u64).to_le_bytes());
+                            hasher.update(name.as_bytes());
+                        }
+                        None => hasher.update(b"noname"),
+                    }
+                    hasher.update((meta.tags.len() as u64).to_le_bytes());
+                    for tag in &meta.tags {
+                        hasher.update(b"tag:");
+                        hasher.update((tag.len() as u64).to_le_bytes());
+                        hasher.update(tag.as_bytes());
+                    }
                 }
-                None => hasher.update(b"noname"),
-            }
-            hasher.update((nft.tags.len() as u64).to_le_bytes());
-            for tag in &nft.tags {
-                hasher.update(b"tag:");
-                hasher.update((tag.len() as u64).to_le_bytes());
-                hasher.update(tag.as_bytes());
             }
         }
         hasher.update((self.ownership.len() as u64).to_le_bytes());
@@ -335,11 +391,21 @@ mod tests {
             .insert(owner, (0..MAX_NFTS_PER_OWNER as u64).collect());
         reg.next_id = MAX_NFTS_PER_OWNER as u64;
         assert!(matches!(
-            reg.mint(owner, cid, 0, None),
+            reg.mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0
+            ),
             Err(NftError::TooManyNfts)
         ));
         assert!(reg.nfts.is_empty());
-        assert!(reg.mint(Address::from([2u8; 32]), cid, 0, None).is_ok());
+        assert!(reg
+            .mint(
+                Address::from([2u8; 32]),
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0
+            )
+            .is_ok());
     }
 
     #[test]
@@ -349,12 +415,24 @@ mod tests {
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
         let long = "a".repeat(MAX_AUTHOR_NAME_BYTES + 1);
         assert!(matches!(
-            reg.mint(owner, cid, 0, Some(long)),
+            reg.mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some(long)),
+                0
+            ),
             Err(NftError::InvalidName)
         ));
         assert!(reg.nfts.is_empty());
         assert!(reg
-            .mint(owner, cid, 0, Some("a".repeat(MAX_AUTHOR_NAME_BYTES)))
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(
+                    cid.digest,
+                    cid,
+                    Some("a".repeat(MAX_AUTHOR_NAME_BYTES))
+                ),
+                0
+            )
             .is_ok());
     }
 
@@ -366,7 +444,13 @@ mod tests {
         let alice = Address::from([1u8; 32]);
         let bob = Address::from([2u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
-        let id = reg.mint(alice, cid, 0, None).expect("mint");
+        let id = reg
+            .mint(
+                alice,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .expect("mint");
         reg.transfer(id, &alice, bob).expect("transfer");
         assert!(
             !reg.ownership.contains_key(&alice),
@@ -387,7 +471,11 @@ mod tests {
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
         reg.next_id = u64::MAX;
         let id = reg
-            .mint(owner, cid, 0, None)
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
             .expect("the terminal id mints");
         assert_eq!(id, u64::MAX);
         assert_eq!(
@@ -396,7 +484,11 @@ mod tests {
             "the counter saturates, it does not wrap"
         );
         let err = reg
-            .mint(owner, cid, 0, None)
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
             .expect_err("a second mint is refused");
         assert!(matches!(err, NftError::DuplicateId));
     }
@@ -407,17 +499,28 @@ mod tests {
         let mut reg = NftRegistry::new();
         let owner = Address::from([1u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xAB; 32], 0);
-        reg.mint(owner, cid, 0, None).expect("fresh registry");
+        reg.mint(
+            owner,
+            crate::socialfi::NftMint::public(cid.digest, cid, None),
+            0,
+        )
+        .expect("fresh registry");
         let nft_id = 0;
         // Mint starts at luminance=1000. Seed near the top so a modest positive
         // Delta crosses u64::MAX and must clamp (not wrap/truncate).
         // Total: (u64::MAX - 1000) + 2000 = u64::MAX + 1000 > u64::MAX → clamp.
-        reg.nfts.get_mut(&nft_id).unwrap().luminance = u64::MAX - 1000;
+        reg.nfts
+            .get_mut(&nft_id)
+            .unwrap()
+            .public_meta
+            .as_mut()
+            .unwrap()
+            .luminance = u64::MAX - 1000;
         reg.update_luminance(nft_id, 2000).unwrap();
         let nft = reg.get_nft(nft_id).unwrap();
         assert_eq!(
-            nft.luminance,
-            u64::MAX,
+            nft.luminance(),
+            Some(u64::MAX),
             "luminance must clamp to u64::MAX, not truncate"
         );
     }
@@ -429,7 +532,11 @@ mod tests {
         let new_owner = Address::from([2u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
         let id = reg
-            .mint(owner, cid, 0, Some("alice".into()))
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("alice".into())),
+                0,
+            )
             .expect("fresh registry");
         let root_before = reg.root();
         reg.transfer(id, &owner, new_owner).unwrap();
@@ -445,9 +552,26 @@ mod tests {
         let bob = Address::from([2u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
         let mut a = NftRegistry::new();
-        let first = a.mint(alice, cid, 0, None).unwrap();
-        let second = a.mint(alice, cid, 0, None).unwrap();
-        a.mint(bob, cid, 0, None).unwrap();
+        let first = a
+            .mint(
+                alice,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .unwrap();
+        let second = a
+            .mint(
+                alice,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .unwrap();
+        a.mint(
+            bob,
+            crate::socialfi::NftMint::public(cid.digest, cid, None),
+            0,
+        )
+        .unwrap();
         let mut b = a.clone();
         // Same ids, same owners in the map, but the ownership vectors are
         // rearranged so the concatenated id bytes stay identical.
@@ -481,13 +605,23 @@ mod tests {
         let second = Address::from([2u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xAB; 32], 0);
 
-        let id = reg.mint(first, cid, 0, None).expect("fresh registry");
+        let id = reg
+            .mint(
+                first,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .expect("fresh registry");
 
         // The shape a restored snapshot can carry: counter behind contents.
         reg.next_id = id;
 
         let err = reg
-            .mint(second, cid, 1, None)
+            .mint(
+                second,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                1,
+            )
             .expect_err("minting onto a live id must be refused");
         assert!(
             matches!(err, NftError::DuplicateId),
@@ -515,14 +649,32 @@ mod tests {
         let owner = Address::from([3u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
 
-        let a = reg.mint(owner, cid, 0, None).expect("first mint");
-        let b = reg.mint(owner, cid, 1, None).expect("second mint");
+        let a = reg
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .expect("first mint");
+        let b = reg
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                1,
+            )
+            .expect("second mint");
         assert_ne!(a, b, "an incrementing counter must keep producing new ids");
 
         // Burning frees the map entry but not the id: the counter has moved
         // past it, so a later mint does not land there either.
         reg.burn(a, &owner).expect("owner may burn");
-        let c = reg.mint(owner, cid, 2, None).expect("mint after burn");
+        let c = reg
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                2,
+            )
+            .expect("mint after burn");
         assert!(c > b, "ids must not be reused after a burn");
     }
 
@@ -533,7 +685,13 @@ mod tests {
         let intruder = Address::from([0x22; 32]);
         let bud_cid = crate::bud::content_id::ContentId::public(b"socialfi-media");
         let cid = ContentId::from_public_digest(bud_cid.digest, 0);
-        let id = reg.mint(owner, cid, 5, Some("creator".into())).unwrap();
+        let id = reg
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("creator".into())),
+                5,
+            )
+            .unwrap();
         let before = reg.root();
 
         let err = reg
@@ -555,7 +713,13 @@ mod tests {
         let sender = Address::from([0x31; 32]);
         let recipient = Address::from([0x32; 32]);
         let cid = ContentId::from_public_digest([0xEF; 32], 0);
-        let id = reg.mint(sender, cid, 1, None).expect("mint succeeds");
+        let id = reg
+            .mint(
+                sender,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                1,
+            )
+            .expect("mint succeeds");
 
         let cap = u64::try_from(MAX_NFTS_PER_OWNER).expect("cap fits u64");
         reg.ownership
@@ -587,19 +751,35 @@ mod tests {
         let owner = Address::from([0x61; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0x62; 32], 0);
         assert!(matches!(
-            reg.mint(owner, cid, 1, Some("alice\u{202E}bob".into())),
+            reg.mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("alice\u{202E}bob".into())),
+                1
+            ),
             Err(NftError::InvalidName)
         ));
         assert!(matches!(
-            reg.mint(owner, cid, 1, Some("null\0name".into())),
+            reg.mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("null\0name".into())),
+                1
+            ),
             Err(NftError::InvalidName)
         ));
         assert!(matches!(
-            reg.mint(owner, cid, 1, Some("   ".into())),
+            reg.mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("   ".into())),
+                1
+            ),
             Err(NftError::InvalidName)
         ));
         let id = reg
-            .mint(owner, cid, 1, Some("alice".into()))
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("alice".into())),
+                1,
+            )
             .expect("clean author name mints");
         assert!(matches!(
             reg.add_tag(id, "art\u{2066}spoof".into()),
@@ -610,5 +790,82 @@ mod tests {
             Err(NftError::InvalidTag)
         ));
         reg.add_tag(id, "generative".into()).expect("valid tag");
+    }
+
+    #[test]
+    fn a_sealed_nft_record_reveals_no_type_name_or_tag() {
+        let mut reg = NftRegistry::new();
+        let owner = Address::from([0x71; 32]);
+        let key = crate::bud::ContentKey([0x72; 32]);
+        let body = b"a private diary entry, tagged and named inside the object";
+        let full = crate::bud::ContentId::sealed(&key, body);
+        // The sealed content id as an object record holds it: a keyed digest
+        // and no length.
+        let sealed_cid = crate::bud::ContentId { len: 0, ..full };
+        let meta_commitment = [0x73; 32];
+
+        // Sealed metadata over an id that still carries a length, and public
+        // metadata over sealed content, are both refused.
+        assert!(matches!(
+            reg.mint(
+                owner,
+                NftMint {
+                    object: [0x74; 32],
+                    content_id: full,
+                    meta: NftMeta::Sealed { meta_commitment },
+                },
+                1
+            ),
+            Err(NftError::MetaMismatch)
+        ));
+        assert!(matches!(
+            reg.mint(
+                owner,
+                NftMint::public([0x74; 32], sealed_cid, Some("alice".into())),
+                1
+            ),
+            Err(NftError::MetaMismatch)
+        ));
+
+        let id = reg
+            .mint(
+                owner,
+                NftMint {
+                    object: [0x74; 32],
+                    content_id: sealed_cid,
+                    meta: NftMeta::Sealed { meta_commitment },
+                },
+                1,
+            )
+            .expect("sealed mint");
+        let nft = reg.get_nft(id).unwrap().clone();
+        assert_eq!(nft.visibility, NftVisibility::Sealed);
+        assert_eq!(nft.content_id.kind, crate::bud::ContentIdKind::Sealed);
+        assert_eq!(nft.content_id.len, 0, "no length to guess a type from");
+        assert_ne!(nft.content_id.digest, ContentId::public(body).digest);
+        assert!(nft.public_meta.is_none());
+        assert_eq!(nft.author_name(), None);
+        assert_eq!(nft.luminance(), None);
+        assert_eq!(nft.meta_commitment, meta_commitment);
+        assert_eq!(nft.lineage_head, nft.object);
+
+        // Nothing open can be added to it afterwards, and the refusals leave
+        // the registry root where it was.
+        let root = reg.root();
+        assert!(matches!(
+            reg.add_tag(id, "diary".into()),
+            Err(NftError::SealedMetadata)
+        ));
+        assert!(matches!(
+            reg.update_luminance(id, 10),
+            Err(NftError::SealedMetadata)
+        ));
+        assert_eq!(reg.root(), root);
+
+        // The record's serialized bytes hold no plaintext from the object.
+        let bytes = bincode::serialize(&nft).unwrap();
+        for needle in [&b"diary"[..], b"private", b"tagged"] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+        }
     }
 }

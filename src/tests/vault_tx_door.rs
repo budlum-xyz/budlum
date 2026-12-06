@@ -30,7 +30,15 @@ fn alice_state() -> (AccountState, Address, Vec<u64>) {
         ids.push(
             state
                 .nft_registry
-                .mint(alice, ContentId::public(tag.as_bytes()), 0, None)
+                .mint(
+                    alice,
+                    crate::socialfi::NftMint::public(
+                        [0x0Bu8; 32],
+                        ContentId::public(tag.as_bytes()),
+                        None,
+                    ),
+                    0,
+                )
                 .expect("mint on a fresh registry"),
         );
     }

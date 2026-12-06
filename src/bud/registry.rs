@@ -152,26 +152,27 @@ pub fn roots_from_json(val: &serde_json::Value) -> Option<ObjectRoots> {
             .try_into()
             .ok()
     };
-    let spaces = val["spaces"]
-        .as_array()
+    let spaces = val
+        .get("spaces")
+        .and_then(serde_json::Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(|r| {
                     Some(SegmentSpace {
-                        segment: r["segment"].as_u64()?,
-                        root: hex32(&r["root"])?,
-                        first_esi: u32::try_from(r["first_esi"].as_u64()?).ok()?,
-                        count: u32::try_from(r["count"].as_u64()?).ok()?,
+                        segment: r.get("segment")?.as_u64()?,
+                        root: hex32(r.get("root")?)?,
+                        first_esi: u32::try_from(r.get("first_esi")?.as_u64()?).ok()?,
+                        count: u32::try_from(r.get("count")?.as_u64()?).ok()?,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
     Some(ObjectRoots {
-        segments_root: hex32(&val["segments_root"])?,
-        segments: val["segments"].as_u64()?,
-        symbols_per_segment: u32::try_from(val["symbols_per_segment"].as_u64()?).ok()?,
+        segments_root: hex32(val.get("segments_root")?)?,
+        segments: val.get("segments")?.as_u64()?,
+        symbols_per_segment: u32::try_from(val.get("symbols_per_segment")?.as_u64()?).ok()?,
         spaces,
     })
 }

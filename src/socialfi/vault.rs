@@ -633,8 +633,12 @@ mod tests {
     use crate::bud::ContentId;
 
     fn minted(nfts: &mut crate::socialfi::NftRegistry, owner: &Address, tag: &str) -> u64 {
-        nfts.mint(*owner, ContentId::public(tag.as_bytes()), 0, None)
-            .expect("mint on a fresh registry")
+        nfts.mint(
+            *owner,
+            crate::socialfi::NftMint::public([0x0Bu8; 32], ContentId::public(tag.as_bytes()), None),
+            0,
+        )
+        .expect("mint on a fresh registry")
     }
 
     fn door_owners() -> (

@@ -187,20 +187,15 @@ impl VerifiedSegment {
     /// [`FountainError`] when the range leaves the RFC 6330 ESI range.
     pub fn derive(&self, first: u32, count: u32) -> Result<Vec<VerifiedSymbol>, FountainError> {
         let end = first.checked_add(count).ok_or(FountainError::TooLarge)?;
-        let space_len = u32::try_from(self.space.len()).map_err(|_| FountainError::TooLarge)?;
-        if end <= space_len {
-            return Ok(self.space[first as usize..end as usize]
-                .iter()
-                .cloned()
-                .map(VerifiedSymbol)
-                .collect());
+        if let Some(inside) = self.space.get(first as usize..end as usize) {
+            return Ok(inside.iter().cloned().map(VerifiedSymbol).collect());
         }
         let enc = SegmentEncoder::new(self.segment, &self.bytes, &self.profile)?;
         let k = enc.k();
         let mut out = Vec::with_capacity(count as usize);
         for esi in first..end {
-            let symbol = if esi < space_len {
-                self.space[esi as usize].clone()
+            let symbol = if let Some(inside) = self.space.get(esi as usize) {
+                inside.clone()
             } else if esi >= k {
                 enc.repair_symbols(esi - k, 1)?
                     .pop()
@@ -221,7 +216,6 @@ impl VerifiedSegment {
     where
         I: IntoIterator<Item = &'a Symbol>,
     {
-        let space_len = self.space.len();
         let mut encoder: Option<SegmentEncoder> = None;
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -230,8 +224,8 @@ impl VerifiedSegment {
                 continue;
             }
             let index = candidate.esi as usize;
-            let matches = if index < space_len {
-                self.space[index].data == candidate.data
+            let matches = if let Some(inside) = self.space.get(index) {
+                inside.data == candidate.data
             } else {
                 if encoder.is_none() {
                     encoder = SegmentEncoder::new(self.segment, &self.bytes, &self.profile).ok();

@@ -737,7 +737,9 @@ impl FactRecord {
             .unwrap_or_else(|_| b"budlum/serialize-failed/guarantee".to_vec());
         let archive = self.archive.map_or([0u8; 33], |a| {
             let mut tagged = [1u8; 33];
-            tagged[1..].copy_from_slice(&a);
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(a) {
+                *slot = byte;
+            }
             tagged
         });
         hash_fields_bytes(&[

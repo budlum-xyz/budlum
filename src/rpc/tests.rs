@@ -1967,7 +1967,6 @@ mod rpc_tests {
             SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::bud::ContentId;
         use crate::consensus::pow::PoWEngine;
         use crate::socialfi::nft_folders::derive_bud_nft_id;
 
@@ -2047,9 +2046,12 @@ mod rpc_tests {
             .nft_registry
             .mint(
                 alice,
-                ContentId::from_public_digest(pub_up.record.content_id.digest, 0),
+                crate::socialfi::NftMint::public(
+                    pub_key,
+                    pub_up.record.content_id,
+                    Some("Alice".to_string()),
+                ),
                 0,
-                Some("Alice".to_string()),
             )
             .unwrap();
         let bud_nft = derive_bud_nft_id(social_id);
@@ -2377,7 +2379,6 @@ mod rpc_tests {
             SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::bud::ContentId;
         use crate::consensus::pow::PoWEngine;
         use crate::crypto::hpke::HpkeKeyPair;
         use crate::socialfi::nft_folders::derive_bud_nft_id;
@@ -2441,9 +2442,14 @@ mod rpc_tests {
             .nft_registry
             .mint(
                 alice,
-                ContentId::from_public_digest(sealed_up.record.content_id.digest, 0),
+                crate::socialfi::NftMint {
+                    object: sealed_key,
+                    content_id: sealed_up.record.content_id,
+                    meta: crate::socialfi::NftMeta::Sealed {
+                        meta_commitment: [0x4d; 32],
+                    },
+                },
                 10,
-                Some("AliceSealed".to_string()),
             )
             .unwrap();
         let bud_nft = derive_bud_nft_id(social_id);

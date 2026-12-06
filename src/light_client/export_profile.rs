@@ -140,7 +140,9 @@ pub fn bls_quorum_from(
             let at = order
                 .binary_search(&v.address.0)
                 .map_err(|_| format!("signer {} is not a lane A member", v.address))?;
-            bitmap[at / 8] |= 1 << (at % 8);
+            if let Some(byte) = bitmap.get_mut(at / 8) {
+                *byte |= 1 << (at % 8);
+            }
         }
     }
     Ok(BlsQuorum {
@@ -159,9 +161,10 @@ pub fn g2_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
     let p = Option::<G2Affine>::from(G2Affine::from_compressed(&bytes))?;
     let raw = p.to_uncompressed();
     // to_uncompressed is x.c1 | x.c0 | y.c1 | y.c0, 48 bytes each.
-    let mut out = vec![0u8; 256];
-    for (slot, src) in [(0usize, 48usize), (1, 0), (2, 144), (3, 96)] {
-        out[slot * 64 + 16..slot * 64 + 64].copy_from_slice(&raw[src..src + 48]);
+    let mut out = Vec::with_capacity(256);
+    for src in [48usize, 0, 144, 96] {
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(raw.get(src..src + 48)?);
     }
     Some(out)
 }
@@ -174,9 +177,11 @@ pub fn g1_neg_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
     let bytes: [u8; 48] = compressed.try_into().ok()?;
     let p = Option::<G1Affine>::from(G1Affine::from_compressed(&bytes))?;
     let raw = (-p).to_uncompressed();
-    let mut out = vec![0u8; 128];
-    out[16..64].copy_from_slice(&raw[..48]);
-    out[80..128].copy_from_slice(&raw[48..96]);
+    let mut out = Vec::with_capacity(128);
+    for half in [raw.get(..48)?, raw.get(48..96)?] {
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(half);
+    }
     Some(out)
 }
 

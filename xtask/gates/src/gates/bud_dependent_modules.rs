@@ -41,6 +41,8 @@ fn check(root: &Path) -> Result<String, String> {
         "mint_bud_nft",
         "burn_bud_nft",
         "UnauthorizedSealedObject",
+        "meta: NftMeta",
+        "content_id: cid",
     ] {
         if !socialfi_prod.contains(needle) {
             return Err(format!(
@@ -53,7 +55,8 @@ fn check(root: &Path) -> Result<String, String> {
     for needle in [
         "DataMarketRegistry",
         "settle_purchase_with_grant",
-        "build_grant_row",
+        "GrantPolicy::SALE",
+        "validate_view_grant",
         "bud_dataMarketGetListing",
         "bud_dataMarketPurchase",
     ] {
@@ -118,9 +121,9 @@ pub fn self_test() -> Result<String, String> {
         let clean_bns =
             "pub struct BudBnsResolver; pub fn set_bud_content() {} pub fn resolve_via_bud_view() {} // ContentRef\n";
         let clean_socialfi =
-            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud_nft() {} pub fn burn_bud_nft() {}\n";
+            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud_nft(meta: NftMeta) { let _ = NftMint { content_id: cid }; } pub fn burn_bud_nft() {}\n";
         let clean_market =
-            "pub struct DataMarketRegistry; pub fn settle_purchase_with_grant() { let _ = \"bud_dataMarketGetListing bud_dataMarketPurchase\"; build_grant_row(); }\n";
+            "pub struct DataMarketRegistry; pub fn settle_purchase_with_grant() { let _ = \"bud_dataMarketGetListing bud_dataMarketPurchase\"; let _ = GrantPolicy::SALE; validate_view_grant(); }\n";
         let clean_edu_mod = "// BudTx::RegisterObject\n";
         let clean_edu =
             "pub struct EducationDomainRegistry; pub fn register_artifact() { let _ = \"BudTx::RegisterObject\"; }\n";
@@ -147,12 +150,26 @@ pub fn self_test() -> Result<String, String> {
         put(&market_rel, "pub struct DataMarketRegistry;\n")?;
         if check(&dir).is_ok() {
             return Err(String::from(
-                "canary failed: DataMarketRegistry without build_grant_row passed",
+                "canary failed: DataMarketRegistry without the one grant row passed",
+            ));
+        }
+
+        put(&market_rel, clean_market)?;
+
+        // Negative canary 3: an NFT mint that supplies its own content id
+        // instead of the object record's must fail.
+        put(
+            "src/socialfi/nft_folders.rs",
+            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud_nft(author_name: Option<String>) {} pub fn burn_bud_nft() {}\n",
+        )?;
+        if check(&dir).is_ok() {
+            return Err(String::from(
+                "canary failed: mint_bud_nft without metadata and the record's content id passed",
             ));
         }
 
         Ok(String::from(
-            "bud-dependent-modules canary OK: positive tree passed; 2 negative fixtures rejected.",
+            "bud-dependent-modules canary OK: positive tree passed; 3 negative fixtures rejected.",
         ))
     })();
     let _ = std::fs::remove_dir_all(&dir);

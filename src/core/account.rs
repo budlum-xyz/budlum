@@ -8491,7 +8491,11 @@ mod tests {
         let cid = crate::bud::ContentId::from_public_digest([0x11; 32], 0);
         state
             .nft_registry
-            .mint(owner, cid, 1, Some("alice".into()))
+            .mint(
+                owner,
+                crate::socialfi::NftMint::public(cid.digest, cid, Some("alice".into())),
+                1,
+            )
             .expect("a fresh registry has no id to collide with");
         let root_after_nft = state.calculate_state_root();
         assert_ne!(root_after_bns, root_after_nft);

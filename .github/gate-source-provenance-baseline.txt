@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: b62756f6c48f7b389009e247f57585fded55245d354bed9cab1177f687ef09b4
+digest: 963c80b1413d9498752a699291695c94921dfb1c9fff919c39dd975e0e3356ad
 files: 184
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -25,7 +25,7 @@ src/gates/bridge_dual_tree.rs	bbe96da25e3f6cf8448790fa47fadf9e5cbd76c59a2855cb6e
 src/gates/bud_codec_and_replace.rs	a95b8ea439a898c122e9fd5e1ff8a77eb433bd4f97a3a3b4436e00349fcd8c10
 src/gates/bud_custody_proofs.rs	16dbf6b01795edfaf6c0e0403ddf0d618450a1ad19b3a2aff03e5588f40631b6
 src/gates/bud_custody_rewards.rs	23f6b08e431a4a978c0bdc9d329b3adfd051f1410c6a570a8b1b0ee2762c53c0
-src/gates/bud_dependent_modules.rs	d92739714b62b01fc7d5d3246a35a93ee1df9c7ad0248782f791ddaa8f6499c8
+src/gates/bud_dependent_modules.rs	34eb5357e3d4506567b581b2fe700b7e8d65e759fd230c463e9a51557c705c40
 src/gates/bud_fee_uses_physical_bytes.rs	f278eaba0680451431feaa04a64517731826a997612ecfb0000ca65ddbadf3d4
 src/gates/bud_forbidden_phrases.rs	6617d539c81bfc09541aaf78e2f002837c2e7637dea4d6c28ab6b9cb86b5ccb7
 src/gates/bud_module_claims.rs	7d0abb7c627b4eef4d8f6075e86291f9f3ce22440aef43424bba172226c74e19

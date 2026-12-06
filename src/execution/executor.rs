@@ -1972,18 +1972,47 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::NftMint => {
-                let (cid, author): (crate::bud::ContentId, Option<String>) =
+                let data: crate::socialfi::NftMintData =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
                         .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
 
-                // A duplicate id means the registry's counter disagrees with
-                // its own contents, which `mint` refuses rather than
-                // overwriting somebody's NFT. Surfaced as a validation error
-                // so the block is rejected instead of silently reassigning
-                // ownership.
+                // An NFT names a live B.U.D. object and carries the content
+                // id that object's record holds: the sender supplies only
+                // the object and the metadata, never a content id of their
+                // own. A replaced object is followed to its successor.
+                let (object, content_id, object_owner) = state
+                    .bud
+                    .resolve_live_object(&data.object)
+                    .map(|(key, entry)| (key, entry.record.content_id, entry.owner))
+                    .ok_or_else(|| {
+                        BudlumError::validation(
+                            "nft_unknown_object",
+                            "the named B.U.D. object is not live",
+                        )
+                    })?;
+                // A sealed object is minted only by its owner: anybody else
+                // would be publishing a claim over content they cannot read.
+                if content_id.kind == crate::bud::ContentIdKind::Sealed
+                    && object_owner != tx.from.0
+                {
+                    return Err(BudlumError::validation(
+                        "nft_sealed_not_owner",
+                        "only the owner of a sealed object can mint an NFT over it",
+                    ));
+                }
+
+                // `mint` refuses metadata that does not fit the content and
+                // a duplicate id (the registry's counter disagreeing with
+                // its own contents) rather than overwriting somebody's NFT.
+                // Surfaced as a validation error so the block is rejected.
+                let request = crate::socialfi::NftMint {
+                    object,
+                    content_id,
+                    meta: data.meta,
+                };
                 state
                     .nft_registry
-                    .mint(tx.from, cid, state.epoch_index, author)
+                    .mint(tx.from, request, state.epoch_index)
                     .map_err(|e| BudlumError::validation("nft_mint_refused", e.to_string()))?;
 
                 let sender = state.get_or_create(&tx.from);
@@ -2248,11 +2277,19 @@ impl Executor {
                         "Only the NFT owner can tag it",
                     ));
                 }
+                // A sealed NFT has no open tags: its tags live in the sealed
+                // metadata block inside the object.
+                let Some(meta) = nft.public_meta.as_ref() else {
+                    return Err(BudlumError::validation(
+                        "nft_sealed_metadata",
+                        "A sealed NFT has no open tags",
+                    ));
+                };
                 // Validate before any state change so a refused tag leaves nothing behind.
                 if tag.is_empty()
                     || tag.len() > crate::socialfi::MAX_TAG_BYTES
-                    || (!nft.tags.contains(tag)
-                        && nft.tags.len() >= crate::socialfi::MAX_TAGS_PER_NFT)
+                    || (!meta.tags.contains(tag)
+                        && meta.tags.len() >= crate::socialfi::MAX_TAGS_PER_NFT)
                 {
                     return Err(BudlumError::validation("nft_tag", "Invalid NFT tag"));
                 }
@@ -7157,7 +7194,6 @@ mod tests {
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
         use crate::bud::tx::BudTx;
-        use crate::bud::ContentId;
         use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
         use crate::socialfi::nft_folders::derive_bud_nft_id;
 
@@ -7187,7 +7223,7 @@ mod tests {
         )
         .unwrap();
         let key = up.record.commitment;
-        let legacy_cid = ContentId::from_public_digest(up.record.content_id.digest, 0);
+        let cid = up.record.content_id;
         let reg_tx = Transaction::new_with_chain_id(
             alice,
             Address::zero(),
@@ -7215,18 +7251,43 @@ mod tests {
             state.bud.ack(&key, holder).unwrap();
         }
 
-        let mint_tx = Transaction::new_with_chain_id(
-            alice,
-            Address::zero(),
-            0,
-            10,
+        let mint_with = |nonce: u64, object: [u8; 32], meta: crate::socialfi::NftMeta| {
+            Transaction::new_with_chain_id(
+                alice,
+                Address::zero(),
+                0,
+                10,
+                nonce,
+                bincode::serialize(&crate::socialfi::NftMintData { object, meta }).unwrap(),
+                DEFAULT_CHAIN_ID,
+                TransactionType::NftMint,
+            )
+        };
+        let public = crate::socialfi::NftMeta::Public {
+            author_name: None,
+            tags: Vec::new(),
+        };
+        // An object the chain does not hold, and sealed metadata over a
+        // public object, are both refused without moving state.
+        let unknown = mint_with(1, [0xEE; 32], public.clone());
+        assert!(Executor::apply_transaction_checked(&mut state, &unknown).is_err());
+        let sealed_over_public = mint_with(
             1,
-            bincode::serialize(&(legacy_cid, None::<String>)).unwrap(),
-            DEFAULT_CHAIN_ID,
-            TransactionType::NftMint,
+            key,
+            crate::socialfi::NftMeta::Sealed {
+                meta_commitment: [0x4d; 32],
+            },
         );
+        assert!(Executor::apply_transaction_checked(&mut state, &sealed_over_public).is_err());
+        assert!(state.nft_registry.nfts.is_empty());
+
+        let mint_tx = mint_with(1, key, public);
         Executor::apply_transaction_checked(&mut state, &mint_tx).unwrap();
         let id = *state.nft_registry.nfts.keys().next().unwrap();
+        // The NFT carries the content id the object's record holds.
+        let minted = state.nft_registry.get_nft(id).unwrap();
+        assert_eq!(minted.object, key);
+        assert_eq!(minted.content_id, cid);
         let bud_nft_id = derive_bud_nft_id(id);
 
         let bind_tx = Transaction::new_with_chain_id(

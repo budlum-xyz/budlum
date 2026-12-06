@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{NftError, NftRegistry, MAX_AUTHOR_NAME_BYTES};
+use super::{NftError, NftMeta, NftMint, NftRegistry, MAX_AUTHOR_NAME_BYTES};
 use crate::bud::content_id::{ContentId, ContentIdKind};
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::delete::GrantShredAuth;
@@ -131,12 +131,15 @@ impl NftFolderRegistry {
     /// Mint a `SocialFi` NFT bound to a registered B.U.D. object.
     /// exposed for `SocialFi` mint transaction execution and RPC handlers.
     ///
-    /// Enforces author-name bounds, sealed-object ownership, and increments the
-    /// object's on-chain reference count via [`BudRegistry::bind_nft`].
+    /// The NFT names the live object and carries the content id its record
+    /// holds; the caller supplies only the metadata. Sealed metadata needs a
+    /// sealed object the caller owns, public metadata a public object.
+    /// Increments the object's on-chain reference count via
+    /// [`BudRegistry::bind_nft`].
     ///
     /// # Errors
     ///
-    /// Returns [`SocialFiBudError`] if ownership, bounds, or binding fails.
+    /// Returns [`SocialFiBudError`] if ownership, metadata, or binding fails.
     pub fn mint_bud_nft(
         &mut self,
         nft_reg: &mut NftRegistry,
@@ -144,13 +147,15 @@ impl NftFolderRegistry {
         caller: Address,
         object_commitment: ObjectKey,
         epoch: u64,
-        author_name: Option<String>,
+        meta: NftMeta,
     ) -> Result<BudNftCommitment, SocialFiBudError> {
-        if author_name
-            .as_ref()
-            .is_some_and(|n| n.is_empty() || n.len() > MAX_AUTHOR_NAME_BYTES)
-        {
-            return Err(SocialFiBudError::Nft(NftError::InvalidName.to_string()));
+        if let NftMeta::Public { author_name, .. } = &meta {
+            if author_name
+                .as_ref()
+                .is_some_and(|n| n.is_empty() || n.len() > MAX_AUTHOR_NAME_BYTES)
+            {
+                return Err(SocialFiBudError::Nft(NftError::InvalidName.to_string()));
+            }
         }
         let (live_key, cid, owner_addr) = {
             let (live_key, obj) = bud_reg
@@ -161,8 +166,15 @@ impl NftFolderRegistry {
         if cid.kind == ContentIdKind::Sealed && owner_addr != caller.0 {
             return Err(SocialFiBudError::UnauthorizedSealedObject);
         }
+        let request = NftMint {
+            object: live_key,
+            content_id: cid,
+            meta,
+        };
+        if !request.fits() {
+            return Err(SocialFiBudError::Nft(NftError::MetaMismatch.to_string()));
+        }
 
-        let legacy_cid = crate::bud::ContentId::from_public_digest(cid.digest, 0);
         // Validate every NFT & B.U.D. precondition before mutating `nft_reg`
         // so failed binds never leave orphaned NFTs minted in `nft_reg`.
         let candidate_id = nft_reg.next_id;
@@ -174,7 +186,7 @@ impl NftFolderRegistry {
             .map_err(SocialFiBudError::Registry)?;
 
         let id = nft_reg
-            .mint(caller, legacy_cid, epoch, author_name)
+            .mint(caller, request, epoch)
             .map_err(|e| SocialFiBudError::Nft(e.to_string()))?;
         debug_assert_eq!(id, candidate_id);
         let nft_id = derive_bud_nft_id(id);
@@ -387,6 +399,13 @@ mod tests {
         k_max: 16,
     };
 
+    fn public_meta(author_name: Option<&str>) -> NftMeta {
+        NftMeta::Public {
+            author_name: author_name.map(String::from),
+            tags: Vec::new(),
+        }
+    }
+
     #[test]
     fn socialfi_nft_burn_needs_owner() {
         let alice = Address([1u8; 32]);
@@ -413,7 +432,7 @@ mod tests {
                 alice,
                 key,
                 1,
-                Some(String::from("alice")),
+                public_meta(Some("alice")),
             )
             .unwrap();
         let fid = folders.create_folder(alice, "highlights").unwrap();
@@ -429,7 +448,14 @@ mod tests {
         // Even if attacker mints and burns their own NFT referencing the same public object,
         // Alice's object reference stays live (`references.len() == 1`)!
         let attacker_nft = folders
-            .mint_bud_nft(&mut nft_reg, &mut bud_reg, attacker, key, 1, None)
+            .mint_bud_nft(
+                &mut nft_reg,
+                &mut bud_reg,
+                attacker,
+                key,
+                1,
+                public_meta(None),
+            )
             .unwrap();
         assert_eq!(bud_reg.object(&key).unwrap().references.len(), 2);
         folders
@@ -444,6 +470,53 @@ mod tests {
             .unwrap();
         assert!(bud_reg.object(&key).is_some());
         assert_eq!(bud_reg.object(&key).unwrap().references.len(), 1);
+    }
+
+    #[test]
+    fn mint_bud_nft_takes_the_record_content_id_and_refuses_mismatched_meta() {
+        let alice = Address([1u8; 32]);
+        let mut nft_reg = NftRegistry::new();
+        let mut bud_reg = BudRegistry::with_full_custodians(4);
+        let mut folders = NftFolderRegistry::new();
+        let body = b"the nft carries the content id its record holds".repeat(6);
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
+        let key = up.record.commitment;
+        let cid = up.record.content_id;
+        bud_reg.register_placed(alice.0, up.record, 1, 20).unwrap();
+
+        // Sealed metadata over a public object is refused before any state moves.
+        let err = folders
+            .mint_bud_nft(
+                &mut nft_reg,
+                &mut bud_reg,
+                alice,
+                key,
+                1,
+                NftMeta::Sealed {
+                    meta_commitment: [7u8; 32],
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, SocialFiBudError::Nft(_)));
+        assert!(nft_reg.nfts.is_empty());
+        assert_eq!(bud_reg.object(&key).unwrap().references.len(), 0);
+
+        let minted = folders
+            .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, key, 1, public_meta(None))
+            .unwrap();
+        let nft = nft_reg.nfts.get(&minted.id).unwrap();
+        assert_eq!(nft.object, key);
+        assert_eq!(
+            nft.content_id, cid,
+            "the record's content id, length included"
+        );
+        assert_eq!(nft.lineage_head, key);
     }
 
     #[test]
@@ -466,7 +539,7 @@ mod tests {
         bud_reg.register_placed(alice.0, up.record, 1, 20).unwrap();
 
         let nft = folders
-            .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, key, 1, None)
+            .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, key, 1, public_meta(None))
             .unwrap();
         let fid = folders.create_folder(alice, "owned").unwrap();
         folders
@@ -538,7 +611,14 @@ mod tests {
         assert!(bud_reg.object(&old_key).is_none());
 
         let minted = folders
-            .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, old_key, 3, None)
+            .mint_bud_nft(
+                &mut nft_reg,
+                &mut bud_reg,
+                alice,
+                old_key,
+                3,
+                public_meta(None),
+            )
             .expect("minting against replaced commitment must follow redirect");
         assert_eq!(minted.object_commitment, new_key);
         assert_eq!(minted.content_ref.object_commitment, new_key);
@@ -608,7 +688,14 @@ mod tests {
             .unwrap();
 
         let err = folders
-            .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, old_key, 2, None)
+            .mint_bud_nft(
+                &mut nft_reg,
+                &mut bud_reg,
+                alice,
+                old_key,
+                2,
+                public_meta(None),
+            )
             .unwrap_err();
         assert!(matches!(err, SocialFiBudError::Registry(_)));
         assert_eq!(nft_reg.next_id, 0);

@@ -959,13 +959,17 @@ pub trait BudlumApi {
     #[method(name = "bud_socialGetFeed")]
     async fn social_get_feed(&self, limit: usize) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Prepare an NFT post transaction (Mint).
+    /// Prepare an NFT post transaction (Mint) over a registered B.U.D.
+    /// object. The content id is read from the object's record when the
+    /// transaction applies. `sealed_meta` is the commitment of the sealed
+    /// metadata block inside a sealed object; without it the NFT is public.
     #[method(name = "bud_socialPreparePost")]
     async fn social_prepare_post(
         &self,
         author: String,
-        cid: String,
+        object: String,
         author_name: Option<String>,
+        sealed_meta: Option<String>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
     /// B.U.D. Gateway: Fetch raw content by BNS name (D-Web entry).
     #[method(name = "bud_gatewayFetchContent")]

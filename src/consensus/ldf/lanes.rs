@@ -467,7 +467,9 @@ impl WorkLaneState {
                     &m.hcle_commitment,
                     &m.last_leaf.map_or([0xFF; 5], |l| {
                         let mut b = [0u8; 5];
-                        b[1..].copy_from_slice(&l.to_le_bytes());
+                        for (slot, byte) in b.iter_mut().skip(1).zip(l.to_le_bytes()) {
+                            *slot = byte;
+                        }
                         b
                     }),
                     &m.work_credit.to_le_bytes(),
@@ -548,7 +550,9 @@ pub fn select_committee(
             h.update(t.to_le_bytes());
             let digest: [u8; 32] = h.finalize().into();
             let mut head = [0u8; 16];
-            head.copy_from_slice(&digest[..16]);
+            for (slot, byte) in head.iter_mut().zip(digest) {
+                *slot = byte;
+            }
             let score = u128::from_be_bytes(head) / member.weight.max(1);
             tickets.push((score, member.id, t));
         }
@@ -634,12 +638,16 @@ impl WorkHcleChain {
     /// The chain of `member` from `seed`, with room for `length` locks.
     #[must_use]
     pub fn new(member: [u8; 32], seed: [u8; 32], length: usize) -> Self {
-        let mut links = vec![[0u8; 32]; length.saturating_add(1)];
-        let last = links.len() - 1;
-        links[last] = seed;
-        for i in (0..last).rev() {
-            links[i] = work_hcle_link(&member, &links[i + 1]);
+        // Built from the seed toward the first lock, then turned around:
+        // links.first() is the deepest hash, links.last() the seed.
+        let mut links = Vec::with_capacity(length.saturating_add(1));
+        let mut cur = seed;
+        links.push(cur);
+        for _ in 0..length {
+            cur = work_hcle_link(&member, &cur);
+            links.push(cur);
         }
+        links.reverse();
         Self { member, links }
     }
 

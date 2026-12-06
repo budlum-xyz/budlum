@@ -79,7 +79,7 @@ impl ByteRange {
                     .unwrap_or(usize::MAX)
                     .saturating_add(1)
                     .min(body.len());
-                &body[start..end.max(start)]
+                body.get(start..end.max(start)).unwrap_or_default()
             }
         }
     }

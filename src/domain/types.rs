@@ -474,7 +474,9 @@ impl DomainCommitment {
 
         let echo = self.hub_echo.map_or([0u8; 33], |echo| {
             let mut tagged = [1u8; 33];
-            tagged[1..].copy_from_slice(&echo.digest());
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(echo.digest()) {
+                *slot = byte;
+            }
             tagged
         });
 

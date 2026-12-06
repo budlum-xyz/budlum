@@ -126,9 +126,11 @@ impl FederatedAiOutputEvent {
     }
 }
 
-/// Mint an AI inference layer AI output as an NFT on `SocialFi` (the real
-/// `NftRegistry::mint`). `output` is the bytes of the AI inference layer inference
-/// response; the `ContentId` is `ContentId::public(output)`.
+/// Mint an AI inference layer AI output as a public NFT on `SocialFi` (the
+/// real `NftRegistry::mint`). `output` is the bytes of the AI inference layer
+/// inference response; the `ContentId` is `ContentId::public(output)`. The
+/// output is not stored as a B.U.D. object here, so the NFT names it by its
+/// content digest.
 /// # Errors
 ///
 /// Whatever `NftRegistry::mint` refuses, which today is a duplicate id: the
@@ -142,7 +144,8 @@ pub fn ai_output_to_nft(
     epoch: u64,
 ) -> Result<(u64, ContentId), crate::socialfi::NftError> {
     let cid = ContentId::public(output);
-    let nft_id = registry.mint(owner, cid, epoch, Some("ai-inference".to_string()))?;
+    let req = crate::socialfi::NftMint::public(cid.digest, cid, Some("ai-inference".to_string()));
+    let nft_id = registry.mint(owner, req, epoch)?;
     Ok((nft_id, cid))
 }
 

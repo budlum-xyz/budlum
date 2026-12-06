@@ -1312,8 +1312,11 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  Mint[Mint NFT owner-only] --> Metadata["CID + luminance=0"]
-  Metadata --> Luminance[update_luminance delta i128]
+  Object[Live B.U.D. object] --> Mint[Mint NFT: object + metadata]
+  Mint --> Record["Record: object, content id from the object record, visibility, meta commitment, lineage head"]
+  Record --> Sealed[Sealed: commitment only, no name, tags or luminance]
+  Record --> Public[Public: author name, tags, luminance=1000]
+  Public --> Luminance[update_luminance delta i64]
   Luminance --> Positive[Positive: amplify reach]
   Luminance --> Negative[Negative: reduce reach]
   Mint --> Transfer[Transfer to new owner]

@@ -190,7 +190,7 @@ const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghij
 fn base58_encode(bytes: &[u8]) -> String {
     let zeros = bytes.iter().take_while(|b| **b == 0).count();
     let mut digits: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
-    for &byte in &bytes[zeros..] {
+    for &byte in bytes.iter().skip(zeros) {
         let mut carry = u32::from(byte);
         for digit in &mut digits {
             carry += u32::from(*digit) << 8;
@@ -204,12 +204,12 @@ fn base58_encode(bytes: &[u8]) -> String {
     }
     let mut out = String::with_capacity(zeros + digits.len());
     out.extend(std::iter::repeat('1').take(zeros));
-    out.extend(
-        digits
-            .iter()
-            .rev()
-            .map(|d| char::from(BASE58_ALPHABET[usize::from(*d)])),
-    );
+    out.extend(digits.iter().rev().filter_map(|d| {
+        BASE58_ALPHABET
+            .get(usize::from(*d))
+            .copied()
+            .map(char::from)
+    }));
     out
 }
 
@@ -266,7 +266,7 @@ fn reference_bytes(chain: &ChainId) -> Result<Vec<u8>, InteropError> {
                 .map_err(|_| InteropError::ChainId(chain.to_string()))?;
             let bytes = id.to_be_bytes();
             let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
-            Ok(bytes[first..].to_vec())
+            Ok(bytes.iter().skip(first).copied().collect())
         }
         "solana" => base58_decode(&chain.reference),
         other => Err(InteropError::ChainType(other.to_string())),
@@ -279,9 +279,10 @@ fn reference_string(namespace: &str, bytes: &[u8]) -> Result<String, InteropErro
             if bytes.is_empty() || bytes.len() > 8 {
                 return Err(InteropError::Malformed("an EVM chain reference".into()));
             }
-            let mut wide = [0u8; 8];
-            wide[8 - bytes.len()..].copy_from_slice(bytes);
-            Ok(u64::from_be_bytes(wide).to_string())
+            let value = bytes
+                .iter()
+                .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+            Ok(value.to_string())
         }
         "solana" => Ok(base58_encode(bytes)),
         other => Err(InteropError::ChainType(other.to_string())),
@@ -332,16 +333,14 @@ pub fn from_erc7930(bytes: &[u8]) -> Result<AccountId, InteropError> {
     let namespace = namespace_of(kind).ok_or_else(|| bad("unknown chain type"))?;
     let ref_len = usize::from(bytes[4]);
     let ref_end = 5 + ref_len;
-    if bytes.len() < ref_end + 1 {
-        return Err(bad("the chain reference runs past the end"));
-    }
-    let reference = &bytes[5..ref_end];
-    let addr_len = usize::from(bytes[ref_end]);
+    let past_end = || bad("the chain reference runs past the end");
+    let reference = bytes.get(5..ref_end).ok_or_else(past_end)?;
+    let addr_len = usize::from(*bytes.get(ref_end).ok_or_else(past_end)?);
     let addr_start = ref_end + 1;
     if bytes.len() != addr_start + addr_len {
         return Err(bad("the address length does not match"));
     }
-    let address = &bytes[addr_start..];
+    let address = bytes.get(addr_start..).unwrap_or_default();
     let address = match namespace {
         "eip155" => format!("0x{}", hex::encode(address)),
         _ => base58_encode(address),
@@ -361,7 +360,7 @@ pub fn from_erc7930(bytes: &[u8]) -> Result<AccountId, InteropError> {
 pub fn erc7828_checksum(binary: &[u8]) -> String {
     let body = binary.get(2..).unwrap_or_default();
     let digest = Keccak256::digest(body);
-    hex::encode_upper(&digest[..4])
+    hex::encode_upper(digest.get(..4).unwrap_or_default())
 }
 
 /// The ERC-7828 readable form: `address@namespace:reference#checksum`.

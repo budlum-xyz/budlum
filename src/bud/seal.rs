@@ -284,7 +284,9 @@ fn object_keys(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> ObjectKe
     let aead_key = hash_fields_bytes(&[SEAL_KEY_TAG, &content_key.0, salt]);
     let mut prefix_digest = hash_fields_bytes(&[SEAL_NONCE_TAG, &content_key.0, salt]);
     let mut nonce_prefix = [0u8; SEAL_NONCE_PREFIX_LEN];
-    nonce_prefix.copy_from_slice(&prefix_digest[..SEAL_NONCE_PREFIX_LEN]);
+    for (slot, byte) in nonce_prefix.iter_mut().zip(prefix_digest.iter()) {
+        *slot = *byte;
+    }
     prefix_digest.zeroize();
     ObjectKeys {
         aead_key,
@@ -295,8 +297,10 @@ fn object_keys(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> ObjectKe
 
 fn chunk_nonce(prefix: &[u8; SEAL_NONCE_PREFIX_LEN], index: u32, last: bool) -> [u8; 24] {
     let mut nonce = [0u8; 24];
-    nonce[..SEAL_NONCE_PREFIX_LEN].copy_from_slice(prefix);
-    nonce[SEAL_NONCE_PREFIX_LEN..SEAL_NONCE_PREFIX_LEN + 4].copy_from_slice(&index.to_be_bytes());
+    let bytes = prefix.iter().copied().chain(index.to_be_bytes());
+    for (slot, byte) in nonce.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
     nonce[23] = u8::from(last);
     nonce
 }
