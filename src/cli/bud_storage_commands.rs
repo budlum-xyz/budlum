@@ -9,8 +9,9 @@ use crate::bud::content_gateway::{BudContentGateway, ContentGatewayError};
 use crate::bud::content_id::ContentKey;
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::delete::GrantShredAuth;
-use crate::bud::grants::{build_grant_row, compute_grant_tag, GrantBudError, GrantRow};
-use crate::bud::keys::{seal_key_package, KeyPkgBudError};
+use crate::bud::grants::{
+    build_grant, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
+};
 use crate::bud::limits::Profile;
 use crate::bud::params::BudParams;
 use crate::bud::pipeline::{
@@ -64,9 +65,7 @@ pub enum CliBudError {
     InvalidContentRef(ContentRefError),
     /// On-chain B.U.D. registry error.
     Registry(RegistryError),
-    /// X-Wing sealing error.
-    KeyPackage(KeyPkgBudError),
-    /// Grant row validation error.
+    /// Grant row or capsule error.
     Grant(GrantBudError),
     /// Invalid validator registration parameters.
     InvalidValidatorRegistration(&'static str),
@@ -90,7 +89,6 @@ impl std::fmt::Display for CliBudError {
             Self::View(e) => write!(f, "cli view error: {e:?}"),
             Self::InvalidContentRef(e) => write!(f, "cli ContentRef error: {e:?}"),
             Self::Registry(e) => write!(f, "cli registry error: {e:?}"),
-            Self::KeyPackage(e) => write!(f, "cli key-package error: {e:?}"),
             Self::Grant(e) => write!(f, "cli grant error: {e:?}"),
             Self::InvalidValidatorRegistration(msg) => {
                 write!(f, "invalid validator command: {msg}")
@@ -285,56 +283,62 @@ pub fn cli_storage_burn(nft: NftId, grant_shreds: Vec<GrantShredAuth>) -> BudTx 
     }
 }
 
-/// Parameters used to seal and build an unlinkable `bud storage grant` row.
+/// Parameters used to build a `bud storage grant` row and its capsule.
 pub struct CliGrantRequest<'a> {
     pub nft_id: NftId,
     pub grant_nonce: [u8; 32],
-    pub one_time_pk: Vec<u8>,
+    /// The secret whose reveal revokes the grant (`derive_grant_revoke_secret`).
+    pub revoke_secret: [u8; 32],
     pub object: ObjectKey,
     pub content_key: &'a ContentKey,
-    pub grantee_hpke_public: &'a [u8],
+    /// The grantee's X-Wing receive key, or the key a link secret opens
+    /// (`link_receive_key`).
+    pub receive_public: &'a [u8],
+    pub policy: GrantPolicy,
 }
 
-/// Build an unlinkable `bud storage grant` (`BudTx::IssueViewGrant`).
+/// Build an unlinkable `bud storage grant` (`BudTx::IssueViewGrant`): the
+/// 112-byte row and the capsule bytes the transaction carries beside it.
 /// exposed for `bud storage grant` CLI command.
 ///
 /// # Errors
 ///
-/// Returns [`CliBudError`] if X-Wing sealing or grant validation fails.
+/// Returns [`CliBudError::Grant`] if X-Wing sealing or grant validation fails.
 pub fn cli_storage_grant(
     req: CliGrantRequest<'_>,
     expires_at_epoch: u64,
     current_epoch: u64,
 ) -> Result<(GrantRow, BudTx), CliBudError> {
     let tag = compute_grant_tag(&req.nft_id, &req.grant_nonce);
-    let sealed = seal_key_package(req.grantee_hpke_public, &tag, &req.object, req.content_key)
-        .map_err(CliBudError::KeyPackage)?;
-    let row = build_grant_row(
-        &req.nft_id,
-        &req.grant_nonce,
-        req.one_time_pk,
-        sealed,
+    let capsule = Capsule::direct(req.receive_public, &tag, &req.object, req.content_key)
+        .map_err(CliBudError::Grant)?;
+    let terms = GrantTerms {
+        revoke_secret: &req.revoke_secret,
+        capsule: &capsule,
+        policy: req.policy,
         expires_at_epoch,
-        current_epoch,
-    )
-    .map_err(CliBudError::Grant)?;
+    };
+    let (row, capsule) = build_grant(&req.nft_id, &req.grant_nonce, &terms, current_epoch)
+        .map_err(CliBudError::Grant)?;
     Ok((
-        row.clone(),
+        row,
         BudTx::IssueViewGrant {
             nft: req.nft_id,
             grant_nonce: req.grant_nonce,
             row,
+            capsule,
         },
     ))
 }
 
-/// Build a `bud storage revoke` transaction (`BudTx::RevokeViewGrant`).
+/// Build a `bud storage revoke` transaction (`BudTx::RevokeViewGrant`): it
+/// reveals the secret the row's lock commits to.
 /// exposed for `bud storage revoke` CLI command.
 #[must_use]
-pub fn cli_storage_revoke(grant_tag: [u8; 32], one_time_signature: Vec<u8>) -> BudTx {
+pub const fn cli_storage_revoke(grant_tag: [u8; 32], revoke_secret: [u8; 32]) -> BudTx {
     BudTx::RevokeViewGrant {
         grant_tag,
-        one_time_signature,
+        revoke_secret,
     }
 }
 

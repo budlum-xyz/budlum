@@ -330,31 +330,23 @@ fn jail_slash_and_unbonding_are_enforced() {
     );
 }
 
-/// No actor command writes state-root-bearing
-/// storage state between blocks; each is refused with a pointer to the signed
-/// transaction door.
+/// No actor command writes state-root-bearing storage state between blocks:
+/// grants, revocations and social deletes exist only as signed B.U.D.
+/// transactions, so the actor has no command for them at all.
 #[test]
 fn actor_commands_do_not_mutate_state_between_blocks() {
     let src = production_part(include_str!("../chain/chain_actor.rs"));
-    for (arm, refusal) in [
-        (
-            "ChainCommand::IssueViewGrant { response, .. }",
-            "view_grant_rpc_mutation_error()",
-        ),
-        (
-            "ChainCommand::RevokeViewGrant { response, .. }",
-            "view_grant_rpc_mutation_error()",
-        ),
-        (
-            "ChainCommand::SocialDelete { response, .. }",
-            "social_delete_rpc_mutation_error()",
-        ),
+    for removed in [
+        "IssueViewGrant",
+        "RevokeViewGrant",
+        "SocialDelete",
+        "RegisterConfidentialCommit",
     ] {
-        let w = window(src, arm, 700);
-        assert!(w.contains(refusal), "{arm} must refuse with {refusal}");
-        assert!(w.contains("continue;"));
+        assert!(
+            !src.contains(&format!("ChainCommand::{removed}")),
+            "the chain actor must not offer `{removed}` between blocks"
+        );
     }
-    assert!(src.contains("Out-of-block confidential commit registration is disabled"));
     // The remaining direct credit path is devnet-only.
     let chain = production_part(include_str!("../chain/blockchain.rs"));
     let credit = window(chain, "pub fn credit_development_account(", 1600);

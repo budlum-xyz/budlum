@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 7b901cbb10d27df6c6f7bc00b5f7132f0bf102655d42f04c503fa2bf6fde8c6a
+digest: b62756f6c48f7b389009e247f57585fded55245d354bed9cab1177f687ef09b4
 files: 184
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -36,7 +36,7 @@ src/gates/bud_placement.rs	1c056fb78c2f67dbb8420961dcd3077a60700a03eb14275024371
 src/gates/bud_proto_is_total.rs	05f1c6eb6dda976f0b2485f2bdf150bda449b583a436209866839b5276bc26e1
 src/gates/bud_qr_is_presentation.rs	8bf2e2343102ebf5ba0b999a3573ffed35f13c47535331bbc9353b8ffae8e9cd
 src/gates/bud_repair_fires.rs	509ca6ee9bb6b459cb8419cbae3f0c9fdb434e0185eb1bcdb767b2b5a8334407
-src/gates/bud_sealed_and_deletion.rs	8967671eb477006b060b8a8583764c2e45ee9399e4b122ffa2843a563c7b2958
+src/gates/bud_sealed_and_deletion.rs	9ee4339ae4f95c041aff8186fa4d3ca9dbe942c2bec55a6dd63391cc4874da0c
 src/gates/canonical_programs_reproduce.rs	2d97f8e47007d30f831a3c4f1295b450ced28b10f775cf02081edb3197679d7a
 src/gates/capability_modules_are_wired.rs	748525884976ee31c5d0804984121d3ba9d6f8c91c014dc02ae31b07998a9615
 src/gates/cargo_vet.rs	8ac579e36d1dc89aa323c535d7a0e1d8c2b93eb4f0c35ee747d8d0ea41b145b7

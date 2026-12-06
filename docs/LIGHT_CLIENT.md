@@ -57,7 +57,7 @@ the curve per RFC 9380). The client checks, in order:
 4. the certificate and the snapshot carry the trusted `set_hash`;
 5. the aggregate signature verifies and carries the stake and signer quorum.
 
-The post-quantum half is an `LdfCertificate`. Its subject names the chain,
+The post-quantum half is an `LdfCertificate`. Its subject names the chain, <!-- claim:L-FINALITY-01 -->
 the height, the block hash, the state root, the previous certificate and the
 lane set roots; the client checks that the subject names the same header and
 state root, that the lane sets it is given hash to the pinned roots, and that

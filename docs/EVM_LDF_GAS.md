@@ -35,7 +35,7 @@ runs it on every pull request.
   rotation only at a committee change;
 * a repeated checkpoint is a no-op;
 * a succinct proof of the whole LDF check replaces both lanes once the
-  quantum conditions for the `stark` profile hold; until then no claim rests
+  quantum conditions for the `stark` profile hold; until then no claim rests <!-- claim:L-PROOF-01 -->
   on it.
 
 The measured values are reported by `forge test --gas-report` in the Solidity

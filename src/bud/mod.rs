@@ -106,11 +106,15 @@ pub use fountain::{
 pub use frame::{
     frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN, BUD_FRAME_MAGIC,
 };
-pub use grants::{compute_grant_tag, grant_revoke_digest, GrantBudError, GrantRow};
+pub use grants::{
+    build_grant, capsule_commitment, check_capsule, compute_grant_tag, link_receive_key,
+    revoke_lock, BoardShare, Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
+    GRANT_ROW_BYTES,
+};
 pub use keys::{
-    content_key_from_random, derive_grant_one_time_keypair, derive_object_content_key,
-    open_key_package, seal_key_package, sign_with_grant_one_time_key, ClientSealedDedupIndex,
-    KeyPkgBudError, KEYPKG_PLAINTEXT_LEN,
+    content_key_from_random, derive_grant_revoke_secret, derive_object_content_key,
+    open_key_package, seal_key_package, ClientSealedDedupIndex, KeyPkgBudError,
+    KEYPKG_PLAINTEXT_LEN,
 };
 pub use limits::{BudLimits, OpticalProfile, Profile, ProfileId};
 pub use live::{

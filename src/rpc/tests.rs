@@ -2367,8 +2367,8 @@ mod rpc_tests {
     async fn rpc_bud_sealed_nft_grant_unwrap_and_verifiable_decrypt_end_to_end() {
         use crate::bud::content_id::ContentKey;
         use crate::bud::custody::symbol_leaf;
-        use crate::bud::grants::build_grant_row;
-        use crate::bud::keys::{derive_grant_one_time_keypair, open_key_package, seal_key_package};
+        use crate::bud::grants::{build_grant, check_capsule, Capsule, GrantPolicy, GrantTerms};
+        use crate::bud::keys::derive_grant_revoke_secret;
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
         use crate::bud::seal::SEAL_SALT_LEN;
@@ -2452,16 +2452,26 @@ mod rpc_tests {
             .bind_nft(bud_nft, alice.0, Some(alice.0), &sealed_key)
             .unwrap();
 
-        let (_otk_seed, otk_pk) =
-            derive_grant_one_time_keypair(&[0x71u8; 32], &bud_nft, &grant_nonce).unwrap();
+        let revoke_secret = derive_grant_revoke_secret(&[0x71u8; 32], &bud_nft, &grant_nonce);
         let grant_tag = crate::bud::grants::compute_grant_tag(&bud_nft, &grant_nonce);
-        let sealed_pkg =
-            seal_key_package(bob_kp.public_key(), &grant_tag, &sealed_key, &owner_key).unwrap();
-        let grant_row =
-            build_grant_row(&bud_nft, &grant_nonce, otk_pk, sealed_pkg, 25, 10).unwrap();
+        let capsule =
+            Capsule::direct(bob_kp.public_key(), &grant_tag, &sealed_key, &owner_key).unwrap();
+        let terms = GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 25,
+        };
+        let (grant_row, capsule_bytes) = build_grant(&bud_nft, &grant_nonce, &terms, 10).unwrap();
         bc.state
             .bud
-            .issue_view_grant(&bud_nft, &grant_nonce, &alice.0, grant_row.clone(), 10)
+            .issue_view_grant(
+                &bud_nft,
+                &grant_nonce,
+                &alice.0,
+                (grant_row, &capsule_bytes),
+                10,
+            )
             .unwrap();
 
         let (op_server, chain) = setup_with_blockchain(bc).await;
@@ -2537,7 +2547,7 @@ mod rpc_tests {
             .await
             .unwrap();
 
-        // Bob resolves the NFT metadata and fetches his unlinkable HPKE grant capsule over RPC.
+        // Bob resolves the NFT metadata and reads his unlinkable grant row over RPC.
         let nft_obj = pub_server
             .storage_get_nft_object(social_id.to_string())
             .await
@@ -2560,9 +2570,12 @@ mod rpc_tests {
             -32602
         );
 
-        let pkg_bytes = hex::decode(grant_res["sealed_key_package"].as_str().unwrap()).unwrap();
-        assert!(open_key_package(&charlie_kp, &grant_tag, &pkg_bytes).is_err());
-        let (opened_obj, opened_key) = open_key_package(&bob_kp, &grant_tag, &pkg_bytes).unwrap();
+        // The row carries the capsule's commitment; Bob checks the capsule he
+        // was handed against it before opening it. Charlie cannot open it.
+        assert_eq!(grant_res["capsule"], hex::encode(grant_row.capsule));
+        let capsule = check_capsule(&grant_row, &capsule_bytes).unwrap();
+        assert!(capsule.open_direct(&charlie_kp, &grant_tag).is_err());
+        let (opened_obj, opened_key) = capsule.open_direct(&bob_kp, &grant_tag).unwrap();
         assert_eq!(opened_obj, sealed_key);
         assert_eq!(opened_key, owner_key);
 
@@ -2660,7 +2673,13 @@ mod rpc_tests {
         expired_bc
             .state
             .bud
-            .issue_view_grant(&bud_nft, &grant_nonce, &alice.0, grant_row, 10)
+            .issue_view_grant(
+                &bud_nft,
+                &grant_nonce,
+                &alice.0,
+                (grant_row, &capsule_bytes),
+                10,
+            )
             .unwrap();
         let (exp_server, _) = setup_with_blockchain(expired_bc).await;
         let expired_grant = exp_server.storage_get_grant(grant_hex).await.unwrap();

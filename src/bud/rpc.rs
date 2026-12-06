@@ -1,20 +1,20 @@
 //! Section 6.22.2 B.U.D. JSON-RPC surface (`bud_storage*`,  item 6).
 //! exposed for `src/rpc/server.rs` `bud_storage*` dispatch.
 //!
-//! Dispatches all 17 canonical `bud_storage*` methods over [`BudRegistry`],
+//! Dispatches the canonical `bud_storage*` methods over [`BudRegistry`],
 //! [`UploadSessionManager`], [`RevealSessionManager`], and [`NetworkSymbolSource`]:
 //! * Upload sessions: `bud_storageUploadOpen`, `bud_storageUploadAppend`, `bud_storageUploadFinish`
 //! * Chain reads: `bud_storageGetObject`, `bud_storageGetPlacement`, `bud_storageGetCustody`
 //! * Symbol & paid fallback reads: `bud_storageGetSymbols`, `bud_storageGetContent`
 //! * Unsigned tx builders: `bud_storagePrepareRegister`, `bud_storagePrepareBurn`, `bud_storagePrepareRenew`
-//! * View grants: `bud_storageIssueViewGrant`, `bud_storageRevokeViewGrant`, `bud_storageMayView`, `bud_storageListViewGrants`
+//! * Grants: `bud_storageGetGrant` (the 112-byte row and its status). Grants are
+//!   issued and revoked by ordinary transactions, never through this service.
 //! * Reveal sessions: `bud_storageOpenReveal`, `bud_storageRevealFrames`, `bud_storageCloseReveal`
 
 use super::access_tiering::AccessTierTracker;
 use super::content_gateway::BudContentGateway;
 use super::content_ref::ContentRef;
 use super::fountain::Symbol;
-use super::grants::GrantRow;
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
 use super::registry::{Address, BudQuery, BudRegistry, NftId, ObjectKey};
@@ -42,10 +42,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storagePrepareRegister",
     "bud_storagePrepareBurn",
     "bud_storagePrepareRenew",
-    "bud_storageIssueViewGrant",
-    "bud_storageRevokeViewGrant",
-    "bud_storageMayView",
-    "bud_storageListViewGrants",
+    "bud_storageGetGrant",
     "bud_storageOpenReveal",
     "bud_storageRevealFrames",
     "bud_storageCloseReveal",
@@ -320,10 +317,7 @@ impl BudRpcService {
             "bud_storagePrepareBurn"
             | "bud_storagePrepareRenew"
             | "bud_storagePrepareRegister"
-            | "bud_storageIssueViewGrant"
-            | "bud_storageRevokeViewGrant"
-            | "bud_storageMayView"
-            | "bud_storageListViewGrants"
+            | "bud_storageGetGrant"
             | "bud_storageOpenReveal"
             | "bud_storageRevealFrames"
             | "bud_storageCloseReveal"
@@ -363,51 +357,15 @@ impl BudRpcService {
             "bud_storagePrepareRegister" => {
                 Ok(json!({ "ready": true, "via": "bud_storageUploadFinish" }))
             }
-            "bud_storageIssueViewGrant" => {
-                let nft = parse_hex32(params.get("nft"), "nft")?;
-                let grant_nonce = parse_hex32(params.get("grant_nonce"), "grant_nonce")?;
+            "bud_storageGetGrant" => {
+                // The row and its status at the caller's epoch: `active`,
+                // `expired` or `revoked`, or null. A grantee checks the
+                // capsule it was handed against the row's `capsule`.
                 let grant_tag = parse_hex32(params.get("grant_tag"), "grant_tag")?;
-                let one_time_pk = parse_hex_bytes(params.get("one_time_pk"), "one_time_pk")?;
-                let sealed_key_package =
-                    parse_hex_bytes(params.get("sealed_key_package"), "sealed_key_package")?;
-                let expires_at_epoch = params
-                    .get("expires_at_epoch")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| String::from("missing `expires_at_epoch`"))?;
-                let tx = BudTx::IssueViewGrant {
-                    nft,
-                    grant_nonce,
-                    row: GrantRow {
-                        grant_tag,
-                        one_time_pk,
-                        sealed_key_package,
-                        expires_at_epoch,
-                    },
-                };
-                Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
-            }
-            "bud_storageRevokeViewGrant" => {
-                let grant_tag = parse_hex32(params.get("grant_tag"), "grant_tag")?;
-                let one_time_signature =
-                    parse_hex_bytes(params.get("one_time_signature"), "one_time_signature")?;
-                let tx = BudTx::RevokeViewGrant {
-                    grant_tag,
-                    one_time_signature,
-                };
-                Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
-            }
-            "bud_storageMayView" => {
-                let grant_tag = parse_hex32(params.get("grant_tag"), "grant_tag")?;
-                let current_epoch = params
-                    .get("current_epoch")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| String::from("missing `current_epoch`"))?;
-                let active = registry.active_grant(&grant_tag, current_epoch).is_some();
-                Ok(json!({ "grant_tag": hex::encode(grant_tag), "may_view": active }))
-            }
-            "bud_storageListViewGrants" => {
-                let grant_tag = parse_hex32(params.get("grant_tag"), "grant_tag")?;
-                Ok(registry.query_json(&BudQuery::Grant(grant_tag)))
+                Ok(match params.get("current_epoch").and_then(Value::as_u64) {
+                    Some(epoch) => registry.query_json(&BudQuery::GrantAt(grant_tag, epoch)),
+                    None => registry.query_json(&BudQuery::Grant(grant_tag)),
+                })
             }
             "bud_storageOpenReveal" => {
                 let object: ObjectKey = parse_hex32(params.get("object"), "object")?;

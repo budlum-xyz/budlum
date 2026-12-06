@@ -4631,16 +4631,9 @@ fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>
     }
 }
 
-fn encode_bud_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
-    put_fixed(out, &row.grant_tag);
-    put_bytes(out, &row.one_time_pk);
-    put_bytes(out, &row.sealed_key_package);
-    put_u64(out, row.expires_at_epoch);
-}
-
 fn encode_bud_shred_auth(auth: &crate::bud::delete::GrantShredAuth, out: &mut Vec<u8>) {
     put_fixed(out, &auth.grant_tag);
-    put_bytes(out, &auth.one_time_signature);
+    put_fixed(out, &auth.revoke_secret);
 }
 
 fn encode_block_lock(lock: &crate::consensus::ldf::lock::BlockLock, out: &mut Vec<u8>) {
@@ -4818,19 +4811,22 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             nft,
             grant_nonce,
             row,
+            capsule,
         } => {
             put_u8(out, 8);
             put_fixed(out, nft);
             put_fixed(out, grant_nonce);
-            encode_bud_grant_row(row, out);
+            // The row's own 112-byte chain form.
+            put_fixed(out, &row.to_bytes());
+            put_bytes(out, capsule);
         }
         BudTx::RevokeViewGrant {
             grant_tag,
-            one_time_signature,
+            revoke_secret,
         } => {
             put_u8(out, 9);
             put_fixed(out, grant_tag);
-            put_bytes(out, one_time_signature);
+            put_fixed(out, revoke_secret);
         }
         BudTx::SocialDelete { nft, grant_shreds } => {
             put_u8(out, 10);

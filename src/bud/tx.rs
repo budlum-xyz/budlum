@@ -85,21 +85,24 @@ pub enum BudTx {
         nft: NftId,
         /// Per-grant random nonce binding `row.grant_tag` to `nft`.
         grant_nonce: [u8; 32],
-        /// The unlinkable grant row (contains zero `content_id`, `issuer`, or `grantee`).
+        /// The 112-byte grant row the state keeps.
         row: GrantRow,
+        /// The capsule bytes the row commits to. Checked against the row and
+        /// carried in the block; the state keeps only their commitment.
+        capsule: Vec<u8>,
     },
-    /// Revoke a view grant using its one-time ML-DSA-65 authorization (`RevokeViewGrant`).
+    /// Revoke a view grant by revealing its lock's preimage (`RevokeViewGrant`).
     RevokeViewGrant {
         /// Unlinkable grant tag.
         grant_tag: [u8; 32],
-        /// One-time ML-DSA-65 signature over `BDLM_BUD_GRANT_REVOKE_V1 || grant_tag`.
-        one_time_signature: Vec<u8>,
+        /// The preimage of the row's `revoke_lock`.
+        revoke_secret: [u8; 32],
     },
-    /// Atomically shred listed view-grant capsules and burn an NFT reference (`SocialDelete`).
+    /// Atomically shred listed grants and burn an NFT reference (`SocialDelete`).
     SocialDelete {
         /// NFT reference to burn.
         nft: NftId,
-        /// One-time ML-DSA-65 shred authorizations for active view grants.
+        /// Revocation secrets of the live grants to shred with it.
         grant_shreds: Vec<GrantShredAuth>,
     },
     /// Voluntarily release shares and lower declared custody quota without penalty (`ReleaseShares`).
@@ -166,9 +169,9 @@ pub enum Applied {
     Declined,
     /// Unlinkable view grant recorded.
     GrantIssued,
-    /// View grant revoked and HPKE key package deleted.
+    /// View grant revoked; its capsule is no longer served.
     GrantRevoked,
-    /// Social delete shredded grant capsules and burned the NFT reference.
+    /// Social delete shredded grants and burned the NFT reference.
     SociallyDeleted(ShredOutcome),
     /// Shares voluntarily released for reassignment without penalty.
     Released(usize),
@@ -300,14 +303,15 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             nft,
             grant_nonce,
             row,
+            capsule,
         } => registry
-            .issue_view_grant(&nft, &grant_nonce, &signer, row, epoch)
+            .issue_view_grant(&nft, &grant_nonce, &signer, (row, &capsule), epoch)
             .map(|()| Applied::GrantIssued),
         BudTx::RevokeViewGrant {
             grant_tag,
-            one_time_signature,
+            revoke_secret,
         } => registry
-            .revoke_view_grant(&grant_tag, &one_time_signature)
+            .revoke_view_grant(&grant_tag, &revoke_secret)
             .map(|()| Applied::GrantRevoked),
         BudTx::SocialDelete { nft, grant_shreds } => registry
             .social_delete(&nft, &signer, &grant_shreds, epoch)

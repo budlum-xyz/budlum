@@ -8,7 +8,7 @@
 //!   account, and increases the base object's live dependency count so the base
 //!   object cannot be deleted until dependent objects are detached/rehydrated.
 //! * Cryptographic erasure (`SocialDelete` / sealed NFT burn): atomically shreds
-//!   every listed unlinkable `GrantRow` (verified via one-time ML-DSA-65
+//!   every listed unlinkable `GrantRow` (verified by revealing its revocation
 //!   signatures) so the network stops serving those key packages immediately,
 //!   removes the NFT reference, and writes a permanent tombstone once zero
 //!   references remain.
@@ -93,14 +93,14 @@ impl DeletionSet {
     }
 }
 
-/// Authorization pair `(grant_tag, one_time_signature)` submitted when burning
-/// or socially deleting a sealed NFT so its active grant capsules are shredded.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// `(grant_tag, revoke_secret)` submitted when burning or socially deleting a
+/// sealed NFT so its live grants are shredded with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GrantShredAuth {
     /// Unlinkable grant tag `H(BDLM_BUD_GRANT_V1 || nft_id || grant_nonce)`.
     pub grant_tag: [u8; 32],
-    /// ML-DSA-65 signature over `grant_revoke_digest(grant_tag)` under `one_time_pk`.
-    pub one_time_signature: Vec<u8>,
+    /// The preimage of the row's `revoke_lock`.
+    pub revoke_secret: [u8; 32],
 }
 
 /// Summary of an executed `SocialDelete` or DAO takedown.
@@ -108,7 +108,7 @@ pub struct GrantShredAuth {
 pub struct ShredOutcome {
     /// Object whose NFT reference or public content was targeted.
     pub object: ObjectKey,
-    /// Number of unlinkable view-grant key packages permanently shredded.
+    /// Number of grant rows shredded; holders stop serving their capsules.
     pub grants_shredded: usize,
     /// True when the object reached zero references and was tombstoned.
     pub object_deleted: bool,

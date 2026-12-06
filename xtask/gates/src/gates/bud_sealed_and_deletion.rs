@@ -5,15 +5,19 @@
 //! 1. `seal.rs` applies Padme bucket padding (`padme_padded_len`), seals via
 //!    `XChaCha20Poly1305` bound to `SEAL_AAD_TAG`, and zeroes the outer BOF-1
 //!    `content_len: 0` (`sealed_header_hides_length`).
-//! 2. `grants.rs` defines an unlinkable `GrantRow` carrying `grant_tag`,
-//!    `one_time_pk`, `sealed_key_package`, and `expires_at_epoch`, and NEVER
-//!    carries `content_id`, `issuer`, or `grantee` fields (`grant_rows_are_unlinkable`).
+//! 2. `grants.rs` defines the one grant row, `GrantRow`: `grant_tag`,
+//!    `revoke_lock`, `capsule`, `expires_at_epoch` and `policy`, fixed at
+//!    `GRANT_ROW_BYTES = 112`. It NEVER carries `content_id`, `issuer`,
+//!    `grantee` or a variable-length (`Vec`) field: no one-time public key and
+//!    no key package lives on chain, only the capsule's commitment.
 //! 3. `keys.rs` seals key packages via `HpkeEnvelope` (PQ-hybrid X-Wing `0x647a`)
-//!    and derives/signs one-time grant keys with `SchemeId::ML_DSA_65` under
-//!    `ctx::STORAGE_V2`.
-//! 4. `registry.rs` removes revoked/shredded grant rows from `self.grants` and
-//!    records `self.revoked_grants` so revoked packages are never served, and
-//!    enforces `check_same_owner_dependency`.
+//!    and derives the revocation secret (`derive_grant_revoke_secret`).
+//! 4. `registry.rs` checks every capsule against its row (`check_capsule`),
+//!    removes revoked/shredded rows from `self.grants`, records
+//!    `self.revoked_grants`, and enforces `check_same_owner_dependency`.
+//! 5. There is one grant system: no `ViewGrantRegistry` and none of the old
+//!    `view_grant.rs`, `reveal_gateway.rs` or `social_delete.rs` files exist
+//!    anywhere under `src/`.
 
 use std::path::Path;
 
@@ -43,6 +47,45 @@ fn strip_line_comments(src: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The old grant system's files and registry type, refused anywhere under `src/`.
+const RETIRED_GRANT_FILES: &[&str] = &["view_grant.rs", "reveal_gateway.rs", "social_delete.rs"];
+const RETIRED_GRANT_TYPE: &str = "ViewGrantRegistry";
+
+fn second_grant_system(dir: &Path) -> Result<Option<String>, String> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if let Some(found) = second_grant_system(&path)? {
+                return Ok(Some(found));
+            }
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if RETIRED_GRANT_FILES.contains(&name) {
+            return Ok(Some(path.display().to_string()));
+        }
+        if name.ends_with(".rs") {
+            let body =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if body.contains(RETIRED_GRANT_TYPE) {
+                return Ok(Some(format!(
+                    "{} names `{RETIRED_GRANT_TYPE}`",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn extract_struct_body<'a>(code: &'a str, marker: &str) -> Option<&'a str> {
@@ -82,9 +125,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         .ok_or_else(|| String::from("bud-sealed-and-deletion: missing `pub struct GrantRow`"))?;
     for required_field in [
         "grant_tag",
-        "one_time_pk",
-        "sealed_key_package",
+        "revoke_lock",
+        "capsule",
         "expires_at_epoch",
+        "policy",
     ] {
         if !grant_row_body.contains(required_field) {
             return Err(format!(
@@ -99,13 +143,34 @@ pub fn run(root: &Path) -> Result<String, String> {
             ));
         }
     }
+    for forbidden_field in ["Vec<", "one_time_pk", "sealed_key_package"] {
+        if grant_row_body.contains(forbidden_field) {
+            return Err(format!(
+                "bud-sealed-and-deletion: GrantRow must stay a fixed 112-byte row; found `{forbidden_field}`"
+            ));
+        }
+    }
+    for required in [
+        "pub const GRANT_ROW_BYTES: usize = 112;",
+        "pub fn check_capsule",
+    ] {
+        if !grants_src.contains(required) {
+            return Err(format!(
+                "bud-sealed-and-deletion: src/bud/grants.rs missing `{required}`"
+            ));
+        }
+    }
+    if let Some(found) = second_grant_system(&root.join("src"))? {
+        return Err(format!(
+            "bud-sealed-and-deletion: a second grant system remains: {found}"
+        ));
+    }
 
     let keys_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/keys.rs")?));
     for required in [
         "HpkeEnvelope::seal",
         "HpkeEnvelope::from_bytes",
-        "SchemeId::ML_DSA_65",
-        "STORAGE_V2",
+        "pub fn derive_grant_revoke_secret",
         "ClientSealedDedupIndex",
     ] {
         if !keys_src.contains(required) {
@@ -121,6 +186,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         "pub fn revoke_view_grant",
         "pub fn social_delete",
         "revoked_grants",
+        "check_capsule",
         "check_same_owner_dependency",
     ] {
         if !reg_src.contains(required) {
@@ -131,7 +197,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud-sealed-and-deletion OK: Padme + XChaCha20-Poly1305 hides length, GrantRow is unlinkable, X-Wing + ML-DSA-65 grant shredding wired.",
+        "bud-sealed-and-deletion OK: Padme + XChaCha20-Poly1305 hides length, the one GrantRow is a fixed 112-byte unlinkable row, capsules are checked against it, revocation reveals a preimage.",
     ))
 }
 
@@ -157,19 +223,24 @@ pub fn padme_padded_len() {}
 pub fn seal() { let _ = (XChaCha20Poly1305, SEAL_AAD_TAG, Flags::SEALED, CODEC_RAW); Header { content_len: 0 }; }
 ";
         let clean_grants = "\
+pub const GRANT_ROW_BYTES: usize = 112;
 pub struct GrantRow {
     pub grant_tag: [u8; 32],
-    pub one_time_pk: Vec<u8>,
-    pub sealed_key_package: Vec<u8>,
+    pub revoke_lock: [u8; 32],
+    pub capsule: [u8; 32],
     pub expires_at_epoch: u64,
+    pub policy: GrantPolicy,
+    pub reserved: u32,
 }
+pub fn check_capsule() {}
 ";
         let clean_keys = "\
 pub struct ClientSealedDedupIndex;
-pub fn k() { let _ = (HpkeEnvelope::seal, HpkeEnvelope::from_bytes, SchemeId::ML_DSA_65, STORAGE_V2); }
+pub fn derive_grant_revoke_secret() {}
+pub fn k() { let _ = (HpkeEnvelope::seal, HpkeEnvelope::from_bytes); }
 ";
         let clean_reg = "\
-pub fn issue_view_grant() {}
+pub fn issue_view_grant() { let _ = check_capsule; }
 pub fn revoke_view_grant() { let _ = revoked_grants; }
 pub fn social_delete() { let _ = check_same_owner_dependency; }
 ";
@@ -183,22 +254,37 @@ pub fn social_delete() { let _ = check_same_owner_dependency; }
         // Canary 1: GrantRow leaking grantee / content_id must fail.
         put(
             "src/bud/grants.rs",
-            "\
-pub struct GrantRow {
-    pub grant_tag: [u8; 32],
-    pub grantee: [u8; 32],
-    pub one_time_pk: Vec<u8>,
-    pub sealed_key_package: Vec<u8>,
-    pub expires_at_epoch: u64,
-}
-",
+            &clean_grants.replace("pub reserved: u32,", "pub grantee: [u8; 32],"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: GrantRow with `grantee` field passed"));
         }
+        // Canary 2: a row holding a key package on chain must fail.
+        put(
+            "src/bud/grants.rs",
+            &clean_grants.replace("pub reserved: u32,", "pub sealed_key_package: Vec<u8>,"),
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from(
+                "canary: GrantRow with a variable-length key package passed",
+            ));
+        }
         put("src/bud/grants.rs", clean_grants)?;
 
-        // Canary 2: seal.rs leaking non-zero content_len must fail.
+        // Canary 3: a second grant system anywhere under src/ must fail.
+        put("src/storage/view_grant.rs", "pub struct Row;\n")?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: an old view_grant.rs passed"));
+        }
+        let _ = std::fs::remove_file(dir.join("src/storage/view_grant.rs"));
+        put("src/rpc/api.rs", "pub struct ViewGrantRegistry;\n")?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: a ViewGrantRegistry passed"));
+        }
+        put("src/rpc/api.rs", "pub struct Api;\n")?;
+        run(&dir).map_err(|e| format!("canary: restored tree failed: {e}"))?;
+
+        // Canary 4: seal.rs leaking non-zero content_len must fail.
         put(
             "src/bud/seal.rs",
             "pub fn padme_padded_len() {}\npub fn seal() { let _ = (XChaCha20Poly1305, SEAL_AAD_TAG, Flags::SEALED, CODEC_RAW); Header { content_len: 42 }; }\n",
@@ -214,7 +300,7 @@ pub struct GrantRow {
     let _ = std::fs::remove_dir_all(&dir);
     result?;
     Ok(String::from(
-        "bud-sealed-and-deletion canary OK: clean tree passed; linkable GrantRow and non-zero sealed content_len failed.",
+        "bud-sealed-and-deletion canary OK: clean tree passed; a linkable or variable-length GrantRow, a second grant system and a non-zero sealed content_len failed.",
     ))
 }
 

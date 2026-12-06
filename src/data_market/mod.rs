@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::bud::content_id::{ContentId, ContentKey};
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::grants::{
-    build_grant_row, compute_grant_tag, seal_grant_key_package, GrantBudError, GrantRow,
+    capsule_commitment, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
 };
 use crate::bud::registry::{BudRegistry, NftId, ObjectKey, RegistryError};
 use crate::core::account::AccountState;
@@ -145,7 +145,8 @@ impl PurchaseAuthorizationV5 {
 #[derive(Debug, Clone)]
 pub struct SellerGrantBundle {
     pub grant_nonce: [u8; 32],
-    pub one_time_ml_dsa_65_pk: Vec<u8>,
+    /// `revoke_lock(grant_tag, secret)` for a secret only the seller keeps.
+    pub revoke_lock: [u8; 32],
     pub content_key: ContentKey,
 }
 
@@ -258,7 +259,8 @@ impl DataMarketRegistry {
     }
 
     /// Atomically verify V5 PQ authorization, transfer `price_atoms` from buyer to seller,
-    /// and issue an unlinkable `bud::grants` [`GrantRow`] ( item 3, `G-4`).
+    /// and issue an unlinkable `bud::grants` [`GrantRow`] with the `SALE` policy.
+    /// Returns the receipt, the row and the capsule bytes sealed to the buyer.
     ///
     /// exposed for: `bud_dataMarketPurchase` settlement.
     pub fn settle_purchase_with_grant(
@@ -269,7 +271,7 @@ impl DataMarketRegistry {
         auth: &PurchaseAuthorizationV5,
         seller_grant: &SellerGrantBundle,
         current_epoch: u64,
-    ) -> Result<(DataMarketPurchaseReceipt, GrantRow), DataMarketError> {
+    ) -> Result<(DataMarketPurchaseReceipt, GrantRow, Vec<u8>), DataMarketError> {
         let _ = DATA_MARKET_RPC_METHODS;
         auth.verify_pq(expected_chain_id)?;
         let listing = self
@@ -309,32 +311,33 @@ impl DataMarketRegistry {
         }
 
         let grant_tag = compute_grant_tag(&listing.nft_id, &seller_grant.grant_nonce);
-        let sealed_pkg = seal_grant_key_package(
+        let capsule = Capsule::direct(
             &auth.buyer_hpke_pk,
             &grant_tag,
             &live_commitment,
             &seller_grant.content_key,
         )
-        .map_err(DataMarketError::Grant)?;
+        .map_err(DataMarketError::Grant)?
+        .to_bytes();
         let expires_at_epoch = current_epoch
             .checked_add(listing.grant_duration_epochs)
             .ok_or(DataMarketError::ExpiryOverflow)?;
-        let row = build_grant_row(
-            &listing.nft_id,
-            &seller_grant.grant_nonce,
-            seller_grant.one_time_ml_dsa_65_pk.clone(),
-            sealed_pkg,
+        let row = GrantRow {
+            grant_tag,
+            revoke_lock: seller_grant.revoke_lock,
+            capsule: capsule_commitment(&capsule)
+                .ok_or(DataMarketError::Grant(GrantBudError::InvalidCapsule))?,
             expires_at_epoch,
-            current_epoch,
-        )
-        .map_err(DataMarketError::Grant)?;
+            policy: GrantPolicy::SALE,
+            reserved: 0,
+        };
 
         // Validate every grant-issuance condition BEFORE debiting the buyer.
         bud.validate_view_grant(
             &listing.nft_id,
             &seller_grant.grant_nonce,
             listing.seller.as_bytes(),
-            &row,
+            (&row, &capsule),
             current_epoch,
         )
         .map_err(DataMarketError::Registry)?;
@@ -350,11 +353,11 @@ impl DataMarketRegistry {
                 crate::core::account::BudEnvUnit::BudZeroAtom,
             )
             .map_err(DataMarketError::PaymentFailed)?;
-        if let Err(reg_err) = bud.issue_grant(
+        if let Err(reg_err) = bud.issue_view_grant(
             &listing.nft_id,
             &seller_grant.grant_nonce,
             listing.seller.as_bytes(),
-            row.clone(),
+            (row, &capsule),
             current_epoch,
         ) {
             // Roll back buyer payment atomically so buyer never pays without a grant.
@@ -376,14 +379,14 @@ impl DataMarketRegistry {
             expires_at_epoch,
         };
         self.receipts.push(receipt.clone());
-        Ok((receipt, row))
+        Ok((receipt, row, capsule))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bud::grants::open_grant_key_package;
+    use crate::bud::grants::{check_capsule, revoke_lock};
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
     use crate::crypto::hpke::HpkeKeyPair;
@@ -482,7 +485,7 @@ mod tests {
                 &auth,
                 &SellerGrantBundle {
                     grant_nonce: [0x71; 32],
-                    one_time_ml_dsa_65_pk: Vec::new(),
+                    revoke_lock: [0x72; 32],
                     content_key: ContentKey([0x77; 32]),
                 },
                 2,
@@ -518,8 +521,7 @@ mod tests {
             &forged,
             &SellerGrantBundle {
                 grant_nonce: [0x71; 32],
-                one_time_ml_dsa_65_pk: ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x72; 32])
-                    .expect("one-time pk"),
+                revoke_lock: [0x72; 32],
                 content_key: ContentKey([0x77; 32]),
             },
             2,
@@ -543,7 +545,7 @@ mod tests {
                 &wrong_chain,
                 &SellerGrantBundle {
                     grant_nonce: [0x61; 32],
-                    one_time_ml_dsa_65_pk: Vec::new(),
+                    revoke_lock: [0x72; 32],
                     content_key: ContentKey([0x77; 32]),
                 },
                 2,
@@ -551,10 +553,10 @@ mod tests {
             .is_err());
         assert_eq!(accounts.get_balance(&buyer), 500);
 
-        let otk_seed = [0x62u8; 32];
-        let otk_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &otk_seed).expect("pk65");
+        let revoke_secret = [0x62u8; 32];
+        let lock = revoke_lock(&compute_grant_tag(&nft_id, &[0x61; 32]), &revoke_secret);
         let ck = ContentKey([0x77u8; 32]);
-        let (rcpt, row) = market
+        let (rcpt, row, capsule) = market
             .settle_purchase_with_grant(
                 &mut accounts,
                 &mut bud,
@@ -562,7 +564,7 @@ mod tests {
                 &auth,
                 &SellerGrantBundle {
                     grant_nonce: [0x61; 32],
-                    one_time_ml_dsa_65_pk: otk_pk.clone(),
+                    revoke_lock: lock,
                     content_key: ck.clone(),
                 },
                 2,
@@ -573,9 +575,10 @@ mod tests {
         assert_eq!(accounts.get_balance(&seller), 25);
         assert!(bud.active_grant(&rcpt.grant_tag, 3).is_some());
 
-        let (opened_obj, opened_ck) =
-            open_grant_key_package(&buyer_hpke, &row.grant_tag, &row.sealed_key_package)
-                .expect("buyer opens HPKE grant package");
+        assert_eq!(row.policy, GrantPolicy::SALE);
+        let (opened_obj, opened_ck) = check_capsule(&row, &capsule)
+            .and_then(|c| c.open_direct(&buyer_hpke, &row.grant_tag))
+            .expect("buyer opens the capsule");
         assert_eq!(opened_obj, obj_key);
         assert_eq!(opened_ck, ck);
         assert!(bud.active_grant(&rcpt.grant_tag, 3).is_some());
@@ -592,7 +595,7 @@ mod tests {
             &auth,
             &SellerGrantBundle {
                 grant_nonce: [0x61; 32],
-                one_time_ml_dsa_65_pk: otk_pk,
+                revoke_lock: lock,
                 content_key: ck,
             },
             3,
@@ -626,7 +629,7 @@ mod tests {
             &[0u8; 32],
         )
         .unwrap();
-        let otk2 = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x69; 32]).unwrap();
+        let lock2 = [0x69u8; 32];
         assert_eq!(
             market.settle_purchase_with_grant(
                 &mut accounts,
@@ -635,7 +638,7 @@ mod tests {
                 &auth2,
                 &SellerGrantBundle {
                     grant_nonce: [0x68; 32],
-                    one_time_ml_dsa_65_pk: otk2.clone(),
+                    revoke_lock: lock2,
                     content_key: ContentKey([0x77; 32]),
                 },
                 u64::MAX,
@@ -660,7 +663,7 @@ mod tests {
                 &auth2,
                 &SellerGrantBundle {
                     grant_nonce: [0x68; 32],
-                    one_time_ml_dsa_65_pk: otk2,
+                    revoke_lock: lock2,
                     content_key: ContentKey([0x77; 32]),
                 },
                 3,

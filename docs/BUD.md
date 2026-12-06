@@ -206,26 +206,57 @@ unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
 - Known-answer vectors for the key schedule and the chunked body are pinned in
   `src/bud/seal.rs` against an independent implementation.
 
-### X-Wing (`0x647a`) Hybrid Key Packages and Unlinkable Grants
+### One grant system: a 112-byte row and its capsule
 
-- Every `ObjectKeyPackage { object_key, content_id }` shared with a reader is
-  encapsulated to the recipient's hybrid post-quantum `X-Wing` (`ML-KEM-768 + X25519`, <!-- claim:S-I0 -->
-  IANA KEM `0x647a`) public key (`seal_key_package_xwing` / `open_key_package_xwing`).
-- On-chain `GrantRow` records (`IssueViewGrant` / `RevokeViewGrant`) store **only**:
-  - `grant_tag = SHA-256("BDLM_BUD_GRANT_V1" || nft_id || grant_nonce)`,
-  - `one_time_public_key` (`ML-DSA-65` public key derived solely for this grant),
-  - `sealed_key_package` (X-Wing capsule),
-  - `expires_at_height` (strictly greater than `current_height`).
-- Neither `content_id`, `issuer`, nor `grantee` appears in `GrantRow`.
+There is one grant type, `GrantRow` (`src/bud/grants.rs`). The chain keeps
+exactly 112 bytes per grant and nothing that names the content, the issuer or <!-- claim:S-I0 -->
+the grantee:
+
+| Field | Bytes | Meaning |
+|---|---:|---|
+| `grant_tag` | 32 | `SHA-256("BDLM_BUD_GRANT_V1" ‖ nft_id ‖ grant_nonce)` |
+| `revoke_lock` | 32 | `SHA-256("BDLM_BUD_GRANT_REVOKE_V2" ‖ grant_tag ‖ revoke_secret)` |
+| `capsule` | 32 | the capsule's B.U.D. object commitment (P0) |
+| `expires_at_epoch` | 8 | the epoch the grant stops at |
+| `policy` | 4 | `ONCE`, `BOARD`, `SALE`, `TIMELOCK` bits |
+| reserved | 4 | zero |
+
+- The **capsule** is a small B.U.D. object (`Capsule`, magic `BGC1`). In the
+  direct modes it is the `(object commitment, content key)` package sealed to
+  one X-Wing (`ML-KEM-768 + X25519`, KEM `0x647a`) key, bound to `grant_tag`
+  through the HPKE associated data: the grantee's receive key, the key a link
+  secret opens (`link_receive_key`; the secret travels after the link's `#`),
+  or a group epoch key. In the board modes it carries the mask shares sealed
+  to key release board members and the package wrapped under the mask.
+- `IssueViewGrant { nft, grant_nonce, row, capsule }` carries the capsule
+  bytes. The registry checks that the signer holds the NFT, that the tag binds
+  `(nft, grant_nonce)`, that the capsule hashes to `row.capsule` and parses,
+  and that it is board escrow exactly when the policy says `BOARD`
+  (`check_capsule`). The state keeps the row only; the capsule stays in the
+  block and with whoever serves it, so a grant costs 112 bytes of state where
+  the earlier row, with a 1,952-byte one-time ML-DSA-65 key and a 1,206-byte
+  key package, cost about 3.2 KB.
+- `ONCE` and `TIMELOCK` need `BOARD`: only the board can release a capsule
+  while its owner is away. Unknown policy bits and a non-zero reserved word
+  are refused.
+- `bud_storageGetGrant` returns a row's status (`active`, `expired`,
+  `revoked`), its capsule commitment, policy and expiry. A grantee checks the
+  capsule it was handed against the commitment before opening it. Grants are
+  issued and revoked only by signed transactions.
 
 ### Revocation and Cryptographic Erasure (`SocialDelete`)
 
-- Revoking an individual grant (`RevokeViewGrant`) verifies an `ML-DSA-65` signature
-  under `one_time_public_key` over `("BDLM_BUD_GRANT_REVOKE_V1" || grant_tag)` and
-  immediately removes the `GrantRow` from state so no node serves its capsule.
-- Burning or socially deleting a sealed NFT (`SocialDelete`) atomically verifies and
-  shreds every listed active `GrantRow`, decrements the object reference count, and
-  records a permanent tombstone once zero references remain.
+- Revoking a grant (`RevokeViewGrant { grant_tag, revoke_secret }`) reveals the
+  preimage of the row's lock: hash based and single use. The owner's wallet
+  derives the secret from its seed (`derive_grant_revoke_secret`), and the lock
+  binds the row's own tag, so one secret never opens another row. The row is
+  removed from state at once and holders stop serving its capsule (level R1:
+  a grantee who already opened the capsule keeps the key; resealing to a new
+  object, R3, is what stops that).
+- Burning or socially deleting a sealed NFT (`SocialDelete`) atomically checks
+  and shreds every listed live `GrantRow` with its revocation secret,
+  decrements the object reference count, and records a tombstone once zero
+  references remain.
 
 ## 3. Domain transforms, shared compression context and private deduplication
 

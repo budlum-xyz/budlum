@@ -246,7 +246,7 @@ impl AppIsolationPolicy {
     /// Convenience: whether the policy lets the app call `method`.
     ///
     /// A policy entry is a prefix, so `bud_storage` allows
-    /// `bud_storageMayView` and `bud_storageGetObject`.
+    /// `bud_storageGetGrant` and `bud_storageGetObject`.
     #[must_use]
     pub fn allows_method(&self, method: &str) -> bool {
         self.rpc_methods
@@ -936,11 +936,11 @@ mod tests {
         let mut opened = base.clone();
         opened.network_access = true;
         let mut method = base.clone();
-        method.rpc_methods = vec!["bud_storageMayView".to_string()];
+        method.rpc_methods = vec!["bud_storageGetGrant".to_string()];
         assert_ne!(base.digest(), wider.digest());
         assert_ne!(base.digest(), opened.digest());
         assert_ne!(base.digest(), method.digest());
-        assert!(base.allows_method("bud_storageMayView"));
+        assert!(base.allows_method("bud_storageGetGrant"));
         assert!(!base.allows_method("bud_mint"));
     }
 

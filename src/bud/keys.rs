@@ -20,10 +20,7 @@ use super::meter::Meter;
 use super::registry::ObjectKey;
 use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::ctx::STORAGE_V2;
 use crate::crypto::hpke::{HpkeEnvelope, HpkeError, HpkeKeyPair};
-use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign, PqError};
-use crate::crypto::scheme::SchemeId;
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
@@ -33,8 +30,8 @@ pub const OBJ_KEY_TAG: &[u8] = b"BDLM_BUD_OBJ_KEY_V1";
 /// Tag deriving the client-side same-owner sealed deduplication key.
 pub const OWNER_DEDUP_TAG: &[u8] = b"BDLM_BUD_OWNER_DEDUP_V1";
 
-/// Tag deriving the one-time ML-DSA-65 grant control seed for `(nft_id, grant_nonce)`.
-pub const GRANT_OTK_TAG: &[u8] = b"BDLM_BUD_GRANT_OTK_V1";
+/// Tag deriving the revocation secret of the grant `(nft_id, grant_nonce)`.
+pub const GRANT_REVOKE_SECRET_TAG: &[u8] = b"BDLM_BUD_GRANT_REVOKE_SECRET_V1";
 
 /// HPKE `info` label binding B.U.D. key packages.
 pub const KEYPKG_INFO_TAG: &[u8] = b"BDLM_BUD_KEYPKG_INFO_V1";
@@ -42,13 +39,11 @@ pub const KEYPKG_INFO_TAG: &[u8] = b"BDLM_BUD_KEYPKG_INFO_V1";
 /// Plaintext length inside a B.U.D. HPKE key package (`32`-byte object commitment + `32`-byte `ContentKey`).
 pub const KEYPKG_PLAINTEXT_LEN: usize = 64;
 
-/// Errors sealing, opening, or signing key packages and one-time grant controls.
+/// Errors sealing or opening key packages and the client dedup backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyPkgBudError {
     /// HPKE X-Wing envelope error.
     Hpke(HpkeError),
-    /// Post-quantum signature error.
-    Pq(PqError),
     /// Opened key-package plaintext did not match expected 64-byte layout.
     BadPlaintextLen(usize),
     /// Backup seal/open error.
@@ -60,12 +55,6 @@ pub enum KeyPkgBudError {
 impl From<HpkeError> for KeyPkgBudError {
     fn from(e: HpkeError) -> Self {
         Self::Hpke(e)
-    }
-}
-
-impl From<PqError> for KeyPkgBudError {
-    fn from(e: PqError) -> Self {
-        Self::Pq(e)
     }
 }
 
@@ -91,39 +80,16 @@ pub const fn content_key_from_random(random_bytes: [u8; 32]) -> ContentKey {
     ContentKey(random_bytes)
 }
 
-/// Derive the one-time ML-DSA-65 seed and public key used by the owner to
-/// revoke or shred a single unlinkable view grant.
-///
-/// # Errors
-///
-/// Returns [`KeyPkgBudError::Pq`] if ML-DSA-65 key derivation fails.
-pub fn derive_grant_one_time_keypair(
+/// Derive the secret whose reveal revokes the grant `(nft_id, grant_nonce)`.
+/// The row stores only `revoke_lock(grant_tag, secret)`; the owner's wallet
+/// rederives the secret from its seed when it revokes or shreds the grant.
+#[must_use]
+pub fn derive_grant_revoke_secret(
     wallet_seed: &[u8; 32],
     nft_id: &[u8; 32],
     grant_nonce: &[u8; 32],
-) -> Result<([u8; 32], Vec<u8>), KeyPkgBudError> {
-    let seed = hash_fields_bytes(&[GRANT_OTK_TAG, wallet_seed, nft_id, grant_nonce]);
-    let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed)?;
-    Ok((seed, pk))
-}
-
-/// Sign `message` under the owner's one-time ML-DSA-65 grant seed using
-/// `ctx::STORAGE_V2`.
-///
-/// # Errors
-///
-/// Returns [`KeyPkgBudError::Pq`] if signing fails.
-pub fn sign_with_grant_one_time_key(
-    one_time_seed: &[u8; 32],
-    message: &[u8],
-) -> Result<Vec<u8>, KeyPkgBudError> {
-    Ok(ml_dsa_sign(
-        SchemeId::ML_DSA_65,
-        one_time_seed,
-        message,
-        STORAGE_V2,
-        &[0u8; 32],
-    )?)
+) -> [u8; 32] {
+    hash_fields_bytes(&[GRANT_REVOKE_SECRET_TAG, wallet_seed, nft_id, grant_nonce])
 }
 
 /// Seal `(object, content_key)` to `grantee_hpke_public` (`1,216`-byte X-Wing

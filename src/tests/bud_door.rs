@@ -367,11 +367,11 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
 
 #[test]
 fn bud_sealed_grant_issue_revoke_and_not_served() {
-    use crate::bud::grants::{compute_grant_tag, grant_revoke_digest, GrantRow};
-    use crate::bud::keys::{
-        derive_grant_one_time_keypair, derive_object_content_key, open_key_package,
-        seal_key_package, sign_with_grant_one_time_key,
+    use crate::bud::grants::{
+        build_grant, check_capsule, compute_grant_tag, Capsule, GrantPolicy, GrantTerms,
+        GRANT_ROW_BYTES,
     };
+    use crate::bud::keys::{derive_grant_revoke_secret, derive_object_content_key};
     use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
     use crate::bud::registry::BudQuery;
     use crate::crypto::hpke::HpkeKeyPair;
@@ -431,22 +431,26 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
     let grantee_hpke = HpkeKeyPair::from_seed(&[0xB3u8; 32]).unwrap();
     let grant_nonce = [0x33; 32];
     let grant_tag = compute_grant_tag(&nft_id, &grant_nonce);
-    let (one_time_seed, one_time_pk) =
-        derive_grant_one_time_keypair(&owner_secret, &nft_id, &grant_nonce).unwrap();
-    let sealed_pkg = seal_key_package(
+    let revoke_secret = derive_grant_revoke_secret(&owner_secret, &nft_id, &grant_nonce);
+    let capsule = Capsule::direct(
         grantee_hpke.public_key(),
         &grant_tag,
         &obj_commitment,
         &content_key,
     )
     .unwrap();
-
-    let row = GrantRow {
-        grant_tag,
-        one_time_pk,
-        sealed_key_package: sealed_pkg,
-        expires_at_epoch: 15,
-    };
+    let (row, capsule_bytes) = build_grant(
+        &nft_id,
+        &grant_nonce,
+        &GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 15,
+        },
+        0,
+    )
+    .unwrap();
     apply(
         &mut state,
         &storage_tx(
@@ -458,12 +462,14 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
                 nft: nft_id,
                 grant_nonce,
                 row,
+                capsule: capsule_bytes.clone(),
             },
         ),
     )
     .unwrap();
 
-    // Active grant serves HPKE key package with zero content_id / issuer / grantee fields.
+    // The live row names no content, issuer or grantee, and the state keeps
+    // its 112 bytes, not the capsule.
     let active_json = state.bud.query_json(&BudQuery::Grant(grant_tag));
     assert_eq!(active_json["status"], "active");
     assert!(active_json.get("content_id").is_none());
@@ -474,8 +480,12 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
         .bud
         .grant_row(&grant_tag)
         .expect("active grant must be served");
-    let (opened_obj, opened_key) =
-        open_key_package(&grantee_hpke, &grant_tag, &served.sealed_key_package).unwrap();
+    assert_eq!(served.to_bytes().len(), GRANT_ROW_BYTES);
+    assert!(GRANT_ROW_BYTES < 128);
+    // The grantee checks the capsule it was handed against the row and opens it.
+    let (opened_obj, opened_key) = check_capsule(served, &capsule_bytes)
+        .and_then(|c| c.open_direct(&grantee_hpke, &grant_tag))
+        .unwrap();
     assert_eq!(opened_obj, obj_commitment);
     let verified =
         crate::bud::pipeline::verify_object_symbols(&up.record, up.segments.concat()).unwrap();
@@ -484,10 +494,10 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
 
     let mut rpc = crate::bud::rpc::BudRpcService::default();
     let network = crate::bud::view::MemorySymbolNetwork::default();
-    for (epoch, expected) in [(14, true), (15, false)] {
+    for (epoch, expected) in [(14, "active"), (15, "expired")] {
         let response = rpc
             .handle(
-                "bud_storageMayView",
+                "bud_storageGetGrant",
                 &serde_json::json!({
                     "grant_tag": hex::encode(grant_tag),
                     "current_epoch": epoch,
@@ -497,12 +507,26 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
                 0,
             )
             .unwrap();
-        assert_eq!(response["may_view"], serde_json::json!(expected));
+        assert_eq!(response["status"], expected);
+        assert_eq!(response["capsule"], hex::encode(row.capsule));
     }
 
-    // RevokeViewGrant deletes the HPKE capsule so it is never served again.
-    let revoke_sig =
-        sign_with_grant_one_time_key(&one_time_seed, &grant_revoke_digest(&grant_tag)).unwrap();
+    // A wrong secret does not revoke; the right one deletes the row, and its
+    // capsule is no longer served.
+    assert!(apply(
+        &mut state,
+        &storage_tx(
+            owner,
+            3,
+            1,
+            0,
+            BudTx::RevokeViewGrant {
+                grant_tag,
+                revoke_secret: [0u8; 32],
+            },
+        ),
+    )
+    .is_err());
     apply(
         &mut state,
         &storage_tx(
@@ -512,29 +536,26 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
             0,
             BudTx::RevokeViewGrant {
                 grant_tag,
-                one_time_signature: revoke_sig,
+                revoke_secret,
             },
         ),
     )
     .unwrap();
     assert!(
         state.bud.grant_row(&grant_tag).is_none(),
-        "revoked grant key package must never be served"
+        "a revoked grant's capsule must never be served"
     );
     let revoked_json = state.bud.query_json(&BudQuery::Grant(grant_tag));
     assert_eq!(revoked_json["status"], "revoked");
-    assert!(revoked_json.get("sealed_key_package").is_none());
+    assert!(revoked_json.get("capsule").is_none());
 }
 
 #[cfg(not(miri))]
 #[test]
 fn bud_social_delete_crypto_shredding_and_tombstone() {
     use crate::bud::delete::GrantShredAuth;
-    use crate::bud::grants::{compute_grant_tag, grant_revoke_digest, GrantRow};
-    use crate::bud::keys::{
-        derive_grant_one_time_keypair, derive_object_content_key, seal_key_package,
-        sign_with_grant_one_time_key,
-    };
+    use crate::bud::grants::{build_grant, compute_grant_tag, Capsule, GrantPolicy, GrantTerms};
+    use crate::bud::keys::{derive_grant_revoke_secret, derive_object_content_key};
     use crate::bud::pipeline::prepare_sealed_upload;
     use crate::crypto::hpke::HpkeKeyPair;
 
@@ -608,13 +629,24 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
     let grantee = HpkeKeyPair::from_seed(&[0xB4u8; 32]).unwrap();
     let grant_nonce = [0x99; 32];
     let grant_tag = compute_grant_tag(&nft_id, &grant_nonce);
-    let (one_time_seed, one_time_pk) =
-        derive_grant_one_time_keypair(&owner_secret, &nft_id, &grant_nonce).unwrap();
-    let sealed_pkg = seal_key_package(
+    let revoke_secret = derive_grant_revoke_secret(&owner_secret, &nft_id, &grant_nonce);
+    let capsule = Capsule::direct(
         grantee.public_key(),
         &grant_tag,
         &obj_commitment,
         &content_key,
+    )
+    .unwrap();
+    let (row, capsule) = build_grant(
+        &nft_id,
+        &grant_nonce,
+        &GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 20,
+        },
+        0,
     )
     .unwrap();
     apply(
@@ -627,19 +659,13 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
             BudTx::IssueViewGrant {
                 nft: nft_id,
                 grant_nonce,
-                row: GrantRow {
-                    grant_tag,
-                    one_time_pk,
-                    sealed_key_package: sealed_pkg,
-                    expires_at_epoch: 20,
-                },
+                row,
+                capsule,
             },
         ),
     )
     .unwrap();
 
-    let shred_sig =
-        sign_with_grant_one_time_key(&one_time_seed, &grant_revoke_digest(&grant_tag)).unwrap();
     apply(
         &mut state,
         &storage_tx(
@@ -651,7 +677,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
                 nft: nft_id,
                 grant_shreds: vec![GrantShredAuth {
                     grant_tag,
-                    one_time_signature: shred_sig,
+                    revoke_secret,
                 }],
             },
         ),

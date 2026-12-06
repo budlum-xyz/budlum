@@ -1939,25 +1939,26 @@ impl BudRegistry {
         }
     }
 
-    /// `IssueViewGrant`: verify the signer holds `nft` and `row.grant_tag` binds to
-    /// `(nft, grant_nonce)`, then record an unlinkable [`GrantRow`] carrying no
-    /// `content_id`, `issuer`, or `grantee`.
+    /// `IssueViewGrant`: verify the signer holds `nft`, `row.grant_tag` binds to
+    /// `(nft, grant_nonce)` and the capsule bytes fit the row, then record the
+    /// 112-byte [`GrantRow`], which names no content, issuer or grantee. The
+    /// capsule bytes are not kept: the row holds their commitment.
     ///
     /// # Errors
     ///
     /// [`RegistryError::UnknownNft`], [`RegistryError::NotAuthorized`],
     /// [`RegistryError::UnknownObject`], or [`RegistryError::Grant`] if the tag is
-    /// mismatched, duplicate/revoked, expired, or has an invalid ML-DSA-65 one-time
-    /// key or HPKE X-Wing (`0x647a`) package.
+    /// mismatched, live or revoked, the row is expired or malformed, or the
+    /// capsule does not fit it.
     pub fn issue_view_grant(
         &mut self,
         nft: &NftId,
         grant_nonce: &[u8; 32],
         signer: &Address,
-        row: GrantRow,
+        (row, capsule): (GrantRow, &[u8]),
         epoch: u64,
     ) -> Result<(), RegistryError> {
-        self.validate_view_grant(nft, grant_nonce, signer, &row, epoch)?;
+        self.validate_view_grant(nft, grant_nonce, signer, (&row, capsule), epoch)?;
         self.grants.insert(row.grant_tag, row);
         Ok(())
     }
@@ -1966,13 +1967,14 @@ impl BudRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError`] if the NFT, object, signer, tag, or grant row is invalid.
+    /// Returns [`RegistryError`] if the NFT, object, signer, tag, grant row or
+    /// capsule is invalid.
     pub fn validate_view_grant(
         &self,
         nft: &NftId,
         grant_nonce: &[u8; 32],
         signer: &Address,
-        row: &GrantRow,
+        (row, capsule): (&GrantRow, &[u8]),
         epoch: u64,
     ) -> Result<(), RegistryError> {
         let (key, holder) = *self.nfts.get(nft).ok_or(RegistryError::UnknownNft)?;
@@ -1990,25 +1992,9 @@ impl BudRegistry {
         {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
-        row.validate_for_issue(epoch).map_err(RegistryError::Grant)
-    }
-
-    /// Issue a view grant through the canonical issuance path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryError`] from the shared validation in [`Self::validate_view_grant`]
-    /// when the NFT is unknown, the signer is not authorized, or the grant row fails its
-    /// shape and epoch checks.
-    pub fn issue_grant(
-        &mut self,
-        nft: &NftId,
-        grant_nonce: &[u8; 32],
-        signer: &Address,
-        row: GrantRow,
-        epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.issue_view_grant(nft, grant_nonce, signer, row, epoch)
+        row.validate_for_issue(epoch)?;
+        super::grants::check_capsule(row, capsule)?;
+        Ok(())
     }
 
     /// Return a grant only while it is live at `current_epoch`.
@@ -2018,22 +2004,22 @@ impl BudRegistry {
             .filter(|row| row.expires_at_epoch > current_epoch)
     }
 
-    /// `RevokeViewGrant`: verify the owner's one-time ML-DSA-65 signature and
-    /// permanently delete the grant row and its HPKE key package.
+    /// `RevokeViewGrant`: check the revealed secret against the row's lock and
+    /// delete the row; holders stop serving its capsule.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::Grant`] if the grant is unknown or the signature fails.
+    /// [`RegistryError::Grant`] if the grant is unknown or the secret is wrong.
     pub fn revoke_view_grant(
         &mut self,
         grant_tag: &[u8; 32],
-        one_time_signature: &[u8],
+        revoke_secret: &[u8; 32],
     ) -> Result<(), RegistryError> {
         let row = self
             .grants
             .get(grant_tag)
             .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
-        row.verify_revocation(one_time_signature)?;
+        row.verify_revocation(revoke_secret)?;
         let until = row.expires_at_epoch;
         self.grants.remove(grant_tag);
         self.revoked_grants.insert(*grant_tag, until);
@@ -2092,7 +2078,7 @@ impl BudRegistry {
                 .grants
                 .get(&auth.grant_tag)
                 .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
-            row.verify_revocation(&auth.one_time_signature)?;
+            row.verify_revocation(&auth.revoke_secret)?;
         }
 
         for auth in grant_shreds {
@@ -3898,8 +3884,8 @@ impl BudRegistry {
                     serde_json::json!({
                         "grant_tag": hex::encode(row.grant_tag),
                         "status": "active",
-                        "one_time_pk": hex::encode(&row.one_time_pk),
-                        "sealed_key_package": hex::encode(&row.sealed_key_package),
+                        "capsule": hex::encode(row.capsule),
+                        "policy": row.policy.bits(),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
                 } else if self.revoked_grants.contains_key(tag) {
@@ -3918,8 +3904,8 @@ impl BudRegistry {
                         "grant_tag": hex::encode(row.grant_tag),
                         "status": if expired { "expired" } else { "active" },
                         "current_epoch": current_epoch,
-                        "one_time_pk": hex::encode(&row.one_time_pk),
-                        "sealed_key_package": hex::encode(&row.sealed_key_package),
+                        "capsule": hex::encode(row.capsule),
+                        "policy": row.policy.bits(),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
                 } else if self.revoked_grants.contains_key(tag) {
@@ -4067,13 +4053,7 @@ impl BudRegistry {
             fold(&[b"forfeited", &self.forfeited_pool_total.to_le_bytes()]);
         }
         for (tag, row) in &self.grants {
-            fold(&[
-                b"grant",
-                tag,
-                &row.one_time_pk,
-                &row.sealed_key_package,
-                &row.expires_at_epoch.to_le_bytes(),
-            ]);
+            fold(&[b"grant", tag, &row.to_bytes()]);
         }
         for (tag, until) in &self.revoked_grants {
             fold(&[b"revoked_grant", tag, &until.to_le_bytes()]);
@@ -4228,6 +4208,34 @@ mod tests {
 
     fn addr(b: u8) -> Address {
         [b; 32]
+    }
+
+    /// A direct grant for `(nft, nonce)` on `object`, sealed to a fixed
+    /// grantee: the row, its capsule bytes and its revocation secret.
+    fn grant_for(
+        nft: &NftId,
+        nonce: &[u8; 32],
+        object: &ObjectKey,
+        expires_at_epoch: u64,
+        epoch: u64,
+    ) -> (GrantRow, Vec<u8>, [u8; 32]) {
+        use super::super::content_id::ContentKey;
+        use super::super::grants::{
+            build_grant, compute_grant_tag, Capsule, GrantPolicy, GrantTerms,
+        };
+        let grantee = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x66u8; 32]).unwrap();
+        let tag = compute_grant_tag(nft, nonce);
+        let capsule =
+            Capsule::direct(grantee.public_key(), &tag, object, &ContentKey([0x77; 32])).unwrap();
+        let secret = super::super::keys::derive_grant_revoke_secret(&[0x44; 32], nft, nonce);
+        let terms = GrantTerms {
+            revoke_secret: &secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch,
+        };
+        let (row, bytes) = build_grant(nft, nonce, &terms, epoch).unwrap();
+        (row, bytes, secret)
     }
 
     #[test]
@@ -4681,10 +4689,8 @@ mod tests {
 
     #[test]
     fn security_gates_enforce_content_ceiling_sealed_bind_nft_grant_signer_and_public_index() {
-        use super::super::grants::{compute_grant_tag, seal_grant_key_package, GrantRow};
-        use super::super::keys::{derive_grant_one_time_keypair, derive_object_content_key};
+        use super::super::keys::derive_object_content_key;
         use super::super::pipeline::prepare_sealed_upload;
-        use crate::crypto::hpke::HpkeKeyPair;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let mut big_up = upload(b"ceiling check");
@@ -4718,27 +4724,23 @@ mod tests {
             .unwrap();
 
         // IssueViewGrant refuses non-holder signers and mismatched grant tags.
-        let grantee = HpkeKeyPair::from_seed(&[0x55u8; 32]).unwrap();
         let nonce = [0x22u8; 32];
-        let tag = compute_grant_tag(&[0x77; 32], &nonce);
-        let (_, otpk) = derive_grant_one_time_keypair(&owner_secret, &[0x77; 32], &nonce).unwrap();
-        let pkg =
-            seal_grant_key_package(grantee.public_key(), &tag, &sealed_key, &content_key).unwrap();
-        let row = GrantRow {
-            grant_tag: tag,
-            one_time_pk: otpk,
-            sealed_key_package: pkg,
-            expires_at_epoch: 10,
-        };
+        let (row, capsule, _) = grant_for(&[0x77; 32], &nonce, &sealed_key, 10, 1);
         assert_eq!(
-            r.issue_view_grant(&[0x77; 32], &nonce, &attacker, row.clone(), 1),
+            r.issue_view_grant(&[0x77; 32], &nonce, &attacker, (row, &capsule), 1),
             Err(RegistryError::NotAuthorized)
         );
         assert_eq!(
-            r.issue_view_grant(&[0x77; 32], &[0x23u8; 32], &owner, row.clone(), 1),
+            r.issue_view_grant(&[0x77; 32], &[0x23u8; 32], &owner, (row, &capsule), 1),
             Err(RegistryError::Grant(GrantBudError::InvalidGrantTag))
         );
-        r.issue_view_grant(&[0x77; 32], &nonce, &owner, row, 1)
+        // A capsule that is not the one the row commits to is refused.
+        let (_, other_capsule, _) = grant_for(&[0x77; 32], &[0x24u8; 32], &sealed_key, 10, 1);
+        assert_eq!(
+            r.issue_view_grant(&[0x77; 32], &nonce, &owner, (row, &other_capsule), 1),
+            Err(RegistryError::Grant(GrantBudError::CapsuleMismatch))
+        );
+        r.issue_view_grant(&[0x77; 32], &nonce, &owner, (row, &capsule), 1)
             .unwrap();
 
         // Already-confirmed public_index entry is not hijacked when a second upload confirms.
@@ -4923,9 +4925,7 @@ mod tests {
 
     #[test]
     fn expire_evicts_and_revokes_grants_at_exact_expiry_epoch() {
-        use super::super::grants::{compute_grant_tag, seal_grant_key_package, GrantBudError};
-        use super::super::keys::{derive_grant_one_time_keypair, derive_object_content_key};
-        use crate::crypto::hpke::HpkeKeyPair;
+        use super::super::grants::GrantBudError;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"grant exact expiry");
@@ -4934,28 +4934,23 @@ mod tests {
         let nft = [0x31; 32];
         r.bind_nft(nft, addr(1), Some(addr(1)), &key).unwrap();
 
-        let owner_secret = [0x55; 32];
         let nonce = [0x44; 32];
-        let tag = compute_grant_tag(&nft, &nonce);
-        let (_, otpk) = derive_grant_one_time_keypair(&owner_secret, &nft, &nonce).unwrap();
-        let grantee = HpkeKeyPair::from_seed(&[0x66; 32]).unwrap();
-        let content_key = derive_object_content_key(&owner_secret, 1);
-        let pkg = seal_grant_key_package(grantee.public_key(), &tag, &key, &content_key).unwrap();
-        let row = GrantRow {
-            grant_tag: tag,
-            one_time_pk: otpk,
-            sealed_key_package: pkg,
-            expires_at_epoch: 10,
-        };
-        r.issue_view_grant(&nft, &nonce, &addr(1), row.clone(), 1)
+        let (row, capsule, _) = grant_for(&nft, &nonce, &key, 10, 1);
+        let tag = row.grant_tag;
+        r.issue_view_grant(&nft, &nonce, &addr(1), (row, &capsule), 1)
             .unwrap();
+        assert_eq!(
+            r.issue_view_grant(&nft, &nonce, &addr(1), (row, &capsule), 1),
+            Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag))
+        );
 
         r.expire(10);
         assert!(r.active_grant(&tag, 10).is_none());
         assert!(r.grant_row(&tag).is_none());
+        // No record is kept for an expired grant: its own expiry refuses it.
         assert_eq!(
-            r.issue_view_grant(&nft, &nonce, &addr(1), row, 10),
-            Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag))
+            r.issue_view_grant(&nft, &nonce, &addr(1), (row, &capsule), 10),
+            Err(RegistryError::Grant(GrantBudError::ExpiredGrant))
         );
     }
 
@@ -5043,13 +5038,6 @@ mod tests {
 
     #[test]
     fn query_json_grant_at_distinguishes_active_expired_and_revoked_grants() {
-        use super::super::content_id::ContentKey;
-        use super::super::grants::{build_grant_row, grant_revoke_digest};
-        use super::super::keys::{
-            derive_grant_one_time_keypair, seal_key_package, sign_with_grant_one_time_key,
-        };
-        use crate::crypto::hpke::HpkeKeyPair;
-
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
         let up = upload(b"sealed grant status payload");
@@ -5058,15 +5046,11 @@ mod tests {
         let nft = [0x91u8; 32];
         r.bind_nft(nft, owner, Some(owner), &obj).unwrap();
 
-        let seed = [0x44u8; 32];
         let nonce = [0x55u8; 32];
-        let (otk_seed, otk_pk) = derive_grant_one_time_keypair(&seed, &nft, &nonce).unwrap();
-        let grantee = HpkeKeyPair::from_seed(&[0x66u8; 32]).unwrap();
-        let tag = super::super::grants::compute_grant_tag(&nft, &nonce);
-        let pkg =
-            seal_key_package(grantee.public_key(), &tag, &obj, &ContentKey([0x77u8; 32])).unwrap();
-        let row = build_grant_row(&nft, &nonce, otk_pk, pkg, 15, 0).unwrap();
-        r.issue_view_grant(&nft, &nonce, &owner, row, 0).unwrap();
+        let (row, capsule, secret) = grant_for(&nft, &nonce, &obj, 15, 0);
+        let tag = row.grant_tag;
+        r.issue_view_grant(&nft, &nonce, &owner, (row, &capsule), 0)
+            .unwrap();
 
         let active = r.query_json(&BudQuery::GrantAt(tag, 14));
         assert_eq!(active["status"], "active");
@@ -5076,8 +5060,13 @@ mod tests {
         assert_eq!(expired["status"], "expired");
         assert_eq!(expired["expires_at_epoch"], 15);
 
-        let sig = sign_with_grant_one_time_key(&otk_seed, &grant_revoke_digest(&tag)).unwrap();
-        r.revoke_view_grant(&tag, &sig).unwrap();
+        assert_eq!(
+            r.revoke_view_grant(&tag, &[0u8; 32]),
+            Err(RegistryError::Grant(
+                super::super::grants::GrantBudError::WrongRevokeSecret
+            ))
+        );
+        r.revoke_view_grant(&tag, &secret).unwrap();
         let revoked = r.query_json(&BudQuery::GrantAt(tag, 16));
         assert_eq!(revoked["status"], "revoked");
         assert!(r.query_json(&BudQuery::GrantAt([0xAA; 32], 16)).is_null());
@@ -5539,15 +5528,9 @@ mod tests {
 
     #[test]
     fn social_delete_checks_pending_replacement_dependents_before_shredding_grants() {
-        use super::super::content_id::ContentKey;
-        use super::super::grants::{build_grant_row, compute_grant_tag, grant_revoke_digest};
-        use super::super::keys::{
-            derive_grant_one_time_keypair, derive_object_content_key, seal_key_package,
-            sign_with_grant_one_time_key,
-        };
+        use super::super::keys::derive_object_content_key;
         use super::super::pipeline::prepare_sealed_upload;
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::hpke::HpkeKeyPair;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
@@ -5569,24 +5552,14 @@ mod tests {
         r.bind_nft(nft, owner, Some(owner), &old_key).unwrap();
         r.ack_all(&old_key);
 
-        let seed = [0x44u8; 32];
         let nonce = [0x55u8; 32];
-        let (otk_seed, otk_pk) = derive_grant_one_time_keypair(&seed, &nft, &nonce).unwrap();
-        let grantee = HpkeKeyPair::from_seed(&[0x66u8; 32]).unwrap();
-        let tag = compute_grant_tag(&nft, &nonce);
-        let pkg = seal_key_package(
-            grantee.public_key(),
-            &tag,
-            &old_key,
-            &ContentKey([0x77u8; 32]),
-        )
-        .unwrap();
-        let row = build_grant_row(&nft, &nonce, otk_pk, pkg, 25, 0).unwrap();
-        r.issue_view_grant(&nft, &nonce, &owner, row, 0).unwrap();
-        let sig = sign_with_grant_one_time_key(&otk_seed, &grant_revoke_digest(&tag)).unwrap();
+        let (row, capsule, secret) = grant_for(&nft, &nonce, &old_key, 25, 0);
+        let tag = row.grant_tag;
+        r.issue_view_grant(&nft, &nonce, &owner, (row, &capsule), 0)
+            .unwrap();
         let auth = GrantShredAuth {
             grant_tag: tag,
-            one_time_signature: sig,
+            revoke_secret: secret,
         };
 
         let dep_up = upload(b"dependent child blocking social delete");
@@ -6236,12 +6209,7 @@ mod tests {
 
     #[test]
     fn retired_sets_return_to_their_size_after_retention() {
-        use super::super::content_id::ContentKey;
-        use super::super::grants::{build_grant_row, compute_grant_tag, grant_revoke_digest};
-        use super::super::keys::{
-            derive_grant_one_time_keypair, seal_key_package, sign_with_grant_one_time_key,
-        };
-        use crate::crypto::hpke::HpkeKeyPair;
+        use super::super::grants::{compute_grant_tag, revoke_lock, GrantPolicy};
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
@@ -6253,25 +6221,27 @@ mod tests {
         r.bind_nft(nft, owner, Some(owner), &obj).unwrap();
         let start = r.retired_set_sizes();
 
-        // 100 000 grants open and run out.
-        let grantee = HpkeKeyPair::from_seed(&[0x66u8; 32]).unwrap();
-        let (otk_seed, otk_pk) =
-            derive_grant_one_time_keypair(&[0x44u8; 32], &nft, &[0u8; 32]).unwrap();
-        let pkg =
-            seal_key_package(grantee.public_key(), &[0u8; 32], &obj, &ContentKey([7; 32])).unwrap();
+        // 100 000 grants open and run out. They share one capsule here: the
+        // registry checks a capsule against its row, not against other rows.
+        let (template, capsule, _) = grant_for(&nft, &[0u8; 32], &obj, 20, 0);
+        let secret = [0x5eu8; 32];
         for i in 0u32..100_000 {
             let mut nonce = [0u8; 32];
             nonce[..4].copy_from_slice(&i.to_le_bytes());
-            let mut row =
-                build_grant_row(&nft, &nonce, otk_pk.clone(), pkg.clone(), 20, 0).unwrap();
-            row.grant_tag = compute_grant_tag(&nft, &nonce);
-            r.issue_view_grant(&nft, &nonce, &owner, row, 0).unwrap();
+            let grant_tag = compute_grant_tag(&nft, &nonce);
+            let row = GrantRow {
+                grant_tag,
+                revoke_lock: revoke_lock(&grant_tag, &secret),
+                policy: GrantPolicy::DIRECT,
+                ..template
+            };
+            r.issue_view_grant(&nft, &nonce, &owner, (row, &capsule), 0)
+                .unwrap();
         }
         assert_eq!(r.grants.len(), 100_000);
         // One revoked before its end keeps a record only until then.
         let first = compute_grant_tag(&nft, &[0u8; 32]);
-        let sig = sign_with_grant_one_time_key(&otk_seed, &grant_revoke_digest(&first)).unwrap();
-        r.revoke_view_grant(&first, &sig).unwrap();
+        r.revoke_view_grant(&first, &secret).unwrap();
         assert_eq!(r.retired_set_sizes().1, start.1 + 1);
         r.expire(20);
         assert!(r.grants.is_empty());
