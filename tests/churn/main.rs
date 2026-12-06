@@ -368,7 +368,7 @@ fn custody_assignment_handover_after_the_ack_deadline() {
         .register_object(owner, upload.record, 10, 100)
         .unwrap();
     let placed = 10 + registry.params().placement.seed_lag_epochs;
-    registry.begin_epoch(placed, [0x3C; 32], directory);
+    registry.begin_epoch(placed, [0x3C; 32], [0x3C; 32], directory);
     let holders: Vec<[u8; 32]> = registry
         .object_view(&key)
         .unwrap()

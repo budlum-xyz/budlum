@@ -59,7 +59,9 @@ twice with one leaf is slashable.
 2. When you are the lock leader for a height, validate the proposal as a full
    node and sign the block lock. Three ranks may lock each round and each
    backup rank waits one second (`lock_rank_timeout_ms`) after the one before
-   it. Every lock reveals the next link of your HCLE chain.
+   it. Every lock reveals the next link of your HCLE chain. The lock order
+   and the committee draw come from the HCLE epoch seed, the reveals of two
+   epochs back, so no block content moves them.
 3. When you hold a committee seat, verify the lane A openings of every
    checkpoint and attest the LDF certificate.
 4. Never lock two blocks at the same height and round: half the bond is

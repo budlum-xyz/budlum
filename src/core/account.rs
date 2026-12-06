@@ -4090,24 +4090,29 @@ impl AccountState {
 
     /// The B.U.D. epoch step, at the epoch boundary after the index moved:
     /// expire unpaid objects, then install this epoch's custodian directory
-    /// and seed and run the custody step ([`BudRegistry::begin_epoch`]):
+    /// and seeds and run the custody step ([`BudRegistry::begin_epoch`]):
     /// close audit windows, turn long absences into losses, renew lost
-    /// shares, draw due placements, pay custody rewards and draw audits. The
-    /// seed binds the block entropy and the epoch, so no holder knows its
-    /// audit, and no uploader its placement, before the epoch opens.
+    /// shares, draw due placements, pay custody rewards and draw audits.
+    /// Placement, renewal holders, successors and board members come from
+    /// `selection_seed`, the HCLE epoch seed, which no block content enters;
+    /// a record registered in epoch `e` is placed with the seed of
+    /// `e + seed_lag_epochs`, still unknown at registration. Audits and
+    /// reclaim challenges come from the challenge seed, which binds the
+    /// block entropy and the epoch, so no holder knows its challenge before
+    /// the epoch opens.
     ///
     /// [`BudRegistry::begin_epoch`]: crate::bud::registry::BudRegistry::begin_epoch
-    fn advance_bud_epoch(&mut self) {
+    fn advance_bud_epoch(&mut self, selection_seed: [u8; 32]) {
         let epoch = self.epoch_index;
         let directory = self.bud_custody_directory();
-        let seed = crate::core::hash::hash_fields_bytes(&[
+        let challenge_seed = crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BUD_AUDIT_SEED_V1",
             &self.current_block_entropy,
             &epoch.to_le_bytes(),
         ]);
         let registry = &mut self.bud;
         registry.expire(epoch);
-        registry.begin_epoch(epoch, seed, directory);
+        registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
     }
 
     /// Install the custody directory built from the validator set, as
@@ -4123,7 +4128,11 @@ impl AccountState {
     #[cfg(test)]
     pub(crate) fn step_bud_epoch(&mut self, epoch: u64) {
         self.epoch_index = epoch;
-        self.advance_bud_epoch();
+        let selection_seed = self
+            .settlement
+            .ldf
+            .open_seed_epoch(crate::core::transaction::DEFAULT_CHAIN_ID, epoch);
+        self.advance_bud_epoch(selection_seed);
     }
 
     /// Carry out the validator directory changes whose epoch has come. Called
@@ -4236,7 +4245,11 @@ impl AccountState {
 
         // Validator directory changes requested an epoch ago take effect here.
         self.activate_validator_changes(chain_id);
-        self.advance_bud_epoch();
+        let selection_seed = self
+            .settlement
+            .ldf
+            .open_seed_epoch(chain_id, self.epoch_index);
+        self.advance_bud_epoch(selection_seed);
 
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary

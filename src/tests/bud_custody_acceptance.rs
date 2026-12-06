@@ -110,7 +110,7 @@ impl Run {
     /// newcomer.
     fn step(&mut self, epoch: u64) {
         let seed = [u8::try_from(epoch % 251).unwrap(); 32];
-        self.reg.begin_epoch(epoch, seed, with_newcomer());
+        self.reg.begin_epoch(epoch, seed, seed, with_newcomer());
     }
 
     fn proof_for(&self, audit: &crate::bud::custody::Audit) -> crate::bud::custody::CustodyProof {

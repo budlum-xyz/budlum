@@ -98,7 +98,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     bud.register_object([1u8; 32], up.record.clone(), 1, 30)
         .unwrap();
     let due = 1 + bud.params().placement.seed_lag_epochs;
-    bud.begin_epoch(due, [0x5E; 32], directory);
+    bud.begin_epoch(due, [0x5E; 32], [0x5E; 32], directory);
     let first: BTreeSet<[u8; 32]> = bud
         .shares_of(&key)
         .iter()

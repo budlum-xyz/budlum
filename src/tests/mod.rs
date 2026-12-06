@@ -210,6 +210,10 @@ pub mod atomic_bundle;
 #[cfg(test)]
 pub mod account_binding_door;
 
+// Placement and the lock order draw from the HCLE epoch seed, not block content.
+#[cfg(test)]
+pub mod grind_resistant_selection;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;

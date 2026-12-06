@@ -6496,7 +6496,12 @@ impl Blockchain {
         let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice())
             .map_err(|_| "HCLE producer block carries no 32-byte reveal".to_string())?;
         match registration.apply(block.epoch, &reveal) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                // The reveal feeds the epoch seed two epochs on.
+                let epoch = state.epoch_index;
+                state.settlement.ldf.absorb_reveal(epoch, &reveal);
+                Ok(())
+            }
             Ok(false) => Err("HCLE reveal does not open the producer's commitment".into()),
             Err(e) => Err(format!("HCLE reveal refused: {e:?}")),
         }
@@ -6566,6 +6571,9 @@ impl Blockchain {
             .map_err(|e| e.to_string())?;
         state.current_block_lock_leader = match (status, block.parent_lock.as_ref()) {
             (Some(crate::consensus::ldf::lock::LockStatus::Locked), Some(lock)) => {
+                // The leader's HCLE reveal feeds the epoch seed as well.
+                let epoch = state.epoch_index;
+                state.settlement.ldf.absorb_reveal(epoch, &lock.hcle_reveal);
                 Some(Address(lock.leader))
             }
             _ => None,

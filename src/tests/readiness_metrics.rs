@@ -76,7 +76,9 @@ fn register_object(
         .expect("register");
     let due = state.bud.params().placement.seed_lag_epochs;
     let directory = state.bud.directory().clone();
-    state.bud.begin_epoch(due, [0x5A; 32], directory);
+    state
+        .bud
+        .begin_epoch(due, [0x5A; 32], [0x5A; 32], directory);
     let (mut full, mut mobile) = (0u64, 0u64);
     for live in state.bud.shares_of(&key) {
         let bytes = u64::from(live.share.symbols) * u64::from(symbol_size);
@@ -246,7 +248,9 @@ fn bud_health_gauges_read_the_rooted_registry() {
     let since = bc.state.bud.params().placement.seed_lag_epochs;
     assert!(bc.state.bud.mark_unseen(&silent, since) > 0);
     let lost_at = since + bc.state.bud.params().audit_epochs().full_loss;
-    bc.state.bud.begin_epoch(lost_at, [0x5B; 32], directory);
+    bc.state
+        .bud
+        .begin_epoch(lost_at, [0x5B; 32], [0x5B; 32], directory);
     bc.emit_chain_metrics();
     let registry = &bc.state.bud;
     assert!(

@@ -1,7 +1,7 @@
 //! Rule placement: which custodians hold which symbols of a segment.
 //!
 //! Placement is a pure function of the object commitment, the segment index,
-//! the epoch seed and a snapshot of the custodian directory:
+//! the HCLE epoch seed and a snapshot of the custodian directory:
 //! `place_segment(commitment, segment, seed, directory, rule)`. Every node
 //! computes the same answer and no transaction carries it, so an uploader
 //! cannot pile shares onto holders it chose.
@@ -24,9 +24,10 @@
 //!   ([`repair_space`]). The first placement takes at most the first half;
 //!   repairs take fresh symbols from the rest.
 //!
-//! Which seed: a record registered in epoch `e` is placed with the seed of
-//! epoch `e + 3` (the epoch seed is derived from reveals two epochs back), so
-//! the uploader cannot know its holders while it chooses content or salt.
+//! Which seed: a record registered in epoch `e` is placed with the HCLE seed
+//! of epoch `e + 3` ([`crate::consensus::epoch_seed`]: the reveals of two
+//! epochs back, with no block content), so the uploader cannot know its
+//! holders while it chooses content or salt, and no proposer can move them.
 
 use crate::core::hash::hash_fields_bytes;
 

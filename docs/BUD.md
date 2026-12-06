@@ -163,8 +163,13 @@ consensus paths.
 
 - **Placement by rule.** A `RegisterObject` transaction names no holder. The
  placement of a record registered in epoch `e` is drawn at epoch
- `e + seed_lag_epochs` (3) from that epoch's seed and the custody directory
- snapshot of that epoch, kept by digest. Of `n` Full holders (at least 4, at
+ `e + seed_lag_epochs` (3) from that epoch's HCLE seed and the custody
+ directory snapshot of that epoch, kept by digest. The HCLE seed of an epoch
+ hashes the HCLE reveals of two epochs back in block order; no block hash,
+ transaction order or echo digest enters it, so a proposer cannot move a
+ placement by what its block holds, and the uploader cannot know it when it
+ registers. Renewal holders, retirement successors and board members come
+ from the same seed. Of `n` Full holders (at least 4, at
  most 128 per segment) the segment tolerates `f = floor((n - 1) / 3)` losses
  and each holder takes `s = ceil((k + 2) / (n - f))` consecutive symbols, so any
  `n - f` of them still hold `k + 2` symbols and the segment decodes. Mobile
@@ -190,7 +195,9 @@ consensus paths.
  hours, Mobile 24 hours) with a `CustodyProofBatch`. A missed window makes
  the holder *suspect*; its shares still count and one valid proof clears it.
  A holder unseen for the loss time (Full 24 hours, Mobile 7 days), counted
- from the audit it did not answer, is *lost*.
+ from the audit it did not answer, is *lost*. Audits and reclaim challenges
+ come from the challenge seed, which binds the boundary block's entropy, so
+ no holder knows its challenge before the epoch opens.
 - **Repair.** At the loss each share of the lost holder is renewed at once on a
  new holder with fresh symbols: the uploader committed
  `space_multiplier x k` symbols per segment (`symbols_per_segment`), the first
@@ -202,7 +209,7 @@ consensus paths.
  `recommit_segment`, a governance decision that opens a new space after the
  last one.
 - **Reclaim.** A lost holder that still keeps its shares answers the reclaim
- challenges of the current epoch seed with `ReclaimShare` before its
+ challenges of the current challenge seed with `ReclaimShare` before its
  replacement acknowledges. It becomes healthy again and the unacknowledged
  renewals are dropped.
 - **Compact record.** The record is fixed-size: content id, length,
@@ -352,7 +359,7 @@ reaches it.
 | step | rule |
 |---|---|
 | membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
-| selection | per capsule, 7 members ranked by `H(tag, epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
+| selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
 | capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
 | claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
 | release | a member opens its share and seals it again to the ephemeral key only once a final checkpoint covers that height (`release_share`); five shares rebuild the mask and the key (`open_released`) |

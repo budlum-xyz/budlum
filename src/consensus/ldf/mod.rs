@@ -60,6 +60,7 @@ use self::echo::EchoAttestation;
 use self::lanes::{CommitteeSeat, LaneError, LaneSet, WorkLaneState};
 use self::lock::BlockLock;
 use self::sig::Lane;
+use crate::consensus::epoch_seed::EpochSeeds;
 use crate::consensus::global_block::{
     LaneSetRoots, LdfHeaderView, ECHO_WINDOW_DOMAIN, LDF_WINDOW_DOMAIN, SIDECAR_DOMAIN,
 };
@@ -133,6 +134,14 @@ pub struct LdfState {
     /// The lane A set takes it at the first epoch boundary its era covers.
     #[serde(default)]
     pub lane_a_next: BTreeMap<[u8; 32], sig::LaneKey>,
+    /// The HCLE reveal digests later epoch seeds read
+    /// ([`crate::consensus::epoch_seed`]).
+    #[serde(default)]
+    pub reveal_digests: EpochSeeds,
+    /// The HCLE seed of the current epoch: the randomness of the lock order
+    /// and of the committee draw.
+    #[serde(default)]
+    pub epoch_seed: [u8; 32],
 }
 
 /// A certified deep lock checkpoint waiting for its deep lock record.
@@ -236,6 +245,8 @@ impl Default for LdfState {
             pending_deep_lock: None,
             lane_a_leaves: BTreeMap::new(),
             lane_a_next: BTreeMap::new(),
+            reveal_digests: EpochSeeds::default(),
+            epoch_seed: [0u8; 32],
         }
     }
 }
@@ -737,7 +748,7 @@ impl LdfState {
         let seats = if lane_b.is_empty() {
             Vec::new()
         } else {
-            lanes::select_committee(&lane_b, &self.last_certificate, next_epoch, &params)
+            lanes::select_committee(&lane_b, &self.epoch_seed, next_epoch, &params)
         };
         let (committee, seats) = if seats.is_empty() {
             (self.committee.clone(), self.committee_seats.clone())
@@ -828,11 +839,27 @@ impl LdfState {
         !self.committee_seats.is_empty() && !self.committee.is_empty()
     }
 
-    /// The randomness that orders lock leaders: the digest of the last LDF
-    /// certificate, which no proposer chooses.
+    /// The randomness that orders lock leaders: the HCLE seed of the
+    /// current epoch. No block content enters it, so a proposer cannot move
+    /// the order by choosing what its block holds.
     #[must_use]
     pub const fn lock_randomness(&self) -> &[u8; 32] {
-        &self.last_certificate
+        &self.epoch_seed
+    }
+
+    /// Absorb an HCLE reveal the chain accepted in `epoch`.
+    pub fn absorb_reveal(&mut self, epoch: u64, reveal: &[u8; 32]) {
+        self.reveal_digests.absorb(epoch, reveal);
+    }
+
+    /// Open `epoch`: derive its HCLE seed from the reveals of two epochs
+    /// back, make it the lock randomness, drop the digests no later seed
+    /// reads and return the seed.
+    pub fn open_seed_epoch(&mut self, chain_id: u64, epoch: u64) -> [u8; 32] {
+        let seed = self.reveal_digests.seed(chain_id, epoch);
+        self.reveal_digests.prune(epoch);
+        self.epoch_seed = seed;
+        seed
     }
 
     /// The height of the latest locked block, if any.
@@ -1024,7 +1051,7 @@ impl LdfState {
         let ctx = lock::LockContext {
             committee: &self.committee_seats,
             committee_set: &self.committee,
-            randomness: &self.last_certificate,
+            randomness: &self.epoch_seed,
             parent_lock_hash: &parent_lock_hash,
             parent_ladder: (self.ladder.0, &self.ladder.1),
             params: &params,
@@ -1073,13 +1100,7 @@ impl LdfState {
     #[must_use]
     pub fn lock_rank(&self, chain_id: u64, height: u64, member: &[u8; 32]) -> Option<u8> {
         let params = params::LdfParams::for_chain(chain_id);
-        let order = lock::lock_order(
-            &self.committee_seats,
-            &self.last_certificate,
-            height,
-            0,
-            &params,
-        );
+        let order = lock::lock_order(&self.committee_seats, &self.epoch_seed, height, 0, &params);
         order
             .iter()
             .position(|m| m == member)
@@ -1157,19 +1178,30 @@ impl LdfState {
     }
 
     /// The `ldf_v1` leaf of the Module Root Tree. The lane A leaf map and
-    /// the era handovers are folded in once either holds an entry, so the
+    /// the era handovers are folded in once either holds an entry, and the
+    /// epoch seed with its reveal digests once an epoch has opened, so the
     /// root of a chain that has certified nothing is unchanged by them.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         let base = self.base_root();
-        if self.lane_a_leaves.is_empty() && self.lane_a_next.is_empty() {
-            return base;
+        let core = if self.lane_a_leaves.is_empty() && self.lane_a_next.is_empty() {
+            base
+        } else {
+            hash_fields_bytes(&[
+                b"BDLM_LDF_STATE_V1",
+                &base,
+                &self.lane_a_leaf_map_root(),
+                &self.lane_a_handover_root(),
+            ])
+        };
+        if self.epoch_seed == [0u8; 32] && self.reveal_digests.is_empty() {
+            return core;
         }
         hash_fields_bytes(&[
-            b"BDLM_LDF_STATE_V1",
-            &base,
-            &self.lane_a_leaf_map_root(),
-            &self.lane_a_handover_root(),
+            b"BDLM_LDF_SEEDS_V1",
+            &core,
+            &self.epoch_seed,
+            &self.reveal_digests.root(),
         ])
     }
 

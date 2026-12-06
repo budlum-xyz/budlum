@@ -17,8 +17,9 @@
 //!   the retention time; a governance `Takedown` refuses the content id for
 //!   everyone, and an object others stand on is kept until they are gone.
 //! * Placement: a record registered in epoch `e` is placed by rule at the
-//!   start of epoch `e + 3`, from that epoch's seed and the custodian
-//!   directory. No transaction names holders.
+//!   start of epoch `e + 3`, from that epoch's HCLE seed and the custodian
+//!   directory. No transaction names holders and no block content enters the
+//!   seed; audits alone draw from the boundary block's entropy.
 //! * Custody: the holders acknowledge, then audits run per (object, holder).
 //!   A missed audit makes the holder `Suspect`; only staying unseen for the
 //!   class loss time (one day Full, seven days Mobile) makes it `Lost`. A lost
@@ -779,9 +780,15 @@ pub struct BudRegistry {
     /// Directory snapshots that placed live objects, by digest.
     #[serde(with = "crate::core::map_keys")]
     snapshots: BTreeMap<[u8; 32], Directory>,
-    /// The current epoch and its seed.
+    /// The current epoch and its challenge seed: audits and reclaim
+    /// challenges are drawn from it, so it binds the block entropy and stays
+    /// unknown until the epoch opens.
     epoch: u64,
     epoch_seed: [u8; 32],
+    /// The HCLE epoch seed of the current epoch: placement, renewal holders,
+    /// retirement successors and board members are drawn from it, so no
+    /// block content moves them.
+    selection_seed: [u8; 32],
     /// Polen listings, sales in flight and sale locks.
     sales: SaleBook,
     /// Objects removed since the block-end step last drained them
@@ -856,6 +863,8 @@ struct FlatRegistry {
     #[serde(default)]
     epoch_seed: [u8; 32],
     #[serde(default)]
+    selection_seed: [u8; 32],
+    #[serde(default)]
     sales: SaleBook,
 }
 
@@ -893,6 +902,7 @@ impl From<BudRegistry> for FlatRegistry {
             snapshots: r.snapshots.into_iter().collect(),
             epoch: r.epoch,
             epoch_seed: r.epoch_seed,
+            selection_seed: r.selection_seed,
             sales: r.sales,
         }
     }
@@ -935,6 +945,7 @@ impl From<FlatRegistry> for BudRegistry {
             snapshots: f.snapshots.into_iter().collect(),
             epoch: f.epoch,
             epoch_seed: f.epoch_seed,
+            selection_seed: f.selection_seed,
             sales: f.sales,
             deletions: PendingDeletions::default(),
         }
@@ -1726,10 +1737,18 @@ impl BudRegistry {
         self.directory = directory;
     }
 
-    /// The current epoch's seed: the seed reclaims and renewals are drawn from.
+    /// The current epoch's challenge seed: the seed audits and reclaim
+    /// challenges are drawn from.
     #[must_use]
     pub const fn epoch_seed(&self) -> [u8; 32] {
         self.epoch_seed
+    }
+
+    /// The current epoch's HCLE seed: the seed placement, renewal holders,
+    /// successors and board members are drawn from.
+    #[must_use]
+    pub const fn selection_seed(&self) -> [u8; 32] {
+        self.selection_seed
     }
 
     /// The current epoch.
@@ -2950,13 +2969,13 @@ impl BudRegistry {
     }
 
     /// The board members a capsule for `grant_tag` names under the current
-    /// epoch seed, in ascending order.
+    /// HCLE epoch seed, in ascending order.
     ///
     /// # Errors
     ///
     /// [`KeyReleaseError::TooFewMembers`] when the lanes seat too few.
     pub fn board_selection(&self, grant_tag: &[u8; 32]) -> Result<Vec<Address>, KeyReleaseError> {
-        select_members(&self.board_keys, grant_tag, &self.epoch_seed)
+        select_members(&self.board_keys, grant_tag, &self.selection_seed)
     }
 
     /// A seated board key.
@@ -4132,16 +4151,25 @@ impl BudRegistry {
     }
 
     /// The epoch step, at the boundary after the epoch index moved: install
-    /// the directory and the epoch seed, close the audit windows that ended,
-    /// turn holders unseen past their loss time into losses, renew lost
-    /// shares, draw the placements that are due, pay the epoch's custody
-    /// rewards and draw this epoch's audits.
-    pub fn begin_epoch(&mut self, epoch: u64, seed: [u8; 32], directory: Directory) {
+    /// the directory and the epoch's seeds, close the audit windows that
+    /// ended, turn holders unseen past their loss time into losses, renew
+    /// lost shares, draw the placements that are due, pay the epoch's
+    /// custody rewards and draw this epoch's audits. `selection_seed` is the
+    /// HCLE epoch seed every holder, successor and board draw uses;
+    /// `challenge_seed` is the seed audits and reclaim challenges use.
+    pub fn begin_epoch(
+        &mut self,
+        epoch: u64,
+        selection_seed: [u8; 32],
+        challenge_seed: [u8; 32],
+        directory: Directory,
+    ) {
         // The root open retirements prove records against: the registry as
         // the last block before this step committed it.
         let opening_root = (!self.retirements.is_empty()).then(|| self.state_root());
         self.epoch = epoch;
-        self.epoch_seed = seed;
+        self.epoch_seed = challenge_seed;
+        self.selection_seed = selection_seed;
         self.directory = directory;
         self.close_windows(epoch);
         self.sales.sweep_locks(epoch);
@@ -4200,7 +4228,7 @@ impl BudRegistry {
                         .map(|o| (*d, o.expires_at.saturating_sub(epoch)))
                 })
                 .collect();
-            let pick = select_successor(&self.epoch_seed, &key, &candidates);
+            let pick = select_successor(&self.selection_seed, &key, &candidates);
             if let Some(r) = self.retirements.get_mut(&key) {
                 r.successor = pick.map(|s| (s, epoch));
             }
@@ -4231,7 +4259,7 @@ impl BudRegistry {
             if let Some(obj) = self.objects.get_mut(key) {
                 obj.custody.placement = Some(Placement {
                     epoch,
-                    seed: self.epoch_seed,
+                    seed: self.selection_seed,
                     directory: digest,
                 });
             }
@@ -4752,7 +4780,7 @@ impl BudRegistry {
                 return;
             };
             let Some(next) = renewal_holder(
-                &self.epoch_seed,
+                &self.selection_seed,
                 &obj.record.commitment,
                 segment,
                 &self.directory,
@@ -4816,7 +4844,7 @@ impl BudRegistry {
             let mut exclude = self.renewal_exclusions(obj, &view, r.segment);
             exclude.push(r.replaces);
             renewal_holder(
-                &self.epoch_seed,
+                &self.selection_seed,
                 &obj.record.commitment,
                 r.segment,
                 &self.directory,
@@ -5423,6 +5451,7 @@ impl BudRegistry {
             && self.snapshots.is_empty()
             && self.epoch == 0
             && self.epoch_seed == [0u8; 32]
+            && self.selection_seed == [0u8; 32]
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -5633,6 +5662,9 @@ impl BudRegistry {
         if self.epoch != 0 || self.epoch_seed != [0u8; 32] {
             fold(&[b"epoch", &self.epoch.to_le_bytes(), &self.epoch_seed]);
         }
+        if self.selection_seed != [0u8; 32] {
+            fold(&[b"selection_seed", &self.selection_seed]);
+        }
         acc
     }
 }
@@ -5668,7 +5700,7 @@ impl BudRegistry {
     pub(crate) fn place_pending(&mut self, registered_at: u64) -> u64 {
         let epoch = registered_at + self.params.placement.seed_lag_epochs;
         let directory = self.directory.clone();
-        self.begin_epoch(epoch, [epoch as u8; 32], directory);
+        self.begin_epoch(epoch, [epoch as u8; 32], [epoch as u8; 32], directory);
         epoch
     }
 
@@ -5702,7 +5734,7 @@ impl BudRegistry {
             .map(|o| o.custody.due_epoch)
         {
             let directory = self.directory.clone();
-            self.begin_epoch(due, [due as u8; 32], directory);
+            self.begin_epoch(due, [due as u8; 32], [due as u8; 32], directory);
         }
         let holders = self
             .objects
@@ -8012,7 +8044,7 @@ mod tests {
         // fresh part of the committed space: past every symbol the first
         // placement used, and never a symbol twice.
         lose(&mut r, &key, addr(10), 3);
-        r.begin_epoch(4, [4; 32], grown_directory());
+        r.begin_epoch(4, [4; 32], [4; 32], grown_directory());
         let renewals = r.objects[&key].custody.renewals.clone();
         assert_eq!(renewals.len(), usize::try_from(segments).unwrap());
         for ren in &renewals {
@@ -8050,7 +8082,7 @@ mod tests {
                 .insert(seg, space());
         }
         lose(&mut r, &key, addr(11), 4);
-        r.begin_epoch(5, [5; 32], grown_directory());
+        r.begin_epoch(5, [5; 32], [5; 32], grown_directory());
         let custody = &r.objects[&key].custody;
         assert_eq!(
             custody.renewals.len(),
@@ -8069,7 +8101,7 @@ mod tests {
         assert!(r.objects[&key].custody.exhausted.is_empty());
         assert!(r.recommit_segment(&key, segments, [0xAB; 32]).is_err());
         assert!(r.recommit_segment(&key, 0, [0; 32]).is_err());
-        r.begin_epoch(6, [6; 32], grown_directory());
+        r.begin_epoch(6, [6; 32], [6; 32], grown_directory());
         let fresh: Vec<_> = r.objects[&key]
             .custody
             .renewals
@@ -8514,7 +8546,7 @@ mod tests {
         // The successor is drawn among the dependents at the seed epoch.
         let drawn_at = began + lag;
         let directory = r.directory.clone();
-        r.begin_epoch(drawn_at, [7; 32], directory);
+        r.begin_epoch(drawn_at, [7; 32], [7; 32], directory);
         let (succ, at) = r
             .retirement(&x)
             .unwrap()
@@ -8547,7 +8579,7 @@ mod tests {
         let settled = drawn_at + lag;
         let checkpoint = r.clone();
         let directory = r.directory.clone();
-        r.begin_epoch(settled, [8; 32], directory);
+        r.begin_epoch(settled, [8; 32], [8; 32], directory);
         assert!(r.checkpoint_epochs().contains(&settled));
         r.ack_all(&succ_new);
         r.ack_all(&other_new);
@@ -8642,7 +8674,7 @@ mod tests {
         assert!(r.retirement(&x).is_none());
         // The checkpoints close with the last retirement.
         let directory = r.directory.clone();
-        r.begin_epoch(settled + 2, [9; 32], directory);
+        r.begin_epoch(settled + 2, [9; 32], [9; 32], directory);
         assert!(r.checkpoint_epochs().is_empty());
     }
 
@@ -8739,7 +8771,7 @@ mod tests {
         assert!(!r.retire_overdue(&x, 4 + day));
         assert!(r.retire_overdue(&x, 5 + day));
         let directory = r.directory.clone();
-        r.begin_epoch(5 + day, [3; 32], directory);
+        r.begin_epoch(5 + day, [3; 32], [3; 32], directory);
         assert!(r.is_retiring(&x));
         assert!(r.object(&x).is_some());
         assert_eq!(r.dependents(&x), 1);

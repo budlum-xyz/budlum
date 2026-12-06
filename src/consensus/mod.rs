@@ -1,6 +1,7 @@
 pub mod authority_signature;
 pub mod budget;
 pub mod dag;
+pub mod epoch_seed;
 pub mod global_block;
 pub mod hash_chain_election;
 pub mod ldf;
