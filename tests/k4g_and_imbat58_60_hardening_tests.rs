@@ -166,14 +166,21 @@ fn imbat58_59_checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
         Err(SocialFiBud3Error::FolderLimitExceeded)
     );
 
-    // 2. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.
+    // 2. Pollen MarketplaceRegistry issues the last offer id once and never
+    //    overwrites it: the counter saturates and the live-id guard refuses
+    //    the second mint (the contract `the_last_offer_id_is_issued_once_and_
+    //    never_reused` pins in src/pollen/offers.rs).
     let mut market = MarketplaceRegistry::new();
     market.next_offer_id = u64::MAX;
     let cid = ContentId([0x44; 32]);
-    let offer_err = market.create_offer(addr(0x22), cid, 1_000, 10);
+    assert_eq!(
+        market.create_offer(addr(0x22), cid, 1_000, 10),
+        Ok(u64::MAX),
+        "the last id is issued once"
+    );
     assert!(
-        offer_err.is_err(),
-        "u64::MAX next_offer_id must fail closed"
+        market.create_offer(addr(0x23), cid, 1_000, 10).is_err(),
+        "a saturated next_offer_id must fail closed instead of overwriting"
     );
 
     // 3. BNS renew refuses expires_at + GRACE_PERIOD overflow near u64::MAX.
