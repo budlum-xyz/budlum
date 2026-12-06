@@ -117,9 +117,6 @@ flowchart TB
 | Applications | `src/bns/`, `src/socialfi/`, `src/data_market/`, `src/ai/`, `src/ai_inference/` |
 | Access | `src/rpc/`, `src/bin/`, `crates/wallet-core/` |
 
-The finality core (`global_block`, `universal_finality`, `notary`) sits in
-`src/consensus/`; `src/settlement/` keeps the binding and carriage code.
-
 Every block carries one `GlobalBlockHeader` (V12) whose module root commits
 to every module's state. Validator keys can live behind a PKCS#11 signer.
 
