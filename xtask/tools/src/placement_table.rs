@@ -78,7 +78,8 @@ pub fn failure_probability(n: u32, f: u32, p: f64) -> f64 {
             coeff = coeff * f64::from(n - i + 1) / f64::from(i);
         }
         if i > f {
-            total += coeff * p.powi(i32::try_from(i).unwrap_or(i32::MAX))
+            total += coeff
+                * p.powi(i32::try_from(i).unwrap_or(i32::MAX))
                 * (1.0 - p).powi(i32::try_from(n - i).unwrap_or(i32::MAX));
         }
     }
@@ -160,7 +161,13 @@ pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
 /// When the table or the canary does not behave.
 pub fn self_test() -> Result<String, String> {
     let rows = compute_canonical_table(&PlacementModelInputs::default())?;
-    let published = [(4, 1, 1366), (7, 2, 820), (10, 3, 586), (16, 5, 373), (128, 42, 48)];
+    let published = [
+        (4, 1, 1366),
+        (7, 2, 820),
+        (10, 3, 586),
+        (16, 5, 373),
+        (128, 42, 48),
+    ];
     for ((n, f, s), row) in published.iter().zip(&rows) {
         if (row.n_full, row.faults, row.per_holder) != (*n, *f, *s) {
             return Err(format!(

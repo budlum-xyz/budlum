@@ -35,7 +35,7 @@ whole of it.
 - All lengths and offsets are `u64`. Nothing in the layout or the streamer
  truncates at 4 GiB.
 - The object ceiling is the genesis parameter `BudLimits::max_content_bytes`
- (TESTNET-DEFAULT 16 GiB). `fountain::check_object_ceiling` applies it, and
+ (16 GiB in the testnet genesis set). `fountain::check_object_ceiling` applies it, and
  `fountain::encode_stream` calls it before the first byte is read.
 - The code is systematic: source symbols 0 to `k - 1` are the segment bytes, and
  repair symbols have an ESI at or above `k` and are derived, never stored.
@@ -61,6 +61,76 @@ a measured peak, so they run against a generated corpus rather than in this
 repository's default test run. What a test can state without that corpus is
 stated above: the ceiling, the layout and the absence of a `u32` truncation
 point are checked, and the peak memory is not claimed.
+
+### Custody: placement, audits, loss and repair
+
+Every number below is a field of `BudParams` (`src/bud/params.rs`), read from
+the genesis file's `bud` set and changed only by governance. Durations are
+written in seconds and turned into epochs by `BudParams::epochs_for` at the
+chain's epoch length (150 seconds on the testnet), so the same set means the
+same wall-clock time on any epoch length. The `bud-params-from-genesis` gate
+refuses a built-in parameter set or a fixed epochs-per-day number on the
+consensus paths.
+
+- **Placement by rule.** A `RegisterObject` transaction names no holder. The
+ placement of a record registered in epoch `e` is drawn at epoch
+ `e + seed_lag_epochs` (3) from that epoch's seed and the custody directory
+ snapshot of that epoch, kept by digest. Of `n` Full holders (at least 4, at
+ most 128 per segment) the segment tolerates `f = floor((n - 1) / 3)` losses
+ and each holder takes `s = ceil((k + 2) / (n - f))` consecutive symbols, so any
+ `n - f` of them still hold `k + 2` symbols and the segment decodes. Mobile
+ holders (at most 1024) take further shares from the rest of the space.
+ Placement spreads holders over domains. The `placement-table` tool
+ (`xtask/tools/src/placement_table.rs`) prints the published rows and
+ checks that `src/bud/placement.rs` computes the same base:
+
+ | Full holders `n` | Tolerated `f` | Symbols each `s` (`k` = 4096) | Redundancy |
+ |---:|---:|---:|---:|
+ | 4 | 1 | 1366 | 1.334 |
+ | 7 | 2 | 820 | 1.401 |
+ | 10 | 3 | 586 | 1.431 |
+ | 16 | 5 | 373 | 1.457 |
+ | 128 | 42 | 48 | 1.500 |
+
+- **Acknowledgment.** Each holder confirms its shares with `CustodyAck`
+ within `ack_deadline_secs` (30 minutes). A first holder that does not is
+ lost and renewed; a renewal that is not acknowledged moves to the next
+ holder.
+- **Audits and loss.** An acknowledged holder is audited with probability
+ `full_ppm` or `mobile_ppm` per epoch and answers within its window (Full 2
+ hours, Mobile 24 hours) with a `CustodyProofBatch`. A missed window makes
+ the holder *suspect*; its shares still count and one valid proof clears it.
+ A holder unseen for the loss time (Full 24 hours, Mobile 7 days), counted
+ from the audit it did not answer, is *lost*.
+- **Repair.** At the loss each share of the lost holder is renewed at once on a
+ new holder with fresh symbols: the uploader committed
+ `space_multiplier x k` symbols per segment (`symbols_per_segment`), the first
+ placement takes the start of that space and every renewal moves the
+ segment's cursor past the symbols it took, so no symbol is handed out twice.
+ A repairer among the healthy Full holders rebuilds the share and sends it
+ off chain; the chain records only the holder, the range and the epoch. When
+ a segment's space runs out it is marked at risk and waits for
+ `recommit_segment`, a governance decision that opens a new space after the
+ last one.
+- **Reclaim.** A lost holder that still keeps its shares answers the reclaim
+ challenges of the current epoch seed with `ReclaimShare` before its
+ replacement acknowledges. It becomes healthy again and the unacknowledged
+ renewals are dropped.
+- **Compact record.** The record is fixed-size: content id, length,
+ commitment, profile, codec, `symbols_per_segment` and the root over every
+ segment root. Holders receive their segment root with their share and
+ prove it against that root. A healthy object keeps a few fixed fields and one
+ acknowledgment bit per snapshot holder; only exceptions (suspect or lost
+ holders, renewals, cursors, opened spaces) add to it.
+
+| Test | What it shows |
+|---|---|
+| `half_an_hour_offline_loses_nothing` | A Full holder away for 30 minutes answers when it is back; nothing is renewed |
+| `a_day_unseen_is_a_loss_and_the_repair_starts` | A missed window only makes the holder suspect; after 25 hours it is lost and every share has a renewal on fresh symbols |
+| `a_holder_back_before_its_replacement_acknowledges_reclaims` | Correct reclaim answers restore the holder and drop the renewals; a wrong answer changes nothing |
+| `any_f_holders_can_disappear_and_the_object_still_decodes` | With seven Full holders, every pair removed still leaves a decodable object |
+| `repairs_take_fresh_symbols_and_a_new_space_once_the_committed_one_runs_out` | Renewals take symbols past the first placement, the exhausted space marks the segment, and the space governance opens serves the next renewal |
+| `the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size` | A 16 GiB registration is under 1 KiB; two healthy objects of different sizes keep the same state |
 
 ### Removal and execution status
 

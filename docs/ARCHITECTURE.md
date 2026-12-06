@@ -1890,7 +1890,7 @@ is currently computed in **four separate places**, across **three crates**, usin
 |---|---|---|
 | `src/prover/mod.rs` | domain allowlist identity | `sha3` |
 | `src/ai/execution/guest.rs` | AI model registration | `sha3` |
-| `src/domain/storage_deal.rs` | storage challenge | `sha3` |
+| the storage challenge (removed since, with the legacy storage tree) | storage challenge | `sha3` |
 | `budzero/bud-proof/src/plonky3_prover.rs` | **verifier**, bound to the AIR | `tiny_keccak` |
 
 That all four return the same result is an **assumption**, and assumptions go
@@ -1975,7 +1975,7 @@ hand:
 |---|---|
 | `src/execution/zkvm.rs` | `hash_u64_words`, the zkVM's own program hash |
 | `src/ai_inference/verify.rs` | `build_public_inputs` on the AI inference layer STARK path |
-| `src/domain/storage_deal.rs` | storage challenge program hash |
+| the storage challenge (removed since, with the legacy storage tree) | storage challenge program hash |
 
 All three are production code, all three were where the gate could not see.
 
@@ -3084,7 +3084,7 @@ Four points were removed rather than recorded, because each was a question asked
 twice. `mermaid.rs` matched `Some(_o)` and then unwrapped the same `Option`;
 `wire_fields_are_signed.rs` checked `is_none()` and then unwrapped;
 `refusals_no_mutate.rs` searched for `fn ` a second time in a slice that began
-with it; and `zero_storage_frozen.rs` asked `contains` whether a test existed
+with it; and the zero-storage-frozen gate (removed since) asked `contains` whether a test existed
 and then `find` where it was, unwrapping the second on the strength of the
 first. In every case the panic was defending an invariant the same function had
 just established, and restructuring so the answer is only obtained once removed
