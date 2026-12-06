@@ -458,6 +458,7 @@ mod tests {
                 hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: bps,
         }
     }
@@ -672,6 +673,7 @@ mod laws {
                         hub_echo: false,
                     },
                     slashable_backing: slashable,
+                    data_availability: false,
                     fault_tolerance_bps: bps,
                 }
             })

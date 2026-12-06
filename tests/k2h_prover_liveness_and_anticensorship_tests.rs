@@ -73,6 +73,7 @@ fn established_entry(domain_id: u32, height: u64) -> DomainFinalityEntry {
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
             fault_tolerance_bps: 9_999,
+            data_availability: false,
         },
         binds: FinalityBinds::ALL,
         verdict: FinalityVerdict::Established,

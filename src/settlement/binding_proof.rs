@@ -354,7 +354,11 @@ impl BindingProof {
                 .value();
         Ok((
             commitment.leaf_hash(),
-            FinalityGuarantee::for_domain(domain, pq),
+            state.settlement.domain_guarantee(
+                self.domain,
+                self.height,
+                FinalityGuarantee::for_domain(domain, pq),
+            ),
         ))
     }
 }
@@ -494,6 +498,8 @@ pub fn fact_json(state: &AccountState, id: &FactId) -> serde_json::Value {
         "expiresAt": record.verified_at.saturating_add(crate::settlement::registries::FACT_TTL_BLOCKS),
         "live": record.live_at(height),
         "frozen": state.settlement.domain_frozen(record.fact.domain),
+        "final": state.settlement.fact_final(record),
+        "dataAvailability": record.fact.guarantee.data_availability,
         "sharesReleasable": releasable,
         "consumed": record.consumed,
         "archive": record.archive.as_ref().map(hex32),

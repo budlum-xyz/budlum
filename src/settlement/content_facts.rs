@@ -8,10 +8,24 @@
 //!   fully stands). It is produced on request: `ContentFactTx::Prove` records
 //!   it in the Fact Ledger with the requester as its first prover, and every
 //!   later user names its 32-byte id.
+//! * **`ContentCustody`**: where the custody of a commitment stands (the
+//!   placement, lost holders, renewals waiting, whether it fully stands).
+//!   Produced on request like the record: `ContentFactTx::ProveCustody`.
 //! * **`Deletion`**: the chain writes it itself when an object leaves the
 //!   registry (an owner deletion, an expiry or a takedown), at the end of the
 //!   block that removed it. Its first prover is the chain (the zero address),
 //!   so its usage fee is burned whole.
+//!
+//! These three leave the hub only from LDF-final checkpoints: until the
+//! checkpoint that recorded one is final, the hub refuses to let it be named
+//! or consumed ([`crate::settlement::registries::SettlementRegistries::usable_fact`])
+//! and its read view says it is not final.
+//!
+//! A domain that keeps its block data in B.U.D. names the object that holds
+//! it ([`DomainDataRegistry`]); a custody proof of that object that finds the
+//! custody standing sets `data_availability` in the guarantee of the
+//! domain's facts up to the height the object covers, and an epoch boundary
+//! that finds the custody fallen clears it.
 //!
 //! A contract on another chain that shows B.U.D. content (an NFT that points
 //! at `bud://<commitment>`, a wrapper, a mirror) registers itself here
@@ -27,7 +41,8 @@
 //! itself from `bud_root` instead ([`crate::bud::registry::BudObjectInclusion`]).
 //!
 //! WIRING: `SettlementTx::ContentFacts` runs [`execute_content_fact_tx`], the
-//! block apply path runs [`record_deletions`] before the state root, and
+//! block apply path runs [`record_deletions`] before the state root, the
+//! epoch boundary runs [`DomainDataRegistry::refresh`], and
 //! `bud_getContentMirrors` reads [`mirrors_json`]; the record and mirror
 //! types are what those doors store and hash.
 
@@ -36,6 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::bud::content_id::ContentIdKind;
+use crate::bud::holdings::HolderFlag;
 use crate::bud::registry::{ObjectEntry, ObjectKey, Tombstone, TombstoneKind};
 use crate::consensus::universal_finality::co_finality::HUB_DOMAIN;
 use crate::consensus::universal_finality::FinalityGuarantee;
@@ -146,6 +162,79 @@ impl DeletionRecord {
     }
 }
 
+/// The value of a `ContentCustody` fact: where the custody of an object
+/// stands in the epoch it was proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyRecord {
+    /// The object commitment (the fact's subject).
+    pub commitment: ObjectKey,
+    /// The epoch whose seed placed the object, once placed.
+    pub placement_epoch: Option<u64>,
+    /// Digest of the directory snapshot the placement read (zero before).
+    pub directory: [u8; 32],
+    /// Whether every first-placement holder acknowledged its shares.
+    pub confirmed: bool,
+    /// Holders lost in this object.
+    pub lost_holders: u32,
+    /// Renewed shares not acknowledged yet.
+    pub open_renewals: u32,
+    /// The hub epoch of the proof.
+    pub epoch: u64,
+    /// Whether the custody fully stands.
+    pub healthy: bool,
+}
+
+impl CustodyRecord {
+    /// The custody record of a live object in `epoch`.
+    #[must_use]
+    pub fn of(commitment: &ObjectKey, entry: &ObjectEntry, epoch: u64) -> Self {
+        let custody = &entry.custody;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Self {
+            commitment: *commitment,
+            placement_epoch: custody.placement.as_ref().map(|p| p.epoch),
+            directory: custody
+                .placement
+                .as_ref()
+                .map_or([0u8; 32], |p| p.directory),
+            confirmed: entry.custody_confirmed,
+            lost_holders: count(
+                custody
+                    .flags
+                    .values()
+                    .filter(|f| matches!(f, HolderFlag::Lost { .. }))
+                    .count(),
+            ),
+            open_renewals: count(custody.renewals.iter().filter(|r| !r.acked).count()),
+            epoch,
+            healthy: entry.custody_stands(),
+        }
+    }
+
+    /// The fact's value hash.
+    #[must_use]
+    pub fn value_hash(&self) -> [u8; 32] {
+        let placement = self.placement_epoch.map_or([0u8; 9], |epoch| {
+            let mut tagged = [1u8; 9];
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(epoch.to_le_bytes()) {
+                *slot = byte;
+            }
+            tagged
+        });
+        hash_fields_bytes(&[
+            b"BDLM_CONTENT_CUSTODY_V1",
+            &self.commitment,
+            &placement,
+            &self.directory,
+            &[u8::from(self.confirmed)],
+            &self.lost_holders.to_le_bytes(),
+            &self.open_renewals.to_le_bytes(),
+            &self.epoch.to_le_bytes(),
+            &[u8::from(self.healthy)],
+        ])
+    }
+}
+
 /// The finality reference of a hub fact recorded at `height`: the hub block
 /// at that height.
 #[must_use]
@@ -170,6 +259,17 @@ fn hub_fact(kind: FactKind, subject: ObjectKey, value_hash: [u8; 32], height: u6
 pub fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::ContentRecord,
+        record.commitment,
+        record.value_hash(),
+        height,
+    )
+}
+
+/// The `ContentCustody` fact of a live object at `height`.
+#[must_use]
+pub fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
+    hub_fact(
+        FactKind::ContentCustody,
         record.commitment,
         record.value_hash(),
         height,
@@ -368,6 +468,142 @@ impl MirrorRegistry {
     }
 }
 
+/// The object that holds a domain's block data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainData {
+    /// The object.
+    pub object: ObjectKey,
+    /// The last domain height whose block data the object holds.
+    pub through_height: u64,
+    /// The hub height of the custody proof that found the custody standing;
+    /// `None` until one does, and again once the custody falls.
+    pub custody_proven_at: Option<u64>,
+}
+
+/// The objects that hold domains' block data, and whether a custody proof
+/// stands behind each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainDataRegistry {
+    bindings: BTreeMap<DomainId, DomainData>,
+}
+
+/// Why a domain data binding was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainDataError {
+    /// The binding does not move past the height already covered.
+    #[error("domain {domain} data is held through height {held}; a new object covers more")]
+    NotForward {
+        /// The domain.
+        domain: DomainId,
+        /// The height already covered.
+        held: u64,
+    },
+}
+
+impl DomainDataRegistry {
+    /// Whether no domain names its data.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    /// The data binding of `domain`.
+    #[must_use]
+    pub fn get(&self, domain: DomainId) -> Option<&DomainData> {
+        self.bindings.get(&domain)
+    }
+
+    /// Name `object` as holding the block data of `domain` through
+    /// `through_height`. A new object starts without a custody proof.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainDataError::NotForward`] when the binding covers no height
+    /// past the one already covered.
+    pub fn bind(
+        &mut self,
+        domain: DomainId,
+        object: ObjectKey,
+        through_height: u64,
+    ) -> Result<(), DomainDataError> {
+        let held = self.bindings.get(&domain).map_or(0, |d| d.through_height);
+        if through_height <= held {
+            return Err(DomainDataError::NotForward { domain, held });
+        }
+        self.bindings.insert(
+            domain,
+            DomainData {
+                object,
+                through_height,
+                custody_proven_at: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// A custody proof of `object` at hub height `height`: set the flag of
+    /// every domain whose data it holds when the custody stands, clear it
+    /// otherwise. Returns how many domains it touched.
+    pub fn on_custody_proof(&mut self, object: &ObjectKey, healthy: bool, height: u64) -> usize {
+        let mut touched = 0usize;
+        for data in self.bindings.values_mut().filter(|d| d.object == *object) {
+            data.custody_proven_at = healthy.then_some(height);
+            touched = touched.saturating_add(1);
+        }
+        touched
+    }
+
+    /// The epoch-boundary step: clear the flag of every domain whose object
+    /// is gone or whose custody no longer stands.
+    pub fn refresh(&mut self, stands: impl Fn(&ObjectKey) -> bool) {
+        for data in self.bindings.values_mut() {
+            if data.custody_proven_at.is_some() && !stands(&data.object) {
+                data.custody_proven_at = None;
+            }
+        }
+    }
+
+    /// Whether the block data of `domain` at `height` is held under a
+    /// custody a proof found standing.
+    #[must_use]
+    pub fn available(&self, domain: DomainId, height: u64) -> bool {
+        self.bindings
+            .get(&domain)
+            .is_some_and(|d| d.custody_proven_at.is_some() && height <= d.through_height)
+    }
+
+    /// The registry's commitment.
+    #[must_use]
+    pub fn root(&self) -> [u8; 32] {
+        let rows: Vec<[u8; 32]> = self
+            .bindings
+            .iter()
+            .map(|(domain, d)| {
+                let proven = d.custody_proven_at.map_or([0u8; 9], |h| {
+                    let mut tagged = [1u8; 9];
+                    for (slot, byte) in tagged.iter_mut().skip(1).zip(h.to_le_bytes()) {
+                        *slot = byte;
+                    }
+                    tagged
+                });
+                hash_fields_bytes(&[
+                    b"BDLM_DOMAIN_DATA_V1",
+                    &domain.to_le_bytes(),
+                    &d.object,
+                    &d.through_height.to_le_bytes(),
+                    &proven,
+                ])
+            })
+            .collect();
+        let mut fields: Vec<&[u8]> = Vec::with_capacity(rows.len().saturating_add(1));
+        fields.push(b"BDLM_DOMAIN_DATA_REGISTRY_V1");
+        for row in &rows {
+            fields.push(row);
+        }
+        hash_fields_bytes(&fields)
+    }
+}
+
 /// A content fact or mirror write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentFactTx {
@@ -390,6 +626,25 @@ pub enum ContentFactTx {
         object: ObjectKey,
         /// The mirror.
         mirror: Mirror,
+    },
+    /// Record the `ContentCustody` fact of a live object; the sender is its
+    /// first prover. Every domain whose block data the object holds gets
+    /// `data_availability` when the custody stands, and loses it when not.
+    ProveCustody {
+        /// The object.
+        object: ObjectKey,
+    },
+    /// Name the object that holds a domain's block data through a domain
+    /// height. Only the domain's operator names it: the hub checks that the
+    /// object is live and the height committed, and the operator's bond
+    /// answers for what the object holds.
+    BindDomainData {
+        /// The domain.
+        domain: DomainId,
+        /// The object.
+        object: ObjectKey,
+        /// The last domain height the object holds.
+        through_height: u64,
     },
 }
 
@@ -462,6 +717,54 @@ pub fn execute_content_fact_tx(
                 .unregister(object, mirror)
                 .map_err(|e| refused(e.to_string()))
         }
+        ContentFactTx::ProveCustody { object } => {
+            let entry = state
+                .bud
+                .object(object)
+                .ok_or_else(|| refused(format!("{} is not a live object", hex::encode(object))))?;
+            let record = CustodyRecord::of(object, entry, state.epoch_index);
+            state
+                .settlement
+                .facts
+                .record(custody_fact(&record, height), ctx.sender, height, None)
+                .map_err(|e| refused(e.to_string()))?;
+            state
+                .settlement
+                .domain_data
+                .on_custody_proof(object, record.healthy, height);
+            Ok(())
+        }
+        ContentFactTx::BindDomainData {
+            domain,
+            object,
+            through_height,
+        } => {
+            let registered = state
+                .settlement
+                .domains
+                .get(*domain)
+                .ok_or_else(|| refused(format!("unknown domain {domain}")))?;
+            if registered.operator != Some(ctx.sender) {
+                return Err(refused("only the domain's operator names its data"));
+            }
+            if *through_height > registered.last_committed_height {
+                return Err(refused(format!(
+                    "domain {domain} has committed through {} only",
+                    registered.last_committed_height
+                )));
+            }
+            if state.bud.object(object).is_none() {
+                return Err(refused(format!(
+                    "{} is not a live object",
+                    hex::encode(object)
+                )));
+            }
+            state
+                .settlement
+                .domain_data
+                .bind(*domain, *object, *through_height)
+                .map_err(|e| refused(e.to_string()))
+        }
     }
 }
 
@@ -522,11 +825,15 @@ pub fn mirrors_json(state: &AccountState, object: &ObjectKey) -> serde_json::Val
         .iter()
         .filter(|(_, n)| n.commitment == *object)
         .map(|(id, n)| {
+            // A mirror acts on the notice once its deletion fact may leave
+            // the hub: the checkpoint that recorded it is LDF-final.
+            let final_ = state.settlement.hub_final(n.height);
             serde_json::json!({
                 "id": id,
                 "mirror": mirror_json(&n.mirror),
                 "deletionFact": hex32(&n.deletion_fact),
                 "height": n.height,
+                "final": final_,
             })
         })
         .collect();
@@ -589,6 +896,74 @@ mod tests {
             registry.unregister(&object, &mirror(3, 0)),
             Err(MirrorError::Unknown)
         );
+    }
+
+    #[test]
+    fn a_domain_data_binding_moves_forward_and_follows_its_custody() {
+        let mut registry = DomainDataRegistry::default();
+        let object = [4u8; 32];
+        registry.bind(9, object, 100).unwrap();
+        assert_eq!(
+            registry.bind(9, [5; 32], 100),
+            Err(DomainDataError::NotForward {
+                domain: 9,
+                held: 100
+            })
+        );
+        assert!(!registry.available(9, 50));
+        assert_eq!(registry.on_custody_proof(&object, true, 7), 1);
+        assert!(registry.available(9, 100));
+        assert!(!registry.available(9, 101));
+        assert!(!registry.available(8, 1));
+        let proven = registry.root();
+        registry.refresh(|_| true);
+        assert_eq!(registry.root(), proven);
+        registry.refresh(|_| false);
+        assert!(!registry.available(9, 50));
+        assert_ne!(registry.root(), proven);
+        // A new object starts without a proof.
+        registry.on_custody_proof(&object, true, 8);
+        registry.bind(9, [5; 32], 200).unwrap();
+        assert!(!registry.available(9, 50));
+    }
+
+    #[test]
+    fn a_custody_value_commits_every_field() {
+        let record = CustodyRecord {
+            commitment: [1; 32],
+            placement_epoch: Some(3),
+            directory: [2; 32],
+            confirmed: true,
+            lost_holders: 0,
+            open_renewals: 0,
+            epoch: 5,
+            healthy: true,
+        };
+        for other in [
+            CustodyRecord {
+                placement_epoch: None,
+                ..record
+            },
+            CustodyRecord {
+                lost_holders: 1,
+                ..record
+            },
+            CustodyRecord {
+                open_renewals: 1,
+                ..record
+            },
+            CustodyRecord {
+                healthy: false,
+                ..record
+            },
+            CustodyRecord { epoch: 6, ..record },
+        ] {
+            assert_ne!(record.value_hash(), other.value_hash());
+        }
+        let fact = custody_fact(&record, 9);
+        assert_eq!(fact.kind, FactKind::ContentCustody);
+        assert_eq!(fact.domain, HUB_DOMAIN);
+        assert_eq!(fact.subject, record.commitment);
     }
 
     #[test]

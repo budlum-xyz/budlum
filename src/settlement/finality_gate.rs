@@ -646,6 +646,7 @@ mod tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: slashable,
+                data_availability: false,
                 fault_tolerance_bps: bps,
             },
             verdict,
@@ -955,6 +956,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let hub = FinalityGuarantee::settlement_hub();
@@ -963,6 +965,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: false,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(
@@ -975,6 +978,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(

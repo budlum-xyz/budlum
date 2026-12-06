@@ -26,7 +26,7 @@ pub fn ldf_running(state: &AccountState) -> bool {
 /// LDF).
 #[must_use]
 pub fn is_final(state: &AccountState, height: u64) -> bool {
-    !ldf_running(state) || height <= state.settlement.ldf.final_height
+    state.settlement.hub_final(height)
 }
 
 /// The grade of the certified checkpoint that holds hub height `height`:

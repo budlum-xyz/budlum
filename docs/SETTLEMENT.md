@@ -99,7 +99,8 @@ flag and the archive.
   object: the hub checks that the object is live and that its content id is
   the opening's public content id.
 - **Reads.** `bud_getFact` returns one fact by id, with `frozen` set while
-  its domain is quarantined.
+  its domain is quarantined, `final` once it may leave the hub and
+  `dataAvailability` when its guarantee carries the flag.
 - **Quarantine.** A domain whose history is contradicted is `Frozen`, and
   the freeze takes effect in the same block: the domain leaves the echo
   window, every co-finality read drops it and recomputes the grade, and
@@ -118,9 +119,13 @@ flag and the archive.
 
 ### Content facts and mirrors
 
-Two fact kinds come from the hub's own B.U.D. state
+Three fact kinds come from the hub's own B.U.D. state
 (`settlement::content_facts`). Each rests on the hub block at its height:
 that block's header commits the Fact Ledger through the Module Root Tree.
+They leave the hub only from LDF-final checkpoints: until the checkpoint
+that recorded one is final, the hub refuses to let it be named or consumed
+(`FactError::NotFinal`), `bud_getFact` reports `"final": false` and a
+mirror notice reports the same.
 
 - **`ContentRecord`, on request.** `ContentFactTx::Prove` (a settlement
   transaction) records what the chain holds for a live object: its
@@ -128,6 +133,21 @@ that block's header commits the Fact Ledger through the Module Root Tree.
   `Sealed`), the last paid epoch and whether its custody fully stands. The
   sender is the first prover. A light client reads the same record from a
   finalized header's `bud_root` (`bud::registry::BudObjectInclusion`).
+- **`ContentCustody`, on request.** `ContentFactTx::ProveCustody` records
+  where the custody of a live object stands: the placement epoch and
+  directory, whether every first holder acknowledged, how many holders are
+  lost, how many renewals wait, the epoch and whether the custody fully
+  stands.
+- **Domain data availability.** A domain that keeps its block data in
+  B.U.D. names the object that holds it, through a committed domain height
+  (`ContentFactTx::BindDomainData`, sent by the domain's operator; each new
+  binding covers more heights and starts without a proof). A custody proof
+  of that object that finds the custody standing sets `data_availability`
+  in the guarantee of the domain's facts up to that height (`bud_getFact`
+  shows `"dataAvailability"`, the guarantee label ends with
+  `|data-available`). An epoch boundary that finds the object gone or its
+  custody fallen clears it. The flag composes as a weakest link: a route
+  keeps it only when every leg has it.
 - **`Deletion`, by the chain.** An object that leaves the registry (owner
   deletion, expiry or takedown) becomes a `Deletion` fact at the end of the
   block that removed it, before the state root. Its first prover is the

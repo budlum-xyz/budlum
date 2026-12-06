@@ -155,8 +155,10 @@ pub trait BudlumApi {
 
     /// One fact of the Fact Ledger by its 32-byte id (hex): the fact, its
     /// first prover, when it was verified, whether it was consumed, whether
-    /// it is still live, and the proof archive. A transaction names a live
-    /// fact instead of sending its proof again.
+    /// it is still live, whether it may leave the hub (a B.U.D. content fact
+    /// waits for its checkpoint to be LDF-final), whether its guarantee
+    /// carries data availability, and the proof archive. A transaction names
+    /// a live fact instead of sending its proof again.
     #[method(name = "bud_getFact")]
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 

@@ -610,7 +610,11 @@ fn lock_fact(
         subject: crate::settlement::binding_proof::event_subject(proven.event.event_index),
         value_hash: proven.event.leaf_hash(),
         finality_ref: commitment.leaf_hash(),
-        guarantee: crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+        guarantee: state.settlement.domain_guarantee(
+            proven.domain,
+            proven.height,
+            crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+        ),
     };
     if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
         if record.consumed {

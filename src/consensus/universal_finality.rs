@@ -133,6 +133,12 @@ pub struct FinalityGuarantee {
     pub slashable_backing: bool,
     /// Maximum tolerated adversarial fraction in basis points (`0..=10_000`).
     pub fault_tolerance_bps: u16,
+    /// The domain keeps its block data in B.U.D. and the custody of the
+    /// object holding it stands: a custody proof of that object set it
+    /// ([`crate::settlement::content_facts::DomainDataRegistry`]). Never
+    /// claimed by a proof shape; only the hub's own custody state sets it.
+    #[serde(default)]
+    pub data_availability: bool,
 }
 
 impl FinalityGuarantee {
@@ -152,6 +158,7 @@ impl FinalityGuarantee {
                 hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,
         }
     }
@@ -199,6 +206,7 @@ impl FinalityGuarantee {
                     hub_echo: false,
                 },
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: if allowlisted {
                     VALIDITY_PROOF_FAULT_TOLERANCE_BPS
                 } else {
@@ -252,6 +260,7 @@ impl FinalityGuarantee {
                 quantum_posture: QuantumClass::Hash,
                 attestation,
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: POW_FAULT_TOLERANCE_BPS,
             },
             ConsensusKind::Zk => Self {
@@ -259,6 +268,7 @@ impl FinalityGuarantee {
                 quantum_posture: QuantumClass::Hash,
                 attestation,
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: VALIDITY_PROOF_FAULT_TOLERANCE_BPS,
             },
             ConsensusKind::PoA => Self {
@@ -267,6 +277,7 @@ impl FinalityGuarantee {
                 attestation,
                 // Permissioned authorities are revocable by admission root, not stake-slashed.
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,
             },
             ConsensusKind::PoS
@@ -279,6 +290,7 @@ impl FinalityGuarantee {
                 quantum_posture: quorum_q,
                 attestation,
                 slashable_backing: quorum_slashable,
+                data_availability: false,
                 fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,
             },
             ConsensusKind::Custom(_) => Self {
@@ -286,6 +298,7 @@ impl FinalityGuarantee {
                 quantum_posture: QuantumClass::Classical,
                 attestation,
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: 0,
             },
         }
@@ -325,6 +338,7 @@ impl FinalityGuarantee {
                 },
                 // Altair sync-committee signatures carry no protocol slashing.
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: if committee.is_some() {
                     BFT_FAULT_TOLERANCE_BPS
                 } else {
@@ -346,6 +360,7 @@ impl FinalityGuarantee {
                     hub_echo: false,
                 },
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: if program_hash.is_some() && chain_id.is_some() {
                     VALIDITY_PROOF_FAULT_TOLERANCE_BPS
                 } else {
@@ -369,6 +384,7 @@ impl FinalityGuarantee {
                     hub_echo: false,
                 },
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: if anchor.is_some() {
                     POW_FAULT_TOLERANCE_BPS
                 } else {
@@ -395,6 +411,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: pinned,
+                    data_availability: false,
                     fault_tolerance_bps: if pinned { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -426,6 +443,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: valid,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -452,6 +470,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: valid,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -478,6 +497,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: valid,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -507,6 +527,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -536,6 +557,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -562,6 +584,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { POW_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -603,6 +626,7 @@ impl FinalityGuarantee {
                     // otherwise would let a high-value route read "slashable"
                     // off a proof that carries no Budlum-side bond.
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { POW_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -645,6 +669,7 @@ impl FinalityGuarantee {
                     // slash; claiming otherwise would let a high-value route
                     // read "slashable" off a proof that carries no bond.
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { POW_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -677,6 +702,7 @@ impl FinalityGuarantee {
                     // holds no bond over them, so the promise is honest about
                     // being unslashable from here.
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -710,6 +736,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: valid,
+                    data_availability: false,
                     fault_tolerance_bps: 0,
                 }
             }
@@ -731,6 +758,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -755,6 +783,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { POW_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -771,6 +800,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -787,6 +817,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -810,6 +841,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -831,6 +863,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
@@ -855,6 +888,7 @@ impl FinalityGuarantee {
                         hub_echo: false,
                     },
                     slashable_backing: false,
+                    data_availability: false,
                     fault_tolerance_bps: if sealed {
                         VALIDITY_PROOF_FAULT_TOLERANCE_BPS
                     } else {
@@ -921,6 +955,7 @@ impl FinalityGuarantee {
                 // A permissioned authority set is revocable by admission root,
                 // not stake-slashed, so it is never slashable backing.
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: if promised.slashable_backing {
                     0
                 } else {
@@ -943,6 +978,7 @@ impl FinalityGuarantee {
                     // never really at risk behind a quorum that does not
                     // exist.
                     slashable_backing: !degenerate && promised.slashable_backing && *slashable,
+                    data_availability: false,
                     fault_tolerance_bps: if degenerate || downgrade {
                         0
                     } else {
@@ -963,6 +999,7 @@ impl FinalityGuarantee {
                     slashable_backing: false,
                     // No work at all is no evidence, and a sub-Tier-1 work
                     // claim cannot keep a deep-`PoW` value guarantee.
+                    data_availability: false,
                     fault_tolerance_bps: if *difficulty_bits == 0
                         || (deep_pow && *difficulty_bits < MIN_TIER1_WORK_BITS)
                     {
@@ -995,6 +1032,7 @@ impl FinalityGuarantee {
                 hub_echo: false,
             },
             slashable_backing: false,
+            data_availability: false,
             fault_tolerance_bps: 0,
         }
     }
@@ -1022,6 +1060,7 @@ impl FinalityGuarantee {
                 .fault_tolerance_bps
                 .min(other.fault_tolerance_bps)
                 .min(BPS_SCALE),
+            data_availability: self.data_availability && other.data_availability,
         }
     }
 
@@ -1074,7 +1113,15 @@ impl FinalityGuarantee {
         } else {
             "non-slashable"
         };
-        format!("{rev}|{quantum}|{slash}|ft={}bps", self.fault_tolerance_bps)
+        let da = if self.data_availability {
+            "|data-available"
+        } else {
+            ""
+        };
+        format!(
+            "{rev}|{quantum}|{slash}|ft={}bps{da}",
+            self.fault_tolerance_bps
+        )
     }
 }
 
@@ -2029,6 +2076,7 @@ mod tests {
                 hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,
         }
     }
@@ -2466,6 +2514,7 @@ mod tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: true,
+                data_availability: false,
                 fault_tolerance_bps: bps,
             },
             verdict,

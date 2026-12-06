@@ -151,6 +151,13 @@ pub struct SettlementRegistries {
         skip_serializing_if = "crate::settlement::bundle::BundleBook::is_empty"
     )]
     pub bundles: crate::settlement::bundle::BundleBook,
+    /// The objects that hold domains' block data and the custody proofs
+    /// behind them. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::content_facts::DomainDataRegistry::is_empty"
+    )]
+    pub domain_data: crate::settlement::content_facts::DomainDataRegistry,
 }
 
 impl SettlementRegistries {
@@ -226,16 +233,44 @@ impl SettlementRegistries {
                 .is_some_and(|d| d.status == crate::domain::DomainStatus::Frozen)
     }
 
+    /// Whether hub height `height` is LDF-final: always on a chain whose
+    /// work lane seats no committee (no LDF runs there).
+    #[must_use]
+    pub fn hub_final(&self, height: u64) -> bool {
+        !self.ldf.locks_active() || height <= self.ldf.final_height
+    }
+
+    /// `guarantee`, the base guarantee of a fact of `domain` at domain
+    /// height `height`, with `data_availability` set when the domain's block
+    /// data at that height sits in B.U.D. under a custody a proof found
+    /// standing.
+    #[must_use]
+    pub fn domain_guarantee(
+        &self,
+        domain: u32,
+        height: u64,
+        guarantee: crate::consensus::universal_finality::FinalityGuarantee,
+    ) -> crate::consensus::universal_finality::FinalityGuarantee {
+        crate::consensus::universal_finality::FinalityGuarantee {
+            data_availability: self.domain_data.available(domain, height),
+            ..guarantee
+        }
+    }
+
     /// The live record of `id` at `height`, refused while its domain is
     /// frozen: a quarantined domain's facts are neither named nor consumed,
     /// and nothing that rests on them leaves the hub, until the dual-lane
     /// vote thaws the domain. The freeze takes effect at once, without
-    /// waiting for an epoch boundary.
+    /// waiting for an epoch boundary. A B.U.D. content fact of the hub
+    /// (`ContentRecord`, `ContentCustody`, `Deletion`) is refused as well
+    /// until the checkpoint that recorded it is LDF-final: those facts leave
+    /// the hub only from final checkpoints.
     ///
     /// # Errors
     ///
     /// [`FactError::Unknown`] for no live fact, [`FactError::Frozen`] for a
-    /// fact of a frozen domain.
+    /// fact of a frozen domain, [`FactError::NotFinal`] for a content fact
+    /// whose checkpoint is not final yet.
     pub fn usable_fact(&self, id: &FactId, height: u64) -> Result<&FactRecord, FactError> {
         let record = self
             .facts
@@ -247,7 +282,20 @@ impl SettlementRegistries {
                 domain: record.fact.domain,
             });
         }
+        if !self.fact_final(record) {
+            return Err(FactError::NotFinal(hex::encode(id)));
+        }
         Ok(record)
+    }
+
+    /// Whether `record` may leave the hub as far as finality goes: a hub
+    /// content fact once its checkpoint is LDF-final, every other fact at
+    /// once (its own domain's finality stands behind it).
+    #[must_use]
+    pub fn fact_final(&self, record: &FactRecord) -> bool {
+        record.fact.domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
+            || !record.fact.kind.is_content()
+            || self.hub_final(record.verified_at)
     }
 
     /// Consume the single-use fact `id`, unless its domain is frozen.
@@ -411,6 +459,11 @@ impl SettlementRegistries {
         if !self.bundles.is_empty() {
             fields.push(b"BDLM_BUNDLES_V1");
             fields.push(&bundles);
+        }
+        let domain_data = self.domain_data.root();
+        if !self.domain_data.is_empty() {
+            fields.push(b"BDLM_DOMAIN_DATA_V1");
+            fields.push(&domain_data);
         }
         hash_fields_bytes(&fields)
     }
@@ -731,6 +784,16 @@ pub enum FactKind {
 }
 
 impl FactKind {
+    /// Whether the kind is a B.U.D. content fact the hub writes from its own
+    /// state.
+    #[must_use]
+    const fn is_content(self) -> bool {
+        matches!(
+            self,
+            Self::ContentRecord | Self::ContentCustody | Self::Deletion
+        )
+    }
+
     /// The kind's one-byte tag in a fact id.
     #[must_use]
     pub const fn tag(self) -> u8 {
@@ -866,6 +929,9 @@ pub enum FactError {
     /// The fact's domain is frozen: the fact is quarantined.
     #[error("fact {id} is quarantined: domain {domain} is frozen")]
     Frozen { id: String, domain: u32 },
+    /// A hub content fact whose checkpoint is not LDF-final yet.
+    #[error("fact {0} waits for the hub checkpoint that recorded it to be LDF-final")]
+    NotFinal(String),
 }
 
 /// The Fact Ledger: verified facts by id.

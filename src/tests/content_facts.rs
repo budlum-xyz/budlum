@@ -1,6 +1,8 @@
 //! B.U.D. content facts end to end: the record fact a requester proves, the
-//! mirror the owner names, and the deletion fact and mirror notice the block
-//! end writes once the object is deleted.
+//! mirror the owner names, the deletion fact and mirror notice the block end
+//! writes once the object is deleted, the custody fact that sets a domain's
+//! data availability, and the finality those facts wait for before they
+//! leave the hub.
 
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::pipeline::prepare_public_upload;
@@ -12,10 +14,11 @@ use crate::domain::plugin::default_domain;
 use crate::domain::types::ConsensusKind;
 use crate::execution::executor::Executor;
 use crate::settlement::content_facts::{
-    content_record_fact, deletion_fact, record_deletions, ContentFactTx, ContentRecord,
-    DeletionRecord, Mirror, VisibilityClass,
+    content_record_fact, custody_fact, deletion_fact, record_deletions, ContentFactTx,
+    ContentRecord, CustodyRecord, DeletionRecord, Mirror, VisibilityClass,
 };
 use crate::settlement::domains::SettlementTx;
+use crate::settlement::registries::FactError;
 
 const P: Profile = Profile {
     id: 0,
@@ -207,4 +210,159 @@ fn a_deleted_object_leaves_a_fact_and_notifies_its_mirrors() {
     // The queue was drained: a second block end writes nothing new.
     record_deletions(&mut state, 21);
     assert_eq!(state.settlement.mirrors.notices_for(MIRROR_DOMAIN).len(), 1);
+}
+
+/// Seat a one-member work-lane committee: the chain runs LDF from here on.
+fn run_ldf(state: &mut AccountState) {
+    use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
+    use crate::consensus::ldf::sig::{Lane, LaneSigner};
+    let signer = LaneSigner::lms(budlum_bpqs::lms::LmsHeight::H5, [7; 32], [7; 16]);
+    let mut committee = LaneSet::new(Lane::B);
+    committee
+        .insert(LaneMember {
+            id: [7; 32],
+            weight: 1,
+            key: signer.key(),
+            export_key: Vec::new(),
+        })
+        .unwrap();
+    state.settlement.ldf.committee = committee;
+    state.settlement.ldf.committee_seats = vec![CommitteeSeat {
+        seat: 0,
+        member: [7; 32],
+    }];
+}
+
+#[test]
+fn a_custody_proof_sets_the_data_availability_of_the_domain_whose_data_it_holds() {
+    let uploader = Address::from([1u8; 32]);
+    let requester = Address::from([2u8; 32]);
+    let (mut state, key) = hub_with_object(uploader);
+    state.add_balance(&requester, 1_000);
+    let operator = state
+        .settlement
+        .domains
+        .get(MIRROR_DOMAIN)
+        .unwrap()
+        .operator
+        .unwrap();
+    state.add_balance(&operator, 1_000);
+    state
+        .settlement
+        .domains
+        .get_mut(MIRROR_DOMAIN)
+        .unwrap()
+        .last_committed_height = 40;
+    state.current_block_height = 30;
+
+    // Only the operator names the domain's data, and only up to a committed
+    // height.
+    let bind = |through_height| ContentFactTx::BindDomainData {
+        domain: MIRROR_DOMAIN,
+        object: key,
+        through_height,
+    };
+    assert!(apply(&mut state, &content_tx(requester, 0, bind(32))).is_err());
+    assert!(apply(&mut state, &content_tx(operator, 0, bind(41))).is_err());
+    apply(&mut state, &content_tx(operator, 0, bind(32))).unwrap();
+    assert!(
+        apply(&mut state, &content_tx(operator, 1, bind(32))).is_err(),
+        "a new binding covers more heights"
+    );
+    assert!(!state.settlement.domain_data.available(MIRROR_DOMAIN, 10));
+
+    // Before placement the custody does not stand: the fact says so and the
+    // flag stays down.
+    apply(
+        &mut state,
+        &content_tx(requester, 0, ContentFactTx::ProveCustody { object: key }),
+    )
+    .unwrap();
+    let early = CustodyRecord::of(&key, state.bud.object(&key).unwrap(), state.epoch_index);
+    assert!(!early.healthy);
+    assert!(state
+        .settlement
+        .facts
+        .live(&custody_fact(&early, 30).id(), 30)
+        .is_some());
+    assert!(!state.settlement.domain_data.available(MIRROR_DOMAIN, 10));
+
+    // Placed and acknowledged: a new proof sets the flag up to the covered
+    // height.
+    state.bud.ack_all(&key);
+    state.current_block_height = 31;
+    apply(
+        &mut state,
+        &content_tx(requester, 1, ContentFactTx::ProveCustody { object: key }),
+    )
+    .unwrap();
+    let record = CustodyRecord::of(&key, state.bud.object(&key).unwrap(), state.epoch_index);
+    assert!(record.healthy);
+    assert!(record.placement_epoch.is_some());
+    assert!(state.settlement.domain_data.available(MIRROR_DOMAIN, 32));
+    assert!(!state.settlement.domain_data.available(MIRROR_DOMAIN, 33));
+    let base = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
+    let guarantee = state.settlement.domain_guarantee(MIRROR_DOMAIN, 20, base);
+    assert!(guarantee.data_availability);
+    assert!(guarantee.label().ends_with("|data-available"));
+    assert!(
+        !state
+            .settlement
+            .domain_guarantee(MIRROR_DOMAIN, 33, base)
+            .data_availability
+    );
+    assert!(
+        !guarantee.meet(&base).data_availability,
+        "a route keeps the flag only when every leg has it"
+    );
+
+    // The owner deletes the object: the next epoch boundary clears the flag.
+    apply(
+        &mut state,
+        &tx(
+            uploader,
+            1,
+            TransactionType::Bud(Box::new(BudTx::DeleteObject { object: key })),
+        ),
+    )
+    .unwrap();
+    let next = state.epoch_index + 1;
+    state.step_bud_epoch(next);
+    assert!(!state.settlement.domain_data.available(MIRROR_DOMAIN, 20));
+    assert!(state.settlement.domain_data.get(MIRROR_DOMAIN).is_some());
+}
+
+#[test]
+fn content_facts_leave_the_hub_only_from_final_checkpoints() {
+    let uploader = Address::from([1u8; 32]);
+    let requester = Address::from([2u8; 32]);
+    let (mut state, key) = hub_with_object(uploader);
+    state.add_balance(&requester, 1_000);
+    state.current_block_height = 12;
+    apply(
+        &mut state,
+        &content_tx(requester, 0, ContentFactTx::Prove { object: key }),
+    )
+    .unwrap();
+    let record = ContentRecord::of(&key, state.bud.object(&key).unwrap(), false);
+    let id = content_record_fact(&record, 12).id();
+    // Without LDF the hub height is final as soon as it is written.
+    assert!(state.settlement.usable_fact(&id, 12).is_ok());
+
+    run_ldf(&mut state);
+    state.settlement.ldf.final_height = 11;
+    assert!(matches!(
+        state.settlement.usable_fact(&id, 12),
+        Err(FactError::NotFinal(_))
+    ));
+    let view = crate::settlement::binding_proof::fact_json(&state, &id);
+    assert_eq!(view["final"], false);
+    assert!(state.settlement.consume_fact(&id, 12).is_err());
+
+    state.settlement.ldf.final_height = 12;
+    assert!(state.settlement.usable_fact(&id, 12).is_ok());
+    assert_eq!(
+        crate::settlement::binding_proof::fact_json(&state, &id)["final"],
+        true
+    );
 }

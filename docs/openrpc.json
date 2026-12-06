@@ -547,7 +547,7 @@
       "x-listener": "public"
     },
     {
-      "description": "One fact of the Fact Ledger by its 32-byte id (hex): the fact, its\nfirst prover, when it was verified, whether it was consumed, whether\nit is still live, and the proof archive. A transaction names a live\nfact instead of sending its proof again.",
+      "description": "One fact of the Fact Ledger by its 32-byte id (hex): the fact, its\nfirst prover, when it was verified, whether it was consumed, whether\nit is still live, whether it may leave the hub (a B.U.D. content fact\nwaits for its checkpoint to be LDF-final), whether its guarantee\ncarries data availability, and the proof archive. A transaction names\na live fact instead of sending its proof again.",
       "name": "bud_getFact",
       "paramStructure": "by-position",
       "params": [
@@ -563,7 +563,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "One fact of the Fact Ledger by its 32-byte id (hex): the fact, its first prover, when it was verified, whether it was consumed, whether it is still live, and the proof archive.",
+      "summary": "One fact of the Fact Ledger by its 32-byte id (hex): the fact, its first prover, when it was verified, whether it was consumed, whether it is still live, whether it may leave the hub (a B.U.D.",
       "x-effect": "read",
       "x-listener": "public"
     },

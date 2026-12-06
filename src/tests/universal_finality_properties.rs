@@ -172,6 +172,7 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             hub_echo: false,
         },
         slashable_backing: false,
+        data_availability: false,
         fault_tolerance_bps: 2_500,
     };
     let da_hash = FinalityGuarantee {
@@ -185,6 +186,7 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             hub_echo: false,
         },
         slashable_backing: true,
+        data_availability: false,
         fault_tolerance_bps: 3_333,
     };
 

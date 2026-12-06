@@ -4113,6 +4113,12 @@ impl AccountState {
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
+        // A domain whose data object lost its custody (or the object) loses
+        // its data availability at the same boundary.
+        let bud = &self.bud;
+        self.settlement
+            .domain_data
+            .refresh(|object| bud.object(object).is_some_and(|e| e.custody_stands()));
     }
 
     /// Install the custody directory built from the validator set, as

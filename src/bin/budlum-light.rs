@@ -821,6 +821,7 @@ mod finality_read_tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: 4_999,
             },
             verdict: FinalityVerdict::Established,

@@ -1626,6 +1626,7 @@ mod tests {
             quantum_posture: QuantumClass::Lattice,
             attestation: full_att,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let unslashable_g = FinalityGuarantee {
@@ -2100,6 +2101,7 @@ mod tests {
                 hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let mut ledger = UnificationLedger::new(bft);
@@ -2310,6 +2312,7 @@ mod tests {
                 hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let mut ledger = UnificationLedger::new(FinalityGuarantee::settlement_hub());
