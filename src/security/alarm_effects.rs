@@ -57,8 +57,9 @@ pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Watch
 }
 
-/// Whether finality still needs the BLS certificate next to the ML-DSA QC.
-/// At Isolate the BLS half drops out and the QC alone suffices.
+/// Whether finality still needs the BLS aggregate next to the two lanes'
+/// hash signatures. At Isolate the BLS half drops out and the hash
+/// signatures of both lanes alone carry the LDF certificate.
 #[must_use]
 pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Isolate

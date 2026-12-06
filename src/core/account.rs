@@ -5927,23 +5927,33 @@ impl AccountState {
         )
     }
 
-    /// Move a scheme one rung because the cold committee signed an emergency
-    /// record.
+    /// Retire a scheme one rung under a forward-dated protocol decision. The
+    /// decision names its cutoff height when it is adopted; the step is
+    /// refused at any height below it, so a retirement never takes effect
+    /// early and no key or committee can bring it forward.
     ///
     /// # Errors
     ///
-    /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward.
+    /// [`crate::crypto::scheme::SchemeError`] when the cutoff has not been
+    /// reached, the step is not one rung forward, or it would activate.
     /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_transition_from_cold_committee(
+    pub fn scheme_retire_at_cutoff(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
+        cutoff_height: u64,
+        height: u64,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
+        if height < cutoff_height {
+            return Err(crate::crypto::scheme::SchemeError::BeforeCutoff {
+                cutoff_height,
+                height,
+            });
+        }
         self.scheme_registry.transition_scheme(
             id,
             to,
-            crate::crypto::scheme::TransitionSource::ColdCommittee,
+            crate::crypto::scheme::TransitionSource::ProtocolCutoff,
         )
     }
 

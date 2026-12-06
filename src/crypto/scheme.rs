@@ -8,8 +8,9 @@
 //! The lifecycle of a scheme is a one-way ladder:
 //! `Reserved -> Active -> Deprecated -> Disabled`. A step is taken by exactly
 //! one of three sources ([`TransitionSource`]): the Frost Alarm (automatic),
-//! the cold committee emergency record, or ordinary governance, which may only
-//! move `Reserved -> Active`.
+//! a forward-dated protocol decision that retires a scheme at its cutoff
+//! height, or ordinary governance, which may only move `Reserved -> Active`.
+//! No key and no committee outside the two lanes can move a scheme.
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
 //! mounts the same source (see `docs/pq/README.md`).
@@ -38,6 +39,13 @@ impl SchemeId {
     pub const SLH_DSA_SHAKE_128S: Self = Self(0x0201);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
+    /// SLH-DSA-SHAKE-256f, FIPS 205. Held in reserve; no SHA-2 variant of
+    /// SLH-DSA is defined.
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    pub const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
+    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
+    /// signature of LDF, and the only SHA-2 family hash signature.
+    pub const LMS_SHA256: Self = Self(0x0210);
     /// FN-DSA-512.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const FN_DSA_512: Self = Self(0x0301);
@@ -48,9 +56,6 @@ impl SchemeId {
     /// eras). Burned: nothing verifies under it and the identifier is never
     /// given to another scheme.
     pub const BPQS1_BURNED: Self = Self(0x0401);
-    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
-    /// signature of LDF.
-    pub const LMS_SHA256: Self = Self(0x0402);
     /// BPQS-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
     /// signature of LDF. Leaf `i` signs chain epoch `era_start + i`, the
     /// epoch seeds are links of a forward-secure chain, and a spent tree
@@ -317,6 +322,26 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(29792),
     },
     SchemeInfo {
+        id: SchemeId::SLH_DSA_SHAKE_256F,
+        canonical: "slh-dsa-shake-256f-fips205-v1",
+        short: "slh-dsa-shake-256f",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(64),
+        signature_len: Some(49856),
+    },
+    SchemeInfo {
+        id: SchemeId::LMS_SHA256,
+        canonical: "lms-sha256-n32-w4",
+        short: "lms-sha256",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(56),
+        signature_len: None,
+    },
+    SchemeInfo {
         id: SchemeId::FN_DSA_512,
         canonical: "fn-dsa-512-fips206-v1",
         short: "fn-dsa-512",
@@ -344,16 +369,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         nist_category: Some(5),
         genesis_status: SchemeStatus::Burned,
         public_key_len: None,
-        signature_len: None,
-    },
-    SchemeInfo {
-        id: SchemeId::LMS_SHA256,
-        canonical: "lms-sha256-n32-w4",
-        short: "lms-sha256",
-        family: SchemeFamily::Hash,
-        nist_category: Some(5),
-        genesis_status: SchemeStatus::Active,
-        public_key_len: Some(56),
         signature_len: None,
     },
     SchemeInfo {
@@ -443,8 +458,10 @@ pub const SCHEMES: &[SchemeInfo] = &[
 pub enum TransitionSource {
     /// The Frost Alarm. Automatic, in the block that accepted the proof.
     CanaryAlarm,
-    /// The cold committee emergency record (3-of-6 SLH-DSA).
-    ColdCommittee,
+    /// A forward-dated protocol decision: a retirement adopted by both lanes
+    /// that takes effect at its cutoff height, never before. It retires
+    /// (`Active -> Deprecated -> Disabled`) and never activates.
+    ProtocolCutoff,
     /// Ordinary governance. Only `Reserved -> Active`.
     Governance,
 }
@@ -468,6 +485,13 @@ pub enum SchemeError {
         /// The requested status.
         to: SchemeStatus,
     },
+    /// A forward-dated retirement asked for before its cutoff height.
+    BeforeCutoff {
+        /// The height the decision takes effect at.
+        cutoff_height: u64,
+        /// The height of the request.
+        height: u64,
+    },
 }
 
 impl std::fmt::Display for SchemeError {
@@ -480,6 +504,13 @@ impl std::fmt::Display for SchemeError {
             Self::SourceNotAllowed { source, to } => {
                 write!(f, "{source:?} may not move a scheme to {to:?}")
             }
+            Self::BeforeCutoff {
+                cutoff_height,
+                height,
+            } => write!(
+                f,
+                "the retirement takes effect at height {cutoff_height}, not at {height}"
+            ),
         }
     }
 }
@@ -622,7 +653,12 @@ fn check_step(
     if from.next() != Some(to) {
         return Err(SchemeError::IllegalTransition { from, to });
     }
-    if source == TransitionSource::Governance && to != SchemeStatus::Active {
+    let allowed = match source {
+        TransitionSource::CanaryAlarm => true,
+        TransitionSource::ProtocolCutoff => to != SchemeStatus::Active,
+        TransitionSource::Governance => to == SchemeStatus::Active,
+    };
+    if !allowed {
         return Err(SchemeError::SourceNotAllowed { source, to });
     }
     Ok(())
@@ -708,7 +744,7 @@ mod tests {
         let skip = reg.transition_scheme(
             SchemeId::ML_DSA_87,
             SchemeStatus::Disabled,
-            TransitionSource::ColdCommittee,
+            TransitionSource::ProtocolCutoff,
         );
         assert_eq!(
             skip,
@@ -720,9 +756,54 @@ mod tests {
         let back = reg.transition_scheme(
             SchemeId::ML_DSA_87,
             SchemeStatus::Reserved,
-            TransitionSource::ColdCommittee,
+            TransitionSource::ProtocolCutoff,
         );
         assert!(back.is_err());
+    }
+
+    #[test]
+    fn a_protocol_cutoff_retires_and_never_activates() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            reg.transition_scheme(
+                SchemeId::ML_DSA_44,
+                SchemeStatus::Active,
+                TransitionSource::ProtocolCutoff
+            ),
+            Err(SchemeError::SourceNotAllowed {
+                source: TransitionSource::ProtocolCutoff,
+                to: SchemeStatus::Active
+            })
+        );
+        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+            assert!(reg
+                .transition_scheme(SchemeId::ED25519, to, TransitionSource::ProtocolCutoff)
+                .is_ok());
+        }
+        assert!(!reg.scheme_verifies(SchemeId::ED25519));
+    }
+
+    #[test]
+    fn the_second_hash_family_is_lms_alone() {
+        let reg = SchemeStatusRegistry::genesis();
+        assert_eq!(SchemeId::LMS_SHA256.0, 0x0210);
+        assert_eq!(
+            reg.scheme_status(SchemeId::LMS_SHA256),
+            Some(SchemeStatus::Active)
+        );
+        assert_eq!(SchemeId::SLH_DSA_SHAKE_256F.0, 0x0204);
+        assert_eq!(
+            reg.scheme_status(SchemeId::SLH_DSA_SHAKE_256F),
+            Some(SchemeStatus::Reserved)
+        );
+        assert_eq!(
+            SchemeId::SLH_DSA_SHAKE_256F.short_name(),
+            Some("slh-dsa-shake-256f")
+        );
+        assert!(SCHEMES
+            .iter()
+            .all(|s| !s.canonical.starts_with("slh-dsa-sha2")));
+        assert_eq!(reg.scheme_status(SchemeId(0x0402)), None);
     }
 
     #[test]
@@ -773,7 +854,7 @@ mod tests {
             for source in [
                 TransitionSource::Governance,
                 TransitionSource::CanaryAlarm,
-                TransitionSource::ColdCommittee,
+                TransitionSource::ProtocolCutoff,
             ] {
                 assert!(reg.transition_scheme(burned, to, source).is_err());
             }

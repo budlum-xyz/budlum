@@ -292,8 +292,9 @@ pub struct Blockchain {
     pub pq_source: crate::domain::PqCanonicalSource,
     /// The scheme and suite statuses of this chain. A fresh
     /// chain holds the genesis statuses of the scheme table; the only sources
-    /// that move a status are the Frost Alarm, the cold committee emergency
-    /// record and, for `Reserved -> Active`, governance (`crypto::scheme`).
+    /// that move a status are the Frost Alarm, a forward-dated protocol
+    /// decision at its cutoff height and, for `Reserved -> Active`,
+    /// governance (`crypto::scheme`).
     /// Signature checks that run on behalf of the chain read it through
     /// `crypto::pq::verify_in`.
     pub scheme_registry: crate::crypto::scheme::SchemeStatusRegistry,
@@ -14743,14 +14744,14 @@ mod bond_and_reorg_tests {
             .transition_scheme(
                 crate::crypto::scheme::SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Deprecated,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolCutoff,
             )
             .unwrap();
         disabled_ed
             .transition_scheme(
                 crate::crypto::scheme::SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Disabled,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolCutoff,
             )
             .unwrap();
         let err = burn

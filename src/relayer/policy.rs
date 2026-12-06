@@ -699,7 +699,7 @@ pub fn check_quantum_leg_posture(
             }
         }
         QuantumClass::Hash => {
-            if alarm.has(AlarmKind::HashBreak) {
+            if alarm.has(AlarmKind::HashBreakShake) || alarm.has(AlarmKind::HashBreakSha2) {
                 return Err(
                     "RelayerPolicyRegistry hash payment leg closed by quantum canary alarm".into(),
                 );

@@ -111,8 +111,12 @@ pub enum AlarmKind {
     LatticeBreak,
     /// The SLH-DSA family is broken (Hash-Imza).
     HashSigBreak,
-    /// A hash function used by the chain collides (Hash).
-    HashBreak,
+    /// A SHAKE/Keccak family hash collides: SHA3-256 or Keccak-256 (Hash).
+    /// The lane A hash signature and SLH-DSA-SHAKE rest on this family.
+    HashBreakShake,
+    /// A SHA-2 family hash collides: SHA-256 (Hash). The lane B hash
+    /// signature, block headers and state roots rest on this family.
+    HashBreakSha2,
 }
 
 /// What a solved canary changes.
@@ -199,9 +203,8 @@ impl CanaryId {
             }
             Self::Lat65 | Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
             Self::Slh256s => CanaryEffect::Kind(AlarmKind::HashSigBreak),
-            Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => {
-                CanaryEffect::Kind(AlarmKind::HashBreak)
-            }
+            Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::HashBreakShake),
+            Self::HashSha256 => CanaryEffect::Kind(AlarmKind::HashBreakSha2),
         }
     }
 
@@ -558,7 +561,8 @@ impl AlarmKind {
         match self {
             Self::LatticeBreak => "lattice-break (kafes)",
             Self::HashSigBreak => "hash-signature-break (hash-imza)",
-            Self::HashBreak => "hash-break (hash)",
+            Self::HashBreakShake => "hash-break-shake (hash)",
+            Self::HashBreakSha2 => "hash-break-sha2 (hash)",
         }
     }
 }
@@ -1019,17 +1023,18 @@ mod tests {
             CanaryId::Slh256s.effect(),
             CanaryEffect::Kind(AlarmKind::HashSigBreak)
         );
-        for id in [
-            CanaryId::HashSha3,
-            CanaryId::HashSha256,
-            CanaryId::HashKeccak,
-        ] {
+        for id in [CanaryId::HashSha3, CanaryId::HashKeccak] {
             assert_eq!(
                 id.effect(),
-                CanaryEffect::Kind(AlarmKind::HashBreak),
+                CanaryEffect::Kind(AlarmKind::HashBreakShake),
                 "{id:?}"
             );
         }
+        assert_eq!(
+            CanaryId::HashSha256.effect(),
+            CanaryEffect::Kind(AlarmKind::HashBreakSha2),
+            "the SHA-2 family alarms on its own"
+        );
     }
 
     #[test]
@@ -1349,7 +1354,8 @@ mod tests {
         assert_eq!(state.level(), AlarmLevel::Isolate);
         state.apply(CanaryId::Lat65, claim(4));
         assert!(state.has(AlarmKind::LatticeBreak));
-        assert!(!state.has(AlarmKind::HashBreak));
+        assert!(!state.has(AlarmKind::HashBreakShake));
+        assert!(!state.has(AlarmKind::HashBreakSha2));
         state.apply(CanaryId::Lat87, claim(5));
         assert_eq!(state.kinds().len(), 1);
         assert_eq!(state.claim(CanaryId::Ecc224).unwrap().commit_height, 1);
@@ -1485,7 +1491,8 @@ mod state_tests {
         let back: CanaryBook = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.state_root(), book.state_root());
         assert_eq!(back.alarm().level(), AlarmLevel::Restrict);
-        assert!(back.alarm().has(AlarmKind::HashBreak));
+        assert!(back.alarm().has(AlarmKind::HashBreakShake));
+        assert!(!back.alarm().has(AlarmKind::HashBreakSha2));
         assert_eq!(back.pending_len(), 2);
         // An unknown canary code is refused, not skipped.
         let bad = r#"{"pending":[],"solved":[[99,1,[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],2]]}"#;
