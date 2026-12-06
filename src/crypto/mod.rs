@@ -8,6 +8,7 @@ pub mod key_derivation;
 pub mod key_file;
 pub mod key_set_preimage;
 pub mod mainnet_policy;
+pub mod password_seal;
 pub mod pkcs11;
 pub mod pq;
 pub mod primitives;

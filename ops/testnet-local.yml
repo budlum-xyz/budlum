@@ -39,6 +39,10 @@ services:
       # The ceremony seals the rehearsal wallets, so it needs the password the
       # scenarios sign with. Throwaway value; this stack is loopback-only.
       - BUD_WALLET_PASSWORD=rehearsal-only-password
+      # A testnet node refuses a plaintext finality key, so every validator
+      # key file is sealed under the password in this owner-only file (umask
+      # 077 below). Throwaway value; the validators read the same file.
+      - BUDLUM_VALIDATOR_KEY_PASSWORD_FILE=/home/budlum/ceremony/validator-key.password
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -47,6 +51,7 @@ services:
         dir=/home/budlum/ceremony
         [ -f "$$dir/genesis.json" ] && exit 0
         mkdir -p "$$dir/operators"
+        printf '%s\n' rehearsal-only-validator-password > "$$BUDLUM_VALIDATOR_KEY_PASSWORD_FILE"
         # Eight full-validator records go into the ceremony.
         for i in 1 2 3 4 5 6 7 8; do
           bud validator init --chain-id 45261 --moniker "validator$$i" \

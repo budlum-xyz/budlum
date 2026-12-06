@@ -27,6 +27,67 @@ fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
         .map_err(|e| CryptoError::Io(e.to_string()))
 }
 
+/// The environment variable naming the file that holds a sealed validator
+/// key file's password. The file must be owner-only; a password never travels
+/// on the command line or in the configuration.
+pub const VALIDATOR_KEY_PASSWORD_FILE_ENV: &str = "BUDLUM_VALIDATOR_KEY_PASSWORD_FILE";
+
+/// The `format` field of a sealed validator key file.
+const SEALED_VALIDATOR_KEY_FORMAT: &str = "budlum-sealed-validator-keys";
+
+/// The sealed validator key file version this build writes and reads.
+const SEALED_VALIDATOR_KEY_VERSION: u32 = 1;
+
+/// The form a validator key file was read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFileForm {
+    /// The key bytes are in the clear, protected only by the file mode.
+    Plaintext,
+    /// The key bytes are sealed under a password.
+    Sealed,
+}
+
+/// A validator key set sealed under a password, as stored on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedValidatorKeyFile {
+    format: String,
+    version: u32,
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    cipher: String,
+    nonce: String,
+    ciphertext: String,
+    /// The validator the sealed keys belong to; checked on every open.
+    address: String,
+}
+
+/// Whether `bytes` are a sealed validator key file. The format tag is ASCII
+/// that the binary plaintext layout does not carry, so a file that names it
+/// is read as sealed and refused if it does not parse as one, never read as
+/// plaintext key bytes.
+fn is_sealed_validator_key_file(bytes: &[u8]) -> bool {
+    let tag = SEALED_VALIDATOR_KEY_FORMAT.as_bytes();
+    bytes.first() == Some(&b'{') && bytes.windows(tag.len()).any(|window| window == tag)
+}
+
+/// The sealing password in the file [`VALIDATOR_KEY_PASSWORD_FILE_ENV`]
+/// names, or `None` when the variable is unset or empty.
+///
+/// # Errors
+///
+/// The variable names a file others can read, that cannot be read, or whose
+/// password is too short.
+pub fn validator_key_password_from_env() -> Result<Option<Zeroizing<String>>, String> {
+    match std::env::var(VALIDATOR_KEY_PASSWORD_FILE_ENV) {
+        Ok(path) if !path.is_empty() => {
+            super::password_seal::read_password_file(Path::new(&path)).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyBackend {
     LocalFile,
@@ -662,11 +723,28 @@ impl ValidatorKeys {
         })
     }
 
-    /// Persist validator key material to disk.
+    /// The plaintext layout of a key set: the Ed25519 seed, then the optional
+    /// PQ public key and seed, then the optional BLS keypair. A plaintext file
+    /// holds these bytes; a sealed file holds them sealed.
+    fn plain_file_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
+        if let Some(pq_key) = &self.pq_key {
+            bytes.extend_from_slice(pq_key.public_key_bytes());
+            bytes.extend_from_slice(&pq_key.secret_key);
+        }
+        if let Some(bls_key) = &self.bls_key {
+            bytes.extend_from_slice(&bls_key.to_bytes());
+        }
+        bytes
+    }
+
+    /// Persist validator key material to disk in the clear.
     ///
     /// # Security
     /// Contents are **plaintext** (sig + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
+    /// A testnet node refuses such a file when it holds finality keys
+    /// ([`Self::admit_key_file`]); use [`Self::save_sealed`] there.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
     /// # Errors
@@ -677,24 +755,89 @@ impl ValidatorKeys {
             "ValidatorKeys::save writes plaintext key material to {}; mainnet forbids this path",
             path.as_ref().display()
         );
-        let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        if let Some(pq_key) = &self.pq_key {
-            bytes.extend_from_slice(pq_key.public_key_bytes());
-            bytes.extend_from_slice(&pq_key.secret_key);
-        }
-        if let Some(bls_key) = &self.bls_key {
-            bytes.extend_from_slice(&bls_key.to_bytes());
-        }
         // The plaintext key buffer is wiped on both success and error.
-        write_key_file(path.as_ref(), &bytes)?;
+        write_key_file(path.as_ref(), &self.plain_file_bytes())?;
         Ok(())
     }
-    /// Performs the requested operation.
+
+    /// Persist the key set sealed under `password`: the key file format a
+    /// testnet validator uses. The file is JSON naming its format, the
+    /// key-derivation parameters, the sealed key bytes and the validator
+    /// address, so a reader can show which validator it is without the
+    /// password. It is written atomically with mode `0o600`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// A password shorter than the sealing minimum, or a failed write.
+    pub fn save_sealed<P: AsRef<Path>>(&self, path: P, password: &str) -> Result<(), CryptoError> {
+        self.save_sealed_with_iterations(
+            path.as_ref(),
+            password,
+            super::password_seal::DEFAULT_KDF_ITERATIONS,
+        )
+    }
+
+    /// [`Self::save_sealed`] with an explicit PBKDF2 iteration count.
+    pub(crate) fn save_sealed_with_iterations(
+        &self,
+        path: &Path,
+        password: &str,
+        iterations: u32,
+    ) -> Result<(), CryptoError> {
+        super::password_seal::check_password(password).map_err(CryptoError::InvalidKey)?;
+        let sealed = super::password_seal::seal(&self.plain_file_bytes(), password, iterations)
+            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let file = SealedValidatorKeyFile {
+            format: SEALED_VALIDATOR_KEY_FORMAT.to_string(),
+            version: SEALED_VALIDATOR_KEY_VERSION,
+            kdf: super::password_seal::KDF_NAME.to_string(),
+            iterations: sealed.iterations,
+            salt: hex::encode(sealed.salt),
+            cipher: super::password_seal::CIPHER_NAME.to_string(),
+            nonce: hex::encode(sealed.nonce),
+            ciphertext: hex::encode(&sealed.ciphertext),
+            address: self.address().to_hex(),
+        };
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|e| CryptoError::InvalidKey(format!("sealed key file: {e}")))?;
+        write_key_file(path, &json)
+    }
+
+    /// Load a key set from disk, opening a sealed file with the password in
+    /// the file [`VALIDATOR_KEY_PASSWORD_FILE_ENV`] names.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::load_from_file`].
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CryptoError> {
+        Self::load_from_file(path).map(|(keys, _)| keys)
+    }
+
+    /// Load a key set from disk and say which form the file had. A sealed
+    /// file is opened with the password in the file
+    /// [`VALIDATOR_KEY_PASSWORD_FILE_ENV`] names; a plaintext file needs none.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable password file, or the errors of
+    /// [`Self::load_with_password`].
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<(Self, KeyFileForm), CryptoError> {
+        let password = validator_key_password_from_env().map_err(CryptoError::InvalidKey)?;
+        Self::load_with_password(path, password.as_deref().map(String::as_str))
+    }
+
+    /// Load a key set from a plaintext file, or from a sealed file with
+    /// `password`.
+    ///
+    /// # Errors
+    ///
+    /// A file group or others can read; a sealed file without a password,
+    /// with a wrong one, or whose key does not derive the address it names;
+    /// a plaintext file of the wrong length.
+    pub fn load_with_password<P: AsRef<Path>>(
+        path: P,
+        password: Option<&str>,
+    ) -> Result<(Self, KeyFileForm), CryptoError> {
         // the write side is owner-only, so the read side refuses a file
         // that is not. Without this the narrow mode only protects keys this
         // build wrote; a key copied in with `cp` kept the umask's `0o644` and
@@ -704,6 +847,82 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
+        if !is_sealed_validator_key_file(&bytes) {
+            return Ok((Self::from_plain_file_bytes(&bytes)?, KeyFileForm::Plaintext));
+        }
+        let password = password.ok_or_else(|| {
+            CryptoError::InvalidKey(format!(
+                "{} is sealed; name its password file in {VALIDATOR_KEY_PASSWORD_FILE_ENV}",
+                path.as_ref().display()
+            ))
+        })?;
+        let file: SealedValidatorKeyFile = serde_json::from_slice(&bytes)
+            .map_err(|e| CryptoError::InvalidKey(format!("sealed key file: {e}")))?;
+        if file.format != SEALED_VALIDATOR_KEY_FORMAT
+            || file.version != SEALED_VALIDATOR_KEY_VERSION
+            || file.kdf != super::password_seal::KDF_NAME
+            || file.cipher != super::password_seal::CIPHER_NAME
+        {
+            return Err(CryptoError::InvalidKey(format!(
+                "sealed key file is {} version {} {}/{}",
+                file.format, file.version, file.kdf, file.cipher
+            )));
+        }
+        let decode = |field: &str, text: &str| {
+            hex::decode(text).map_err(|_| {
+                CryptoError::InvalidKey(format!("sealed key file: {field} is not hex"))
+            })
+        };
+        let plain = super::password_seal::open(
+            file.iterations,
+            &decode("salt", &file.salt)?,
+            &decode("nonce", &file.nonce)?,
+            &decode("ciphertext", &file.ciphertext)?,
+            password,
+        )
+        .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let keys = Self::from_plain_file_bytes(&plain)?;
+        if crate::core::address::Address::from_hex(&file.address).ok() != Some(keys.address()) {
+            return Err(CryptoError::InvalidKey(format!(
+                "sealed key file names {}, but its key derives another address",
+                file.address
+            )));
+        }
+        Ok((keys, KeyFileForm::Sealed))
+    }
+
+    /// Whether `network` admits this key set read from a file of `form`.
+    ///
+    /// A testnet validator's finality keys (BLS and PQ) live in a sealed
+    /// file: a plaintext file holding them is refused, so anyone who can read
+    /// the disk cannot cast finality votes. A key set with only its signing
+    /// key, and every key file on devnet, is admitted. Mainnet refuses every
+    /// key on disk through its own policy before this is asked.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] naming the remedy.
+    pub fn admit_key_file(
+        &self,
+        network: crate::core::chain_config::Network,
+        form: KeyFileForm,
+    ) -> Result<(), CryptoError> {
+        use crate::core::chain_config::Network;
+        let holds_finality_keys = self.pq_key.is_some() || self.bls_key.is_some();
+        match (network, form) {
+            (Network::Mainnet, _) => Err(CryptoError::PlaintextDiskKeysForbiddenOnMainnet),
+            (Network::Testnet, KeyFileForm::Plaintext) if holds_finality_keys => {
+                Err(CryptoError::InvalidKey(format!(
+                    "a testnet validator's finality keys are sealed; write the key file with \
+                     {VALIDATOR_KEY_PASSWORD_FILE_ENV} set (`bud validator init`)"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Parse the plaintext layout [`Self::plain_file_bytes`] writes.
+    fn from_plain_file_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() < 32 {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
@@ -753,7 +972,6 @@ impl ValidatorKeys {
             bls_key,
         })
     }
-
     /// (`tur15-pr-6`) Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk
     /// MUST NOT contain plaintext `bls_key` or `pq_key` secret key material unless an external HSM
     /// Backend is explicitly bound or `allow_plaintext_bls_pq_for_testing` is set.
@@ -1244,6 +1462,93 @@ mod tests {
             KeyPair::load(&path).unwrap().private_key_bytes(),
             kp.private_key_bytes()
         );
+    }
+
+    #[cfg(feature = "pq-ml-dsa")]
+    #[test]
+    fn a_sealed_validator_key_file_opens_with_its_password_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vk.sealed");
+        let keys = ValidatorKeys::generate().unwrap();
+        keys.save_sealed_with_iterations(&path, "correct horse", 2)
+            .expect("seals");
+        crate::crypto::key_file::require_owner_only(&path).expect("a sealed file is owner-only");
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw
+            .windows(32)
+            .any(|w| w == keys.sig_key.signing_key.as_bytes()));
+
+        let (opened, form) =
+            ValidatorKeys::load_with_password(&path, Some("correct horse")).expect("opens");
+        assert_eq!(form, KeyFileForm::Sealed);
+        assert_eq!(opened.address(), keys.address());
+        assert_eq!(opened.plain_file_bytes(), keys.plain_file_bytes());
+
+        let wrong = ValidatorKeys::load_with_password(&path, Some("wrong horse"));
+        assert!(wrong.is_err());
+        let missing = ValidatorKeys::load_with_password(&path, None)
+            .err()
+            .expect("a sealed file needs its password");
+        assert!(
+            missing
+                .to_string()
+                .contains(VALIDATOR_KEY_PASSWORD_FILE_ENV),
+            "{missing}"
+        );
+        assert!(ValidatorKeys::save_sealed(&keys, dir.path().join("short"), "1234567").is_err());
+    }
+
+    #[cfg(feature = "pq-ml-dsa")]
+    #[test]
+    fn a_sealed_file_whose_address_was_changed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vk.sealed");
+        let keys = ValidatorKeys::generate().unwrap();
+        keys.save_sealed_with_iterations(&path, "correct horse", 2)
+            .expect("seals");
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["address"] = serde_json::Value::String("11".repeat(32));
+        write_key_file(&path, &serde_json::to_vec(&file).unwrap()).unwrap();
+        let err = ValidatorKeys::load_with_password(&path, Some("correct horse"))
+            .err()
+            .expect("a changed address is refused");
+        assert!(err.to_string().contains("derives another address"), "{err}");
+
+        // A file that names the sealed format but does not parse as one is
+        // refused, never read as plaintext key bytes.
+        let mut broken = b"{\"format\":\"".to_vec();
+        broken.extend_from_slice(SEALED_VALIDATOR_KEY_FORMAT.as_bytes());
+        broken.extend_from_slice(&[0u8; 200]);
+        write_key_file(&path, &broken).unwrap();
+        assert!(ValidatorKeys::load_with_password(&path, Some("correct horse")).is_err());
+    }
+
+    #[test]
+    fn a_testnet_node_refuses_plaintext_finality_keys() {
+        use crate::core::chain_config::Network;
+        let keys = ValidatorKeys::generate().unwrap();
+        assert!(keys.bls_key.is_some());
+        assert!(keys
+            .admit_key_file(Network::Testnet, KeyFileForm::Plaintext)
+            .is_err());
+        keys.admit_key_file(Network::Testnet, KeyFileForm::Sealed)
+            .expect("a sealed testnet key file is admitted");
+        keys.admit_key_file(Network::Devnet, KeyFileForm::Plaintext)
+            .expect("devnet admits a plaintext key file");
+        assert_eq!(
+            keys.admit_key_file(Network::Mainnet, KeyFileForm::Sealed),
+            Err(CryptoError::PlaintextDiskKeysForbiddenOnMainnet)
+        );
+        // A key set holding only its signing key carries no finality key.
+        let bare = ValidatorKeys {
+            sig_key: keys.sig_key.clone(),
+            pq_key: None,
+            bls_key: None,
+        };
+        bare.admit_key_file(Network::Testnet, KeyFileForm::Plaintext)
+            .expect("no finality key, nothing to seal");
     }
 
     #[test]

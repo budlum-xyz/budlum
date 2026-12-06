@@ -37,6 +37,9 @@ section 9). Nothing in this guide is an estimate presented as a measurement.
 ## 3. Generate keys and the public record
 
 ```
+umask 077
+printf '%s\n' '<a long password>' > ./secrets/validator-key.password
+export BUDLUM_VALIDATOR_KEY_PASSWORD_FILE=./secrets/validator-key.password
 bud validator init \
   --key-file ./secrets/testnet-validator.key \
   --record-out ./validator-record.json \
@@ -44,8 +47,15 @@ bud validator init \
   --moniker my-validator
 ```
 
-- The key file holds the secret keys in plaintext, mode 0600. Keep it on the
-  validator host and back it up offline. Mainnet refuses this file; mainnet
+- The key file holds the secret keys sealed under the password (PBKDF2-SHA256
+  and XChaCha20-Poly1305, the wallet's sealing), mode 0600. The password file
+  must be owner-only; a file group or others can read is refused, and the
+  password never goes on the command line. Keep the key file on the
+  validator host and back it and the password up offline, apart.
+- A testnet node refuses a plaintext key file: start it with
+  `BUDLUM_VALIDATOR_KEY_PASSWORD_FILE` set to the same password file. The
+  `bud validator` commands that read the key file use the same variable.
+  A devnet key file may stay plaintext. Mainnet refuses any key file; mainnet
   validators use an HSM.
 - The record holds public values only: the validator address, the leader
   chain commitment (the last link of the hash chain and its length), the BLS
@@ -85,9 +95,14 @@ it.
 ## 5. Run the node
 
 ```
+BUDLUM_VALIDATOR_KEY_PASSWORD_FILE=./secrets/validator-key.password \
 budlum-core --config config/testnet.toml \
   --validator-key-file ./secrets/testnet-validator.key
 ```
+
+The node opens the sealed key file with the password in that file and checks
+that the keys derive the address the file names. It refuses a plaintext key
+file, a password file others can read, and a wrong password.
 
 `config/testnet.toml` selects the testnet profile, the genesis file and the
 loopback RPC listeners. Add your peers to `bootnodes` or pass `--bootstrap`;

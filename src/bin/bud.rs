@@ -406,8 +406,10 @@ enum NotaryAction {
 enum ValidatorAction {
     /// Generate a validator key set and write the public ceremony record.
     ///
-    /// The key file holds plaintext key material (mode 0600); mainnet
-    /// refuses it. The record holds only public keys and the proof of
+    /// The key file (mode 0600) is sealed under the password in the
+    /// owner-only file `BUDLUM_VALIDATOR_KEY_PASSWORD_FILE` names; testnet
+    /// requires it, a devnet file may stay plaintext, and mainnet refuses any
+    /// key file. The record holds only public keys and the proof of
     /// possession bound to `--chain-id` and the validator address.
     Init {
         /// Where to write the new key set. An existing file is never overwritten.
@@ -1865,11 +1867,22 @@ fn run_validator_init(
     moniker: &str,
 ) -> Result<(), String> {
     use budlum_core::core::chain_config::Network;
-    if Network::from_chain_id(chain_id) == Some(Network::Mainnet) {
+    use budlum_core::crypto::primitives::{
+        validator_key_password_from_env, VALIDATOR_KEY_PASSWORD_FILE_ENV,
+    };
+    let network = Network::from_chain_id(chain_id);
+    if network == Some(Network::Mainnet) {
         return Err(
-            "mainnet validator keys live in an HSM; this command writes a plaintext key file"
-                .into(),
+            "mainnet validator keys live in an HSM; this command writes a key file to disk".into(),
         );
+    }
+    // A testnet key file is sealed under the operator's password: the node
+    // refuses a plaintext one. A devnet file may stay plaintext.
+    let password = validator_key_password_from_env()?;
+    if password.is_none() && network == Some(Network::Testnet) {
+        return Err(format!(
+            "a testnet key file is sealed: set {VALIDATOR_KEY_PASSWORD_FILE_ENV} to an owner-only file holding its password"
+        ));
     }
     if key_file.exists() {
         return Err(format!(
@@ -1886,13 +1899,20 @@ fn run_validator_init(
             .map_err(|e| format!("consensus keys: {e}"))?,
         moniker: moniker.to_string(),
     };
-    keys.save(key_file)
-        .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
+    let sealed = match password.as_deref() {
+        Some(password) => keys.save_sealed(key_file, password).map(|()| true),
+        None => keys.save(key_file).map(|()| false),
+    }
+    .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
     let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(record_out, json + "\n")
         .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
     println!("validator address: {}", record.validator.to_hex());
-    println!("key file (secret, mode 0600): {}", key_file.display());
+    let form = if sealed { "sealed" } else { "plaintext" };
+    println!(
+        "key file ({form} secret, mode 0600): {}",
+        key_file.display()
+    );
     println!("ceremony record (public): {}", record_out.display());
     println!("An Ethereum validator key is never reused here: these are new, Budlum-only keys.");
     Ok(())

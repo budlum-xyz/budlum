@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -11,6 +12,9 @@ from pathlib import Path
 
 CEREMONY_DIR = Path("/home/budlum/ceremony")
 DATA_DIR = Path("/home/budlum/data")
+# The ceremony seals every validator key file under the password in this
+# owner-only file; a testnet node refuses a plaintext finality key.
+KEY_PASSWORD_FILE = CEREMONY_DIR / "validator-key.password"
 
 
 def seat_bootnodes(seat: str, fallback_bootstrap: str) -> list[str]:
@@ -80,7 +84,8 @@ def start_seat(
             f"--rpc-operator-listener=127.0.0.1:{operator_port}",
             f"--metrics-listener=0.0.0.0:{metrics_port}",
             f"--bootstrap={bootnodes[0]}",
-        ]
+        ],
+        env={**os.environ, "BUDLUM_VALIDATOR_KEY_PASSWORD_FILE": str(KEY_PASSWORD_FILE)},
     )
 
 

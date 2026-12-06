@@ -1082,8 +1082,8 @@ async fn async_main() {
                 min_stake: config.min_stake,
                 epoch_length: network_params.epoch_len,
             };
-            // Mainnet forbids disk-backed ValidatorKeys
-            // (BLS + Dilithium secrets stay plaintext on disk today).
+            // Mainnet forbids disk-backed ValidatorKeys, sealed or not: a
+            // stolen file plus a guessed password would sign finality.
             let keys = if config.network == budlum_core::core::chain_config::Network::Mainnet {
                 if config.validator_key_file.is_some() {
                     eprintln!(
@@ -1093,8 +1093,17 @@ async fn async_main() {
                 }
                 None
             } else if let Some(ref path) = config.validator_key_file {
-                match budlum_core::crypto::primitives::ValidatorKeys::load(path) {
-                    Ok(k) => Some(k),
+                match budlum_core::crypto::primitives::ValidatorKeys::load_from_file(path) {
+                    Ok((k, form)) => {
+                        // A testnet validator's finality keys are sealed: a
+                        // plaintext file lets anyone who reads the disk cast
+                        // finality votes for it.
+                        if let Err(e) = k.admit_key_file(config.network, form) {
+                            eprintln!("CRITICAL: --validator-key-file {path}: {e}");
+                            std::process::exit(1);
+                        }
+                        Some(k)
+                    }
                     Err(e) => {
                         // A node told to use a validator key and unable to
                         // read it used to carry on as a spectator: it joined

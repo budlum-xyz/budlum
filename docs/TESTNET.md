@@ -131,7 +131,9 @@ operator listener (`operator_auth_required = true`). See
 budlum-core --config config/testnet.toml
 ```
 
-Add `--validator-key-file` for a validator (see the validator guide). The
+Add `--validator-key-file` for a validator, with
+`BUDLUM_VALIDATOR_KEY_PASSWORD_FILE` naming the owner-only file that holds the
+key file's sealing password (see the validator guide). The
 operations runbook is `docs/OPERATIONS.md`.
 
 The public Caddy host runs the services in **proxy mode**, not direct mode:
