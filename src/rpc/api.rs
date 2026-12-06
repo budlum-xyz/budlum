@@ -981,21 +981,21 @@ pub trait BudlumApi {
     #[method(name = "bud_gatewayFetchContent")]
     async fn gateway_fetch_content(&self, name: String) -> Result<String, ErrorObjectOwned>;
 
-    /// D-Web Passport profile bundle for budlum.xyz. Read-only and evidence-labelled.
+    /// Identity profile bundle for budlum.xyz. Read-only and evidence-labelled.
     #[method(name = "bud_passportGetProfile")]
     async fn passport_get_profile(
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// D-Web Passport proof bundle for budlum.xyz. Read-only and evidence-only.
+    /// Identity profile proof bundle for budlum.xyz. Read-only and evidence-only.
     #[method(name = "bud_passportGetProofBundle")]
     async fn passport_get_proof_bundle(
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Budlum Atlas wallet context for bud.scan/budlum.xyz. Read-only.
+    /// Explorer evidence wallet context for bud.scan/budlum.xyz. Read-only.
     #[method(name = "bud_atlasGetWalletContext")]
     async fn atlas_get_wallet_context(
         &self,
@@ -2162,4 +2162,10 @@ pub trait BudlumApi {
         program_id: String,
         config: Option<serde_json::Value>,
     ) -> jsonrpsee::core::SubscriptionResult;
+
+    /// The OpenRPC document of this node's JSON-RPC surface (OpenRPC service
+    /// discovery): every method with its parameters, result, listener and
+    /// effect class, read from this trait (`src/rpc/openrpc.rs`).
+    #[method(name = "rpc.discover")]
+    async fn rpc_discover(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 }

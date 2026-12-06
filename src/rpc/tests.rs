@@ -568,6 +568,18 @@ mod rpc_tests {
     }
 
     #[tokio::test]
+    async fn rpc_discover_answers_the_openrpc_document() {
+        let (server, _) = setup().await;
+        let doc = server.rpc_discover().await.unwrap();
+        assert_eq!(doc["openrpc"], crate::rpc::openrpc::OPENRPC_VERSION);
+        assert!(doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "rpc.discover"));
+    }
+
+    #[tokio::test]
     async fn test_rpc_chain_info() {
         let (server, _) = setup().await;
         let chain_id = server.chain_id().await.unwrap();

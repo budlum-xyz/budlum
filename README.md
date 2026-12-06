@@ -225,7 +225,9 @@ curl -s -X POST http://127.0.0.1:18545 \
 Method families and their Ethereum, Solana and Aptos counterparts are in
 `docs/RPC_COMPAT.md`. A transaction receipt (`bud_getTransactionReceipt`)
 reports `finality` as `in_block` (with `provisional` set when lane B has not
-locked the block) or `final`, and a `grade` once final.
+locked the block) or `final`, and a `grade` once final. The machine-readable
+interface is `docs/openrpc.json` (OpenRPC, generated from the method
+declarations); a node answers `rpc.discover` with the same document.
 
 ## Engineering standards
 

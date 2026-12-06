@@ -390,6 +390,9 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("logsUnsubscribe", Public, Read),
     row("programSubscribe", Public, Refused),
     row("programUnsubscribe", Public, Read),
+    // OpenRPC service discovery: the document `src/rpc/openrpc.rs` reads
+    // from this trait.
+    row("rpc.discover", Public, Read),
 ];
 
 /// Check that the methods a server registers are exactly the classified

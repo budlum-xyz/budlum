@@ -9792,6 +9792,10 @@ impl BudlumApiServer for RpcServer {
     ) -> jsonrpsee::core::SubscriptionResult {
         solana::subscriptions::reject_svm(pending, "programSubscribe", "bud_getAccountProof").await
     }
+
+    async fn rpc_discover(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        Ok(crate::rpc::openrpc::document())
+    }
 }
 
 #[cfg(test)]

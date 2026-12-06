@@ -611,6 +611,10 @@ async fn async_main() {
     }
 
     let mut config = NodeConfig::parse();
+    if config.print_openrpc {
+        print!("{}", budlum_core::rpc::openrpc::document_text());
+        return;
+    }
     config.load_with_file();
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)

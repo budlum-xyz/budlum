@@ -193,7 +193,9 @@ curl -s -X POST http://127.0.0.1:18545 \
 Yöntem aileleri ve Ethereum, Solana, Aptos karşılıkları `docs/RPC_COMPAT.md`
 içindedir. İşlem makbuzu (`bud_getTransactionReceipt`) `finality` alanında
 `in_block` (B şeridi bloğu henüz kilitlemediyse `provisional` ile) ya da
-`final` bildirir; kesinleşince `grade` alanı dolar.
+`final` bildirir; kesinleşince `grade` alanı dolar. Makinece okunur arayüz
+`docs/openrpc.json` dosyasıdır (OpenRPC, yöntem bildirimlerinden üretilir);
+düğüm `rpc.discover` çağrısına aynı belgeyle yanıt verir.
 
 ## Mühendislik ölçütleri
 

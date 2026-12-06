@@ -219,6 +219,12 @@ pub struct NodeConfig {
     #[arg(long)]
     pub backup_now: bool,
 
+    /// Print the OpenRPC document of this node's JSON-RPC surface and exit
+    /// (the same document `rpc.discover` answers; `docs/openrpc.json` is a
+    /// copy of it).
+    #[arg(long)]
+    pub print_openrpc: bool,
+
     /// Restore a backup into `db_path` (which must be empty) and exit.
     #[arg(long)]
     pub restore_backup: Option<String>,
@@ -446,6 +452,7 @@ impl Default for NodeConfig {
             backup_interval_secs: 3600,
             backup_retention_count: 24,
             backup_now: false,
+            print_openrpc: false,
             restore_backup: None,
             migrate_v2: None,
             p2p_identity_file: None,
