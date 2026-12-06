@@ -6399,6 +6399,7 @@ impl AccountState {
         tree.insert("poa_compliance_v1", self.poa_compliance.root());
         tree.insert("validator_directory_v1", self.validator_directory.root());
         tree.insert("bud_v1", self.bud.state_root());
+        tree.insert("key_release_v1", self.bud.key_release_root());
         tree.insert("uel_execution_v1", self.execution_state.execution_root());
         tree.insert(
             "external_roots_v1",

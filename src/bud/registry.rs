@@ -76,6 +76,9 @@ const MAX_ESI: u64 = 1 << 24;
 /// The state-root tag. V2 commits every serialized field and exact index.
 pub const REGISTRY_TAG: &[u8] = b"BDLM_BUD_REGISTRY_V1";
 
+/// The domain of the Key Release Board digest (`key_release_v1`).
+const KEY_RELEASE_TAG: &[u8] = b"bud/key-release-root/v1";
+
 /// Domain tag of the keyed tree the registry root is.
 pub const BUD_ROOT_TREE_DOMAIN: &[u8] = b"BDLM_BUD_ROOT_TREE_V1";
 
@@ -5432,6 +5435,44 @@ impl BudRegistry {
         })
     }
 
+    /// The Key Release Board's state: its members' keys, the grants it holds
+    /// and the consumptions it answers. The `key_release_v1` leaf of the
+    /// Module Root Tree; an empty board gives the empty digest.
+    #[must_use]
+    pub fn key_release_root(&self) -> [u8; 32] {
+        let mut acc = hash_fields_bytes(&[KEY_RELEASE_TAG, b"empty"]);
+        let mut fold = |fields: &[&[u8]]| {
+            let mut all: Vec<&[u8]> = vec![KEY_RELEASE_TAG, &acc];
+            all.extend_from_slice(fields);
+            acc = hash_fields_bytes(&all);
+        };
+        for (member, key) in &self.board_keys {
+            let lane: &[u8] = match key.lane {
+                Lane::A => b"A",
+                Lane::B => b"B",
+            };
+            fold(&[b"board_key", member, lane, &key.kem_public]);
+        }
+        for (tag, members) in &self.board_grants {
+            let named: Vec<u8> = members.concat();
+            fold(&[b"board_grant", tag, &named]);
+        }
+        for (tag, c) in &self.consumptions {
+            let reported: Vec<u8> = c.reported.concat();
+            fold(&[
+                b"consumption",
+                tag,
+                &c.payer,
+                &c.ephemeral_public,
+                &c.height.to_le_bytes(),
+                &c.fee_atoms.to_le_bytes(),
+                &reported,
+                &c.paid.to_le_bytes(),
+            ]);
+        }
+        acc
+    }
+
     fn sections_digest(&self) -> [u8; 32] {
         let mut acc = hash_fields_bytes(&[REGISTRY_TAG, b"empty"]);
         let mut fold = |fields: &[&[u8]]| {
@@ -5546,32 +5587,8 @@ impl BudRegistry {
         for (epoch, root) in &self.epoch_roots {
             fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);
         }
-        // The board and the sale book decide who opens what and who is
-        // paid; each folds only when it holds anything.
-        for (member, key) in &self.board_keys {
-            let lane: &[u8] = match key.lane {
-                Lane::A => b"A",
-                Lane::B => b"B",
-            };
-            fold(&[b"board_key", member, lane, &key.kem_public]);
-        }
-        for (tag, members) in &self.board_grants {
-            let named: Vec<u8> = members.concat();
-            fold(&[b"board_grant", tag, &named]);
-        }
-        for (tag, c) in &self.consumptions {
-            let reported: Vec<u8> = c.reported.concat();
-            fold(&[
-                b"consumption",
-                tag,
-                &c.payer,
-                &c.ephemeral_public,
-                &c.height.to_le_bytes(),
-                &c.fee_atoms.to_le_bytes(),
-                &reported,
-                &c.paid.to_le_bytes(),
-            ]);
-        }
+        // The sale book decides who is paid; it folds only when it holds
+        // anything. The board has its own leaf (`key_release_root`).
         if !self.sales.is_empty() {
             fold(&[b"sales", &self.sales.digest()]);
         }
