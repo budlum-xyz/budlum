@@ -66,7 +66,7 @@ pub mod wots;
 
 pub use epoch::{epoch_of, EpochWindow};
 pub use hash::{BpqsHash, Sha3_256Hash};
-pub use params::{BpqsParams, ParamsL3, ParamsL5};
+pub use params::{BpqsParams, ParamsL3, ParamsL5, ParamsL5Device};
 pub use poseidon2::Poseidon2GoldilocksHash;
 pub use shake256::Shake256Hash;
 

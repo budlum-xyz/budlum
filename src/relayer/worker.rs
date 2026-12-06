@@ -35,37 +35,28 @@ use tracing::{error, info, warn};
 /// refusal and not a fallback.
 /// The key a relayer signs result transactions with.
 ///
-/// A V3 account signs V7 composite transactions and is the only form a
-/// mainnet node admits. A legacy Ed25519 key signs V4, which devnet and
-/// testnet still accept.
+/// A policy account signs policy transactions (version 9), the only form a
+/// public network admits. A legacy Ed25519 key signs V4, which devnet still
+/// accepts.
 #[derive(Clone)]
 /// exposed for: public surface of this module - production readers land with the wiring change.
 pub enum RelayerKey {
     /// The legacy Ed25519 key (V4).
     Legacy(Arc<KeyPair>),
-    /// A V3 account (V7 composite).
-    V3(Arc<crate::crypto::key_derivation::UserAccount>),
+    /// One device of a policy account (version 9).
+    Policy(Arc<crate::wallet::PolicyKey>),
 }
 
 impl RelayerKey {
-    /// Sign `tx` as its sender. The V3 form rewrites `from` to its Address V3.
+    /// Sign `tx` as its sender. The policy form rewrites `from` to its
+    /// Address V4.
     fn sign(&self, tx: &mut Transaction) -> Result<(), String> {
         match self {
             Self::Legacy(kp) => {
                 tx.sign(kp);
                 Ok(())
             }
-            Self::V3(account) => {
-                use rand::Rng;
-                let mut rnd = [0u8; 32];
-                rand::rng().fill_bytes(&mut rnd);
-                tx.sign_v7(
-                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                    &account.signing,
-                    &account.recovery_public_key,
-                    &rnd,
-                )
-            }
+            Self::Policy(key) => key.sign(tx),
         }
     }
 }
@@ -276,17 +267,14 @@ impl RelayerWorker {
         self
     }
 
-    /// Bind a V3 account: result transactions are V7 composite transactions
-    /// from its Address V3, which replaces the address the worker was built
+    /// Bind a policy account: result transactions are policy transactions
+    /// from its Address V4, which replaces the address the worker was built
     /// with so the nonce and the sender agree.
     #[must_use]
     /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn with_account(
-        mut self,
-        account: Arc<crate::crypto::key_derivation::UserAccount>,
-    ) -> Self {
-        self.relayer_address = Address::from(account.address);
-        self.relayer_keypair = Some(RelayerKey::V3(account));
+    pub fn with_account(mut self, account: Arc<crate::wallet::PolicyKey>) -> Self {
+        self.relayer_address = account.address();
+        self.relayer_keypair = Some(RelayerKey::Policy(account));
         self
     }
 

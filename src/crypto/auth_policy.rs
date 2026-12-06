@@ -33,7 +33,7 @@ use super::pq::{self, PqError};
 use super::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_bpqs::params::ParamsTestFast;
 use budlum_bpqs::sign::{verify_at_height, BpqsPublicKey, BpqsSignature, BpqsSigner};
-use budlum_bpqs::{BpqsParams, CanonicalHash, EpochWindow, ParamsL5};
+use budlum_bpqs::{BpqsParams, CanonicalHash, EpochWindow, ParamsL5Device};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
@@ -68,7 +68,9 @@ pub const ENCODING_VERSION: u8 = 4;
 /// The BPQS parameter row of a device key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeviceRow {
-    /// The production row: `N = 32`, 2^16 leaves.
+    /// The production device row (`ParamsL5Device`): the level-5
+    /// Winternitz shape on 1024 leaves. A device whose leaves run out hands
+    /// over to a fresh device key through the policy door.
     L5,
     /// The 16-leaf test row. A network genesis refuses it.
     TestFast,
@@ -98,7 +100,7 @@ impl DeviceRow {
     #[must_use]
     pub const fn leaves(self) -> u32 {
         match self {
-            Self::L5 => 1u32 << ParamsL5::T_LOG2,
+            Self::L5 => 1u32 << ParamsL5Device::T_LOG2,
             Self::TestFast => 1u32 << ParamsTestFast::T_LOG2,
         }
     }
@@ -107,7 +109,7 @@ impl DeviceRow {
     #[must_use]
     pub const fn signature_len(self) -> usize {
         match self {
-            Self::L5 => BpqsSignature::<ParamsL5>::encoded_len(),
+            Self::L5 => BpqsSignature::<ParamsL5Device>::encoded_len(),
             Self::TestFast => BpqsSignature::<ParamsTestFast>::encoded_len(),
         }
     }
@@ -170,10 +172,14 @@ impl DeviceKey {
         let height = u64::from(leaf);
         match self.row {
             DeviceRow::L5 => {
-                let pk = BpqsPublicKey::<ParamsL5>::from_parts(self.root, window, ParamsL5::NAME);
-                let sig = BpqsSignature::<ParamsL5>::from_bytes(signature)
+                let pk = BpqsPublicKey::<ParamsL5Device>::from_parts(
+                    self.root,
+                    window,
+                    ParamsL5Device::NAME,
+                );
+                let sig = BpqsSignature::<ParamsL5Device>::from_bytes(signature)
                     .map_err(|_| PolicyError::Malformed("bpqs signature"))?;
-                verify_at_height::<CanonicalHash, ParamsL5>(&pk, height, message, &sig)
+                verify_at_height::<CanonicalHash, ParamsL5Device>(&pk, height, message, &sig)
                     .map_err(|_| PolicyError::BpqsRejected)
             }
             DeviceRow::TestFast => {
@@ -493,7 +499,7 @@ fn verify_ed25519(
 }
 
 enum DeviceSigner {
-    L5(Box<BpqsSigner<ParamsL5, CanonicalHash>>),
+    L5(Box<BpqsSigner<ParamsL5Device, CanonicalHash>>),
     TestFast(Box<BpqsSigner<ParamsTestFast, CanonicalHash>>),
 }
 
@@ -570,9 +576,10 @@ impl PolicySigner {
         let (device, root) = match row {
             DeviceRow::L5 => {
                 let s = match spent {
-                    None => {
-                        BpqsSigner::<ParamsL5, CanonicalHash>::fresh_device(device_seed, window)
-                    }
+                    None => BpqsSigner::<ParamsL5Device, CanonicalHash>::fresh_device(
+                        device_seed,
+                        window,
+                    ),
                     Some(entry) => BpqsSigner::resume(device_seed, window, [entry]),
                 }
                 .map_err(err)?;

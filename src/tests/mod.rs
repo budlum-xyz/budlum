@@ -25,6 +25,7 @@ pub mod aggregation_network;
 pub mod ai_inference_runtime;
 #[cfg(test)]
 pub mod ai_verification_status_locks;
+#[cfg(test)]
 pub mod auth_policy_door;
 #[cfg(test)]
 #[cfg(test)]

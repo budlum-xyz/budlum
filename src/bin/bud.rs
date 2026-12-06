@@ -2961,12 +2961,12 @@ fn open_key_entropy(
         file.open(&wallet_password(password_file)?)
             .map_err(|e| e.to_string())?,
     );
-    let key = WalletKey::from_entropy(&entropy, file.is_legacy()).map_err(|e| e.to_string())?;
+    let key = WalletKey::from_key_file(&file, &entropy, key_file)?;
     Ok((key, entropy))
 }
 
 /// Sign `tx` with the wallet (its sender, nonce and chain id from the node)
-/// and send it. A V3 wallet signs V7; a legacy key signs V5.
+/// and send it. A policy wallet signs version 9; a legacy key signs V5.
 fn send_v5(
     rpc_url: &str,
     key: &WalletKey,
@@ -3002,24 +3002,11 @@ fn send_v5_hash(
         tx.fee = resolved_fee;
         tx.max_fee = resolved_fee;
     }
-    match key {
-        WalletKey::V3(account) => {
-            use rand::Rng;
-            let mut rnd = [0u8; 32];
-            rand::rng().fill_bytes(&mut rnd);
-            tx.sign_v7(
-                &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
-                &account.signing,
-                &account.recovery_public_key,
-                &rnd,
-            )?;
-            println!("tx hash (signed, V7): {}", tx.hash);
-        }
-        WalletKey::V5(key) => {
-            tx.sign_v5(key);
-            println!("tx hash (signed, V5): {}", tx.hash);
-        }
-    }
+    key.sign(&mut tx)?;
+    println!(
+        "tx hash (signed, version {}): {}",
+        tx.signature_version, tx.hash
+    );
     let r = rpc_call(rpc_url, "bud_sendRawTransaction", serde_json::json!([tx]))?;
     match r.as_str() {
         Some(returned) => println!("sent \u{2713} - node tx hash: {returned}"),
