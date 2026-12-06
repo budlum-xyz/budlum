@@ -256,7 +256,9 @@ pub trait BudlumApi {
     /// Prove an `AppBinding` payment against the latest checkpoint header whose
     /// payment window holds it. An application checks the
     /// result with `settlement::app_binding::verify_app_binding_payment` and a finalized
-    /// checkpoint it trusts. `null` when no recent header covers the payment.
+    /// checkpoint it trusts. `null` when no recent header covers the payment, or
+    /// none whose checkpoint is LDF-final (with a `DualFamily` grade for a
+    /// payment of 100 000 BUD or more).
     #[method(name = "bud_appBindingPaymentProof")]
     async fn app_binding_payment_proof(
         &self,

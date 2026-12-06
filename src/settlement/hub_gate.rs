@@ -87,6 +87,29 @@ pub fn admit(
     action.admits(&context(state, recorded_height))
 }
 
+/// Whether the single-use fact `record` may be consumed now: the hub
+/// checkpoint that recorded it must be LDF-final.
+///
+/// # Errors
+///
+/// [`GateRefusal::NotFinal`] before that checkpoint is final.
+pub fn admit_fact_consumption(
+    state: &AccountState,
+    record: &crate::settlement::registries::FactRecord,
+) -> Result<(), GateRefusal> {
+    admit(state, GatedAction::ConsumableFact, record.verified_at)
+}
+
+/// Whether the holders of a deleted object may let its shares go: the hub
+/// checkpoint that recorded its `Deletion` fact must be LDF-final.
+#[must_use]
+pub fn shares_releasable(
+    state: &AccountState,
+    deletion: &crate::settlement::registries::FactRecord,
+) -> bool {
+    admit(state, GatedAction::BudShareRelease, deletion.verified_at).is_ok()
+}
+
 /// [`admit`] with the caller's knowledge folded into the context: a passed
 /// two-lane vote, attesters from both lanes, or the epochs since finality.
 ///
@@ -164,6 +187,53 @@ mod tests {
             c.dual_lane_vote = true;
         })
         .is_ok());
+    }
+
+    #[test]
+    fn a_single_use_fact_and_a_deletion_wait_for_the_checkpoint_that_recorded_them() {
+        use crate::settlement::registries::{Fact, FactKind};
+        let mut state = with_ldf();
+        for (kind, subject) in [
+            (FactKind::Event, [1u8; 32]),
+            (FactKind::Deletion, [2u8; 32]),
+        ] {
+            let fact = Fact {
+                domain: 0,
+                height: 12,
+                kind,
+                subject,
+                value_hash: [3; 32],
+                finality_ref: [4; 32],
+                guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(
+                ),
+            };
+            state
+                .settlement
+                .facts
+                .record(fact, crate::core::address::Address::zero(), 12, None)
+                .unwrap();
+        }
+        let event = crate::settlement::registries::fact_id(0, FactKind::Event, &[1; 32], 12);
+        let deletion = crate::settlement::registries::fact_id(0, FactKind::Deletion, &[2; 32], 12);
+        let record = |s: &AccountState, id| s.settlement.facts.get(id).cloned().unwrap();
+        state.settlement.ldf.final_height = 10;
+        assert_eq!(
+            admit_fact_consumption(&state, &record(&state, &event)),
+            Err(GateRefusal::NotFinal)
+        );
+        assert!(!shares_releasable(&state, &record(&state, &deletion)));
+        state.settlement.ldf.final_height = 12;
+        assert!(admit_fact_consumption(&state, &record(&state, &event)).is_ok());
+        assert!(shares_releasable(&state, &record(&state, &deletion)));
+    }
+
+    #[test]
+    fn a_takedown_proposal_passes_the_takedown_gate() {
+        let takedown = crate::core::governance::ProposalType::TakedownContent {
+            content: crate::bud::ContentId::public(b"taken down"),
+            reason_hash: [7; 32],
+        };
+        assert_eq!(takedown.gated_action(), GatedAction::GovernanceTakedown);
     }
 
     #[test]

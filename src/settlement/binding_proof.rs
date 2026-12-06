@@ -475,6 +475,9 @@ pub fn fact_json(state: &AccountState, id: &FactId) -> serde_json::Value {
         return serde_json::json!({ "factId": format!("0x{}", hex::encode(id)), "fact": null });
     };
     let hex32 = |b: &[u8; 32]| format!("0x{}", hex::encode(b));
+    // A deletion tells its holders when they may let the shares go.
+    let releasable = (record.fact.kind == FactKind::Deletion)
+        .then(|| crate::settlement::hub_gate::shares_releasable(state, record));
     serde_json::json!({
         "factId": hex32(id),
         "fact": {
@@ -491,6 +494,7 @@ pub fn fact_json(state: &AccountState, id: &FactId) -> serde_json::Value {
         "expiresAt": record.verified_at.saturating_add(crate::settlement::registries::FACT_TTL_BLOCKS),
         "live": record.live_at(height),
         "frozen": state.settlement.domain_frozen(record.fact.domain),
+        "sharesReleasable": releasable,
         "consumed": record.consumed,
         "archive": record.archive.as_ref().map(hex32),
     })

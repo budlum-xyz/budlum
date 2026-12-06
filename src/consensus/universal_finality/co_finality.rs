@@ -293,6 +293,10 @@ pub struct GateRequirement {
 /// Epochs an irreversible slash waits after finality.
 pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 = 2;
 
+/// The amount (in atoms, 100 000 BUD) from which an outward value proof is
+/// a high-value release: it needs a `DualFamily` grade besides LDF.
+pub const HIGH_VALUE_RELEASE_ATOMS: u64 = 100_000 * 1_000_000;
+
 /// What is known about the checkpoint holding a gated action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateContext {

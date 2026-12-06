@@ -355,7 +355,11 @@ pub fn release_share(
     consumption: &Consumption,
     final_height: u64,
 ) -> Result<Vec<u8>, KeyReleaseError> {
-    if final_height < consumption.height {
+    let consumed_final = final_height >= consumption.height;
+    if crate::consensus::universal_finality::GatedAction::OneTimeGrantConsume
+        .admits(&crate::consensus::universal_finality::GateContext::ldf_only(consumed_final))
+        .is_err()
+    {
         return Err(KeyReleaseError::NotFinal {
             height: consumption.height,
             final_height,

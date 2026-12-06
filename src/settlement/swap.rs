@@ -347,6 +347,8 @@ pub fn execute_swap_tx(
                     record.fact.kind
                 )));
             }
+            crate::settlement::hub_gate::admit_fact_consumption(state, record)
+                .map_err(|e| refused(format!("the payment fact waits for hub finality: {e}")))?;
             // One payment closes one swap.
             state
                 .settlement

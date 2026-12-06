@@ -4611,6 +4611,36 @@ impl Executor {
                                 validator_keys.insert(att.validator, pk);
                             }
                         }
+                        // Once both lanes run, a replacement needs attesters
+                        // from each: a staked validator and a bonded
+                        // work-lane member.
+                        if crate::settlement::hub_gate::ldf_running(state) {
+                            let in_a = attestations.iter().any(|att| {
+                                state
+                                    .get_validator(&Address::from(att.validator))
+                                    .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index))
+                            });
+                            let in_b = attestations.iter().any(|att| {
+                                state
+                                    .settlement
+                                    .work_lane
+                                    .members
+                                    .get(&att.validator)
+                                    .is_some_and(|m| m.bond > 0)
+                            });
+                            crate::settlement::hub_gate::admit_with(
+                                state,
+                                crate::consensus::universal_finality::GatedAction::BudSuccessorOrReplace,
+                                0,
+                                |c| c.both_lane_attesters = in_a && in_b,
+                            )
+                            .map_err(|e| {
+                                BudlumError::validation(
+                                    "bud_refused",
+                                    format!("a replacement needs attesters from both lanes: {e}"),
+                                )
+                            })?;
+                        }
                     }
                     _ => {}
                 }

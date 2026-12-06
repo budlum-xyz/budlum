@@ -2384,7 +2384,9 @@ impl Blockchain {
     /// An `AppBinding` payment proven against the most recent checkpoint header whose
     /// payment window still holds it: the payment, its Merkle
     /// path to the window root, the rest of the registry opening, and the
-    /// header with its own proof material.
+    /// header with its own proof material. An outward proof releases value,
+    /// so only a header whose checkpoint is LDF-final is used, and one with
+    /// a `DualFamily` grade for a high-value payment.
     #[must_use]
     pub fn app_binding_payment_proof(
         &self,
@@ -2395,6 +2397,12 @@ impl Blockchain {
                 let (payment, path) =
                     crate::settlement::app_binding::window_proof(payments, payment_id)?;
                 let header = self.global_header_proof(*global_height)?;
+                let release = crate::consensus::universal_finality::GatedAction::BridgeRelease {
+                    high_value: payment.amount
+                        >= crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS,
+                };
+                crate::settlement::hub_gate::admit(&self.state, release, header.block_height)
+                    .ok()?;
                 Some(crate::settlement::app_binding::AppBindingPaymentProof {
                     payment,
                     path,

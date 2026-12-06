@@ -107,6 +107,14 @@ flag and the archive.
   that rests on one is refused). The facts are held, not used up: when the
   dual-lane vote thaws the domain they are usable again until their time
   runs out.
+- **Waiting for finality.** Once both lanes run, a single-use fact (an
+  inbox slot that settles a message, a payment that closes a swap) is
+  consumed only after the hub checkpoint that recorded it is LDF-final; a
+  `Deletion` fact reports `sharesReleasable` once its checkpoint is final;
+  `bud_appBindingPaymentProof` answers only from an LDF-final checkpoint,
+  and for 100 000 BUD or more from one with a `DualFamily` grade; a
+  `ReplaceObject` needs attesters from both lanes; a takedown runs through
+  its own two-lane vote gate.
 
 ### Content facts and mirrors
 

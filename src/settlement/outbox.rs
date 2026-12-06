@@ -344,7 +344,9 @@ fn in_flight(
 }
 
 /// Check that `fact` is a live storage fact of the message's inbox slot
-/// with `value_hash`; returns the target height it stands at.
+/// with `value_hash`, recorded in a hub checkpoint that is LDF-final (a
+/// single-use fact is not consumed before); returns the target height it
+/// stands at.
 fn check_inbox_fact(
     state: &AccountState,
     message: &OutboundMessage,
@@ -364,6 +366,8 @@ fn check_inbox_fact(
     if record.fact.value_hash != value_hash {
         return Err(refused("the inbox slot holds another value"));
     }
+    crate::settlement::hub_gate::admit_fact_consumption(state, record)
+        .map_err(|e| refused(format!("the inbox slot fact waits for hub finality: {e}")))?;
     Ok(record.fact.height)
 }
 

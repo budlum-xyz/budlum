@@ -395,8 +395,9 @@ pub enum ProposalType {
 
 impl ProposalType {
     /// The finality gate the proposal's execution passes: a domain record
-    /// change is a domain registry action, everything else a governance
-    /// parameter change. Both need the two-lane vote and LDF.
+    /// change is a domain registry action, a content takedown a governance
+    /// takedown, everything else a governance parameter change. Each needs
+    /// the two-lane vote and LDF.
     #[must_use]
     pub const fn gated_action(&self) -> crate::consensus::universal_finality::GatedAction {
         use crate::consensus::universal_finality::GatedAction;
@@ -405,6 +406,7 @@ impl ProposalType {
             | Self::PoaAddAdmin { .. }
             | Self::PoaRemoveAdmin { .. }
             | Self::InstallBridgeCeiling { .. } => GatedAction::DomainRegistry,
+            Self::TakedownContent { .. } => GatedAction::GovernanceTakedown,
             _ => GatedAction::GovernanceParam,
         }
     }
