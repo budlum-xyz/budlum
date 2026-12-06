@@ -213,6 +213,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 Some(pb::proto_transaction::TypePayload::RegisterConsensusKeys(
                     pb::ProtoConsensusKeyRegistration {
                         scheme_id: registration.scheme_id.clone(),
+                        vrf_public_key: Vec::new(),
                         bls_public_key: registration.bls_public_key.clone(),
                         pop_signature: registration.pop_signature.clone(),
                         pq_public_key: registration.pq_public_key.clone(),
@@ -1290,6 +1291,11 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     }
                     _ => return Err("Missing or mismatched RegisterConsensusKeys payload".into()),
                 };
+                // Field 2 is burned: a sender that still fills it signs bytes
+                // this node would not keep, so it is refused rather than dropped.
+                if !payload.vrf_public_key.is_empty() {
+                    return Err("RegisterConsensusKeys carries the burned VRF key field".into());
+                }
                 TransactionType::RegisterConsensusKeys(
                     crate::core::transaction::ConsensusKeyRegistration {
                         scheme_id: payload.scheme_id,
@@ -2200,8 +2206,8 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             nonce: header.nonce,
             epoch: header.epoch,
             slot: header.slot,
-            eligibility_output: header.eligibility_output.clone(),
-            eligibility_proof: header.eligibility_proof.clone(),
+            vrf_output: header.eligibility_output.clone(),
+            vrf_proof: header.eligibility_proof.clone(),
             validator_set_hash: header.validator_set_hash.clone(),
             storage_root: header.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
@@ -2282,8 +2288,8 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             nonce: proto.nonce,
             epoch: proto.epoch,
             slot: proto.slot,
-            eligibility_output: proto.eligibility_output,
-            eligibility_proof: proto.eligibility_proof,
+            eligibility_output: proto.vrf_output,
+            eligibility_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
             storage_root: decode_optional_hash32(proto.storage_root, "block header storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block header shards_root")?,
@@ -2330,8 +2336,8 @@ impl From<&Block> for pb::ProtoBlock {
             tx_root: block.tx_root.clone(),
             epoch: block.epoch,
             slot: block.slot,
-            eligibility_output: block.eligibility_output.clone(),
-            eligibility_proof: block.eligibility_proof.clone(),
+            vrf_output: block.eligibility_output.clone(),
+            vrf_proof: block.eligibility_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
             storage_root: block.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
@@ -2435,8 +2441,8 @@ impl TryFrom<pb::ProtoBlock> for Block {
             tx_root: proto.tx_root,
             epoch: proto.epoch,
             slot: proto.slot,
-            eligibility_output: proto.eligibility_output,
-            eligibility_proof: proto.eligibility_proof,
+            eligibility_output: proto.vrf_output,
+            eligibility_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
             storage_root: decode_optional_hash32(proto.storage_root, "block storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block shards_root")?,
@@ -3257,6 +3263,46 @@ mod tests {
             .expect("V6 authorization on wire")
             .owners = vec![vec![0u8; 32]; max_owners + 1];
         assert!(Transaction::try_from(oversized_owners).is_err());
+    }
+
+    /// Field 2 of the key registration is burned: it is sent empty, and a
+    /// registration that fills it is refused, not silently trimmed.
+    #[test]
+    fn a_key_registration_with_the_burned_vrf_field_is_refused() {
+        let kp = KeyPair::generate().unwrap();
+        let from = Address::from(kp.public_key_bytes());
+        let tx = Transaction::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            1,
+            0,
+            Vec::new(),
+            crate::core::chain_config::Network::Devnet.chain_id().0,
+            TransactionType::RegisterConsensusKeys(
+                crate::core::transaction::ConsensusKeyRegistration {
+                    scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
+                    bls_public_key: vec![2; 96],
+                    pop_signature: vec![3; 48],
+                    pq_public_key: vec![4; 64],
+                },
+            ),
+        );
+        let mut proto = pb::ProtoTransaction::from(&tx);
+        match proto.type_payload.as_ref() {
+            Some(pb::proto_transaction::TypePayload::RegisterConsensusKeys(payload)) => {
+                assert!(payload.vrf_public_key.is_empty());
+            }
+            _ => panic!("the registration payload is missing"),
+        }
+        assert!(Transaction::try_from(proto.clone()).is_ok());
+        if let Some(pb::proto_transaction::TypePayload::RegisterConsensusKeys(payload)) =
+            proto.type_payload.as_mut()
+        {
+            payload.vrf_public_key = vec![7; 32];
+        }
+        let error = Transaction::try_from(proto).unwrap_err();
+        assert!(error.contains("burned VRF key field"), "got: {error}");
     }
 
     #[test]

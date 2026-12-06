@@ -308,9 +308,10 @@ message ProtoValidatorCommission {
 
 message ProtoConsensusKeyRegistration {
     string scheme_id = 1;
-    // Field 2 carried the slot VRF key, removed with the VRF election.
-    reserved 2;
-    reserved "vrf_public_key";
+    // Burned: the slot VRF key of the removed VRF election. The field stays in
+    // the schema so the wire form does not move; it is sent empty and a
+    // non-empty value is refused.
+    bytes vrf_public_key = 2;
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
     bytes pq_public_key = 5;
@@ -522,8 +523,10 @@ message ProtoBlockHeader {
     uint64 nonce = 10;
     uint64 epoch = 11;
     uint64 slot = 12;
-    bytes eligibility_output = 13;
-    bytes eligibility_proof = 14;
+    // The leader-chain eligibility output and proof (the reveal). The wire
+    // names predate the leader chain and stay so the schema does not move.
+    bytes vrf_output = 13;
+    bytes vrf_proof = 14;
     string validator_set_hash = 15;
     bytes storage_root = 16;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
@@ -570,8 +573,10 @@ message ProtoBlock {
     string tx_root = 13;
     uint64 epoch = 14;
     uint64 slot = 15;
-    bytes eligibility_output = 16;
-    bytes eligibility_proof = 17;
+    // The leader-chain eligibility output and proof, under the wire names
+    // they had before the leader chain (see ProtoBlockHeader).
+    bytes vrf_output = 16;
+    bytes vrf_proof = 17;
     string validator_set_hash = 18;
     bytes storage_root = 19;
     // ML-DSA-87 (FIPS 204) public key for V5 block producer signatures.
