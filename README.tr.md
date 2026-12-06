@@ -25,8 +25,9 @@ alanlar arasında hareket eder.
 > [!WARNING]
 > **Herkese açık testnet veya ana ağ açılışı için kanıt yoktur; dış denetim
 > yapılmadı.** Bu yazılım geliştirme aşamasındadır. Gerçek değer taşıyan trafik
-> için kullanmayın. Testnet açılış kapısı kaydı (operatör çalışma deposunda tutulur, bu ağaçta değildir),
-> depodaki kodu ve benzetimli testleri doğrulanmış dağıtımdan ayırır.
+> için kullanmayın. Testnet açılış kapısı kaydı
+> ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) depodaki kodu ve
+> benzetimli testleri doğrulanmış dağıtımdan ayırır.
 
 ---
 
@@ -101,7 +102,7 @@ flowchart TB
 
   FIN --> GBH["GlobalBlockHeader<br/>tek uzlaşma kaydı"]
   GBH --> BR["Kanıt taşıyan nesneler<br/>kesinlik kanıtı · alan başına tavan"]
-  GBH --> ST["B.U.D. 3.0 depolama<br/>içerik adresli nesneler · saklama kanıtları · onarım"]
+  GBH --> ST["B.U.D. depolama<br/>içerik adresli nesneler · saklama kanıtları · onarım"]
   GBH --> ZK["BudZero zkVM<br/>STARK yürütme kanıtları"]
   GBH --> AI["AI inference layer yapay zeka katmanı<br/>model kaydı · hesaplama teminatı"]
 ```
@@ -148,7 +149,7 @@ olgu koddur, diyagram ise hatadır.
 ## Operatör senaryoları (kod örnekleri ve geçmiş ölçüm)
 
 Aşağıdaki yollar depodaki kodu anlatır; herkese açık ağ provası değildir.
-Depolama karşılaştırması geçmiş bir CI işine atıfta bulunur; B.U.D. 3.0'ın
+Depolama karşılaştırması geçmiş bir CI işine atıfta bulunur; B.U.D.'nin
 güncel ölçümü veya açılış kapısı kanıtı değildir. Diğer örnekler yeni bir
 performans ölçümü içermez.
 
@@ -206,7 +207,7 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | Katman | Bu depoda | Ne olduğu |
 | --- | --- | --- |
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK yerlisi sanal makine: belirlenimli ISA, gaz ölçümlü VM, derleyici ve bir Plonky3 STARK kanıtlayıcı/doğrulayıcı |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
+| **B.U.D.** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Kapalı devre yapay zeka katmanı: model kayıt defteri, operatör hesaplama teminatı, çaba kademeleri, Pollen ile kapılanan veri erişimi, algı beyanları (V3), SocialFi çıktı köprüsü. Zincir dışı çalışma alanı: [`crates/ai-inference/`](crates/ai-inference) |
 | **Pollen** | [`src/pollen/`](src/pollen) | Rıza ile kapılanan veri pazarı, izinler, şifreleme ve yapay zeka katmanının geçmek zorunda olduğu kapı |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` adlandırması: kayıt, alt alanlar, içerik ve depolama kayıtları |
@@ -332,7 +333,7 @@ bir tören dosyasına karşı yanlışlıkla "ana ağ" başlatamaz.
 
 Testnet profilinin zincir kimliği `45261`, ağ imzası `BDLT`'dir. Bu yapılandırma,
 herkese açık bir ağın açıldığının **kanıtı değildir**. İşletmecilerin önce
-açılış kapısını (kanıt kaydı operatör çalışma deposunda tutulur), genesis törenini ve uç nokta
+açılış kapısını (kanıt kaydı: [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)), genesis törenini ve uç nokta
 kurulumunu tamamlaması gerekir. Yerel prova için:
 
 - **Cüzdan oluşturun:** `bud wallet create --key-file ./secrets/wallet.json`
@@ -514,9 +515,9 @@ PoW/PoS/PoA/BFT motorları, melez kesinlik <!-- claim:L-FINALITY-01 -->, domain
 bağdaştırıcıları, köprü kodu, teminat kaydı, BudZero kanıtlayıcısı, B.U.D.
 depolama modülleri, BNS, pazar ve SocialFi modülleri, EVM zincir bağdaştırıcısı,
 tokenomi ve anlık görüntüler depoda bulunur. Kodun varlığı; köprünün, birleşik
-B.U.D. 3.0 üretim yolunun, ortamlar arası yürütmenin veya fiziksel cihazlarla
+B.U.D. üretim yolunun, ortamlar arası yürütmenin veya fiziksel cihazlarla
 testnet provasının geçtiği anlamına **gelmez**. Gereken kanıtlar için
-açılış kapısı kaydına (operatör çalışma deposunda tutulur) bakın.
+açılış kapısı kaydına ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) bakın.
 
 **Bilerek etkinleştirilmemiş ve bu durum değişirse kırılan testlerle sabitlenmiş:** zincir
 üstü yapay zeka çıkarım kanıtı *doğrulaması* ([durum](docs/AI_VERIFICATION_STATUS.md)) ·
@@ -564,7 +565,7 @@ dosyasında belirlenir.
 | [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Topluluk beklentileri |
 | [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Düğüm rolleri ve işletme gereksinimleri |
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Yapay zeka katmanının tam olarak neyi doğrulayıp neyi doğrulamadığı |
-| [docs/STORAGE.md](docs/STORAGE.md) | Tek depolama sistemi (B.U.D. 3.0), yapım aşamasında |
+| [docs/STORAGE.md](docs/STORAGE.md) | Tek depolama sistemi (B.U.D.), yapım aşamasında |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, kanıtlayıcı ve doğrulayıcı tasarımı |
 | [docs/standards/README.md](docs/standards/README.md) | Açık standartlar: güvence paketi, kesinlik sertifikası ve dahil olma kanıtı, kesinlik okuma yüzeyi, test vektörleriyle |
 | [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | Testnet açılış kapıları ve her birinin kanıtı |

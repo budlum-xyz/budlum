@@ -1,12 +1,17 @@
-//! Witness-hiding zero-knowledge envelope wrapper (`ProofClass::Hiding`).
+//! Blinded-commitment envelope around a STARK proof (`ProofClass::Hiding`).
 //!
-//! Low-level `TwoAdicFriPcs` proves sound STARK execution with `Pcs::ZK == false`.
-//! To support privacy-preserving submissions without exposing raw witness
-//! commitments on the wire, `ProofClass::Hiding` wraps the STARK proof with
-//! domain-separated Goldilocks Poseidon witness blinding commitments and fails
-//! closed if an `Open` (unblinded) proof is passed where `Hiding` is required.
+//! This is **not** a zero-knowledge proof. The backend `TwoAdicFriPcs` has
+//! `Pcs::ZK == false`: its trace openings and query answers are not masked, so
+//! a verifier who holds the proof can learn witness values from them. The
+//! envelope only replaces the raw witness commitment on the wire with a salted,
+//! domain-separated Goldilocks Poseidon commitment, and fails closed if an
+//! `Open` proof is passed where `Hiding` is required. The name of the class is
+//! the wire name; it promises the blinded commitment, never witness privacy.
 //!
-//! Convenience: exposed for witness-hiding STARK proof generation and verification.
+//! A circuit that carries a secret witness must not rely on this envelope for
+//! secrecy. [`ZkVerificationPolicy::StrictZeroKnowledgePcs`] refuses every
+//! envelope until the backend masks its openings (`pcs_zk_supported == true`),
+//! which is the only policy under which a private-witness feature may open.
 
 use crate::adapter::{ExecutionPublicInputs, ProofEnvelope, ProverAdapter, VerifyError};
 use bud_vm::{poseidon4_hash4, GOLDILOCKS_P};
@@ -21,7 +26,8 @@ const HIDING_COMMIT_DOMAIN: u64 = 0x4849_4449_4E47_5A4B; // "HIDINGZK"
 pub enum ProofClass {
     /// Standard succinct STARK proof (`TwoAdicFriPcs`, non-hiding witness).
     Open,
-    /// Witness-hiding proof with domain-separated Goldilocks blinding trapdoor.
+    /// STARK proof whose witness commitment is salted and blinded. Not
+    /// zero-knowledge while the backend PCS does not mask its openings.
     Hiding,
 }
 

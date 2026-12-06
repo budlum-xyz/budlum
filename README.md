@@ -25,8 +25,8 @@ value moves between domains without trusting an intermediary.
 > **Budlum has not launched a mainnet and has not been audited.** No public testnet
 > launch or mainnet launch is evidenced here. No external audit has been performed.
 > This is development software. Do not use it for real-value traffic. The
-> The testnet launch-gate ledger (kept in the operator workspace repository, outside this tree) distinguishes in-tree code
-> and synthetic fixtures from verified deployments.
+> testnet launch-gate ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md))
+> distinguishes in-tree code and synthetic fixtures from verified deployments.
 
 ---
 
@@ -101,7 +101,7 @@ flowchart TB
 
   FIN --> GBH["GlobalBlockHeader<br/>single settlement record"]
   GBH --> BR["Evidence-carrying objects<br/>finality evidence · per-domain ceiling"]
-  GBH --> ST["B.U.D. 3.0 storage<br/>content-addressed objects · custody proofs · repair"]
+  GBH --> ST["B.U.D. storage<br/>content-addressed objects · custody proofs · repair"]
   GBH --> ZK["BudZero zkVM<br/>STARK execution proofs"]
   GBH --> AI["AI inference layer<br/>model registry · compute bond"]
 ```
@@ -148,7 +148,7 @@ the code is the fact and the diagram is the bug.
 
 The following describe in-tree paths, not a public-network rehearsal. The
 storage benchmark below cites a historical CI job; its result is not a current
-B.U.D. 3.0 or launch-gate measurement. The other examples contain no new
+B.U.D. or launch-gate measurement. The other examples contain no new
 performance measurements.
 
 1. **Canonical proof relay.** `bud-cli relay` first re-derives both canonical
@@ -205,7 +205,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | Layer | In this repo | What it is |
 | --- | --- | --- |
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK-native VM: deterministic ISA, gas-metered VM, compiler, and a Plonky3 STARK prover/verifier |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
+| **B.U.D.** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Closed-circuit AI layer: model registry, operator compute-bond, effort tiers, Pollen-gated data access, perception declarations (V3), SocialFi output bridge. Off-chain workspace: [`crates/ai-inference/`](crates/ai-inference) |
 | **Pollen** | [`src/pollen/`](src/pollen) | Consent-gated data marketplace, grants, encryption, and the gate the AI layer must pass |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` naming: registration, renewal, transfer, subdomains, content and storage records |
@@ -330,7 +330,7 @@ ceremony file.
 
 The testnet profile uses chain id `45261` and network magic `BDLT`; this is
 configuration, **not** proof that a public network has launched. The operator
-must first complete the launch gate (its evidence ledger is kept in the operator workspace repository, outside this tree): a genesis
+must first complete the launch gate (its evidence ledger is [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)): a genesis
 ceremony and public endpoint deployment. For a local rehearsal:
 
 - **Create a wallet:** `bud wallet create --key-file ./secrets/wallet.json`
@@ -436,7 +436,7 @@ BudZero, determinism, security audit, supply chain, fuzzing, Miri, semver and mo
 - **Definition and placeholders.** Gates in `xtask/gates/` check the definition
   block's pinned digest and reject new unrecorded placeholder slots and to-do
   markers. These syntax checks do not establish that a testnet claim is wired
-  into production; the launch ledger (kept in the operator workspace repository, outside this tree) records that
+  into production; the launch ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) records that
   missing evidence separately.
 - **Badge checking.** In CI, the badge gate compares the test count to that
   run's measured count, the Rust version to `rust-toolchain.toml`, the license
@@ -513,9 +513,9 @@ engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, domain 
 bridge code, stake registry, BudZero prover, B.U.D. storage modules, BNS names,
 marketplace and SocialFi modules, EVM chain adapter, tokenomics, snapshots and
 relayer intents exist in the repository. Their presence is **not** proof that
-the bridge, a unified B.U.D. 3.0 production path, cross-environment execution
+the bridge, a unified B.U.D. production path, cross-environment execution
 or a physical-device testnet rehearsal has passed. See the
-launch-gate evidence ledger (kept in the operator workspace repository, outside this tree) for required evidence.
+launch-gate evidence ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) for required evidence.
 
 **Deliberately not enabled, and pinned by tests that break if that changes:** on-chain AI
 inference proof *verification* ([status](docs/AI_VERIFICATION_STATUS.md)) · BudZKVM
@@ -563,7 +563,7 @@ with no default for a new family.
 | [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Community expectations |
 | [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Node roles and their operational requirements |
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Exactly what the AI layer does and does not verify |
-| [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D. 3.0), in construction |
+| [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D.), in construction |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, prover and verifier design |
 | [docs/standards/README.md](docs/standards/README.md) | Open standards: the assurance bundle, the finality certificate and inclusion proof, the finality read surface, with test vectors |
 | [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | The testnet launch gates and the evidence each one has |
