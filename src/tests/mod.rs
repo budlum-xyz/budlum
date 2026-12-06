@@ -288,3 +288,7 @@ pub mod rpc_admin_wallet_identity_coverage;
 pub mod header_v12_module_tree;
 #[cfg(test)]
 pub mod universal_finality_properties;
+
+// Locked blocks end to end: the lock leader, the carried lock, the follower.
+#[cfg(test)]
+pub mod block_lock_chain;

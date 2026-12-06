@@ -183,6 +183,9 @@ pub struct Blockchain {
     /// Heights this node signed a lock for, with the proposal commitment it
     /// signed: a leader never locks two proposals at one height.
     pub block_locks_signed: BTreeMap<u64, [u8; 32]>,
+    /// When this node first tried to lock each height, in milliseconds: the
+    /// lock leader of rank `k` waits `k × lock_rank_timeout_ms` from here.
+    pub lock_wait_started: BTreeMap<u64, u128>,
     /// Two locks by one leader for one height and round, seen on gossip and
     /// verified, waiting to go on chain as evidence.
     pub pending_lock_equivocations: Vec<crate::consensus::ldf::lock::LockEquivocation>,
@@ -1357,6 +1360,7 @@ impl Blockchain {
             ldf_signed: BTreeMap::new(),
             pending_block_locks: BTreeMap::new(),
             block_locks_signed: BTreeMap::new(),
+            lock_wait_started: BTreeMap::new(),
             pending_lock_equivocations: Vec::new(),
             validator_snapshots,
             current_epoch_snapshot_cache: None,
@@ -4088,6 +4092,27 @@ impl Blockchain {
                 .cloned();
         }
         let rank = ldf.lock_rank(self.chain_id, height, &member)?;
+        // The leader of rank k publishes only after k rank timeouts, and not
+        // at all once a better-ranked lock is pooled.
+        if rank > 0 {
+            if self
+                .pending_block_locks
+                .get(&height)
+                .is_some_and(|l| l.rank < rank && l.proposal_commit == proposal_commit)
+            {
+                return None;
+            }
+            let now = crate::consensus::now_millis();
+            let started = *self.lock_wait_started.entry(height).or_insert(now);
+            let floor = height.saturating_sub(Self::LOCK_POOL_WINDOW);
+            self.lock_wait_started = self.lock_wait_started.split_off(&floor);
+            let timeout = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                .lock_rank_timeout_ms;
+            if now.saturating_sub(started) < u128::from(rank) * u128::from(timeout) {
+                return None;
+            }
+        }
+        let ldf = &self.state.settlement.ldf;
         let head = self
             .state
             .settlement
@@ -7484,8 +7509,37 @@ impl Blockchain {
     }
 
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
+    /// The fork choice. Once lane B locks blocks (either tip carries a
+    /// ladder index), the LDF rule decides: a fork that would revert an
+    /// LDF-final checkpoint never wins; otherwise the higher ladder index
+    /// wins, then the lower tip hash. Before the lock era the engine's own
+    /// fork choice decides.
+    fn prefers_candidate(&self, candidate: &[Block]) -> bool {
+        use crate::consensus::ldf::lock::{fork_choice, ForkTip};
+        let ladder = |chain: &[Block]| chain.last().map_or(0, |b| b.ladder_index);
+        if ladder(&self.chain) == 0 && ladder(candidate) == 0 {
+            return self.consensus.is_better_chain(&self.chain, candidate);
+        }
+        let ldf = &self.state.settlement.ldf;
+        if let Some(fork_point) = self.find_fork_point(candidate) {
+            if ldf.reverts_final(fork_point as u64) {
+                return false;
+            }
+        }
+        let tip = |chain: &[Block]| ForkTip {
+            final_height: ldf.final_height,
+            ladder_index: ladder(chain),
+            hash: chain
+                .last()
+                .and_then(|b| hex::decode(&b.hash).ok())
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .unwrap_or([0xFF; 32]),
+        };
+        fork_choice(&tip(candidate), &tip(&self.chain)) == std::cmp::Ordering::Greater
+    }
+
     pub fn try_reorg(&mut self, new_chain: Vec<Block>) -> Result<bool, String> {
-        if !self.consensus.is_better_chain(&self.chain, &new_chain) {
+        if !self.prefers_candidate(&new_chain) {
             return Ok(false);
         }
         let Some(fork_point) = self.find_fork_point(&new_chain) else {
@@ -10268,6 +10322,7 @@ impl Clone for Blockchain {
             ldf_signed: self.ldf_signed.clone(),
             pending_block_locks: self.pending_block_locks.clone(),
             block_locks_signed: self.block_locks_signed.clone(),
+            lock_wait_started: self.lock_wait_started.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             validator_snapshots: self.validator_snapshots.clone(),
             current_epoch_snapshot_cache: self.current_epoch_snapshot_cache.clone(),
