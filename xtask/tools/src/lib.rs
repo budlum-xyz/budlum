@@ -58,7 +58,6 @@ pub mod contracts;
 pub mod dep_snapshot;
 pub mod devnet;
 pub mod docker_smoke;
-pub mod fsf_fit;
 pub mod json;
 pub mod merge_gate;
 pub mod multinode_smoke;

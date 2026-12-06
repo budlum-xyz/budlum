@@ -37,7 +37,7 @@ pub const PIN_FILE: &str = "xtask/gates/pins/budzero-tree.pins";
 /// File extensions that are pinned: sources, manifests, lock files, the
 /// toolchain and audit policies, the `.bud` programs and the Nix flake.
 /// Markdown is not a build input and stays out. JSON is pinned because the
-/// checked-in `budzero/state.json` schema is an input to the CLI tests.
+/// checked-in `budzero/examples/state.json` schema is an input to the CLI tests.
 pub const PINNED_EXTENSIONS: &[&str] = &["rs", "toml", "lock", "bud", "nix", "json"];
 
 /// Extension-less files that are pinned by name.
@@ -318,7 +318,7 @@ pub fn self_test() -> Result<String, String> {
         "budzero/Cargo.lock",
         "budzero/rust-toolchain.toml",
         "budzero/deny.toml",
-        "budzero/example.bud",
+        "budzero/examples/example.bud",
         "budzero/flake.nix",
     ] {
         let p = tmp.join(rel);

@@ -249,6 +249,12 @@ Assume contributors are here to make the protocol better. Ask questions, explain
 
 ---
 
+## Third-party code
+
+Budlum learns protocols, threat models and interface shapes from other projects, including copyleft (GPL, AGPL, LGPL, MPL) ones, but product code is written as Budlum modules: no upstream source is copied into this tree. A directory that does carry imported source (`vendor/`, `third_party/`, `external/`, `upstream/`) needs a non-empty BUDLUM_IMPORT_BOUNDARY.md note beside it or above it recording the licence and the boundary. The `fsf-import-boundaries` gate enforces both halves.
+
+---
+
 ## License
 
 By contributing to Budlum Core, you agree that your contributions are licensed under the same terms as the repository, the PolyForm Shield License 1.0.0 (`LICENSE.md`). There is no separate contributor agreement.

@@ -83,7 +83,7 @@ The full flow of the system:
 A sample loop program sits at the repository root:
 
 ```bash
-nix develop --command cargo run -p bud-cli -- run --program example_loop.bud
+nix develop --command cargo run -p bud-cli -- run --program examples/example_loop.bud
 ```
 
 This example uses both `for` and `while`. The expected event output is `[10, 6]`:

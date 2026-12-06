@@ -29,9 +29,9 @@ same baseline checks.
 
 |  | Command | Notes |
 | --- | --- | --- |
-| Compile and run a Bud program | `cargo run -p bud-cli -- run --program example.bud --sender 1` | Uses the local VM path. |
-| Deploy a Bud program | `cargo run -p bud-cli -- deploy --program example.bud` | Emits a `.budc` bytecode artifact. |
-| Call deployed bytecode | `cargo run -p bud-cli -- call --bytecode example.bud.budc --sender 1 --args 10 --args 20` | Exercises state and call handling. |
+| Compile and run a Bud program | `cargo run -p bud-cli -- run --program examples/example.bud --state-in examples/state.json --sender 1` | Uses the local VM path and the example state file. |
+| Deploy a Bud program | `cargo run -p bud-cli -- deploy --program examples/example.bud --output example.budc` | Emits a `.budc` bytecode artifact. |
+| Call deployed bytecode | `cargo run -p bud-cli -- call --bytecode example.budc --sender 1 --args 10 --args 20` | Exercises state and call handling. |
 
 ## Focused Crate Commands
 

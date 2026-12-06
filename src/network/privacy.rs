@@ -1,11 +1,10 @@
 //! Network egress privacy policy seam.
 //!
 //! WIRING: unwired - the egress policy seam is written before the network
-//! adapter that consults it (FSF adaptation plan, phase 5). `check_egress`
-//! is a refusal nothing calls yet, which is exactly the shape the
-//! guards-are-reachable gate is built to catch, so it is declared rather
-//! than left to be discovered. The dial path in the libp2p adapter is the
-//! intended caller and is not in this PR.
+//! adapter that consults it. `check_egress` is a refusal nothing calls yet,
+//! which is exactly the shape the guards-are-reachable gate is built to
+//! catch, so it is declared rather than left to be discovered. The dial path
+//! in the libp2p adapter is the intended caller.
 //!
 //! This module does not implement an anonymity network. It gives Budlum a small,
 //! deterministic boundary where outbound dials can be classified, routed through

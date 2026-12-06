@@ -37,6 +37,11 @@ fn workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// The example programs and the example state file.
+fn examples_dir() -> std::path::PathBuf {
+    workspace_root().join("examples")
+}
+
 fn keccak256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Keccak::v256();
     hasher.update(bytes);
@@ -95,7 +100,7 @@ fn public_inputs_with_writes(
 
 #[test]
 fn every_straight_line_program_compiles_executes_proves_and_verifies() {
-    let root = workspace_root();
+    let root = examples_dir();
     for name in PROVABLE_PROGRAMS {
         let path = root.join(name);
         let source = std::fs::read_to_string(&path)
@@ -125,8 +130,8 @@ fn every_straight_line_program_compiles_executes_proves_and_verifies() {
 /// actually emits events must fail verification.
 #[test]
 fn hashing_the_event_list_breaks_verification_of_an_emitting_program() {
-    let root = workspace_root();
-    let source = std::fs::read_to_string(root.join("example.bud")).expect("read example.bud");
+    let source =
+        std::fs::read_to_string(examples_dir().join("example.bud")).expect("read example.bud");
     let bytecode = bud_compiler::compile(&source, IsaProfile::Production).expect("compile");
 
     let mut vm = Vm::new(1024);
@@ -157,13 +162,13 @@ fn hashing_the_event_list_breaks_verification_of_an_emitting_program() {
     );
 }
 
-/// The checked-in `state.json` is the default state file for `bud-cli`, so it
+/// The checked-in `examples/state.json` is the example state file for `bud-cli`, so it
 /// must deserialise into the current `bud_state::Account` shape. It carried
 /// only `nonce`/`balance` and made every default-path invocation fail with
 /// "missing field `code_hash`".
 #[test]
 fn checked_in_state_file_matches_the_account_schema() {
-    let path = workspace_root().join("state.json");
+    let path = examples_dir().join("state.json");
     let raw = std::fs::read_to_string(&path).expect("read state.json");
     let parsed: std::collections::HashMap<String, bud_state::Account> =
         serde_json::from_str(&raw).expect("state.json must match bud_state::Account");
@@ -355,11 +360,11 @@ fn a_storage_field_with_an_unknown_type_is_refused() {
 /// its events as JSON, a program that does not compile must exit non-zero.
 #[test]
 fn the_cli_binary_runs_a_program_and_refuses_a_broken_one() {
-    let root = workspace_root();
+    let root = examples_dir();
     let dir = std::env::temp_dir().join(format!("bud_cli_e2e_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let state = dir.join("state.json");
-    std::fs::copy(root.join("state.json"), &state).expect("copy state file");
+    std::fs::copy(examples_dir().join("state.json"), &state).expect("copy state file");
     let bin = env!("CARGO_BIN_EXE_bud-cli");
 
     let good = std::process::Command::new(bin)

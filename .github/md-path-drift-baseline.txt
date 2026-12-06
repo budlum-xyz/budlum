@@ -17,8 +17,6 @@ docs/ARCHITECTURE.md: budlum.toml
 docs/ARCHITECTURE.md: xtask/gates/src/gates/regeneration.rs
 docs/DOMAIN_ADAPTER_GUIDE.md: golden.json
 docs/EXECUTION.md: src/execution/coordinator/worker_manager.rs
-docs/FSF_ADAPTATION_PLAN.md: BUDLUM_IMPORT_BOUNDARY.md
-docs/FSF_ADAPTATION_PLAN.md: tools/fsf_project_fit.py
 docs/OPERATIONS.md: relayer-pending.json
 docs/SECURITY.md: scripts/check-kani.sh
 docs/STORAGE_REDUCTION.md: check-derived-content-stays-byte-exact.sh

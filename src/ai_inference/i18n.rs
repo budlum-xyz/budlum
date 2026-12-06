@@ -1,9 +1,9 @@
 //! Offline i18n and accessibility seams for the AI inference layer.
 //!
-//! WIRING: unwired - this seam ships ahead of its caller on purpose. It is
-//! phase 4 of the FSF adaptation plan, and the wallet/UI surface that will
-//! call `translate` is not in this PR. It is here now so the data shapes and
-//! their commitments are reviewable before anything depends on them. Delete
+//! WIRING: unwired - this seam ships ahead of its caller on purpose: the
+//! wallet/UI surface that will call `translate` is not in the tree. It is here
+//! so the data shapes and their commitments are reviewable before anything
+//! depends on them. Delete
 //! this marker in the change that wires it; the gate refuses the marker once
 //! something calls the module, so it cannot rot into a permanent excuse.
 //!
