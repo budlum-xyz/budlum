@@ -27,6 +27,7 @@
 
 pub mod abi_bridge;
 pub mod domain_catalog;
+pub mod interop;
 pub mod output_composer;
 pub mod payment_router;
 pub mod storage_fabric;

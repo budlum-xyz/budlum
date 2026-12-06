@@ -98,6 +98,20 @@ pub trait ContentSource {
     ///
     /// An opaque message, answered as a 502.
     fn fetch_manifest(&self, content: &ContentRef) -> Result<SiteManifest, String>;
+    /// The public content a bare object commitment names, for the
+    /// `/bud/<commitment>` door. A source that cannot answer it without a
+    /// name proof refuses, and the door answers 404.
+    ///
+    /// # Errors
+    ///
+    /// An opaque message.
+    fn resolve_commitment(
+        &self,
+        commitment: &crate::bud::registry::ObjectKey,
+    ) -> Result<ContentRef, String> {
+        let _ = commitment;
+        Err("this content source resolves no bare commitment".into())
+    }
 }
 
 /// A resolved name: the branch that proved it and the height it was proved at.

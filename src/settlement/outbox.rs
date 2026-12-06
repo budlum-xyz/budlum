@@ -393,6 +393,36 @@ fn settle(
     Ok(())
 }
 
+/// The read view of the messages in flight to `target`.
+#[must_use]
+pub fn outbound_json(state: &AccountState, target: DomainId) -> serde_json::Value {
+    let hex32 = |b: &[u8; 32]| format!("0x{}", hex::encode(b));
+    let messages: Vec<serde_json::Value> = state
+        .settlement
+        .outbox
+        .in_flight_to(target)
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "sequence": m.sequence,
+                "sender": hex32(&m.sender.0),
+                "payloadHash": hex32(&m.payload_hash),
+                "value": m.value,
+                "beneficiary": hex32(&m.beneficiary.0),
+                "deadlineTargetHeight": m.deadline_target_height,
+                "sentAt": m.sent_at,
+                "digest": hex32(&m.digest()),
+                "inboxKey": format!("0x{}", hex::encode(inbox_slot_key(m.sequence))),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "target": target,
+        "caip2": state.settlement.domains.caip2_for_domain(target),
+        "messages": messages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

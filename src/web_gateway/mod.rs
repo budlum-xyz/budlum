@@ -34,6 +34,8 @@
 //!   every ambiguity in the rule is a unit test rather than a live incident.
 //! - [`manifest`] is pure: a site manifest in, a resolved route out. The
 //!   traversal rule lives here and nowhere else.
+//! - [`content_path`] is pure: the `/bud/<commitment>` door, its `ETag`
+//!   and its range requests.
 //! - [`policy`] is pure: the response headers, the rate limiter and the block
 //!   list. A block list affects this gateway only; it never touches a chain
 //!   record.
@@ -52,6 +54,7 @@
 //! no site route. None of this changes an answer below: a gateway that mounts
 //! these modules cannot serve a byte that did not fold to a verified root.
 
+pub mod content_path;
 pub mod host;
 pub mod manifest;
 pub mod policy;

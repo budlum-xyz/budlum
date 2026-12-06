@@ -48,6 +48,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use budlum_core::web_gateway::content_path::{
+    etag as content_etag, not_modified, parse_bud_path, parse_range, range_headers, range_status,
+    ByteRange,
+};
 use budlum_core::web_gateway::host::{parse_host, DEFAULT_GATEWAY_SUFFIX};
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
 use budlum_core::web_gateway::policy::{
@@ -1028,6 +1032,61 @@ impl ContentSource for BudRpcSource {
         let bytes = self.fetch(content)?;
         SiteManifest::from_json_bytes(&bytes)
     }
+
+    /// Every configured node must report the object live, public, and with
+    /// the same content id; the bytes are then checked against that id like
+    /// every other body.
+    fn resolve_commitment(
+        &self,
+        commitment: &budlum_core::bud::registry::ObjectKey,
+    ) -> Result<budlum_core::bud::content_ref::ContentRef, String> {
+        let commitment_hex = hex::encode(commitment);
+        let mut agreed: Option<([u8; 32], u64)> = None;
+        for url in &self.endpoints {
+            let result = self.call_rpc(
+                url,
+                "bud_storageGetObject",
+                &serde_json::json!([commitment_hex]),
+            )?;
+            let live = result.get("status").and_then(serde_json::Value::as_str) == Some("live");
+            let sealed = result
+                .get("sealed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if !live || sealed {
+                return Err(format!(
+                    "{url}: object {commitment_hex} is not live public content"
+                ));
+            }
+            let mut digest = [0u8; 32];
+            let digest_hex = result
+                .get("content_digest")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            hex::decode_to_slice(
+                digest_hex.strip_prefix("0x").unwrap_or(digest_hex),
+                &mut digest,
+            )
+            .map_err(|e| format!("{url}: invalid content_digest: {e}"))?;
+            let len = result
+                .get("content_len")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| format!("{url}: missing content_len"))?;
+            match agreed {
+                None => agreed = Some((digest, len)),
+                Some(first) if first == (digest, len) => {}
+                Some(_) => return Err("the nodes disagree on the object's content id".into()),
+            }
+        }
+        let (digest, len) = agreed.ok_or("no rpc endpoint is configured")?;
+        let content_id = budlum_core::bud::content_id::ContentId {
+            kind: budlum_core::bud::content_id::ContentIdKind::Public,
+            digest,
+            len,
+        };
+        budlum_core::bud::content_ref::ContentRef::new(content_id, *commitment, None)
+            .map_err(|e| format!("{e:?}"))
+    }
 }
 
 type BoxBody = http_body_util::Full<Bytes>;
@@ -1113,6 +1172,9 @@ fn answer(
     if method != hyper::Method::GET && method != hyper::Method::HEAD {
         let response = plain(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD");
         return response;
+    }
+    if let Some(commitment) = parse_bud_path(request.uri().path()) {
+        return answer_bud_path(&request, state, peer, &commitment);
     }
     let host = request
         .headers()
@@ -1226,6 +1288,105 @@ fn answer(
     *response.status_mut() = StatusCode::OK;
     apply_headers(&mut response, headers);
     if method == hyper::Method::HEAD {
+        *response.body_mut() = BoxBody::from(Bytes::new());
+    }
+    response
+}
+
+/// `GET /bud/<commitment>`: the object's bytes under an immutable cache
+/// header, its commitment as the `ETag`, and a single byte range on request.
+fn answer_bud_path(
+    request: &Request<hyper::body::Incoming>,
+    state: &GatewayState,
+    peer: SocketAddr,
+    commitment: &budlum_core::bud::registry::ObjectKey,
+) -> Response<BoxBody> {
+    let client = match state.identity.client_ip(peer.ip(), request.headers()) {
+        Ok(ip) => ip.to_string(),
+        Err(reason) => return plain(StatusCode::BAD_REQUEST, reason),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    {
+        let mut limiter = match state.limiter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if limiter.check(&client, now) == LimitDecision::Refused {
+            return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        }
+    }
+    let header = |name: hyper::header::HeaderName| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let tag = content_etag(commitment);
+    if not_modified(header(hyper::header::IF_NONE_MATCH).as_deref(), &tag) {
+        let mut response = Response::new(BoxBody::from(Bytes::new()));
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        apply_headers(
+            &mut response,
+            vec![
+                ("ETag".to_string(), tag),
+                ("Cache-Control".to_string(), IMMUTABLE_CACHE.to_string()),
+            ],
+        );
+        return response;
+    }
+    let Ok(content) = state.content.resolve_commitment(commitment) else {
+        return plain(StatusCode::NOT_FOUND, "unknown object");
+    };
+    let cached = {
+        let mut cache = match state.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.get(&content).map(<[u8]>::to_vec)
+    };
+    let bytes = if let Some(bytes) = cached {
+        state.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+        bytes
+    } else {
+        {
+            let mut fills = match state.fill_limiter.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if fills.check(&client, now) == LimitDecision::Refused {
+                return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+            }
+        }
+        let Ok(bytes) = state.content.fetch(&content) else {
+            return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+        };
+        state.counters.cache_fills.fetch_add(1, Ordering::Relaxed);
+        let mut cache = match state.cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match cache.insert(&content, bytes.clone()) {
+            Ok(()) | Err(CacheMiss::TooLarge) => bytes,
+            Err(CacheMiss::DigestMismatch) => {
+                return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+            }
+        }
+    };
+    let len = bytes.len() as u64;
+    let range = parse_range(header(hyper::header::RANGE).as_deref(), len);
+    let body = match range {
+        ByteRange::Unsatisfiable => Vec::new(),
+        _ => range.slice(&bytes).to_vec(),
+    };
+    let mut headers = content_headers_with_csp("application/octet-stream", IMMUTABLE_CACHE, None);
+    headers.extend(range_headers(commitment, range, len));
+    let mut response = Response::new(BoxBody::from(Bytes::from(body)));
+    *response.status_mut() = StatusCode::from_u16(range_status(range)).unwrap_or(StatusCode::OK);
+    apply_headers(&mut response, headers);
+    if request.method() == hyper::Method::HEAD {
         *response.body_mut() = BoxBody::from(Bytes::new());
     }
     response

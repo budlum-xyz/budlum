@@ -1,0 +1,256 @@
+//! The plain content door: `GET /bud/<commitment>`.
+//!
+//! A B.U.D. object is content-addressed, so its HTTP face is the simplest
+//! a cache can meet: the commitment is the path and the `ETag`, the body
+//! never changes, and every response is marked immutable. A CDN in front of
+//! the gateway works without configuration. Range requests let a player
+//! seek in a large object without the gateway holding a session.
+//!
+//! Pure: a path, a header, a length in; a decision out. The gateway binary
+//! fetches the bytes (checked against the object's public content id, like
+//! every other response it serves) and applies these answers.
+
+use crate::bud::registry::ObjectKey;
+
+/// The path prefix of the content door.
+pub const BUD_PATH_PREFIX: &str = "/bud/";
+
+/// The commitment a `/bud/<commitment>` path names: 64 hex digits, an
+/// optional `0x`, and nothing after them.
+#[must_use]
+pub fn parse_bud_path(path: &str) -> Option<ObjectKey> {
+    let rest = path.strip_prefix(BUD_PATH_PREFIX)?;
+    let hex_part = rest.strip_prefix("0x").unwrap_or(rest);
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(hex_part, &mut key).ok()?;
+    if key == [0u8; 32] {
+        return None;
+    }
+    Some(key)
+}
+
+/// The strong `ETag` of a commitment: the commitment itself, quoted.
+#[must_use]
+pub fn etag(commitment: &ObjectKey) -> String {
+    format!("\"{}\"", hex::encode(commitment))
+}
+
+/// Whether an `If-None-Match` header already names `etag`: the client's
+/// copy is the object, and the answer is `304 Not Modified`.
+#[must_use]
+pub fn not_modified(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(header) = if_none_match else {
+        return false;
+    };
+    header.split(',').map(str::trim).any(|tag| {
+        tag == "*" || tag == etag || tag.strip_prefix("W/").is_some_and(|weak| weak == etag)
+    })
+}
+
+/// What a `Range` header asks of an object of known length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// The whole object (no header, or one this door does not narrow:
+    /// several ranges, another unit, a malformed value).
+    Full,
+    /// The bytes `start..=end`.
+    Partial {
+        /// The first byte.
+        start: u64,
+        /// The last byte, inclusive.
+        end: u64,
+    },
+    /// A range that starts past the end: `416 Range Not Satisfiable`.
+    Unsatisfiable,
+}
+
+impl ByteRange {
+    /// The byte slice of `body` this range selects.
+    #[must_use]
+    pub fn slice<'a>(&self, body: &'a [u8]) -> &'a [u8] {
+        match *self {
+            Self::Full | Self::Unsatisfiable => body,
+            Self::Partial { start, end } => {
+                let start = usize::try_from(start).unwrap_or(usize::MAX).min(body.len());
+                let end = usize::try_from(end)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1)
+                    .min(body.len());
+                &body[start..end.max(start)]
+            }
+        }
+    }
+}
+
+/// Read a `Range` header against an object of `len` bytes. One range only:
+/// `bytes=a-b`, `bytes=a-` and `bytes=-n`. Anything else is served whole,
+/// which RFC 9110 allows.
+#[must_use]
+pub fn parse_range(header: Option<&str>, len: u64) -> ByteRange {
+    let Some(value) = header.map(str::trim) else {
+        return ByteRange::Full;
+    };
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return ByteRange::Full;
+    };
+    let parse = |s: &str| -> Option<u64> {
+        let s = s.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
+    match (first.trim().is_empty(), last.trim().is_empty()) {
+        // bytes=-n: the last n bytes.
+        (true, false) => {
+            let Some(n) = parse(last) else {
+                return ByteRange::Full;
+            };
+            if n == 0 || len == 0 {
+                return ByteRange::Unsatisfiable;
+            }
+            let n = n.min(len);
+            ByteRange::Partial {
+                start: len - n,
+                end: len - 1,
+            }
+        }
+        // bytes=a-: from a to the end.
+        (false, true) => {
+            let Some(start) = parse(first) else {
+                return ByteRange::Full;
+            };
+            if start >= len {
+                return ByteRange::Unsatisfiable;
+            }
+            ByteRange::Partial {
+                start,
+                end: len - 1,
+            }
+        }
+        (false, false) => {
+            let (Some(start), Some(end)) = (parse(first), parse(last)) else {
+                return ByteRange::Full;
+            };
+            if end < start {
+                return ByteRange::Full;
+            }
+            if start >= len {
+                return ByteRange::Unsatisfiable;
+            }
+            ByteRange::Partial {
+                start,
+                end: end.min(len - 1),
+            }
+        }
+        (true, true) => ByteRange::Full,
+    }
+}
+
+/// The headers the content door adds to the content headers: the `ETag`,
+/// `Accept-Ranges`, and `Content-Range` for a partial or refused range.
+#[must_use]
+pub fn range_headers(commitment: &ObjectKey, range: ByteRange, len: u64) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("ETag".to_string(), etag(commitment)),
+        ("Accept-Ranges".to_string(), "bytes".to_string()),
+    ];
+    match range {
+        ByteRange::Full => {}
+        ByteRange::Partial { start, end } => {
+            headers.push((
+                "Content-Range".to_string(),
+                format!("bytes {start}-{end}/{len}"),
+            ));
+        }
+        ByteRange::Unsatisfiable => {
+            headers.push(("Content-Range".to_string(), format!("bytes */{len}")));
+        }
+    }
+    headers
+}
+
+/// The status a range answers with.
+#[must_use]
+pub const fn range_status(range: ByteRange) -> u16 {
+    match range {
+        ByteRange::Full => 200,
+        ByteRange::Partial { .. } => 206,
+        ByteRange::Unsatisfiable => 416,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_path_names_one_nonzero_commitment_and_nothing_else() {
+        let hex64 = "ab".repeat(32);
+        assert_eq!(parse_bud_path(&format!("/bud/{hex64}")), Some([0xab; 32]));
+        assert_eq!(parse_bud_path(&format!("/bud/0x{hex64}")), Some([0xab; 32]));
+        assert!(parse_bud_path(&format!("/bud/{hex64}/x")).is_none());
+        assert!(parse_bud_path(&format!("/bud/{}", "ab".repeat(31))).is_none());
+        assert!(parse_bud_path(&format!("/bud/{}", "00".repeat(32))).is_none());
+        assert!(parse_bud_path(&format!("/site/{hex64}")).is_none());
+        assert!(parse_bud_path(&format!("/bud/{}zz", "ab".repeat(31))).is_none());
+    }
+
+    #[test]
+    fn the_etag_is_the_commitment_and_a_matching_copy_is_not_modified() {
+        let tag = etag(&[1u8; 32]);
+        assert_eq!(tag, format!("\"{}\"", "01".repeat(32)));
+        assert!(not_modified(Some(&tag), &tag));
+        assert!(not_modified(Some(&format!("\"x\", {tag}")), &tag));
+        assert!(not_modified(Some(&format!("W/{tag}")), &tag));
+        assert!(not_modified(Some("*"), &tag));
+        assert!(!not_modified(Some("\"other\""), &tag));
+        assert!(!not_modified(None, &tag));
+    }
+
+    #[test]
+    fn ranges_select_bytes_and_refuse_only_what_starts_past_the_end() {
+        assert_eq!(parse_range(None, 10), ByteRange::Full);
+        assert_eq!(
+            parse_range(Some("bytes=2-4"), 10),
+            ByteRange::Partial { start: 2, end: 4 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=7-"), 10),
+            ByteRange::Partial { start: 7, end: 9 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-3"), 10),
+            ByteRange::Partial { start: 7, end: 9 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-30"), 10),
+            ByteRange::Partial { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=5-100"), 10),
+            ByteRange::Partial { start: 5, end: 9 }
+        );
+        assert_eq!(parse_range(Some("bytes=10-"), 10), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=0-1,4-5"), 10), ByteRange::Full);
+        assert_eq!(parse_range(Some("items=0-1"), 10), ByteRange::Full);
+        assert_eq!(parse_range(Some("bytes=4-2"), 10), ByteRange::Full);
+        let body = b"0123456789";
+        assert_eq!(ByteRange::Partial { start: 2, end: 4 }.slice(body), b"234");
+        assert_eq!(ByteRange::Full.slice(body), body);
+        assert_eq!(range_status(ByteRange::Partial { start: 0, end: 0 }), 206);
+        let headers = range_headers(&[1u8; 32], ByteRange::Partial { start: 2, end: 4 }, 10);
+        assert!(headers.contains(&("Content-Range".into(), "bytes 2-4/10".into())));
+        let refused = range_headers(&[1u8; 32], ByteRange::Unsatisfiable, 10);
+        assert!(refused.contains(&("Content-Range".into(), "bytes */10".into())));
+    }
+}

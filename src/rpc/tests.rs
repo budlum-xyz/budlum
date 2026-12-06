@@ -4886,4 +4886,86 @@ mod rpc_tests {
             -32602
         );
     }
+
+    #[tokio::test]
+    async fn swap_outbox_and_interop_doors_answer_and_refuse() {
+        use crate::settlement::swap::{execute_swap_tx, swap_id, SwapTx};
+
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let opener = crate::core::address::Address::from([1u8; 32]);
+        let counterparty = crate::core::address::Address::from([2u8; 32]);
+        blockchain.state.try_add_balance(&opener, 100).unwrap();
+        let salt = [5u8; 32];
+        execute_swap_tx(
+            &mut blockchain.state,
+            &crate::settlement::domains::SettlementTxContext {
+                sender: opener,
+                chain_id: 45262,
+                fee: 0,
+                bls: crate::cross_domain::external::IntakeState::production_bls,
+            },
+            &SwapTx::Open {
+                salt,
+                counterparty,
+                amount: 40,
+                hash_lock: Some([7u8; 32]),
+                payment: None,
+                timeout_height: 50,
+            },
+        )
+        .unwrap();
+        let id = swap_id(&opener, &salt);
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let swap = server
+            .get_swap(format!("0x{}", hex::encode(id)))
+            .await
+            .expect("bud_getSwap answers for an open swap");
+        assert_eq!(swap["swap"]["amount"], 40);
+        assert_eq!(swap["swap"]["refundable"], false);
+        assert_eq!(
+            server
+                .get_swap("0x1234".to_string())
+                .await
+                .expect_err("bud_getSwap refuses a short id")
+                .code(),
+            -32602
+        );
+
+        let outbox = server
+            .get_outbound_messages(1)
+            .await
+            .expect("bud_getOutboundMessages answers for an external chain");
+        assert_eq!(outbox["messages"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            server
+                .get_outbound_messages(4242)
+                .await
+                .expect_err("bud_getOutboundMessages refuses an in-tree domain")
+                .code(),
+            -32602
+        );
+
+        let forms = server
+            .interop_address("eip155:1:0xd8da6bf26964af9d7eed9e03e53415d37aa96045".to_string())
+            .await
+            .expect("bud_interopAddress answers for a CAIP-10 account");
+        assert_eq!(
+            forms["erc7930"],
+            "0x00010000010114d8da6bf26964af9d7eed9e03e53415d37aa96045"
+        );
+        let back = server
+            .interop_address(forms["erc7828"].as_str().unwrap().to_string())
+            .await
+            .expect("bud_interopAddress reads its own readable form");
+        assert_eq!(back["caip10"], forms["caip10"]);
+        assert_eq!(
+            server
+                .interop_address("not an address".to_string())
+                .await
+                .expect_err("bud_interopAddress refuses what no standard reads")
+                .code(),
+            -32602
+        );
+    }
 }

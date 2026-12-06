@@ -250,6 +250,24 @@ contract EvmLdfVerifierTest is Harness {
         assertEq(verifier.latestFinalHeight(), h, "a repeat is a no-op");
     }
 
+    /// Gas of the two writes a target pays for: a checkpoint and a committee
+    /// rotation. The budget is half a 30M block, so an update always fits
+    /// beside other traffic; `docs/EVM_LDF_GAS.md` records the measured values.
+    uint256 internal constant LDF_UPDATE_GAS_BUDGET = 15_000_000;
+
+    function test_prague_gas_checkpoint_and_rotation_stay_under_the_budget() public {
+        LdfProof memory p = LdfFixture.checkpoint();
+        uint256 before = gasleft();
+        verifier.submit(p);
+        uint256 checkpointGas = before - gasleft();
+        assertTrue(checkpointGas < LDF_UPDATE_GAS_BUDGET, "a checkpoint fits the budget");
+        LdfProof memory r = LdfFixture.rotationCheckpoint();
+        before = gasleft();
+        verifier.rotate(r, LdfFixture.rotation());
+        uint256 rotationGas = before - gasleft();
+        assertTrue(rotationGas < LDF_UPDATE_GAS_BUDGET, "a rotation fits the budget");
+    }
+
     function test_prague_a_weak_lane_a_is_not_final() public {
         LdfProof memory p = LdfFixture.weakLaneA();
         vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.NoQuorum.selector, uint8(0)));

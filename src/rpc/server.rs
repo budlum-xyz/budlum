@@ -3189,6 +3189,39 @@ impl BudlumApiServer for RpcServer {
         Ok(self.chain.get_fact(id).await)
     }
 
+    async fn get_swap(&self, swap_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = swap_id.strip_prefix("0x").unwrap_or(&swap_id);
+        let id: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "swap_id must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_swap(id).await)
+    }
+
+    async fn get_outbound_messages(
+        &self,
+        target: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if crate::core::transaction::ExternalChain::from_domain_id(target).is_none() {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "target must be an external chain domain",
+                None::<()>,
+            ));
+        }
+        Ok(self.chain.get_outbound_messages(target).await)
+    }
+
+    async fn interop_address(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        crate::unification::interop::interop_json(&address)
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_checkpoint_proof(
         &self,
         height: Option<u64>,

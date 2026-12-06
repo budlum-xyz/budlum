@@ -1,0 +1,41 @@
+# Standards Budlum speaks
+
+Budlum names its domains, accounts, orders and messages in the forms other
+chains and wallets already read. This page maps each standard to the code that
+implements it and the test that pins it.
+
+| Standard | What it is in Budlum | Code | Pinned by |
+|---|---|---|---|
+| CAIP-2 | A domain's outside name (`eip155:1`, `bip122:…`, `solana:…`); the hub is `budlum:<chain id>`. Domain records bind one CAIP-2 id each. | `src/unification/interop.rs` (`ChainId`), `src/domain/registry.rs` (`domain_id_by_caip2`) | `caip_ids_parse_print_and_refuse_their_grammar` |
+| CAIP-10 | An account's outside name: `namespace:reference:address`. | `src/unification/interop.rs` (`AccountId`) | same |
+| ERC-7930 | The binary interoperable address hub messages to EVM and Solana carry: version, CAIP-350 chain type, chain reference, address. | `to_erc7930`, `from_erc7930`; `BudlumGateway.interopAddress` | `the_erc7930_form_matches_the_standards_example_and_round_trips`, `test_erc7786_interop_address_is_the_erc7930_form` |
+| ERC-7828 | The readable form `address@namespace:reference#checksum`; the checksum catches a mistyped chain. | `to_erc7828`, `from_erc7828` | `the_readable_form_catches_a_wrong_chain` |
+| ERC-7683 | A relayer intent seen as a cross-chain order, so existing solver networks can fill it. | `erc7683_order` | `an_external_transaction_intent_is_an_erc7683_order` |
+| ERC-7786 | Hub messaging behind the standard gateway interface: `sendMessage` out, `receiveMessage` in, delivery proven against the Budlum finality verifier. | `contracts/erc7786/BudlumGateway.sol`, `erc7786_payload_hash` | `contracts/test/Erc7786Gateway.t.sol` |
+| IBC v2 | Cosmos chains verify the hub with the `wasm-ldf` light client (both LDF lanes; closed where the host offers no BLS12-381 pairing). | `contracts/object-layer/cosmwasm/src/verifier.rs` | its fixture tests |
+| EIP-2537 | The BLS12-381 precompiles the `evm-ldf` verifier checks lane A with. | `contracts/lib/BudlumBls.sol` | `test_prague_*` |
+
+`bud_interopAddress` gives one account in all three address forms; it reads
+any of them.
+
+## No custody
+
+Value crosses chains without a vault (`src/settlement/swap.rs`,
+`src/settlement/outbox.rs`, `src/cross_domain/bridge_tx.rs`):
+
+* chains that run the hub verifier: proof-carrying objects and remote
+  accounts (`BudlumRemoteAccountFactory`);
+* chains that cannot (Bitcoin): hash-locked or fact-closed swaps; the hub side
+  closes by itself once the other chain's payment is a live fact;
+* lock-and-mint opens per source domain only once its ceiling is installed by
+  a two-lane governance action.
+
+A message to an external chain that is never taken in is refunded by an
+absence proof (an empty inbox slot past its deadline), with no keeper.
+
+## Web2 doors
+
+| Door | Where |
+|---|---|
+| `GET /bud/<commitment>`: immutable cache, `ETag` = commitment, single byte ranges | `src/web_gateway/content_path.rs`, `src/bin/budlum-gateway.rs` |
+| `.bud` sites by host name | `src/web_gateway/` |

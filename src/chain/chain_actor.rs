@@ -248,6 +248,16 @@ pub enum ChainCommand {
         crate::settlement::registries::FactId,
         oneshot::Sender<serde_json::Value>,
     ),
+    /// One open swap.
+    GetSwap(
+        crate::settlement::swap::SwapId,
+        oneshot::Sender<serde_json::Value>,
+    ),
+    /// The messages in flight to an external domain.
+    GetOutboundMessages(
+        crate::domain::types::DomainId,
+        oneshot::Sender<serde_json::Value>,
+    ),
     /// The LDF checkpoint proof for a client without a node.
     GetLdfCheckpointProof(
         Option<u64>,
@@ -1516,6 +1526,28 @@ impl ChainHandle {
     pub async fn get_fact(&self, id: crate::settlement::registries::FactId) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetFact(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// One open swap (`bud_getSwap`).
+    pub async fn get_swap(&self, id: crate::settlement::swap::SwapId) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetSwap(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The messages in flight to `target` (`bud_getOutboundMessages`).
+    pub async fn get_outbound_messages(
+        &self,
+        target: crate::domain::types::DomainId,
+    ) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetOutboundMessages(target, tx))
+            .await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
@@ -3242,6 +3274,18 @@ impl ChainActor {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
                         &self.blockchain.state,
                         &id,
+                    ));
+                }
+                ChainCommand::GetSwap(id, tx) => {
+                    let _ = tx.send(crate::settlement::swap::swap_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
+                }
+                ChainCommand::GetOutboundMessages(target, tx) => {
+                    let _ = tx.send(crate::settlement::outbox::outbound_json(
+                        &self.blockchain.state,
+                        target,
                     ));
                 }
                 ChainCommand::GetLdfCheckpointProof(height, tx) => {

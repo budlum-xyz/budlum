@@ -154,6 +154,27 @@ pub trait BudlumApi {
     #[method(name = "bud_getFact")]
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// One open swap by its 32-byte id (hex): opener, counterparty, amount,
+    /// hash lock, the other chain's payment it waits for, and whether its
+    /// timeout passed. `swap: null` once it closed or for an unknown id.
+    #[method(name = "bud_getSwap")]
+    async fn get_swap(&self, swap_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The messages in flight to the external domain `target`: each with
+    /// the digest and inbox key its receiver writes, its deadline, and the
+    /// value its delivery pays or its absence refunds.
+    #[method(name = "bud_getOutboundMessages")]
+    async fn get_outbound_messages(
+        &self,
+        target: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// One account in every standard form: CAIP-10, ERC-7930 binary and
+    /// ERC-7828 readable. Accepts any of the three.
+    #[method(name = "bud_interopAddress")]
+    async fn interop_address(&self, address: String)
+        -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The proof of the LDF checkpoint at `height` (the last certified one
     /// when omitted) for a client that runs no node: the certificate with
     /// both lanes' signatures, the two lane sets that signed it and, at a
