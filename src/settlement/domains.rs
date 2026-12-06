@@ -124,6 +124,12 @@ pub enum SettlementTx {
     /// Record a deep lock. Its checkpoint must already hold a recorded
     /// certificate and the bridge rule must hold against the previous lock.
     DeepLock(Box<crate::consensus::ldf::deep_lock::DeepLock>),
+    /// Open, claim or refund a swap with a chain that cannot verify the
+    /// hub: a hash lock or the other chain's payment fact closes it.
+    Swap(Box<crate::settlement::swap::SwapTx>),
+    /// Send a message to an external domain, or settle one by its delivery
+    /// fact or its absence proof.
+    Outbox(Box<crate::settlement::outbox::OutboxTx>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -2179,6 +2185,12 @@ pub fn execute_settlement_tx(
                 .apply_deep_lock(lock, params.deep_lock_interval, params.finality_policy_id)
                 .map(|_| ())
                 .map_err(|e| SettlementTxError::Refused(format!("{e:?}")))
+        }
+        SettlementTx::Swap(swap_tx) => {
+            crate::settlement::swap::execute_swap_tx(state, ctx, swap_tx)
+        }
+        SettlementTx::Outbox(outbox_tx) => {
+            crate::settlement::outbox::execute_outbox_tx(state, ctx, outbox_tx)
         }
     }
 }

@@ -4669,6 +4669,14 @@ impl AccountState {
                      the anchor is installed by the GovernanceAction path"
                 );
             }
+            ProposalType::InstallBridgeCeiling { domain_id, .. } => {
+                // Applied by the executor's `GovernanceAction::InstallBridgeCeiling`
+                // arm inside block execution, like `PinExternalAnchor`.
+                tracing::warn!(
+                    "InstallBridgeCeiling for domain {domain_id} reached execute_proposal; \
+                     the ceiling is installed by the GovernanceAction path"
+                );
+            }
             ProposalType::BnsSetBaseCost { base_cost } => {
                 match self.bns_registry.set_base_cost(*base_cost) {
                     Ok(()) => {
@@ -5250,7 +5258,9 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.total_pool_deposit_supply()))
             .and_then(|v| v.checked_add(self.proof_market.total_locked_supply()))
             .and_then(|v| v.checked_add(self.settlement.relayer_policy.total_escrowed_supply()))
-            .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()));
+            .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()))
+            .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
+            .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()));
         match total {
             Some(total) => total,
             None => panic!("committed supply arithmetic overflowed u128"),

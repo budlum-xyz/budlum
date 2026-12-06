@@ -5658,6 +5658,27 @@ impl Executor {
                         .set_base_cost(base_cost)
                         .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
                 }
+                crate::core::governance::GovernanceAction::InstallBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => {
+                    if state.settlement.domains.get(domain_id).is_none() {
+                        return Err(BudlumError::validation(
+                            "bridge_ceiling",
+                            format!("domain {domain_id} is not registered"),
+                        ));
+                    }
+                    state
+                        .bridge_state
+                        .economic_guard
+                        .configure_domain(domain_id, policy, None)
+                        .map_err(|e| BudlumError::validation("bridge_ceiling", e.to_string()))?;
+                    tracing::info!(
+                        "Installed bridge ceiling: domain={domain_id} justification={}",
+                        hex::encode(justification_hash)
+                    );
+                }
                 crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
                 | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
                 | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }

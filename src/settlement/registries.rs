@@ -122,6 +122,20 @@ pub struct SettlementRegistries {
     /// the serialization and from the root.
     #[serde(default, skip_serializing_if = "FactLedger::is_empty")]
     pub facts: FactLedger,
+    /// Hash-locked and fact-closed swaps with chains that cannot verify the
+    /// hub. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::swap::SwapBook::is_empty"
+    )]
+    pub swaps: crate::settlement::swap::SwapBook,
+    /// Messages in flight to external domains, settled by delivery or
+    /// absence facts. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::outbox::ExternalOutbox::is_empty"
+    )]
+    pub outbox: crate::settlement::outbox::ExternalOutbox,
 }
 
 impl SettlementRegistries {
@@ -296,6 +310,16 @@ impl SettlementRegistries {
         if !self.facts.is_empty() {
             fields.push(b"BDLM_FACTS_V1");
             fields.push(&facts);
+        }
+        let swaps = self.swaps.root();
+        if !self.swaps.is_empty() {
+            fields.push(b"BDLM_SWAPS_V1");
+            fields.push(&swaps);
+        }
+        let outbox = self.outbox.root();
+        if !self.outbox.is_empty() {
+            fields.push(b"BDLM_OUTBOX_V1");
+            fields.push(&outbox);
         }
         hash_fields_bytes(&fields)
     }

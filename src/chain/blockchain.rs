@@ -2809,6 +2809,13 @@ impl Blockchain {
         )
     }
 
+    /// Test harness only: open lock-and-mint for `domain` as an
+    /// `InstallBridgeCeiling` decision would.
+    #[cfg(test)]
+    pub fn install_test_bridge_ceiling(&mut self, domain: crate::domain::DomainId) {
+        crate::cross_domain::bridge_tx::install_test_ceiling(&mut self.state, domain);
+    }
+
     /// Test harness only: the body of the `BridgeTx::Mint` door without the
     /// carrier bond. The block hash stays mandatory (security audit).
     ///

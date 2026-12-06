@@ -9,10 +9,12 @@ pub mod hub_echo;
 pub mod hub_gate;
 pub mod liquidation_proof;
 pub mod notary;
+pub mod outbox;
 pub mod proof_market;
 pub mod proof_verifier;
 pub mod registries;
 pub mod shared_security;
+pub mod swap;
 pub mod universal_finality;
 
 pub use commitment_tree::merkle_root;

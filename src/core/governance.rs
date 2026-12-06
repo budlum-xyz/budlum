@@ -75,6 +75,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
+        | ProposalType::InstallBridgeCeiling { .. }
         | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
@@ -351,6 +352,16 @@ pub enum ProposalType {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Install or replace the bridge ceiling of a source domain: the
+    /// per-window value a lock-and-mint from that domain may create, sized
+    /// from the domain's slashable backing. A mint from a domain without an
+    /// installed ceiling is refused on every chain, so this decision is the
+    /// only way lock-and-mint opens for a domain.
+    InstallBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
+    },
 }
 
 impl ProposalType {
@@ -363,7 +374,8 @@ impl ProposalType {
         match self {
             Self::UnfreezeConsensusDomain { .. }
             | Self::PoaAddAdmin { .. }
-            | Self::PoaRemoveAdmin { .. } => GatedAction::DomainRegistry,
+            | Self::PoaRemoveAdmin { .. }
+            | Self::InstallBridgeCeiling { .. } => GatedAction::DomainRegistry,
             _ => GatedAction::GovernanceParam,
         }
     }
@@ -833,6 +845,30 @@ impl GovernanceState {
                 // live price, which the proposal cannot know at submission.
                 crate::bns::BnsRegistry::check_base_cost_bounds(*base_cost)?;
             }
+            ProposalType::InstallBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if *domain_id == 0 {
+                    return Err("InstallBridgeCeiling: domain 0 is the hub".into());
+                }
+                if justification_hash == &[0u8; 32] {
+                    return Err("InstallBridgeCeiling justification_hash must be non-zero".into());
+                }
+                if matches!(
+                    policy.backing,
+                    crate::cross_domain::external::spec::SecurityBacking::None
+                ) {
+                    return Err(
+                        "InstallBridgeCeiling: a ceiling with no backing is zero; name the \
+                         domain's slashable backing"
+                            .into(),
+                    );
+                }
+                crate::cross_domain::economic_guard::validate_policy(policy)
+                    .map_err(|e| format!("InstallBridgeCeiling: {e}"))?;
+            }
             _ => {}
         }
 
@@ -1055,6 +1091,15 @@ impl GovernanceState {
                         base_cost: *base_cost,
                     })
                 }
+                ProposalType::InstallBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => Some(GovernanceAction::InstallBridgeCeiling {
+                    domain_id: *domain_id,
+                    policy: policy.clone(),
+                    justification_hash: *justification_hash,
+                }),
                 // Applied (and marked Executed) by the account state at the
                 // epoch boundary, see the doc comment.
                 ProposalType::ChangeBaseFee(_)
@@ -1146,10 +1191,64 @@ pub enum GovernanceAction {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Install a source domain's bridge ceiling (see
+    /// [`ProposalType::InstallBridgeCeiling`]). Applied in block execution.
+    InstallBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
+    },
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_bridge_ceiling_needs_a_backing_a_justification_and_a_domain() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([7u8; 32]);
+        let backed = DomainCeilingPolicy {
+            backing: SecurityBacking::Work {
+                difficulty_bits: 20,
+            },
+            work_window_cap_atoms: 1_000_000,
+            ..DomainCeilingPolicy::default()
+        };
+        let install = |domain_id, policy: &DomainCeilingPolicy, justification_hash| {
+            ProposalType::InstallBridgeCeiling {
+                domain_id,
+                policy: policy.clone(),
+                justification_hash,
+            }
+        };
+        assert!(gov
+            .create_proposal(proposer, install(0, &backed, [1; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, install(5, &backed, [0; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(
+                proposer,
+                install(5, &DomainCeilingPolicy::default(), [1; 32]),
+                0,
+                10
+            )
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, install(5, &backed, [1; 32]), 0, 10)
+            .is_ok());
+        assert_eq!(
+            activation_delay_epochs(&install(5, &backed, [1; 32])),
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        );
+        assert_eq!(
+            install(5, &backed, [1; 32]).gated_action(),
+            crate::settlement::universal_finality::GatedAction::DomainRegistry
+        );
+    }
 
     #[test]
     fn a_proposal_needs_two_thirds_of_each_lane_separately() {

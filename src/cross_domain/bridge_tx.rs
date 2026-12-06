@@ -505,16 +505,17 @@ pub fn mint_from_verified_event(
     state
         .ensure_mint_headroom(minted)
         .map_err(|e| format!("Bridge mint: {e}"))?;
-    // Any transfer claiming origin on an anchored external consensus domain
-    // must pass an explicitly configured BridgeEconomicGuard policy rather than
-    // falling through the internal-domain bypass.
-    if state.external_roots.contains_key(&message.source_domain) {
-        state
-            .bridge_state
-            .economic_guard
-            .ensure_domain_configured(message.source_domain)
-            .map_err(|e| e.to_string())?;
-    }
+    // Lock-and-mint is not the primary value path: it opens for a source
+    // domain only once that domain's ceiling is installed (a two-lane
+    // governance decision, `InstallBridgeCeiling`), on every chain. Without
+    // it the mint is refused, internal and external domains alike.
+    state
+        .bridge_state
+        .economic_guard
+        .ensure_domain_configured(message.source_domain)
+        .map_err(|e| {
+            format!("Bridge mint closed until the source domain's ceiling is installed: {e}")
+        })?;
     ensure_relay_credits_fit(
         state,
         (transfer.recipient, final_amount.get()),
@@ -1367,6 +1368,30 @@ pub fn enable_chain_economic_guard_mode(state: &mut AccountState, chain_id: u64)
     strict
 }
 
+/// Test support: install a work-backed bridge ceiling for `domain`, the
+/// state an `InstallBridgeCeiling` decision leaves, so a test that is about
+/// another part of the mint path can open lock-and-mint for its domain.
+#[cfg(test)]
+pub(crate) fn install_test_ceiling(state: &mut AccountState, domain: DomainId) {
+    use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+    use crate::cross_domain::external::spec::SecurityBacking;
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(
+            domain,
+            DomainCeilingPolicy {
+                backing: SecurityBacking::Work { difficulty_bits: 1 },
+                work_window_cap_atoms: u128::from(u64::MAX),
+                min_work_difficulty_bits: 0,
+                window_blocks: 100,
+                ..DomainCeilingPolicy::default()
+            },
+            None,
+        )
+        .expect("a test ceiling is within the bounds");
+}
+
 /// Apply one bridge write to `state`.
 ///
 /// # Errors
@@ -1778,7 +1803,8 @@ mod tests {
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
-        // 2. Mint via execute_bridge_tx on target domain.
+        // 2. Mint via execute_bridge_tx on target domain. Lock-and-mint is
+        // closed for domain 10 until its ceiling is installed.
         let proven_lock = ProvenBridgeEvent {
             domain: 10,
             height: 1,
@@ -1787,6 +1813,18 @@ mod tests {
             event: lock_event,
             proof: d10_proof,
         };
+        let closed = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(proven_lock.clone())),
+        )
+        .unwrap_err();
+        assert!(
+            closed.to_string().contains("ceiling is installed"),
+            "{closed}"
+        );
+        assert_eq!(state.get_balance(&recipient), FEE);
+        install_test_ceiling(&mut state, 10);
         execute_bridge_tx(
             &mut state,
             &ctx(carrier),

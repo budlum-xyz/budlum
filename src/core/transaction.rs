@@ -4450,6 +4450,18 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 .unwrap_or_else(|_| b"budlum/deep-lock/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
+        SettlementTx::Swap(swap_tx) => {
+            put_u8(out, 14);
+            let bytes = bincode::serialize(swap_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/swap/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::Outbox(outbox_tx) => {
+            put_u8(out, 15);
+            let bytes = bincode::serialize(outbox_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/outbox/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
     }
 }
 
