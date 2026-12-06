@@ -249,7 +249,7 @@ pub enum ProposalType {
     /// Anti-replay: proposal id itself is unique and executed only once (Passed->Executed).
     /// Award the governance verification badge to a `budlum.xyz` app.
     ///
-    /// Distinct from `BudlumxyzAttestApp`, which is the developer's own
+    /// Distinct from `AppRegistryAttestApp`, which is the developer's own
     /// ownership claim. This one is the audited badge, and it moves only
     /// through a vote because the whole point of `verified` is that somebody
     /// other than the developer stood behind it.

@@ -1360,7 +1360,7 @@ pub fn authorize_issue_consent_in(
 /// they are identity semantics, not plumbing: `from` must BE the subject
 /// being registered, the issuer revoking, or the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
-/// `BudlumxyzAttestApp` refused for the same reason, in this same tree.
+/// `AppRegistryAttestApp` refused for the same reason, in this same tree.
 ///
 /// The domain this runs on is passed in, not assumed: the registry's `PoA`
 /// gate still decides, so an executor wired to the wrong domain fails at

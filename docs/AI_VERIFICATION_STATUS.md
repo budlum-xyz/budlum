@@ -69,10 +69,10 @@ compares the two, so it could never succeed. Measured, with everything else
 already lining up:
 
 ```
-program_hash esit mi -> true      (verifier rebuilt the program)
-pi hash esit mi      -> true      (public inputs matched byte for byte)
-pi.initial_state_root == turetilen -> true
-SONUC: Err("execution proof program_hash != public_inputs.program_hash")
+program_hash equal  -> true      (verifier rebuilt the program)
+pi hash equal       -> true      (public inputs matched byte for byte)
+pi.initial_state_root == derived -> true
+RESULT: Err("execution proof program_hash != public_inputs.program_hash")
 ```
 
 `stark_program_hash_from_words` is now the one the proof and the registration

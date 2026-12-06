@@ -120,12 +120,13 @@ fn quantum_meet(a: QuantumClass, b: QuantumClass) -> QuantumClass {
 
 /// Length of the canonical assurance-bundle encoding.
 ///
-/// Exposed for implementations of the published assurance-bundle standard.
+/// This is exposed for implementations of the published assurance-bundle
+/// standard.
 pub const GUARANTEE_WIRE_LEN: usize = 17;
 
 /// Why a byte string is not a canonical assurance-bundle encoding.
 ///
-/// Exposed for consumers that receive the bundle as bytes.
+/// This is exposed for consumers that receive the bundle as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuaranteeWireError {
     /// The encoding is exactly [`GUARANTEE_WIRE_LEN`] bytes.
@@ -1106,22 +1107,32 @@ impl FinalityGuarantee {
             QuantumClass::Lattice => 1,
             QuantumClass::Hash => 2,
         };
-        let mut out = [0u8; GUARANTEE_WIRE_LEN];
-        out[0] = rev_tag;
-        out[1..9].copy_from_slice(&rev_param.to_be_bytes());
-        out[9] = quantum_tag;
-        out[10] = u8::from(self.attestation.state_root);
-        out[11] = u8::from(self.attestation.tx_root);
-        out[12] = u8::from(self.attestation.event_root);
-        out[13] = u8::from(self.attestation.parent);
-        out[14] = u8::from(self.slashable_backing);
-        out[15..17].copy_from_slice(&self.fault_tolerance_bps.to_be_bytes());
-        out
+        let [p0, p1, p2, p3, p4, p5, p6, p7] = rev_param.to_be_bytes();
+        let [f0, f1] = self.fault_tolerance_bps.to_be_bytes();
+        [
+            rev_tag,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            quantum_tag,
+            u8::from(self.attestation.state_root),
+            u8::from(self.attestation.tx_root),
+            u8::from(self.attestation.event_root),
+            u8::from(self.attestation.parent),
+            u8::from(self.slashable_backing),
+            f0,
+            f1,
+        ]
     }
 
     /// Decode the 17-byte canonical encoding, refusing every byte string
-    /// [`Self::wire_bytes`] cannot produce. Exposed for consumers that receive
-    /// the bundle as bytes.
+    /// [`Self::wire_bytes`] cannot produce. This is exposed for consumers that
+    /// receive the bundle as bytes.
     ///
     /// # Errors
     ///
@@ -1132,10 +1143,10 @@ impl FinalityGuarantee {
         let bytes: &[u8; GUARANTEE_WIRE_LEN] = bytes
             .try_into()
             .map_err(|_| GuaranteeWireError::Length(bytes.len()))?;
-        let mut param = [0u8; 8];
-        param.copy_from_slice(&bytes[1..9]);
-        let param = u64::from_be_bytes(param);
-        let reversibility = match bytes[0] {
+        let [rev_tag, p0, p1, p2, p3, p4, p5, p6, p7, quantum_tag, state_root, tx_root, event_root, parent, slashable, f0, f1] =
+            *bytes;
+        let param = u64::from_be_bytes([p0, p1, p2, p3, p4, p5, p6, p7]);
+        let reversibility = match rev_tag {
             0 => FinalityReversibility::ProbabilisticWork {
                 confirmations: param,
             },
@@ -1143,25 +1154,26 @@ impl FinalityGuarantee {
                 min_samples: u16::try_from(param)
                     .map_err(|_| GuaranteeWireError::SampleCountTooWide(param))?,
             },
-            2 | 3 if param != 0 => return Err(GuaranteeWireError::StrayParameter(bytes[0])),
+            2 | 3 if param != 0 => return Err(GuaranteeWireError::StrayParameter(rev_tag)),
             2 => FinalityReversibility::DeterministicQuorum,
             3 => FinalityReversibility::CryptographicValidity,
             tag => return Err(GuaranteeWireError::ReversibilityTag(tag)),
         };
-        let quantum_posture = match bytes[9] {
+        let quantum_posture = match quantum_tag {
             0 => QuantumClass::Classical,
             1 => QuantumClass::Lattice,
             2 => QuantumClass::Hash,
             tag => return Err(GuaranteeWireError::QuantumTag(tag)),
         };
-        let flag = |at: usize| -> Result<bool, GuaranteeWireError> {
-            match bytes[at] {
+        // The flag bytes sit at offsets 10 to 14 of the encoding.
+        let flag = |at: usize, value: u8| -> Result<bool, GuaranteeWireError> {
+            match value {
                 0 => Ok(false),
                 1 => Ok(true),
                 other => Err(GuaranteeWireError::Flag { at, value: other }),
             }
         };
-        let fault_tolerance_bps = u16::from_be_bytes([bytes[15], bytes[16]]);
+        let fault_tolerance_bps = u16::from_be_bytes([f0, f1]);
         if fault_tolerance_bps > BPS_SCALE {
             return Err(GuaranteeWireError::FaultTolerance(fault_tolerance_bps));
         }
@@ -1169,12 +1181,12 @@ impl FinalityGuarantee {
             reversibility,
             quantum_posture,
             attestation: CommitmentAttestation {
-                state_root: flag(10)?,
-                tx_root: flag(11)?,
-                event_root: flag(12)?,
-                parent: flag(13)?,
+                state_root: flag(10, state_root)?,
+                tx_root: flag(11, tx_root)?,
+                event_root: flag(12, event_root)?,
+                parent: flag(13, parent)?,
             },
-            slashable_backing: flag(14)?,
+            slashable_backing: flag(14, slashable)?,
             fault_tolerance_bps,
         })
     }
@@ -1916,6 +1928,9 @@ impl GlobalFinalityCertificate {
     }
 
     /// Attach the locked dual finality record and re-seal the digest over it.
+    ///
+    /// WIRING: unwired - the lane engines attach the record when the work lane
+    /// and the block lock land; until then only `verify_integrity` re-applies it.
     ///
     /// The record enters the preimage after every field of the version 1
     /// digest, as `0x01 || co_finality_digest`; a certificate without one keeps

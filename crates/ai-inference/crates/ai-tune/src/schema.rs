@@ -144,8 +144,8 @@ pub fn tr_ratio_estimate(records: &[InstructionRecord]) -> f64 {
     }
     // The twelve letters of the Turkish alphabet outside ASCII, as escapes.
     let tr_markers = [
-        '\u{11F}', '\u{11E}', '\u{FC}', '\u{DC}', '\u{15F}', '\u{15E}', '\u{131}', '\u{130}', '\u{F6}',
-        '\u{D6}', '\u{E7}', '\u{C7}',
+        '\u{11F}', '\u{11E}', '\u{FC}', '\u{DC}', '\u{15F}', '\u{15E}', '\u{131}', '\u{130}',
+        '\u{F6}', '\u{D6}', '\u{E7}', '\u{C7}',
     ];
     let mut tr = 0usize;
     for r in records {

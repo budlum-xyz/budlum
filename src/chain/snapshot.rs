@@ -1104,7 +1104,7 @@ impl StateSnapshotV2 {
     ///
     /// Returns an error when a hashed field does not serialize. There is no
     /// stand-in digest.
-    pub fn try_calculate_digest(&self) -> Result<[u8; 32], String> {
+    fn try_calculate_digest(&self) -> Result<[u8; 32], String> {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         // Schema-4 domain-separation prefix. A root change is never made on
@@ -3370,7 +3370,7 @@ mod tests {
             restored.settlement.is_none(),
             "the schema-10 settlement registries were fabricated from a blob that never carried them"
         );
-        // v2 + v3 alanlarinin tumu verisiyle tasindi.
+        // Every v2 and v3 field is carried with its data.
         let mut preserved = SCHEMA2_FIELDS.to_vec();
         preserved.extend([
             "tokenomics",

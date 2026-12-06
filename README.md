@@ -560,7 +560,7 @@ with no default for a new family.
 | [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | The testnet launch gates and the evidence each one has |
 | [docs/audit/FINDINGS.md](docs/audit/FINDINGS.md) | Every finding the tree has acted on, its state and its test |
 | [docs/audit/THREAT_MATRIX.md](docs/audit/THREAT_MATRIX.md) | Failure modes, the control against each and how an operator sees it |
-| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | The quantum attacker model and which accounts are bound to a recovery key |
+| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | The attacker model behind the signature and hash choices, and which accounts are bound to a recovery key |
 
 ---
 

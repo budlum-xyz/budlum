@@ -74,7 +74,7 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy IMAGE SARIF yukle (Security sekmesi)
+      - name: Upload Trivy IMAGE SARIF (Security tab)
         if: always()
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:

@@ -300,7 +300,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::BudlumxyzRegisterApp {
+            TransactionType::AppRegistryRegisterApp {
                 name,
                 category,
                 website_url,
@@ -316,7 +316,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::BudlumxyzAttestApp { app_id } => (
+            TransactionType::AppRegistryAttestApp { app_id } => (
                 pb::ProtoTransactionType::HubAttestApp as i32,
                 Some(pb::proto_transaction::TypePayload::HubAttestApp(
                     pb::ProtoHubAttestApp { app_id: *app_id },
@@ -424,7 +424,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::RegisterFiliz { commitment, length } => (
+            TransactionType::RegisterHashChainElection { commitment, length } => (
                 pb::ProtoTransactionType::RegisterFiliz as i32,
                 Some(pb::proto_transaction::TypePayload::RegisterFiliz(
                     pb::ProtoFilizRegistration {
@@ -448,7 +448,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     pb::ProtoRoleBond { role: *role },
                 )),
             ),
-            TransactionType::Vault(vault_tx) => (
+            TransactionType::NftFolders(vault_tx) => (
                 pb::ProtoTransactionType::Vault as i32,
                 Some(pb::proto_transaction::TypePayload::Vault(
                     pb::ProtoVaultTx {
@@ -643,7 +643,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::PollenRegisterDataAsset(asset) => (
+            TransactionType::DataMarketRegisterDataAsset(asset) => (
                 pb::ProtoTransactionType::PollenRegisterDataAsset as i32,
                 Some(pb::proto_transaction::TypePayload::PollenRegisterDataAsset(
                     pb::ProtoPollenDataAsset {
@@ -651,7 +651,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::PollenAuthorizeSale(authorization) => (
+            TransactionType::DataMarketAuthorizeSale(authorization) => (
                 pb::ProtoTransactionType::PollenAuthorizeSale as i32,
                 Some(pb::proto_transaction::TypePayload::PollenAuthorizeSale(
                     pb::ProtoPollenSaleAuthorization {
@@ -659,7 +659,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::PollenGrantAccess(grant) => (
+            TransactionType::DataMarketGrantAccess(grant) => (
                 pb::ProtoTransactionType::PollenGrantAccess as i32,
                 Some(pb::proto_transaction::TypePayload::PollenGrantAccess(
                     pb::ProtoPollenAccessGrant {
@@ -667,7 +667,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::PollenRevokeGrant(grant_id) => (
+            TransactionType::DataMarketRevokeGrant(grant_id) => (
                 pb::ProtoTransactionType::PollenRevokeGrant as i32,
                 Some(pb::proto_transaction::TypePayload::PollenRevokeGrant(
                     pb::ProtoPollenId {
@@ -675,7 +675,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::PollenRevokeDataAsset(asset_id) => (
+            TransactionType::DataMarketRevokeDataAsset(asset_id) => (
                 pb::ProtoTransactionType::PollenRevokeDataAsset as i32,
                 Some(pb::proto_transaction::TypePayload::PollenRevokeDataAsset(
                     pb::ProtoPollenId {
@@ -1379,19 +1379,19 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::HubRegisterApp => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::HubRegisterApp(p)) => p,
-                    _ => return Err("Missing or mismatched BudlumxyzRegisterApp payload".into()),
+                    _ => return Err("Missing or mismatched AppRegistryRegisterApp payload".into()),
                 };
                 let manifest_id = if payload.manifest_id.is_empty() {
                     None
                 } else {
                     if payload.manifest_id.len() != 32 {
-                        return Err("BudlumxyzRegisterApp manifest_id must be 32 bytes".into());
+                        return Err("AppRegistryRegisterApp manifest_id must be 32 bytes".into());
                     }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&payload.manifest_id);
                     Some(crate::storage::content_id::ContentId(arr))
                 };
-                TransactionType::BudlumxyzRegisterApp {
+                TransactionType::AppRegistryRegisterApp {
                     name: payload.name,
                     category: convert_proto_to_app_category(payload.category)?,
                     website_url: payload.website_url,
@@ -1401,9 +1401,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::HubAttestApp => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::HubAttestApp(p)) => p,
-                    _ => return Err("Missing or mismatched BudlumxyzAttestApp payload".into()),
+                    _ => return Err("Missing or mismatched AppRegistryAttestApp payload".into()),
                 };
-                TransactionType::BudlumxyzAttestApp {
+                TransactionType::AppRegistryAttestApp {
                     app_id: payload.app_id,
                 }
             }
@@ -1518,11 +1518,15 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::RegisterFiliz => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::RegisterFiliz(p)) => p,
-                    _ => return Err("Missing or mismatched RegisterFiliz payload".into()),
+                    _ => {
+                        return Err("Missing or mismatched RegisterHashChainElection payload".into())
+                    }
                 };
-                let commitment = <[u8; 32]>::try_from(payload.commitment.as_slice())
-                    .map_err(|_| "RegisterFiliz commitment is not 32 bytes".to_string())?;
-                TransactionType::RegisterFiliz {
+                let commitment =
+                    <[u8; 32]>::try_from(payload.commitment.as_slice()).map_err(|_| {
+                        "RegisterHashChainElection commitment is not 32 bytes".to_string()
+                    })?;
+                TransactionType::RegisterHashChainElection {
                     commitment,
                     length: payload.length,
                 }
@@ -1551,7 +1555,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::Vault(p)) => p,
                     _ => return Err("Missing or mismatched Vault payload".into()),
                 };
-                TransactionType::Vault(decode_tx_payload(&payload.data, "VaultTx")?)
+                TransactionType::NftFolders(decode_tx_payload(&payload.data, "VaultTx")?)
             }
             pb::ProtoTransactionType::Storage => {
                 let payload = match proto.type_payload {
@@ -1897,9 +1901,13 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::PollenRegisterDataAsset => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::PollenRegisterDataAsset(p)) => p,
-                    _ => return Err("Missing or mismatched PollenRegisterDataAsset payload".into()),
+                    _ => {
+                        return Err(
+                            "Missing or mismatched DataMarketRegisterDataAsset payload".into()
+                        )
+                    }
                 };
-                TransactionType::PollenRegisterDataAsset(decode_tx_payload(
+                TransactionType::DataMarketRegisterDataAsset(decode_tx_payload(
                     &payload.data,
                     "DataAsset",
                 )?)
@@ -1907,9 +1915,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::PollenAuthorizeSale => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::PollenAuthorizeSale(p)) => p,
-                    _ => return Err("Missing or mismatched PollenAuthorizeSale payload".into()),
+                    _ => return Err("Missing or mismatched DataMarketAuthorizeSale payload".into()),
                 };
-                TransactionType::PollenAuthorizeSale(decode_tx_payload(
+                TransactionType::DataMarketAuthorizeSale(decode_tx_payload(
                     &payload.data,
                     "SaleAuthorization",
                 )?)
@@ -1917,33 +1925,38 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             pb::ProtoTransactionType::PollenGrantAccess => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::PollenGrantAccess(p)) => p,
-                    _ => return Err("Missing or mismatched PollenGrantAccess payload".into()),
+                    _ => return Err("Missing or mismatched DataMarketGrantAccess payload".into()),
                 };
-                TransactionType::PollenGrantAccess(decode_tx_payload(&payload.data, "AccessGrant")?)
+                TransactionType::DataMarketGrantAccess(decode_tx_payload(
+                    &payload.data,
+                    "AccessGrant",
+                )?)
             }
             pb::ProtoTransactionType::PollenRevokeGrant => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::PollenRevokeGrant(p)) => p,
-                    _ => return Err("Missing or mismatched PollenRevokeGrant payload".into()),
+                    _ => return Err("Missing or mismatched DataMarketRevokeGrant payload".into()),
                 };
                 if payload.id.len() != 32 {
-                    return Err("PollenRevokeGrant id must be 32 bytes".into());
+                    return Err("DataMarketRevokeGrant id must be 32 bytes".into());
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeGrant(crate::pollen::AssetId(id))
+                TransactionType::DataMarketRevokeGrant(crate::pollen::AssetId(id))
             }
             pb::ProtoTransactionType::PollenRevokeDataAsset => {
                 let payload = match proto.type_payload {
                     Some(pb::proto_transaction::TypePayload::PollenRevokeDataAsset(p)) => p,
-                    _ => return Err("Missing or mismatched PollenRevokeDataAsset payload".into()),
+                    _ => {
+                        return Err("Missing or mismatched DataMarketRevokeDataAsset payload".into())
+                    }
                 };
                 if payload.id.len() != 32 {
-                    return Err("PollenRevokeDataAsset id must be 32 bytes".into());
+                    return Err("DataMarketRevokeDataAsset id must be 32 bytes".into());
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeDataAsset(crate::pollen::AssetId(id))
+                TransactionType::DataMarketRevokeDataAsset(crate::pollen::AssetId(id))
             }
             pb::ProtoTransactionType::PrivateTransferSubmit => {
                 let payload = match proto.type_payload {
@@ -3276,13 +3289,13 @@ mod tests {
                 price: 500,
             },
             TransactionType::AiPurchaseData { offer_id: 888 },
-            TransactionType::BudlumxyzRegisterApp {
+            TransactionType::AppRegistryRegisterApp {
                 name: "BudApp".into(),
                 category: crate::budlumxyz::types::AppCategory::DeFi,
                 website_url: "https://budlum.ai".into(),
                 manifest_id: Some(crate::storage::content_id::ContentId([8u8; 32])),
             },
-            TransactionType::BudlumxyzAttestApp { app_id: 4242 },
+            TransactionType::AppRegistryAttestApp { app_id: 4242 },
             TransactionType::AiModelRegister(crate::ai::types::AiModelSpec {
                 model_id: crate::ai::types::AiModelId([1u8; 32]),
                 model_hash: [2u8; 32],
@@ -3329,7 +3342,7 @@ mod tests {
                 domain_height: 42,
                 state_updates: vec![(to, 5), (from, 6)],
             },
-            TransactionType::Vault(crate::socialfi::VaultTx::MoveMember {
+            TransactionType::NftFolders(crate::socialfi::VaultTx::MoveMember {
                 from: 3,
                 to: 4,
                 member: 5,

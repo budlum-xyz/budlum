@@ -38,5 +38,5 @@ shipped disabled.
 | 26 | Reproducible release, software bill of materials, signatures | no evidence | |
 | 27 | Bridge and AI layer exit tests green | no evidence | |
 | 28 | Locked dual finality is the enforced rule: 1,000 consecutive checkpoints final on a multi-device network (8 + 8 validators); temporary block, melt, catch-up lock and rewind drills; the first deep lock and the bridge rule; echo grades recorded | no evidence | |
-| 29 | Quantum readiness levels Q0 and Q1 complete; a drill recorded for each of the three alarms | no evidence | |
+| 29 | Cryptographic readiness levels Q0 and Q1 complete; a drill recorded for each of the three canary alarms | no evidence | |
 | 30 | A profile-A device ran for 24 hours as one node of a multi-node network; the profile-B verification budget was measured | no evidence | |

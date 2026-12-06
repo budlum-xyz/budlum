@@ -436,7 +436,7 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
-    /// Register this validator's Filiz Chain (`RegisterFiliz`). The node
+    /// Register this validator's Filiz Chain (`RegisterHashChainElection`). The node
     /// must run with the same seed file in `BUDLUM_FILIZ_SEED_FILE`; the
     /// chain becomes its leader-election proof three epochs later.
     Filiz {
@@ -2076,7 +2076,7 @@ fn run_validator_filiz(
         &keys,
         0,
         fee,
-        TransactionType::RegisterFiliz {
+        TransactionType::RegisterHashChainElection {
             commitment: chain.commitment(),
             length: chain.length(),
         },

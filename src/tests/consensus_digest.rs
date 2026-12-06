@@ -73,7 +73,7 @@ fn run_scenario() -> Vec<String> {
     // The transaction plan: (sender_idx, recipient_idx, amount, fee) - 3 rounds of
     // 3 to 4 transactions. In round 2 bob and carol produce a tie at the same fee
     // (9), which exercises the canonical ordering.
-    // Sender indeksleri: 0=alice,1=bob,2=carol
+    // Sender indices: 0=alice, 1=bob, 2=carol.
     let rounds: [&[(usize, usize, u64, u64)]; 4] = [
         &[(0, 1, 100, 7), (1, 2, 50, 11), (0, 2, 25, 13)],
         &[(1, 0, 10, 9), (2, 0, 15, 9), (0, 1, 40, 5)],

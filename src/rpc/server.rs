@@ -7899,7 +7899,7 @@ impl BudlumApiServer for RpcServer {
             authorization: None,
             chain_id: self.chain.get_chain_id().await,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
-            tx_type: crate::core::transaction::TransactionType::BudlumxyzRegisterApp {
+            tx_type: crate::core::transaction::TransactionType::AppRegistryRegisterApp {
                 name,
                 category,
                 website_url,

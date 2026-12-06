@@ -917,8 +917,8 @@ mod tests {
         assert_eq!(super::transaction_row_id("Transfer"), "tx_transfer");
         assert_eq!(super::transaction_row_id("StorageV3"), "tx_storage_v3");
         assert_eq!(
-            super::transaction_row_id("BudlumxyzRegisterApp"),
-            "tx_budlumxyz_register_app"
+            super::transaction_row_id("AppRegistryRegisterApp"),
+            "tx_app_registry_register_app"
         );
         assert_eq!(
             super::transaction_row_id("AiOperatorBond"),

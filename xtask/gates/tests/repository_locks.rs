@@ -57,7 +57,12 @@ fn tool_sources_have_no_turkish_messages() {
         "xtask/tools/src/seed_corpus.rs",
     ] {
         let text = read(file);
-        for word in ["bulunamadi", "Varsayilan", "cikti dizini"] {
+        // Assembled at run time so this test is not itself a Turkish line.
+        for word in [
+            concat!("bulun", "amadi"),
+            concat!("Var", "sayilan"),
+            concat!("cikti ", "dizini"),
+        ] {
             if text.contains(word) {
                 hits.push(format!("{file}: {word}"));
             }

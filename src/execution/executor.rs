@@ -2707,7 +2707,7 @@ impl Executor {
                     BudlumError::validation("balance_overflow", "Marketplace sale credit overflow")
                 })?;
             }
-            TransactionType::BudlumxyzRegisterApp {
+            TransactionType::AppRegistryRegisterApp {
                 name,
                 category,
                 website_url,
@@ -2773,7 +2773,7 @@ impl Executor {
                     })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::BudlumxyzAttestApp { app_id } => {
+            TransactionType::AppRegistryAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`
                 // refuses unless `tx.from` is the app's registered developer,
                 // and that refusal is the whole point of the transaction:
@@ -3123,7 +3123,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRegisterDataAsset(asset) => {
+            TransactionType::DataMarketRegisterDataAsset(asset) => {
                 let mut asset = asset.clone();
                 if asset.owner != tx.from {
                     return Err(BudlumError::validation(
@@ -3191,7 +3191,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenAuthorizeSale(authorization) => {
+            TransactionType::DataMarketAuthorizeSale(authorization) => {
                 let authorization = authorization.clone();
                 if authorization.seller != tx.from {
                     return Err(BudlumError::validation(
@@ -3209,7 +3209,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenGrantAccess(grant) => {
+            TransactionType::DataMarketGrantAccess(grant) => {
                 let grant = grant.clone();
                 // Grants are owner-submitted: the transaction signature is the
                 // owner's word, so no embedded owner signature is
@@ -3240,7 +3240,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRevokeGrant(grant_id) => {
+            TransactionType::DataMarketRevokeGrant(grant_id) => {
                 state
                     .marketplace
                     .revoke_access_grant(grant_id, &tx.from)
@@ -3251,7 +3251,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRevokeDataAsset(asset_id) => {
+            TransactionType::DataMarketRevokeDataAsset(asset_id) => {
                 state
                     .marketplace
                     .revoke_data_asset(asset_id, &tx.from)
@@ -3701,7 +3701,7 @@ impl Executor {
                 // them cannot be verified, so a proof-required model still
                 // fails closed - but for a reason that names what is missing
                 // from the proof rather than what is missing from the node.
-                let mut stark_girisi: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
+                let mut stark_input: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
                 if model
                     .as_ref()
                     .is_some_and(|spec| spec.require_execution_proof)
@@ -3800,16 +3800,16 @@ impl Executor {
                     let expected_inputs = claimed_inputs.to_execution_inputs();
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
-                    stark_girisi = Some((program, expected_inputs));
+                    stark_input = Some((program, expected_inputs));
                 }
                 // One call for both halves. The bundle is the only shape this
                 // path can reach for, so a proof cannot clear the structural
                 // checks and skip the STARK, or clear the STARK while its
                 // commitments name a different request.
-                let giris = stark_girisi
+                let stark_bundle = stark_input
                     .as_ref()
                     .map(|(program, inputs)| (program.as_slice(), inputs));
-                let report = match giris {
+                let report = match stark_bundle {
                     Some((program, inputs)) => crate::ai::execution::verify_execution_proof_full(
                         proof,
                         &req,
@@ -3976,7 +3976,7 @@ impl Executor {
                 // finalization (`require_execution_proof`) and `require_proof`
                 // agent-payment escrow release; a structural-only attach stores
                 // evidence and nothing else.
-                let fully_verified = stark_girisi.is_some() && report.stark_ok == Some(true);
+                let fully_verified = stark_input.is_some() && report.stark_ok == Some(true);
                 state
                     .ai_registry
                     .attach_execution_proof(request_id, &tx.from, proof.clone(), fully_verified)
@@ -4138,7 +4138,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::Vault(vault_tx) => {
+            TransactionType::NftFolders(vault_tx) => {
                 // One arm delegating to the tested body
                 // (`socialfi::execute_vault_tx`): every ownership reading
                 // and every structural refusal lives there. The frame owes
@@ -5134,7 +5134,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
+            TransactionType::RegisterHashChainElection { commitment, length } => {
                 // Schedule the chain; it activates three epoch
                 // boundaries later and never replaces a pending rotation.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {

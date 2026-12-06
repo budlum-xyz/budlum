@@ -1258,7 +1258,7 @@ impl Wallet {
             buf
         };
 
-        // Production feature olmadan generate fail-closed
+        // Without the production feature, generation fails closed.
         #[cfg(not(feature = "production"))]
         let _ = entropy_len; // touch entropy_len (avoid a compile warning)
 

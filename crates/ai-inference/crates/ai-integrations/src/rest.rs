@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// REST istek modeli.
+/// A REST request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestRequest<T> {
     pub method: HttpMethod,

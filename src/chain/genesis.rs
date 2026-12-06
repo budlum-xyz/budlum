@@ -119,9 +119,8 @@ impl BootstrapDomainConfig {
                 min_confirmations: 1,
                 poa_authorities: vec![],
             },
-            // PoA domain: placeholder authority adresleri (politika:
-            // Start with a placeholder; the launch ceremony turns these into
-            // real addresses.
+            // PoA domain: placeholder authority addresses. The launch ceremony
+            // turns these into real addresses.
             Self {
                 id: 4,
                 kind: "poa".to_string(),

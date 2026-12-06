@@ -68,7 +68,7 @@ jobs:
           # exists to measure. And `cargo bloat ... 2>/dev/null || echo` turned
           # every failure of the tool into the sentence "(could not be run)"
           # inside a green step - visibility with no consequence, which is the
-          # shape the charter calls a bos gecen kapi.
+          # shape of a gate that passes on nothing.
           #
           # Still not a size THRESHOLD (no number is agreed yet, and inventing
           # one here would be a gate nobody chose). What blocks is narrower and

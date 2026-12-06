@@ -301,7 +301,7 @@ a light client follows committee changes from those blocks alone.
 
 `FinalityGrade { Dual, DualFamily, Triple, TripleFamily }` only counts independent
 confirmations. It never changes standard 1's numbers: the folded guarantee keeps its
-weakest-link reversibility, quantum posture and fault tolerance.
+weakest-link reversibility, `quantum_posture` and fault tolerance.
 
 ### 10.4 Honest security statement
 

@@ -338,16 +338,16 @@ state = "open"
 evidence = "tx_ai_purchase_data_is_open_on_testnet"
 
 [[transaction]]
-variant = "BudlumxyzRegisterApp"
-id = "tx_budlumxyz_register_app"
+variant = "AppRegistryRegisterApp"
+id = "tx_app_registry_register_app"
 state = "open"
-evidence = "tx_budlumxyz_register_app_is_open_on_testnet"
+evidence = "tx_app_registry_register_app_is_open_on_testnet"
 
 [[transaction]]
-variant = "BudlumxyzAttestApp"
-id = "tx_budlumxyz_attest_app"
+variant = "AppRegistryAttestApp"
+id = "tx_app_registry_attest_app"
 state = "open"
-evidence = "tx_budlumxyz_attest_app_is_open_on_testnet"
+evidence = "tx_app_registry_attest_app_is_open_on_testnet"
 
 [[transaction]]
 variant = "AiModelRegister"
@@ -392,34 +392,34 @@ state = "open"
 evidence = "tx_ai_request_cancel_is_open_on_testnet"
 
 [[transaction]]
-variant = "PollenRegisterDataAsset"
-id = "tx_pollen_register_data_asset"
+variant = "DataMarketRegisterDataAsset"
+id = "tx_data_market_register_data_asset"
 state = "open"
-evidence = "tx_pollen_register_data_asset_is_open_on_testnet"
+evidence = "tx_data_market_register_data_asset_is_open_on_testnet"
 
 [[transaction]]
-variant = "PollenAuthorizeSale"
-id = "tx_pollen_authorize_sale"
+variant = "DataMarketAuthorizeSale"
+id = "tx_data_market_authorize_sale"
 state = "open"
-evidence = "tx_pollen_authorize_sale_is_open_on_testnet"
+evidence = "tx_data_market_authorize_sale_is_open_on_testnet"
 
 [[transaction]]
-variant = "PollenGrantAccess"
-id = "tx_pollen_grant_access"
+variant = "DataMarketGrantAccess"
+id = "tx_data_market_grant_access"
 state = "open"
-evidence = "tx_pollen_grant_access_is_open_on_testnet"
+evidence = "tx_data_market_grant_access_is_open_on_testnet"
 
 [[transaction]]
-variant = "PollenRevokeGrant"
-id = "tx_pollen_revoke_grant"
+variant = "DataMarketRevokeGrant"
+id = "tx_data_market_revoke_grant"
 state = "open"
-evidence = "tx_pollen_revoke_grant_is_open_on_testnet"
+evidence = "tx_data_market_revoke_grant_is_open_on_testnet"
 
 [[transaction]]
-variant = "PollenRevokeDataAsset"
-id = "tx_pollen_revoke_data_asset"
+variant = "DataMarketRevokeDataAsset"
+id = "tx_data_market_revoke_data_asset"
 state = "open"
-evidence = "tx_pollen_revoke_data_asset_is_open_on_testnet"
+evidence = "tx_data_market_revoke_data_asset_is_open_on_testnet"
 
 [[transaction]]
 variant = "AiDisputeSlash"
@@ -500,10 +500,10 @@ state = "open"
 evidence = "tx_identity_is_open_on_testnet"
 
 [[transaction]]
-variant = "Vault"
-id = "tx_vault"
+variant = "NftFolders"
+id = "tx_nft_folders"
 state = "open"
-evidence = "tx_vault_is_open_on_testnet"
+evidence = "tx_nft_folders_is_open_on_testnet"
 
 [[transaction]]
 variant = "Storage"
@@ -584,10 +584,10 @@ state = "open"
 evidence = "tx_canary_reveal_is_open_on_testnet"
 
 [[transaction]]
-variant = "RegisterFiliz"
-id = "tx_register_filiz"
+variant = "RegisterHashChainElection"
+id = "tx_register_hash_chain_election"
 state = "open"
-evidence = "tx_register_filiz_is_open_on_testnet"
+evidence = "tx_register_hash_chain_election_is_open_on_testnet"
 
 [[transaction]]
 variant = "Redelegate"

@@ -5,7 +5,7 @@ Budlum unifies their finality into a single proof.
 
 This guide covers the Budlum settlement chain's own validators: proof of
 stake with leader election and BLS finality votes. A validator that has
-registered a hash chain (the Filiz Chain) is elected through it; on testnet a
+registered a hash chain is elected through it (hash chain leader election); on testnet a
 validator without one is still elected through its VRF key, and on mainnet the
 hash chain is required (see "Mainnet gap" below). Every value marked
 TESTNET-DEFAULT is a testnet parameter; mainnet values are decided separately.
@@ -153,9 +153,9 @@ measurement has been taken yet, so no figure is given. The method:
 ## 11. Mainnet gap: storage of the finality keys
 
 Mainnet leader election does not use a VRF. A mainnet PoS validator elects
-itself with a hash chain (the Filiz Chain), so no VRF key has to live in an
-HSM; the node refuses to start unless `BUDLUM_FILIZ_SEED_FILE` names the
-chain's seed file.
+itself with a hash chain, so no VRF key has to live in an HSM; the node
+refuses to start unless its environment names the chain's seed file (the
+variable is printed by `bud validator --help`).
 
 The gap that remains is the finality keys (BLS, ML-DSA). On testnet they are
 read from a key file protected only by its file permissions: no passphrase,

@@ -1802,7 +1802,7 @@ mod tests {
         ));
 
         // Conversely, once an account owns a registered manifest, a third party
-        // can neither re-register it nor paywall/retract it under `PollenRegisterDataAsset`.
+        // can neither re-register it nor paywall/retract it under `DataMarketRegisterDataAsset`.
         let mut state2 = AccountState::new();
         // The paid-binding/retraction rule still needs a registered fixture.
         state2.storage_registry.register_manifest(&real_manifest);
@@ -2676,7 +2676,7 @@ mod tests {
             0,
             vec![],
             crate::core::transaction::DEFAULT_CHAIN_ID,
-            crate::core::transaction::TransactionType::PollenRegisterDataAsset(asset),
+            crate::core::transaction::TransactionType::DataMarketRegisterDataAsset(asset),
         );
         crate::execution::executor::Executor::apply_transaction_checked(&mut state, &tx)
             .expect("custody-proven owner keeps data asset registration authority");

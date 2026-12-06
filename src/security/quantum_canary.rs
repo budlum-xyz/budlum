@@ -107,9 +107,9 @@ pub enum AlarmLevel {
 /// Breaks that are not a curve falling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmKind {
-    /// The ML-DSA family is broken (Kafes).
+    /// The ML-DSA family is broken (lattice).
     LatticeBreak,
-    /// The SLH-DSA family is broken (Hash-Imza).
+    /// The SLH-DSA family is broken (hash-based signatures).
     HashSigBreak,
     /// A hash function used by the chain collides (Hash).
     HashBreak,
@@ -556,9 +556,9 @@ impl AlarmKind {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LatticeBreak => "lattice-break (kafes)",
-            Self::HashSigBreak => "hash-signature-break (hash-imza)",
-            Self::HashBreak => "hash-break (hash)",
+            Self::LatticeBreak => "lattice-break",
+            Self::HashSigBreak => "hash-signature-break",
+            Self::HashBreak => "hash-break",
         }
     }
 }

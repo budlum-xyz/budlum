@@ -586,7 +586,7 @@ pub enum TransactionType {
     AiPurchaseData {
         offer_id: u64,
     },
-    BudlumxyzRegisterApp {
+    AppRegistryRegisterApp {
         name: String,
         category: crate::budlumxyz::types::AppCategory,
         website_url: String,
@@ -602,7 +602,7 @@ pub enum TransactionType {
     /// the executor refuses unless that address is the app's registered
     /// developer. A developer field in the payload would let a caller name
     /// somebody else and depend on the check being present.
-    BudlumxyzAttestApp {
+    AppRegistryAttestApp {
         app_id: u64,
     },
     /// Register AI model specification (`AiVerifier` attestation target).
@@ -621,15 +621,15 @@ pub enum TransactionType {
     /// Returns escrowed `max_fee` for refund by the executor layer.
     AiRequestCancel(crate::ai::types::AiRequestId),
     /// Register a Pollen `DataAsset` (owner-submitted).
-    PollenRegisterDataAsset(crate::pollen::DataAsset),
+    DataMarketRegisterDataAsset(crate::pollen::DataAsset),
     /// Register a seller/owner sale authorization for `DataAsset` pollen.
-    PollenAuthorizeSale(crate::pollen::SaleAuthorization),
+    DataMarketAuthorizeSale(crate::pollen::SaleAuthorization),
     /// Register an owner-submitted `AccessGrant`.
-    PollenGrantAccess(crate::pollen::AccessGrant),
+    DataMarketGrantAccess(crate::pollen::AccessGrant),
     /// Revoke a Pollen `AccessGrant` by id (owner-only in executor).
-    PollenRevokeGrant(crate::pollen::GrantId),
+    DataMarketRevokeGrant(crate::pollen::GrantId),
     /// Revoke a Pollen `DataAsset` by id (owner-only in executor).
-    PollenRevokeDataAsset(crate::pollen::AssetId),
+    DataMarketRevokeDataAsset(crate::pollen::AssetId),
     /// Slash a verifier for equivocation.
     AiDisputeSlash {
         request_id: crate::ai::types::AiRequestId,
@@ -698,7 +698,7 @@ pub enum TransactionType {
     /// identifiers to resolve carried payload types, and a registry type
     /// named in a doc comment here was resolved as if a transaction
     /// carried the whole registry.)
-    Vault(crate::socialfi::VaultTx),
+    NftFolders(crate::socialfi::VaultTx),
     /// B.U.D. storage write, applied in block. The sender is `tx.from`; the
     /// payload carries no actor field. The signing preimage commits every
     /// field of the payload, a registered manifest included, so a relay
@@ -801,7 +801,7 @@ pub enum TransactionType {
     /// validator's leader-election commitment three epoch boundaries later
     /// (`consensus::filiz::FilizRegistration`). The sender must be a
     /// validator; the outer signature binds the commitment to it.
-    RegisterFiliz {
+    RegisterHashChainElection {
         commitment: [u8; 32],
         length: u64,
     },
@@ -2545,7 +2545,7 @@ impl Transaction {
                     return false;
                 }
             }
-            TransactionType::RegisterFiliz { length, .. } => {
+            TransactionType::RegisterHashChainElection { length, .. } => {
                 if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
                     debug!(
                         "Filiz registration requires zero amount, zero recipient, and empty data"
@@ -2663,7 +2663,7 @@ impl Transaction {
             | TransactionType::Redelegate { .. }
             | TransactionType::ClaimRewards { .. }
             | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterFiliz { .. } => schedule.stake_gas,
+            | TransactionType::RegisterHashChainElection { .. } => schedule.stake_gas,
             TransactionType::Vote => schedule.vote_gas,
             TransactionType::ContractCall => schedule.contract_call_gas,
             TransactionType::BnsCreateOffer
@@ -2697,10 +2697,10 @@ impl Transaction {
             TransactionType::AiOfferData { .. } | TransactionType::AiPurchaseData { .. } => {
                 schedule.transfer_gas * 5
             }
-            TransactionType::BudlumxyzRegisterApp { .. } => schedule.contract_call_gas * 2,
+            TransactionType::AppRegistryRegisterApp { .. } => schedule.contract_call_gas * 2,
             // A flag flip on a record the sender already owns: one lookup and
             // one boolean, nothing like the registration above.
-            TransactionType::BudlumxyzAttestApp { .. } => schedule.contract_call_gas,
+            TransactionType::AppRegistryAttestApp { .. } => schedule.contract_call_gas,
             TransactionType::AiModelRegister(_) => schedule.contract_call_gas * 3,
             TransactionType::AiInferenceRequest(_) => schedule.contract_call_gas * 2,
             TransactionType::AiInferenceResult(_) => schedule.contract_call_gas,
@@ -2708,11 +2708,11 @@ impl Transaction {
             TransactionType::AiModelDeactivate(_) => schedule.contract_call_gas,
             TransactionType::AiModelReactivate(_) => schedule.contract_call_gas,
             TransactionType::AiRequestCancel(_) => schedule.contract_call_gas,
-            TransactionType::PollenRegisterDataAsset(_)
-            | TransactionType::PollenAuthorizeSale(_)
-            | TransactionType::PollenGrantAccess(_)
-            | TransactionType::PollenRevokeGrant(_)
-            | TransactionType::PollenRevokeDataAsset(_) => schedule.contract_call_gas * 2,
+            TransactionType::DataMarketRegisterDataAsset(_)
+            | TransactionType::DataMarketAuthorizeSale(_)
+            | TransactionType::DataMarketGrantAccess(_)
+            | TransactionType::DataMarketRevokeGrant(_)
+            | TransactionType::DataMarketRevokeDataAsset(_) => schedule.contract_call_gas * 2,
             TransactionType::AiDisputeSlash { .. } => schedule.contract_call_gas,
             TransactionType::AiAgentPayment(_) => schedule.contract_call_gas * 2,
             TransactionType::AiAgentPaymentRelease(_) => schedule.contract_call_gas,
@@ -2734,7 +2734,7 @@ impl Transaction {
             // Same family of registry mutations: the vault ops read
             // `NftRegistry` beside their own map, which is exactly what the
             // registry arms already price.
-            TransactionType::Vault(_) => schedule.contract_call_gas * 2,
+            TransactionType::NftFolders(_) => schedule.contract_call_gas * 2,
             TransactionType::PoaOnboarding(_) => schedule.contract_call_gas * 2,
             // A registry write; registration and a quota update also verify a
             // BLS proof of possession or an ML-DSA-65 operator signature.
@@ -3200,7 +3200,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::RelayerResult(_) => 16,
         TransactionType::AiOfferData { .. } => 17,
         TransactionType::AiPurchaseData { .. } => 18,
-        TransactionType::BudlumxyzRegisterApp { .. } => 19,
+        TransactionType::AppRegistryRegisterApp { .. } => 19,
         TransactionType::AiModelRegister(_) => 20,
         TransactionType::AiInferenceRequest(_) => 21,
         TransactionType::AiInferenceResult(_) => 22,
@@ -3212,11 +3212,11 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::AiAgentPayment(_) => 28,
         TransactionType::AiAgentPaymentRelease(_) => 29,
         TransactionType::AiAgentPaymentReclaim(_) => 30,
-        TransactionType::PollenRegisterDataAsset(_) => 31,
-        TransactionType::PollenAuthorizeSale(_) => 32,
-        TransactionType::PollenGrantAccess(_) => 33,
-        TransactionType::PollenRevokeGrant(_) => 34,
-        TransactionType::PollenRevokeDataAsset(_) => 35,
+        TransactionType::DataMarketRegisterDataAsset(_) => 31,
+        TransactionType::DataMarketAuthorizeSale(_) => 32,
+        TransactionType::DataMarketGrantAccess(_) => 33,
+        TransactionType::DataMarketRevokeGrant(_) => 34,
+        TransactionType::DataMarketRevokeDataAsset(_) => 35,
         TransactionType::PrivateTransferSubmit(_) => 36,
         TransactionType::PrivacyNoteInsert(_) => 37,
         TransactionType::AiAttachExecutionProof { .. } => 38,
@@ -3224,10 +3224,10 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::AiOperatorUnbond => 40,
         TransactionType::AiOperatorWithdraw => 41,
         TransactionType::RegisterConsensusKeys(_) => 42,
-        TransactionType::BudlumxyzAttestApp { .. } => 43,
+        TransactionType::AppRegistryAttestApp { .. } => 43,
         TransactionType::StateUpdate { .. } => 44,
         TransactionType::Identity(_) => 45,
-        TransactionType::Vault(_) => 46,
+        TransactionType::NftFolders(_) => 46,
         TransactionType::Storage(_) => 47,
         TransactionType::PoaOnboarding(_) => 48,
         TransactionType::RoleBond { .. } => 49,
@@ -3248,7 +3248,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::SetValidatorCommission { .. } => 61,
         TransactionType::CanaryCommit { .. } => 62,
         TransactionType::CanaryReveal { .. } => 63,
-        TransactionType::RegisterFiliz { .. } => 64,
+        TransactionType::RegisterHashChainElection { .. } => 64,
         TransactionType::Redelegate { .. } => 65,
         TransactionType::ClaimRewards { .. } => 66,
         TransactionType::RoleUnbond { .. } => 67,
@@ -4053,7 +4053,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u64(out, *price);
         }
         TransactionType::AiPurchaseData { offer_id } => put_u64(out, *offer_id),
-        TransactionType::BudlumxyzRegisterApp {
+        TransactionType::AppRegistryRegisterApp {
             name,
             category,
             website_url,
@@ -4070,7 +4070,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 None => put_u8(out, 0),
             }
         }
-        TransactionType::BudlumxyzAttestApp { app_id } => put_u64(out, *app_id),
+        TransactionType::AppRegistryAttestApp { app_id } => put_u64(out, *app_id),
         TransactionType::AiModelRegister(spec) => encode_model_spec(spec, out),
         TransactionType::AiInferenceRequest(req) => {
             put_fixed(out, &req.request_id.0);
@@ -4115,13 +4115,13 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         TransactionType::AiModelDeactivate(model_id) => put_fixed(out, &model_id.0),
         TransactionType::AiModelReactivate(model_id) => put_fixed(out, &model_id.0),
         TransactionType::AiRequestCancel(request_id) => put_fixed(out, &request_id.0),
-        TransactionType::PollenRegisterDataAsset(asset) => encode_pollen_asset(asset, out),
-        TransactionType::PollenAuthorizeSale(authorization) => {
+        TransactionType::DataMarketRegisterDataAsset(asset) => encode_pollen_asset(asset, out),
+        TransactionType::DataMarketAuthorizeSale(authorization) => {
             encode_pollen_sale_authorization(authorization, out);
         }
-        TransactionType::PollenGrantAccess(grant) => encode_pollen_grant(grant, out),
-        TransactionType::PollenRevokeGrant(grant_id) => put_fixed(out, &grant_id.0),
-        TransactionType::PollenRevokeDataAsset(asset_id) => put_fixed(out, &asset_id.0),
+        TransactionType::DataMarketGrantAccess(grant) => encode_pollen_grant(grant, out),
+        TransactionType::DataMarketRevokeGrant(grant_id) => put_fixed(out, &grant_id.0),
+        TransactionType::DataMarketRevokeDataAsset(asset_id) => put_fixed(out, &asset_id.0),
         TransactionType::AiDisputeSlash {
             request_id,
             verifier,
@@ -4227,7 +4227,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, 49);
             put_u32(out, *role);
         }
-        TransactionType::Vault(vault_tx) => encode_vault_tx(vault_tx, out),
+        TransactionType::NftFolders(vault_tx) => encode_vault_tx(vault_tx, out),
         TransactionType::Storage(storage_tx) => encode_storage_tx(storage_tx, out),
         TransactionType::RelayCrossDomainMessage(message) => encode_message(message, out),
         TransactionType::RoleUnbond { role } => {
@@ -4270,7 +4270,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, *canary);
             put_bytes(out, proof);
         }
-        TransactionType::RegisterFiliz { commitment, length } => {
+        TransactionType::RegisterHashChainElection { commitment, length } => {
             put_u8(out, 58);
             put_fixed(out, commitment);
             put_u64(out, *length);
@@ -7383,35 +7383,37 @@ mod v29_signing_tests {
         // tag here would let a signed "put it in" be replayed as a
         // "take it out".
         use crate::socialfi::VaultTx;
-        let add = hash_of(TransactionType::Vault(VaultTx::AddMember {
+        let add = hash_of(TransactionType::NftFolders(VaultTx::AddMember {
             folder: 1,
             member: 2,
         }));
-        let extract = hash_of(TransactionType::Vault(VaultTx::ExtractMember {
+        let extract = hash_of(TransactionType::NftFolders(VaultTx::ExtractMember {
             folder: 1,
             member: 2,
         }));
-        let close = hash_of(TransactionType::Vault(VaultTx::CloseFolder { folder: 1 }));
+        let close = hash_of(TransactionType::NftFolders(VaultTx::CloseFolder {
+            folder: 1,
+        }));
         assert_ne!(add, extract, "add vs extract is only the operation tag");
         assert_ne!(add, close, "folder-only ops must not alias membership ops");
         // Field coverage: every id, in every position.
-        let add_moved = hash_of(TransactionType::Vault(VaultTx::AddMember {
+        let add_moved = hash_of(TransactionType::NftFolders(VaultTx::AddMember {
             folder: 1,
             member: 3,
         }));
         assert_ne!(add, add_moved, "member must reach the preimage");
-        let move_ = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_ = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 1,
             to: 2,
             member: 3,
         }));
-        let move_other_target = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_other_target = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 1,
             to: 9,
             member: 3,
         }));
         assert_ne!(move_, move_other_target, "move destination must reach it");
-        let move_other_source = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_other_source = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 8,
             to: 2,
             member: 3,
@@ -7825,7 +7827,7 @@ mod v29_signing_tests {
             let (keys, owners) = owner_set(3);
             let mut tx = tx_for(multisig_address(&owners, 2));
             tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify(), "2-of-3 esigi karsilanmali");
+            assert!(tx.verify(), "the 2-of-3 threshold must be met");
             assert_eq!(tx.signature_version, SIGNATURE_VERSION_V6);
         }
 
@@ -7958,7 +7960,7 @@ mod v29_signing_tests {
                 signatures: Vec::new(),
             });
             tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V5 yetkilendirme tasiyamaz");
+            assert!(!tx.verify(), "V5 cannot carry an authorization");
         }
 
         /// A V6 transaction cannot carry a single signature: there are no two authority sources.

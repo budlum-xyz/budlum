@@ -61,7 +61,7 @@ fn fixture() -> RealChainFixture {
         env!("CARGO_MANIFEST_DIR"),
         "/config/fixtures/real-chain.json"
     ));
-    serde_json::from_str(raw).expect("real-chain.json parse edilemeli")
+    serde_json::from_str(raw).expect("real-chain.json must parse")
 }
 
 fn from_hex(s: &str) -> Vec<u8> {

@@ -558,7 +558,7 @@ pub struct Validator {
     #[serde(default)]
     pub restaked_weight: u64,
     /// Filiz Chain leader-election commitment: written by the
-    /// `RegisterFiliz` door and advanced by each canonical block the
+    /// `RegisterHashChainElection` door and advanced by each canonical block the
     /// validator produced. `None` until the validator registers a chain.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
@@ -3291,7 +3291,7 @@ impl AccountState {
                     return Err("Claiming rewards needs a validator".into());
                 }
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
+            TransactionType::RegisterHashChainElection { commitment, length } => {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(
                         "Filiz registration requires zero amount/recipient and empty data".into(),

@@ -27,7 +27,7 @@ is no longer true moves to **closed** with its evidence.
 | The genesis scheme string was written by hand next to the scheme registry and could disagree with it | low | closed | `the_launched_scheme_is_the_pq_half_of_the_validator_suite` (`src/chain/genesis.rs`); a disagreement does not compile |
 | Verification paths build the genesis scheme table instead of reading the chain's scheme state, so a scheme the chain disabled still verifies there | high | open, ratcheted | `scheme-state-is-live` gate and `.github/genesis-scheme-registry-baseline.txt`: the count only goes down, and a new such call fails CI |
 
-## Quantum alarm
+## Canary alarm
 
 | Finding | Severity | State | Evidence |
 |---|---|---|---|

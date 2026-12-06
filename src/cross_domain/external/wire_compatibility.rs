@@ -13,6 +13,10 @@
 //! captured so a reader can reproduce it from an independent source, and the
 //! test below holds every network-class family to that. Every other family
 //! is a family model, and the external-domain RPC labels it so.
+//!
+//! WIRING: the external-domain RPC in `src/rpc/server.rs` reads
+//! `wire_compatibility(spec).label()` for every registered adapter; the vector
+//! constants are read by the network-class test below.
 
 use crate::cross_domain::external::AdapterSpec;
 

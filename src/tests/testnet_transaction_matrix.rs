@@ -215,13 +215,13 @@ fn tx_ai_purchase_data_is_open_on_testnet() {
 }
 
 #[test]
-fn tx_budlumxyz_register_app_is_open_on_testnet() {
-    admitted(TransactionKind::BudlumxyzRegisterApp);
+fn tx_app_registry_register_app_is_open_on_testnet() {
+    admitted(TransactionKind::AppRegistryRegisterApp);
 }
 
 #[test]
-fn tx_budlumxyz_attest_app_is_open_on_testnet() {
-    admitted(TransactionKind::BudlumxyzAttestApp);
+fn tx_app_registry_attest_app_is_open_on_testnet() {
+    admitted(TransactionKind::AppRegistryAttestApp);
 }
 
 #[test]
@@ -260,28 +260,28 @@ fn tx_ai_request_cancel_is_open_on_testnet() {
 }
 
 #[test]
-fn tx_pollen_register_data_asset_is_open_on_testnet() {
-    admitted(TransactionKind::PollenRegisterDataAsset);
+fn tx_data_market_register_data_asset_is_open_on_testnet() {
+    admitted(TransactionKind::DataMarketRegisterDataAsset);
 }
 
 #[test]
-fn tx_pollen_authorize_sale_is_open_on_testnet() {
-    admitted(TransactionKind::PollenAuthorizeSale);
+fn tx_data_market_authorize_sale_is_open_on_testnet() {
+    admitted(TransactionKind::DataMarketAuthorizeSale);
 }
 
 #[test]
-fn tx_pollen_grant_access_is_open_on_testnet() {
-    admitted(TransactionKind::PollenGrantAccess);
+fn tx_data_market_grant_access_is_open_on_testnet() {
+    admitted(TransactionKind::DataMarketGrantAccess);
 }
 
 #[test]
-fn tx_pollen_revoke_grant_is_open_on_testnet() {
-    admitted(TransactionKind::PollenRevokeGrant);
+fn tx_data_market_revoke_grant_is_open_on_testnet() {
+    admitted(TransactionKind::DataMarketRevokeGrant);
 }
 
 #[test]
-fn tx_pollen_revoke_data_asset_is_open_on_testnet() {
-    admitted(TransactionKind::PollenRevokeDataAsset);
+fn tx_data_market_revoke_data_asset_is_open_on_testnet() {
+    admitted(TransactionKind::DataMarketRevokeDataAsset);
 }
 
 #[test]
@@ -350,8 +350,8 @@ fn tx_identity_is_open_on_testnet() {
 }
 
 #[test]
-fn tx_vault_is_open_on_testnet() {
-    admitted(TransactionKind::Vault);
+fn tx_nft_folders_is_open_on_testnet() {
+    admitted(TransactionKind::NftFolders);
 }
 
 #[test]
@@ -420,8 +420,8 @@ fn tx_canary_reveal_is_open_on_testnet() {
 }
 
 #[test]
-fn tx_register_filiz_is_open_on_testnet() {
-    admitted(TransactionKind::RegisterFiliz);
+fn tx_register_hash_chain_election_is_open_on_testnet() {
+    admitted(TransactionKind::RegisterHashChainElection);
 }
 
 #[test]

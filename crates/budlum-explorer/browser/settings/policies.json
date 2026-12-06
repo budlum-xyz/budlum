@@ -30,7 +30,7 @@
     "DontCheckDefaultBrowser": true,
     "NoDefaultBookmarks": true,
 
-    "//_search": "Arama onerileri her tus vurusunu bir sunucuya gonderir.",
+    "//_search": "Search suggestions send every keystroke to a server.",
     "SearchSuggestEnabled": false,
 
     "//_dns": "DNS-over-HTTPS is left off: resolving bud:// names belongs to the budlum-explorer core, and handing that to a DoH provider would move the proof of resolution to a third party.",

@@ -203,7 +203,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         generate(&tmp).expect("generation must succeed");
         for seed in SEEDS {
-            let got = std::fs::read(tmp.join(seed.name)).expect("tohum okunmali");
+            let got = std::fs::read(tmp.join(seed.name)).expect("the seed must be readable");
             assert_eq!(got, seed.bytes, "{}", seed.name);
         }
         let _ = std::fs::remove_dir_all(&tmp);

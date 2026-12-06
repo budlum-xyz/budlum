@@ -9,6 +9,7 @@ pub mod finality_gate;
 pub mod global_block;
 pub mod liquidation_proof;
 pub mod locked_dual_finality;
+pub mod locked_dual_finality_block;
 pub mod notary;
 pub mod pq_anchor;
 pub mod pq_anchor_verify;

@@ -945,7 +945,7 @@ mod tests {
         // Filled up to the ceiling. Every registration must succeed: a gate that
         // refused before the ceiling was full would block legitimate use.
         for id in 0..MAX_REGISTERED_DOMAINS {
-            let id = u32::try_from(id).expect("tavan u32'ye sigar");
+            let id = u32::try_from(id).expect("the ceiling fits in u32");
             registry
                 .register(default_domain(id, ConsensusKind::PoS, 1338, "pos", 0))
                 .expect("every registration up to the ceiling must be accepted");
@@ -953,7 +953,7 @@ mod tests {
         assert_eq!(registry.domains().len(), MAX_REGISTERED_DOMAINS);
 
         // The first registration above the ceiling is refused.
-        let overflow = u32::try_from(MAX_REGISTERED_DOMAINS).expect("tavan+0 u32'ye sigar");
+        let overflow = u32::try_from(MAX_REGISTERED_DOMAINS).expect("the ceiling fits in u32");
         let err = registry
             .register(default_domain(overflow, ConsensusKind::PoS, 1338, "pos", 0))
             .expect_err("a registration above the ceiling must be refused");
@@ -971,8 +971,7 @@ mod tests {
         );
 
         // A request with an already registered id is refused for duplication,
-        // not for the ceiling: because it adds no new leaf
-        // tavanla ilgisi yok.
+        // not for the ceiling: it adds no new leaf, so the ceiling plays no part.
         let dup = registry
             .register(default_domain(0, ConsensusKind::PoS, 1338, "pos", 0))
             .expect_err("a duplicate registration must be refused");

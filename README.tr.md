@@ -561,7 +561,7 @@ dosyasında belirlenir.
 | [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | Testnet açılış kapıları ve her birinin kanıtı |
 | [docs/audit/FINDINGS.md](docs/audit/FINDINGS.md) | Ağacın ele aldığı her bulgu, durumu ve testi |
 | [docs/audit/THREAT_MATRIX.md](docs/audit/THREAT_MATRIX.md) | Arıza biçimleri, her birine karşı denetim ve işletmecinin onu nasıl gördüğü |
-| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | Kuantum saldırgan modeli ve hangi hesapların bir kurtarma anahtarına bağlı olduğu |
+| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | İmza ve hash seçimlerinin dayandığı saldırgan modeli ve hangi hesapların bir kurtarma anahtarına bağlı olduğu |
 
 ---
 

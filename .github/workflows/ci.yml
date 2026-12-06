@@ -1303,7 +1303,7 @@ jobs:
       - name: Clippy (pedantic, -D warnings)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/budlum-explorer/Cargo.toml --all-targets -- -D warnings
-      - name: budlum-explorer testleri
+      - name: budlum-explorer tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budlum-explorer/Cargo.toml
       - name: budlum-explorer own canaries
@@ -1925,7 +1925,7 @@ jobs:
             cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
-      - name: Crash artifact (varsa)
+      - name: Crash artifact (if any)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2123,7 +2123,7 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy SARIF yukle (Security sekmesi)
+      - name: Upload Trivy SARIF (Security tab)
         if: always()
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
@@ -2184,7 +2184,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
-      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 kur (sha256 pinli)
+      - name: Install cargo-llvm-cov v0.8.7 + nextest 0.9.140 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/clcov.tar.gz \
@@ -2262,7 +2262,7 @@ jobs:
       - name: Build repository gates
         id: build
         run: cargo build --release --manifest-path xtask/gates/Cargo.toml
-      - name: actionlint v1.7.12 kur (sha256 pinli)
+      - name: Install actionlint v1.7.12 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/actionlint.tar.gz \
@@ -2846,19 +2846,19 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin
-      # The nextest step was named "(sha256 pinli)" and fetched the .sha256
-      # from the same release as the tarball. Whoever can replace one can
-      # replace the other, so it verified transit and not provenance.
+      # A pin fetched from the same release as the file it checks is no pin:
+      # whoever can replace one can replace the other, so it verifies transit
+      # and not provenance.
       - name: are download pins actually pins + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pinned-downloads-are-really-pinned --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pinned-downloads-are-really-pinned
       # A git dependency's version field is whatever the manifest says at that commit,
-      # is that, and it does not move when the code changes. In the pinned rust-libp2p tree,
-      # uc commit de `libp2p-gossipsub 0.50.0` der: 8541b83b'de backoff.rs'te
+      # and it does not move when the code changes. In the pinned rust-libp2p tree,
+      # three commits all say `libp2p-gossipsub 0.50.0`: at 8541b83b backoff.rs has
       # no checked_add (both overflow paths open), a7d59cbf closes the addition side,
       # 5d47d9d5 closes the heartbeat side. One version string, three distinct security
-      # postures. 0.50.0 was never published to crates.io, so nothing
+      # postures. 0.50.0 was never published to crates.io, so
       # no advisory range covers it either. cargo-vet treats a git dependency as
       # "unauditable" and counts none of the 23 packages; Cargo writes no
       # checksum into the lock for a git source. The only remaining method: read
@@ -2933,7 +2933,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults
-      - name: buf v1.71.0 kur (sha256 pinli)
+      - name: Install buf v1.71.0 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/buf \
@@ -2946,10 +2946,10 @@ jobs:
           set -o pipefail
           buf build
           buf lint
-      - name: "buf breaking: baseline varsa aktif"
+      - name: "buf breaking: active when main has a baseline"
         run: |
           set -euo pipefail
-          # Main'de buf.yaml yoksa against-resolve "file deleted" yanilgisina duser;
+          # Without buf.yaml on main, resolving the baseline reports a false "file deleted";
           # The baseline is established by this push -> an honest SKIP marker.
           # On non-main branches there is no 'branch=main' ref -> Repo Lint goes red.
           # The correct form is 'origin/main' (GitHub docs: .git#branch=<remote>/<branch>).

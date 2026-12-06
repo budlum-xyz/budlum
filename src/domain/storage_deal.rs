@@ -8821,7 +8821,7 @@ mod tests {
                 200,
                 good_econ(),
                 &params(),
-                Some(vec![0u8; 64]), // kasitli bozuk zarf: deserialize edilemez
+                Some(vec![0u8; 64]), // a deliberately corrupt envelope: it cannot deserialize
                 Some([0x42u8; 32]),
             )
             .unwrap_err();

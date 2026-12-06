@@ -180,7 +180,7 @@ jobs:
           while IFS= read -r lock; do
             rel="${lock#./}"
             if ! grep -q -- "--lockfile=${rel}" .github/workflows/osv-scanner.yml; then
-              echo "TARANMIYOR: ${rel}"
+              echo "NOT SCANNED: ${rel}"
               missing=1
             fi
           done < <(find . -name Cargo.lock -not -path './target/*' -not -path '*/target/*')

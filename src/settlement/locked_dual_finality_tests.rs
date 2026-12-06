@@ -1,4 +1,7 @@
 use super::*;
+use crate::settlement::locked_dual_finality_block::{
+    check_header_succession, check_ldf_certificate, LaneTally, LdfCertificate, LdfHeaderFields,
+};
 use crate::settlement::universal_finality::FinalityReversibility;
 use std::ops::Range;
 

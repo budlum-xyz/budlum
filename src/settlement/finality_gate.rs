@@ -1176,7 +1176,7 @@ mod tests {
         use crate::settlement::universal_finality::FinalityBinds;
         // The row says "fully bound" but only carries the state root. If `compose`
         // accepts that, the `binds` field has no force left.
-        let eksik = DomainFinalityEntry {
+        let under_bound = DomainFinalityEntry {
             binds: FinalityBinds::STATE_ROOT,
             ..entry(
                 24,
@@ -1187,7 +1187,7 @@ mod tests {
             )
         };
         assert_eq!(
-            compose(&[eksik]),
+            compose(&[under_bound]),
             Err(FinalityComposeError::AttestationUnbound { domain_id: 24 })
         );
     }

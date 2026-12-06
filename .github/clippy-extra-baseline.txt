@@ -1,4 +1,8 @@
-5867
+5765
+2026-12-06 - 5867 -> 5765. Measured 5765 with the pinned toolchain 1.97.1
+  (`clippy-extra: 5765 | baseline: 5867`): the renamed transaction variants,
+  the slice patterns in the finality code and the narrowed snapshot digest
+  removed pedantic findings. The number only goes down.
 2026-11-28 - 5858 -> 5867. Measured 5867 on CI run 46180671775,
   "Budlum Core quality" job 141090646064 (`clippy-extra: 5867 | baseline:
   5858`, and identically on runs 46175145324 / 46178186852, i.e. the number

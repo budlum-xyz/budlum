@@ -5,7 +5,7 @@
 // This file encodes the end of the era in which "an emptiness check is enough":
 // - RelayerResult now carries bincode(MerkleProof) plus a result-fact leaf and a root
 //   anchoring (the executor::TransactionType::RelayerResult arm).
-// - BudlumxyzRegisterApp now carries the BUDLUMXYZ_REGISTER_MIN_FEE requirement.
+// - AppRegistryRegisterApp now carries the BUDLUMXYZ_REGISTER_MIN_FEE requirement.
 // - The BnsBuyName exact-price check (H1, executor) is sealed as a regression.
 
 use crate::core::account::AccountState;
@@ -240,7 +240,7 @@ fn budlumxyz_tx(amount: u64, fee: u64) -> Transaction {
         0,
         Vec::new(),
         CHAIN_ID,
-        TransactionType::BudlumxyzRegisterApp {
+        TransactionType::AppRegistryRegisterApp {
             name: "my-dapp".to_string(),
             category: crate::budlumxyz::types::AppCategory::Other,
             website_url: "https://example.org".to_string(),

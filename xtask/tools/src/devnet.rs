@@ -215,8 +215,8 @@ mod tests {
     fn the_observer_dials_the_validator() {
         let specs = node_specs(Path::new("/repo"));
         assert_eq!(specs.len(), 2);
-        assert!(specs[0].dial.is_none(), "validator kimseyi aramaz");
-        let dial = specs[1].dial.as_deref().expect("gozlemci aramali");
+        assert!(specs[0].dial.is_none(), "the validator dials no one");
+        let dial = specs[1].dial.as_deref().expect("the observer must dial");
         assert!(dial.contains("4001"), "to node 1's port: {dial}");
         assert_eq!(specs[1].port, 4002, "two nodes cannot share the same port");
     }
@@ -231,7 +231,7 @@ mod tests {
             "--consensus poa",
             "--validators-file",
         ] {
-            assert!(line.contains(flag), "{flag} eksik: {line}");
+            assert!(line.contains(flag), "{flag} missing: {line}");
         }
     }
 

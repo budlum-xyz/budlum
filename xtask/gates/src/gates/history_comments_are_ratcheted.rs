@@ -62,7 +62,7 @@ fn phrase_regex() -> Result<Regex, String> {
         r"(?i)\b(no longer|previously|formerly|historically|originally|used to|",
         r"(?:was|were|has been|have been) (?:removed|deleted|moved|replaced|renamed|dropped)|",
         r"moved here from|renamed from|in the past|before this change|until now|",
-        r"(?:is|are) gone|the old (?:code|path|version|scanner|gate|check|implementation|behaviou?r)|",
+        r"(?:is|are) gone|the old (?:code|path|version|scanner|gate|check|implementation|behavior|behaviour)|",
         r"the previous (?:version|code|implementation|scanner|gate|check))\b"
     ))
     .map_err(|e| format!("history-comments: invalid pattern: {e}"))
