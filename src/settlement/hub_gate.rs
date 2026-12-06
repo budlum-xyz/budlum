@@ -34,11 +34,13 @@ pub fn is_final(state: &AccountState, height: u64) -> bool {
 /// to it.
 #[must_use]
 pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
-    let ldf = &state.settlement.ldf;
-    ldf.checkpoint_hashes
+    let settlement = &state.settlement;
+    settlement
+        .ldf
+        .checkpoint_hashes
         .range(height..)
         .next()
-        .and_then(|(checkpoint, _)| ldf.co_finality(*checkpoint))
+        .and_then(|(checkpoint, _)| settlement.co_finality(*checkpoint))
         .map_or(FinalityGrade::Dual, |record| record.grade)
 }
 
@@ -51,7 +53,9 @@ pub fn echo_live(state: &AccountState, stale: u64) -> bool {
     let Some(oldest) = ldf.checkpoint_hashes.keys().rev().take(window).last() else {
         return false;
     };
-    ldf.echoes.range((*oldest, 0)..).next().is_some()
+    ldf.echoes
+        .range((*oldest, 0)..)
+        .any(|((_, domain), _)| !state.settlement.domain_frozen(*domain))
 }
 
 /// What the gate knows about hub height `recorded_height`. The vote and

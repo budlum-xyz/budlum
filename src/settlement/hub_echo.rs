@@ -135,7 +135,6 @@ pub fn record_commitment_echo(
                 domain.id, echo.checkpoint_height
             );
             let _ = crate::settlement::domains::freeze_domain(state, domain.id, reason);
-            state.settlement.ldf.drop_domain_echoes(domain.id);
             return EchoOutcome::Frozen;
         }
     }

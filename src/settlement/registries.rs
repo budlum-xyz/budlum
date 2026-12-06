@@ -216,6 +216,71 @@ impl SettlementRegistries {
         self.bundles.prune(height);
     }
 
+    /// Whether `domain` is quarantined: frozen. The hub is never.
+    #[must_use]
+    pub fn domain_frozen(&self, domain: u32) -> bool {
+        domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
+            && self
+                .domains
+                .get(domain)
+                .is_some_and(|d| d.status == crate::domain::DomainStatus::Frozen)
+    }
+
+    /// The live record of `id` at `height`, refused while its domain is
+    /// frozen: a quarantined domain's facts are neither named nor consumed,
+    /// and nothing that rests on them leaves the hub, until the dual-lane
+    /// vote thaws the domain. The freeze takes effect at once, without
+    /// waiting for an epoch boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`FactError::Unknown`] for no live fact, [`FactError::Frozen`] for a
+    /// fact of a frozen domain.
+    pub fn usable_fact(&self, id: &FactId, height: u64) -> Result<&FactRecord, FactError> {
+        let record = self
+            .facts
+            .live(id, height)
+            .ok_or_else(|| FactError::Unknown(hex::encode(id)))?;
+        if self.domain_frozen(record.fact.domain) {
+            return Err(FactError::Frozen {
+                id: hex::encode(id),
+                domain: record.fact.domain,
+            });
+        }
+        Ok(record)
+    }
+
+    /// Consume the single-use fact `id`, unless its domain is frozen.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::usable_fact`], or [`FactError::Consumed`].
+    pub fn consume_fact(&mut self, id: &FactId, height: u64) -> Result<(), FactError> {
+        self.usable_fact(id, height)?;
+        self.facts.consume(id, height)
+    }
+
+    /// The co-finality record of `checkpoint` as the hub reads it: every
+    /// frozen echo domain is dropped and the grade recomputed, whichever
+    /// path froze it.
+    #[must_use]
+    pub fn co_finality(
+        &self,
+        checkpoint: u64,
+    ) -> Option<crate::consensus::universal_finality::CoFinality> {
+        let mut record = self.ldf.co_finality(checkpoint)?;
+        let frozen: Vec<u32> = record
+            .legs
+            .iter()
+            .map(|l| l.domain)
+            .filter(|d| self.domain_frozen(*d))
+            .collect();
+        for domain in frozen {
+            record.freeze(domain);
+        }
+        Some(record)
+    }
+
     /// The external intake's digest, for the RPC surface and the root below.
     ///
     /// # Errors
@@ -798,6 +863,9 @@ pub enum FactError {
     /// A single-use fact was used already.
     #[error("fact {0} was already consumed")]
     Consumed(String),
+    /// The fact's domain is frozen: the fact is quarantined.
+    #[error("fact {id} is quarantined: domain {domain} is frozen")]
+    Frozen { id: String, domain: u32 },
 }
 
 /// The Fact Ledger: verified facts by id.

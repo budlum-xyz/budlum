@@ -435,10 +435,9 @@ pub fn apply_attachments(
             ProofAttachment::Fact(id) => {
                 let prover = state
                     .settlement
-                    .facts
-                    .live(id, height)
+                    .usable_fact(id, height)
                     .map(|r| r.first_prover)
-                    .ok_or_else(|| format!("no live fact {}", hex::encode(id)))?;
+                    .map_err(|e| e.to_string())?;
                 let fee = state.base_fee;
                 if prover != tx.from && fee > 0 {
                     if state.spendable_balance(&tx.from) < fee.saturating_add(tx.fee) {
@@ -491,6 +490,7 @@ pub fn fact_json(state: &AccountState, id: &FactId) -> serde_json::Value {
         "verifiedAt": record.verified_at,
         "expiresAt": record.verified_at.saturating_add(crate::settlement::registries::FACT_TTL_BLOCKS),
         "live": record.live_at(height),
+        "frozen": state.settlement.domain_frozen(record.fact.domain),
         "consumed": record.consumed,
         "archive": record.archive.as_ref().map(hex32),
     })

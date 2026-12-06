@@ -98,7 +98,15 @@ flag and the archive.
   KiB). The prover may archive it as public B.U.D. content and name the
   object: the hub checks that the object is live and that its content id is
   the opening's public content id.
-- **Reads.** `bud_getFact` returns one fact by id.
+- **Reads.** `bud_getFact` returns one fact by id, with `frozen` set while
+  its domain is quarantined.
+- **Quarantine.** A domain whose history is contradicted is `Frozen`, and
+  the freeze takes effect in the same block: the domain leaves the echo
+  window, every co-finality read drops it and recomputes the grade, and
+  its facts are neither named nor consumed (a message, swap, bundle or mint
+  that rests on one is refused). The facts are held, not used up: when the
+  dual-lane vote thaws the domain they are usable again until their time
+  runs out.
 
 ### Content facts and mirrors
 

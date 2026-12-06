@@ -332,9 +332,8 @@ pub fn execute_swap_tx(
             }
             let record = state
                 .settlement
-                .facts
-                .live(fact, height)
-                .ok_or_else(|| refused(format!("no live fact {}", hex::encode(fact))))?;
+                .usable_fact(fact, height)
+                .map_err(|e| refused(e.to_string()))?;
             if record.fact.domain != payment.domain || record.fact.value_hash != payment.value_hash
             {
                 return Err(refused("the fact records another payment"));
@@ -351,8 +350,7 @@ pub fn execute_swap_tx(
             // One payment closes one swap.
             state
                 .settlement
-                .facts
-                .consume(fact, height)
+                .consume_fact(fact, height)
                 .map_err(|e| refused(e.to_string()))?;
             pay_out(state, id, swap.counterparty, swap.amount)
         }

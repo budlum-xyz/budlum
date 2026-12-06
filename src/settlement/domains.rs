@@ -1173,6 +1173,9 @@ pub(crate) fn freeze_domain(
     if let Some(domain) = state.settlement.domains.get_mut(domain_id) {
         domain.status = DomainStatus::Frozen;
     }
+    // The freeze is immediate: the domain stops being an echo domain now,
+    // and its facts are quarantined by every read that names them.
+    state.settlement.ldf.drop_domain_echoes(domain_id);
     state
         .settlement
         .relayer_policy

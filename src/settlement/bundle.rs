@@ -306,9 +306,8 @@ pub fn execute_bundle_tx(
         } => {
             let record = state
                 .settlement
-                .facts
-                .live(fact, height)
-                .ok_or_else(|| refused(format!("no live fact {}", hex::encode(fact))))?
+                .usable_fact(fact, height)
+                .map_err(|e| refused(e.to_string()))?
                 .fact
                 .clone();
             let entry = state

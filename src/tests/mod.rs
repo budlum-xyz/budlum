@@ -214,6 +214,10 @@ pub mod account_binding_door;
 #[cfg(test)]
 pub mod grind_resistant_selection;
 
+// A frozen domain leaves every grade and its facts are quarantined.
+#[cfg(test)]
+pub mod quarantine;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;

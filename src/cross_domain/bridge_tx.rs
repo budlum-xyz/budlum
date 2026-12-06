@@ -561,8 +561,8 @@ fn fact_backed_event(
     }
     let record = state
         .settlement
-        .facts
-        .live(&id, state.current_block_height)?;
+        .usable_fact(&id, state.current_block_height)
+        .ok()?;
     let commitment =
         state
             .settlement
@@ -1449,7 +1449,7 @@ pub fn execute_bridge_tx(
                     .settlement
                     .facts
                     .record(fact, ctx.sender, ctx.height, None)
-                    .and_then(|_| state.settlement.facts.consume(&id, ctx.height))
+                    .and_then(|_| state.settlement.consume_fact(&id, ctx.height))
                     .map_err(refused)?;
             }
             state.note_useful_carriage();

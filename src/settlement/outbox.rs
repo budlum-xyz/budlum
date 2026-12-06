@@ -353,9 +353,8 @@ fn check_inbox_fact(
 ) -> Result<u64, SettlementTxError> {
     let record = state
         .settlement
-        .facts
-        .live(fact, state.current_block_height)
-        .ok_or_else(|| refused(format!("no live fact {}", hex::encode(fact))))?;
+        .usable_fact(fact, state.current_block_height)
+        .map_err(|e| refused(e.to_string()))?;
     if record.fact.domain != message.target
         || record.fact.kind != FactKind::StorageSlot
         || record.fact.subject != slot_subject(&inbox_slot_key(message.sequence))
@@ -377,8 +376,7 @@ fn settle(
     let height = state.current_block_height;
     state
         .settlement
-        .facts
-        .consume(fact, height)
+        .consume_fact(fact, height)
         .map_err(|e| refused(e.to_string()))?;
     if message.value > 0 {
         state
