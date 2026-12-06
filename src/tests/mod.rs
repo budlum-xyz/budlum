@@ -292,3 +292,5 @@ pub mod universal_finality_properties;
 // Locked blocks end to end: the lock leader, the carried lock, the follower.
 #[cfg(test)]
 pub mod block_lock_chain;
+#[cfg(test)]
+pub mod ldf_scenarios;
