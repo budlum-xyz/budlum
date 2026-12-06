@@ -49,7 +49,8 @@ pub fn hash_fields(fields: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-mod hex32 {
+/// Serde: a 32-byte value as lowercase hex.
+pub mod hex32 {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
@@ -66,7 +67,8 @@ mod hex32 {
     }
 }
 
-mod hex_opt32 {
+/// Serde: an optional 32-byte value as hex or null.
+pub mod hex_opt32 {
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::ref_option)]
@@ -90,7 +92,8 @@ mod hex_opt32 {
     }
 }
 
-mod hex_bytes {
+/// Serde: bytes as lowercase hex.
+pub mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -104,7 +107,8 @@ mod hex_bytes {
     }
 }
 
-mod dec_u128 {
+/// Serde: a `u128` as a decimal string.
+pub mod dec_u128 {
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -189,6 +193,45 @@ pub struct LaneMemberWire {
     /// The lane key, in the encoding the state carries.
     #[serde(with = "hex_bytes")]
     pub key: Vec<u8>,
+    /// A lane A member's BLS12-381 public key (96-byte compressed G2), the
+    /// key the export profiles verify by; empty when absent. The leaf
+    /// commits it only when present.
+    #[serde(default, with = "hex_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub export_key: Vec<u8>,
+}
+
+impl LaneMemberWire {
+    /// The member's leaf in its lane set.
+    ///
+    /// # Errors
+    ///
+    /// [`LdfVerifyError::BadKey`] when the lane key does not decode.
+    pub fn leaf(&self) -> Result<[u8; 32], LdfVerifyError> {
+        let key = LaneKeyWire::decode(&self.key).ok_or(LdfVerifyError::BadKey)?;
+        Ok(member_leaf(
+            &self.id,
+            self.weight,
+            &key.digest(),
+            &self.export_key,
+        ))
+    }
+}
+
+/// A lane member's leaf: `H("BDLM_LANE_MEMBER_V1", id, weight, key digest
+/// [, export key])`, the export key only when present.
+#[must_use]
+pub fn member_leaf(
+    id: &[u8; 32],
+    weight: u128,
+    key_digest: &[u8; 32],
+    export_key: &[u8],
+) -> [u8; 32] {
+    let weight = weight.to_le_bytes();
+    if export_key.is_empty() {
+        hash_fields(&[b"BDLM_LANE_MEMBER_V1", id, &weight, key_digest])
+    } else {
+        hash_fields(&[b"BDLM_LANE_MEMBER_V1", id, &weight, key_digest, export_key])
+    }
 }
 
 /// One member's signature.
@@ -509,14 +552,7 @@ pub fn lane_root(members: &[LaneMemberWire]) -> Result<[u8; 32], LdfVerifyError>
         if leaves.iter().any(|(id, _)| *id == m.id) {
             return Err(LdfVerifyError::DuplicateMember);
         }
-        let key = LaneKeyWire::decode(&m.key).ok_or(LdfVerifyError::BadKey)?;
-        let leaf = hash_fields(&[
-            b"BDLM_LANE_MEMBER_V1",
-            &m.id,
-            &m.weight.to_le_bytes(),
-            &key.digest(),
-        ]);
-        leaves.push((m.id, leaf));
+        leaves.push((m.id, m.leaf()?));
     }
     Ok(keyed_root(LANE_SET_DOMAIN, &leaves))
 }
@@ -558,13 +594,23 @@ pub fn bridge_message(previous: &[u8; 32], subject_digest: &[u8; 32]) -> Vec<u8>
     m
 }
 
-#[derive(Clone, Copy)]
-enum Quorum {
+/// How much of a lane's weight must sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quorum {
+    /// Two thirds (`signed * 3 >= total * 2`): a certificate lane.
     TwoThirds,
+    /// More than a third (`signed * 3 > total`): a deep lock bridge.
     OverOneThird,
 }
 
-fn verify_lane(
+/// Verify one lane's signatures over `message` against its member list and
+/// count them toward `quorum`.
+///
+/// # Errors
+///
+/// A repeated or unknown signer, a key of the other lane, a signature that
+/// does not verify, or a quorum that is not reached.
+pub fn verify_lane(
     lane_tag: u8,
     set: &[LaneMemberWire],
     height: u64,

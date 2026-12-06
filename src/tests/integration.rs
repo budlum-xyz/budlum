@@ -459,6 +459,7 @@ mod integration_tests {
                 id: member.0,
                 weight: 1_000,
                 key: lane_key,
+                export_key: Vec::new(),
             })
             .unwrap();
         let id = [0xB1; 32];
@@ -468,6 +469,7 @@ mod integration_tests {
                 id,
                 weight: 1,
                 key: signer.key(),
+                export_key: Vec::new(),
             })
             .unwrap();
         vec![(id, signer)]

@@ -80,6 +80,7 @@ mod tests {
                     root: [i; 32],
                     window: 5,
                 },
+                export_key: Vec::new(),
             })
             .unwrap();
         }

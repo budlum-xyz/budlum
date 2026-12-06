@@ -28,6 +28,8 @@
 //! whose `set_hash` differs from the trusted one is rejected, not silently
 //! followed. A set change needs a new trust anchor out-of-band.
 
+/// Export proof profiles (`evm-ldf`, `wasm-ldf`): the hub verified by another chain.
+pub mod export_profile;
 /// Checkpoint proofs and trust anchors for clients that run no node.
 pub mod ldf_proof;
 

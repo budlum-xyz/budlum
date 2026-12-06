@@ -255,6 +255,12 @@ pub enum ChainCommand {
     ),
     /// The LDF trust a client without a node starts from.
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
+    /// The export proof of one checkpoint for a target chain profile.
+    GetLdfExportProof(
+        u64,
+        crate::light_client::export_profile::ExportProfile,
+        oneshot::Sender<Result<crate::light_client::export_profile::LdfExportProof, String>>,
+    ),
     /// The hub messages waiting for an in-tree domain.
     GetPendingDeliveries(
         crate::domain::types::DomainId,
@@ -1528,6 +1534,25 @@ impl ChainHandle {
         let _ = self
             .tx
             .send(ChainCommand::GetLdfCheckpointProof(height, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The export proof of the checkpoint at `height` for `profile`.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_export_proof`.
+    pub async fn get_ldf_export_proof(
+        &self,
+        height: u64,
+        profile: crate::light_client::export_profile::ExportProfile,
+    ) -> Result<crate::light_client::export_profile::LdfExportProof, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfExportProof(height, profile, tx))
             .await;
         rx.await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
@@ -3224,6 +3249,9 @@ impl ChainActor {
                 }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetLdfExportProof(height, profile, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_export_proof(height, profile));
                 }
                 ChainCommand::GetPendingDeliveries(domain, tx) => {
                     let _ = tx.send(crate::settlement::delivery::pending_deliveries_json(

@@ -559,6 +559,7 @@ mod tests {
                     id: [i; 32],
                     weight: 100,
                     key: s.key(),
+                    export_key: Vec::new(),
                 })
                 .unwrap();
             signers.insert([i; 32], s);

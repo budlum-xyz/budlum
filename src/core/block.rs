@@ -175,6 +175,19 @@ impl LockPreimage {
 }
 
 fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
+    let fields = block_preimage_fields(p);
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    hash_fields_bytes(&refs)
+}
+
+/// Where the lock fields sit in the block hash preimage, and where the
+/// presence-tagged `next_lane_set_root` sits inside them: what an export
+/// target reads the committee rotation from.
+pub const PREIMAGE_LOCK_FIELD: usize = 16;
+/// Offset of the presence tag of `next_lane_set_root` in the lock field.
+pub const LOCK_NEXT_LANE_SET_ROOT_AT: usize = 32 + 32 + 8 + 32 + 1 + 33 + 33;
+
+fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
     let producer_bytes = p
         .producer
         .map(|addr| addr.as_bytes().to_vec())
@@ -279,7 +292,7 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         fields.push(b"BDLM_BLOCK_LDF_CERT_V1");
         fields.push(digest.as_slice());
     }
-    hash_fields_bytes(&fields)
+    fields.iter().map(|f| f.to_vec()).collect()
 }
 
 impl BlockHeader {
@@ -727,9 +740,8 @@ impl Block {
         hex::encode(self.calculate_hash_bytes())
     }
 
-    #[must_use]
-    pub fn calculate_hash_bytes(&self) -> [u8; 32] {
-        hash_block_preimage(&BlockPreimage {
+    fn preimage(&self) -> BlockPreimage<'_> {
+        BlockPreimage {
             index: self.index,
             timestamp: self.timestamp,
             previous_hash: &self.previous_hash,
@@ -760,8 +772,23 @@ impl Block {
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
             ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
-        })
+        }
     }
+
+    #[must_use]
+    pub fn calculate_hash_bytes(&self) -> [u8; 32] {
+        hash_block_preimage(&self.preimage())
+    }
+
+    /// The fields the block hash frames, in order: `hash_fields_bytes` of
+    /// them is [`Self::calculate_hash_bytes`]. An export target recomputes
+    /// the hash from them and reads `next_lane_set_root` at
+    /// [`PREIMAGE_LOCK_FIELD`] and [`LOCK_NEXT_LANE_SET_ROOT_AT`].
+    #[must_use]
+    pub fn hash_preimage_fields(&self) -> Vec<Vec<u8>> {
+        block_preimage_fields(&self.preimage())
+    }
+
     pub fn sign(&mut self, keypair: &KeyPair) {
         // Block producer signatures are intentionally still Ed25519 in V3
         // block headers. The block producer's authority ultimately comes from

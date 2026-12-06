@@ -34,16 +34,23 @@ pub struct LaneMember {
     pub weight: u128,
     /// Its lane key.
     pub key: LaneKey,
+    /// The key the export profiles verify a lane A member by: its BLS12-381
+    /// public key (96-byte compressed G2), the one an EVM or a CosmWasm
+    /// target can check with a pairing. Empty for lane B and for a member
+    /// without one; the leaf commits it only when present.
+    #[serde(default)]
+    pub export_key: Vec<u8>,
 }
 
 impl LaneMember {
     fn leaf(&self) -> [u8; 32] {
-        hash_fields_bytes(&[
-            b"BDLM_LANE_MEMBER_V1",
-            &self.id,
-            &self.weight.to_le_bytes(),
-            &self.key.digest(),
-        ])
+        let weight = self.weight.to_le_bytes();
+        let key = self.key.digest();
+        let mut fields: Vec<&[u8]> = vec![b"BDLM_LANE_MEMBER_V1", &self.id, &weight, &key];
+        if !self.export_key.is_empty() {
+            fields.push(&self.export_key);
+        }
+        hash_fields_bytes(&fields)
     }
 }
 
@@ -439,6 +446,7 @@ impl WorkLaneState {
                         id: *id,
                         weight: m.bond,
                         key: m.key.clone(),
+                        export_key: Vec::new(),
                     },
                 );
             }
@@ -573,6 +581,7 @@ pub fn committee_set(lane_b: &LaneSet, seats: &[CommitteeSeat]) -> LaneSet {
                     id,
                     weight: count,
                     key: m.key.clone(),
+                    export_key: Vec::new(),
                 },
             );
         }
@@ -696,6 +705,7 @@ mod tests {
                 id: [i; 32],
                 weight: 10,
                 key: bpqs_key(i),
+                export_key: Vec::new(),
             })
             .unwrap();
         }
@@ -707,7 +717,8 @@ mod tests {
             s.insert(LaneMember {
                 id: [9; 32],
                 weight: 1,
-                key: lms_key(9)
+                key: lms_key(9),
+                export_key: Vec::new(),
             }),
             Err(LaneError::WrongLane)
         );
@@ -720,6 +731,7 @@ mod tests {
             id: [1; 32],
             weight: 10,
             key: bpqs_key(1),
+            export_key: Vec::new(),
         })
         .unwrap();
         let mut w = WorkLaneState::default();

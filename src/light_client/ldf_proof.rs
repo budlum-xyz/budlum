@@ -63,6 +63,7 @@ pub fn lane_set_wire(set: &LaneSet) -> Vec<LaneMemberWire> {
             id: m.id,
             weight: m.weight,
             key: m.key.to_bytes(),
+            export_key: m.export_key.clone(),
         })
         .collect()
 }

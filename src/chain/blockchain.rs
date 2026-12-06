@@ -4176,24 +4176,7 @@ impl Blockchain {
         let certificate = self
             .get_ldf_certificate(height)
             .ok_or_else(|| format!("no LDF certificate at height {height}"))?;
-        let roots = certificate.subject.lane_set_roots;
-        let mut candidates: Vec<(&crate::consensus::ldf::lanes::LaneSet, _)> =
-            vec![(&ldf.lane_a, &ldf.committee)];
-        if let Some(p) = ldf.pending_deep_lock.as_ref() {
-            candidates.push((&p.lane_a, &p.committee));
-        }
-        if let Some(c) = ldf.deep_lock_committee.as_ref() {
-            candidates.push((&ldf.lane_a, c));
-        }
-        let (lane_a, committee) = candidates
-            .into_iter()
-            .find(|(a, b)| a.root() == roots.lane_a && b.root() == roots.lane_b)
-            .ok_or_else(|| {
-                format!(
-                    "the lane sets that certified height {height} are no longer held; \
-                     ask for a later checkpoint"
-                )
-            })?;
+        let (lane_a, committee) = self.ldf_sets_of(&certificate)?;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
         let deep_lock = if params.is_deep_lock(height) {
             self.deep_lock_record_at(height)
@@ -4205,6 +4188,107 @@ impl Blockchain {
             lane_a,
             committee,
             deep_lock.as_ref(),
+        ))
+    }
+
+    /// The two lane sets that signed `certificate`, among the ones the state
+    /// holds: the current sets, the pending deep lock's and the last deep
+    /// lock's committee.
+    fn ldf_sets_of(
+        &self,
+        certificate: &crate::consensus::ldf::certificate::LdfCertificate,
+    ) -> Result<
+        (
+            &crate::consensus::ldf::lanes::LaneSet,
+            &crate::consensus::ldf::lanes::LaneSet,
+        ),
+        String,
+    > {
+        let ldf = &self.state.settlement.ldf;
+        let roots = certificate.subject.lane_set_roots;
+        let mut candidates: Vec<(&crate::consensus::ldf::lanes::LaneSet, _)> =
+            vec![(&ldf.lane_a, &ldf.committee)];
+        if let Some(p) = ldf.pending_deep_lock.as_ref() {
+            candidates.push((&p.lane_a, &p.committee));
+        }
+        if let Some(c) = ldf.deep_lock_committee.as_ref() {
+            candidates.push((&ldf.lane_a, c));
+        }
+        candidates
+            .into_iter()
+            .find(|(a, b)| a.root() == roots.lane_a && b.root() == roots.lane_b)
+            .ok_or_else(|| {
+                format!(
+                    "the lane sets that certified height {} are no longer held; \
+                     ask for a later checkpoint",
+                    certificate.subject.height
+                )
+            })
+    }
+
+    /// The export proof of the LDF checkpoint at `height` for `profile`
+    /// (`bud_getLdfExportProof`): the certified subject, both lane sets as
+    /// the target reads them, lane A's BLS quorum from the checkpoint's BLS
+    /// finality certificate, the committee's LMS signatures and, when the
+    /// checkpoint's block commits the next lane sets, the rotation.
+    ///
+    /// # Errors
+    ///
+    /// No LDF or BLS certificate at that height, sets no longer held, or a
+    /// BLS signer outside lane A.
+    pub fn ldf_export_proof(
+        &self,
+        height: u64,
+        profile: crate::light_client::export_profile::ExportProfile,
+    ) -> Result<crate::light_client::export_profile::LdfExportProof, String> {
+        use crate::light_client::export_profile::{
+            bls_quorum_from, export_lane_a, export_proof, ExportRotation, HexBytes,
+        };
+        let certificate = self
+            .get_ldf_certificate(height)
+            .ok_or_else(|| format!("no LDF certificate at height {height}"))?;
+        let (lane_a, committee) = self.ldf_sets_of(&certificate)?;
+        let bls_cert = self
+            .storage
+            .as_ref()
+            .and_then(|s| s.get_finality_cert(height).ok().flatten())
+            .ok_or_else(|| format!("no BLS finality certificate at height {height}"))?;
+        let snapshot = self
+            .validator_snapshot_for_epoch(bls_cert.epoch)
+            .ok_or_else(|| format!("no validator snapshot for epoch {}", bls_cert.epoch))?;
+        let bls = bls_quorum_from(&bls_cert, &snapshot, lane_a)?;
+        let ldf = &self.state.settlement.ldf;
+        let block = self.chain.iter().find(|b| b.index == height);
+        let rotation = block.and_then(|b| {
+            let root = b.next_lane_set_root?;
+            let (next_a, next_b, seats) = match ldf.pending_sets.as_ref() {
+                Some(p) if p.commitments().1 == root => (&p.lane_a, &p.committee, &p.seats),
+                _ => {
+                    let (_, current) = crate::consensus::ldf::set_commitments(
+                        &ldf.lane_a,
+                        &ldf.committee,
+                        &ldf.committee_seats,
+                    );
+                    if current != root {
+                        return None;
+                    }
+                    (&ldf.lane_a, &ldf.committee, &ldf.committee_seats)
+                }
+            };
+            Some(ExportRotation {
+                header_fields: b.hash_preimage_fields().into_iter().map(HexBytes).collect(),
+                next_lane_a: export_lane_a(next_a),
+                next_lane_b: crate::light_client::ldf_proof::lane_set_wire(next_b),
+                seats_root: crate::consensus::ldf::seats_root(seats),
+            })
+        });
+        Ok(export_proof(
+            profile,
+            &certificate,
+            lane_a,
+            committee,
+            bls,
+            rotation,
         ))
     }
 

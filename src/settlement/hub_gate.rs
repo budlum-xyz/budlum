@@ -116,6 +116,7 @@ mod tests {
                 id: [7; 32],
                 weight: 1,
                 key: signer.key(),
+                export_key: Vec::new(),
             })
             .unwrap();
         state.settlement.ldf.committee = committee;

@@ -370,6 +370,7 @@ pub(crate) mod tests {
                 id: [i; 32],
                 weight: 10,
                 key: s.key(),
+                export_key: Vec::new(),
             })
             .unwrap();
             sa.push(([i; 32], s));
@@ -379,6 +380,7 @@ pub(crate) mod tests {
                 id,
                 weight: 2,
                 key: s.key(),
+                export_key: Vec::new(),
             })
             .unwrap();
             sb.push((id, s));

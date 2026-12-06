@@ -3202,6 +3202,24 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_ldf_export_proof(
+        &self,
+        height: u64,
+        profile: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let profile = crate::light_client::export_profile::ExportProfile::parse(&profile)
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "profile must be evm-ldf or wasm-ldf", None::<()>)
+            })?;
+        let proof = self
+            .chain
+            .get_ldf_export_proof(height, profile)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let trust =
             self.chain.get_ldf_trust().await.ok_or_else(|| {

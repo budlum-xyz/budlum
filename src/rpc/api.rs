@@ -171,6 +171,18 @@ pub trait BudlumApi {
     #[method(name = "bud_getLdfTrust")]
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The export proof of the LDF checkpoint at `height` for a target chain
+    /// (`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A
+    /// with its BLS keys, lane A's BLS quorum, the committee with its LMS
+    /// signatures and, at the last checkpoint of an epoch, the rotation the
+    /// block's `next_lane_set_root` commits. There is no BLS-only profile.
+    #[method(name = "bud_getLdfExportProof")]
+    async fn get_ldf_export_proof(
+        &self,
+        height: u64,
+        profile: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The hub messages waiting for an in-tree domain (mandatory inclusion):
     /// each id with the hub height it becomes due at, and the list the
     /// domain's next block takes in. The domain producer reads it, as its

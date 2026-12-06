@@ -225,6 +225,7 @@ impl LaneEvidence {
                             id: e.first.leader,
                             weight: 1,
                             key: key.clone(),
+                            export_key: Vec::new(),
                         });
                     }
                 }
@@ -527,6 +528,7 @@ pub fn derived_lane_a(state: &AccountState) -> super::lanes::LaneSet {
             id: address.0,
             weight: u128::from(v.stake),
             key,
+            export_key: v.bls_public_key.clone(),
         });
     }
     set
