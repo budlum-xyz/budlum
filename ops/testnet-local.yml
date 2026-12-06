@@ -28,6 +28,10 @@ x-node: &node
   image: budlum-core:testnet-local
   environment:
     - RUST_LOG=info
+    # The validator and work-lane key files are sealed with this password;
+    # the testnet node refuses an unsealed one. Throwaway value; this stack
+    # is loopback-only.
+    - BUDLUM_KEY_PASSWORD=rehearsal-only-password
   networks:
     - testnet-local
   restart: unless-stopped
@@ -43,6 +47,7 @@ services:
       # The ceremony seals the rehearsal wallets, so it needs the password the
       # scenarios sign with. Throwaway value; this stack is loopback-only.
       - BUD_WALLET_PASSWORD=rehearsal-only-password
+      - BUDLUM_KEY_PASSWORD=rehearsal-only-password
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |

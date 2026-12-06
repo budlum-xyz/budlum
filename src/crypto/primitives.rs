@@ -668,21 +668,9 @@ impl ValidatorKeys {
         })
     }
 
-    /// Persist validator key material to disk.
-    ///
-    /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional lane seed + BLS).
-    /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
-    /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), CryptoError> {
-        tracing::warn!(
-            "ValidatorKeys::save writes plaintext key material to {}; mainnet forbids this path",
-            path.as_ref().display()
-        );
+    /// The key set as the bytes a key file holds: signing key, VRF key,
+    /// then the optional lane seed and BLS keypair.
+    fn key_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
         bytes.extend_from_slice(&self.vrf_key.to_bytes());
         if let Some(seed) = &self.lane_seed {
@@ -691,11 +679,52 @@ impl ValidatorKeys {
         if let Some(bls_key) = &self.bls_key {
             bytes.extend_from_slice(&bls_key.to_bytes());
         }
+        bytes
+    }
+
+    /// Persist validator key material to disk in the clear.
+    ///
+    /// # Security
+    /// Contents are **plaintext** (sig + VRF + optional lane seed + BLS).
+    /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
+    /// Devnet only: a testnet node refuses an unsealed key file (use
+    /// [`ValidatorKeys::save_sealed`]) and mainnet refuses any key file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), CryptoError> {
+        tracing::warn!(
+            "ValidatorKeys::save writes plaintext key material to {}; only a devnet node accepts it",
+            path.as_ref().display()
+        );
         // The plaintext key buffer is wiped on both success and error.
-        write_key_file(path.as_ref(), &bytes)?;
+        write_key_file(path.as_ref(), &self.key_bytes())?;
         Ok(())
     }
-    /// Performs the requested operation.
+
+    /// Persist the key set sealed under `password`: one key file, PBKDF2
+    /// and XChaCha20-Poly1305 (`crypto::key_file::seal`), written owner-only
+    /// and crash-safe. This is the testnet key file.
+    ///
+    /// # Errors
+    ///
+    /// A password under eight characters, a sealing failure or a write
+    /// failure.
+    pub fn save_sealed<P: AsRef<Path>>(
+        &self,
+        path: P,
+        password: &str,
+        iterations: u32,
+    ) -> Result<(), CryptoError> {
+        let text = super::key_file::seal(&self.key_bytes(), password, iterations)
+            .map_err(CryptoError::InvalidKey)?;
+        write_key_file(path.as_ref(), text.as_bytes())
+    }
+
+    /// Load a key file. A sealed file is opened with the node key password
+    /// (`crypto::key_file::node_key_password`); an unsealed file is read as
+    /// it is.
     ///
     /// # Errors
     ///
@@ -710,6 +739,30 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
+        if super::key_file::is_sealed(&bytes) {
+            let password = super::key_file::node_key_password().map_err(CryptoError::InvalidKey)?;
+            return Self::load_sealed_bytes(&bytes, &password);
+        }
+        Self::from_key_bytes(&bytes)
+    }
+
+    /// Open the sealed key file bytes `bytes` with `password`.
+    ///
+    /// exposed for: a caller that holds the password itself instead of
+    /// reading it from the environment ([`ValidatorKeys::load`] does that).
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not a sealed file, a wrong password, or a sealed key
+    /// set of the wrong shape.
+    pub fn load_sealed_bytes(bytes: &[u8], password: &str) -> Result<Self, CryptoError> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| CryptoError::InvalidKey("the sealed key file is not text".into()))?;
+        let secret = super::key_file::open(text, password).map_err(CryptoError::InvalidKey)?;
+        Self::from_key_bytes(&secret)
+    }
+
+    fn from_key_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() < 128 {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
@@ -1406,6 +1459,26 @@ mod tests {
         assert_eq!(kp.public_key_bytes(), loaded.public_key_bytes());
         let msg = b"test";
         assert_eq!(kp.sign(msg), loaded.sign(msg));
+    }
+
+    #[test]
+    fn a_sealed_validator_key_file_holds_no_secret_in_the_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validator.key");
+        let keys = ValidatorKeys::generate().unwrap();
+        keys.save_sealed(&path, "testnet password", 2).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(super::super::key_file::is_sealed(&bytes));
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains(&hex::encode(keys.sig_key.signing_key.as_bytes())));
+        let back = ValidatorKeys::load_sealed_bytes(&bytes, "testnet password").unwrap();
+        assert_eq!(back.address(), keys.address());
+        assert_eq!(back.lane_seed.is_some(), keys.lane_seed.is_some());
+        assert_eq!(
+            back.bls_key.as_ref().map(|k| k.public_key.clone()),
+            keys.bls_key.as_ref().map(|k| k.public_key.clone())
+        );
+        assert!(ValidatorKeys::load_sealed_bytes(&bytes, "another password").is_err());
     }
 }
 

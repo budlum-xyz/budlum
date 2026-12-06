@@ -28,9 +28,16 @@ the next epoch boundary.
 as `bud work init` and `bud work join`. The lane B bond is never below the
 network's validator minimum stake.
 
+Each node keeps its keys in one sealed key file: `bud validator init` seals
+it with PBKDF2 and XChaCha20-Poly1305 under the password that
+`BUDLUM_KEY_PASSWORD_FILE` (an owner-only file holding the password on its
+first line) or `BUDLUM_KEY_PASSWORD` gives, and the node opens it with the
+same variable. A testnet node refuses an unsealed key file; `--plaintext`
+writes one for a devnet only.
+
 Hash signature keys are stateful. The work-lane node keeps the LMS leaf
-counter in the key file itself (its `next_leaf` line) and replaces the whole
-file crash-safely before every signature. The lane A node resumes above the
+counter in the key file itself (its `next_leaf` line, outside the sealed
+part) and replaces the whole file crash-safely before every signature. The lane A node resumes above the
 last leaf the chain accepted from its key (section 7). Never copy a key file
 to a second machine and never restore an old copy of a work key: signing
 twice with one leaf is slashable.
@@ -59,6 +66,7 @@ twice with one leaf is slashable.
    burned. Signing two different checkpoints in either lane burns all of it.
 
 ```
+export BUDLUM_KEY_PASSWORD_FILE=./secrets/key-password
 bud validator init --lane b --member <wallet address> \
   --key-file ./secrets/work-lane.key --record-out ./work-record.json
 bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
@@ -67,8 +75,8 @@ bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
 BUDLUM_WORK_LANE_KEY_FILE=./secrets/work-lane.key budlum-core --config config/testnet.toml
 ```
 
-The work key file holds the LMS seed in plaintext, mode 0600; the node reads
-it only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
+The work key file holds the LMS seed sealed, mode 0600; the node reads it
+only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
 `bud work exit` leaves the lane at once; `bud work withdraw` returns the bond
 after the unbonding delay.
 
@@ -111,6 +119,7 @@ section 11). Nothing in this guide is an estimate presented as a measurement.
 ## 3. Generate keys and the public record
 
 ```
+export BUDLUM_KEY_PASSWORD_FILE=./secrets/key-password
 bud validator init --lane a \
   --key-file ./secrets/testnet-validator.key \
   --record-out ./validator-record.json \
@@ -118,9 +127,10 @@ bud validator init --lane a \
   --moniker my-validator
 ```
 
-- The key file holds the secret keys in plaintext, mode 0600. Keep it on the
-  validator host and back it up offline. Mainnet refuses this file; mainnet
-  validators use an HSM.
+- The key file holds the secret keys sealed under the key password, mode
+  0600. Keep it on the validator host and back it up offline with the
+  password kept apart. Mainnet refuses any key file; mainnet validators use
+  an HSM.
 - The record holds public keys only: the validator address, the VRF key, the
   BLS key, the BLS proof of possession bound to chain 45261 and to the
   address, and the lane A key. It is safe to publish.

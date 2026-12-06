@@ -1,7 +1,8 @@
 //! The work-lane key of a node: the LMS signer of a lane B member, its HCLE
 //! chain, and the sign-once store that keeps the leaf counter on disk.
 //!
-//! The key file names the member and its seed; the environment names the
+//! The key file names the member and its seed, sealed with the node key
+//! password on the testnet (`crypto::key_file`); the environment names the
 //! file ([`WORK_LANE_KEY_FILE_ENV`]), never the config or a log. The LMS
 //! identifier and the HCLE seed are derived from the seed under their own
 //! tags. The next unused leaf lives in the key file itself (its `next_leaf`
@@ -107,21 +108,102 @@ pub fn write_next_leaf(path: &Path, next: u32) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Load the key file at `path`.
-///
-/// The file holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
-/// `height=<5|10|15>` (15 by default) and `next_leaf=<n>` (0 by default),
-/// one per line.
+/// The leaf counter a key file's clear lines hold, 0 when none.
+fn stored_next_leaf(text: &str) -> Result<u32, String> {
+    let mut next_leaf = 0u32;
+    for line in text.lines().map(str::trim) {
+        if field_name(line) == Some("next_leaf") {
+            next_leaf = line
+                .split_once('=')
+                .map(|(_, v)| v.trim())
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| String::from("the work-lane key next_leaf is not a number"))?;
+        }
+    }
+    Ok(next_leaf)
+}
+
+/// Write a new work-lane key file holding `body` (its `member`, `seed` and
+/// `height` lines). With a password the body is sealed
+/// (`crypto::key_file::seal`) and the file is the testnet key file; without
+/// one it is written in the clear, which only a devnet node accepts. An
+/// existing file is never overwritten.
 ///
 /// # Errors
 ///
-/// An unreadable or malformed file.
+/// A sealing failure, an existing file, or a write failure.
+pub fn write_new(path: &Path, body: &str, password: Option<&str>) -> Result<(), String> {
+    use std::io::Write as _;
+    let text = match password {
+        Some(password) => crate::crypto::key_file::seal(
+            body.as_bytes(),
+            password,
+            crate::crypto::key_file::SEALED_KEY_ITERATIONS,
+        )?,
+        None => body.to_string(),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut handle = options.open(path).map_err(|e| {
+        format!(
+            "cannot create {} (a key file is never overwritten): {e}",
+            path.display()
+        )
+    })?;
+    handle
+        .write_all(text.as_bytes())
+        .and_then(|()| handle.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Load the key file at `path`.
+///
+/// The secret part holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
+/// `height=<5|10|15>` (15 by default), one per line. On the testnet it is
+/// sealed (`crypto::key_file`) and opened with the node key password; the
+/// `next_leaf=<n>` counter (0 by default) is a clear line of the same file
+/// either way, so the counter is written without the password.
+///
+/// # Errors
+///
+/// An unreadable or malformed file, or a sealed file the password does not
+/// open.
 pub fn load(path: &Path) -> Result<WorkLaneKey, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the work-lane key file {}: {e}", path.display()))?;
+    let password = if crate::crypto::key_file::is_sealed(text.as_bytes()) {
+        Some(crate::crypto::key_file::node_key_password()?)
+    } else {
+        None
+    };
+    load_text(&text, password.as_ref().map(|p| p.as_str()), path)
+}
+
+fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLaneKey, String> {
+    let next_leaf = stored_next_leaf(text)?;
+    let opened = match password {
+        Some(password) if crate::crypto::key_file::is_sealed(text.as_bytes()) => Some(
+            crate::crypto::key_file::open(text, password)
+                .map_err(|e| format!("the work-lane key file {}: {e}", path.display()))?,
+        ),
+        _ => None,
+    };
+    let secret = match &opened {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| String::from("the sealed work-lane key is not text"))?,
+        None if crate::crypto::key_file::is_sealed(text.as_bytes()) => {
+            return Err(String::from("the work-lane key file is sealed"))
+        }
+        None => text,
+    };
     let (mut member, mut seed, mut height) = (None, None, LmsHeight::H15);
-    let mut next_leaf = 0u32;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in secret.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("the work-lane key line `{k}` has no `=`", k = line))?;
@@ -136,12 +218,7 @@ pub fn load(path: &Path) -> Result<WorkLaneKey, String> {
                     other => return Err(format!("unknown LMS height {other}")),
                 }
             }
-            "next_leaf" => {
-                next_leaf = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| String::from("the work-lane key next_leaf is not a number"))?;
-            }
+            "next_leaf" => {}
             other => return Err(format!("unknown work-lane key field {other}")),
         }
     }
@@ -189,6 +266,35 @@ mod tests {
         assert!(!dir.path().join("work.key.tmp").exists());
         assert_eq!(again.signer.key(), key.signer.key());
         assert_eq!(again.hcle.commitment(), key.hcle.commitment());
+    }
+
+    #[test]
+    fn a_sealed_key_file_keeps_its_counter_in_the_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work.key");
+        let body = format!(
+            "member={}\nseed={}\nheight=5\n",
+            "11".repeat(32),
+            "22".repeat(32)
+        );
+        let text = crate::crypto::key_file::seal(body.as_bytes(), "work password", 2).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        assert!(!text.contains(&"22".repeat(32)));
+        let key = load_text(&text, Some("work password"), &path).unwrap();
+        assert_eq!(key.member, [0x11; 32]);
+        assert_eq!(key.signer.next_leaf(), Some(0));
+        // The counter is written without the password and survives a reopen.
+        write_next_leaf(&path, 5).unwrap();
+        let again = std::fs::read_to_string(&path).unwrap();
+        assert!(again.contains("next_leaf=5"));
+        let reopened = load_text(&again, Some("work password"), &path).unwrap();
+        assert_eq!(reopened.signer.next_leaf(), Some(5));
+        assert_eq!(reopened.signer.key(), key.signer.key());
+        assert!(load_text(&again, Some("wrong password"), &path).is_err());
+        assert!(load_text(&again, None, &path).is_err());
+        let fresh = dir.path().join("fresh.key");
+        write_new(&fresh, &body, None).unwrap();
+        assert!(write_new(&fresh, &body, None).is_err(), "never overwritten");
     }
 
     #[test]

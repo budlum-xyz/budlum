@@ -423,6 +423,12 @@ enum ValidatorAction {
         /// A display name for the record.
         #[arg(long, default_value = "")]
         moniker: String,
+        /// Write the key file unsealed. Devnet only: a testnet node refuses
+        /// an unsealed key file. Without it the key file is sealed with the
+        /// password `BUDLUM_KEY_PASSWORD_FILE` (an owner-only file) or
+        /// `BUDLUM_KEY_PASSWORD` gives.
+        #[arg(long)]
+        plaintext: bool,
     },
     /// Bond stake and register the consensus keys: the validator becomes
     /// active at the next epoch.
@@ -553,10 +559,11 @@ enum GenesisAction {
 enum WorkAction {
     /// Generate a work-lane key file and write the public ceremony record.
     ///
-    /// The key file holds the LMS seed in plaintext (mode 0600); the node
-    /// reads it from `BUDLUM_WORK_LANE_KEY_FILE` and keeps the sign-once
-    /// leaf counter beside it. The record holds only the member account,
-    /// the LMS public key and the head of the HCLE chain.
+    /// The key file holds the LMS seed sealed with the node key password
+    /// (mode 0600) and the sign-once leaf counter as a clear line of the same
+    /// file; the node reads it from `BUDLUM_WORK_LANE_KEY_FILE`. The record
+    /// holds only the member account, the LMS public key and the head of the
+    /// HCLE chain.
     Init {
         /// The member's account address (the wallet that bonds and signs
         /// the lane transactions), hex.
@@ -574,6 +581,10 @@ enum WorkAction {
         /// A display name for the record.
         #[arg(long, default_value = "")]
         moniker: String,
+        /// Write the key file unsealed. Devnet only: a testnet node refuses
+        /// an unsealed key file.
+        #[arg(long)]
+        plaintext: bool,
     },
     /// Join the work lane (`RegisterWork`): bond and register the key file's
     /// LMS key and HCLE head. The wallet must be the key file's member.
@@ -1987,14 +1998,19 @@ fn run_validator_init(
     record_out: &std::path::Path,
     chain_id: u64,
     moniker: &str,
+    plaintext: bool,
 ) -> Result<(), String> {
     use budlum_core::core::chain_config::Network;
     if Network::from_chain_id(chain_id) == Some(Network::Mainnet) {
+        return Err("mainnet validator keys live in an HSM; this command writes a key file".into());
+    }
+    if plaintext && Network::from_chain_id(chain_id) == Some(Network::Testnet) {
         return Err(
-            "mainnet validator keys live in an HSM; this command writes a plaintext key file"
+            "a testnet node refuses an unsealed key file: drop --plaintext and give the key password"
                 .into(),
         );
     }
+    let password = key_password(plaintext)?;
     if key_file.exists() {
         return Err(format!(
             "{} exists; a key file is never overwritten",
@@ -2010,13 +2026,28 @@ fn run_validator_init(
             .map_err(|e| format!("consensus keys: {e}"))?,
         moniker: moniker.to_string(),
     };
-    keys.save(key_file)
-        .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
+    match &password {
+        Some(password) => keys.save_sealed(
+            key_file,
+            password,
+            budlum_core::crypto::key_file::SEALED_KEY_ITERATIONS,
+        ),
+        None => keys.save(key_file),
+    }
+    .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
     let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(record_out, json + "\n")
         .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
     println!("validator address: {}", record.validator.to_hex());
-    println!("key file (secret, mode 0600): {}", key_file.display());
+    println!(
+        "key file (secret, mode 0600, {}): {}",
+        if password.is_some() {
+            "sealed"
+        } else {
+            "unsealed, devnet only"
+        },
+        key_file.display()
+    );
     println!("ceremony record (public): {}", record_out.display());
     println!("An Ethereum validator key is never reused here: these are new, Budlum-only keys.");
     Ok(())
@@ -2854,12 +2885,23 @@ fn read_json_records<T: serde::de::DeserializeOwned>(
 }
 
 /// `bud work init`: a fresh LMS seed, the key file and the public record.
+/// The node key password for a new key file: `None` only with `--plaintext`.
+fn key_password(plaintext: bool) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    if plaintext {
+        return Ok(None);
+    }
+    budlum_core::crypto::key_file::node_key_password()
+        .map(Some)
+        .map_err(|e| format!("{e}; or pass --plaintext for a devnet key file"))
+}
+
 fn run_work_init(
     member: &str,
     key_file: &std::path::Path,
     record_out: &std::path::Path,
     height: u8,
     moniker: &str,
+    plaintext: bool,
 ) -> Result<(), String> {
     use budlum_core::consensus::ldf::lanes::WorkHcleChain;
     use budlum_core::consensus::ldf::sig::LaneSigner;
@@ -2881,30 +2923,17 @@ fn run_work_init(
     rand::rng().fill_bytes(&mut seed);
     let key = LaneSigner::lms(lms_height, seed, lms_identifier(&seed)).key();
     let head = WorkHcleChain::new(address.0, hcle_seed(&seed), WORK_HCLE_CHAIN_LENGTH).commitment();
-    let body = format!(
+    let password = key_password(plaintext)?;
+    let body = zeroize::Zeroizing::new(format!(
         "member={}\nseed={}\nheight={height}\n",
         hex::encode(address.0),
         hex::encode(seed)
-    );
-    {
-        use std::io::Write as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut handle = options.open(key_file).map_err(|e| {
-            format!(
-                "cannot create {} (a key file is never overwritten): {e}",
-                key_file.display()
-            )
-        })?;
-        handle
-            .write_all(body.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
-    }
+    ));
+    budlum_core::consensus::ldf::work_key::write_new(
+        key_file,
+        &body,
+        password.as_ref().map(|p| p.as_str()),
+    )?;
     let record = budlum_core::chain::genesis_ceremony::WorkMemberRecord {
         address,
         lane_key: hex::encode(key.to_bytes()),
@@ -4828,8 +4857,9 @@ fn main() {
                 record_out,
                 chain_id,
                 moniker,
+                plaintext,
                 ..
-            }) => run_validator_init(key_file, record_out, *chain_id, moniker),
+            }) => run_validator_init(key_file, record_out, *chain_id, moniker, *plaintext),
             Some(ValidatorAction::Init {
                 lane: HubLane::B,
                 key_file,
@@ -4837,6 +4867,7 @@ fn main() {
                 member,
                 lms_height,
                 moniker,
+                plaintext,
                 ..
             }) => member
                 .as_deref()
@@ -4844,7 +4875,14 @@ fn main() {
                     String::from("lane B names its member: pass --member <wallet address>")
                 })
                 .and_then(|member| {
-                    run_work_init(member, key_file, record_out, *lms_height, moniker)
+                    run_work_init(
+                        member,
+                        key_file,
+                        record_out,
+                        *lms_height,
+                        moniker,
+                        *plaintext,
+                    )
                 }),
             Some(ValidatorAction::Join {
                 lane: HubLane::A,
@@ -5165,7 +5203,8 @@ fn main() {
                 record_out,
                 height,
                 moniker,
-            } => run_work_init(member, key_file, record_out, *height, moniker),
+                plaintext,
+            } => run_work_init(member, key_file, record_out, *height, moniker, *plaintext),
             WorkAction::Join {
                 signer,
                 work_key_file,

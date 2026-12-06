@@ -1049,6 +1049,18 @@ async fn async_main() {
                 }
                 None
             } else if let Some(ref path) = config.validator_key_file {
+                // The testnet keeps a validator key in one sealed key file
+                // (`bud validator init` without `--plaintext`); an unsealed
+                // file is a devnet file.
+                if config.network == budlum_core::core::chain_config::Network::Testnet
+                    && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(path))
+                {
+                    eprintln!(
+                        "CRITICAL: --validator-key-file {path} is not sealed; the testnet takes only a sealed key file (bud validator init with {})",
+                        budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
+                    );
+                    std::process::exit(1);
+                }
                 match budlum_core::crypto::primitives::ValidatorKeys::load(path) {
                     Ok(k) => Some(k),
                     Err(e) => {
@@ -1119,6 +1131,17 @@ async fn async_main() {
                     .filter(|path| !path.is_empty());
             Arc::new(match work_key_file {
                 Some(path) => {
+                    if config.network == budlum_core::core::chain_config::Network::Testnet
+                        && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(
+                            &path,
+                        ))
+                    {
+                        eprintln!(
+                            "CRITICAL: the work-lane key file {path} is not sealed; the testnet takes only a sealed key file (bud work init with {})",
+                            budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
+                        );
+                        std::process::exit(1);
+                    }
                     match budlum_core::consensus::ldf::work_key::load(std::path::Path::new(&path)) {
                         Ok(key) => engine.with_work_lane_key(key),
                         Err(e) => {

@@ -462,6 +462,9 @@ impl LocalStack {
         let out = Command::new(&exe)
             .args(args)
             .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            // The validator and work-lane key files are sealed with the node
+            // key password; the testnet node refuses an unsealed one.
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
             .current_dir(root)
             .output()
             .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
@@ -727,6 +730,7 @@ impl LocalStack {
             ))
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
             // The seat also runs its lane B member.
             .env(
                 "BUDLUM_WORK_LANE_KEY_FILE",

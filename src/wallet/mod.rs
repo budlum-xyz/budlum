@@ -145,7 +145,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// PBKDF2-HMAC-SHA256 (RFC 8018) with a 32-byte output (one block).
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+pub(crate) fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let mut u = hmac_sha256(password, &[salt, &1u32.to_be_bytes()]);
     let mut out = u;
     for _ in 1..iterations {
