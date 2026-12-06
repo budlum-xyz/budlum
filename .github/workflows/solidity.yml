@@ -53,7 +53,7 @@ jobs:
           echo "compiled ${#files[@]} file(s)"
 
   forge-test:
-    name: Foundry tests (FinalityVerifier, AppBinding, shared security)
+    name: Foundry tests (evm-ldf verifier, AppBinding, shared security)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -89,24 +89,24 @@ jobs:
 
       # Deployment rule: no Sepolia deployment while any of
       # these is red.
-      # Cancun carries neither EIP-2537 nor ML-DSA: refusal and pin tests run
-      # here, where a chain with no verification path must refuse.
-      - name: "forge test (cancun: refusals, pins, constructor)"
+      # Cancun carries no EIP-2537: the evm-ldf refusals before the pairing,
+      # the hash and LMS pins against the node's fixture, and a checkpoint
+      # refused (never trusted) without the BLS precompiles run here.
+      - name: "forge test (cancun: refusals, pins, LMS)"
         run: >-
           cargo run --locked --manifest-path xtask/tools/Cargo.toml --
           contracts test --offline
-          --no-match-test "a_chain_without_ml_dsa|test_F05_|test_F06_"
+          --no-match-test "test_prague_"
 
-      # The BLS-only challenge window needs the real pairing precompile:
-      # under prague the classical half verifies for the Rust-generated
-      # fixture and ML-DSA stays absent, which is the classical-only window regime these tests
-      # pin (pending -> challenge -> settle).
-      - name: "forge test (prague: BLS-only challenge window)"
+      # Lane A is a BLS12-381 aggregate and needs the EIP-2537 pairing: under
+      # prague a checkpoint with both lanes is final, a weak lane is not, and
+      # a committee rotation moves the trusted sets.
+      - name: "forge test (prague: both lanes and the rotation)"
         run: >-
           FOUNDRY_PROFILE=prague
           cargo run --locked --manifest-path xtask/tools/Cargo.toml --
           contracts test --offline
-          --match-test "a_chain_without_ml_dsa|test_F05_|test_F06_"
+          --match-test "test_prague_"
 
       # Dev EVM: deploy the parameterless contracts to a local anvil
       # chain from an unlocked dev account. No key is used or stored.

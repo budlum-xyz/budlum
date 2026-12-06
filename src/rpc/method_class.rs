@@ -132,7 +132,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getExternalDomainStatus", Public, Read),
     row("bud_replayExternalProbes", Public, Read),
     row("bud_inspectEthereumUpdate", Public, Read),
-    row("bud_planEvmVerification", Public, Read),
     // /: refused; the doors are `SettlementTx::RegisterDomain` and
     // `SettlementTx::RegisterSovereignTemplate`.
     row("bud_registerConsensusDomain", Operator, Refused),

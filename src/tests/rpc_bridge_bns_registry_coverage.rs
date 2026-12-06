@@ -9,9 +9,6 @@ use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 use crate::core::transaction::{ExternalChain, Transaction, TransactionType};
 use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind, MerkleProof};
-use crate::cross_domain::external::evm_hybrid::{
-    EvmHybridProof, EvmPrecompiles, MessageBinding, MlDsaVariant,
-};
 use crate::cross_domain::external::intake::{AdapterSpec, IntakeState, RegistrationRequest};
 use crate::cross_domain::external::spec::{RawConsensusEvidence, VerificationPolicy};
 use crate::cross_domain::external::tendermint::{
@@ -20,7 +17,7 @@ use crate::cross_domain::external::tendermint::{
     EVIDENCE_VERSION as TM_EVIDENCE_VERSION,
 };
 use crate::cross_domain::external::VersionPolicy;
-use crate::crypto::primitives::{KeyPair, PqKeyPair};
+use crate::crypto::primitives::KeyPair;
 use crate::network::node::Node;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
@@ -413,54 +410,6 @@ async fn encoding_evm_planner_relayer_and_probe_replay_endpoints_succeed_and_ref
         .await
         .unwrap_err();
     assert_eq!(encoded_bad.code(), -32602);
-
-    // 3. bud_planEvmVerification: success with full precompile capabilities + refusal on zero chain_id.
-    let pq = PqKeyPair::generate();
-    let pq_sig = pq
-        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, b"evm-hybrid-plan")
-        .expect("sign ML-DSA-65");
-    let valid_proof = EvmHybridProof {
-        chain_id: TEST_CHAIN_ID,
-        epoch: 1,
-        height: 120,
-        state_root: [0xAB; 32],
-        g1_hashed_message: vec![0x01; 128],
-        g2_aggregate_pubkey: vec![0x02; 256],
-        g1_generator: vec![0x03; 128],
-        g2_negated_signature: vec![0x04; 256],
-        ml_dsa_public_key: pq.public_key_bytes().to_vec(),
-        ml_dsa_signature: pq_sig,
-        ml_dsa_variant: MlDsaVariant::Fips204,
-        message_binding: MessageBinding::ZkCircuit,
-        calldata_zero_bytes: 64,
-        calldata_nonzero_bytes: 512,
-    };
-    let caps = EvmPrecompiles {
-        bls_pairing: true,
-        ml_dsa_fips: true,
-        ml_dsa_eth: false,
-    };
-    let plan_ok = server
-        .plan_evm_verification(serde_json::json!({
-            "capabilities": caps,
-            "proof": valid_proof,
-            "challenge_window": 100,
-        }))
-        .await
-        .expect("plan hybrid EVM verification");
-    assert!(plan_ok.is_object());
-
-    let mut zero_chain_proof = valid_proof;
-    zero_chain_proof.chain_id = 0;
-    let plan_bad = server
-        .plan_evm_verification(serde_json::json!({
-            "capabilities": caps,
-            "proof": zero_chain_proof,
-            "challenge_window": 100,
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(plan_bad.code(), -32602);
 
     // 4. bud_relayerPrepareExternalTx: success + refusal on malformed payload hex.
     let sender_hex = format!("0x{}", Address::from([0x51; 32]).to_hex());

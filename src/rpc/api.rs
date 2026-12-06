@@ -376,19 +376,6 @@ pub trait BudlumApi {
         payload_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Plans verification of Budlum's hybrid finality proof on a target
-    /// EVM: which precompiles the probes proved, which mode that allows
-    /// (full cryptographic, half-challenge, optimistic), and the gas
-    /// estimate split into crypto and calldata. The planner refuses
-    /// malformed material and unbound message points; refusals name the
-    /// rule. Deployment tooling reads this from the node so the plan and
-    /// the node agree on the rules.
-    #[method(name = "bud_planEvmVerification")]
-    async fn plan_evm_verification(
-        &self,
-        request: serde_json::Value,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
     /// Refused: a domain registers through a signed `Settlement`
     /// transaction (`SettlementTx::RegisterDomain`) from its operator.
     #[method(name = "bud_registerConsensusDomain")]

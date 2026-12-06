@@ -121,7 +121,6 @@ pub mod dag_bft;
 pub mod domain_bridge;
 pub mod ethereum;
 pub mod ethereum_ssz;
-pub mod evm_hybrid;
 pub mod external_tx;
 pub mod falsity;
 pub mod ghostdag;
@@ -209,13 +208,6 @@ pub use ethereum::{
     period_of_slot, BlsVerifier, EthereumSyncAdapter, EthereumSyncRotationPayload, SszCommitteePin,
     SyncCommitteeUpdate, BITVECTOR_BYTES, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, SLOTS_PER_EPOCH,
     SYNC_COMMITTEE_SIZE,
-};
-pub use evm_hybrid::{
-    plan_from_observations, plan_verification, EvmGasSchedule, EvmHybridProof, EvmPlanError,
-    EvmPrecompiles, EvmVerificationMode, EvmVerificationPlan, MessageBinding, MlDsaVariant,
-    PrecompileObservation, BLS_G1_ADD_ADDRESS, BLS_G1_MSM_ADDRESS, BLS_G2_ADD_ADDRESS,
-    BLS_G2_MSM_ADDRESS, BLS_MAP_FP2_TO_G2_ADDRESS, BLS_MAP_FP_TO_G1_ADDRESS, BLS_PAIRING_ADDRESS,
-    MAX_ML_DSA_FIELD_BYTES, ML_DSA_ETH_ADDRESS, ML_DSA_FIPS_ADDRESS,
 };
 pub use external_tx::{
     execute_external_domain_tx, CommitteeRotationProof, ExternalDomainTx, ExternalDomainTxContext,

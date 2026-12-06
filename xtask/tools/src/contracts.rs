@@ -130,17 +130,17 @@ fn plans(config: &Config, verifier: Option<&str>) -> Vec<Plan> {
         args: Vec::new(),
     }];
     let budlum_chain = config.get("network.budlum_chain_id").unwrap_or("45261");
-    if let (Some(window), Some(fraud), Some(committee), Some(generator), Some(ml_dsa)) = (
-        config.get("verifier.challenge_window_blocks"),
-        config.get("verifier.fraud_proof_verifier"),
-        config.get("verifier.committee_pubkey_hash"),
-        config.get("verifier.g2_generator_hash"),
-        config.get("verifier.ml_dsa_pubkey_hash"),
+    // The evm-ldf verifier starts from the lane set roots `bud_getLdfTrust`
+    // answers, confirmed out of band at the ceremony.
+    if let (Some(policy), Some(lane_a), Some(lane_b)) = (
+        config.get("verifier.policy_id"),
+        config.get("verifier.lane_a_root"),
+        config.get("verifier.lane_b_root"),
     ) {
         plans.push(Plan {
             key: "budlum_finality_verifier",
             contract: "external-domain/BudlumFinalityVerifier.sol:BudlumFinalityVerifier",
-            args: [budlum_chain, window, fraud, committee, generator, ml_dsa]
+            args: [budlum_chain, policy, lane_a, lane_b]
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
@@ -281,10 +281,25 @@ fn deploy(root: &Path) -> Result<String, String> {
 /// The first disagreement.
 pub fn self_test() -> Result<String, String> {
     let sample =
-        "[verifier]\nfraud_proof_verifier = \"\"\n[addresses]\napp_binding_executor = \"\"\n";
+        "[verifier]\npolicy_id = \"1\"\nlane_a_root = \"\"\nlane_b_root = \"0x02\"\n[addresses]\napp_binding_executor = \"\"\n";
     let config = Config::parse(sample);
-    if config.get("verifier.fraud_proof_verifier").is_some() {
+    if config.get("verifier.lane_a_root").is_some() {
         return Err("an empty value read as set".into());
+    }
+    if plans(&config, None)
+        .iter()
+        .any(|p| p.key == "budlum_finality_verifier")
+    {
+        return Err("the verifier was planned without its lane A root".into());
+    }
+    let seeded = Config::parse(
+        "[network]\nbudlum_chain_id = \"45261\"\n[verifier]\npolicy_id = \"1\"\nlane_a_root = \"0x01\"\nlane_b_root = \"0x02\"\n",
+    );
+    if !plans(&seeded, None)
+        .iter()
+        .any(|p| p.key == "budlum_finality_verifier" && p.args == ["45261", "1", "0x01", "0x02"])
+    {
+        return Err("the verifier plan lost its constructor arguments".into());
     }
     let mut written = BTreeMap::new();
     written.insert(

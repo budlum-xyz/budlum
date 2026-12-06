@@ -67,7 +67,7 @@ pub mod encryption_dao;
 #[cfg(test)]
 pub mod ethereum_real_finality;
 #[cfg(test)]
-pub mod evm_finality_contract;
+pub mod evm_ldf_fixture;
 #[cfg(test)]
 pub mod finality_adversarial;
 #[cfg(test)]

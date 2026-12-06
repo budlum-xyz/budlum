@@ -4765,4 +4765,125 @@ mod rpc_tests {
             -32004
         );
     }
+
+    /// The doors a client without a node reads the LDF checkpoints through:
+    /// the trust it starts from, a checkpoint proof and an export proof for a
+    /// certified height, and the refusals of an uncertified height, an unknown
+    /// export profile, a malformed fact id and the reserved domain.
+    #[tokio::test]
+    async fn ldf_fact_and_delivery_doors_answer_and_refuse() {
+        use crate::chain::finality::FinalityCert;
+        use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("ldf-doors.db");
+        let storage = crate::persistence::db::Storage::new(path.to_str().expect("a utf-8 path"))
+            .expect("the store opens");
+        let mut blockchain =
+            Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), 45262, None);
+        let mut l = lanes(3);
+        blockchain
+            .state
+            .settlement
+            .ldf
+            .rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+        let s = subject(&l, 10, 0x5A);
+        let certificate = certify(&mut l, s, 3, 3);
+        blockchain.verified_ldf_certificates.insert(10, certificate);
+        let epoch = blockchain.state.epoch_index;
+        blockchain
+            .storage
+            .as_ref()
+            .expect("the chain holds its store")
+            .save_finality_cert(
+                10,
+                &FinalityCert {
+                    epoch,
+                    checkpoint_height: 10,
+                    checkpoint_hash: hex::encode([0x5A; 32]),
+                    chain_id: 45262,
+                    agg_sig_bls: Vec::new(),
+                    bitmap: Vec::new(),
+                    set_hash: String::new(),
+                    seat_table_version: 0,
+                },
+            )
+            .expect("the BLS certificate is stored");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let trust = server
+            .get_ldf_trust()
+            .await
+            .expect("bud_getLdfTrust answers");
+        assert_eq!(trust["chainId"], 45262);
+        assert_eq!(trust["height"], 0);
+
+        let proof = server
+            .get_ldf_checkpoint_proof(Some(10))
+            .await
+            .expect("bud_getLdfCheckpointProof answers for a certified height");
+        assert_eq!(proof["certificate"]["subject"]["height"], 10);
+        assert_eq!(proof["laneASet"].as_array().map(Vec::len), Some(3));
+        assert_eq!(proof["laneBSet"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            server
+                .get_ldf_checkpoint_proof(Some(11))
+                .await
+                .expect_err("bud_getLdfCheckpointProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        let export = server
+            .get_ldf_export_proof(10, "evm-ldf".to_string())
+            .await
+            .expect("bud_getLdfExportProof answers for a certified height");
+        assert_eq!(export["profile"], "evm-ldf");
+        assert_eq!(export["subject"]["height"], 10);
+        assert_eq!(export["laneA"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            server
+                .get_ldf_export_proof(10, "evm-hybrid".to_string())
+                .await
+                .expect_err("bud_getLdfExportProof refuses an unknown profile")
+                .code(),
+            -32602
+        );
+        assert_eq!(
+            server
+                .get_ldf_export_proof(11, "wasm-ldf".to_string())
+                .await
+                .expect_err("bud_getLdfExportProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        let fact = server
+            .get_fact(format!("0x{}", "00".repeat(32)))
+            .await
+            .expect("bud_getFact answers for a well-formed id");
+        assert!(record_answered(&fact));
+        assert_eq!(
+            server
+                .get_fact("0x1234".to_string())
+                .await
+                .expect_err("bud_getFact refuses an id that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
+        let deliveries = server
+            .get_pending_deliveries(1)
+            .await
+            .expect("bud_getPendingDeliveries answers for a domain");
+        assert!(record_answered(&deliveries));
+        assert_eq!(
+            server
+                .get_pending_deliveries(0)
+                .await
+                .expect_err("bud_getPendingDeliveries refuses the reserved domain")
+                .code(),
+            -32602
+        );
+    }
 }
