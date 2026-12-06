@@ -248,6 +248,13 @@ pub enum ChainCommand {
         crate::settlement::registries::FactId,
         oneshot::Sender<serde_json::Value>,
     ),
+    /// The LDF checkpoint proof for a client without a node.
+    GetLdfCheckpointProof(
+        Option<u64>,
+        oneshot::Sender<Result<budlum_types::ldf::LdfCheckpointProof, String>>,
+    ),
+    /// The LDF trust a client without a node starts from.
+    GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
     /// The hub messages waiting for an in-tree domain.
     GetPendingDeliveries(
         crate::domain::types::DomainId,
@@ -1505,6 +1512,32 @@ impl ChainHandle {
         let _ = self.tx.send(ChainCommand::GetFact(id, tx)).await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The proof of the LDF checkpoint at `height` (the last certified one
+    /// when `None`) for a client without a node.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_checkpoint_proof`.
+    pub async fn get_ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<budlum_types::ldf::LdfCheckpointProof, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfCheckpointProof(height, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The LDF trust a client without a node starts from.
+    pub async fn get_ldf_trust(&self) -> Option<budlum_types::ldf::LdfTrust> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLdfTrust(tx)).await;
+        rx.await.ok()
     }
 
     /// The hub messages waiting for `domain`, with their due heights, and
@@ -3185,6 +3218,12 @@ impl ChainActor {
                         &self.blockchain.state,
                         &id,
                     ));
+                }
+                ChainCommand::GetLdfCheckpointProof(height, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_checkpoint_proof(height));
+                }
+                ChainCommand::GetLdfTrust(tx) => {
+                    let _ = tx.send(self.blockchain.ldf_trust());
                 }
                 ChainCommand::GetPendingDeliveries(domain, tx) => {
                     let _ = tx.send(crate::settlement::delivery::pending_deliveries_json(

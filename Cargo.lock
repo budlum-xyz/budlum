@@ -644,8 +644,10 @@ version = "0.1.0"
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
+ "budlum-bpqs",
  "hex",
  "serde",
+ "sha2 0.11.1",
  "sha3 0.12.0",
 ]
 

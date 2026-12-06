@@ -37,6 +37,9 @@ unicode-normalization = { version = "=0.1.26", default-features = false }
 budlum-note-packing = { path = "../note-packing" }
 # The `bud_bnsProof` answer is JSON; `verify_bns_proof` reads it.
 serde_json = "=1.0.154"
+# The dual-lane finality checkpoint verifier (`ldf`), shared with the mobile
+# core; the node cross-checks its own certificates against it.
+budlum-types = { path = "../budlum-types" }
 
 # BIP39 mnemonic generation (minimal in-tree impl - no external dep for entropy→mnemonic)
 # Key derivation is ML-DSA-87 seed-based (FIPS 204) hardened only.

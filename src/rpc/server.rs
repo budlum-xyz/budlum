@@ -3189,6 +3189,28 @@ impl BudlumApiServer for RpcServer {
         Ok(self.chain.get_fact(id).await)
     }
 
+    async fn get_ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_ldf_checkpoint_proof(height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let trust =
+            self.chain.get_ldf_trust().await.ok_or_else(|| {
+                ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
+            })?;
+        serde_json::to_value(trust)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_pending_deliveries(
         &self,
         domain_id: u32,

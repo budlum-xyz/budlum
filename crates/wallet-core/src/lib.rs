@@ -58,6 +58,8 @@ pub mod consent_screen;
 /// FIPS 205 context strings, the dual-verifier facade and the composite
 /// signature. The files are the node's own (`src/crypto`), mounted by path.
 pub mod crypto;
+/// Dual-lane finality checkpoints and deep locks, verified without a node.
+pub mod ldf;
 mod privacy_crypto;
 mod privacy_transfer;
 /// JSON-RPC bodies and answers for the node's public listener.
@@ -948,6 +950,26 @@ pub mod uniffi_bindings {
         headers: &crate::bns::BnsHeaderBook,
     ) -> Result<String, String> {
         crate::bns::resolve_bns(name, answers, headers).map(|v| v.to_json())
+    }
+
+    /// Verify a `bud_getLdfCheckpointProof` answer against the stored trust
+    /// and return the checkpoint as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::verify_ldf_checkpoint_json`].
+    pub fn verify_ldf_checkpoint(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::verify_ldf_checkpoint_json(trust_json, proof_json)
+    }
+
+    /// Follow a deep lock and return the trust to store in place of the old
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::follow_deep_lock_json`].
+    pub fn follow_deep_lock(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::follow_deep_lock_json(trust_json, proof_json)
     }
 }
 

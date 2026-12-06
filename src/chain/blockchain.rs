@@ -4124,6 +4124,124 @@ impl Blockchain {
         Some(att)
     }
 
+    /// The deep lock record of the checkpoint at `height`: the one the state
+    /// holds, or the one a held block carried.
+    fn deep_lock_record_at(
+        &self,
+        height: u64,
+    ) -> Option<crate::consensus::ldf::deep_lock::DeepLock> {
+        use crate::core::transaction::TransactionType;
+        use crate::settlement::domains::SettlementTx;
+        let ldf = &self.state.settlement.ldf;
+        if let Some(lock) = ldf.deep_lock.as_ref().filter(|l| l.height() == height) {
+            return Some(lock.clone());
+        }
+        self.chain
+            .iter()
+            .filter(|b| b.index > height)
+            .flat_map(|b| b.transactions.iter())
+            .find_map(|tx| match &tx.tx_type {
+                TransactionType::Settlement(SettlementTx::DeepLock(lock))
+                    if lock.height() == height =>
+                {
+                    Some((**lock).clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// The proof of the LDF checkpoint at `height` (the last certified one
+    /// when `None`) for a client without a node: the certificate with its
+    /// signatures, the two lane sets that signed it and, at a deep lock
+    /// height, the deep lock's link and bridge (`bud_getLdfCheckpointProof`).
+    ///
+    /// # Errors
+    ///
+    /// No certificate at that height, or the lane sets that signed it are no
+    /// longer held (the client asks for a later checkpoint or follows the
+    /// deep lock the sets changed at).
+    pub fn ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<budlum_types::ldf::LdfCheckpointProof, String> {
+        let ldf = &self.state.settlement.ldf;
+        let height = match height {
+            Some(h) => h,
+            None => *ldf
+                .certificates
+                .keys()
+                .next_back()
+                .ok_or("no checkpoint is certified yet")?,
+        };
+        let certificate = self
+            .get_ldf_certificate(height)
+            .ok_or_else(|| format!("no LDF certificate at height {height}"))?;
+        let roots = certificate.subject.lane_set_roots;
+        let mut candidates: Vec<(&crate::consensus::ldf::lanes::LaneSet, _)> =
+            vec![(&ldf.lane_a, &ldf.committee)];
+        if let Some(p) = ldf.pending_deep_lock.as_ref() {
+            candidates.push((&p.lane_a, &p.committee));
+        }
+        if let Some(c) = ldf.deep_lock_committee.as_ref() {
+            candidates.push((&ldf.lane_a, c));
+        }
+        let (lane_a, committee) = candidates
+            .into_iter()
+            .find(|(a, b)| a.root() == roots.lane_a && b.root() == roots.lane_b)
+            .ok_or_else(|| {
+                format!(
+                    "the lane sets that certified height {height} are no longer held; \
+                     ask for a later checkpoint"
+                )
+            })?;
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let deep_lock = if params.is_deep_lock(height) {
+            self.deep_lock_record_at(height)
+        } else {
+            None
+        };
+        Ok(crate::light_client::ldf_proof::checkpoint_proof(
+            &certificate,
+            lane_a,
+            committee,
+            deep_lock.as_ref(),
+        ))
+    }
+
+    /// The trust a client without a node starts from: the lane sets of the
+    /// latest deep lock with its digest, or before the first deep lock the
+    /// lane sets the chain holds at height zero (`bud_getLdfTrust`). The
+    /// client confirms it out of band before it relies on it.
+    #[must_use]
+    pub fn ldf_trust(&self) -> budlum_types::ldf::LdfTrust {
+        let ldf = &self.state.settlement.ldf;
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        match (ldf.deep_lock.as_ref(), ldf.deep_lock_committee.as_ref()) {
+            (Some(lock), Some(committee)) => {
+                let mut trust = crate::light_client::ldf_proof::trust_at(
+                    self.chain_id,
+                    params.finality_policy_id,
+                    params.deep_lock_interval,
+                    lock.height(),
+                    &ldf.lane_a,
+                    committee,
+                    Some(lock.digest()),
+                );
+                trust.lane_a_root = lock.certificate.subject.lane_set_roots.lane_a;
+                trust
+            }
+            _ => crate::light_client::ldf_proof::trust_at(
+                self.chain_id,
+                params.finality_policy_id,
+                params.deep_lock_interval,
+                0,
+                &ldf.lane_a,
+                &ldf.committee,
+                None,
+            ),
+        }
+    }
+
     /// The deep lock record of the pending deep lock checkpoint, once this
     /// node holds its certificate with signatures and (after the first deep
     /// lock) bridge signatures of more than a third of the previous

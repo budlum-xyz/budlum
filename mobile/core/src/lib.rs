@@ -35,8 +35,9 @@ pub use keys::{
     OPERATOR_SEED_LEN,
 };
 pub use light_client::{
-    CheckpointSummary, CheckpointVerifyError, MobileLightClient, TrustedCheckpoint, ValidatorEntry,
-    ValidatorSetSnapshot, VerifiedCheckpoint,
+    CheckpointSummary, CheckpointVerifyError, LdfCheckpointProof, LdfTrust, LdfVerifyError,
+    MobileLightClient, TrustedCheckpoint, ValidatorEntry, ValidatorSetSnapshot, VerifiedCheckpoint,
+    VerifiedLdfCheckpoint,
 };
 pub use policy::{NetworkPolicy, Policy, PowerPolicy};
 pub use presence::{

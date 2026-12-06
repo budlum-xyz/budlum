@@ -26,10 +26,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use budlum_mobile_core::{
     crypto::{ctx, pq, scheme::SchemeId},
     CheckpointSummary, CheckpointVerifyError, Connection, CoreError, CoreStatus, DutyTx, KeyVault,
-    LastAudit, MobileCore, NetworkPolicy, OperatorKey, Policy, PowerPolicy, RelayOffer,
-    SealedOperatorKey, TrustedCheckpoint, ValidatorClass, ValidatorEntry, ValidatorSetSnapshot,
-    VaultError, FREE_SPACE_FLOOR_BYTES, OPERATOR_SEED_LEN, QUOTA_DEFAULT_BYTES, QUOTA_MAX_BYTES,
-    QUOTA_MIN_BYTES, TESTNET_CHAIN_ID,
+    LastAudit, LdfCheckpointProof, LdfTrust, LdfVerifyError, MobileCore, NetworkPolicy,
+    OperatorKey, Policy, PowerPolicy, RelayOffer, SealedOperatorKey, TrustedCheckpoint,
+    ValidatorClass, ValidatorEntry, ValidatorSetSnapshot, VaultError, FREE_SPACE_FLOOR_BYTES,
+    OPERATOR_SEED_LEN, QUOTA_DEFAULT_BYTES, QUOTA_MAX_BYTES, QUOTA_MIN_BYTES, TESTNET_CHAIN_ID,
 };
 use budlum_types::class::AuditWindow;
 use sha3::{Digest, Sha3_256};
@@ -634,6 +634,105 @@ impl From<FfiCheckpointSummary> for CheckpointSummary {
             state_root: v.state_root,
         }
     }
+}
+
+/// A dual-lane finality checkpoint the phone verified itself.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLdfCheckpoint {
+    /// Checkpoint height.
+    pub height: u64,
+    /// Canonical 64-hex block hash.
+    pub block_hash: String,
+    /// Canonical 64-hex state root after the block.
+    pub state_root: String,
+    /// Canonical 64-hex digest of the certificate the chain commits.
+    pub certificate_digest: String,
+}
+
+impl From<LdfVerifyError> for MobileError {
+    fn from(error: LdfVerifyError) -> Self {
+        let code = match error {
+            LdfVerifyError::WrongChain => "mobile_ldf_wrong_chain",
+            LdfVerifyError::SetsNotTrusted => "mobile_ldf_sets_not_trusted",
+            LdfVerifyError::SetRootMismatch => "mobile_ldf_set_root_mismatch",
+            LdfVerifyError::DuplicateMember => "mobile_ldf_duplicate_member",
+            LdfVerifyError::BadKey => "mobile_ldf_bad_key",
+            LdfVerifyError::UnknownSigner => "mobile_ldf_unknown_signer",
+            LdfVerifyError::DuplicateSigner => "mobile_ldf_duplicate_signer",
+            LdfVerifyError::BadSignature => "mobile_ldf_bad_signature",
+            LdfVerifyError::NoQuorum => "mobile_ldf_no_quorum",
+            LdfVerifyError::NotForward => "mobile_ldf_not_forward",
+            LdfVerifyError::NotDeepLock => "mobile_ldf_not_deep_lock",
+            LdfVerifyError::BrokenChain => "mobile_ldf_broken_chain",
+        };
+        Self::refused(code, &error.to_string())
+    }
+}
+
+fn ldf_trust_from_json(trust_json: &str) -> Result<LdfTrust, MobileError> {
+    serde_json::from_str(trust_json)
+        .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
+}
+
+fn ldf_proof_from_json(proof_json: &str) -> Result<LdfCheckpointProof, MobileError> {
+    let answer: serde_json::Value = serde_json::from_str(proof_json)
+        .map_err(|e| MobileError::refused("mobile_ldf_proof_json", &e.to_string()))?;
+    let proof = match answer.get("result") {
+        Some(result) if result.is_object() => result.clone(),
+        _ => answer,
+    };
+    serde_json::from_value(proof)
+        .map_err(|e| MobileError::refused("mobile_ldf_proof_json", &e.to_string()))
+}
+
+/// Verify a `bud_getLdfCheckpointProof` answer against the trust the app
+/// stores (genesis, or the last deep lock it followed): both lane member lists
+/// must hash to the trusted roots and each lane must hold two thirds.
+///
+/// # Errors
+///
+/// [`MobileError::Refused`] when the trust or the proof does not decode, or the
+/// proof does not verify.
+#[uniffi::export]
+pub fn verify_ldf_checkpoint(
+    trust_json: String,
+    proof_json: String,
+) -> Result<FfiLdfCheckpoint, MobileError> {
+    let trust = ldf_trust_from_json(&trust_json)?;
+    let proof = ldf_proof_from_json(&proof_json)?;
+    let verified = budlum_mobile_core::light_client::verify_ldf_checkpoint(&trust, &proof)?;
+    Ok(FfiLdfCheckpoint {
+        height: verified.height,
+        block_hash: hex_digest(&verified.block_hash),
+        state_root: hex_digest(&verified.state_root),
+        certificate_digest: hex_digest(&verified.certificate_digest),
+    })
+}
+
+/// Follow a deep lock and return the trust to store in place of the old one.
+/// The bridge must carry more than one third of the committee the stored trust
+/// names.
+///
+/// # Errors
+///
+/// [`MobileError::Refused`] when the trust or the proof does not decode, or the
+/// deep lock does not follow the stored trust.
+#[uniffi::export]
+pub fn follow_ldf_deep_lock(trust_json: String, proof_json: String) -> Result<String, MobileError> {
+    let trust = ldf_trust_from_json(&trust_json)?;
+    let proof = ldf_proof_from_json(&proof_json)?;
+    let next = budlum_mobile_core::light_client::follow_deep_lock(&trust, &proof)?;
+    serde_json::to_string(&next)
+        .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
+}
+
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    use fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Verified checkpoint returned to Android and iOS callers.

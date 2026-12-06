@@ -147,10 +147,6 @@ pub trait BudlumApi {
     #[method(name = "bud_getDomainCommitments")]
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The hub messages waiting for an in-tree domain (mandatory inclusion):
-    /// each id with the hub height it becomes due at, and the list the
-    /// domain's next block takes in. The domain producer reads it, as its
-    /// hub light client would, before it seals a block.
     /// One fact of the Fact Ledger by its 32-byte id (hex): the fact, its
     /// first prover, when it was verified, whether it was consumed, whether
     /// it is still live, and the proof archive. A transaction names a live
@@ -158,6 +154,27 @@ pub trait BudlumApi {
     #[method(name = "bud_getFact")]
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The proof of the LDF checkpoint at `height` (the last certified one
+    /// when omitted) for a client that runs no node: the certificate with
+    /// both lanes' signatures, the two lane sets that signed it and, at a
+    /// deep lock height, the deep lock's link and bridge. The wallet core and
+    /// the mobile core verify it with `verify_ldf_checkpoint`.
+    #[method(name = "bud_getLdfCheckpointProof")]
+    async fn get_ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The LDF trust a client starts from: the lane sets of the latest deep
+    /// lock and its digest, or the genesis sets before the first one. A
+    /// client confirms it out of band before relying on it.
+    #[method(name = "bud_getLdfTrust")]
+    async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The hub messages waiting for an in-tree domain (mandatory inclusion):
+    /// each id with the hub height it becomes due at, and the list the
+    /// domain's next block takes in. The domain producer reads it, as its
+    /// hub light client would, before it seals a block.
     #[method(name = "bud_getPendingDeliveries")]
     async fn get_pending_deliveries(
         &self,

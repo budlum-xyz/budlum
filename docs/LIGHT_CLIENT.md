@@ -103,9 +103,9 @@ seat bitmap. The LDF half carries one BPQS L5 signature per lane A signer and <!
 one LMS H10 signature per committee seat; `docs/pq/MEASUREMENTS.md` prints
 the exact signature sizes, the certificate bound for 50 to 1000 lane A
 signers and the daily traffic, read from the node library. A phone verifies
-both halves at every checkpoint it verifies; reducing that cost (fewer
-checkpoints verified, a deep lock read instead of every checkpoint) belongs to
-the pull profiles.
+both halves at every checkpoint it verifies. A phone that only needs a
+recent state root verifies one checkpoint against its trust and follows deep
+locks once an hour at most. It does not need to verify every checkpoint.
 
 ## What it does not do
 
@@ -118,10 +118,54 @@ the pull profiles.
  link to the chain the client sees, the client warns and the response is to
  update the checkpoint (R-27); it does not pick a chain by itself.
 
-## Status in the mobile core
+## Clients without a node: wallet and phone
 
-The node's light client above is the reference implementation. The mobile
-core (`mobile/core`) keeps the trust anchor and moves it only forward within
-one validator set; it carries no checkpoint verifier yet, and it does not
-carry one that accepts everything either. The LDF verifier moves into a crate
-both sides link (`verify_ldf_checkpoint`) with the pull profiles.
+The wallet core (`crates/wallet-core`, `ldf`) and the mobile core
+(`mobile/core`, `MobileLightClient`) verify dual-lane finality with one set of
+rules in `crates/budlum-types` (`ldf`), which links neither the node nor its
+storage. The node's tests (`src/light_client/ldf_proof.rs`) build certificates
+and deep locks with the node's own code and check that the client recomputes
+every digest and accepts and refuses the same records.
+
+What the client stores is an `LdfTrust`: the chain id, the finality policy,
+the deep lock interval, the anchor height, the two lane set roots, the digest
+of the last deep lock followed (none at genesis) and the work-lane committee
+whose bridge the next deep lock needs. `bud_getLdfTrust` returns the trust at
+the latest deep lock, or the genesis sets before the first one; the client
+confirms it out of band (the genesis file, or the deep lock digest a header it
+already trusts carries) before relying on it.
+
+`bud_getLdfCheckpointProof(height)` answers with the certificate and both
+lanes' signatures, the two member lists that signed it and, at a deep lock
+height, the deep lock's link to the previous one and its bridge.
+
+- `verify_ldf_checkpoint(trust, proof)` accepts a checkpoint only when its
+  chain and policy match, both member lists hash to the trusted roots, each
+  lane holds two thirds (BPQS over SHAKE-256 for lane A, LMS over SHA-256 for
+  lane B), and the height is at or above the anchor.
+- `follow_deep_lock(trust, proof)` moves the trust to a deep lock. The deep
+  lock must sit at a multiple of the interval above the anchor and name the
+  trusted deep lock. Its bridge needs more than a third of the trusted
+  committee over `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`. The
+  first deep lock after genesis carries no bridge and must be certified by the
+  genesis sets.
+- `MobileLightClient::advance(proof)` runs both. A proof that carries a deep
+  lock moves the lane sets first. Nothing moves on an error, and there is no
+  way to hand the client a checkpoint someone else verified.
+
+The wallet exposes the same checks as JSON functions
+(`verify_ldf_checkpoint_json`, `follow_deep_lock_json`) and through its UniFFI
+bindings. The phone app gets them from `mobile/ffi` (`verify_ldf_checkpoint`,
+`follow_ldf_deep_lock`).
+
+Limits, stated rather than hidden:
+
+- Between two deep locks the client verifies only checkpoints certified by the
+  sets it trusts. A checkpoint after an epoch rotation is refused with
+  `SetsNotTrusted` until the client follows the next deep lock.
+- A node answers a proof only while it holds the lane sets that signed the
+  checkpoint (the current sets, the pending deep lock's, the last deep lock's
+  committee). A client that slept past several set changes asks for each deep
+  lock while a node still holds it, or re-seeds its trust out of band.
+- If the sets rotate before the first deep lock, a client seeded from genesis
+  cannot follow that deep lock. It seeds from the first deep lock instead.
