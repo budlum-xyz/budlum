@@ -221,14 +221,34 @@ codec on chain `45261`).
 
 | Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
 | --- | --- | --- | --- |
-| `0` | `raw` | Open | Frozen identity decoder (`crates/bud-codec/src/lib.rs`) |
+A codec id's name describes its bit stream. An id whose algorithm was not
+implemented is reserved rather than approximated, and opens later only with the
+algorithm its name says and vectors from an independent implementation.
+
+| Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
+| --- | --- | --- | --- |
+| `0` | `raw` | Open | Frozen identity decoder, no size limit (`crates/bud-codec/src/lib.rs`) |
 | `1` | `zstd` (level 19, LDM, 8 MiB window) | Open | Frozen pure-Rust `ruzstd` decoder (`crates/bud-codec/src/lib.rs`) |
-| `6` | `preflate and LZMA2` | Closed | License review + pure-Rust bounded decoder benchmark (`>= 5 MB/s`) |
-| `7` | `lossless audio and header` | Closed | Pure-Rust WAV/AIFF PCM predictor decoder benchmark (`>= 5 MB/s`) |
-| `8` | `context mixing` | Closed | Reference single-core floor (`>= 0.5 MB/s`) + deterministic memory cap |
+| `2` | LZMA2 (xz) | Reserved | A real xz stream and vectors from an independent implementation |
+| `3` | dictionary zstd, frozen small-text class dictionary v1 | Open | The dictionary is pinned by its SHA-256 (`crates/bud-codec/dict/`); fuzz target `bud_codec_decode` |
+| `4` | line columnar transpose and zstd | Open | Fuzz target `bud_codec_decode` |
+| `5` | lossless JPEG recompression (coefficients, context-modelled range coding) | Open | Bit-exact rebuild proved at encode time; refused files fall back to zstd or raw |
+| `6` | `preflate and LZMA2` | Closed | A real implementation; never selected until then |
+| `7` | PCM sample delta and zstd | Open, closed on testnet | Activation gate |
+| `8` | order-1 adaptive binary range coder | Open, closed on testnet | Reference single-core floor (`>= 0.5 MB/s`) |
+| `10` | derivation: a byte range of the base | Open | Decoded with a base (`decode_with_base`) |
+| `11` | version delta against the base | Open | Decoded with a base (`decode_with_base`) |
 | `12` | `LZ and context` (`compression_context`) | Closed (`ACTIVATION.height = None`) | Governance activation height after corpus snapshot benchmark |
-| `13` | `context machine` | Closed | Cold-tier (`AccessTier::Cold`) slow floor (`>= 0.5 MB/s`) |
-| `23..26` | Domain codecs (genome, OPC, point cloud, lossless image) | Closed | Dependency license audit + frozen pure-Rust decoder vectors |
+| `13` | `context machine` | Closed | Cold-tier slow floor (`>= 0.5 MB/s`) |
+| `14..26` | Format-specific codecs | Reserved | A specification, vectors from an independent implementation and a round-trip fuzz target each |
+| `27` | block frame | Open | Independent blocks of at most 8 MiB, each with its own codec |
+
+Size: one codec stream decodes at most 8 MiB (one block); raw content has no
+limit, and larger content travels in the block frame, decoded block by block by
+the same decoder on the sealed and the public path. Selection routes by magic
+bytes (JPEG to `5`, small text to `3`, JSON lines to `4`, everything to `1`)
+and keeps content raw when three 64 KiB samples (start, middle, end) compress
+above a 0.97 ratio under fast zstd.
 
 #### Deterministic Frame Geometry (`compression_context` & `private_dedup`)
 

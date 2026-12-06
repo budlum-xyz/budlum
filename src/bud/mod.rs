@@ -143,7 +143,7 @@ pub use repair::{
 pub use replace::{
     admit_object_replacement, select_codec_with_fast_probe, PendingReplacementBarrier,
     ReplaceAttestation, ReplaceError, VerifiedCodecCandidate, FAST_PROBE_MIN_SAVINGS_BPS,
-    GENERIC_ENTROPY_CEILING_MILLIBITS, MIN_REPLACE_ATTESTATIONS,
+    MIN_REPLACE_ATTESTATIONS,
 };
 pub use rpc::{BudRpcService, BUD_RPC_METHODS};
 pub use seal::{

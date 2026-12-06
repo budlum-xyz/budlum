@@ -484,8 +484,17 @@ fn decode_inner_padme(
     }
 
     meter.charge_bytes(real_len)?;
-    let plaintext = bud_codec::decode(inner_codec, compressed, real_len)
-        .map_err(|_| SealBudError::InnerCodecMismatch)?;
+    // Raw is the plaintext itself: no codec runs and no codec limit applies,
+    // so sealed content of any size opens.
+    let plaintext = if inner_codec == bud_codec::RAW {
+        if compressed.len() as u64 != real_len {
+            return Err(SealBudError::InnerCodecMismatch);
+        }
+        compressed.to_vec()
+    } else {
+        bud_codec::decode(inner_codec, compressed, real_len)
+            .map_err(|_| SealBudError::InnerCodecMismatch)?
+    };
     let check_id = ContentId {
         kind: super::content_id::ContentIdKind::Sealed,
         digest: content_digest,
@@ -920,6 +929,33 @@ mod tests {
             open_sealed_object(&sealed_a, &owner_a, &mut m).unwrap(),
             content
         );
+    }
+
+    /// Sealed content above the old 64 MiB codec ceiling opens: raw content
+    /// skips the codec entirely, compressible content travels in the block
+    /// frame.
+    #[test]
+    fn sealed_content_past_64_mib_opens_raw_and_framed() {
+        let len = (64usize << 20) + 1;
+        let key = ContentKey([9u8; 32]);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let noise: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let zeros = vec![0u8; len];
+        for content in [noise, zeros] {
+            let sealed = seal_object(&content, &key, [3u8; SEAL_SALT_LEN]).unwrap();
+            let mut meter = Meter::new(4 * len as u64, 1 << 20);
+            assert_eq!(
+                open_sealed_object(&sealed, &key, &mut meter).unwrap(),
+                content
+            );
+        }
     }
 
     #[test]

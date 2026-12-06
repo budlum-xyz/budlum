@@ -60,6 +60,9 @@ jobs:
           # decoder both read bytes from untrusted holders.
           - bud_bof1_decode
           - bud_symbol_decode
+          # The A0 codec decoders: every open codec over untrusted payloads,
+          # and the selected payload must decode back to its content.
+          - bud_codec_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.

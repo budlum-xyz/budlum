@@ -7,12 +7,11 @@
 //!
 //! [`CodecState::Open`] means the decoder lives in this crate: every payload a
 //! past encoder wrote decodes the same way forever. [`CodecState::Closed`]
-//! means the definition is frozen without an active decoder. [`CodecState::Reserved`]
-//! is the one id that is never valid.
-//!
-//! All registered codecs `0..=8` and `10..=26` are open with pure-Rust lossless
-//! decoders in [`crate::codecs`] and [`crate`]. Id `9` remains [`CodecState::Reserved`].
-//! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
+//! means the definition is frozen without an active decoder: it is refused and
+//! never selected. [`CodecState::Reserved`] marks an id that is not valid: the
+//! never-assigned id 9, and every id whose name promised an algorithm the
+//! crate did not implement. A reserved id can open later, with the algorithm
+//! its name describes and vectors from an independent implementation.
 
 use crate::CodecId;
 
@@ -56,9 +55,11 @@ pub struct CodecEntry {
     pub state: CodecState,
 }
 
-/// The register, in id order. The rows carry the frozen meaning of the ids
-/// 0 through 26; the id 9 is reserved and has no codec.
-pub static REGISTER: [CodecEntry; 27] = [
+/// The register, in id order. A format-specific id (14 to 26) stays
+/// reserved until it has a specification, vectors from an independent
+/// implementation and a round-trip fuzz target; a name always describes the
+/// bit stream the id decodes.
+const ROWS: [CodecEntry; 28] = [
     CodecEntry {
         id: 0,
         name: "raw",
@@ -75,50 +76,50 @@ pub static REGISTER: [CodecEntry; 27] = [
     },
     CodecEntry {
         id: 2,
-        name: "LZMA2 (xz, preset 9e)",
-        applies_to: "general content",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: LZMA2 (xz), until a real xz stream passes vectors from an independent implementation",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 3,
-        name: "dictionary zstd",
-        applies_to: "objects under 16 KiB, with the class dictionary",
+        name: "dictionary zstd: the frozen small-text class dictionary v1",
+        applies_to: "text, code and JSON objects up to 16 KiB",
         speed: Some(Speed::High),
         state: CodecState::Open,
     },
     CodecEntry {
         id: 4,
-        name: "columnar JSON and zstd (Exact mode)",
-        applies_to: "JSON record arrays",
+        name: "line columnar transpose and zstd",
+        applies_to: "line-oriented records: JSON lines, CSV, logs",
         speed: Some(Speed::Medium),
         state: CodecState::Open,
     },
     CodecEntry {
         id: 5,
-        name: "lepton_jpeg",
-        applies_to: "JPEG, base and progressive",
+        name: "lossless JPEG recompression: Huffman-decoded coefficients, context-modelled range coding, bit-exact rebuild",
+        applies_to: "baseline sequential Huffman JPEG, one scan",
         speed: Some(Speed::Medium),
         state: CodecState::Open,
     },
     CodecEntry {
         id: 6,
         name: "preflate and LZMA2",
-        applies_to: "content carrying a DEFLATE stream",
+        applies_to: "content carrying a DEFLATE stream; not selectable until a real implementation lands",
         speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        state: CodecState::Closed,
     },
     CodecEntry {
         id: 7,
-        name: "lossless audio and header",
-        applies_to: "PCM WAV and AIFF",
+        name: "PCM sample delta (two-byte stride) and zstd",
+        applies_to: "16-bit PCM WAV and AIFF",
         speed: Some(Speed::Medium),
         state: CodecState::Open,
     },
     CodecEntry {
         id: 8,
-        name: "context mixing",
-        applies_to: "text, code, records, JSON",
+        name: "order-1 adaptive binary range coder",
+        applies_to: "text, code, records",
         speed: Some(Speed::Slow),
         state: CodecState::Open,
     },
@@ -131,14 +132,14 @@ pub static REGISTER: [CodecEntry; 27] = [
     },
     CodecEntry {
         id: 10,
-        name: "derivation",
+        name: "derivation: one byte range of the base content",
         applies_to: "a region of a base content",
-        speed: Some(Speed::Medium),
+        speed: Some(Speed::High),
         state: CodecState::Open,
     },
     CodecEntry {
         id: 11,
-        name: "version delta",
+        name: "version delta: copy and insert operations against the base, zstd",
         applies_to: "against the same owner's previous content",
         speed: Some(Speed::Medium),
         state: CodecState::Open,
@@ -146,121 +147,149 @@ pub static REGISTER: [CodecEntry; 27] = [
     CodecEntry {
         id: 12,
         name: "LZ and context",
-        applies_to: "general content, corpus dictionary",
+        applies_to: "general content against a committed corpus context; decoded by the compression context, closed until its activation height",
         speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        state: CodecState::Closed,
     },
     CodecEntry {
         id: 13,
         name: "context machine",
-        applies_to: "general content, context state",
+        applies_to: "general content against a committed context state; closed until its activation height",
         speed: Some(Speed::Slow),
-        state: CodecState::Open,
+        state: CodecState::Closed,
     },
     CodecEntry {
         id: 14,
-        name: "log field columnar and zstd",
-        applies_to: "known log formats: nginx access, syslog",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: log field columnar",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 15,
-        name: "time series: time delta, value xor and zstd",
-        applies_to: "(time, value) record arrays, telemetry",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: time series",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 16,
-        name: "append-only log columnar and zstd",
-        applies_to: "WAL, ledger, append-mode record streams",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: append-only log columnar",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 17,
-        name: "pcap field columnar and zstd",
-        applies_to: "libpcap capture files",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: pcap field columnar",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 18,
-        name: "page xor delta and zstd",
-        applies_to: "page-structured database files, SQLite",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: page xor delta",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 19,
-        name: "float exponent split: exponent stream Huffman, sign and mantissa zstd",
-        applies_to: "BF16 and FP32 model weights",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: float exponent split",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 20,
-        name: "executable section split and zstd",
-        applies_to: "PE and ELF",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: executable section split",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 21,
-        name: "pdf stream split: text LZMA2, streams raw",
-        applies_to: "PDF",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: pdf stream split",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 22,
-        name: "markdown section stream and zstd",
-        applies_to: "markdown and structured text",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: markdown section stream",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 23,
-        name: "genome: reference delta, two-bit base code and zstd",
-        applies_to: "FASTA and FASTQ",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: genome",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 24,
-        name: "office opc repack and zstd",
-        applies_to: "DOCX, XLSX, PPTX",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: office opc repack",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 25,
-        name: "point cloud: grid, full residual and zstd",
-        applies_to: "point clouds, lossless mode only",
-        speed: Some(Speed::Medium),
-        state: CodecState::Open,
+        name: "reserved: point cloud",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
     },
     CodecEntry {
         id: 26,
-        name: "lossless image and header",
-        applies_to: "images carrying raw pixels: BMP, TIFF",
-        speed: Some(Speed::Slow),
+        name: "reserved: lossless image",
+        applies_to: "no content",
+        speed: None,
+        state: CodecState::Reserved,
+    },
+    CodecEntry {
+        id: 27,
+        name: "block frame: independent blocks of at most 8 MiB, each with its own codec",
+        applies_to: "content above one block",
+        speed: Some(Speed::High),
         state: CodecState::Open,
     },
 ];
 
-/// The largest registered id.
-pub const MAX_ID: CodecId = 26;
+/// The register, in id order.
+pub static REGISTER: [CodecEntry; 28] = ROWS;
 
-/// The reserved id. Never valid.
+/// The largest registered id.
+pub const MAX_ID: CodecId = 27;
+
+/// The id that was never a codec. Never valid.
 pub const RESERVED_ID: CodecId = 9;
 
-/// Whether `id` is registered and not reserved. Id 9 is reserved and never
+/// The state of `id` in a `const` context, or [`None`] past the register.
+const fn row_state(id: CodecId) -> Option<CodecState> {
+    let mut i = 0;
+    while i < ROWS.len() {
+        if ROWS[i].id == id {
+            return Some(ROWS[i].state);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `id` is registered and not reserved. A reserved id is never
 /// valid; ids above the register are not registered at all.
 #[must_use]
 pub const fn is_registered(id: CodecId) -> bool {
-    id <= MAX_ID && id != RESERVED_ID
+    matches!(row_state(id), Some(CodecState::Open | CodecState::Closed))
+}
+
+/// Whether `id` has a decoder in this crate.
+#[must_use]
+pub const fn is_open_row(id: CodecId) -> bool {
+    matches!(row_state(id), Some(CodecState::Open))
 }
 
 /// The row for `id`, if the id is in the register.
@@ -282,7 +311,7 @@ mod tests {
 
     #[test]
     fn every_id_is_registered_exactly_once() {
-        assert_eq!(REGISTER.len(), 27);
+        assert_eq!(REGISTER.len(), 28);
         for (index, row) in REGISTER.iter().enumerate() {
             assert_eq!(row.id, index as u16, "row {index} carries another id");
             assert!(!row.name.is_empty());
@@ -320,15 +349,35 @@ mod tests {
 
     #[test]
     fn expansion_codecs_are_closed_on_testnet() {
-        for id in [6, 7, 8, 12, 13, 23, 24, 25, 26] {
+        for id in [7, 8] {
             assert!(is_open(id), "codec {id} must remain decodable");
             assert!(
                 !crate::is_open_on_testnet(id),
                 "expansion codec {id} must be closed at testnet launch"
             );
         }
-        for id in [0, 1, 2, 3, 4, 5, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22] {
+        for id in [0, 1, 3, 4, 5, 10, 11, 27] {
             assert!(crate::is_open_on_testnet(id), "launch codec {id}");
+        }
+    }
+
+    /// A name promises a bit stream. The ids whose implementation did not match
+    /// their name are reserved, and the format-specific range stays reserved
+    /// until each id has a specification and independent vectors.
+    #[test]
+    fn ids_without_their_named_algorithm_are_not_valid() {
+        for id in [2, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26] {
+            assert_eq!(state_of(id), Some(CodecState::Reserved), "id {id}");
+            assert!(!is_registered(id), "id {id}");
+            assert!(!is_open(id), "id {id}");
+        }
+        for id in [6, 12, 13] {
+            assert_eq!(state_of(id), Some(CodecState::Closed), "id {id}");
+            assert!(is_registered(id));
+            assert!(
+                !is_open(id),
+                "a closed id has no decoder here and is never selected"
+            );
         }
     }
 

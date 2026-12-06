@@ -969,6 +969,21 @@ mod tests {
         Meter::for_object(1 << 20)
     }
 
+    /// Public content above the old 64 MiB codec ceiling: the selected
+    /// payload is the block frame, and the object decodes and opens through
+    /// the same block decoder the sealed path uses.
+    #[test]
+    fn public_content_past_64_mib_round_trips_through_the_frame() {
+        let len = (64usize << 20) + 1;
+        let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let selected = bud_codec::select(&content);
+        assert_eq!(selected.codec, bud_codec::BLOCK_FRAME);
+        let obj = Object::public_coded(selected.codec, selected.payload, &content).unwrap();
+        let bytes = obj.encode();
+        let back = Object::decode(&bytes, &mut Meter::new(4 * len as u64, 1 << 20)).unwrap();
+        assert_eq!(back.public_content().unwrap(), content);
+    }
+
     #[test]
     fn raw_object_round_trips_and_is_at_most_header_larger() {
         let content = b"hello, budlum".repeat(10);

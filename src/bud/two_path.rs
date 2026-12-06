@@ -331,10 +331,10 @@ mod tests {
             assert_eq!(verified.object.public_content().unwrap(), *sample);
         }
 
-        // Compressed codec (zstd = 1) round-trips identically through Y10/Y11/Y12.
+        // A compressed codec round-trips identically through Y10/Y11/Y12.
         let text = b"budlum 3.0 optical and logical equivalence ".repeat(80);
         let selected = bud_codec::select(&text);
-        assert_eq!(selected.codec, bud_codec::ZSTD);
+        assert_ne!(selected.codec, bud_codec::RAW);
         let coded_obj = Object::public_coded(selected.codec, selected.payload, &text).unwrap();
         let verified = verify_upload_two_path_and_round_trip(&coded_obj, &FAST_PROFILE, 2).unwrap();
         assert_eq!(verified.object.public_content().unwrap(), text);

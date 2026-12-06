@@ -16,8 +16,8 @@ use std::path::Path;
 pub fn run(root: &Path) -> Result<String, String> {
     let reg_src = fs::read_to_string(root.join("crates/bud-codec/src/registry.rs"))
         .map_err(|e| format!("missing crates/bud-codec/src/registry.rs: {e}"))?;
-    if !reg_src.contains("REGISTER: [CodecEntry; 27]") {
-        return Err("crates/bud-codec/src/registry.rs missing 27-entry REGISTER".to_owned());
+    if !reg_src.contains("REGISTER: [CodecEntry; 28]") {
+        return Err("crates/bud-codec/src/registry.rs missing 28-entry REGISTER".to_owned());
     }
 
     let replace_src = fs::read_to_string(root.join("src/bud/replace.rs"))
@@ -71,7 +71,7 @@ pub fn self_test() -> Result<String, String> {
 
     fs::write(
         dir.join("crates/bud-codec/src/registry.rs"),
-        "pub static REGISTER: [CodecEntry; 27] = [];",
+        "pub static REGISTER: [CodecEntry; 28] = [];",
     )
     .map_err(|e| e.to_string())?;
     let valid_replace = r"

@@ -503,6 +503,7 @@ version = "0.1.0"
 dependencies = [
  "cmov",
  "keccak 0.2.2",
+ "sha2 0.11.1",
  "sha3 0.12.0",
 ]
 
@@ -517,6 +518,7 @@ dependencies = [
  "bud-isa",
  "bud-proof",
  "bud-vm",
+ "budlum-bpqs",
  "budlum-note-packing",
  "budlum-types",
  "budlum-uel-abi",
@@ -580,6 +582,7 @@ name = "budlum-fuzz"
 version = "0.0.0"
 dependencies = [
  "bincode",
+ "bud-codec",
  "bud-compiler",
  "bud-isa",
  "bud-proof",
@@ -599,8 +602,10 @@ version = "0.1.0"
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
+ "budlum-bpqs",
  "hex",
  "serde",
+ "sha2 0.11.1",
  "sha3 0.12.0",
 ]
 

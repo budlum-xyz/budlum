@@ -30,10 +30,6 @@ pub const MIN_REPLACE_ATTESTATIONS: usize = 3;
 /// running `MediumO` generic candidates (Section 6.6.2 item 11).
 pub const FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500;
 
-/// Entropy ceiling in millibits per byte (`7.900` bits/byte) above which generic
-/// compressors are skipped in favor of raw codec `0` (Section 6.6.2 item 8).
-pub const GENERIC_ENTROPY_CEILING_MILLIBITS: u32 = 7_900;
-
 /// Independent Full-validator attestation over a proposed replacement object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaceAttestation {
@@ -196,8 +192,9 @@ pub struct VerifiedCodecCandidate {
 /// Select the winning open A0 codec under Section 6.6.2 items 3-11:
 /// - Consults the single-source [`bud_codec::registry::REGISTER`] table (`K-4`).
 /// - Rejects any candidate that is closed on testnet or not round-trip verified.
-/// - Applies the entropy ceiling (`> 7.9` bits/byte -> codec `0`) and the **fast probe
-///   rule** (`<= 5%` probe savings on generic input skips `Speed::Medium` candidates!).
+/// - Applies the sampled trial (three 64 KiB samples under fast zstd above a 0.97
+///   ratio -> codec `0`, [`bud_codec::sampled_incompressible`]) and the **fast probe
+///   rule** (`<= 5%` probe savings on generic input skips `Speed::Medium` candidates).
 ///
 /// Convenience: exposed for A0 encoder selection and CLI measurement tools.
 #[must_use]
@@ -208,9 +205,7 @@ pub fn select_codec_with_fast_probe(
     candidates: &[VerifiedCodecCandidate],
 ) -> (CodecId, bool) {
     let raw_len = raw_input.len();
-    if !has_format_specific
-        && bud_codec::entropy_millibits(raw_input) > GENERIC_ENTROPY_CEILING_MILLIBITS
-    {
+    if !has_format_specific && bud_codec::sampled_incompressible(raw_input) {
         return (bud_codec::RAW, true);
     }
 

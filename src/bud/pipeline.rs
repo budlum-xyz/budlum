@@ -185,7 +185,22 @@ pub fn prepare_public_upload(
     // The codec register picks the shortest verified representation; the
     // object carries the codec and its payload, and nothing after the
     // object changes with the codec.
-    let selected = bud_codec::select(content);
+    prepare_public_upload_selected(
+        content,
+        bud_codec::select(content),
+        profile,
+        symbols_per_segment,
+    )
+}
+
+/// [`prepare_public_upload`] with the codec already selected: selection
+/// runs once per upload, however many paths check the object.
+fn prepare_public_upload_selected(
+    content: &[u8],
+    selected: bud_codec::Selected,
+    profile: &Profile,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
     let codec = selected.codec;
     let object = Object::public_coded(codec, selected.payload, content)?;
     let bytes = object.encode();
@@ -579,9 +594,9 @@ pub fn prepare_public_upload_two_path(
         .admit_content(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     let selected = bud_codec::select(content);
-    let candidate = Object::public_coded(selected.codec, selected.payload, content)?;
+    let candidate = Object::public_coded(selected.codec, selected.payload.clone(), content)?;
     let verified = super::two_path::verify_upload_two_path_and_round_trip(&candidate, profile, 2)?;
-    let up = prepare_public_upload(content, profile, limits, symbols_per_segment)?;
+    let up = prepare_public_upload_selected(content, selected, profile, symbols_per_segment)?;
     if commit_object(&verified.object.encode(), profile) != Some(up.record.commitment) {
         return Err(PipelineError::CommitmentMismatch);
     }
