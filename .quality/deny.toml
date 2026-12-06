@@ -71,7 +71,6 @@ skip = [
     { crate = "block-buffer@0.10.4", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "cpufeatures@0.2.17", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "crypto-common@0.1.7", reason = "transitive major-semver split across pinned upstream ecosystems" },
-    { crate = "curve25519-dalek@4.1.3", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "digest@0.10.7", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "fiat-crypto@0.2.9", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "foldhash@0.1.5", reason = "transitive major-semver split across pinned upstream ecosystems" },
