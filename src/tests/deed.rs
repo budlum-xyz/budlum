@@ -31,7 +31,7 @@ fn deed_manifest_validate_id_binding_and_roles() {
     m3.contributor = Address::zero();
     assert!(m3.validate().is_err());
     assert_ne!(roles::INDUSTRY_SPONSOR, roles::RESEARCH_CONTRIBUTOR);
-    assert_eq!(roles::INDUSTRY_SPONSOR.value(), 10);
+    assert_eq!(roles::INDUSTRY_SPONSOR.value(), 12);
     assert_eq!(roles::RESEARCH_CONTRIBUTOR.value(), 11);
 }
 
@@ -46,4 +46,31 @@ fn deed_roles_bond_through_the_role_door() {
         .expect("the DeEd sponsor seat bonds at the floor");
     assert!(state.registry.is_active(&sponsor, roles::INDUSTRY_SPONSOR));
     assert_eq!(state.get_balance(&sponsor), 0);
+}
+
+#[test]
+fn a_deed_seat_never_shares_an_id_with_a_protocol_role() {
+    use crate::education_domain::{ROLE_INDUSTRY_SPONSOR, ROLE_RESEARCH_CONTRIBUTOR};
+    use crate::registry::role::roles as protocol;
+
+    let protocol_roles = [
+        protocol::VALIDATOR,
+        protocol::VERIFIER,
+        protocol::RELAYER,
+        protocol::PROVER,
+        protocol::STORAGE_OPERATOR,
+        protocol::AI_VERIFIER,
+        protocol::ATTESTER,
+        protocol::AI_OPERATOR,
+        protocol::CONTENT_VALIDATOR,
+        protocol::WORK_VALIDATOR,
+    ];
+    for seat in [roles::INDUSTRY_SPONSOR, roles::RESEARCH_CONTRIBUTOR] {
+        assert!(
+            !protocol_roles.contains(&seat),
+            "{seat} is also a protocol role"
+        );
+    }
+    assert_eq!(ROLE_INDUSTRY_SPONSOR, roles::INDUSTRY_SPONSOR);
+    assert_eq!(ROLE_RESEARCH_CONTRIBUTOR, roles::RESEARCH_CONTRIBUTOR);
 }

@@ -22,7 +22,7 @@ use crate::storage::bud3::tx::{apply as apply_bud3_tx, Applied, StorageTxV3};
 /// Domain tag committing an Education Domain artifact record.
 pub const DOMAIN_EDUCATION_ARTIFACT: &[u8] = b"BDLM_BUD3_EDUCATION_ARTIFACT_V1";
 /// Industry sponsor permissionless role id.
-pub const ROLE_INDUSTRY_SPONSOR: RoleId = RoleId(10);
+pub const ROLE_INDUSTRY_SPONSOR: RoleId = RoleId(12);
 /// Research contributor permissionless role id.
 pub const ROLE_RESEARCH_CONTRIBUTOR: RoleId = RoleId(11);
 

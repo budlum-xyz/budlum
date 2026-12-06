@@ -21,7 +21,7 @@ pub use education_domain::{EducationArtifact, EducationDomainError, EducationDom
 pub mod roles {
     use super::RoleId;
 
-    pub const INDUSTRY_SPONSOR: RoleId = RoleId(10);
+    pub const INDUSTRY_SPONSOR: RoleId = RoleId(12);
     pub const RESEARCH_CONTRIBUTOR: RoleId = RoleId(11);
 }
 
@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn permissionless_roles_are_distinct() {
         assert_ne!(roles::INDUSTRY_SPONSOR, roles::RESEARCH_CONTRIBUTOR);
-        assert_eq!(roles::INDUSTRY_SPONSOR.value(), 10);
+        assert_eq!(roles::INDUSTRY_SPONSOR.value(), 12);
         assert_eq!(roles::RESEARCH_CONTRIBUTOR.value(), 11);
     }
 }
