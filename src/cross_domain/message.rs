@@ -693,6 +693,8 @@ mod tests {
                     sequence: 0,
                     producer: None,
                     state_updates: std::collections::BTreeMap::new(),
+                    hub_echo: None,
+                    echo_opening: None,
                 },
                 1,
             )

@@ -149,6 +149,7 @@ impl FinalityGuarantee {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
             fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,
@@ -195,6 +196,7 @@ impl FinalityGuarantee {
                     tx_root: allowlisted,
                     event_root: allowlisted,
                     parent: allowlisted,
+                    hub_echo: false,
                 },
                 slashable_backing: false,
                 fault_tolerance_bps: if allowlisted {
@@ -319,6 +321,7 @@ impl FinalityGuarantee {
                     tx_root: false,
                     event_root: false,
                     parent: false,
+                    hub_echo: false,
                 },
                 // Altair sync-committee signatures carry no protocol slashing.
                 slashable_backing: false,
@@ -340,6 +343,7 @@ impl FinalityGuarantee {
                     tx_root: false,
                     event_root: false,
                     parent: false,
+                    hub_echo: false,
                 },
                 slashable_backing: false,
                 fault_tolerance_bps: if program_hash.is_some() && chain_id.is_some() {
@@ -362,6 +366,7 @@ impl FinalityGuarantee {
                     tx_root: anchor.is_some(),
                     event_root: false,
                     parent: anchor.is_some(),
+                    hub_echo: false,
                 },
                 slashable_backing: false,
                 fault_tolerance_bps: if anchor.is_some() {
@@ -387,6 +392,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: false,
+                        hub_echo: false,
                     },
                     slashable_backing: pinned,
                     fault_tolerance_bps: if pinned { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -417,6 +423,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: false,
                         parent: false,
+                        hub_echo: false,
                     },
                     slashable_backing: valid,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -442,6 +449,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: valid,
                         parent: valid,
+                        hub_echo: false,
                     },
                     slashable_backing: valid,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -467,6 +475,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: valid,
                         parent: valid,
+                        hub_echo: false,
                     },
                     slashable_backing: valid,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -495,6 +504,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: valid,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -523,6 +533,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: valid,
                         parent: valid,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if valid { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -548,6 +559,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: valid,
                         parent: valid,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if valid { POW_FAULT_TOLERANCE_BPS } else { 0 },
@@ -585,6 +597,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: false,
                         parent: valid,
+                        hub_echo: false,
                     },
                     // Budlum cannot slash a foreign chain's miners. Claiming
                     // otherwise would let a high-value route read "slashable"
@@ -626,6 +639,7 @@ impl FinalityGuarantee {
                         tx_root: valid,
                         event_root: false,
                         parent: valid,
+                        hub_echo: false,
                     },
                     // A blockDAG's work is committed by miners Budlum cannot
                     // slash; claiming otherwise would let a high-value route
@@ -657,6 +671,7 @@ impl FinalityGuarantee {
                         // adapter attests it when the evidence carries one.
                         event_root: valid,
                         parent: valid,
+                        hub_echo: false,
                     },
                     // The committee is a foreign chain's validators. Budlum
                     // holds no bond over them, so the promise is honest about
@@ -692,6 +707,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: false,
+                        hub_echo: false,
                     },
                     slashable_backing: valid,
                     fault_tolerance_bps: 0,
@@ -712,6 +728,7 @@ impl FinalityGuarantee {
                         tx_root: sealed,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -735,6 +752,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { POW_FAULT_TOLERANCE_BPS } else { 0 },
@@ -750,6 +768,7 @@ impl FinalityGuarantee {
                         tx_root: sealed,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -765,6 +784,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -787,6 +807,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -807,6 +828,7 @@ impl FinalityGuarantee {
                         tx_root: sealed,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
@@ -830,6 +852,7 @@ impl FinalityGuarantee {
                         tx_root: false,
                         event_root: false,
                         parent: sealed,
+                        hub_echo: false,
                     },
                     slashable_backing: false,
                     fault_tolerance_bps: if sealed {
@@ -969,6 +992,7 @@ impl FinalityGuarantee {
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
             slashable_backing: false,
             fault_tolerance_bps: 0,
@@ -991,6 +1015,7 @@ impl FinalityGuarantee {
                 tx_root: self.attestation.tx_root && other.attestation.tx_root,
                 event_root: self.attestation.event_root && other.attestation.event_root,
                 parent: self.attestation.parent && other.attestation.parent,
+                hub_echo: false,
             },
             slashable_backing: self.slashable_backing && other.slashable_backing,
             fault_tolerance_bps: self
@@ -1283,6 +1308,7 @@ pub const FINALITY_BINDS_ALL: CommitmentAttestation = CommitmentAttestation {
     tx_root: true,
     event_root: true,
     parent: true,
+    hub_echo: false,
 };
 
 /// Why a domain verdict is still `Pending` rather than `Established`.
@@ -2000,6 +2026,7 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
             fault_tolerance_bps: BFT_FAULT_TOLERANCE_BPS,

@@ -1647,6 +1647,8 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
@@ -1700,6 +1702,8 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         accept_verified_commitment(&mut state, d11_comm).unwrap();
 
@@ -1758,6 +1762,8 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         state
             .settlement
@@ -1870,6 +1876,8 @@ mod tests {
             timestamp_ms: 1,
             sequence: 1,
             state_updates: BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         state
             .settlement
@@ -2053,6 +2061,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         let comm_b = DomainCommitment {
             domain_block_hash: [0xB2; 32],

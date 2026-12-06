@@ -27,6 +27,10 @@ pub struct PowBlockContent {
     pub tx_root: Hash32,
     pub event_root: Hash32,
     pub timestamp_ms: u128,
+    /// The hub checkpoint this block echoes (target block only), after the
+    /// producer verified the checkpoint's LDF certificate.
+    #[serde(default)]
+    pub hub_echo: Option<crate::domain::types::HubEcho>,
 }
 
 /// What a producer needs to build one `PoW` commitment: the registered domain,
@@ -117,6 +121,11 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
                 timestamp_ms: block.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: spec.difficulty_bits,
+                hub_echo: if index == 0 {
+                    block.hub_echo.map(|echo| echo.digest())
+                } else {
+                    None
+                },
             },
         )?;
         if index == 0 {
@@ -129,6 +138,10 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
             .ok_or_else(|| "PoW header height overflows".to_string())?;
     }
 
+    let echo_opening = target
+        .hub_echo
+        .and(headers.first().cloned())
+        .map(crate::domain::types::EchoOpening::PowHeader);
     let proof = FinalityProof::PoWHeaderChain { headers };
     let finality_proof_hash = hash_finality_proof(&proof).map_err(|e| e.to_string())?;
     let commitment = DomainCommitment {
@@ -146,6 +159,8 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
         sequence: spec.sequence,
         producer: spec.producer,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: target.hub_echo,
+        echo_opening,
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
@@ -270,12 +285,14 @@ pub fn build_bitcoin_spv_commitment(
         sequence: spec.sequence,
         producer: spec.producer,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
 
 /// The block a BFT or `PoA` domain finalized, as its producer states it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuorumBlockSpec {
     pub domain: ConsensusDomain,
     pub height: u64,
@@ -287,6 +304,46 @@ pub struct QuorumBlockSpec {
     pub timestamp_ms: u128,
     pub sequence: u64,
     pub producer: Option<Address>,
+    /// The hub checkpoint the block echoes, after the producer verified the
+    /// checkpoint's LDF certificate.
+    #[serde(default)]
+    pub hub_echo: Option<crate::domain::types::HubEcho>,
+    /// The block's header (the hub's block type), which hashes to
+    /// `block_hash` and carries the echo digest: the hub opens the echo from
+    /// it. Required with `hub_echo`.
+    #[serde(default)]
+    pub echo_header: Option<crate::core::block::BlockHeader>,
+}
+
+/// The echo of a quorum block and how the hub opens it: the header must
+/// hash to the block hash the quorum signs and carry the echo digest.
+fn quorum_echo(
+    spec: &QuorumBlockSpec,
+) -> Result<
+    (
+        Option<crate::domain::types::HubEcho>,
+        Option<crate::domain::types::EchoOpening>,
+    ),
+    String,
+> {
+    match (&spec.hub_echo, &spec.echo_header) {
+        (None, _) => Ok((None, None)),
+        (Some(_), None) => Err("a hub echo needs the block header that carries it".into()),
+        (Some(echo), Some(header)) => {
+            if header.calculate_hash_bytes() != spec.block_hash {
+                return Err("the echo header does not hash to the block hash".into());
+            }
+            if header.index != spec.height || header.hub_echo != Some(echo.digest()) {
+                return Err("the echo header carries another height or echo".into());
+            }
+            Ok((
+                Some(*echo),
+                Some(crate::domain::types::EchoOpening::BlockHeader(Box::new(
+                    header.clone(),
+                ))),
+            ))
+        }
+    }
 }
 
 /// One BFT validator a producer signs for: its snapshot entry, its BLS key
@@ -302,6 +359,7 @@ fn commitment_for(
     proof: &FinalityProof,
     validator_set_hash: Hash32,
 ) -> Result<DomainCommitment, String> {
+    let (hub_echo, echo_opening) = quorum_echo(spec)?;
     Ok(DomainCommitment {
         domain_id: spec.domain.id,
         domain_height: spec.height,
@@ -317,6 +375,8 @@ fn commitment_for(
         sequence: spec.sequence,
         producer: spec.producer,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo,
+        echo_opening,
     })
 }
 
@@ -523,6 +583,8 @@ fn unsigned_commitment_for(
         sequence: spec.sequence,
         producer: spec.producer,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
     }
 }
 
@@ -936,6 +998,7 @@ mod tests {
                         tx_root: [seed; 32],
                         event_root: [seed; 32],
                         timestamp_ms: 1_000 + u128::from(seed),
+                        hub_echo: None,
                     }
                 })
                 .collect(),
@@ -991,6 +1054,8 @@ mod tests {
             timestamp_ms: 5_000,
             sequence: 1,
             producer: None,
+            hub_echo: None,
+            echo_header: None,
         }
     }
 

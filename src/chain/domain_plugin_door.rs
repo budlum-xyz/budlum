@@ -104,7 +104,28 @@ pub fn validate_domain_block_with_plugin(
     plugin
         .validate_domain_block(block, ctx.clone())
         .map_err(|e| format!("domain {domain_id} block refused by the registered plugin: {e}"))?;
-    plugin
-        .extract_commitment(block, ctx)
-        .map_err(|e| format!("domain {domain_id} commitment refused by the registered plugin: {e}"))
+    // An echo of a checkpoint the hub holds no certificate for makes the
+    // domain block invalid under the domain's own rules.
+    let echo = block
+        .hub_echo
+        .as_ref()
+        .map(|digest| {
+            crate::settlement::hub_echo::check_domain_block_echo(
+                digest,
+                &chain.state,
+                chain.chain_id,
+            )
+        })
+        .transpose()
+        .map_err(|e| format!("domain {domain_id} block refused: {e}"))?;
+    let mut commitment = plugin.extract_commitment(block, ctx).map_err(|e| {
+        format!("domain {domain_id} commitment refused by the registered plugin: {e}")
+    })?;
+    if let Some(echo) = echo {
+        commitment.hub_echo = Some(echo);
+        commitment.echo_opening = Some(crate::domain::types::EchoOpening::BlockHeader(Box::new(
+            crate::core::block::BlockHeader::from_block(block),
+        )));
+    }
+    Ok(commitment)
 }

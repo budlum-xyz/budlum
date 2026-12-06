@@ -855,6 +855,8 @@ mod tests {
                 state_root: [0x33; 32],
                 tx_root: [0x44; 32],
                 event_root: [0x55; 32],
+                hub_echo: None,
+                echo_header: None,
             }
         };
 

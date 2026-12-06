@@ -984,6 +984,11 @@ pub struct CommitmentAttestation {
     pub event_root: bool,
     /// The proof binds `parent_domain_block_hash`.
     pub parent: bool,
+    /// The proof binds a hub echo: the block hash it certifies is the hash
+    /// of an in-tree header that carries the echo digest, so the hub opens
+    /// the echo by recomputing that hash ([`crate::domain::types::EchoOpening`]).
+    #[serde(default)]
+    pub hub_echo: bool,
 }
 
 impl CommitmentAttestation {
@@ -991,11 +996,21 @@ impl CommitmentAttestation {
     #[must_use]
     pub const fn for_kind(kind: &ConsensusKind) -> Self {
         match kind {
-            ConsensusKind::PoA | ConsensusKind::PoW | ConsensusKind::AiInference => Self {
+            // In-tree PoA and work domains certify the hash of a header that
+            // carries the hub echo digest, so the echo opens from it.
+            ConsensusKind::PoA | ConsensusKind::PoW => Self {
                 state_root: true,
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: true,
+            },
+            ConsensusKind::AiInference => Self {
+                state_root: true,
+                tx_root: true,
+                event_root: true,
+                parent: true,
+                hub_echo: false,
             },
             // A ZK claim binds the state root alone: the accepted claim's
             // `final_state_root`, which the circuit ties to the state writes.
@@ -1009,6 +1024,7 @@ impl CommitmentAttestation {
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
             // PoH and PoSpace finalize on the same certificate as `PoS` and BFT
             // - precommits over the checkpoint `(height, hash)` - so this table
@@ -1046,21 +1062,31 @@ impl CommitmentAttestation {
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
             ConsensusKind::Pospace => Self {
                 state_root: false,
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
-            ConsensusKind::PoS
-            | ConsensusKind::Bft
-            | ConsensusKind::Dag
-            | ConsensusKind::Custom(_) => Self {
+            // A stake certificate binds the block hash alone; for an
+            // in-tree domain that hash is its header's, so the echo opens
+            // from the header.
+            ConsensusKind::PoS | ConsensusKind::Bft => Self {
                 state_root: false,
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: true,
+            },
+            ConsensusKind::Dag | ConsensusKind::Custom(_) => Self {
+                state_root: false,
+                tx_root: false,
+                event_root: false,
+                parent: false,
+                hub_echo: false,
             },
         }
     }
@@ -1081,6 +1107,7 @@ impl CommitmentAttestation {
                 tx_root: true,
                 event_root: false,
                 parent: true,
+                hub_echo: false,
             }
         } else {
             Self::for_kind(&domain.kind)
@@ -1111,6 +1138,7 @@ impl CommitmentAttestation {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             _ => Self::for_domain(domain),
         }
@@ -1120,7 +1148,7 @@ impl CommitmentAttestation {
 /// Freeze a domain for contradicting its committed history. A pending
 /// governance unfreeze of the same domain is withdrawn: the contradiction is
 /// newer than the vote.
-fn freeze_domain(
+pub(crate) fn freeze_domain(
     state: &mut AccountState,
     domain_id: DomainId,
     reason: String,
@@ -2024,6 +2052,29 @@ pub fn execute_settlement_tx(
                     .settlement
                     .domains
                     .record_observed(payload.commitment.domain_id, &observed);
+                // The echo the domain block carries raises the grade of the
+                // checkpoint it names; it never decides the commitment.
+                match crate::settlement::hub_echo::record_commitment_echo(
+                    state,
+                    ctx.chain_id,
+                    &payload.commitment,
+                    &payload.proof,
+                ) {
+                    crate::settlement::hub_echo::EchoOutcome::NotCounted(why) => {
+                        tracing::debug!(
+                            domain = payload.commitment.domain_id,
+                            "echo not counted: {why}"
+                        );
+                    }
+                    crate::settlement::hub_echo::EchoOutcome::Frozen => {
+                        tracing::warn!(
+                            domain = payload.commitment.domain_id,
+                            "contradicting echo: domain frozen"
+                        );
+                    }
+                    crate::settlement::hub_echo::EchoOutcome::NoEcho
+                    | crate::settlement::hub_echo::EchoOutcome::Recorded(_) => {}
+                }
                 if matches!(payload.proof, FinalityProof::AggregatedProg { .. }) {
                     if let Some(domain) = state
                         .settlement
@@ -5455,6 +5506,8 @@ mod tests {
                 sequence: 0,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
             };
             state
                 .settlement
@@ -6000,6 +6053,8 @@ mod tests {
             timestamp_ms: 1_000,
             sequence: 1,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         let out = accept_commitment(&mut state, commitment).expect("accept bitcoin-spv commitment");
         assert!(matches!(out, CommitmentOutcome::Advanced));
@@ -6175,6 +6230,8 @@ mod tests {
             sequence: h,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
 
         state.current_block_height = 5;

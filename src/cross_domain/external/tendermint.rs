@@ -4001,6 +4001,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
 
         let decoded = decode_external_evidence(&proof).expect("carrier round trips");

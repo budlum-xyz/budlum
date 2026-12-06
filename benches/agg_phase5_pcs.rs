@@ -96,6 +96,8 @@ fn sample_bud_domain_proof(
         sequence: 11,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
     };
     let batch_digest = [0xAB; 32];
     prove_domain_transition(

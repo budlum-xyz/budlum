@@ -92,8 +92,12 @@ pub struct LdfState {
     pub deep_lock: Option<DeepLock>,
     /// The committee that signed the latest deep lock.
     pub deep_lock_committee: Option<LaneSet>,
-    /// Echo attestation digests of the window, by `(checkpoint, echo domain)`.
-    pub echoes: BTreeMap<(u64, u32), [u8; 32]>,
+    /// Echo attestations of the window, by `(checkpoint, echo domain)`.
+    pub echoes: BTreeMap<(u64, u32), EchoAttestation>,
+    /// The checkpoint block hash of every certificate of the window, by
+    /// height: what an echo of that checkpoint must name.
+    #[serde(default)]
+    pub checkpoint_hashes: BTreeMap<u64, [u8; 32]>,
     /// Lane A members (stake lane) and their weights.
     #[serde(default = "empty_lane_a")]
     pub lane_a: LaneSet,
@@ -175,6 +179,7 @@ impl Default for LdfState {
             deep_lock: None,
             deep_lock_committee: None,
             echoes: BTreeMap::new(),
+            checkpoint_hashes: BTreeMap::new(),
             lane_a: empty_lane_a(),
             committee: empty_lane_b(),
             committee_seats: Vec::new(),
@@ -340,6 +345,11 @@ impl LdfState {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
         self.record_certificate(cert.subject.height, verified.digest)?;
+        self.checkpoint_hashes
+            .insert(cert.subject.height, cert.subject.block_hash);
+        while self.checkpoint_hashes.len() > LDF_WINDOW {
+            self.checkpoint_hashes.pop_first();
+        }
         *work_lane = lanes;
         Ok(verified.digest)
     }
@@ -482,17 +492,48 @@ impl LdfState {
         self.committee_seats = seats;
     }
 
-    /// Record an echo attestation for `checkpoint` from `domain`.
-    pub fn record_echo(&mut self, checkpoint: u64, domain: u32, digest: [u8; 32]) {
-        self.echoes.insert((checkpoint, domain), digest);
+    /// Record an echo attestation that passed [`echo::check_echo`]. One
+    /// domain counts once per checkpoint: a later echo of the same
+    /// checkpoint by the same domain replaces the earlier one.
+    pub fn record_echo_attestation(&mut self, att: &EchoAttestation) {
+        self.echoes
+            .insert((att.checkpoint, att.domain_id), att.clone());
         while self.echoes.len() > LDF_WINDOW {
             self.echoes.pop_first();
         }
     }
 
-    /// Record an echo attestation that passed [`echo::check_echo`].
-    pub fn record_echo_attestation(&mut self, att: &EchoAttestation) {
-        self.record_echo(att.checkpoint, att.domain_id, att.digest());
+    /// Drop every echo of `domain` from the window: the domain was frozen,
+    /// and its echoes leave every grade.
+    pub fn drop_domain_echoes(&mut self, domain: u32) {
+        self.echoes.retain(|(_, d), _| *d != domain);
+    }
+
+    /// The co-finality record of `checkpoint`: the LDF leg and one leg per
+    /// echo of the window. `None` while the checkpoint has no recorded
+    /// certificate. The state holds no signer set of an echo domain beyond
+    /// the echo's own check, so two echo domains of one family are counted
+    /// as one (the overlap between them cannot be derived here).
+    #[must_use]
+    pub fn co_finality(
+        &self,
+        checkpoint: u64,
+    ) -> Option<crate::settlement::universal_finality::CoFinality> {
+        use crate::settlement::universal_finality::{CoFinality, CoFinalityLeg, FinalityGuarantee};
+        self.certificates.get(&checkpoint)?;
+        let mut record = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+        let mut families = std::collections::BTreeSet::new();
+        for ((_, domain), att) in self.echoes.range((checkpoint, 0)..=(checkpoint, u32::MAX)) {
+            if !families.insert(att.family) {
+                continue;
+            }
+            record.add_echo(CoFinalityLeg {
+                domain: *domain,
+                family: att.family,
+                guarantee: att.guarantee,
+            });
+        }
+        Some(record)
     }
 
     /// The LDF window root: every certificate of the window by height.
@@ -509,10 +550,20 @@ impl LdfState {
     #[must_use]
     pub fn echo_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(ECHO_WINDOW_DOMAIN);
-        for ((checkpoint, domain), digest) in &self.echoes {
+        for ((checkpoint, domain), att) in &self.echoes {
             let mut key = checkpoint.to_be_bytes().to_vec();
             key.extend_from_slice(&domain.to_be_bytes());
-            tree.insert(key, *digest);
+            tree.insert(key, att.digest());
+        }
+        tree.root()
+    }
+
+    /// The root of the window's checkpoint hashes.
+    #[must_use]
+    pub fn checkpoint_hashes_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_LDF_CHECKPOINT_HASHES_V1");
+        for (height, hash) in &self.checkpoint_hashes {
+            tree.insert(height.to_be_bytes().to_vec(), *hash);
         }
         tree.root()
     }
@@ -940,6 +991,7 @@ impl LdfState {
                 let (a, b) = p.commitments();
                 hash_fields_bytes(&[&p.checkpoint.to_le_bytes(), &a, &b])
             }),
+            &self.checkpoint_hashes_root(),
         ])
     }
 }
@@ -950,6 +1002,7 @@ mod tests {
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
     use crate::consensus::ldf::lanes::WorkMember;
     use crate::settlement::global_block::FINALITY_POLICY_ID as P;
+    use crate::settlement::universal_finality::FinalityFamily;
 
     mod block_lock_rule {
         use super::super::lock::{
@@ -1281,6 +1334,59 @@ mod tests {
         assert!(!s.reverts_final(20));
     }
 
+    fn echo_at(checkpoint: u64, domain: u32, family: FinalityFamily) -> EchoAttestation {
+        EchoAttestation {
+            checkpoint,
+            checkpoint_hash: [6; 32],
+            certificate_digest: [7; 32],
+            domain_id: domain,
+            family,
+            domain_height: 100,
+            commitment_digest: [5; 32],
+            domain_finality_digest: [8; 32],
+            confirmations: 0,
+            guarantee: crate::settlement::universal_finality::FinalityGuarantee::settlement_hub(),
+        }
+    }
+
+    #[test]
+    fn echoes_raise_the_grade_once_per_family_and_a_frozen_domain_drops_out() {
+        use crate::settlement::universal_finality::FinalityGrade;
+        let mut s = LdfState::default();
+        assert!(s.co_finality(10).is_none());
+        s.record_certificate(10, [1; 32]).unwrap();
+        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
+        // A stake-quorum echo (BFT) adds a leg but no family.
+        s.record_echo_attestation(&echo_at(10, 3, FinalityFamily::StakeQuorum));
+        let record = s.co_finality(10).unwrap();
+        assert_eq!(record.legs.len(), 2);
+        assert_eq!(record.grade, FinalityGrade::Dual);
+        // With an authority echo (PoA): three consensuses, two families.
+        s.record_echo_attestation(&echo_at(10, 4, FinalityFamily::Authority));
+        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Triple);
+        // A second authority domain is not counted separately.
+        s.record_echo_attestation(&echo_at(10, 5, FinalityFamily::Authority));
+        assert_eq!(s.co_finality(10).unwrap().legs.len(), 3);
+        // A work echo makes three families.
+        s.record_echo_attestation(&echo_at(10, 1, FinalityFamily::Work));
+        assert_eq!(
+            s.co_finality(10).unwrap().grade,
+            FinalityGrade::TripleFamily
+        );
+        // Echoes of another checkpoint do not count here.
+        s.record_echo_attestation(&echo_at(15, 6, FinalityFamily::Authority));
+        assert_eq!(s.co_finality(10).unwrap().legs.len(), 4);
+        s.drop_domain_echoes(1);
+        s.drop_domain_echoes(4);
+        s.drop_domain_echoes(5);
+        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
+        // The LDF leg's guarantee never changes with the grade.
+        assert_eq!(
+            s.co_finality(10).unwrap().hub_guarantee(),
+            crate::settlement::universal_finality::FinalityGuarantee::settlement_hub()
+        );
+    }
+
     #[test]
     fn every_component_moves_the_root() {
         let base = LdfState::default();
@@ -1289,8 +1395,11 @@ mod tests {
         a.record_certificate(10, [1; 32]).unwrap();
         assert_ne!(a.root(), r);
         let mut b = base.clone();
-        b.record_echo(10, 3, [2; 32]);
+        b.record_echo_attestation(&echo_at(10, 3, FinalityFamily::Authority));
         assert_ne!(b.root(), r);
+        let mut h = base.clone();
+        h.checkpoint_hashes.insert(10, [4; 32]);
+        assert_ne!(h.root(), r);
         let mut c = base.clone();
         c.note_missed_checkpoint();
         assert_ne!(c.root(), r);

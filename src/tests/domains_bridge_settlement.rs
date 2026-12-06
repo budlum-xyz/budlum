@@ -87,6 +87,8 @@ fn make_commitment(
         sequence,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
     }
 }
 

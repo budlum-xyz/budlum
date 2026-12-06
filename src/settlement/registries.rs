@@ -693,6 +693,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         let c15 = DomainCommitment {
             domain_height: 15,
@@ -799,6 +801,8 @@ mod tests {
                 sequence: 1,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
             })
             .expect("insert commitment for domain 1");
 

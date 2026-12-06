@@ -1618,6 +1618,7 @@ mod tests {
             tx_root: true,
             event_root: true,
             parent: true,
+            hub_echo: false,
         };
         let hub_g = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
@@ -2095,6 +2096,7 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
             fault_tolerance_bps: 3_333,
@@ -2304,6 +2306,7 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
             fault_tolerance_bps: 3_333,

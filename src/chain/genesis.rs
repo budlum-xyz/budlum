@@ -1997,6 +1997,8 @@ mod tests {
                 sequence: 0,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
             };
             let cert = crate::chain::finality::FinalityCert {
                 epoch: 0,

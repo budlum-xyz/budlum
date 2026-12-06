@@ -34,6 +34,10 @@ pub struct PoWHeader {
     pub timestamp_ms: u128,
     pub nonce: u64,
     pub difficulty_bits: u32,
+    /// The digest of the hub checkpoint echo this block carries
+    /// ([`crate::domain::types::HubEcho::digest`]). Hashed only when present.
+    #[serde(default)]
+    pub hub_echo: Option<Hash32>,
 }
 
 impl PoWHeader {
@@ -48,6 +52,12 @@ impl PoWHeader {
         bytes.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         bytes.extend_from_slice(&self.nonce.to_le_bytes());
         bytes.extend_from_slice(&self.difficulty_bits.to_le_bytes());
+        // Appended only when present, tagged: a header without an echo
+        // hashes as it did before the field existed.
+        if let Some(echo) = &self.hub_echo {
+            bytes.extend_from_slice(b"BDLM_POW_HUB_ECHO_V1");
+            bytes.extend_from_slice(echo);
+        }
         bytes
     }
 }
@@ -3632,6 +3642,8 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         }
     }
 
@@ -4229,6 +4241,7 @@ mod tests {
                 timestamp_ms: 100,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         commitment.domain_block_hash = target_hash;
@@ -4244,6 +4257,7 @@ mod tests {
                 timestamp_ms: 101,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let (tip, _) = mine_header(
@@ -4257,6 +4271,7 @@ mod tests {
                 timestamp_ms: 102,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
 
@@ -5324,6 +5339,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         let raw_proof = FinalityProof::Raw(vec![0xAA; 64]);
         let dag_status = DagFinalityAdapter
@@ -6483,6 +6500,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         }
     }
 
@@ -6560,6 +6579,8 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         }
     }
 

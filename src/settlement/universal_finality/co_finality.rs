@@ -405,6 +405,7 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
             fault_tolerance_bps: bps,

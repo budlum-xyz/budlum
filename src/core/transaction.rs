@@ -6728,6 +6728,8 @@ mod v29_signing_tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         };
         let proof = FinalityProof::PoA {
             authorities: vec![test_addr_from_byte(2u8)],

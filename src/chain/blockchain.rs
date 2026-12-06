@@ -1671,9 +1671,27 @@ impl Blockchain {
         plugin
             .validate_domain_block(block, ctx.clone())
             .map_err(|e| e.to_string())?;
-        plugin
+        let echo = block
+            .hub_echo
+            .as_ref()
+            .map(|digest| {
+                crate::settlement::hub_echo::check_domain_block_echo(
+                    digest,
+                    &self.state,
+                    self.chain_id,
+                )
+            })
+            .transpose()?;
+        let mut commitment = plugin
             .extract_commitment(block, ctx)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(echo) = echo {
+            commitment.hub_echo = Some(echo);
+            commitment.echo_opening = Some(crate::domain::types::EchoOpening::BlockHeader(
+                Box::new(crate::core::block::BlockHeader::from_block(block)),
+            ));
+        }
+        Ok(commitment)
     }
 
     /// Test harness only: the body of the `SettlementTx::SubmitCommitment`

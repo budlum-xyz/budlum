@@ -565,6 +565,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         base.domain_block_hash = h0_hash;
@@ -579,6 +580,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms + 1,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
 
@@ -655,6 +657,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base2.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let unbound = FinalityProof::PoWHeaderChain { headers: vec![h0] };
@@ -680,6 +683,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base3.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let mut bad_diff = h0b;
@@ -1395,6 +1399,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         base.domain_block_hash = h0_hash;
@@ -1409,6 +1414,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms + 1,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let real_proof = FinalityProof::PoWHeaderChain {

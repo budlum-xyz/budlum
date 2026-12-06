@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::lanes::intersection_bps;
 use super::params::LdfParams;
 use crate::core::hash::hash_fields_bytes;
-use crate::settlement::universal_finality::FinalityFamily;
+use crate::settlement::universal_finality::{FinalityFamily, FinalityGuarantee};
 
 /// An echo domain as the hub sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,35 +46,51 @@ pub struct EchoDomain {
     pub shares_hub_engine: bool,
 }
 
-/// One echo attestation.
+/// One echo attestation: what the hub records when a domain's commitment
+/// carries a valid echo of an LDF-final checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EchoAttestation {
     /// The LDF checkpoint height echoed.
     pub checkpoint: u64,
+    /// The echoed checkpoint block hash.
+    pub checkpoint_hash: [u8; 32],
     /// The digest of that checkpoint's LDF certificate.
     pub certificate_digest: [u8; 32],
     /// The echoing domain.
     pub domain_id: u32,
+    /// The echoing domain's derived family.
+    pub family: FinalityFamily,
     /// The domain height whose finality carries the echo.
     pub domain_height: u64,
+    /// The digest of the domain commitment that carried the echo.
+    pub commitment_digest: [u8; 32],
     /// The digest of the domain's finality proof for that height.
     pub domain_finality_digest: [u8; 32],
     /// Confirmations on the domain (work family).
     pub confirmations: u64,
+    /// The echo leg's own guarantee, kept apart from the LDF leg.
+    pub guarantee: FinalityGuarantee,
 }
 
 impl EchoAttestation {
     /// The digest the echo window commits.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
+        let guarantee =
+            bincode::serialize(&self.guarantee).unwrap_or_else(|_| b"budlum/guarantee".to_vec());
+        let family = bincode::serialize(&self.family).unwrap_or_default();
         hash_fields_bytes(&[
-            b"BDLM_ECHO_ATTEST_V1",
+            b"BDLM_ECHO_ATTEST_V2",
             &self.checkpoint.to_le_bytes(),
+            &self.checkpoint_hash,
             &self.certificate_digest,
             &self.domain_id.to_le_bytes(),
+            &family,
             &self.domain_height.to_le_bytes(),
+            &self.commitment_digest,
             &self.domain_finality_digest,
             &self.confirmations.to_le_bytes(),
+            &guarantee,
         ])
     }
 }
@@ -182,11 +198,15 @@ mod tests {
     fn att(id: u32, checkpoint: u64, confirmations: u64) -> EchoAttestation {
         EchoAttestation {
             checkpoint,
+            checkpoint_hash: [6; 32],
             certificate_digest: [7; 32],
             domain_id: id,
+            family: FinalityFamily::StakeQuorum,
             domain_height: 100,
+            commitment_digest: [5; 32],
             domain_finality_digest: [8; 32],
             confirmations,
+            guarantee: FinalityGuarantee::settlement_hub(),
         }
     }
 

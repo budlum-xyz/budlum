@@ -146,6 +146,7 @@ fn global_finality_certificate_is_non_blocking_across_pending_and_refuted_domain
         tx_root: true,
         event_root: true,
         parent: true,
+        hub_echo: false,
     };
     let bad_attestation = sample_entry(55, 777, unbound, FinalityVerdict::Established);
     assert!(compose(&[bad_attestation]).is_err());
@@ -168,6 +169,7 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             tx_root: true,
             event_root: false,
             parent: true,
+            hub_echo: false,
         },
         slashable_backing: false,
         fault_tolerance_bps: 2_500,
@@ -180,6 +182,7 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             tx_root: false,
             event_root: true,
             parent: true,
+            hub_echo: false,
         },
         slashable_backing: true,
         fault_tolerance_bps: 3_333,

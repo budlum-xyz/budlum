@@ -276,6 +276,76 @@ impl ConsensusDomain {
 
 pub const MAX_STATE_UPDATES: usize = 1_000;
 
+/// A domain's echo of a hub checkpoint: the domain writes it into its next
+/// block once it verified the checkpoint's LDF certificate itself. The block
+/// commits its [`HubEcho::digest`] (`BlockHeader::hub_echo` for an in-tree
+/// domain on the hub's block type, `PoWHeader::hub_echo` for an in-tree
+/// work domain).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HubEcho {
+    /// The hub's chain id.
+    pub hub_chain_id: u64,
+    /// The echoed checkpoint height.
+    pub checkpoint_height: u64,
+    /// The echoed checkpoint block hash.
+    pub checkpoint_hash: Hash32,
+    /// The digest of the checkpoint's LDF certificate.
+    pub certificate_digest: Hash32,
+}
+
+impl HubEcho {
+    /// The 32 bytes a domain header carries for this echo.
+    #[must_use]
+    pub fn digest(&self) -> Hash32 {
+        hash_fields_bytes(&[
+            b"BDLM_HUB_ECHO_V1",
+            &self.hub_chain_id.to_le_bytes(),
+            &self.checkpoint_height.to_le_bytes(),
+            &self.checkpoint_hash,
+            &self.certificate_digest,
+        ])
+    }
+}
+
+/// How the hub opens an echo from the commitment's block hash: it recomputes
+/// the hash from the header and reads the echo digest out of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum EchoOpening {
+    /// An in-tree domain on the hub's block type: its header.
+    BlockHeader(Box<crate::core::block::BlockHeader>),
+    /// An in-tree work domain: its target header.
+    PowHeader(crate::domain::finality_adapter::PoWHeader),
+}
+
+/// A header carries no floating point: structural equality is an equivalence.
+impl Eq for EchoOpening {}
+
+impl EchoOpening {
+    /// The echo digest this opening reads out of the header whose hash is
+    /// `block_hash` on `domain`, or `None` when the header does not hash to
+    /// it, names another height or carries no echo.
+    #[must_use]
+    pub fn open(
+        &self,
+        domain: &ConsensusDomain,
+        height: u64,
+        block_hash: &Hash32,
+    ) -> Option<Hash32> {
+        match self {
+            Self::BlockHeader(header) => (header.index == height
+                && header.calculate_hash_bytes() == *block_hash)
+                .then_some(header.hub_echo)
+                .flatten(),
+            Self::PowHeader(header) => {
+                let hash = crate::domain::finality_adapter::hash_pow_header(domain, header).ok()?;
+                (header.height == height && hash == *block_hash)
+                    .then_some(header.hub_echo)
+                    .flatten()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainCommitment {
     pub domain_id: DomainId,
@@ -292,6 +362,14 @@ pub struct DomainCommitment {
     pub sequence: u64,
     pub producer: Option<Address>,
     pub state_updates: std::collections::BTreeMap<Address, u64>,
+    /// The hub checkpoint the domain block echoes, if it carries an echo.
+    /// Part of the commitment digest.
+    #[serde(default)]
+    pub hub_echo: Option<HubEcho>,
+    /// How the hub opens `hub_echo` from `domain_block_hash`. Evidence, not
+    /// part of the commitment digest.
+    #[serde(default)]
+    pub echo_opening: Option<EchoOpening>,
 }
 
 impl DomainCommitment {
@@ -342,6 +420,8 @@ impl DomainCommitment {
             sequence,
             producer: block.producer,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
         })
     }
 
@@ -358,8 +438,14 @@ impl DomainCommitment {
             state_updates_bytes.extend_from_slice(&nonce.to_le_bytes());
         }
 
+        let echo = self.hub_echo.map_or([0u8; 33], |echo| {
+            let mut tagged = [1u8; 33];
+            tagged[1..].copy_from_slice(&echo.digest());
+            tagged
+        });
+
         hash_fields_bytes(&[
-            b"BDLM_DOMAIN_COMMITMENT_V1",
+            b"BDLM_DOMAIN_COMMITMENT_V2",
             &self.domain_id.to_le_bytes(),
             &self.domain_height.to_le_bytes(),
             &self.domain_block_hash,
@@ -374,6 +460,7 @@ impl DomainCommitment {
             &self.sequence.to_le_bytes(),
             &producer,
             &state_updates_bytes,
+            &echo,
         ])
     }
 }
