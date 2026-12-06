@@ -124,6 +124,14 @@ pub enum BudTx {
         /// Proposer stake subject to 1% slash on `ContentId` mismatch.
         proposer_stake: u64,
     },
+    /// Take public content down. It is applied only by the governance
+    /// executor, after a two-lane vote passed with LDF finality
+    /// ([`apply_governance`]); a signed submission is refused. Its content id
+    /// is refused at registration from then on, whoever uploads it.
+    Takedown {
+        /// The public content.
+        content: ContentId,
+    },
     /// Pay on-chain for a G8 validator fallback decode receipt (`bud_storageGetContent`).
     PayFallbackView {
         /// Target public object commitment.
@@ -168,6 +176,43 @@ pub enum Applied {
     Replaced(ObjectKey),
     /// On-chain paid fallback view receipt recorded.
     PaidFallbackView,
+    /// Public content taken down: objects deleted now, objects kept for
+    /// their dependents until those are gone.
+    TakenDown {
+        /// Objects deleted now.
+        deleted: usize,
+        /// Objects retiring.
+        retiring: usize,
+    },
+}
+
+/// Apply a transaction governance decided: a passed two-lane vote with LDF
+/// finality. Only [`BudTx::Takedown`] runs here.
+///
+/// # Errors
+///
+/// [`RegistryError::BadRecord`] for sealed content or a transaction that is
+/// not a governance action.
+pub fn apply_governance(
+    registry: &mut BudRegistry,
+    tx: &BudTx,
+    epoch: u64,
+) -> Result<Applied, RegistryError> {
+    match tx {
+        BudTx::Takedown { content } => {
+            if content.kind != super::content_id::ContentIdKind::Public {
+                return Err(RegistryError::BadRecord(
+                    "only public content is taken down",
+                ));
+            }
+            let (deleted, retiring) = registry.takedown(&content.digest, epoch);
+            Ok(Applied::TakenDown {
+                deleted: deleted.len(),
+                retiring: retiring.len(),
+            })
+        }
+        _ => Err(RegistryError::BadRecord("not a governance action")),
+    }
 }
 
 /// Apply one transaction signed by `signer` at `epoch`.
@@ -246,10 +291,11 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             object,
             extra_epochs,
         } => registry.renew(&object, extra_epochs).map(Applied::Renewed),
-        BudTx::DeclineContent { content } => {
-            registry.decline(signer, &content, epoch);
-            Ok(Applied::Declined)
-        }
+        BudTx::DeclineContent { content } => registry
+            .decline(signer, &content, epoch)
+            .map(|()| Applied::Declined),
+        // A takedown is a governance decision, never a signed transaction.
+        BudTx::Takedown { .. } => Err(RegistryError::NotAuthorized),
         BudTx::IssueViewGrant {
             nft,
             grant_nonce,

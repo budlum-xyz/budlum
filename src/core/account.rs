@@ -4634,6 +4634,23 @@ impl AccountState {
                     hex::encode(object)
                 ),
             },
+            ProposalType::TakedownContent {
+                content,
+                reason_hash,
+            } => {
+                let tx = crate::bud::tx::BudTx::Takedown { content: *content };
+                match crate::bud::tx::apply_governance(&mut self.bud, &tx, self.epoch_index) {
+                    Ok(applied) => tracing::info!(
+                        "Executing Governance: B.U.D. content {} taken down ({applied:?}, reason {})",
+                        hex::encode(content.digest),
+                        hex::encode(reason_hash)
+                    ),
+                    Err(e) => tracing::warn!(
+                        "Rejecting TakedownContent for {}: {e:?}",
+                        hex::encode(content.digest)
+                    ),
+                }
+            }
             ProposalType::WhitelistVerifier { address } => {
                 self.ai_registry.whitelist_verifier(*address);
                 tracing::info!("Executing Governance: Whitelisted verifier {address}");
@@ -6268,7 +6285,7 @@ impl AccountState {
 
     /// Every module root of this state under its leaf tag: the Module Root
     /// Tree ([`crate::core::module_tree`]). Each module answers with one
-    /// 32-byte root; a module that holds nothing contributes its own empty
+    /// 32-byte root; a module with an empty state contributes its own empty
     /// root, so the leaf set does not depend on which modules are in use and
     /// a light client can prove an empty module as well as a full one.
     #[must_use]

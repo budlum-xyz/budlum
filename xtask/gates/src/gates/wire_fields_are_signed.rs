@@ -363,18 +363,24 @@ fn without_comments(body: &str) -> String {
     out
 }
 
-/// Every capitalised word in the enum body: the carried struct types.
+/// Every capitalised word in the enum body that names a type: the carried
+/// struct types.
+///
+/// A word followed by `(` or `{` opens a variant: it is the variant's name,
+/// not a type it carries. Without this, a variant `Swap(Box<SwapTx>)` read as
+/// carrying the unrelated state struct `Swap` and reported its fields.
 fn carried_types(enum_body: &str) -> BTreeSet<String> {
     let bytes = enum_body.as_bytes();
     let mut out = BTreeSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_uppercase() {
+        if bytes[i].is_ascii_uppercase() && (i == 0 || !is_ident_byte(bytes[i - 1])) {
             let start = i;
             while i < bytes.len() && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            if i > start {
+            let next = enum_body[i..].trim_start().as_bytes().first().copied();
+            if i > start && !matches!(next, Some(b'(' | b'{')) {
                 out.insert(enum_body[start..i].to_string());
             }
             continue;

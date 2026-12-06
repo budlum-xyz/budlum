@@ -118,7 +118,9 @@ pub use live_broadcast::{
 };
 pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk};
 pub use meter::{Meter, MeterError};
-pub use params::{AuditTimes, BudParams, PlacementParams, RepairParams, BUD_GOVERNANCE_KEYS};
+pub use params::{
+    AuditTimes, BudParams, PlacementParams, RepairParams, RetentionParams, BUD_GOVERNANCE_KEYS,
+};
 pub use pipeline::{
     prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
     prepare_volume_upload, view_public, view_public_optical, view_sealed, view_volume_bytes,

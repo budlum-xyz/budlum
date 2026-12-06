@@ -85,6 +85,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::PoaRemoveAdmin { .. }
         | ProposalType::FreezePoaAccount { .. }
         | ProposalType::RecommitSegment { .. }
+        | ProposalType::TakedownContent { .. }
         | ProposalType::UnfreezePoaAccount { .. } => GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS,
     }
 }
@@ -381,6 +382,14 @@ pub enum ProposalType {
         object: [u8; 32],
         segment: u64,
         space_root: [u8; 32],
+    },
+    /// Take public B.U.D. content down. A passed vote (two lanes and LDF)
+    /// refuses the content id at registration from then on, deletes every
+    /// object holding it, and keeps an object other objects stand on only
+    /// until its last dependent is gone. Sealed content cannot be named.
+    TakedownContent {
+        content: crate::bud::ContentId,
+        reason_hash: [u8; 32],
     },
 }
 
@@ -1131,6 +1140,7 @@ impl GovernanceState {
                 | ProposalType::PoaRemoveAdmin { .. }
                 | ProposalType::FreezePoaAccount { .. }
                 | ProposalType::RecommitSegment { .. }
+                | ProposalType::TakedownContent { .. }
                 | ProposalType::UnfreezePoaAccount { .. } => None,
             };
             if let Some(a) = action {

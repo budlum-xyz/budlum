@@ -71,6 +71,41 @@ pub struct RepairParams {
     pub repair_audit_ppm: u32,
 }
 
+/// How long retired records stay in state, and how many a validator may
+/// hold. Each bounds a set that would otherwise grow with every event ever
+/// recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionParams {
+    /// How long a paid view receipt is kept after payment. A receipt
+    /// authorizes one decode; one never presented inside this time is
+    /// dropped.
+    pub paid_view_secs: u64,
+    /// How long an `Expired` or `OwnerDeleted` tombstone is kept before it
+    /// is pruned. Neither blocks a new upload of the same content; a
+    /// takedown tombstone is kept until governance lifts it.
+    pub tombstone_secs: u64,
+    /// How long a validator's decline of a content id lasts.
+    pub decline_secs: u64,
+    /// The most declines one validator may hold at once.
+    pub max_declines_per_validator: u32,
+}
+
+impl RetentionParams {
+    /// The public testnet's retention.
+    pub const TESTNET: Self = Self {
+        paid_view_secs: 30 * DAY_SECS,
+        tombstone_secs: 30 * DAY_SECS,
+        decline_secs: 365 * DAY_SECS,
+        max_declines_per_validator: 1024,
+    };
+}
+
+impl Default for RetentionParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
 /// Every parameter of the B.U.D. state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudParams {
@@ -86,6 +121,10 @@ pub struct BudParams {
     pub placement: PlacementParams,
     /// Repair space.
     pub repair: RepairParams,
+    /// Retention of retired records. A genesis file written before the group
+    /// existed starts with the testnet values.
+    #[serde(default)]
+    pub retention: RetentionParams,
     /// Seconds per epoch: slot duration times slots per epoch, from the
     /// genesis file. Not a governance key.
     pub epoch_secs: u64,
@@ -129,6 +168,10 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.placement.ack_deadline_secs",
     "bud.repair.space_multiplier",
     "bud.repair.repair_audit_ppm",
+    "bud.retention.paid_view_secs",
+    "bud.retention.tombstone_secs",
+    "bud.retention.decline_secs",
+    "bud.retention.max_declines_per_validator",
 ];
 
 impl BudParams {
@@ -157,6 +200,7 @@ impl BudParams {
             space_multiplier: 4,
             repair_audit_ppm: 10_000,
         },
+        retention: RetentionParams::TESTNET,
         epoch_secs: TESTNET_EPOCH_SECS,
     };
 
@@ -219,7 +263,19 @@ impl BudParams {
     /// How long a paid view receipt is kept, in epochs.
     #[must_use]
     pub const fn paid_view_retention_epochs(&self) -> u64 {
-        self.epochs_for(super::view::PAID_VIEW_RETENTION_SECS)
+        self.epochs_for(self.retention.paid_view_secs)
+    }
+
+    /// How long an `Expired` or `OwnerDeleted` tombstone is kept, in epochs.
+    #[must_use]
+    pub const fn tombstone_ttl_epochs(&self) -> u64 {
+        self.epochs_for(self.retention.tombstone_secs)
+    }
+
+    /// How long a decline lasts, in epochs.
+    #[must_use]
+    pub const fn decline_epochs(&self) -> u64 {
+        self.epochs_for(self.retention.decline_secs)
     }
 
     /// A lifetime in days as epochs.
@@ -272,6 +328,13 @@ impl BudParams {
         if r.repair_audit_ppm > 1_000_000 {
             return Err("bud.repair.repair_audit_ppm is ppm".into());
         }
+        let t = &self.retention;
+        if t.paid_view_secs == 0 || t.tombstone_secs == 0 || t.decline_secs == 0 {
+            return Err("bud.retention times must be positive".into());
+        }
+        if t.max_declines_per_validator == 0 {
+            return Err("bud.retention.max_declines_per_validator must be positive".into());
+        }
         if self.fees.min_fee == 0 || self.fees.price_per_gib_year == 0 {
             return Err("bud.fees must be positive".into());
         }
@@ -318,6 +381,12 @@ impl BudParams {
             "bud.placement.ack_deadline_secs" => next.placement.ack_deadline_secs = int(value)?,
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
+            "bud.retention.paid_view_secs" => next.retention.paid_view_secs = int(value)?,
+            "bud.retention.tombstone_secs" => next.retention.tombstone_secs = int(value)?,
+            "bud.retention.decline_secs" => next.retention.decline_secs = int(value)?,
+            "bud.retention.max_declines_per_validator" => {
+                next.retention.max_declines_per_validator = small(value)?;
+            }
             other => return Err(format!("unknown B.U.D. parameter: {other}")),
         }
         next.validate()?;

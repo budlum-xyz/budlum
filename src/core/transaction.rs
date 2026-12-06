@@ -4446,9 +4446,13 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
         // Tag 12 carried LDF certificates; they travel in the block body now.
         SettlementTx::DeepLock(lock) => {
             put_u8(out, 13);
-            let bytes = bincode::serialize(lock.as_ref())
-                .unwrap_or_else(|_| b"budlum/deep-lock/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            encode_ldf_certificate(&lock.certificate, out);
+            put_option_fixed32(out, lock.previous);
+            put_u64(out, lock.bridge.len() as u64);
+            for a in &lock.bridge {
+                put_fixed(out, &a.member);
+                put_bytes(out, &a.signature);
+            }
         }
         SettlementTx::Swap(swap_tx) => {
             put_u8(out, 14);
@@ -4879,6 +4883,10 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_fixed(out, object);
             put_fixed(out, receipt_id);
             put_u64(out, *amount_atoms);
+        }
+        BudTx::Takedown { content } => {
+            put_u8(out, 16);
+            encode_bud_content_id(content, out);
         }
     }
 }

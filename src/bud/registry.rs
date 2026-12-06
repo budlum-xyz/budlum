@@ -12,7 +12,10 @@
 //!   reads or writes the public index, so dedup reveals nothing about it.
 //! * References: every bound NFT adds one reference. Burning an NFT, or the
 //!   expiry of the object, removes references; at zero the object's custody
-//!   ends and a tombstone is written. Deletion is final.
+//!   ends and a tombstone is written. An `Expired` or `OwnerDeleted`
+//!   tombstone blocks no new upload of the same content and is pruned after
+//!   the retention time; a governance `Takedown` refuses the content id for
+//!   everyone, and an object others stand on is kept until they are gone.
 //! * Placement: a record registered in epoch `e` is placed by rule at the
 //!   start of epoch `e + 3`, from that epoch's seed and the custodian
 //!   directory. No transaction names holders.
@@ -325,6 +328,48 @@ pub type Address = [u8; 32];
 /// An NFT id.
 pub type NftId = [u8; 32];
 
+/// Why a commitment was retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TombstoneKind {
+    /// The paid lifetime ended. Anyone may upload the content again.
+    Expired,
+    /// The owner deleted it. Anyone may upload the same content again: a
+    /// new record, a new owner, a new fee.
+    OwnerDeleted,
+    /// Governance took the public content down. Its content id stays
+    /// refused until governance lifts the takedown.
+    Takedown,
+}
+
+impl TombstoneKind {
+    const fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Expired => b"expired",
+            Self::OwnerDeleted => b"owner_deleted",
+            Self::Takedown => b"takedown",
+        }
+    }
+
+    /// The name RPC answers with.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::OwnerDeleted => "owner_deleted",
+            Self::Takedown => "takedown",
+        }
+    }
+}
+
+/// A retired commitment: why, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Tombstone {
+    /// Why the commitment was retired.
+    pub kind: TombstoneKind,
+    /// The epoch it was retired in.
+    pub epoch: u64,
+}
+
 /// One object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectEntry {
@@ -426,6 +471,10 @@ pub enum RegistryError {
     UnknownObject,
     /// The object was deleted.
     Tombstoned,
+    /// Governance took this public content down; no one may upload it.
+    TakenDown,
+    /// The validator holds as many declines as the chain allows.
+    DeclineLimit,
     /// No such NFT reference.
     UnknownNft,
     /// The NFT is already bound.
@@ -503,14 +552,24 @@ pub struct BudRegistry {
     #[serde(with = "crate::core::map_keys")]
     nfts: BTreeMap<NftId, (ObjectKey, Address)>,
     #[serde(with = "crate::core::map_keys")]
-    tombstones: BTreeMap<ObjectKey, u64>,
-    declines: BTreeSet<([u8; 32], Address)>,
+    tombstones: BTreeMap<ObjectKey, Tombstone>,
+    /// Public content digests governance took down: refused at registration
+    /// whoever uploads them.
+    takedowns: BTreeSet<[u8; 32]>,
+    /// Objects taken down while other objects still stand on them: kept for
+    /// their dependents, refused as a new base, deleted when the last
+    /// dependent is gone.
+    retiring: BTreeSet<ObjectKey>,
+    /// `(content digest, validator)` to the last epoch the decline holds.
+    declines: BTreeMap<([u8; 32], Address), u64>,
     custody_credits: BTreeMap<Address, u64>,
     presence_ppm: BTreeMap<Address, u32>,
     forfeited_pool_total: u64,
     #[serde(with = "crate::core::map_keys")]
     grants: BTreeMap<[u8; 32], GrantRow>,
-    revoked_grants: BTreeSet<[u8; 32]>,
+    /// A grant revoked before its end, to its last epoch: kept only until
+    /// then, since an expired grant is refused by its own expiry.
+    revoked_grants: BTreeMap<[u8; 32], u64>,
     #[serde(with = "crate::core::map_keys")]
     base_deps: BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
     validator_quotas: BTreeMap<Address, u64>,
@@ -539,8 +598,12 @@ struct FlatRegistry {
     objects: Vec<(ObjectKey, ObjectEntry)>,
     public_index: Vec<([u8; 32], ObjectKey)>,
     nfts: Vec<(NftId, (ObjectKey, Address))>,
-    tombstones: Vec<(ObjectKey, u64)>,
-    declines: Vec<([u8; 32], Address)>,
+    tombstones: Vec<(ObjectKey, Tombstone)>,
+    #[serde(default)]
+    takedowns: Vec<[u8; 32]>,
+    #[serde(default)]
+    retiring: Vec<ObjectKey>,
+    declines: Vec<(([u8; 32], Address), u64)>,
     #[serde(default)]
     custody_credits: Vec<(Address, u64)>,
     #[serde(default)]
@@ -550,7 +613,7 @@ struct FlatRegistry {
     #[serde(default)]
     grants: Vec<([u8; 32], GrantRow)>,
     #[serde(default)]
-    revoked_grants: Vec<[u8; 32]>,
+    revoked_grants: Vec<([u8; 32], u64)>,
     #[serde(default)]
     base_deps: Vec<(ObjectKey, Vec<ObjectKey>)>,
     #[serde(default)]
@@ -578,6 +641,8 @@ impl From<BudRegistry> for FlatRegistry {
             public_index: r.public_index.into_iter().collect(),
             nfts: r.nfts.into_iter().collect(),
             tombstones: r.tombstones.into_iter().collect(),
+            takedowns: r.takedowns.into_iter().collect(),
+            retiring: r.retiring.into_iter().collect(),
             declines: r.declines.into_iter().collect(),
             custody_credits: r.custody_credits.into_iter().collect(),
             presence_ppm: r.presence_ppm.into_iter().collect(),
@@ -608,6 +673,8 @@ impl From<FlatRegistry> for BudRegistry {
             public_index: f.public_index.into_iter().collect(),
             nfts: f.nfts.into_iter().collect(),
             tombstones: f.tombstones.into_iter().collect(),
+            takedowns: f.takedowns.into_iter().collect(),
+            retiring: f.retiring.into_iter().collect(),
             declines: f.declines.into_iter().collect(),
             custody_credits: f.custody_credits.into_iter().collect(),
             presence_ppm: f.presence_ppm.into_iter().collect(),
@@ -731,7 +798,36 @@ impl BudRegistry {
     /// Whether `key` was deleted, and when.
     #[must_use]
     pub fn tombstone(&self, key: &ObjectKey) -> Option<u64> {
+        self.tombstones.get(key).map(|t| t.epoch)
+    }
+
+    /// The tombstone of `key`: why and when it was retired.
+    #[must_use]
+    pub fn tombstone_record(&self, key: &ObjectKey) -> Option<Tombstone> {
         self.tombstones.get(key).copied()
+    }
+
+    /// Whether governance took the public content `digest` down.
+    #[must_use]
+    pub fn is_taken_down(&self, digest: &[u8; 32]) -> bool {
+        self.takedowns.contains(digest)
+    }
+
+    /// Whether `key` was taken down and waits for its dependents to go.
+    #[must_use]
+    pub fn is_retiring(&self, key: &ObjectKey) -> bool {
+        self.retiring.contains(key)
+    }
+
+    /// Sizes of the sets that retire records: tombstones, revoked grants
+    /// and declines. Each is bounded by its retention time.
+    #[must_use]
+    pub fn retired_set_sizes(&self) -> (usize, usize, usize) {
+        (
+            self.tombstones.len(),
+            self.revoked_grants.len(),
+            self.declines.len(),
+        )
     }
 
     /// Iterate tombstoned object keys so node-local symbol caches can purge
@@ -777,10 +873,15 @@ impl BudRegistry {
             .checked_add(lifetime_epochs)
             .ok_or(RegistryError::BadLifetime)?;
         let raw_key = record.commitment;
-        if self.tombstones.contains_key(&raw_key) {
+        let public = record.content_id.kind == ContentIdKind::Public;
+        // A deletion or an expiry does not keep the content out: anyone may
+        // upload it again. Only a governance takedown does, by content id.
+        if public && self.takedowns.contains(&record.content_id.digest) {
+            return Err(RegistryError::TakenDown);
+        }
+        if self.is_taken_down_key(&raw_key) {
             return Err(RegistryError::Tombstoned);
         }
-        let public = record.content_id.kind == ContentIdKind::Public;
         if public {
             // Reader-verified selection over the candidate row: dedup binds
             // to the whole record - commitment and segments root included -
@@ -815,7 +916,7 @@ impl BudRegistry {
                 return Ok(Registered::Deduplicated(raw_key));
             }
             let scoped = Self::claimant_scoped_key(&raw_key, &owner);
-            if self.tombstones.contains_key(&scoped) {
+            if self.is_taken_down_key(&scoped) {
                 return Err(RegistryError::Tombstoned);
             }
             if self.replacements.contains_key(&scoped) {
@@ -845,6 +946,7 @@ impl BudRegistry {
         .map_err(|_| RegistryError::BadLifetime)?;
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(initial_fee));
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
+        self.tombstones.remove(&key);
         self.objects.insert(
             key,
             ObjectEntry {
@@ -858,6 +960,12 @@ impl BudRegistry {
             },
         );
         Ok(Registered::New(key))
+    }
+
+    fn is_taken_down_key(&self, key: &ObjectKey) -> bool {
+        self.tombstones
+            .get(key)
+            .is_some_and(|t| t.kind == TombstoneKind::Takedown)
     }
 
     /// The storage fee a registration of `record` for `lifetime_epochs` costs
@@ -1355,13 +1463,44 @@ impl BudRegistry {
         nft_refs.saturating_add(dep_refs)
     }
 
-    fn delete(&mut self, key: &ObjectKey, epoch: u64) {
-        self.drop_object(key, epoch);
+    fn delete(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
+        self.delete_chain(key, epoch, kind);
+        self.complete_retirements(epoch);
+    }
+
+    /// Whether objects other than replacements of `key` still stand on it.
+    fn has_dependents(&self, key: &ObjectKey) -> bool {
+        self.pending_replacement_sources(key)
+            .into_iter()
+            .any(|k| self.base_deps.get(&k).is_some_and(|d| !d.is_empty()))
+    }
+
+    /// Delete every taken-down object whose last dependent is gone.
+    fn complete_retirements(&mut self, epoch: u64) {
+        loop {
+            let done: Vec<ObjectKey> = self
+                .retiring
+                .iter()
+                .filter(|k| !self.has_dependents(k))
+                .copied()
+                .collect();
+            if done.is_empty() {
+                return;
+            }
+            for key in done {
+                self.retiring.remove(&key);
+                self.delete_chain(&key, epoch, TombstoneKind::Takedown);
+            }
+        }
+    }
+
+    fn delete_chain(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
+        self.drop_object(key, epoch, kind);
         // A replacement whose new object is deleted leaves no object that
         // carries the content: the references are already gone (this is the
         // burn of the last one, or expiry), so every chained replaced object
         // goes with it and no orphan redirect stands. Likewise, deleting an
-        // old object (for example via `dao_delete_public_content`) while a
+        // old object (for example by a takedown) while a
         // replacement is still unfinalized removes the pending target too so
         // confirming its remaining shares cannot resurrect deleted content.
         let mut queue = vec![*key];
@@ -1374,7 +1513,7 @@ impl BudRegistry {
                 .map(|(old, _)| *old)
                 .collect();
             for old in replaced {
-                self.drop_object(&old, epoch);
+                self.drop_object(&old, epoch, kind);
                 self.replacements.remove(&old);
                 if seen.insert(old) {
                     queue.push(old);
@@ -1387,7 +1526,7 @@ impl BudRegistry {
                 .map(|r| r.new)
             {
                 self.replacements.remove(&target);
-                self.drop_object(&next, epoch);
+                self.drop_object(&next, epoch, kind);
                 if seen.insert(next) {
                     queue.push(next);
                 }
@@ -1430,7 +1569,8 @@ impl BudRegistry {
     }
 
     /// shares. The replacement record, if any, is the caller's business.
-    fn drop_object(&mut self, key: &ObjectKey, epoch: u64) {
+    fn drop_object(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
+        self.retiring.remove(key);
         if let Some(obj) = self.objects.remove(key) {
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
@@ -1452,12 +1592,12 @@ impl BudRegistry {
             }
             self.base_deps.retain(|_, deps| !deps.is_empty());
             self.paid_views.retain(|_, rec| rec.object != *key);
-            // Only custody-confirmed objects earn a permanent deletion
-            // tombstone: an unconfirmed squatter letting a bogus registration
-            // expire or burning its own unacked placeholder cannot lock the
-            // commitment out forever.
-            if obj.custody_confirmed {
-                self.tombstones.insert(*key, epoch);
+            // An expiry or a deletion leaves a tombstone only for an object
+            // whose custody was confirmed, so nodes purge its symbols; it
+            // blocks nothing and is pruned after the retention time. A
+            // takedown always leaves one.
+            if obj.custody_confirmed || kind == TombstoneKind::Takedown {
+                self.tombstones.insert(*key, Tombstone { kind, epoch });
             }
         }
     }
@@ -1508,7 +1648,7 @@ impl BudRegistry {
         });
         let deleted = no_nfts && !has_deps;
         if deleted {
-            self.delete(&key, epoch);
+            self.delete(&key, epoch, TombstoneKind::OwnerDeleted);
         }
         Ok(deleted)
     }
@@ -1553,7 +1693,7 @@ impl BudRegistry {
         if has_deps {
             return Err(RegistryError::HasDependents);
         }
-        self.delete(key, epoch);
+        self.delete(key, epoch, TombstoneKind::OwnerDeleted);
         Ok(())
     }
 
@@ -1734,7 +1874,8 @@ impl BudRegistry {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::UnknownObject`] or [`RegistryError::CrossOwnerDependency`].
+    /// [`RegistryError::UnknownObject`], [`RegistryError::CrossOwnerDependency`],
+    /// or [`RegistryError::BadRecord`] for a base that was taken down.
     pub fn register_dependency(
         &mut self,
         dependent: ObjectKey,
@@ -1755,6 +1896,9 @@ impl BudRegistry {
             .owner;
         if !check_same_owner_dependency(&dep_owner, &base_owner) {
             return Err(RegistryError::CrossOwnerDependency);
+        }
+        if self.retiring.contains(&base) {
+            return Err(RegistryError::BadRecord("the base was taken down"));
         }
         self.base_deps.entry(base).or_default().insert(dependent);
         Ok(())
@@ -1787,7 +1931,9 @@ impl BudRegistry {
                     && self.objects.contains_key(&base_k)
                     && self.replacements.get(&base_k).is_none_or(|r| r.finalized)
                 {
-                    self.delete(&base_k, epoch);
+                    self.delete(&base_k, epoch, TombstoneKind::OwnerDeleted);
+                } else {
+                    self.complete_retirements(epoch);
                 }
             }
         }
@@ -1839,7 +1985,8 @@ impl BudRegistry {
         if super::grants::compute_grant_tag(nft, grant_nonce) != row.grant_tag {
             return Err(RegistryError::Grant(GrantBudError::InvalidGrantTag));
         }
-        if self.grants.contains_key(&row.grant_tag) || self.revoked_grants.contains(&row.grant_tag)
+        if self.grants.contains_key(&row.grant_tag)
+            || self.revoked_grants.contains_key(&row.grant_tag)
         {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
@@ -1887,8 +2034,9 @@ impl BudRegistry {
             .get(grant_tag)
             .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
         row.verify_revocation(one_time_signature)?;
+        let until = row.expires_at_epoch;
         self.grants.remove(grant_tag);
-        self.revoked_grants.insert(*grant_tag);
+        self.revoked_grants.insert(*grant_tag, until);
         Ok(())
     }
 
@@ -1948,8 +2096,10 @@ impl BudRegistry {
         }
 
         for auth in grant_shreds {
-            self.grants.remove(&auth.grant_tag);
-            self.revoked_grants.insert(auth.grant_tag);
+            if let Some(row) = self.grants.remove(&auth.grant_tag) {
+                self.revoked_grants
+                    .insert(auth.grant_tag, row.expires_at_epoch);
+            }
         }
         let object_deleted = self.burn_reference(nft, signer, epoch)?;
         Ok(ShredOutcome {
@@ -1959,20 +2109,46 @@ impl BudRegistry {
         })
     }
 
-    /// Convenience: DAO governance takedown targeting a public content digest
-    /// (Section 6.8.3.5 & 6.21.6.2). Sealed content never enters `public_index`
-    /// and cannot be targeted here.
-    pub fn dao_delete_public_content(
+    /// `Takedown`: governance takes public content down after a passed
+    /// two-lane vote with LDF finality. From now on its content id is refused
+    /// at registration, whoever uploads it. Every object holding it with no
+    /// dependent is deleted now; one other objects stand on is kept for them,
+    /// refused as a new base, and deleted when its last dependent is gone.
+    /// Sealed content never enters the public index and cannot be targeted.
+    /// Returns the objects deleted now and those left retiring.
+    pub fn takedown(
         &mut self,
         public_digest: &[u8; 32],
         epoch: u64,
-    ) -> Option<ObjectKey> {
-        let keys = self.public_index.candidates(public_digest).to_vec();
-        let first = *keys.first()?;
-        for key in &keys {
-            self.delete(key, epoch);
+    ) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
+        self.takedowns.insert(*public_digest);
+        let mut keys: Vec<ObjectKey> = self.public_index.candidates(public_digest).to_vec();
+        keys.extend(
+            self.objects
+                .iter()
+                .filter(|(_, o)| {
+                    o.record.content_id.kind == ContentIdKind::Public
+                        && o.record.content_id.digest == *public_digest
+                })
+                .map(|(k, _)| *k),
+        );
+        keys.sort_unstable();
+        keys.dedup();
+        let mut deleted = Vec::new();
+        let mut retiring = Vec::new();
+        for key in keys {
+            if !self.objects.contains_key(&key) {
+                continue;
+            }
+            if self.has_dependents(&key) {
+                self.retiring.insert(key);
+                retiring.push(key);
+            } else {
+                self.delete(&key, epoch, TombstoneKind::Takedown);
+                deleted.push(key);
+            }
         }
-        Some(first)
+        (deleted, retiring)
     }
 
     /// Resolve `key` to the live leaf [`ObjectKey`] and [`ObjectEntry`] that
@@ -2185,10 +2361,19 @@ impl BudRegistry {
             .filter(|(_, g)| g.expires_at_epoch <= epoch)
             .map(|(tag, _)| *tag)
             .collect();
+        // An expired grant needs no record: its own expiry refuses it.
         for tag in expired_grants {
             self.grants.remove(&tag);
-            self.revoked_grants.insert(tag);
         }
+        // A revocation record is kept only until the grant would have ended.
+        self.revoked_grants.retain(|_, until| *until > epoch);
+        // Deletions and expiries keep their tombstone for the retention time;
+        // a takedown keeps its own.
+        let ttl = self.params.tombstone_ttl_epochs();
+        self.tombstones.retain(|_, t| {
+            t.kind == TombstoneKind::Takedown || t.epoch.saturating_add(ttl) > epoch
+        });
+        self.declines.retain(|_, until| *until >= epoch);
         let due: Vec<ObjectKey> = self
             .objects
             .iter()
@@ -2202,7 +2387,7 @@ impl BudRegistry {
         // removes both sides and the redirect; otherwise the old shares stay
         // until every new share is acknowledged.
         for k in &due {
-            self.delete(k, epoch);
+            self.delete(k, epoch, TombstoneKind::Expired);
         }
         // A paid view receipt authorizes one decode and is otherwise dead
         // weight in the state root and the snapshot. Drop the ones past the
@@ -2228,9 +2413,34 @@ impl BudRegistry {
 
     /// `DeclineContent`: a validator refuses shares of `content`. Every
     /// share it holds of an object with that content is renewed elsewhere
-    /// without penalty, and no renewal picks it again.
-    pub fn decline(&mut self, validator: Address, content: &ContentId, epoch: u64) {
-        self.declines.insert((content.digest, validator));
+    /// without penalty, and no renewal picks it for the decline time. A
+    /// validator holds at most the chain's number of declines at once.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::DeclineLimit`] when the validator already holds as
+    /// many declines as the chain allows.
+    pub fn decline(
+        &mut self,
+        validator: Address,
+        content: &ContentId,
+        epoch: u64,
+    ) -> Result<(), RegistryError> {
+        let key = (content.digest, validator);
+        if !self.declines.contains_key(&key) {
+            let held = self
+                .declines
+                .iter()
+                .filter(|((_, v), until)| *v == validator && **until >= epoch)
+                .count();
+            let cap = usize::try_from(self.params.retention.max_declines_per_validator)
+                .unwrap_or(usize::MAX);
+            if held >= cap {
+                return Err(RegistryError::DeclineLimit);
+            }
+        }
+        self.declines
+            .insert(key, epoch.saturating_add(self.params.decline_epochs()));
         let keys: Vec<ObjectKey> = self
             .objects
             .iter()
@@ -2250,6 +2460,7 @@ impl BudRegistry {
             }
             self.renew_object(&key, epoch);
         }
+        Ok(())
     }
 
     /// Convenience: set `validator`'s declared custody quota in bytes.
@@ -2620,7 +2831,7 @@ impl BudRegistry {
                     self.view(o).map(|v| {
                         v.first_holders()
                             .into_iter()
-                            .filter(|h| self.declines.contains(&(digest, *h)))
+                            .filter(|h| self.declines.contains_key(&(digest, *h)))
                             .collect()
                     })
                 })
@@ -3074,7 +3285,7 @@ impl BudRegistry {
         let digest = obj.record.content_id.digest;
         exclude.extend(
             self.declines
-                .iter()
+                .keys()
                 .filter(|(d, _)| *d == digest)
                 .map(|(_, v)| *v),
         );
@@ -3269,7 +3480,7 @@ impl BudRegistry {
                 .holder_symbols()
                 .into_iter()
                 .map(|(holder, (_, symbols))| {
-                    let declined = self.declines.contains(&(digest, holder));
+                    let declined = self.declines.contains_key(&(digest, holder));
                     let eligible = view.health(&holder) == ShareHealth::Healthy && !declined;
                     ShareRewardInput {
                         validator: holder,
@@ -3535,11 +3746,12 @@ impl BudRegistry {
                         "new_object_len": r.new_object_len,
                         "proposed_at_epoch": r.proposed_at,
                     })
-                } else if let Some(epoch) = self.tombstones.get(key) {
+                } else if let Some(t) = self.tombstones.get(key) {
                     serde_json::json!({
                         "commitment": hex::encode(key),
                         "status": "deleted",
-                        "deleted_at_epoch": epoch,
+                        "deleted_at_epoch": t.epoch,
+                        "deleted_kind": t.kind.as_str(),
                     })
                 } else {
                     serde_json::Value::Null
@@ -3690,7 +3902,7 @@ impl BudRegistry {
                         "sealed_key_package": hex::encode(&row.sealed_key_package),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
-                } else if self.revoked_grants.contains(tag) {
+                } else if self.revoked_grants.contains_key(tag) {
                     serde_json::json!({
                         "grant_tag": hex::encode(tag),
                         "status": "revoked",
@@ -3710,7 +3922,7 @@ impl BudRegistry {
                         "sealed_key_package": hex::encode(&row.sealed_key_package),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
-                } else if self.revoked_grants.contains(tag) {
+                } else if self.revoked_grants.contains_key(tag) {
                     serde_json::json!({
                         "grant_tag": hex::encode(tag),
                         "status": "revoked",
@@ -3759,6 +3971,8 @@ impl BudRegistry {
             && self.public_index.is_empty()
             && self.nfts.is_empty()
             && self.tombstones.is_empty()
+            && self.takedowns.is_empty()
+            && self.retiring.is_empty()
             && self.declines.is_empty()
             && self.custody_credits.is_empty()
             && self.presence_ppm.is_empty()
@@ -3831,11 +4045,17 @@ impl BudRegistry {
         for (nft, (key, holder)) in &self.nfts {
             fold(&[b"nft", nft, key, holder]);
         }
-        for (k, e) in &self.tombstones {
-            fold(&[b"tomb", k, &e.to_le_bytes()]);
+        for (k, t) in &self.tombstones {
+            fold(&[b"tomb", k, &t.epoch.to_le_bytes(), t.kind.tag()]);
         }
-        for (d, v) in &self.declines {
-            fold(&[b"decline", d, v]);
+        for digest in &self.takedowns {
+            fold(&[b"takedown", digest]);
+        }
+        for key in &self.retiring {
+            fold(&[b"retiring", key]);
+        }
+        for ((d, v), until) in &self.declines {
+            fold(&[b"decline", d, v, &until.to_le_bytes()]);
         }
         for (v, amt) in &self.custody_credits {
             fold(&[b"credit", v, &amt.to_le_bytes()]);
@@ -3855,8 +4075,8 @@ impl BudRegistry {
                 &row.expires_at_epoch.to_le_bytes(),
             ]);
         }
-        for tag in &self.revoked_grants {
-            fold(&[b"revoked_grant", tag]);
+        for (tag, until) in &self.revoked_grants {
+            fold(&[b"revoked_grant", tag, &until.to_le_bytes()]);
         }
         for (base, deps) in &self.base_deps {
             for dep in deps {
@@ -4174,15 +4394,23 @@ mod tests {
         assert_eq!(r.burn_reference(&[3; 32], &addr(1), 6), Ok(true));
         assert!(r.object(&key).is_none());
         assert_eq!(r.tombstone(&key), Some(6));
-        // Deletion is final.
         assert_eq!(
-            placed(&mut r, addr(1), up.record, 7, 100),
-            Err(RegistryError::Tombstoned)
+            r.tombstone_record(&key).map(|t| t.kind),
+            Some(TombstoneKind::OwnerDeleted)
         );
+        // The deleted object takes no new reference...
         assert_eq!(
             r.bind_nft([3; 32], addr(1), Some(addr(1)), &key),
             Err(RegistryError::Tombstoned)
         );
+        // ...but the deletion keeps no one from uploading the content again:
+        // a new record, a new owner, a new fee.
+        assert_eq!(
+            placed(&mut r, addr(4), up.record, 7, 100),
+            Ok(Registered::New(key))
+        );
+        assert_eq!(r.object(&key).map(|o| o.owner), Some(addr(4)));
+        assert_eq!(r.tombstone(&key), None);
     }
 
     #[test]
@@ -4298,7 +4526,7 @@ mod tests {
             Ok(Registered::Deduplicated(true_key))
         );
         // The takedown of this digest clears every candidate.
-        r.dao_delete_public_content(&digest, 11);
+        r.takedown(&digest, 11);
         assert!(r.public_candidates(&digest).is_empty());
     }
 
@@ -4383,7 +4611,7 @@ mod tests {
         );
         assert_eq!(thin.state_root(), thin_root);
         assert_eq!(r.state_root(), empty, "refusals write nothing");
-        r.decline(addr(12), &up.record.content_id, 0);
+        r.decline(addr(12), &up.record.content_id, 0).unwrap();
         let after_decline = r.state_root();
         assert_ne!(empty, after_decline);
         // A holder that declined the content takes none of it: the shares
@@ -5177,7 +5405,7 @@ mod tests {
     }
 
     #[test]
-    fn dao_delete_public_content_cleans_unfinalized_replacement_and_blocks_ack_resurrection() {
+    fn a_takedown_cleans_unfinalized_replacement_and_blocks_ack_resurrection() {
         use super::super::replace::sign_replace_attestation;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
@@ -5225,7 +5453,9 @@ mod tests {
             .unwrap();
         assert!(r.replacement(&old_key).is_some_and(|rep| !rep.finalized));
 
-        assert_eq!(r.dao_delete_public_content(&digest, 2), Some(old_key));
+        let (deleted, retiring) = r.takedown(&digest, 2);
+        assert!(deleted.contains(&old_key));
+        assert!(retiring.is_empty());
         assert!(r.object(&old_key).is_none());
         assert!(r.object(&new_key).is_none());
         assert!(r.replacement(&old_key).is_none());
@@ -5859,5 +6089,219 @@ mod tests {
             a_bytes <= 512 + a_bits,
             "a healthy object's state is {a_bytes} bytes"
         );
+    }
+
+    #[test]
+    fn a_deleted_or_expired_object_can_be_uploaded_again_by_anyone() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"content its owner deleted");
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record.clone(), 0, 100).unwrap();
+        r.ack_all(&key);
+        r.delete_object(&key, &addr(1), 5).unwrap();
+        assert_eq!(
+            r.tombstone_record(&key),
+            Some(Tombstone {
+                kind: TombstoneKind::OwnerDeleted,
+                epoch: 5
+            })
+        );
+        // Another account uploads the same file: a new record and owner.
+        assert_eq!(
+            placed(&mut r, addr(2), up.record.clone(), 6, 100),
+            Ok(Registered::New(key))
+        );
+        r.ack_all(&key);
+        assert_eq!(r.object(&key).unwrap().owner, addr(2));
+
+        // The paid lifetime ends: the expiry leaves a tombstone that blocks
+        // nothing and is pruned after the retention time.
+        let end = r.object(&key).unwrap().expires_at;
+        r.expire(end + 1);
+        assert_eq!(
+            r.tombstone_record(&key).map(|t| t.kind),
+            Some(TombstoneKind::Expired)
+        );
+        r.expire(end + 1 + r.params().tombstone_ttl_epochs());
+        assert_eq!(r.tombstone(&key), None, "the tombstone is pruned");
+        assert_eq!(
+            placed(&mut r, addr(3), up.record, end + 2, 100),
+            Ok(Registered::New(key))
+        );
+    }
+
+    #[test]
+    fn a_takedown_refuses_the_content_id_whoever_uploads_it() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let content = b"public content governance takes down";
+        let up = upload(content);
+        let key = up.record.commitment;
+        let digest = up.record.content_id.digest;
+        placed(&mut r, addr(1), up.record.clone(), 0, 100).unwrap();
+        r.ack_all(&key);
+
+        // A signed takedown is refused; only governance applies one, and
+        // only to public content.
+        let tx = super::super::tx::BudTx::Takedown {
+            content: up.record.content_id,
+        };
+        assert_eq!(
+            super::super::tx::apply(&mut r, addr(1), tx.clone(), 4),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert!(r.object(&key).is_some());
+        let mut sealed = up.record.content_id;
+        sealed.kind = ContentIdKind::Sealed;
+        assert!(super::super::tx::apply_governance(
+            &mut r,
+            &super::super::tx::BudTx::Takedown { content: sealed },
+            4
+        )
+        .is_err());
+        assert_eq!(
+            super::super::tx::apply_governance(&mut r, &tx, 5),
+            Ok(super::super::tx::Applied::TakenDown {
+                deleted: 1,
+                retiring: 0
+            })
+        );
+        assert!(r.object(&key).is_none());
+        assert!(r.is_taken_down(&digest));
+        assert_eq!(
+            r.tombstone_record(&key).map(|t| t.kind),
+            Some(TombstoneKind::Takedown)
+        );
+        // No one uploads it again: not the owner, not another account, not
+        // under another coding of the same bytes.
+        assert_eq!(
+            placed(&mut r, addr(1), up.record.clone(), 6, 100),
+            Err(RegistryError::TakenDown)
+        );
+        assert_eq!(
+            placed(&mut r, addr(2), up.record.clone(), 6, 100),
+            Err(RegistryError::TakenDown)
+        );
+        let wider =
+            prepare_public_upload(content, &P, &BudLimits::default(), space() + 16).unwrap();
+        assert_ne!(wider.record, up.record);
+        assert_eq!(
+            placed(&mut r, addr(3), wider.record, 6, 100),
+            Err(RegistryError::TakenDown)
+        );
+        // The takedown and its tombstone outlive the retention time.
+        r.expire(6 + 2 * r.params().tombstone_ttl_epochs());
+        assert!(r.tombstone(&key).is_some());
+        assert!(r.is_taken_down(&digest));
+    }
+
+    #[test]
+    fn a_taken_down_base_stays_for_its_dependents_and_goes_after_them() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let owner = addr(1);
+        let base_up = upload(b"a base other objects stand on");
+        let dep_up = upload(b"a delta on that base");
+        let base = base_up.record.commitment;
+        let dep = dep_up.record.commitment;
+        placed(&mut r, owner, base_up.record.clone(), 0, 100).unwrap();
+        placed(&mut r, owner, dep_up.record.clone(), 0, 100).unwrap();
+        r.ack_all(&base);
+        r.ack_all(&dep);
+        r.register_dependency(dep, base).unwrap();
+
+        let (deleted, retiring) = r.takedown(&base_up.record.content_id.digest, 5);
+        assert!(deleted.is_empty());
+        assert_eq!(retiring, vec![base]);
+        assert!(r.is_retiring(&base));
+        assert!(r.object(&base).is_some(), "kept for its dependent");
+        // It takes no new dependent.
+        let other_up = upload(b"another delta");
+        let other = other_up.record.commitment;
+        placed(&mut r, owner, other_up.record, 0, 100).unwrap();
+        assert_eq!(
+            r.register_dependency(other, base),
+            Err(RegistryError::BadRecord("the base was taken down"))
+        );
+        // The last dependent goes, and the base goes with the takedown.
+        r.delete_object(&dep, &owner, 7).unwrap();
+        assert!(r.object(&base).is_none());
+        assert!(!r.is_retiring(&base));
+        assert_eq!(
+            r.tombstone_record(&base),
+            Some(Tombstone {
+                kind: TombstoneKind::Takedown,
+                epoch: 7
+            })
+        );
+    }
+
+    #[test]
+    fn retired_sets_return_to_their_size_after_retention() {
+        use super::super::content_id::ContentKey;
+        use super::super::grants::{build_grant_row, compute_grant_tag, grant_revoke_digest};
+        use super::super::keys::{
+            derive_grant_one_time_keypair, seal_key_package, sign_with_grant_one_time_key,
+        };
+        use crate::crypto::hpke::HpkeKeyPair;
+
+        let mut r = BudRegistry::with_full_custodians(4);
+        let owner = addr(1);
+        let up = upload(b"an object many grants name");
+        let obj = up.record.commitment;
+        placed(&mut r, owner, up.record.clone(), 0, 1_000).unwrap();
+        r.ack_all(&obj);
+        let nft = [0x91u8; 32];
+        r.bind_nft(nft, owner, Some(owner), &obj).unwrap();
+        let start = r.retired_set_sizes();
+
+        // 100 000 grants open and run out.
+        let grantee = HpkeKeyPair::from_seed(&[0x66u8; 32]).unwrap();
+        let (otk_seed, otk_pk) =
+            derive_grant_one_time_keypair(&[0x44u8; 32], &nft, &[0u8; 32]).unwrap();
+        let pkg =
+            seal_key_package(grantee.public_key(), &[0u8; 32], &obj, &ContentKey([7; 32])).unwrap();
+        for i in 0u32..100_000 {
+            let mut nonce = [0u8; 32];
+            nonce[..4].copy_from_slice(&i.to_le_bytes());
+            let mut row =
+                build_grant_row(&nft, &nonce, otk_pk.clone(), pkg.clone(), 20, 0).unwrap();
+            row.grant_tag = compute_grant_tag(&nft, &nonce);
+            r.issue_view_grant(&nft, &nonce, &owner, row, 0).unwrap();
+        }
+        assert_eq!(r.grants.len(), 100_000);
+        // One revoked before its end keeps a record only until then.
+        let first = compute_grant_tag(&nft, &[0u8; 32]);
+        let sig = sign_with_grant_one_time_key(&otk_seed, &grant_revoke_digest(&first)).unwrap();
+        r.revoke_view_grant(&first, &sig).unwrap();
+        assert_eq!(r.retired_set_sizes().1, start.1 + 1);
+        r.expire(20);
+        assert!(r.grants.is_empty());
+        assert_eq!(
+            r.retired_set_sizes(),
+            start,
+            "nothing is kept for expired grants"
+        );
+
+        // Declines last their time, and a validator holds a bounded number.
+        let mut params = *r.params();
+        params.retention.max_declines_per_validator = 2;
+        r.set_params(params);
+        let id = |b: u8| super::super::content_id::ContentId {
+            kind: ContentIdKind::Public,
+            digest: [b; 32],
+            len: 1,
+        };
+        r.decline(addr(40), &id(1), 21).unwrap();
+        r.decline(addr(40), &id(2), 21).unwrap();
+        assert_eq!(
+            r.decline(addr(40), &id(3), 21),
+            Err(RegistryError::DeclineLimit)
+        );
+        r.decline(addr(40), &id(1), 22).unwrap();
+        r.decline(addr(41), &id(3), 21).unwrap();
+        assert_eq!(r.retired_set_sizes().2, start.2 + 3);
+        r.expire(23 + r.params().decline_epochs());
+        assert_eq!(r.retired_set_sizes().2, start.2);
+        r.decline(addr(40), &id(3), 24 + r.params().decline_epochs())
+            .unwrap();
     }
 }

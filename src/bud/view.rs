@@ -30,15 +30,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// (`0.0001 BUD` = `100` base units at `10^6` scale, Section 6.5 G8).
 pub const MIN_PAID_VIEW_FEE_ATOMS: u64 = 100;
 
-/// Seconds a paid view receipt stays in consensus state after payment: 30
-/// days, turned into epochs by the chain's own epoch length
-/// ([`super::params::BudParams::paid_view_retention_epochs`]).
-///
-/// A receipt authorizes one decode; one that was never presented inside this
-/// window is dropped by `BudRegistry::expire` instead of being folded into the
-/// state root, kept in the snapshot and hashed again on every block forever.
-pub const PAID_VIEW_RETENTION_SECS: u64 = 30 * 86_400;
-
 /// Maximum concurrent reveal sessions held in memory on one node.
 pub const MAX_REVEAL_SESSIONS: usize = 128;
 

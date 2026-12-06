@@ -1059,7 +1059,8 @@ mod tests {
         assert!(reg.object(&key).unwrap().custody_stands());
         // A holder declines the content: its shares are lost and renewed, so
         // the copy no longer stands and the upload must not deduplicate.
-        reg.decline([10; 32], &ContentId::public(content), 5);
+        reg.decline([10; 32], &ContentId::public(content), 5)
+            .unwrap();
         assert!(!reg.object(&key).unwrap().custody_stands());
         let mut mgr = UploadSessionManager::new(BudLimits::default());
         let sid = mgr

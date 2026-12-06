@@ -142,7 +142,10 @@ pub struct Inputs { pub lambda_full: f64 }
 pub fn compute_canonical_table() { fault_base(); }
 ";
         put("src/bud/placement.rs", clean_placement)?;
-        put("src/bud/registry.rs", "fn r(p: P) { let _ = p.seed_lag_epochs; }\n")?;
+        put(
+            "src/bud/registry.rs",
+            "fn r(p: P) { let _ = p.seed_lag_epochs; }\n",
+        )?;
         put(
             "src/bud/tx.rs",
             "pub enum BudTx { RegisterObject { record: R, lifetime_epochs: u64 } }\n",
@@ -163,7 +166,9 @@ pub fn compute_canonical_table() { fault_base(); }
             "pub enum BudTx { RegisterObject { record: R, shares: Vec<S> } }\n",
         )?;
         if run(&dir).is_ok() {
-            return Err(String::from("canary: a share list in RegisterObject passed"));
+            return Err(String::from(
+                "canary: a share list in RegisterObject passed",
+            ));
         }
 
         Ok(())

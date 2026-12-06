@@ -113,7 +113,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
-    let witness_kinds = [["Proven", "Symbols"].concat(), ["Validator", "Attestations"].concat()];
+    let witness_kinds = [
+        ["Proven", "Symbols"].concat(),
+        ["Validator", "Attestations"].concat(),
+    ];
     for rel in ["src/bud/repair.rs", "src/bud/registry.rs", "src/bud/tx.rs"] {
         let Ok(text) = read_rel(root, rel) else {
             continue;
@@ -185,7 +188,9 @@ pub fn release_shares() {}
         let witness = ["pub enum W { ", "Proven", "Symbols", " }\n"].concat();
         put("src/bud/tx.rs", &witness)?;
         if run(&dir).is_ok() {
-            return Err(String::from("canary: a symbol-carrying repair witness passed"));
+            return Err(String::from(
+                "canary: a symbol-carrying repair witness passed",
+            ));
         }
 
         Ok(())
