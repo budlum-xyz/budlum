@@ -1961,11 +1961,10 @@ mod rpc_tests {
         use crate::bud::custody::symbol_leaf;
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::{prepare_public_upload, prepare_sealed_upload};
-        use crate::bud::placement::{Class, Share};
         use crate::bud::seal::SEAL_SALT_LEN;
         use crate::bud::symbol_protocol::{
-            build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
-            VerifiedSymbolItem,
+            build_symbol_range_response_with_path, verify_symbol_range_response,
+            SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::bud::ContentId;
@@ -1980,7 +1979,13 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"B.U.D. live node retrieval, NFT binding, and verifiable symbols".repeat(4);
-        let pub_up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 8).unwrap();
+        let pub_up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let pub_key = pub_up.record.commitment;
 
         let sealed_up = prepare_sealed_upload(
@@ -1989,46 +1994,53 @@ mod rpc_tests {
             [0x66u8; SEAL_SALT_LEN],
             &profile,
             &BudLimits::default(),
-            8,
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
 
         let alice = Address::from([0xA1u8; 32]);
         let payer = Address::from([0xB2u8; 32]);
-        let holder_full = [0x10u8; 32];
-        let holder_mobile = [0x11u8; 32];
         let receipt_id = [0x77u8; 32];
 
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_full,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_mobile,
-                    class: Class::Mobile,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
         bc.state
             .bud
-            .register_object(alice.0, pub_up.record.clone(), shares.clone(), 0, 50)
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        bc.state
+            .bud
+            .register_placed(alice.0, pub_up.record.clone(), 0, 50)
             .unwrap();
         bc.state
             .bud
-            .register_object(alice.0, sealed_up.record.clone(), shares, 0, 50)
+            .register_placed(alice.0, sealed_up.record.clone(), 0, 50)
             .unwrap();
+        // Two holders of segment 0, as the rule drew them, and the ranges they keep.
+        let seg0: Vec<_> = bc
+            .state
+            .bud
+            .shares_of(&pub_key)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .collect();
+        let held = |i: usize| {
+            let share = seg0[i].share;
+            (
+                share.validator,
+                share.first_esi,
+                share.symbols.min(MAX_SYMBOLS_PER_REQUEST),
+            )
+        };
+        let (holder_first, first_esi_a, count_a) = held(0);
+        let (holder_second, first_esi_b, count_b) = held(1);
+        let n_holders = bc
+            .state
+            .bud
+            .shares_of(&pub_key)
+            .iter()
+            .map(|s| s.share.validator)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
 
         let social_id = bc
             .state
@@ -2094,8 +2106,8 @@ mod rpc_tests {
             RpcMode::Public,
         );
 
-        let full_hex = format!("0x{}", hex::encode(holder_full));
-        let mob_hex = format!("0x{}", hex::encode(holder_mobile));
+        let full_hex = format!("0x{}", hex::encode(holder_first));
+        let mob_hex = format!("0x{}", hex::encode(holder_second));
         let pub_hex = format!("0x{}", hex::encode(pub_key));
         let sealed_hex = format!("0x{}", hex::encode(sealed_key));
         let payer_hex = format!("0x{}", hex::encode(payer.0));
@@ -2105,27 +2117,32 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let full_items = build_symbol_range_response(
+        let path = pub_up.segment_path(0).unwrap();
+        let slice =
+            |first: u32, count: u32| &pub_up.segments[0][first as usize..(first + count) as usize];
+        let full_items = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: pub_key,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first_esi_a,
+                count: count_a,
             },
             &leaves,
-            &pub_up.segments[0][0..4],
+            &path,
+            slice(first_esi_a, count_a),
         )
         .unwrap()
         .items;
-        let mob_items = build_symbol_range_response(
+        let mob_items = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: pub_key,
                 segment: 0,
-                first_esi: 4,
-                count: 4,
+                first_esi: first_esi_b,
+                count: count_b,
             },
             &leaves,
-            &pub_up.segments[0][4..8],
+            &path,
+            slice(first_esi_b, count_b),
         )
         .unwrap()
         .items;
@@ -2178,18 +2195,18 @@ mod rpc_tests {
             .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, full_json)
             .await
             .unwrap();
-        assert_eq!(stored_full["stored"], 4);
+        assert_eq!(stored_full["stored"], count_a);
         assert_eq!(
             op_server
                 .storage_store_verified_symbols(mob_hex, pub_hex.clone(), 0, mob_json)
                 .await
                 .unwrap()["stored"],
-            4
+            count_b
         );
 
         // Read verified symbols via Public RPC and authenticate Merkle paths client-side.
         let syms_page = pub_server
-            .storage_get_symbols(full_hex.clone(), pub_hex.clone(), 0, 0, 4)
+            .storage_get_symbols(full_hex.clone(), pub_hex.clone(), 0, first_esi_a, count_a)
             .await
             .unwrap();
         let page_items: Vec<VerifiedSymbolItem> = syms_page["items"]
@@ -2204,14 +2221,24 @@ mod rpc_tests {
                 .unwrap()
             })
             .collect();
-        assert_eq!(page_items.len(), 4);
-        let root_hex = syms_page["symbol_roots"][0]["root"].as_str().unwrap();
-        let mut root_arr = [0u8; 32];
-        root_arr.copy_from_slice(&hex::decode(root_hex).unwrap());
+        assert_eq!(page_items.len(), count_a as usize);
+        // The page carries the record's segments root; the items carry their
+        // segment root and its path to it.
+        let roots = crate::bud::registry::roots_from_json(&syms_page["roots"]).unwrap();
+        assert_eq!(roots.segments_root, pub_up.record.segments_root);
+        let first = &page_items[0];
+        let sym_root = roots
+            .resolve(
+                0,
+                first.symbol.esi,
+                &first.proof.segment_root,
+                &first.proof.segment_path,
+            )
+            .unwrap();
         verify_symbol_range_response(
             0,
-            root_arr,
-            syms_page["symbol_roots"][0]["count"].as_u64().unwrap(),
+            sym_root.root,
+            u64::from(sym_root.count),
             profile.symbol_size,
             &crate::bud::symbol_protocol::SymbolRangeResponse { items: page_items },
         )
@@ -2231,8 +2258,8 @@ mod rpc_tests {
             .await
             .unwrap();
         assert_eq!(placement["status"], "live");
-        assert_eq!(placement["n_full"], 1);
-        assert_eq!(placement["n_mobile"], 1);
+        assert_eq!(placement["n_full"], n_holders);
+        assert_eq!(placement["n_mobile"], 0);
         assert_eq!(
             pub_server
                 .storage_get_placement("0x1234".to_string())
@@ -2344,11 +2371,10 @@ mod rpc_tests {
         use crate::bud::keys::{derive_grant_one_time_keypair, open_key_package, seal_key_package};
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
-        use crate::bud::placement::{Class, Share};
         use crate::bud::seal::SEAL_SALT_LEN;
         use crate::bud::symbol_protocol::{
-            build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
-            VerifiedSymbolItem,
+            build_symbol_range_response_with_path, verify_symbol_range_response,
+            SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::bud::ContentId;
@@ -2372,45 +2398,44 @@ mod rpc_tests {
             [0x42u8; SEAL_SALT_LEN],
             &profile,
             &BudLimits::default(),
-            8,
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
 
         let alice = Address::from([0xA3u8; 32]);
         let payer = Address::from([0xB4u8; 32]);
-        let holder_a = [0x21u8; 32];
-        let holder_b = [0x22u8; 32];
         let grant_nonce = [0x31u8; 32];
         let bob_kp = HpkeKeyPair::from_seed(&[0x51u8; 32]).unwrap();
         let charlie_kp = HpkeKeyPair::from_seed(&[0x52u8; 32]).unwrap();
 
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         bc.state.epoch_index = 10;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Mobile,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
         bc.state
             .bud
-            .register_object(alice.0, sealed_up.record.clone(), shares, 10, 50)
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        bc.state
+            .bud
+            .register_placed(alice.0, sealed_up.record.clone(), 10, 50)
             .unwrap();
+        // Two holders of segment 0, as the rule drew them, and the ranges they keep.
+        let seg0: Vec<_> = bc
+            .state
+            .bud
+            .shares_of(&sealed_key)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .collect();
+        let held = |i: usize| {
+            let share = seg0[i].share;
+            (
+                share.validator,
+                share.first_esi,
+                share.symbols.min(MAX_SYMBOLS_PER_REQUEST),
+            )
+        };
+        let (holder_a, first_a, count_a) = held(0);
+        let (holder_b, first_b, count_b) = held(1);
         let social_id = bc
             .state
             .nft_registry
@@ -2452,27 +2477,33 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let items_a = build_symbol_range_response(
+        let path = sealed_up.segment_path(0).unwrap();
+        let slice = |first: u32, count: u32| {
+            &sealed_up.segments[0][first as usize..(first + count) as usize]
+        };
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: sealed_key,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves,
-            &sealed_up.segments[0][0..4],
+            &path,
+            slice(first_a, count_a),
         )
         .unwrap()
         .items;
-        let items_b = build_symbol_range_response(
+        let items_b = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: sealed_key,
                 segment: 0,
-                first_esi: 4,
-                count: 4,
+                first_esi: first_b,
+                count: count_b,
             },
             &leaves,
-            &sealed_up.segments[0][4..8],
+            &path,
+            slice(first_b, count_b),
         )
         .unwrap()
         .items;
@@ -2537,9 +2568,12 @@ mod rpc_tests {
 
         // Fetch Merkle-verified symbols from both holders, verify proofs client-side, and decrypt.
         let mut all_syms = Vec::new();
-        for holder_hex in [holder_a_hex, holder_b_hex] {
+        for (holder_hex, first, count) in [
+            (holder_a_hex, first_a, count_a),
+            (holder_b_hex, first_b, count_b),
+        ] {
             let page = pub_server
-                .storage_get_symbols(holder_hex, obj_hex.clone(), 0, 0, 8)
+                .storage_get_symbols(holder_hex, obj_hex.clone(), 0, first, count)
                 .await
                 .unwrap();
             let page_items: Vec<VerifiedSymbolItem> = page["items"]
@@ -2554,13 +2588,21 @@ mod rpc_tests {
                     .unwrap()
                 })
                 .collect();
-            let root_hex = page["symbol_roots"][0]["root"].as_str().unwrap();
-            let mut root_arr = [0u8; 32];
-            root_arr.copy_from_slice(&hex::decode(root_hex).unwrap());
+            let roots = crate::bud::registry::roots_from_json(&page["roots"]).unwrap();
+            assert_eq!(roots.segments_root, sealed_up.record.segments_root);
+            let head = &page_items[0];
+            let sym_root = roots
+                .resolve(
+                    0,
+                    head.symbol.esi,
+                    &head.proof.segment_root,
+                    &head.proof.segment_path,
+                )
+                .unwrap();
             verify_symbol_range_response(
                 0,
-                root_arr,
-                page["symbol_roots"][0]["count"].as_u64().unwrap(),
+                sym_root.root,
+                u64::from(sym_root.count),
                 profile.symbol_size,
                 &crate::bud::symbol_protocol::SymbolRangeResponse {
                     items: page_items.clone(),
@@ -2595,32 +2637,11 @@ mod rpc_tests {
         expired_bc
             .state
             .bud
-            .register_object(
-                alice.0,
-                sealed_up.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: holder_a,
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 4,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: holder_b,
-                            class: Class::Mobile,
-                            first_esi: 4,
-                            symbols: 4,
-                        },
-                    ),
-                ],
-                10,
-                50,
-            )
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        expired_bc
+            .state
+            .bud
+            .register_placed(alice.0, sealed_up.record, 10, 50)
             .unwrap();
         expired_bc
             .state
@@ -4072,10 +4093,11 @@ mod rpc_tests {
         use crate::bud::fountain::SegmentEncoder;
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::{prepare_public_upload, ObjectRecord};
-        use crate::bud::placement::{Class, Share};
         use crate::bud::replace::sign_replace_attestation;
         use crate::bud::segment::commit_object;
-        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
@@ -4093,12 +4115,19 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"p2p hydrated paid fallback content surviving replace ".repeat(4);
-        let old_up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 12).unwrap();
+        let old_up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let old_key = old_up.record.commitment;
 
         let holder_a = [0x41u8; 32];
         let holder_b = [0x42u8; 32];
         let holder_c = [0x43u8; 32];
+        let holder_d = [0x44u8; 32];
         let owner = [0x15u8; 32];
         let payer = [0x16u8; 32];
         let receipt_id = [0x77u8; 32];
@@ -4112,7 +4141,10 @@ mod rpc_tests {
 
         let register_vals = |bc: &mut Blockchain| {
             bc.state.epoch_index = 10;
-            for (idx, v) in [holder_a, holder_b, holder_c].into_iter().enumerate() {
+            for (idx, v) in [holder_a, holder_b, holder_c, holder_d]
+                .into_iter()
+                .enumerate()
+            {
                 let v_addr = Address::from(v);
                 let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
@@ -4146,37 +4178,8 @@ mod rpc_tests {
                     .register(&reg, 100_000, 1, 0)
                     .unwrap();
             }
+            bc.state.install_bud_directory();
         };
-
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 3,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_c,
-                    class: Class::Full,
-                    first_esi: 9,
-                    symbols: 3,
-                },
-            ),
-        ];
 
         let raw_obj = Object::raw_public(&payload);
         let raw_bytes = raw_obj.encode();
@@ -4184,7 +4187,11 @@ mod rpc_tests {
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &profile).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 12 - k_raw).unwrap());
+        syms_new.extend(
+            enc_raw
+                .repair_symbols(0, crate::bud::pipeline::test_space(&profile) - k_raw)
+                .unwrap(),
+        );
         let leaves_new: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
@@ -4195,8 +4202,8 @@ mod rpc_tests {
             commitment: new_commit,
             profile,
             codec: 0,
-            symbols_per_segment: 12,
-            symbol_roots: vec![symbol_root(&leaves_new)],
+            symbols_per_segment: crate::bud::pipeline::test_space(&profile),
+            segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()
@@ -4204,18 +4211,15 @@ mod rpc_tests {
             .collect();
         let atts: Vec<_> = [holder_a, holder_b, holder_c]
             .into_iter()
-            .map(|v| sign_replace_attestation(v, &v, &old_key, &new_rec, &shares).unwrap())
+            .map(|v| sign_replace_attestation(v, &v, &old_key, &new_rec).unwrap())
             .collect();
 
         let setup_chain = |bc: &mut Blockchain| -> [u8; 32] {
             register_vals(bc);
             bc.state
                 .bud
-                .register_object(owner, old_up.record.clone(), shares.clone(), 1, 50)
+                .register_placed(owner, old_up.record.clone(), 1, 50)
                 .unwrap();
-            for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud.ack(&old_key, &v).unwrap();
-            }
             bc.state
                 .bud
                 .record_paid_view(payer, old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 10)
@@ -4227,14 +4231,11 @@ mod rpc_tests {
                     (holder_a, 100_000),
                     &old_key,
                     new_rec.clone(),
-                    shares.clone(),
                     &atts,
                     (crate::core::transaction::DEFAULT_CHAIN_ID, 10, &vkeys),
                 )
                 .unwrap();
-            for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud.ack(&new_key, &v).unwrap();
-            }
+            bc.state.bud.ack_all(&new_key);
             new_key
         };
 
@@ -4243,15 +4244,28 @@ mod rpc_tests {
         let mut remote_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         assert_eq!(setup_chain(&mut remote_bc), new_key);
 
-        let items_a = build_symbol_range_response(
+        // Holder A keeps the share the rule drew for it in the new object.
+        let share_a = remote_bc
+            .state
+            .bud
+            .holder_shares(&new_key, &holder_a)
+            .into_iter()
+            .find(|s| s.segment == 0)
+            .unwrap()
+            .share;
+        let first_a = share_a.first_esi;
+        let count_a = share_a.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        let path = crate::bud::custody::prove_segment_root(&[symbol_root(&leaves_new)], 0).unwrap();
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: new_key,
                 segment: 0,
-                first_esi: 0,
-                count: 6,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves_new,
-            &syms_new[0..6],
+            &path,
+            &syms_new[first_a as usize..(first_a + count_a) as usize],
         )
         .unwrap()
         .items;
@@ -4322,8 +4336,9 @@ mod rpc_tests {
         use crate::bud::custody::symbol_leaf;
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
-        use crate::bud::placement::{Class, Share};
-        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
         use crate::validators::{
@@ -4339,11 +4354,19 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"bns peer hydrated public content payload";
-        let up = prepare_public_upload(payload, &profile, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let obj_key = up.record.commitment;
         let owner = [0x17u8; 32];
         let holder_a = [0x44u8; 32];
         let holder_b = [0x45u8; 32];
+        let holder_c = [0x46u8; 32];
+        let holder_d = [0x47u8; 32];
 
         let remote_seed = [0x65u8; 32];
         let remote_peer_bytes = SigningKey::from_bytes(&remote_seed)
@@ -4352,30 +4375,12 @@ mod rpc_tests {
         let remote_kp = libp2p::identity::Keypair::ed25519_from_bytes(remote_seed).unwrap();
         let remote_peer_id = remote_kp.public().to_peer_id();
 
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 5,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Mobile,
-                    first_esi: 5,
-                    symbols: 3,
-                },
-            ),
-        ];
-
         let init_bc = |bc: &mut Blockchain| {
             bc.state.epoch_index = 10;
-            for (idx, v) in [holder_a, holder_b].into_iter().enumerate() {
+            for (idx, v) in [holder_a, holder_b, holder_c, holder_d]
+                .into_iter()
+                .enumerate()
+            {
                 let v_addr = Address::from(v);
                 let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
@@ -4409,9 +4414,10 @@ mod rpc_tests {
                     .register(&reg, 100_000, 1, 0)
                     .unwrap();
             }
+            bc.state.install_bud_directory();
             bc.state
                 .bud
-                .register_object(owner, up.record.clone(), shares.clone(), 1, 50)
+                .register_placed(owner, up.record.clone(), 1, 50)
                 .unwrap();
             bc.state
                 .bns_registry
@@ -4441,15 +4447,27 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let items_a = build_symbol_range_response(
+        // Holder A keeps the share the rule drew for it.
+        let share_a = remote_bc
+            .state
+            .bud
+            .holder_shares(&obj_key, &holder_a)
+            .into_iter()
+            .find(|s| s.segment == 0)
+            .unwrap()
+            .share;
+        let first_a = share_a.first_esi;
+        let count_a = share_a.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: obj_key,
                 segment: 0,
-                first_esi: 0,
-                count: 5,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves,
-            &up.segments[0][0..5],
+            &up.segment_path(0).unwrap(),
+            &up.segments[0][first_a as usize..(first_a + count_a) as usize],
         )
         .unwrap()
         .items;

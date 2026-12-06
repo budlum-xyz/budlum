@@ -5934,15 +5934,15 @@ mod rpc_auth_tests {
         state.epoch_index = 5;
         state.add_balance(&seller, 50_000_000_000);
         state.add_balance(&alice, 50_000_000_000);
-        // A `RegisterObject` share holder must be an active consensus
-        // validator: the executor refuses a share held by anyone else, because
-        // the shares are the consensus set's custody obligations. Placement
-        // additionally refuses a segment held by one custodian, so the payload
-        // is built for two.
-        let custodian_kp = KeyPair::generate().unwrap();
-        let custodian = Address::from(custodian_kp.public_key_bytes());
-        state.add_validator(alice, 1_000);
-        state.add_validator(custodian, 1_000);
+        // The record names no custodian: the chain draws them by rule from
+        // the active validators, and refuses a record while fewer than four
+        // Full custodians stand.
+        for _ in 0..4 {
+            let custodian = Address::from(KeyPair::generate().unwrap().public_key_bytes());
+            state.add_validator(custodian, 1_000);
+        }
+        let directory = state.bud_custody_directory();
+        state.bud.set_directory(directory);
         state.bns_registry.set_primary_sellers([seller]).unwrap();
 
         let offer_req = budlum_core::bns::CreateNameOffer {
@@ -5980,14 +5980,8 @@ mod rpc_auth_tests {
         buy_tx.sign(&kp);
         Executor::apply_transaction_checked(&mut state, &buy_tx).unwrap();
 
-        let (storage_tx, cref, set_content_data, set_records_data) = prepare_publish_site_payloads(
-            "ayaz.bud",
-            &file_bytes,
-            &file_mime,
-            100,
-            &[alice.0, custodian.0],
-        )
-        .unwrap();
+        let (storage_tx, cref, set_content_data, set_records_data) =
+            prepare_publish_site_payloads("ayaz.bud", &file_bytes, &file_mime, 100).unwrap();
 
         let mut tx1 = Transaction::new_with_chain_id(
             alice,
@@ -6114,35 +6108,27 @@ mod rpc_auth_tests {
     }
 
     #[test]
-    fn publishing_a_site_with_one_custody_validator_is_refused_before_it_is_built() {
-        let err = prepare_publish_site_payloads(
+    fn a_site_record_names_no_custodian() {
+        let (storage_tx, _, _, _) = prepare_publish_site_payloads(
             "ayaz.bud",
             b"<html>site</html>",
             "text/html; charset=utf-8",
             100,
-            &[[0x11u8; 32]],
         )
-        .unwrap_err();
-        assert!(
-            err.contains("at least two custody validators"),
-            "the refusal must name the cause, got: {err}"
-        );
-    }
-
-    #[test]
-    fn a_repeated_custody_validator_is_refused_rather_than_deduplicated() {
-        let err = prepare_publish_site_payloads(
-            "ayaz.bud",
-            b"<html>site</html>",
-            "text/html; charset=utf-8",
-            100,
-            &[[0x11u8; 32], [0x11u8; 32]],
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("appears twice"),
-            "the refusal must name the cause, got: {err}"
-        );
+        .unwrap();
+        // The transaction carries the record and its lifetime, and the chain
+        // draws the holders: there is no field to name one.
+        let budlum_core::bud::tx::BudTx::RegisterObject {
+            record,
+            lifetime_epochs,
+            gateway,
+        } = storage_tx
+        else {
+            panic!("a site publishes a RegisterObject");
+        };
+        assert_eq!(lifetime_epochs, 100);
+        assert!(gateway.is_none());
+        assert_ne!(record.segments_root, [0u8; 32]);
     }
 
     #[test]

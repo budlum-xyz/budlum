@@ -1173,7 +1173,6 @@ fn bns_consensus_bud_content_ref_validates_against_bud_registry_and_serves_view(
     use crate::bud::content_ref::ContentRef;
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
     use crate::bud::view::MemorySymbolNetwork;
     use crate::core::account::AccountState;
     use crate::crypto::primitives::KeyPair;
@@ -1200,15 +1199,15 @@ fn bns_consensus_bud_content_ref_validates_against_bud_registry_and_serves_view(
         .unwrap();
 
     let html = b"<html><body>On-chain B.U.D. site</body></html>".repeat(6);
-    let up = prepare_public_upload(&html, &PROFILE, &BudLimits::default(), 8).unwrap();
+    let up = prepare_public_upload(
+        &html,
+        &PROFILE,
+        &BudLimits::default(),
+        crate::bud::pipeline::test_space(&PROFILE),
+    )
+    .unwrap();
     let obj_key = up.record.commitment;
     let cid = up.record.content_id;
-    let holder = [7u8; 32];
-
-    let mut net = MemorySymbolNetwork::default();
-    for (seg_idx, syms) in up.segments.iter().enumerate() {
-        net.store_holder_share(holder, obj_key, seg_idx as u64, syms.clone());
-    }
 
     // Before the object is registered, `BnsSetContent` fails closed.
     let cref = ContentRef::new(cid, obj_key, None).unwrap();
@@ -1229,39 +1228,13 @@ fn bns_consensus_bud_content_ref_validates_against_bud_registry_and_serves_view(
     );
 
     // Register the object, then the same transaction applies.
-    let holder2 = [holder[0].wrapping_add(1); 32];
     state
         .bud
-        .register_object(
-            alice.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder2,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            50,
-        )
+        .register_placed(alice.0, up.record, 1, 50)
         .unwrap();
-
-    state.bud.ack(&obj_key, &holder).unwrap();
-    state.bud.ack(&obj_key, &holder2).unwrap();
+    // Every holder the rule drew keeps its share.
+    let mut net = MemorySymbolNetwork::default();
+    assert!(net.push_object(&state.bud, &obj_key, &up.segments, &up.segment_roots) > 0);
     let root_before = state.bns_registry.root();
     Executor::apply_transaction_checked(&mut state, &premature_tx).unwrap();
     assert_ne!(state.bns_registry.root(), root_before);
@@ -2009,7 +1982,6 @@ proptest! {
 fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
 
     const PROFILE: Profile = Profile {
         id: 0,
@@ -2031,11 +2003,16 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
         .unwrap();
 
     let body = b"<html><body>a small site</body></html>".repeat(6);
-    let up = prepare_public_upload(&body, &PROFILE, &BudLimits::default(), 8).unwrap();
+    let up = prepare_public_upload(
+        &body,
+        &PROFILE,
+        &BudLimits::default(),
+        crate::bud::pipeline::test_space(&PROFILE),
+    )
+    .unwrap();
     let known =
         crate::bud::content_ref::ContentRef::new(up.record.content_id, up.record.commitment, None)
             .unwrap();
-    let holder = [7u8; 32];
 
     let set_content = |nonce: u64, content: crate::bud::content_ref::ContentRef| {
         let mut tx = lifecycle_tx(
@@ -2057,35 +2034,9 @@ fn bns_set_content_refuses_unknown_content_and_binds_a_registered_object() {
     assert_eq!(state.get_nonce(&alice), 0);
     assert_eq!(state.get_balance(&alice), 10_000);
 
-    let holder2 = [holder[0].wrapping_add(1); 32];
     state
         .bud
-        .register_object(
-            alice.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder2,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            50,
-        )
+        .register_placed(alice.0, up.record, 1, 50)
         .unwrap();
     // The object is registered, so the name may point at it. Whether its
     // shares are confirmed yet is the storage layer's business: a site is
@@ -2246,7 +2197,6 @@ fn bns_register_subdomain_refuses_a_taken_label() {
 fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
 
     const PROFILE: Profile = Profile {
         id: 0,
@@ -2277,12 +2227,16 @@ fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
         .unwrap();
 
     let body = b"<html><body>the blog</body></html>".repeat(6);
-    let up = prepare_public_upload(&body, &PROFILE, &BudLimits::default(), 8).unwrap();
+    let up = prepare_public_upload(
+        &body,
+        &PROFILE,
+        &BudLimits::default(),
+        crate::bud::pipeline::test_space(&PROFILE),
+    )
+    .unwrap();
     let known =
         crate::bud::content_ref::ContentRef::new(up.record.content_id, up.record.commitment, None)
             .unwrap();
-    let holder = [7u8; 32];
-
     let set = |from: Address,
                signer: &KeyPair,
                nonce: u64,
@@ -2307,38 +2261,10 @@ fn bns_set_subdomain_content_belongs_to_the_subdomain_owner() {
     assert_eq!(state.get_nonce(&sub_owner), 0);
     assert_eq!(state.get_balance(&sub_owner), 10_000);
 
-    let holder2 = [holder[0].wrapping_add(1); 32];
     state
         .bud
-        .register_object(
-            sub_owner.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder2,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            50,
-        )
+        .register_placed(sub_owner.0, up.record, 1, 50)
         .unwrap();
-    state.bud.ack(&known.object_commitment, &holder).unwrap();
-    state.bud.ack(&known.object_commitment, &holder2).unwrap();
 
     // The parent owner created the subdomain and still cannot write into it.
     let err = Executor::apply_transaction_checked(

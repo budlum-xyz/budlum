@@ -24,7 +24,7 @@ fn record(seed: u8) -> ObjectRecord {
         },
         codec: crate::bud::bof1::CODEC_RAW,
         symbols_per_segment: 6,
-        symbol_roots: vec![[seed; 32]],
+        segments_root: [seed; 32],
     }
 }
 

@@ -179,63 +179,40 @@ impl BudContentGateway {
 #[cfg(test)]
 mod tests {
     use super::super::limits::{BudLimits, Profile};
-    use super::super::pipeline::{prepare_public_upload, view_public};
-    use super::super::placement::{Class, Share};
+    use super::super::params::BudParams;
+    use super::super::pipeline::{committed_symbols, prepare_public_upload, view_public};
     use super::super::view::{MemorySymbolNetwork, MIN_PAID_VIEW_FEE_ATOMS};
     use super::*;
 
+    const PROFILE: Profile = Profile {
+        id: 0,
+        qr_version: 40,
+        symbol_size: 128,
+        fps: 10,
+        k_max: 16,
+    };
+
+    fn space() -> u32 {
+        committed_symbols(&PROFILE, &BudParams::default()).unwrap()
+    }
+
     #[test]
     fn gateway_serves_symbol_bundle_and_enforces_paid_public_fallback() {
-        let profile = Profile {
-            id: 0,
-            qr_version: 40,
-            symbol_size: 128,
-            fps: 10,
-            k_max: 16,
-        };
         let up = prepare_public_upload(
             b"gateway delivered bud content",
-            &profile,
+            &PROFILE,
             &BudLimits::default(),
-            6,
+            space(),
         )
         .unwrap();
         let key = up.record.commitment;
         let cref = ContentRef::new(up.record.content_id, key, None).unwrap();
 
-        let mut reg = BudRegistry::default();
-        let holder = [21u8; 32];
-        let holder2 = [22u8; 32];
-        reg.register_object(
-            [1; 32],
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 3,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder2,
-                        class: Class::Full,
-                        first_esi: 3,
-                        symbols: 3,
-                    },
-                ),
-            ],
-            0,
-            10,
-        )
-        .unwrap();
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], up.record.clone(), 0, 10)
+            .unwrap();
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share(holder, key, 0, up.segments[0][..3].to_vec());
-        net.store_holder_share(holder2, key, 0, up.segments[0][3..].to_vec());
+        net.push_object(&reg, &key, &up.segments, &up.segment_roots);
 
         let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net).unwrap();
         assert_eq!(
@@ -264,7 +241,7 @@ mod tests {
     #[test]
     fn gateway_follows_finalized_replacement_with_nft_ref() {
         use super::super::bof1::Object;
-        use super::super::custody::{symbol_leaf, symbol_root};
+        use super::super::custody::{segments_root, symbol_leaf, symbol_root};
         use super::super::fountain::SegmentEncoder;
         use super::super::pipeline::ObjectRecord;
         use super::super::registry::Address;
@@ -274,81 +251,41 @@ mod tests {
         use crate::crypto::scheme::SchemeId;
         use std::collections::BTreeMap;
 
-        let profile = Profile {
-            id: 0,
-            qr_version: 40,
-            symbol_size: 128,
-            fps: 10,
-            k_max: 16,
-        };
         let payload = b"gateway redirect payload for nft ".repeat(6);
-        let up_old = prepare_public_upload(&payload, &profile, &BudLimits::default(), 16).unwrap();
+        let up_old =
+            prepare_public_upload(&payload, &PROFILE, &BudLimits::default(), space()).unwrap();
         let old_key = up_old.record.commitment;
         let nft = [0x88; 32];
 
         let raw_obj = Object::raw_public(&payload);
         let raw_bytes = raw_obj.encode();
-        let new_commit = commit_object(&raw_bytes, &profile).unwrap();
-        let enc_raw = SegmentEncoder::new(0, &raw_bytes, &profile).unwrap();
+        let new_commit = commit_object(&raw_bytes, &PROFILE).unwrap();
+        let enc_raw = SegmentEncoder::new(0, &raw_bytes, &PROFILE).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 16 - k_raw).unwrap());
+        syms_new.extend(enc_raw.repair_symbols(0, space() - k_raw).unwrap());
         let leaves_new: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
+        let root_new = symbol_root(&leaves_new);
         let new_record = ObjectRecord {
             content_id: up_old.record.content_id,
             object_len: raw_bytes.len() as u64,
             commitment: new_commit,
-            profile,
+            profile: PROFILE,
             codec: raw_obj.header.codec,
-            symbols_per_segment: 16,
-            symbol_roots: vec![symbol_root(&leaves_new)],
+            symbols_per_segment: space(),
+            segments_root: segments_root(&[root_new]),
         };
 
-        let validators = [[61u8; 32], [62u8; 32], [63u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-        ];
-
-        let mut reg = BudRegistry::default();
-        reg.register_object([1; 32], up_old.record.clone(), shares.clone(), 0, 40)
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], up_old.record.clone(), 0, 40)
             .unwrap();
-        for v in &validators {
-            reg.ack(&old_key, v).unwrap();
-        }
         reg.bind_nft(nft, [1; 32], Some([1; 32]), &old_key).unwrap();
         let cref_old = ContentRef::new(up_old.record.content_id, old_key, Some(nft)).unwrap();
 
-        let validator_keys: BTreeMap<Address, Vec<u8>> = [61u8, 62, 63]
-            .into_iter()
+        let validator_keys: BTreeMap<Address, Vec<u8>> = (10u8..14)
             .map(|v| {
                 (
                     [v; 32],
@@ -356,36 +293,30 @@ mod tests {
                 )
             })
             .collect();
-        let attestations: Vec<_> = [61u8, 62, 63]
+        let attestations: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record).unwrap())
             .collect();
         let new_key = reg
             .replace_object(
-                (validators[0], 10_000),
+                ([10; 32], 10_000),
                 &old_key,
                 new_record,
-                shares,
                 &attestations,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
-                    1,
+                    3,
                     &validator_keys,
                 ),
             )
             .unwrap();
 
-        // While the replacement is pending (unfinalized), `nfts[nft]` already moved
-        // to `new_key`, whereas `old_key` still holds the live confirmed shares.
-        // Reading via `cref_old` must still authorize and recover from `old_key`,
-        // while an unbound/wrong NFT id is denied.
+        // While the replacement is pending, `nfts[nft]` already moved to
+        // `new_key`, whereas `old_key` still holds the live confirmed shares.
+        // Reading via `cref_old` must still authorize and recover from
+        // `old_key`, while an unbound or wrong NFT id is denied.
         let mut net_pending = MemorySymbolNetwork::default();
-        let old_syms = &up_old.segments[0];
-        net_pending.store_holder_share(validators[0], old_key, 0, old_syms[0..6].to_vec());
-        net_pending.store_holder_share(validators[1], old_key, 0, old_syms[6..12].to_vec());
-        net_pending.store_holder_share(validators[2], old_key, 0, old_syms[12..16].to_vec());
+        net_pending.push_object(&reg, &old_key, &up_old.segments, &up_old.segment_roots);
         let pending_bundle =
             BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net_pending).unwrap();
         assert_eq!(
@@ -399,14 +330,10 @@ mod tests {
             Err(ViewBudError::AccessDenied)
         ));
 
-        for v in &validators {
-            reg.ack(&new_key, v).unwrap();
-        }
-
+        reg.ack_all(&new_key);
+        assert!(reg.object(&old_key).is_none());
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share(validators[0], new_key, 0, syms_new[0..6].to_vec());
-        net.store_holder_share(validators[1], new_key, 0, syms_new[6..12].to_vec());
-        net.store_holder_share(validators[2], new_key, 0, syms_new[12..16].to_vec());
+        net.push_object(&reg, &new_key, &[syms_new], &[root_new]);
 
         let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net).unwrap();
         assert_eq!(
@@ -420,13 +347,7 @@ mod tests {
         use super::super::custody::{symbol_leaf, symbol_root};
         use super::super::symbol_protocol::build_symbol_range_response;
 
-        let profile = Profile {
-            id: 0,
-            qr_version: 40,
-            symbol_size: 128,
-            fps: 10,
-            k_max: 16,
-        };
+        let profile = PROFILE;
         let up = prepare_public_upload(b"range bound check", &profile, &BudLimits::default(), 6)
             .unwrap();
         let syms = up.segments.first().unwrap();

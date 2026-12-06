@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::content_id::ContentId;
 use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::prepare_public_upload;
-use budlum_core::bud::placement::{Class, Share};
+use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::placement::{Class, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
 use budlum_core::bud::view::{view_from_network, MemorySymbolNetwork};
 use budlum_core::bud::volume::{root_of, AggregationVolume, Visibility};
@@ -73,35 +73,42 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     }
 
     let payload = b"rehearsal t1 mobile mass-shutdown resilience payload".repeat(12);
-    let up = prepare_public_upload(&payload, &P, &BudLimits::default(), 16).unwrap();
+    // The registry draws placement by rule from a directory of Full and Mobile custodians: the
+    // eight Full seats with a 10 GB quota each and the four Mobile seats with 100 MB.
+    let holders: Vec<Holder> = (0..8u8)
+        .map(|i| Holder {
+            address: [i + 1; 32],
+            class: Class::Full,
+            quota_bytes: 10_000_000_000,
+            domain: u32::from(i % 3),
+        })
+        .chain((0..4u8).map(|m| Holder {
+            address: [100 + m; 32],
+            class: Class::Mobile,
+            quota_bytes: 100_000_000,
+            domain: 3,
+        }))
+        .collect();
+    let directory = Directory::new(holders);
+    bud.set_directory(directory.clone());
+    let space = committed_symbols(&P, bud.params()).unwrap();
+    let up = prepare_public_upload(&payload, &P, &BudLimits::default(), space).unwrap();
     let key = up.record.commitment;
-    let mut net = MemorySymbolNetwork::default();
-    for (seg_idx, syms) in up.segments.iter().enumerate() {
-        net.store_holder_share([1u8; 32], key, seg_idx as u64, syms.clone());
-    }
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [1u8; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 14,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [100u8; 32],
-                class: Class::Mobile,
-                first_esi: 14,
-                symbols: 2,
-            },
-        ),
-    ];
     let nft_id = [0xEE; 32];
-    bud.register_object([1u8; 32], up.record, shares, 1, 30)
+    bud.register_object([1u8; 32], up.record.clone(), 1, 30)
         .unwrap();
+    let due = 1 + bud.params().placement.seed_lag_epochs;
+    bud.begin_epoch(due, [0x5E; 32], directory);
+    let first: BTreeSet<[u8; 32]> = bud
+        .shares_of(&key)
+        .iter()
+        .map(|s| s.share.validator)
+        .collect();
+    for holder in &first {
+        assert!(bud.ack(&key, holder).unwrap() > 0);
+    }
+    let mut net = MemorySymbolNetwork::default();
+    assert!(net.push_object(&bud, &key, &up.segments, &up.segment_roots) > 0);
     bud.bind_nft(nft_id, [1u8; 32], Some([1u8; 32]), &key)
         .unwrap();
 

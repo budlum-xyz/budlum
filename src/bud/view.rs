@@ -89,6 +89,39 @@ pub struct MemorySymbolNetwork {
 }
 
 impl MemorySymbolNetwork {
+    /// Push every live holder of `key` its share of `segments`, and the
+    /// segment roots. Returns the number of shares pushed.
+    pub fn push_object(
+        &mut self,
+        registry: &BudRegistry,
+        key: &ObjectKey,
+        segments: &[Vec<Symbol>],
+        segment_roots: &[[u8; 32]],
+    ) -> usize {
+        self.store_segment_roots(*key, segment_roots);
+        let Some(view) = registry.object_view(key) else {
+            return 0;
+        };
+        let mut pushed = 0;
+        for seg in 0..view.segments() {
+            for live in view.live_shares(seg) {
+                let start = live.share.first_esi as usize;
+                let end = start + live.share.symbols as usize;
+                let Some(symbols) = segments
+                    .get(seg as usize)
+                    .and_then(|s| s.get(start..end.min(s.len())))
+                else {
+                    continue;
+                };
+                self.store_holder_share(live.share.validator, *key, seg, symbols.to_vec());
+                pushed += 1;
+            }
+        }
+        pushed
+    }
+}
+
+impl MemorySymbolNetwork {
     /// Populate `holder`'s custody symbols for `(object, segment)`.
     pub fn store_holder_share(
         &mut self,
@@ -726,7 +759,10 @@ impl RevealSessionManager {
 mod tests {
     use super::super::keys::derive_object_content_key;
     use super::super::limits::{BudLimits, Profile};
-    use super::super::pipeline::{prepare_public_upload, prepare_sealed_upload};
+    use super::super::params::BudParams;
+    use super::super::pipeline::{
+        committed_symbols, prepare_public_upload, prepare_sealed_upload, PreparedUpload,
+    };
     use super::*;
 
     const SMALL: Profile = Profile {
@@ -737,51 +773,61 @@ mod tests {
         k_max: 16,
     };
 
+    /// The symbols a segment commits under the default parameters.
+    fn space() -> u32 {
+        committed_symbols(&SMALL, &BudParams::default()).unwrap()
+    }
+
+    fn public(content: &[u8]) -> PreparedUpload {
+        prepare_public_upload(content, &SMALL, &BudLimits::default(), space()).unwrap()
+    }
+
+    /// Validator keys of the Full holders `[10..10 + n]` of
+    /// [`BudRegistry::with_full_custodians`].
+    fn holder_keys(n: u8) -> BTreeMap<Address, Vec<u8>> {
+        use crate::crypto::pq::ml_dsa_public_key;
+        use crate::crypto::scheme::SchemeId;
+        (10..10 + n)
+            .map(|v| {
+                (
+                    [v; 32],
+                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Store a corrupted copy of `holder`'s share of segment 0.
+    fn poison(
+        net: &mut MemorySymbolNetwork,
+        reg: &BudRegistry,
+        key: &ObjectKey,
+        up: &PreparedUpload,
+        holder: &Address,
+    ) {
+        let share = reg
+            .object_view(key)
+            .unwrap()
+            .live_shares(0)
+            .into_iter()
+            .find(|s| s.share.validator == *holder)
+            .unwrap();
+        let start = share.share.first_esi as usize;
+        let mut bad = up.segments[0][start..start + share.share.symbols as usize].to_vec();
+        bad[0].data[0] ^= 0xFF;
+        net.store_holder_share(*holder, *key, 0, bad);
+    }
+
     #[test]
     fn bud_e2e_reveal_collects_from_network_and_enforces_paid_public_fallback() {
-        let mut reg = BudRegistry::default();
+        let mut reg = BudRegistry::with_full_custodians(4);
         let mut net = MemorySymbolNetwork::default();
 
-        // Register public object across 1 Full + 1 Mobile holder.
-        let pub_up = prepare_public_upload(
-            b"network-collected reveal payload",
-            &SMALL,
-            &BudLimits::default(),
-            8,
-        )
-        .unwrap();
+        let pub_up = public(b"network-collected reveal payload");
         let pub_key = pub_up.record.commitment;
-        let full_h = [10u8; 32];
-        let mob_h = [11u8; 32];
-        reg.register_object(
-            [1; 32],
-            pub_up.record.clone(),
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: full_h,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: mob_h,
-                        class: Class::Mobile,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            0,
-            20,
-        )
-        .unwrap();
-        net.store_holder_share(full_h, pub_key, 0, pub_up.segments[0][0..4].to_vec());
-        net.store_holder_share(mob_h, pub_key, 0, pub_up.segments[0][4..8].to_vec());
+        reg.register_placed([1; 32], pub_up.record.clone(), 0, 20)
+            .unwrap();
+        assert!(net.push_object(&reg, &pub_key, &pub_up.segments, &pub_up.segment_roots) >= 4);
 
         // Reveal session fails if network has no symbols, succeeds when network holders serve.
         let empty_net = MemorySymbolNetwork::default();
@@ -795,7 +841,7 @@ mod tests {
         let (obj, frames, total) = reveal_mgr.reveal_frames(sid, 0, 16).unwrap();
         assert_eq!(obj, pub_key);
         assert!(!frames.is_empty());
-        assert_eq!(frames.len(), total);
+        assert_eq!(frames.len(), total.min(16));
         reveal_mgr.close_reveal(sid).unwrap();
         assert_eq!(
             reveal_mgr.reveal_frames(sid, 0, 4),
@@ -803,7 +849,8 @@ mod tests {
         );
 
         let receipt_id = [0xA5; 32];
-        // Unpaid or unrecorded off-chain G8 fallback is refused; on-chain paid G8 fallback succeeds on public content.
+        // Unpaid or unrecorded off-chain fallback is refused; an on-chain
+        // paid fallback succeeds on public content.
         assert_eq!(
             fallback_decode_public(
                 &reg,
@@ -848,7 +895,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded, b"network-collected reveal payload");
 
-        // Sealed content NEVER allows G8 validator fallback decode, even when paid!
+        // Sealed content never allows validator fallback decode, even when paid.
         let ck = derive_object_content_key(&[0x77; 32], 1);
         let sealed_up = prepare_sealed_upload(
             b"private",
@@ -856,37 +903,12 @@ mod tests {
             [0x22; 24],
             &SMALL,
             &BudLimits::default(),
-            8,
+            space(),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
-        reg.register_object(
-            [1; 32],
-            sealed_up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: full_h,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: mob_h,
-                        class: Class::Mobile,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            0,
-            20,
-        )
-        .unwrap();
+        reg.register_placed([1; 32], sealed_up.record, 0, 20)
+            .unwrap();
         assert_eq!(
             fallback_decode_public(
                 &reg,
@@ -905,63 +927,24 @@ mod tests {
 
     #[test]
     fn collect_and_reveal_survive_byzantine_full_holder_poisoning() {
-        let mut reg = BudRegistry::default();
+        let mut reg = BudRegistry::with_full_custodians(4);
         let mut net = MemorySymbolNetwork::default();
 
         let payload = b"Byzantine holder poisoning must not stop verified recovery".repeat(8);
-        let up = prepare_public_upload(&payload, &SMALL, &BudLimits::default(), 16).unwrap();
+        let up = public(&payload);
         let key = up.record.commitment;
-        let rogue_full = [30u8; 32];
-        let honest_full = [31u8; 32];
-        let honest_mobile = [32u8; 32];
-        reg.register_object(
-            [1; 32],
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: rogue_full,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: honest_full,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 6,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: honest_mobile,
-                        class: Class::Mobile,
-                        first_esi: 10,
-                        symbols: 6,
-                    },
-                ),
-            ],
-            0,
-            20,
-        )
-        .unwrap();
-
-        let mut poisoned_share = up.segments[0][0..4].to_vec();
-        poisoned_share[0].data[0] ^= 0xFF;
-        net.store_holder_share(rogue_full, key, 0, poisoned_share);
-        net.store_holder_share(honest_full, key, 0, up.segments[0][4..10].to_vec());
-        net.store_holder_share(honest_mobile, key, 0, up.segments[0][10..16].to_vec());
+        reg.register_placed([1; 32], up.record.clone(), 0, 20)
+            .unwrap();
+        net.push_object(&reg, &key, &up.segments, &up.segment_roots);
+        // One of four Full holders serves a corrupted share: f = 1, so the
+        // other three still carry k + 2 symbols.
+        poison(&mut net, &reg, &key, &up, &[10; 32]);
 
         assert_eq!(view_from_network(&reg, &key, None, &net).unwrap(), payload);
 
         let mut reveal_mgr = RevealSessionManager::default();
         let sid = reveal_mgr.open_reveal(&reg, &key, 2, &net).unwrap();
-        let (_, frames, _) = reveal_mgr.reveal_frames(sid, 0, 32).unwrap();
+        let (_, frames, _) = reveal_mgr.reveal_frames(sid, 0, 64).unwrap();
         let mut meter = Meter::for_object(1 << 20);
         let extracted = super::super::two_path::extract_object_from_frames(&frames, &mut meter)
             .unwrap()
@@ -972,59 +955,29 @@ mod tests {
 
     #[test]
     fn collect_survives_two_simultaneous_byzantine_holders_and_refuses_total_poison() {
-        let mut reg = BudRegistry::default();
+        // Seven Full holders tolerate f = 2: the base of the rule gives the
+        // other five at least k + 2 symbols.
+        let mut reg = BudRegistry::with_full_custodians(7);
         let mut net = MemorySymbolNetwork::default();
 
-        // Incompressible 1,536-byte payload: the object the segments carry is
-        // longer than the payload (k = 13 at symbol_size 128), so a segment
-        // needs 13 distinct symbols before RaptorQ can rebuild it. Five
-        // holders of five symbols each give 25, and the three honest holders
-        // after two Byzantine ones still hold 15, which is above k. Four
-        // symbols per holder gave only 12 from three holders, below k, so no
-        // arrangement of the surviving shares could ever have recovered and
-        // the test could not have passed for the algorithm's reasons.
+        // An incompressible payload, so a segment needs k distinct symbols.
         let payload: Vec<u8> = (0u64..48)
             .flat_map(|i| crate::core::hash::hash_fields_bytes(&[b"BYZ5", &i.to_le_bytes()]))
             .collect();
-        let up = prepare_public_upload(&payload, &SMALL, &BudLimits::default(), 25).unwrap();
+        let up = public(&payload);
         let key = up.record.commitment;
-        let validators = [[40u8; 32], [41u8; 32], [42u8; 32], [43u8; 32], [44u8; 32]];
-        let shares: Vec<(u64, Share)> = validators
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                (
-                    0,
-                    Share {
-                        validator: *v,
-                        class: Class::Full,
-                        first_esi: u32::try_from(i).unwrap() * 5,
-                        symbols: 5,
-                    },
-                )
-            })
-            .collect();
-        reg.register_object([1; 32], up.record, shares, 0, 20)
+        reg.register_placed([1; 32], up.record.clone(), 0, 20)
             .unwrap();
-
-        let mut bad0 = up.segments[0][0..5].to_vec();
-        bad0[0].data[5] ^= 0xAA;
-        let mut bad1 = up.segments[0][5..10].to_vec();
-        bad1[1].data[9] ^= 0x55;
-        net.store_holder_share(validators[0], key, 0, bad0);
-        net.store_holder_share(validators[1], key, 0, bad1);
-        net.store_holder_share(validators[2], key, 0, up.segments[0][10..15].to_vec());
-        net.store_holder_share(validators[3], key, 0, up.segments[0][15..20].to_vec());
-        net.store_holder_share(validators[4], key, 0, up.segments[0][20..25].to_vec());
+        net.push_object(&reg, &key, &up.segments, &up.segment_roots);
+        poison(&mut net, &reg, &key, &up, &[10; 32]);
+        poison(&mut net, &reg, &key, &up, &[11; 32]);
 
         assert_eq!(view_from_network(&reg, &key, None, &net).unwrap(), payload);
 
-        // When all shares are poisoned, collect_symbols_full_then_mobile returns zero
-        // unverified symbols rather than leaking Byzantine bytes.
-        for (i, v) in validators.iter().enumerate() {
-            let mut poisoned = up.segments[0][(i * 5)..((i + 1) * 5)].to_vec();
-            poisoned[0].data[0] ^= 0xFF;
-            net.store_holder_share(*v, key, 0, poisoned);
+        // When all shares are poisoned, collection returns no unverified
+        // symbols rather than leaking Byzantine bytes.
+        for v in 10u8..17 {
+            poison(&mut net, &reg, &key, &up, &[v; 32]);
         }
         let (_, syms) = collect_symbols_full_then_mobile(&reg, &key, &net).unwrap();
         assert!(
@@ -1040,14 +993,12 @@ mod tests {
     #[test]
     fn finalized_replacement_redirects_view_reveal_and_paid_fallback() {
         use super::super::bof1::Object;
-        use super::super::custody::{symbol_leaf, symbol_root};
+        use super::super::custody::{segments_root, symbol_leaf, symbol_root};
         use super::super::pipeline::ObjectRecord;
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let payload = b"redirectable public B.U.D. payload ".repeat(6);
-        let up_old = prepare_public_upload(&payload, &SMALL, &BudLimits::default(), 16).unwrap();
+        let up_old = public(&payload);
         let old_key = up_old.record.commitment;
         let raw_obj = Object::raw_public(&payload);
         let raw_bytes = raw_obj.encode();
@@ -1055,100 +1006,51 @@ mod tests {
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &SMALL).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 16 - k_raw).unwrap());
+        syms_new.extend(enc_raw.repair_symbols(0, space() - k_raw).unwrap());
         let leaves_new: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
+        let root_new = symbol_root(&leaves_new);
         let new_record = ObjectRecord {
             content_id: up_old.record.content_id,
             object_len: raw_bytes.len() as u64,
             commitment: new_commit,
             profile: SMALL,
             codec: raw_obj.header.codec,
-            symbols_per_segment: 16,
-            symbol_roots: vec![symbol_root(&leaves_new)],
+            symbols_per_segment: space(),
+            segments_root: segments_root(&[root_new]),
         };
 
-        let validators = [[50u8; 32], [51u8; 32], [52u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-        ];
-
-        let mut reg = BudRegistry::default();
-        reg.register_object([1; 32], up_old.record, shares.clone(), 0, 40)
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], up_old.record.clone(), 0, 40)
             .unwrap();
-        for v in &validators {
-            reg.ack(&old_key, v).unwrap();
-        }
         let receipt_id = [0xE4; 32];
         reg.record_paid_view([9; 32], old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
             .unwrap();
 
-        let validator_keys: BTreeMap<Address, Vec<u8>> = [50u8, 51, 52]
+        let attestations: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                (
-                    [v; 32],
-                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
-                )
-            })
-            .collect();
-        let attestations: Vec<_> = [50u8, 51, 52]
-            .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record).unwrap())
             .collect();
         let new_key = reg
             .replace_object(
-                (validators[0], 10_000),
+                ([10; 32], 10_000),
                 &old_key,
                 new_record,
-                shares,
                 &attestations,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
-                    2,
-                    &validator_keys,
+                    3,
+                    &holder_keys(4),
                 ),
             )
             .unwrap();
-        for v in &validators {
-            reg.ack(&new_key, v).unwrap();
-        }
+        reg.ack_all(&new_key);
         assert!(reg.object(&old_key).is_none());
 
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share(validators[0], new_key, 0, syms_new[0..6].to_vec());
-        net.store_holder_share(validators[1], new_key, 0, syms_new[6..12].to_vec());
-        net.store_holder_share(validators[2], new_key, 0, syms_new[12..16].to_vec());
+        net.push_object(&reg, &new_key, &[syms_new], &[root_new]);
 
         assert_eq!(
             view_from_network(&reg, &old_key, None, &net).unwrap(),
@@ -1178,78 +1080,26 @@ mod tests {
     fn pending_replacement_falls_back_to_confirmed_old_symbols_when_new_shares_not_yet_pushed() {
         use super::super::content_gateway::BudContentGateway;
         use super::super::content_ref::ContentRef;
-        use super::super::custody::{symbol_leaf, symbol_root};
         use super::super::pipeline::ObjectRecord;
         use super::super::registry::BudQuery;
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
-        let mut reg = BudRegistry::default();
+        let mut reg = BudRegistry::with_full_custodians(4);
         let mut net = MemorySymbolNetwork::default();
         let owner = [1u8; 32];
         let payload =
             b"content available from confirmed old shares during pending handover".repeat(4);
-        let old_up = prepare_public_upload(&payload, &SMALL, &BudLimits::default(), 16).unwrap();
+        let old_up = public(&payload);
         let old_key = old_up.record.commitment;
-        let validators = [[50u8; 32], [51u8; 32], [52u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-        ];
-        reg.register_object(owner, old_up.record.clone(), shares.clone(), 0, 50)
+        reg.register_placed(owner, old_up.record.clone(), 0, 50)
             .unwrap();
         let nft = [0xF1; 32];
         reg.bind_nft(nft, owner, Some(owner), &old_key).unwrap();
-        for v in &validators {
-            reg.ack(&old_key, v).unwrap();
-        }
-        net.store_holder_share(validators[0], old_key, 0, old_up.segments[0][0..6].to_vec());
-        net.store_holder_share(
-            validators[1],
-            old_key,
-            0,
-            old_up.segments[0][6..12].to_vec(),
-        );
-        net.store_holder_share(
-            validators[2],
-            old_key,
-            0,
-            old_up.segments[0][12..16].to_vec(),
-        );
+        net.push_object(&reg, &old_key, &old_up.segments, &old_up.segment_roots);
 
         let mut new_bytes = payload.clone();
         new_bytes.push(0x00);
-        let new_up = prepare_public_upload(&new_bytes, &SMALL, &BudLimits::default(), 16).unwrap();
-        let new_leaves: Vec<(u32, [u8; 32])> = new_up.segments[0]
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
+        let new_up = public(&new_bytes);
         let new_record = ObjectRecord {
             content_id: old_up.record.content_id,
             object_len: new_up.record.object_len,
@@ -1257,40 +1107,28 @@ mod tests {
             profile: SMALL,
             codec: 0,
             symbols_per_segment: new_up.record.symbols_per_segment,
-            symbol_roots: vec![symbol_root(&new_leaves)],
+            segments_root: new_up.record.segments_root,
         };
-        let validator_keys: BTreeMap<Address, Vec<u8>> = [50u8, 51, 52]
+        let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                (
-                    [v; 32],
-                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
-                )
-            })
-            .collect();
-        let atts: Vec<_> = [50u8, 51, 52]
-            .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record).unwrap())
             .collect();
         let new_key = reg
             .replace_object(
-                (validators[0], 10_000),
+                ([10; 32], 10_000),
                 &old_key,
                 new_record,
-                shares,
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
-                    2,
-                    &validator_keys,
+                    3,
+                    &holder_keys(4),
                 ),
             )
             .unwrap();
 
-        // Notice: `new_key` is unacked (`custody_confirmed == false`) and has ZERO
-        // symbols pushed to holders yet; NFT metadata advertises both states cleanly.
+        // `new_key` is not placed or acknowledged yet and no holder has its
+        // symbols; the NFT metadata advertises both states.
         let nft_info = reg.query_json(&BudQuery::Nft(nft));
         assert_eq!(nft_info["custody_confirmed"], false);
         assert_eq!(
@@ -1311,24 +1149,27 @@ mod tests {
     }
 
     #[test]
-    fn verify_segment_candidate_refuses_zero_symbol_root() {
-        let up = prepare_public_upload(
-            b"zero symbol root must never skip Merkle verification",
-            &SMALL,
-            &BudLimits::default(),
-            8,
-        )
-        .unwrap();
-        let mut forged = up.record;
-        forged.symbol_roots = vec![[0u8; 32]; forged.symbol_roots.len()];
+    fn verify_segment_candidate_refuses_a_root_no_proof_admits() {
+        let up = public(b"an unproven segment root must never skip Merkle verification");
+        let refuse: RootCheck<'_> = &|_| false;
         assert!(verify_segment_candidate(
             0,
-            forged.object_len,
-            &forged,
+            up.record.object_len,
+            (&up.record, refuse),
             &up.segments[0],
             std::slice::from_ref(&up.segments[0]),
         )
         .is_none());
+        let root = up.segment_roots[0];
+        let admit = move |r: &[u8; 32]| *r == root;
+        assert!(verify_segment_candidate(
+            0,
+            up.record.object_len,
+            (&up.record, &admit),
+            &up.segments[0],
+            std::slice::from_ref(&up.segments[0]),
+        )
+        .is_some());
     }
 }
 

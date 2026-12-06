@@ -378,7 +378,6 @@ mod tests {
     use super::*;
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
 
     const P: Profile = Profile {
         id: 0,
@@ -393,40 +392,19 @@ mod tests {
         let alice = Address([1u8; 32]);
         let attacker = Address([2u8; 32]);
         let mut nft_reg = NftRegistry::new();
-        let mut bud_reg = BudRegistry::default();
+        let mut bud_reg = BudRegistry::with_full_custodians(4);
         let mut folders = NftFolderRegistry::new();
 
         let body = b"socialfi post protected against third-party burn".repeat(6);
-        let up = prepare_public_upload(&body, &P, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let key = up.record.commitment;
-        bud_reg
-            .register_object(
-                alice.0,
-                up.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [9u8; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 4,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [10u8; 32],
-                            class: Class::Full,
-                            first_esi: 4,
-                            symbols: 4,
-                        },
-                    ),
-                ],
-                1,
-                20,
-            )
-            .unwrap();
+        bud_reg.register_placed(alice.0, up.record, 1, 20).unwrap();
 
         let alice_nft = folders
             .mint_bud_nft(
@@ -473,40 +451,19 @@ mod tests {
         let alice = Address([3u8; 32]);
         let bob = Address([4u8; 32]);
         let mut nft_reg = NftRegistry::new();
-        let mut bud_reg = BudRegistry::default();
+        let mut bud_reg = BudRegistry::with_full_custodians(4);
         let mut folders = NftFolderRegistry::new();
 
         let body = b"transferable socialfi bud nft".repeat(5);
-        let up = prepare_public_upload(&body, &P, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let key = up.record.commitment;
-        bud_reg
-            .register_object(
-                alice.0,
-                up.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [9u8; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 4,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [10u8; 32],
-                            class: Class::Full,
-                            first_esi: 4,
-                            symbols: 4,
-                        },
-                    ),
-                ],
-                1,
-                20,
-            )
-            .unwrap();
+        bud_reg.register_placed(alice.0, up.record, 1, 20).unwrap();
 
         let nft = folders
             .mint_bud_nft(&mut nft_reg, &mut bud_reg, alice, key, 1, None)
@@ -535,48 +492,22 @@ mod tests {
 
         let alice = Address([6u8; 32]);
         let mut nft_reg = NftRegistry::new();
-        let mut bud_reg = BudRegistry::default();
+        let mut bud_reg = BudRegistry::with_full_custodians(4);
         let mut folders = NftFolderRegistry::new();
 
         let body = b"mint nft pointing at finalized replaced commitment".repeat(4);
-        let up = prepare_public_upload(&body, &P, &BudLimits::default(), 12).unwrap();
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let old_key = up.record.commitment;
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 8,
-                    symbols: 4,
-                },
-            ),
-        ];
         bud_reg
-            .register_object(alice.0, up.record.clone(), shares.clone(), 0, 50)
+            .register_placed(alice.0, up.record.clone(), 0, 50)
             .unwrap();
-        for v in &validators {
-            bud_reg.ack(&old_key, v).unwrap();
-        }
         let mut new_rec = up.record;
         new_rec.codec = if new_rec.codec == 0 { 1 } else { 0 };
         new_rec.object_len = new_rec.object_len.saturating_add(1);
@@ -592,23 +523,18 @@ mod tests {
             .collect();
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         let new_key = bud_reg
             .replace_object(
                 (validators[0], 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
             )
             .unwrap();
-        for v in &validators {
-            bud_reg.ack(&new_key, v).unwrap();
-        }
+        bud_reg.ack_all(&new_key);
         assert!(bud_reg.object(&old_key).is_none());
 
         let minted = folders
@@ -626,14 +552,13 @@ mod tests {
     fn mint_bud_nft_does_not_mutate_nft_registry_when_bind_fails() {
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
-        use crate::bud::placement::{Class, Share};
         use crate::bud::replace::sign_replace_attestation;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
         let mut folders = NftFolderRegistry::default();
         let mut nft_reg = NftRegistry::new();
-        let mut bud_reg = BudRegistry::default();
+        let mut bud_reg = BudRegistry::with_full_custodians(4);
         let alice = Address([0xA5; 32]);
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
 
@@ -648,46 +573,13 @@ mod tests {
             b"atomic mint_bud_nft failure leaves nft_registry clean",
             &p,
             &BudLimits::default(),
-            8,
+            crate::bud::pipeline::test_space(&p),
         )
         .unwrap();
         let old_key = up.record.commitment;
-        let third = up.record.symbols_per_segment / 3;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: third,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: third,
-                    symbols: third,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: third * 2,
-                    symbols: up.record.symbols_per_segment - third * 2,
-                },
-            ),
-        ];
         bud_reg
-            .register_object(alice.0, up.record.clone(), shares.clone(), 0, 50)
+            .register_placed(alice.0, up.record.clone(), 0, 50)
             .unwrap();
-        for v in &validators {
-            bud_reg.ack(&old_key, v).unwrap();
-        }
         let mut new_rec = up.record;
         new_rec.codec = if new_rec.codec == 0 { 1 } else { 0 };
         new_rec.object_len = new_rec.object_len.saturating_add(1);
@@ -703,16 +595,13 @@ mod tests {
             .collect();
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         bud_reg
             .replace_object(
                 (validators[0], 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 1, &vkeys),
             )

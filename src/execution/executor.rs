@@ -7156,7 +7156,6 @@ mod tests {
     fn nft_transfer_and_burn_sync_bud_registry_ownership() {
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
-        use crate::bud::placement::{Class, Share};
         use crate::bud::tx::BudTx;
         use crate::bud::ContentId;
         use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
@@ -7167,8 +7166,10 @@ mod tests {
         let bob = Address::from([0xB2; 32]);
         state.add_balance(&alice, 1_000_000_000);
         state.add_balance(&bob, 1_000_000_000);
-        state.add_validator(Address::from([10u8; 32]), 1_000);
-        state.add_validator(Address::from([11u8; 32]), 1_000);
+        for id in 10u8..14 {
+            state.add_validator(Address::from([id; 32]), 50_000);
+        }
+        state.install_bud_directory();
 
         let profile = Profile {
             id: 0,
@@ -7178,30 +7179,15 @@ mod tests {
             k_max: 16,
         };
         let payload = b"nft ownership synced with bud registry".repeat(5);
-        let up = prepare_public_upload(&payload, &profile, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let key = up.record.commitment;
         let legacy_cid = ContentId::from_public_digest(up.record.content_id.digest, 0);
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: [10u8; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: [11u8; 32],
-                    class: Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
-
         let reg_tx = Transaction::new_with_chain_id(
             alice,
             Address::zero(),
@@ -7212,14 +7198,22 @@ mod tests {
             DEFAULT_CHAIN_ID,
             TransactionType::Bud(Box::new(BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 10,
                 gateway: None,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();
-        state.bud.ack(&key, &[10u8; 32]).unwrap();
-        state.bud.ack(&key, &[11u8; 32]).unwrap();
+        let due = state.epoch_index + state.bud.params().placement.seed_lag_epochs;
+        state.step_bud_epoch(due);
+        let holders: std::collections::BTreeSet<[u8; 32]> = state
+            .bud
+            .shares_of(&key)
+            .iter()
+            .map(|s| s.share.validator)
+            .collect();
+        for holder in &holders {
+            state.bud.ack(&key, holder).unwrap();
+        }
 
         let mint_tx = Transaction::new_with_chain_id(
             alice,

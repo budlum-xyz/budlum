@@ -1320,7 +1320,6 @@ mod tests {
     fn verified_identity_profile_binds_merkle_proof_v3_social_records_primary_name_and_bud_ref() {
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
-        use crate::bud::placement::{Class, Share};
         use crate::bud::registry::BudRegistry;
 
         const PROFILE: Profile = Profile {
@@ -1347,36 +1346,16 @@ mod tests {
         reg.set_records("ayaz.bud", &owner, &recs, 15).unwrap();
 
         let html = b"<html><body>Ayaz profile site</body></html>".repeat(4);
-        let up = prepare_public_upload(&html, &PROFILE, &BudLimits::default(), 8).unwrap();
-        let bud_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
-        let mut bud = BudRegistry::default();
-        bud.register_object(
-            owner.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [7u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [8u8; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            15,
-            100,
+        let up = prepare_public_upload(
+            &html,
+            &PROFILE,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&PROFILE),
         )
         .unwrap();
+        let bud_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
+        let mut bud = BudRegistry::default();
+        bud.register_placed(owner.0, up.record, 15, 100).unwrap();
         reg.set_content("ayaz.bud", &owner, &bud, Some(bud_ref), 16)
             .unwrap();
 
@@ -1671,7 +1650,7 @@ mod tests {
             },
             codec: 0,
             symbols_per_segment: 12,
-            symbol_roots: vec![[0x5B; 32]],
+            segments_root: [0x5B; 32],
         };
         let matching_manifest = record(b"anchored-manifest");
         let wrong_manifest = record(b"other-manifest");

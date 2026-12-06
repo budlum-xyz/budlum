@@ -7,7 +7,7 @@
 //! failure this file exists to catch, and the `metrics_are_written` gate is the
 //! static half of the same bar.
 
-use crate::bud::placement::{Class, Share};
+use crate::bud::placement::{Class, Directory, Holder};
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::core::account::AccountState;
@@ -24,22 +24,37 @@ fn chain_with_metrics(chain_id: u64) -> (Blockchain, Arc<Metrics>) {
     (bc, metrics)
 }
 
-/// Register one small object under `class` and return its key and the bytes
-/// the placement holds for it, computed here from the same inputs so the test
-/// does not restate the implementation.
-///
-/// One share per segment, covering every coded symbol of it: the registry's
-/// placement rule asks for at least `k + 2` covered ESIs per segment, and the
-/// upload codes `symbols_per_segment` of them.
+/// The custodian directory these tests place under: four Full holders and
+/// two Mobile ones.
+fn install_directory(state: &mut AccountState) -> Directory {
+    let full = (0..4u8).map(|i| Holder {
+        address: [20 + i; 32],
+        class: Class::Full,
+        quota_bytes: 1 << 40,
+        domain: u32::from(i),
+    });
+    let mobile = (0..2u8).map(|i| Holder {
+        address: [40 + i; 32],
+        class: Class::Mobile,
+        quota_bytes: 1 << 30,
+        domain: 9,
+    });
+    let directory = Directory::new(full.chain(mobile).collect());
+    state.bud.set_directory(directory.clone());
+    directory
+}
+
+/// Register one small object, draw its placement at its seed epoch, and
+/// return its key and the physical bytes its live shares hold per class,
+/// counted here from the shares so the test does not restate the
+/// registry's own sum.
 fn register_object(
     state: &mut AccountState,
     owner: Address,
-    class: Class,
     symbol_size: u16,
-    holder: Address,
-) -> (crate::bud::registry::ObjectKey, u64) {
+) -> (crate::bud::registry::ObjectKey, u64, u64) {
     use crate::bud::limits::{BudLimits, Profile};
-    use crate::bud::pipeline::prepare_public_upload;
+    use crate::bud::pipeline::{committed_symbols, prepare_public_upload};
 
     let profile = Profile {
         id: 0,
@@ -48,50 +63,29 @@ fn register_object(
         fps: 10,
         k_max: 16,
     };
-    // One segment: 64 bytes of content is well under `symbol_size`, so the
-    // object codes a single segment and the arithmetic below is one root.
+    // One segment: 64 bytes of content is well under a segment.
     let fill = u8::try_from(symbol_size & 0xFF).unwrap_or(7);
-    let upload =
-        prepare_public_upload(&[fill; 64], &profile, &BudLimits::default(), 24).expect("prepare");
+    let space = committed_symbols(&profile, state.bud.params()).expect("space");
+    let upload = prepare_public_upload(&[fill; 64], &profile, &BudLimits::default(), space)
+        .expect("prepare");
     assert_eq!(upload.segments.len(), 1, "the fixture is one segment");
     let key = upload.record.commitment;
-    let segments = upload.segments.len() as u64;
-    let symbols = u64::from(upload.record.symbols_per_segment);
-    let total_syms = u32::try_from(symbols).expect("symbols per segment fits u32");
-    let mut second_holder = holder.0;
-    second_holder[0] = second_holder[0].wrapping_add(100);
-    let shares = (0..segments)
-        .flat_map(|segment| {
-            [
-                (
-                    segment,
-                    Share {
-                        validator: holder.0,
-                        class,
-                        first_esi: 0,
-                        symbols: 1,
-                    },
-                ),
-                (
-                    segment,
-                    Share {
-                        validator: second_holder,
-                        class,
-                        first_esi: 1,
-                        symbols: total_syms - 1,
-                    },
-                ),
-            ]
-        })
-        .collect();
-    // `epoch`, then how many epochs the object is paid for. The second
-    // argument is a lifetime, not a checkpoint interval: a zero lifetime is
-    // refused by the registry.
     state
         .bud
-        .register_object(owner.0, upload.record, shares, 0, 100)
+        .register_object(owner.0, upload.record, 0, 100)
         .expect("register");
-    (key, segments * symbols * u64::from(symbol_size))
+    let due = state.bud.params().placement.seed_lag_epochs;
+    let directory = state.bud.directory().clone();
+    state.bud.begin_epoch(due, [0x5A; 32], directory);
+    let (mut full, mut mobile) = (0u64, 0u64);
+    for live in state.bud.shares_of(&key) {
+        let bytes = u64::from(live.share.symbols) * u64::from(symbol_size);
+        match live.share.class {
+            Class::Full => full += bytes,
+            Class::Mobile => mobile += bytes,
+        }
+    }
+    (key, full, mobile)
 }
 
 /// Section 7.7: the recovery trigger is stated in checkpoints, so the export is
@@ -216,12 +210,10 @@ fn state_root_mismatch_is_counted_at_the_refusal() {
 fn bud_health_gauges_read_the_rooted_registry() {
     let (mut bc, metrics) = chain_with_metrics(45262);
     let owner = Address::from([4u8; 32]);
-    let full_holder = Address::from([9; 32]);
-    let mobile_holder = Address::from([10; 32]);
-    let (_full_key, full_bytes) =
-        register_object(&mut bc.state, owner, Class::Full, 128, full_holder);
-    let (_mobile_key, mobile_bytes) =
-        register_object(&mut bc.state, owner, Class::Mobile, 64, mobile_holder);
+    let directory = install_directory(&mut bc.state);
+    let (_wide_key, wide_full, wide_mobile) = register_object(&mut bc.state, owner, 128);
+    let (_narrow_key, narrow_full, narrow_mobile) = register_object(&mut bc.state, owner, 64);
+    let (full_bytes, mobile_bytes) = (wide_full + narrow_full, wide_mobile + narrow_mobile);
     bc.emit_chain_metrics();
 
     assert_eq!(metrics.bud_objects.get(), 2);
@@ -241,26 +233,34 @@ fn bud_health_gauges_read_the_rooted_registry() {
         parse_labelled(&scrape, "budlum_bud_custody_bytes", "mobile"),
         i64::try_from(mobile_bytes).expect("fits")
     );
+    assert!(mobile_bytes > 0, "the rule places Mobile shares too");
     assert_ne!(
         full_bytes, mobile_bytes,
         "the two classes are reported apart, not summed"
     );
 
-    // The one holder of both objects never comes back: every segment of both
-    // is at risk, and still no repair task is open, because the lazy
-    // threshold is measured in lost shares of a segment, not in a lost share.
-    bc.state.bud.mark_unseen(&full_holder.0);
-    bc.state.bud.mark_unseen(&mobile_holder.0);
+    // One Full holder goes silent and stays away past its loss time: its
+    // shares are renewed at once, and until the new holders acknowledge, the
+    // segments are at risk and the renewals are the repair backlog.
+    let silent = [20u8; 32];
+    let since = bc.state.bud.params().placement.seed_lag_epochs;
+    assert!(bc.state.bud.mark_unseen(&silent, since) > 0);
+    let lost_at = since + bc.state.bud.params().audit_epochs().full_loss;
+    bc.state.bud.begin_epoch(lost_at, [0x5B; 32], directory);
     bc.emit_chain_metrics();
     let registry = &bc.state.bud;
     assert!(
         metrics.bud_segments_at_risk.get() > 0,
-        "the loss is visible before any repair task opens"
+        "the loss is visible until its renewal is acknowledged"
     );
     assert_eq!(
         metrics.bud_segments_at_risk.get(),
         i64::try_from(registry.total_segments_at_risk()).expect("fits"),
         "the series is the registry's own answer"
+    );
+    assert!(
+        registry.repair_backlog() > 0,
+        "a lost share is renewed at once"
     );
     assert_eq!(
         metrics.bud_repair_backlog.get(),
@@ -268,7 +268,8 @@ fn bud_health_gauges_read_the_rooted_registry() {
     );
 
     let body = metrics.encode();
-    for line in ["budlum_bud_objects 2", "budlum_bud_repair_backlog 0"] {
+    let backlog_line = format!("budlum_bud_repair_backlog {}", registry.repair_backlog());
+    for line in ["budlum_bud_objects 2", backlog_line.as_str()] {
         assert!(body.contains(line), "missing {line} in the scrape");
     }
 }
@@ -279,32 +280,38 @@ fn bud_health_gauges_read_the_rooted_registry() {
 fn open_audit_latency_uses_the_canonical_deadline() {
     let (mut bc, metrics) = chain_with_metrics(45262);
     let owner = Address::from([6u8; 32]);
-    let holder = Address::from([11; 32]);
-    let (key, _) = register_object(&mut bc.state, owner, Class::Full, 128, holder);
-    bc.state
+    install_directory(&mut bc.state);
+    let (key, _, _) = register_object(&mut bc.state, owner, 128);
+    bc.state.bud.ack_all(&key);
+    let mut params = *bc.state.bud.params();
+    params.audit.full_ppm = 1_000_000;
+    params.audit.mobile_ppm = 0;
+    bc.state.bud.set_params(params);
+    let opened = bc.state.bud.open_audits(10);
+    let full_holders = bc
+        .state
         .bud
-        .ack(&key, &holder.0)
-        .expect("acknowledge the share");
-    let opened = bc.state.bud.open_audits(
-        &[0x42; 32],
-        10,
-        &crate::bud::registry::AuditParams {
-            full_ppm: 1_000_000,
-            ..crate::bud::registry::AuditParams::TESTNET_DEFAULT
-        },
+        .shares_of(&key)
+        .iter()
+        .filter(|s| s.share.class == Class::Full)
+        .map(|s| s.share.validator)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(
+        opened, full_holders,
+        "the certainty draw audits every Full holder"
     );
-    assert_eq!(opened, 1, "the certainty draw opens the one audit");
     bc.state.epoch_index = 12;
     bc.emit_chain_metrics();
     let body = metrics.encode();
     assert_eq!(
         parse_scalar(&body, "budlum_bud_audit_latency_seconds_count"),
-        1.0
+        opened as f64
     );
     let expected = 2 * crate::core::chain_config::epoch_seconds_for_chain_id(45262);
     assert_eq!(
         parse_scalar(&body, "budlum_bud_audit_latency_seconds_sum"),
-        expected as f64
+        (expected * opened as u64) as f64
     );
 }
 
@@ -315,18 +322,13 @@ fn open_audit_latency_uses_the_canonical_deadline() {
 fn bud_custody_bytes_count_symbols_times_symbol_size() {
     let (mut bc, _metrics) = chain_with_metrics(45262);
     let owner = Address::from([5u8; 32]);
-    let (_key, expected) = register_object(
-        &mut bc.state,
-        owner,
-        Class::Full,
-        128,
-        Address::from([9; 32]),
-    );
+    install_directory(&mut bc.state);
+    let (_key, expected_full, expected_mobile) = register_object(&mut bc.state, owner, 128);
     let (full, mobile) = bc.state.bud.custody_bytes_by_class();
-    assert_eq!(full, expected);
-    assert_eq!(mobile, 0);
+    assert_eq!(full, expected_full);
+    assert_eq!(mobile, expected_mobile);
     // The helper and the registry must not both be counting zero.
-    assert!(expected > 0, "a registered object holds bytes");
+    assert!(expected_full > 0, "a registered object holds bytes");
     assert_eq!(
         bc.state.bud.object_count(),
         1,

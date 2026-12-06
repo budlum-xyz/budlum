@@ -249,7 +249,6 @@ pub(crate) mod fixtures {
     use super::{BudRegistry, ContentRef};
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
 
     /// Register `bytes` as a public object owned by `owner` and return the
     /// reference a name record may point at.
@@ -265,38 +264,16 @@ pub(crate) mod fixtures {
             fps: 10,
             k_max: 16,
         };
-        let up = prepare_public_upload(bytes, &profile, &BudLimits::default(), 8).unwrap();
-        let commitment = up.record.commitment;
-        let content_id = up.record.content_id;
-        bud.register_object(
-            owner,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [1u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [2u8; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            20,
+        let up = prepare_public_upload(
+            bytes,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
-        bud.ack(&commitment, &[1u8; 32]).unwrap();
-        bud.ack(&commitment, &[2u8; 32]).unwrap();
+        let commitment = up.record.commitment;
+        let content_id = up.record.content_id;
+        bud.register_placed(owner, up.record, 1, 20).unwrap();
         ContentRef::new(content_id, commitment, None).unwrap()
     }
 }
@@ -306,7 +283,6 @@ mod tests {
     use super::*;
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
     use crate::bud::view::MemorySymbolNetwork;
 
     const P: Profile = Profile {
@@ -324,48 +300,23 @@ mod tests {
         bns.register(String::from("portal.bud"), alice, 1, 20)
             .unwrap();
 
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let html = b"<html><body>BNS on B.U.D.</body></html>".repeat(6);
-        let up = prepare_public_upload(&html, &P, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            &html,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let key = up.record.commitment;
         let cid = up.record.content_id;
         let nft_id = [0x44; 32];
-        let holder = [1u8; 32];
-        let holder2 = [2u8; 32];
 
+        bud.register_placed(alice.0, up.record.clone(), 1, 20)
+            .unwrap();
         let mut net = MemorySymbolNetwork::default();
-        for (seg_idx, syms) in up.segments.iter().enumerate() {
-            net.store_holder_share(holder, key, seg_idx as u64, syms[..4].to_vec());
-            net.store_holder_share(holder2, key, seg_idx as u64, syms[4..].to_vec());
-        }
-
-        bud.register_object(
-            alice.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder2,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            20,
-        )
-        .unwrap();
+        net.push_object(&bud, &key, &up.segments, &up.segment_roots);
         bud.bind_nft(nft_id, alice.0, Some(alice.0), &key).unwrap();
 
         let cref = ContentRef::new(cid, key, Some(nft_id)).unwrap();
@@ -469,6 +420,15 @@ mod tests {
                 self.inner
                     .fetch_holder_symbols(holder, object, segment, first_esi, count)
             }
+
+            fn fetch_segment_path(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &crate::bud::registry::ObjectKey,
+                segment: u64,
+            ) -> Option<([u8; 32], Vec<crate::bud::custody::PathStep>)> {
+                self.inner.fetch_segment_path(holder, object, segment)
+            }
         }
 
         let alice = Address([0x12; 32]);
@@ -477,49 +437,26 @@ mod tests {
         bns.register(String::from("singlepass.bud"), alice, 1, lifetime)
             .unwrap();
 
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let body = b"single pass BNS bud view".repeat(5);
-        let up = prepare_public_upload(&body, &P, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let key = up.record.commitment;
         let cid = up.record.content_id;
         let mut net = MemorySymbolNetwork::default();
-        for (seg_idx, syms) in up.segments.iter().enumerate() {
-            net.store_holder_share([1; 32], key, seg_idx as u64, syms[..4].to_vec());
-            net.store_holder_share([2; 32], key, seg_idx as u64, syms[4..].to_vec());
-        }
-        bud.register_object(
-            alice.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [1; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [2; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            lifetime,
-        )
-        .unwrap();
+        bud.register_placed(alice.0, up.record.clone(), 1, lifetime)
+            .unwrap();
+        let expected_shares = net.push_object(&bud, &key, &up.segments, &up.segment_roots);
 
         let cref = ContentRef::new(cid, key, None).unwrap();
         BudBnsResolver::set_bud_content(&mut bns, &bud, ("singlepass.bud", &alice), Some(cref), 2)
             .unwrap();
 
-        let expected_shares = bud.object(&key).unwrap().shares.len();
         let counting = CountingNetwork {
             inner: &net,
             calls: AtomicUsize::new(0),
@@ -577,46 +514,20 @@ mod tests {
 
         let owner = [0x61; 32];
         let body = b"bns bound content survives finalized object replacement ".repeat(4);
-        let up = prepare_public_upload(&body, &P, &BudLimits::default(), 12).unwrap();
+        let up = prepare_public_upload(
+            &body,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .unwrap();
         let old_key = up.record.commitment;
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 8,
-                    symbols: 4,
-                },
-            ),
-        ];
-        bud.register_object(owner, up.record.clone(), shares.clone(), 0, 50)
+        bud.register_placed(owner, up.record.clone(), 0, 50)
             .unwrap();
         let nft = [0xB7; 32];
         bud.bind_nft(nft, owner, Some(owner), &old_key).unwrap();
-        for v in &validators {
-            bud.ack(&old_key, v).unwrap();
-        }
 
         let raw_obj = Object::raw_public(&body);
         let raw_bytes = raw_obj.encode();
@@ -624,7 +535,11 @@ mod tests {
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &P).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 12 - k_raw).unwrap());
+        syms_new.extend(
+            enc_raw
+                .repair_symbols(0, crate::bud::pipeline::test_space(&P) - k_raw)
+                .unwrap(),
+        );
         let new_leaves: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
@@ -635,8 +550,8 @@ mod tests {
             commitment: new_commit,
             profile: P,
             codec: 0,
-            symbols_per_segment: 12,
-            symbol_roots: vec![symbol_root(&new_leaves)],
+            symbols_per_segment: crate::bud::pipeline::test_space(&P),
+            segments_root: crate::bud::custody::segments_root(&[symbol_root(&new_leaves)]),
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [10u8, 11, 12]
             .into_iter()
@@ -649,23 +564,18 @@ mod tests {
             .collect();
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         let new_key = bud
             .replace_object(
                 (validators[0], 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
             )
             .unwrap();
-        for v in &validators {
-            bud.ack(&new_key, v).unwrap();
-        }
+        bud.ack_all(&new_key);
         assert!(bud.object(&old_key).is_none());
 
         let cref = ContentRef::new(up.record.content_id, old_key, Some(nft)).unwrap();
@@ -684,9 +594,8 @@ mod tests {
         )
         .unwrap();
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share(validators[0], new_key, 0, syms_new[0..4].to_vec());
-        net.store_holder_share(validators[1], new_key, 0, syms_new[4..8].to_vec());
-        net.store_holder_share(validators[2], new_key, 0, syms_new[8..12].to_vec());
+        let root_new = symbol_root(&new_leaves);
+        net.push_object(&bud, &new_key, &[syms_new], &[root_new]);
         assert_eq!(
             BudBnsResolver::resolve_via_bud_view(
                 &bns,

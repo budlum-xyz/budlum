@@ -532,7 +532,6 @@ mod tests {
     use super::super::fountain::SegmentEncoder;
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::prepare_public_upload;
-    use super::super::placement::{Class, Share};
     use super::*;
 
     #[test]
@@ -548,43 +547,21 @@ mod tests {
             b"verified symbol store content payload",
             &profile,
             &BudLimits::default(),
-            8,
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let obj = up.record.commitment;
-        let holder_a = [0x11u8; 32];
-        let holder_b = [0x22u8; 32];
         let nft_id = [0x33u8; 32];
-        let mut reg = BudRegistry::default();
-        reg.register_object(
-            [0x01u8; 32],
-            up.record.clone(),
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: holder_a,
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: holder_b,
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            0,
-            20,
-        )
-        .unwrap();
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([0x01u8; 32], up.record.clone(), 0, 20)
+            .unwrap();
         reg.bind_nft(nft_id, [0x01u8; 32], Some([0x01u8; 32]), &obj)
             .unwrap();
+        let shares = reg.object_view(&obj).unwrap().live_shares(0);
+        let holder_a = shares[0].share.validator;
+        let holder_b = shares[1].share.validator;
+        let first = shares[0].share.first_esi;
+        let count = shares[0].share.symbols.min(4);
 
         let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
             .iter()
@@ -594,11 +571,11 @@ mod tests {
             &SymbolRangeRequest {
                 object: obj,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first,
+                count,
             },
             &leaves,
-            &up.segments[0][0..4],
+            &up.segments[0][first as usize..(first + count) as usize],
         )
         .unwrap();
 
@@ -621,20 +598,20 @@ mod tests {
                 .insert_verified(&reg, &holder_a, &obj, 0, &resp_a.items)
                 .unwrap()
                 .len(),
-            4
+            count as usize
         );
         assert_eq!(
             store
-                .verified_range(&reg, &holder_a, &obj, 0, 0, 4)
+                .verified_range(&reg, &holder_a, &obj, 0, first, count)
                 .items
                 .len(),
-            4
+            count as usize
         );
 
         // Once holder_a's share is lost or the object is burned/tombstoned, reads refuse to serve.
         reg.burn_reference(&nft_id, &[0x01u8; 32], 1).unwrap();
         assert!(store
-            .verified_range(&reg, &holder_a, &obj, 0, 0, 4)
+            .verified_range(&reg, &holder_a, &obj, 0, first, count)
             .items
             .is_empty());
         assert_eq!(store.prune_unregistered(&reg), vec![obj]);
@@ -787,9 +764,8 @@ mod tests {
 
     #[test]
     fn bud_symbol_store_resolves_finalized_replacement_commitment() {
-        use super::super::custody::{symbol_leaf, symbol_root};
+        use super::super::custody::symbol_leaf;
         use super::super::pipeline::{prepare_public_upload, ObjectRecord};
-        use super::super::placement::{Class, Share};
         use super::super::replace::sign_replace_attestation;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
@@ -805,52 +781,20 @@ mod tests {
             b"symbol store replacement payload",
             &profile,
             &BudLimits::default(),
-            12,
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let old_key = old_up.record.commitment;
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 8,
-                    symbols: 4,
-                },
-            ),
-        ];
-        let mut reg = BudRegistry::default();
-        reg.register_object([1; 32], old_up.record.clone(), shares.clone(), 0, 50)
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], old_up.record.clone(), 0, 50)
             .unwrap();
-        for v in &validators {
-            reg.ack(&old_key, v).unwrap();
-        }
 
         let new_up = prepare_public_upload(
             b"symbol store replacement payload\0",
             &profile,
             &BudLimits::default(),
-            12,
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let leaves: Vec<(u32, [u8; 32])> = new_up.segments[0]
@@ -864,7 +808,7 @@ mod tests {
             profile,
             codec: 0,
             symbols_per_segment: new_up.record.symbols_per_segment,
-            symbol_roots: vec![symbol_root(&leaves)],
+            segments_root: new_up.record.segments_root,
         };
         let vkeys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()
@@ -877,33 +821,36 @@ mod tests {
             .collect();
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         let new_key = reg
             .replace_object(
                 (validators[0], 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
             )
             .unwrap();
-        for v in &validators {
-            reg.ack(&new_key, v).unwrap();
-        }
+        reg.ack_all(&new_key);
 
+        // The holder serves the range the rule gave it in the new object.
+        let held = reg
+            .object_view(&new_key)
+            .unwrap()
+            .holder_shares(&validators[0])[0];
+        let first = held.share.first_esi;
+        let count = held.share.symbols.min(4);
+        let end = (first + count) as usize;
         let resp = build_symbol_range_response(
             &SymbolRangeRequest {
                 object: new_key,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first,
+                count,
             },
             &leaves,
-            &new_up.segments[0][0..4],
+            &new_up.segments[0][first as usize..end],
         )
         .unwrap();
         let mut store = BudSymbolStore::default();
@@ -912,18 +859,31 @@ mod tests {
             .expect("insert_verified must resolve finalized replacement redirects");
         assert_eq!(
             store
-                .verified_range(&reg, &validators[0], &old_key, 0, 0, 4)
+                .verified_range(&reg, &validators[0], &old_key, 0, first, count)
                 .items
                 .len(),
-            4
+            count as usize
         );
         assert_eq!(
             store
-                .verified_range(&reg, &validators[0], &new_key, 0, 0, 4)
+                .verified_range(&reg, &validators[0], &new_key, 0, first, count)
                 .items
                 .len(),
-            4
+            count as usize
         );
+        // A holder the rule did not give that range cannot store it.
+        let other = reg
+            .object_view(&new_key)
+            .unwrap()
+            .live_shares(0)
+            .into_iter()
+            .find(|s| s.share.validator != validators[0])
+            .unwrap()
+            .share
+            .validator;
+        assert!(store
+            .insert_verified(&reg, &other, &new_key, 0, &resp.items)
+            .is_err());
     }
 
     #[test]

@@ -9,19 +9,18 @@
 
 use std::collections::BTreeSet;
 
-use budlum_core::bud::custody::CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS;
 use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::prepare_public_upload;
-use budlum_core::bud::placement::{Class as StorageClass, Share};
-use budlum_core::bud::registry::{BudRegistry, ShareStatus};
+use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::placement::{Class as StorageClass, Directory, Holder};
+use budlum_core::bud::registry::BudRegistry;
 use budlum_core::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use budlum_core::consensus::{MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS};
 use budlum_core::core::metrics::Metrics;
 use budlum_core::validators::handover::{
     handover_custody_assignments, handover_repair_tasks, handover_spec,
     proposer_round_for_timestamps, select_round_proposer, DutyKind, HandoverBound,
-    PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker, FINALITY_STALL_BLOCKS,
-    PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker, CUSTODY_ACK_DEADLINE_SECS,
+    FINALITY_STALL_BLOCKS, PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
 };
 use budlum_core::validators::ValidatorClass;
 
@@ -340,78 +339,61 @@ fn repair_task_handover_after_20_blocks() {
 }
 
 #[test]
-fn custody_assignment_handover_after_3_epochs() {
+fn custody_assignment_handover_after_the_ack_deadline() {
     assert_eq!(
         handover_spec(DutyKind::NewCustodyAssignment).bound,
-        HandoverBound::Epochs(CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS)
+        HandoverBound::Seconds(CUSTODY_ACK_DEADLINE_SECS)
     );
+    // Five Full custodians; the rule draws the holders from them.
     let mut registry = BudRegistry::default();
+    let directory = Directory::new(
+        (0..5u8)
+            .map(|i| Holder {
+                address: [0xA1 + i; 32],
+                class: StorageClass::Full,
+                quota_bytes: 1 << 40,
+                domain: u32::from(i),
+            })
+            .collect(),
+    );
+    registry.set_directory(directory.clone());
     let owner = [0x99; 32];
-    let v1 = [0xA1; 32];
-    let v2 = [0xA2; 32];
-    let v3 = [0xA3; 32];
 
     let payload = b"bud custody handover test payload".repeat(16);
-    let upload = prepare_public_upload(&payload, &TEST_PROFILE, &BudLimits::default(), 12).unwrap();
+    let space = committed_symbols(&TEST_PROFILE, registry.params()).unwrap();
+    let upload =
+        prepare_public_upload(&payload, &TEST_PROFILE, &BudLimits::default(), space).unwrap();
     let key = upload.record.commitment;
-    let seg_count = u64::try_from(upload.segments.len()).unwrap_or(0);
-    let shares: Vec<(u64, Share)> = (0..seg_count)
-        .flat_map(|seg| {
-            [
-                (
-                    seg,
-                    Share {
-                        validator: v1,
-                        class: StorageClass::Full,
-                        first_esi: 0,
-                        symbols: 6,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: v2,
-                        class: StorageClass::Full,
-                        first_esi: 6,
-                        symbols: 6,
-                    },
-                ),
-            ]
-        })
-        .collect();
-
     registry
-        .register_object(owner, upload.record, shares, 10, 100)
+        .register_object(owner, upload.record, 10, 100)
         .unwrap();
-    // `v1` confirms its share immediately; `v2` stays silent.
-    assert_eq!(registry.ack(&key, &v1).unwrap(), 1);
+    let placed = 10 + registry.params().placement.seed_lag_epochs;
+    registry.begin_epoch(placed, [0x3C; 32], directory);
+    let holders: Vec<[u8; 32]> = registry
+        .object_view(&key)
+        .unwrap()
+        .first_holders()
+        .into_iter()
+        .collect();
+    // The first holder confirms its share immediately; the others stay silent.
+    assert!(registry.ack(&key, &holders[0]).unwrap() > 0);
 
-    let candidates = [
-        (v1, StorageClass::Full),
-        (v2, StorageClass::Full),
-        (v3, StorageClass::Full),
-    ];
-    // Epochs 11 and 12 (< 3 epochs elapsed): no handover yet.
+    let deadline = registry.params().ack_deadline_epochs();
+    // Before the deadline: no handover yet.
     assert_eq!(
-        handover_custody_assignments(&mut registry, 12, &candidates),
+        handover_custody_assignments(&mut registry, placed + deadline - 1),
         0
     );
-
-    // Epoch 13 (3 epochs elapsed without `CustodyAck` from `v2`): hands over to `v3`.
+    // At the deadline every silent holder's assignment moves on.
     assert_eq!(
-        handover_custody_assignments(&mut registry, 13, &candidates),
-        1
+        handover_custody_assignments(&mut registry, placed + deadline),
+        holders.len() - 1
     );
-    let obj = registry.object(&key).unwrap();
-    assert!(obj
-        .shares
+    let shares = registry.shares_of(&key);
+    assert!(shares
         .iter()
-        .any(|s| s.share.validator == v1 && s.status == ShareStatus::Confirmed));
-    assert!(obj
-        .shares
-        .iter()
-        .any(|s| s.share.validator == v3 && s.status == ShareStatus::Pending));
-    assert!(!obj.shares.iter().any(|s| s.share.validator == v2));
+        .any(|s| s.share.validator == holders[0] && s.acked && s.renewal.is_none()));
+    assert!(shares.iter().any(|s| s.renewal.is_some() && !s.acked));
 }
 
 #[test]

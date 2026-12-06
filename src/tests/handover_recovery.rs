@@ -4,11 +4,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::bud::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
+use crate::bud::custody::CUSTODY_READ_TIMEOUT_MS;
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::pipeline::prepare_public_upload;
-use crate::bud::placement::{Class as StorageClass, Share};
-use crate::bud::registry::{BudRegistry, ShareStatus};
+use crate::bud::registry::BudRegistry;
 use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
@@ -18,8 +17,8 @@ use crate::validators::handover::{
     handover_custody_assignments, handover_repair_tasks, handover_spec, is_finality_stalled,
     proposer_round_for_timestamps, select_next_endpoint, select_round_proposer, DutyKind,
     HandoverBound, PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker,
-    FINALITY_STALL_BLOCKS, FINALITY_STALL_CHECKPOINTS, HANDOVER_TABLE, PROPOSER_ROUND_TIMEOUT_MS,
-    TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    CUSTODY_ACK_DEADLINE_SECS, FINALITY_STALL_BLOCKS, FINALITY_STALL_CHECKPOINTS, HANDOVER_TABLE,
+    PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
 };
 use crate::validators::ValidatorClass;
 
@@ -50,7 +49,7 @@ fn handover_table_covers_all_nine_duties_and_bounds() {
     );
     assert_eq!(
         handover_spec(DutyKind::NewCustodyAssignment).bound,
-        HandoverBound::Epochs(CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS)
+        HandoverBound::Seconds(CUSTODY_ACK_DEADLINE_SECS)
     );
     assert_eq!(
         handover_spec(DutyKind::RepairTask).bound,
@@ -111,67 +110,48 @@ fn repair_task_handover_after_20_blocks() {
 }
 
 #[test]
-fn custody_assignment_handover_after_3_epochs() {
-    let mut registry = BudRegistry::default();
+fn custody_assignment_handover_after_the_ack_deadline() {
+    let mut registry = BudRegistry::with_full_custodians(6);
     let upload = prepare_public_upload(
         &b"custody handover".repeat(20),
         &TEST_PROFILE,
         &BudLimits::default(),
-        12,
+        crate::bud::pipeline::test_space(&TEST_PROFILE),
     )
     .unwrap();
     let key = upload.record.commitment;
-    let v1 = [0x11; 32];
-    let v2 = [0x22; 32];
-    let v3 = [0x33; 32];
-    let seg_count = u64::try_from(upload.segments.len()).unwrap_or(0);
-    let shares: Vec<(u64, Share)> = (0..seg_count)
-        .flat_map(|seg| {
-            [
-                (
-                    seg,
-                    Share {
-                        validator: v1,
-                        class: StorageClass::Full,
-                        first_esi: 0,
-                        symbols: 6,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: v2,
-                        class: StorageClass::Full,
-                        first_esi: 6,
-                        symbols: 6,
-                    },
-                ),
-            ]
-        })
-        .collect();
     registry
-        .register_object([0x01; 32], upload.record, shares, 5, 50)
+        .register_object([0x01; 32], upload.record, 5, 50)
         .unwrap();
-    registry.ack(&key, &v1).unwrap();
+    let placed = registry.place_pending(5);
+    let holders: Vec<_> = registry
+        .object_view(&key)
+        .unwrap()
+        .first_holders()
+        .into_iter()
+        .collect();
+    assert!(holders.len() >= 4);
+    // One holder acknowledges; the others stay silent.
+    assert!(registry.ack(&key, &holders[0]).unwrap() > 0);
 
-    let candidates = [
-        (v1, StorageClass::Full),
-        (v2, StorageClass::Full),
-        (v3, StorageClass::Full),
-    ];
+    let deadline = registry.params().ack_deadline_epochs();
     assert_eq!(
-        handover_custody_assignments(&mut registry, 7, &candidates),
+        handover_custody_assignments(&mut registry, placed + deadline - 1),
         0
     );
-    assert_eq!(
-        handover_custody_assignments(&mut registry, 8, &candidates),
-        1
-    );
-    let obj = registry.object(&key).unwrap();
-    assert!(obj
-        .shares
+    let moved = handover_custody_assignments(&mut registry, placed + deadline);
+    assert_eq!(moved, holders.len() - 1);
+    // Every silent holder's share went to a renewal that waits for its new
+    // holder; the holder that acknowledged keeps its share.
+    let shares = registry.shares_of(&key);
+    for silent in &holders[1..] {
+        assert!(shares
+            .iter()
+            .any(|s| s.renewal.is_some() && !s.acked && s.share.validator != *silent));
+    }
+    assert!(shares
         .iter()
-        .any(|s| s.share.validator == v3 && s.status == ShareStatus::Pending));
+        .any(|s| s.share.validator == holders[0] && s.renewal.is_none()));
 }
 
 #[test]

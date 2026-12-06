@@ -510,7 +510,6 @@ impl BudRpcService {
 #[cfg(test)]
 mod upload_delivery_tests {
     use super::super::pipeline::prepare_public_upload;
-    use super::super::placement::{Class, Share};
     use super::super::registry::Registered;
     use super::super::view::MemorySymbolNetwork;
     use super::*;
@@ -559,41 +558,19 @@ mod upload_delivery_tests {
     #[test]
     fn upload_finish_can_reuse_already_custodied_public_object() {
         let content = b"same public bytes";
-        let prepared =
-            prepare_public_upload(content, &Profile::P0, &BudLimits::default(), 3).unwrap();
+        let prepared = prepare_public_upload(
+            content,
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
         let key = prepared.record.commitment;
-        let mut registry = BudRegistry::default();
+        let mut registry = BudRegistry::with_full_custodians(4);
         assert_eq!(
-            registry.register_object(
-                [1; 32],
-                prepared.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [10; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 2,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [11; 32],
-                            class: Class::Full,
-                            first_esi: 2,
-                            symbols: 1,
-                        },
-                    ),
-                ],
-                0,
-                20,
-            ),
+            registry.register_placed([1; 32], prepared.record, 0, 20),
             Ok(Registered::New(key))
         );
-        registry.ack(&key, &[10; 32]).unwrap();
-        registry.ack(&key, &[11; 32]).unwrap();
         let reply = upload_from_rpc(&mut BudRpcService::default(), &registry, content).unwrap();
         assert_eq!(reply["deduplicated_existing"], hex::encode(key));
         assert_eq!(reply["object_commitment"], hex::encode(key));
@@ -606,42 +583,21 @@ mod upload_delivery_tests {
         };
 
         let content = b"one time paid view content".repeat(4);
-        let prepared =
-            prepare_public_upload(&content, &Profile::P0, &BudLimits::default(), 4).unwrap();
+        let prepared = prepare_public_upload(
+            &content,
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
         let key = prepared.record.commitment;
-        let mut registry = BudRegistry::default();
+        let mut registry = BudRegistry::with_full_custodians(4);
         registry
-            .register_object(
-                [1; 32],
-                prepared.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [10; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 2,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [11; 32],
-                            class: Class::Full,
-                            first_esi: 2,
-                            symbols: 2,
-                        },
-                    ),
-                ],
-                0,
-                PAID_VIEW_RETENTION_EPOCHS * 3,
-            )
+            .register_placed([1; 32], prepared.record, 0, PAID_VIEW_RETENTION_EPOCHS * 3)
             .unwrap();
 
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share([10; 32], key, 0, prepared.segments[0][..2].to_vec());
-        net.store_holder_share([11; 32], key, 0, prepared.segments[0][2..].to_vec());
+        net.push_object(&registry, &key, &prepared.segments, &prepared.segment_roots);
 
         let receipt_id = [0xD3; 32];
         let payer = [2u8; 32];
@@ -769,7 +725,13 @@ mod upload_delivery_tests {
             k_max: 16,
         };
         let payload = b"rpc redirect test payload for placement and fetch ".repeat(4);
-        let up_old = prepare_public_upload(&payload, &profile, &BudLimits::default(), 16).unwrap();
+        let up_old = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let old_key = up_old.record.commitment;
 
         let raw_obj = Object::raw_public(&payload);
@@ -778,7 +740,11 @@ mod upload_delivery_tests {
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &profile).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 16 - k_raw).unwrap());
+        syms_new.extend(
+            enc_raw
+                .repair_symbols(0, crate::bud::pipeline::test_space(&profile) - k_raw)
+                .unwrap(),
+        );
         let leaves_new: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
@@ -789,49 +755,17 @@ mod upload_delivery_tests {
             commitment: new_commit,
             profile,
             codec: raw_obj.header.codec,
-            symbols_per_segment: 16,
-            symbol_roots: vec![symbol_root(&leaves_new)],
+            symbols_per_segment: crate::bud::pipeline::test_space(&profile),
+            segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
         };
 
-        let validators = [[71u8; 32], [72u8; 32], [73u8; 32]];
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: validators[0],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[1],
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: validators[2],
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-        ];
+        let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
 
-        let mut registry = BudRegistry::default();
+        let mut registry = BudRegistry::with_full_custodians(4);
         registry
-            .register_object([1; 32], up_old.record, shares.clone(), 0, 40)
+            .register_placed([1; 32], up_old.record, 0, 40)
             .unwrap();
-        for v in &validators {
-            registry.ack(&old_key, v).unwrap();
-        }
-        let validator_keys: BTreeMap<Address, Vec<u8>> = [71u8, 72, 73]
+        let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()
             .map(|v| {
                 (
@@ -840,18 +774,15 @@ mod upload_delivery_tests {
                 )
             })
             .collect();
-        let attestations: Vec<_> = [71u8, 72, 73]
+        let attestations: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record).unwrap())
             .collect();
         let new_key = registry
             .replace_object(
                 (validators[0], 10_000),
                 &old_key,
                 new_record,
-                shares,
                 &attestations,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -860,14 +791,11 @@ mod upload_delivery_tests {
                 ),
             )
             .unwrap();
-        for v in &validators {
-            registry.ack(&new_key, v).unwrap();
-        }
+        registry.ack_all(&new_key);
 
         let mut net = MemorySymbolNetwork::default();
-        net.store_holder_share(validators[0], new_key, 0, syms_new[0..6].to_vec());
-        net.store_holder_share(validators[1], new_key, 0, syms_new[6..12].to_vec());
-        net.store_holder_share(validators[2], new_key, 0, syms_new[12..16].to_vec());
+        let root_new = symbol_root(&leaves_new);
+        net.push_object(&registry, &new_key, &[syms_new], &[root_new]);
 
         let mut rpc = BudRpcService::default();
         let placement_reply = rpc
@@ -893,7 +821,7 @@ mod upload_delivery_tests {
             )
             .unwrap();
         assert_eq!(bundle_reply["object"], hex::encode(new_key));
-        assert_eq!(bundle_reply["symbol_count"], 16);
+        assert!(bundle_reply["symbol_count"].as_u64().unwrap() >= u64::from(k_raw));
     }
 
     #[test]

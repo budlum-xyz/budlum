@@ -386,7 +386,6 @@ mod tests {
     use crate::bud::grants::open_grant_key_package;
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::{Class, Share};
     use crate::crypto::hpke::HpkeKeyPair;
     use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign};
 
@@ -411,36 +410,17 @@ mod tests {
 
         let mut bud = BudRegistry::default();
         let dataset = b"curated medical sensor telemetry v3".repeat(8);
-        let up = prepare_public_upload(&dataset, &P, &BudLimits::default(), 8).expect("upload");
+        let up = prepare_public_upload(
+            &dataset,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .expect("upload");
         let cid = up.record.content_id;
         let obj_key = up.record.commitment;
-        bud.register_object(
-            seller.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [3u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [4u8; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            40,
-        )
-        .expect("register");
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
         let nft_id = [0x99u8; 32];
         bud.bind_nft(nft_id, seller.0, Some(seller.0), &obj_key)
             .expect("bind nft");

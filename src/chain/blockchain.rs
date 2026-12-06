@@ -15193,8 +15193,10 @@ mod bond_and_reorg_tests {
         use crate::bud::custody::symbol_leaf;
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
-        use crate::bud::placement::{Class, Share};
-        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::bud::registry::BudRegistry;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
         use crate::bud::view::view_from_network;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -15207,60 +15209,14 @@ mod bond_and_reorg_tests {
             k_max: 16,
         };
         let payload = b"durable verified bud blockchain storage test";
-        let up = prepare_public_upload(payload, &profile, &BudLimits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let obj = up.record.commitment;
-        let holder_a = [0x61u8; 32];
-        let holder_b = [0x62u8; 32];
-        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
-        let items_a = build_symbol_range_response(
-            &SymbolRangeRequest {
-                object: obj,
-                segment: 0,
-                first_esi: 0,
-                count: 4,
-            },
-            &leaves,
-            &up.segments[0][0..4],
-        )
-        .unwrap()
-        .items;
-        let items_b = build_symbol_range_response(
-            &SymbolRangeRequest {
-                object: obj,
-                segment: 0,
-                first_esi: 4,
-                count: 4,
-            },
-            &leaves,
-            &up.segments[0][4..8],
-        )
-        .unwrap()
-        .items;
-
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
-
         let storage = Storage::new(db_path).expect("storage");
         let mut chain = Blockchain::new(
             Arc::new(crate::consensus::pow::PoWEngine::new(0)),
@@ -15268,26 +15224,71 @@ mod bond_and_reorg_tests {
             45262,
             None,
         );
+        chain
+            .state
+            .bud
+            .set_directory(BudRegistry::full_directory(4));
         let root_before = chain.state.calculate_state_root();
         chain
             .state
             .bud
-            .register_object([0x05u8; 32], up.record.clone(), shares.clone(), 0, 50)
+            .register_placed([0x05u8; 32], up.record.clone(), 0, 50)
             .unwrap();
         let root_after_reg = chain.state.calculate_state_root();
         assert_ne!(root_before, root_after_reg);
+
+        // Two holders of segment 0, as the rule drew them, receive their ranges.
+        let seg0: Vec<_> = chain
+            .state
+            .bud
+            .shares_of(&obj)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .collect();
+        let held = |i: usize| {
+            let share = seg0[i].share;
+            (
+                share.validator,
+                share.first_esi,
+                share.symbols.min(MAX_SYMBOLS_PER_REQUEST),
+            )
+        };
+        let (holder_a, first_a, count_a) = held(0);
+        let (holder_b, first_b, count_b) = held(1);
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let path = up.segment_path(0).unwrap();
+        let items_for = |first: u32, count: u32| {
+            build_symbol_range_response_with_path(
+                &SymbolRangeRequest {
+                    object: obj,
+                    segment: 0,
+                    first_esi: first,
+                    count,
+                },
+                &leaves,
+                &path,
+                &up.segments[0][first as usize..(first + count) as usize],
+            )
+            .unwrap()
+            .items
+        };
+        let items_a = items_for(first_a, count_a);
+        let items_b = items_for(first_b, count_b);
 
         assert_eq!(
             chain
                 .store_verified_bud_symbols(&holder_a, &obj, 0, &items_a)
                 .unwrap(),
-            4
+            count_a as usize
         );
         assert_eq!(
             chain
                 .store_verified_bud_symbols(&holder_b, &obj, 0, &items_b)
                 .unwrap(),
-            4
+            count_b as usize
         );
         // Node-local symbol ingestion never perturbs consensus state_root.
         assert_eq!(chain.state.calculate_state_root(), root_after_reg);
@@ -15311,12 +15312,16 @@ mod bond_and_reorg_tests {
         chain2
             .state
             .bud
-            .register_object([0x05u8; 32], up.record, shares, 0, 50)
+            .set_directory(BudRegistry::full_directory(4));
+        chain2
+            .state
+            .bud
+            .register_placed([0x05u8; 32], up.record.clone(), 0, 50)
             .unwrap();
         let fetched = chain2
-            .fetch_verified_bud_symbols(&holder_a, &obj, 0, 0, 4)
+            .fetch_verified_bud_symbols(&holder_a, &obj, 0, first_a, count_a)
             .unwrap();
-        assert_eq!(fetched.items.len(), 4);
+        assert_eq!(fetched.items.len(), count_a as usize);
         assert_eq!(
             view_from_network(&chain2.state.bud, &obj, None, &chain2.bud_symbol_source()).unwrap(),
             payload
@@ -15329,7 +15334,7 @@ mod bond_and_reorg_tests {
             .put_bud_verified_symbols(&holder_a, &obj, 0, &bad_items[..1])
             .unwrap();
         let err = chain2
-            .fetch_verified_bud_symbols(&holder_a, &obj, 0, 0, 4)
+            .fetch_verified_bud_symbols(&holder_a, &obj, 0, first_a, count_a)
             .unwrap_err();
         assert!(err.contains("Merkle verification"), "unexpected err: {err}");
     }
@@ -15342,7 +15347,6 @@ mod bond_and_reorg_tests {
         let db_path = dir.path().to_str().expect("utf-8");
         let payload = b"unconfirmed expired object persisted symbols cleanup".repeat(4);
         let holder_a = [0x61u8; 32];
-        let holder_b = [0x62u8; 32];
         let p = crate::bud::limits::Profile {
             id: 0,
             qr_version: 40,
@@ -15354,30 +15358,10 @@ mod bond_and_reorg_tests {
             &payload,
             &p,
             &crate::bud::limits::BudLimits::default(),
-            8,
+            crate::bud::pipeline::test_space(&p),
         )
         .expect("prepare upload");
         let obj = up.record.commitment;
-        let shares = vec![
-            (
-                0,
-                crate::bud::placement::Share {
-                    validator: holder_a,
-                    class: crate::bud::placement::Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                crate::bud::placement::Share {
-                    validator: holder_b,
-                    class: crate::bud::placement::Class::Full,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
         let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
             .iter()
             .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
@@ -15411,7 +15395,11 @@ mod bond_and_reorg_tests {
         chain
             .state
             .bud
-            .register_object([0x07u8; 32], up.record, shares, 0, 1)
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        chain
+            .state
+            .bud
+            .register_object([0x07u8; 32], up.record, 0, 1)
             .expect("register");
         storage
             .put_bud_verified_symbols(&holder_a, &obj, 0, &items_a)

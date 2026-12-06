@@ -3931,6 +3931,26 @@ impl BudRegistry {
         epoch
     }
 
+    /// Register `record` for `owner` at `epoch`, draw its placement and have
+    /// every holder acknowledge. A registry with no custodians installed
+    /// gets the four Full custodians of [`Self::full_directory`] first.
+    pub(crate) fn register_placed(
+        &mut self,
+        owner: Address,
+        record: ObjectRecord,
+        epoch: u64,
+        lifetime_epochs: u64,
+    ) -> Result<Registered, RegistryError> {
+        if self.directory.full_count() == 0 {
+            self.directory = Self::full_directory(4);
+        }
+        let out = self.register_object(owner, record, epoch, lifetime_epochs)?;
+        if let Registered::New(key) = out {
+            self.ack_all(&key);
+        }
+        Ok(out)
+    }
+
     /// Acknowledge every first-placement holder of `key`, drawing its
     /// placement first if it is still pending.
     pub(crate) fn ack_all(&mut self, key: &ObjectKey) {
@@ -3957,7 +3977,6 @@ impl BudRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::super::custody::prove;
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::{prepare_public_upload, PreparedUpload};
     use super::*;
@@ -4052,6 +4071,24 @@ mod tests {
         let mut without_index = registry.clone();
         without_index.public_index.remove(&digest);
         assert_ne!(without_index.state_root(), registry.state_root());
+
+        // Every custody field the epoch step reads is under the root.
+        assert_entry_changes_root("segments root", &registry, &key, |e| {
+            e.record.segments_root[0] ^= 1;
+        });
+        assert_entry_changes_root("holder flag", &registry, &key, |e| {
+            e.custody.flags.insert(
+                addr(10),
+                HolderFlag::Suspect {
+                    since: 1,
+                    misses: 1,
+                },
+            );
+        });
+        assert_entry_changes_root("repair cursor", &registry, &key, |e| {
+            e.custody.cursors.insert(0, 99);
+        });
+        assert_entry_changes_root("expiry", &registry, &key, |e| e.expires_at += 1);
 
         // Even an inconsistent snapshot must not hide orphaned state.
         let empty = BudRegistry::with_full_custodians(4);

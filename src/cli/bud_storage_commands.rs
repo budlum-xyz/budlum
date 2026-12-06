@@ -495,30 +495,43 @@ mod tests {
         k_max: 16,
     };
 
+    /// Draw the placement of `key`, registered at `epoch`, have its holders
+    /// acknowledge, and push every holder its share and segment roots.
+    fn place_and_push(
+        bud: &mut BudRegistry,
+        net: &mut MemorySymbolNetwork,
+        key: &ObjectKey,
+        epoch: u64,
+        finished: &FinishedUploadSession,
+    ) -> usize {
+        bud.place_pending(epoch);
+        bud.ack_all(key);
+        net.store_segment_roots(*key, &finished.segment_roots);
+        let view = bud.object_view(key).unwrap();
+        let mut pushed = 0;
+        for seg in 0..view.segments() {
+            for live in view.live_shares(seg) {
+                let start = live.share.first_esi as usize;
+                let end = start + live.share.symbols as usize;
+                net.store_holder_share(
+                    live.share.validator,
+                    *key,
+                    seg,
+                    finished.segments[seg as usize][start..end].to_vec(),
+                );
+                pushed += 1;
+            }
+        }
+        pushed
+    }
+
     #[test]
     fn cli_storage_upload_view_round_trip() {
         let mut sessions = UploadSessionManager::new(BudLimits::default());
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
 
         let uploader = [0x42; 32];
         let payload = b"bud cli streaming upload and view round trip".repeat(8);
-        let candidates: Vec<Candidate> = (0..4u8)
-            .map(|i| Candidate {
-                validator: [10 + i; 32],
-                account: [10 + i; 32],
-                class: Class::Full,
-                stake: 5_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            })
-            .collect();
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 6,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-
         let finished = cli_storage_upload(
             &mut sessions,
             &bud,
@@ -531,26 +544,14 @@ mod tests {
                 now_secs: 100,
             },
             &payload,
-            &row,
-            &candidates,
         )
         .unwrap();
 
         let key = finished.record.commitment;
         let nft_id = [0x88; 32];
-        let shares = match &finished.unsigned_tx {
-            BudTx::RegisterObject { shares, .. } => shares.clone(),
-            _ => panic!("expected RegisterObject"),
-        };
+        apply_bud_tx(&mut bud, uploader, finished.unsigned_tx.clone(), 1).unwrap();
         let mut net = MemorySymbolNetwork::default();
-        for (seg_idx, sh) in &shares {
-            let seg_syms = &finished.segments[usize::try_from(*seg_idx).unwrap()];
-            let start = usize::try_from(sh.first_esi).unwrap();
-            let end = start + usize::try_from(sh.symbols).unwrap();
-            net.store_holder_share(sh.validator, key, *seg_idx, seg_syms[start..end].to_vec());
-        }
-
-        apply_bud_tx(&mut bud, uploader, finished.unsigned_tx, 1).unwrap();
+        place_and_push(&mut bud, &mut net, &key, 1, &finished);
         bud.bind_nft(nft_id, uploader, Some(uploader), &key)
             .unwrap();
 
@@ -560,25 +561,9 @@ mod tests {
 
     #[test]
     fn cli_storage_optical_upload_and_view_round_trip() {
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let uploader = [0x43; 32];
         let payload = b"bud cli g5 optical two-path upload and view round trip".to_vec();
-        let candidates: Vec<Candidate> = (0..4u8)
-            .map(|i| Candidate {
-                validator: [20 + i; 32],
-                account: [20 + i; 32],
-                class: Class::Full,
-                stake: 5_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            })
-            .collect();
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 6,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
         let params = CliUploadParams {
             uploader,
             signing_chain_id: 45261,
@@ -588,10 +573,11 @@ mod tests {
             now_secs: 100,
         };
         let (prepared, video_commitment, tx) =
-            cli_storage_upload_optical(&params, &payload, &row, &candidates).unwrap();
+            cli_storage_upload_optical(&params, &payload, bud.params()).unwrap();
         assert_ne!(video_commitment, [0u8; 32]);
         let key = prepared.record.commitment;
         apply_bud_tx(&mut bud, uploader, tx, 1).unwrap();
+        bud.place_pending(1);
 
         let selected = bud_codec::select(&payload);
         let object =
@@ -668,37 +654,22 @@ mod tests {
                 self.inner
                     .fetch_holder_symbols(holder, object, segment, first_esi, count)
             }
+
+            fn fetch_segment_path(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &ObjectKey,
+                segment: u64,
+            ) -> Option<([u8; 32], Vec<crate::bud::custody::PathStep>)> {
+                self.inner.fetch_segment_path(holder, object, segment)
+            }
         }
 
         let uploader = [0x41; 32];
         let mut sessions = UploadSessionManager::new(BudLimits::default());
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let mut net = MemorySymbolNetwork::default();
         let payload = b"single pass cli storage view".repeat(4);
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 4,
-            n_mobile: 1,
-            s_mobile: 2,
-        };
-        let mut candidates: Vec<Candidate> = (0..2u8)
-            .map(|i| Candidate {
-                validator: [10 + i; 32],
-                account: [10 + i; 32],
-                class: Class::Full,
-                stake: 5_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            })
-            .collect();
-        candidates.push(Candidate {
-            validator: [12; 32],
-            account: [12; 32],
-            class: Class::Mobile,
-            stake: 1_000,
-            free_quota_bytes: u64::MAX,
-            network: None,
-        });
         let finished = cli_storage_upload(
             &mut sessions,
             &bud,
@@ -711,25 +682,11 @@ mod tests {
                 now_secs: 100,
             },
             &payload,
-            &row,
-            &candidates,
         )
         .unwrap();
         let key = finished.record.commitment;
-        if let BudTx::RegisterObject { shares, .. } = &finished.unsigned_tx {
-            for (seg, sh) in shares {
-                let start = sh.first_esi as usize;
-                let end = start + sh.symbols as usize;
-                net.store_holder_share(
-                    sh.validator,
-                    key,
-                    *seg,
-                    finished.segments[*seg as usize][start..end].to_vec(),
-                );
-            }
-        }
-        apply_bud_tx(&mut bud, uploader, finished.unsigned_tx, 1).unwrap();
-        let expected_shares = bud.object(&key).unwrap().shares.len();
+        apply_bud_tx(&mut bud, uploader, finished.unsigned_tx.clone(), 1).unwrap();
+        let expected_shares = place_and_push(&mut bud, &mut net, &key, 1, &finished);
         let counting = CountingNetwork {
             inner: &net,
             calls: AtomicUsize::new(0),

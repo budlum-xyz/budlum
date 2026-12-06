@@ -385,13 +385,26 @@ mod tests {
     use libp2p::request_response::Codec;
 
     use super::*;
-    use crate::bud::custody::{symbol_leaf, symbol_root};
+    use crate::bud::custody::{prove_segment_root, segments_root, symbol_leaf, symbol_root};
     use crate::bud::fountain::Symbol;
+    use crate::bud::registry::SegmentSpace;
     use crate::bud::symbol_protocol::{
-        build_symbol_range_response, CUSTODY_PROTOCOL_ID, SYMBOLS_PROTOCOL_ID,
+        build_symbol_range_response, build_symbol_range_response_with_path, CUSTODY_PROTOCOL_ID,
+        SYMBOLS_PROTOCOL_ID,
     };
 
-    type SampleSymbols = (Vec<Symbol>, Vec<(u32, [u8; 32])>, SymbolRoot);
+    type SampleSymbols = (Vec<Symbol>, Vec<(u32, [u8; 32])>, ObjectRoots);
+
+    /// A one-segment object's response for `range`, with the segment root's
+    /// path to the segments root in every proof.
+    fn respond(
+        range: &SymbolRangeRequest,
+        leaves: &[(u32, [u8; 32])],
+        syms: &[Symbol],
+    ) -> SymbolRangeResponse {
+        let path = prove_segment_root(&[symbol_root(leaves)], 0).unwrap();
+        build_symbol_range_response_with_path(range, leaves, &path, syms).unwrap()
+    }
 
     fn sample_symbols() -> SampleSymbols {
         let syms: Vec<Symbol> = (0..4u32)
@@ -403,14 +416,13 @@ mod tests {
             .collect();
         let leaves: Vec<(u32, [u8; 32])> =
             syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-        let root = SymbolRoot {
-            segment: 0,
-            root: symbol_root(&leaves),
-            first_esi: 0,
-            count: 4,
-            settled: false,
+        let roots = ObjectRoots {
+            segments_root: segments_root(&[symbol_root(&leaves)]),
+            segments: 1,
+            symbols_per_segment: 4,
+            spaces: Vec::new(),
         };
-        (syms, leaves, root)
+        (syms, leaves, roots)
     }
 
     #[tokio::test]
@@ -458,7 +470,7 @@ mod tests {
             .await
             .is_err());
 
-        let range_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
+        let range_resp = respond(&req.range, &leaves, &syms);
         let resp = BudSymbolsResponse::Symbols(range_resp);
         let mut resp_wire = Vec::new();
         codec
@@ -469,7 +481,7 @@ mod tests {
             .read_response(&proto, &mut Cursor::new(resp_wire))
             .await
             .unwrap();
-        let verified = verify_bud_symbols_response(&req, &decoded_resp, 128, &[root]).unwrap();
+        let verified = verify_bud_symbols_response(&req, &decoded_resp, 128, &root).unwrap();
         assert_eq!(verified.len(), 2);
 
         // Forged bincode count header must fail without allocating.
@@ -493,19 +505,19 @@ mod tests {
                 count: 2,
             },
         };
-        let mut range_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
+        let mut range_resp = respond(&req.range, &leaves, &syms);
         range_resp.items[0].symbol.data[90] ^= 0xFF;
         let err = verify_bud_symbols_response(
             &req,
             &BudSymbolsResponse::Symbols(range_resp.clone()),
             128,
-            &[root],
+            &root,
         )
         .unwrap_err();
         assert!(err.contains("Merkle"), "{err}");
 
         // Valid custody push codec + receipt verification.
-        let valid_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
+        let valid_resp = respond(&req.range, &leaves, &syms);
         let push_req = BudCustodyRequest {
             holder: [5; 32],
             object: [6; 32],
@@ -569,12 +581,18 @@ mod tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let repaired_root = SymbolRoot {
-            segment: 0,
-            root: symbol_root(&leaves),
-            first_esi: 10,
-            count: 4,
-            settled: false,
+        // A space the chain opened after the committed one ran out: its root
+        // is on chain, so the proofs carry no segment path.
+        let repaired_root = ObjectRoots {
+            segments_root: [0xAB; 32],
+            segments: 1,
+            symbols_per_segment: 10,
+            spaces: vec![SegmentSpace {
+                segment: 0,
+                root: symbol_root(&leaves),
+                first_esi: 10,
+                count: 4,
+            }],
         };
         let req = BudSymbolsRequest {
             holder: [7; 32],
@@ -590,7 +608,7 @@ mod tests {
             &req,
             &BudSymbolsResponse::Symbols(resp),
             128,
-            &[repaired_root],
+            &repaired_root,
         )
         .unwrap();
         assert_eq!(verified.len(), 2);
@@ -641,7 +659,7 @@ mod tests {
             .await
             .is_err());
         let empty = BudSymbolsResponse::Symbols(SymbolRangeResponse { items: Vec::new() });
-        assert!(verify_bud_symbols_response(&req, &empty, 128, &[root])
+        assert!(verify_bud_symbols_response(&req, &empty, 128, &root)
             .unwrap_err()
             .contains("overflow"));
     }

@@ -117,6 +117,13 @@ impl PreparedUpload {
     }
 }
 
+/// The symbols a segment of `profile` commits under the default parameters.
+#[cfg(test)]
+pub(crate) fn test_space(profile: &Profile) -> u32 {
+    committed_symbols(profile, &super::params::BudParams::default())
+        .expect("every test profile fits the protocol ceiling")
+}
+
 /// The symbols an uploader commits per segment on a chain with `params`:
 /// the repair space of the largest segment of `profile`.
 ///

@@ -7,14 +7,15 @@
 //! redirect once the new object carries the content.
 //!
 //! The new records here are built by hand from a real upload: the registry
-//! checks the record's shape (segments, roots, placement, codec, content id),
-//! not the payload bytes, so a test can name a second representation without
-//! coding one. The end-to-end door test does the same through the executor.
+//! checks the record's shape (segments, segments root, committed space, codec,
+//! content id), not the payload bytes, so a test can name a second
+//! representation without coding one. Both objects are placed by rule. The
+//! end-to-end door test does the same through the executor.
 
 use crate::bud::content_id::{ContentId, ContentKey};
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::pipeline::{prepare_public_upload, ObjectRecord};
-use crate::bud::placement::{Class, Share};
+use crate::bud::placement::{Class, Directory, Holder};
 use crate::bud::registry::{BudQuery, BudRegistry, ObjectKey, RegistryError};
 use crate::bud::replace::{sign_replace_attestation, ReplaceAttestation, ReplaceError};
 use crate::bud::tx::{apply_with_validators_and_nft_owner, Applied, BudTx};
@@ -36,10 +37,13 @@ const P: Profile = Profile {
 
 /// The uploader.
 const OWNER: u8 = 1;
-/// The three Full validators of the placement group.
+/// The four Full holders of the custody directory.
 const FULL_A: u8 = 10;
 const FULL_B: u8 = 11;
 const FULL_C: u8 = 12;
+const FULL_D: u8 = 13;
+/// A Mobile holder of the directory.
+const MOBILE: u8 = 14;
 /// An address that is in no placement group.
 const OUTSIDER: u8 = 99;
 
@@ -47,34 +51,13 @@ fn addr(b: u8) -> [u8; 32] {
     [b; 32]
 }
 
-/// Three Full holders of four symbols each, on every segment.
-fn placement(segments: u64) -> Vec<(u64, Share)> {
-    (0..segments)
-        .flat_map(|segment| {
-            [FULL_A, FULL_B, FULL_C]
-                .into_iter()
-                .enumerate()
-                .map(move |(h, v)| {
-                    (
-                        segment,
-                        Share {
-                            validator: [v; 32],
-                            class: Class::Full,
-                            first_esi: (h as u32) * 4,
-                            symbols: 4,
-                        },
-                    )
-                })
-        })
-        .collect()
-}
-
-/// A real upload of `content`: its record and its placement.
-fn upload(content: &[u8]) -> (ObjectRecord, Vec<(u64, Share)>) {
-    let up = prepare_public_upload(content, &P, &BudLimits::default(), 12)
-        .expect("the test content is inside every limit");
-    let shares = placement(up.segments.len() as u64);
-    (up.record, shares)
+/// A real upload of `content`, committing the default repair space.
+fn upload(content: &[u8]) -> ObjectRecord {
+    let space =
+        crate::bud::pipeline::committed_symbols(&P, &crate::bud::BudParams::default()).unwrap();
+    prepare_public_upload(content, &P, &BudLimits::default(), space)
+        .expect("the test content is inside every limit")
+        .record
 }
 
 /// The same record as a second representation: another open codec, another
@@ -89,7 +72,7 @@ fn recoded(old: &ObjectRecord, commitment: u8, extra: u64) -> ObjectRecord {
 }
 
 fn validator_keys() -> BTreeMap<[u8; 32], Vec<u8>> {
-    [FULL_A, FULL_B, FULL_C]
+    [FULL_A, FULL_B, FULL_C, FULL_D]
         .into_iter()
         .map(|v| {
             let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap();
@@ -114,32 +97,24 @@ fn apply(
     )
 }
 
-/// Three distinct placement-group ML-DSA-65 attestations over
-/// `(old, new_record, new_shares)`: the quorum covers the placement the
-/// transaction commits, not only the record.
-fn attestations(
-    old: &ObjectKey,
-    new_record: &ObjectRecord,
-    new_shares: &[(u64, Share)],
-) -> Vec<ReplaceAttestation> {
+/// Three distinct Full holders of the old object sign `(old, new_record)`.
+/// The new object is placed by rule, so the quorum covers the record alone.
+fn attestations(old: &ObjectKey, new_record: &ObjectRecord) -> Vec<ReplaceAttestation> {
     [FULL_A, FULL_B, FULL_C]
         .into_iter()
-        .map(|v| sign_replace_attestation(addr(v), &[v; 32], old, new_record, new_shares).unwrap())
+        .map(|v| sign_replace_attestation(addr(v), &[v; 32], old, new_record).unwrap())
         .collect()
 }
 
-/// A registry holding one registered object.
-fn registered(content: &[u8]) -> (BudRegistry, ObjectKey, ObjectRecord, Vec<(u64, Share)>) {
-    let (record, shares) = upload(content);
-    let key = record.commitment;
-    let mut r = BudRegistry::default();
+/// Register `record` for `owner` at epoch 0 on `r`, draw its placement and
+/// have every holder acknowledge.
+fn register_placed(r: &mut BudRegistry, owner: u8, record: &ObjectRecord) {
     assert!(matches!(
         apply(
-            &mut r,
-            addr(OWNER),
+            r,
+            addr(owner),
             BudTx::RegisterObject {
                 record: record.clone(),
-                shares: shares.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
             },
@@ -147,7 +122,18 @@ fn registered(content: &[u8]) -> (BudRegistry, ObjectKey, ObjectRecord, Vec<(u64
         ),
         Ok(Applied::Registered(_))
     ));
-    (r, key, record, shares)
+    r.place_pending(0);
+    r.ack_all(&record.commitment);
+}
+
+/// A registry over four Full holders holding one registered, placed and
+/// acknowledged object.
+fn registered(content: &[u8]) -> (BudRegistry, ObjectKey, ObjectRecord) {
+    let record = upload(content);
+    let key = record.commitment;
+    let mut r = BudRegistry::with_full_custodians(4);
+    register_placed(&mut r, OWNER, &record);
+    (r, key, record)
 }
 
 fn storage_tx(from: Address, nonce: u64, fee: u64, inner: BudTx) -> Transaction {
@@ -167,11 +153,11 @@ fn storage_tx(from: Address, nonce: u64, fee: u64, inner: BudTx) -> Transaction 
 /// sizes recorded and the references on the object that carries the content.
 #[test]
 fn bud_object_replacement() {
-    let (mut r, old, record, _) = registered(b"T22 object replacement");
+    let (mut r, old, record) = registered(b"T22 object replacement");
     let root_before = r.state_root();
     let new_record = recoded(&record, 0x77, 40);
     let new = new_record.commitment;
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     assert_eq!(
         apply(
             &mut r,
@@ -179,7 +165,6 @@ fn bud_object_replacement() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record,
-                new_shares: placement(1),
                 attestations: atts,
                 proposer_stake: 100_000,
             },
@@ -213,10 +198,9 @@ fn bud_object_replacement() {
 
 #[test]
 fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
-    let (mut r, old, record, _) = registered(b"a replacement keeps this content");
+    let (mut r, old, record) = registered(b"a replacement keeps this content");
     let new_record = recoded(&record, 0xA5, 64);
     let new = new_record.commitment;
-    let _shares = placement(1);
     assert!(matches!(
         crate::bud::tx::apply_with_validators_and_nft_owner(
             &mut r,
@@ -231,7 +215,7 @@ fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
         ),
         Ok(Applied::Bound)
     ));
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     assert_eq!(
         apply(
             &mut r,
@@ -239,7 +223,6 @@ fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record,
-                new_shares: placement(1),
                 attestations: atts,
                 proposer_stake: 100_000,
             },
@@ -262,26 +245,27 @@ fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
 
 #[test]
 fn bud_object_replacement_keeps_the_old_shares_until_the_new_ones_are_confirmed() {
-    let (mut r, old, record, _) = registered(b"shares do not move before the ack");
+    let (mut r, old, record) = registered(b"shares do not move before the ack");
     let new_record = recoded(&record, 0xB4, 32);
     let new = new_record.commitment;
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     apply(
         &mut r,
         addr(FULL_A),
         BudTx::ReplaceObject {
             old_object: old,
             new_record,
-            new_shares: placement(1),
             attestations: atts,
             proposer_stake: 100_000,
         },
         1,
     )
     .unwrap();
+    // The new object is placed at its seed epoch like any registration.
+    r.place_pending(1);
     let pending = "one holder confirmed, so the old shares stay";
     assert_eq!(
-        apply(&mut r, addr(FULL_A), BudTx::CustodyAck { object: new }, 2),
+        apply(&mut r, addr(FULL_A), BudTx::CustodyAck { object: new }, 4),
         Ok(Applied::Acked(1))
     );
     assert!(
@@ -289,13 +273,15 @@ fn bud_object_replacement_keeps_the_old_shares_until_the_new_ones_are_confirmed(
         "{pending}: a partial confirmation releases nothing"
     );
     assert_eq!(r.replacement(&old).map(|x| x.finalized), Some(false));
-    assert_eq!(
-        apply(&mut r, addr(FULL_B), BudTx::CustodyAck { object: new }, 2),
-        Ok(Applied::Acked(1))
-    );
+    for holder in [FULL_B, FULL_C] {
+        assert_eq!(
+            apply(&mut r, addr(holder), BudTx::CustodyAck { object: new }, 4),
+            Ok(Applied::Acked(1))
+        );
+    }
     assert!(r.object(&old).is_some(), "one holder is still pending");
     assert_eq!(
-        apply(&mut r, addr(FULL_C), BudTx::CustodyAck { object: new }, 2),
+        apply(&mut r, addr(FULL_D), BudTx::CustodyAck { object: new }, 4),
         Ok(Applied::Acked(1))
     );
     assert!(
@@ -318,17 +304,16 @@ fn bud_object_replacement_keeps_the_old_shares_until_the_new_ones_are_confirmed(
 
 #[test]
 fn bud_pending_replacement_expiry_does_not_release_old_shares() {
-    let (mut r, old, record, _) = registered(b"expiry is not an acknowledgement");
+    let (mut r, old, record) = registered(b"expiry is not an acknowledgement");
     let new_record = recoded(&record, 0xB5, 24);
     let new = new_record.commitment;
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     apply(
         &mut r,
         addr(FULL_A),
         BudTx::ReplaceObject {
             old_object: old,
             new_record,
-            new_shares: placement(1),
             attestations: atts,
             proposer_stake: 100_000,
         },
@@ -336,6 +321,7 @@ fn bud_pending_replacement_expiry_does_not_release_old_shares() {
     )
     .unwrap();
     r.renew(&new, 10).expect("keep the replacement live");
+    r.place_pending(1);
 
     let expired = r.expire(101);
     assert!(
@@ -348,7 +334,7 @@ fn bud_pending_replacement_expiry_does_not_release_old_shares() {
     );
     assert_eq!(r.replacement(&old).map(|x| x.finalized), Some(false));
 
-    for holder in [FULL_A, FULL_B, FULL_C] {
+    for holder in [FULL_A, FULL_B, FULL_C, FULL_D] {
         apply(&mut r, addr(holder), BudTx::CustodyAck { object: new }, 102).unwrap();
     }
     assert!(r.object(&old).is_none());
@@ -357,10 +343,10 @@ fn bud_pending_replacement_expiry_does_not_release_old_shares() {
 
 #[test]
 fn bud_object_replacement_refuses_different_content() {
-    let (mut r, old, record, _) = registered(b"the replacement must carry the same bytes");
+    let (mut r, old, record) = registered(b"the replacement must carry the same bytes");
     let mut other = recoded(&record, 0xC3, 0);
     other.content_id = ContentId::public(b"some other content entirely");
-    let atts = attestations(&old, &other, &placement(1));
+    let atts = attestations(&old, &other);
     assert_eq!(
         apply(
             &mut r,
@@ -368,7 +354,6 @@ fn bud_object_replacement_refuses_different_content() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record: other,
-                new_shares: placement(1),
                 attestations: atts,
                 proposer_stake: 100_000,
             },
@@ -384,33 +369,32 @@ fn bud_object_replacement_refuses_different_content() {
 
 #[test]
 fn bud_object_replacement_needs_a_full_validator_of_the_group() {
-    // The proposer's class is the class of its share in the old placement: a
-    // Mobile holder of the same object may not propose.
-    let (record, _) = upload(b"only the placement group proposes");
-    let mut mobile_shares = placement(1);
-    for (_, share) in &mut mobile_shares {
-        if share.validator == [FULL_B; 32] {
-            share.class = Class::Mobile;
-        }
-    }
+    // The proposer must be a Full holder of the old placement: a Mobile
+    // holder of the directory may not propose, nor may an outsider.
+    let record = upload(b"only the placement group proposes");
+    let mut holders: Vec<Holder> = [FULL_A, FULL_B, FULL_C, FULL_D]
+        .into_iter()
+        .map(|v| Holder {
+            address: addr(v),
+            class: Class::Full,
+            quota_bytes: 1 << 40,
+            domain: 0,
+        })
+        .collect();
+    holders.push(Holder {
+        address: addr(MOBILE),
+        class: Class::Mobile,
+        quota_bytes: 1 << 30,
+        domain: 0,
+    });
     let mut r = BudRegistry::default();
-    apply(
-        &mut r,
-        addr(OWNER),
-        BudTx::RegisterObject {
-            record: record.clone(),
-            shares: mobile_shares,
-            lifetime_epochs: 100,
-            gateway: None,
-        },
-        0,
-    )
-    .unwrap();
+    r.set_directory(Directory::new(holders));
+    register_placed(&mut r, OWNER, &record);
     let old = record.commitment;
     let new_record = recoded(&record, 0xD2, 8);
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     let root = r.state_root();
-    for proposer in [OUTSIDER, FULL_B] {
+    for proposer in [OUTSIDER, MOBILE] {
         assert_eq!(
             apply(
                 &mut r,
@@ -418,7 +402,6 @@ fn bud_object_replacement_needs_a_full_validator_of_the_group() {
                 BudTx::ReplaceObject {
                     old_object: old,
                     new_record: new_record.clone(),
-                    new_shares: placement(1),
                     attestations: atts.clone(),
                     proposer_stake: 100_000,
                 },
@@ -436,26 +419,15 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
     let key = ContentKey([3; 32]);
     let content = b"sealed content is re-coded only by its owner";
     let content_id = ContentId::sealed(&key, content);
-    let mut record = upload(content).0;
+    let mut record = upload(content);
     record.content_id = content_id;
     record.commitment = [0xE1; 32];
     let old = record.commitment;
-    let mut r = BudRegistry::default();
-    apply(
-        &mut r,
-        addr(OWNER),
-        BudTx::RegisterObject {
-            record: record.clone(),
-            shares: placement(1),
-            lifetime_epochs: 100,
-            gateway: None,
-        },
-        0,
-    )
-    .unwrap();
+    let mut r = BudRegistry::with_full_custodians(4);
+    register_placed(&mut r, OWNER, &record);
     let mut new_record = recoded(&record, 0xE2, 16);
     new_record.content_id = content_id;
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     assert_eq!(
         apply(
             &mut r,
@@ -463,7 +435,6 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record: new_record.clone(),
-                new_shares: placement(1),
                 attestations: atts.clone(),
                 proposer_stake: 100_000,
             },
@@ -479,7 +450,6 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record,
-                new_shares: placement(1),
                 attestations: atts,
                 proposer_stake: 100_000,
             },
@@ -491,16 +461,15 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
 
 #[test]
 fn bud_object_replacement_refuses_a_second_proposal() {
-    let (mut r, old, record, _) = registered(b"one replacement at a time");
+    let (mut r, old, record) = registered(b"one replacement at a time");
     let first = recoded(&record, 0xF1, 8);
-    let first_atts = attestations(&old, &first, &placement(1));
+    let first_atts = attestations(&old, &first);
     apply(
         &mut r,
         addr(FULL_A),
         BudTx::ReplaceObject {
             old_object: old,
             new_record: first,
-            new_shares: placement(1),
             attestations: first_atts,
             proposer_stake: 100_000,
         },
@@ -508,7 +477,7 @@ fn bud_object_replacement_refuses_a_second_proposal() {
     )
     .unwrap();
     let second = recoded(&record, 0xF2, 16);
-    let second_atts = attestations(&old, &second, &placement(1));
+    let second_atts = attestations(&old, &second);
     assert_eq!(
         apply(
             &mut r,
@@ -516,7 +485,6 @@ fn bud_object_replacement_refuses_a_second_proposal() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record: second,
-                new_shares: placement(1),
                 attestations: second_atts,
                 proposer_stake: 100_000,
             },
@@ -536,24 +504,13 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
     let key = ContentKey([5; 32]);
     let content = b"a sealed object named twice";
     let content_id = ContentId::sealed(&key, content);
-    let (mut r, old, record, shares) = {
-        let mut record = upload(content).0;
+    let (mut r, old, record) = {
+        let mut record = upload(content);
         record.content_id = content_id;
         record.commitment = [0x31; 32];
-        let mut r = BudRegistry::default();
-        apply(
-            &mut r,
-            addr(OWNER),
-            BudTx::RegisterObject {
-                record: record.clone(),
-                shares: placement(1),
-                lifetime_epochs: 100,
-                gateway: None,
-            },
-            0,
-        )
-        .unwrap();
-        (r, record.commitment, record, placement(1))
+        let mut r = BudRegistry::with_full_custodians(4);
+        register_placed(&mut r, OWNER, &record);
+        (r, record.commitment, record)
     };
     let mut live = recoded(&record, 0x32, 8);
     live.content_id = content_id;
@@ -562,7 +519,6 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
         addr(OWNER),
         BudTx::RegisterObject {
             record: live.clone(),
-            shares: shares.clone(),
             lifetime_epochs: 100,
             gateway: None,
         },
@@ -570,7 +526,7 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
     )
     .unwrap();
     assert!(r.object(&live.commitment).is_some());
-    let live_atts = attestations(&old, &live, &placement(1));
+    let live_atts = attestations(&old, &live);
     assert_eq!(
         apply(
             &mut r,
@@ -578,7 +534,6 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record: live,
-                new_shares: placement(1),
                 attestations: live_atts,
                 proposer_stake: 100_000,
             },
@@ -592,10 +547,10 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
 
 #[test]
 fn bud_object_replacement_refuses_a_closed_codec() {
-    let (mut r, old, record, _) = registered(b"a closed codec cannot carry content");
+    let (mut r, old, record) = registered(b"a closed codec cannot carry content");
     let mut closed = recoded(&record, 0x11, 0);
     closed.codec = 9; // reserved codec id is never valid
-    let closed_atts = attestations(&old, &closed, &placement(1));
+    let closed_atts = attestations(&old, &closed);
     assert_eq!(
         apply(
             &mut r,
@@ -603,7 +558,6 @@ fn bud_object_replacement_refuses_a_closed_codec() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record: closed,
-                new_shares: placement(1),
                 attestations: closed_atts,
                 proposer_stake: 100_000,
             },
@@ -615,13 +569,12 @@ fn bud_object_replacement_refuses_a_closed_codec() {
 
 #[test]
 fn bud_object_replacement_round_trips_through_the_wire_codec() {
-    let (_, _, record, new_shares) = registered(b"the variant has a wire form");
+    let (_, _, record) = registered(b"the variant has a wire form");
     let new_rec = recoded(&record, 0x1A, 8);
-    let atts = attestations(&[9; 32], &new_rec, &new_shares);
+    let atts = attestations(&[9; 32], &new_rec);
     let tx = BudTx::ReplaceObject {
         old_object: [9; 32],
         new_record: new_rec,
-        new_shares,
         attestations: atts,
         proposer_stake: 100_000,
     };
@@ -653,13 +606,14 @@ fn bud_object_replacement_is_the_signed_door_path() {
     let mut state = AccountState::new();
     state.add_balance(&owner, 10_000);
     state.add_balance(&proposer, 10_000);
-    for v in [FULL_A, FULL_B, FULL_C] {
+    for v in [FULL_A, FULL_B, FULL_C, FULL_D] {
         let v_addr = Address::from([v; 32]);
         state.add_validator(v_addr, 100_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
             ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap();
     }
-    let (record, shares) = upload(b"the door carries the replacement");
+    state.install_bud_directory();
+    let record = upload(b"the door carries the replacement");
     let old = record.commitment;
     Executor::apply_transaction_checked(
         &mut state,
@@ -669,16 +623,16 @@ fn bud_object_replacement_is_the_signed_door_path() {
             1,
             BudTx::RegisterObject {
                 record: record.clone(),
-                shares,
                 lifetime_epochs: 100,
                 gateway: None,
             },
         ),
     )
     .unwrap();
+    state.step_bud_epoch(3);
     let new_record = recoded(&record, 0x2B, 48);
     let new = new_record.commitment;
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     let mut forged = atts.clone();
     forged[1].signature[0] ^= 0xFF;
     assert!(
@@ -691,7 +645,6 @@ fn bud_object_replacement_is_the_signed_door_path() {
                 BudTx::ReplaceObject {
                     old_object: old,
                     new_record: new_record.clone(),
-                    new_shares: placement(1),
                     attestations: forged,
                     proposer_stake: 100_000,
                 },
@@ -709,7 +662,6 @@ fn bud_object_replacement_is_the_signed_door_path() {
             BudTx::ReplaceObject {
                 old_object: old,
                 new_record,
-                new_shares: placement(1),
                 attestations: atts,
                 proposer_stake: 100_000,
             },
@@ -737,7 +689,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
     state.add_balance(&owner, 50_000);
     state.add_balance(&proposer, 50_000);
 
-    for v in [FULL_A, FULL_B, FULL_C] {
+    for v in [FULL_A, FULL_B, FULL_C, FULL_D] {
         let v_addr = Address::from([v; 32]);
         let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap();
         state.add_validator(v_addr, 100_000);
@@ -768,7 +720,8 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
             .expect("register validator in directory");
     }
 
-    let (record, shares) = upload(b"replace-slashed-validator-test");
+    state.install_bud_directory();
+    let record = upload(b"replace-slashed-validator-test");
     let old = record.commitment;
     Executor::apply_transaction_checked(
         &mut state,
@@ -778,15 +731,16 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
             1,
             BudTx::RegisterObject {
                 record: record.clone(),
-                shares,
                 lifetime_epochs: 100,
                 gateway: None,
             },
         ),
     )
     .unwrap();
+    state.step_bud_epoch(3);
 
-    // Jail FULL_A and slash FULL_B after registration so only FULL_C remains active.
+    // Jail FULL_A and slash FULL_B after registration: two of the three signers
+    // are no longer active.
     state
         .get_validator_mut(&Address::from([FULL_A; 32]))
         .unwrap()
@@ -797,7 +751,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
         .slashed = true;
 
     let new_record = recoded(&record, 0x2B, 48);
-    let atts = attestations(&old, &new_record, &placement(1));
+    let atts = attestations(&old, &new_record);
     assert!(
         Executor::apply_transaction_checked(
             &mut state,
@@ -808,7 +762,6 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
                 BudTx::ReplaceObject {
                     old_object: old,
                     new_record,
-                    new_shares: placement(1),
                     attestations: atts,
                     proposer_stake: 100_000,
                 },
