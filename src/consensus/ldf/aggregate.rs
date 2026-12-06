@@ -122,10 +122,29 @@ impl LdfRound {
     /// The certificate once both lanes reached two thirds, `None` before.
     #[must_use]
     pub fn certificate(&self, lane_a: &LaneSet, committee: &LaneSet) -> Option<LdfCertificate> {
+        self.certificate_leaked(lane_a, committee, 0, &super::params::LdfParams::testnet())
+    }
+
+    /// [`Self::certificate`] with the leak in force after `missed`
+    /// checkpoints without a certificate: the members that did not sign melt
+    /// out of the two-thirds bar ([`super::leak::apply_leak`]).
+    #[must_use]
+    pub fn certificate_leaked(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        missed: u64,
+        params: &super::params::LdfParams,
+    ) -> Option<LdfCertificate> {
+        let reached = |set: &LaneSet, signed: &BTreeMap<[u8; 32], Vec<u8>>| {
+            let signers: std::collections::BTreeSet<[u8; 32]> = signed.keys().copied().collect();
+            let melted = super::leak::apply_leak(set, &signers, missed, params);
+            melted.reaches_two_thirds(melted.weight_of(signers.iter()))
+        };
         if lane_a.is_empty()
             || committee.is_empty()
-            || !lane_a.reaches_two_thirds(lane_a.weight_of(self.lane_a.keys()))
-            || !committee.reaches_two_thirds(committee.weight_of(self.lane_b.keys()))
+            || !reached(lane_a, &self.lane_a)
+            || !reached(committee, &self.lane_b)
         {
             return None;
         }

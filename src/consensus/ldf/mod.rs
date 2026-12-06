@@ -334,8 +334,8 @@ impl LdfState {
         {
             return Err(LdfError::ChainBroken);
         }
-        let verified = cert
-            .verify(&self.lane_a, &self.committee, policy_id)
+        let verified = self
+            .verify_certificate(cert, policy_id)
             .map_err(LdfError::Certificate)?;
         if self.certificates.get(&cert.subject.height) == Some(&verified.digest) {
             return Ok(verified.digest);
@@ -352,6 +352,28 @@ impl LdfState {
         }
         *work_lane = lanes;
         Ok(verified.digest)
+    }
+
+    /// Verify `cert` against the current lanes with the leak this state is
+    /// in: after [`params::LdfParams::leak_start_checkpoints`] checkpoints
+    /// without a certificate, the weight of the members that did not sign
+    /// it melts and two thirds is measured against the rest.
+    ///
+    /// # Errors
+    ///
+    /// The [`CertificateError`] of the lane that does not verify.
+    pub fn verify_certificate(
+        &self,
+        cert: &LdfCertificate,
+        policy_id: u32,
+    ) -> Result<certificate::VerifiedCertificate, CertificateError> {
+        cert.verify_leaked(
+            &self.lane_a,
+            &self.committee,
+            policy_id,
+            self.checkpoints_without_quorum,
+            &params::LdfParams::for_chain(cert.subject.chain_id),
+        )
     }
 
     /// Note a checkpoint that passed without a certificate (feeds the leak).
@@ -441,8 +463,13 @@ impl LdfState {
         interval: u64,
         policy_id: u32,
     ) -> Result<[u8; 32], LdfError> {
+        use crate::settlement::universal_finality::{GateContext, GatedAction};
         let h = lock.height();
-        if self.certificates.get(&h) != Some(&lock.certificate.digest()) {
+        let certified = self.certificates.get(&h) == Some(&lock.certificate.digest());
+        if GatedAction::DeepLock
+            .admits(&GateContext::ldf_only(certified && h <= self.final_height))
+            .is_err()
+        {
             return Err(LdfError::DeepLockNotFinal(h));
         }
         let previous = match (&self.deep_lock, &self.deep_lock_committee) {
@@ -642,7 +669,12 @@ impl LdfState {
             return false;
         }
         let can_certify = !self.lane_a.is_empty() && !self.committee.is_empty();
-        if can_certify && self.final_height < pending.checkpoint {
+        let gate = crate::settlement::universal_finality::GatedAction::LaneSetChange.admits(
+            &crate::settlement::universal_finality::GateContext::ldf_only(
+                self.final_height >= pending.checkpoint,
+            ),
+        );
+        if can_certify && gate.is_err() {
             return false;
         }
         let Some(p) = self.pending_sets.take() else {

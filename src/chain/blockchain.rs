@@ -3906,7 +3906,13 @@ impl Blockchain {
         round
             .add(&att, &ldf.lane_a, &ldf.committee)
             .map_err(|e| format!("LDF attestation refused: {e:?}"))?;
-        let Some(cert) = round.certificate(&ldf.lane_a, &ldf.committee) else {
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let Some(cert) = round.certificate_leaked(
+            &ldf.lane_a,
+            &ldf.committee,
+            ldf.checkpoints_without_quorum,
+            &params,
+        ) else {
             return Ok(None);
         };
         self.import_ldf_certificate(cert.clone())?;
@@ -4241,8 +4247,8 @@ impl Blockchain {
                     .chain
                     .get(usize::try_from(height).unwrap_or(usize::MAX))
                     .is_some_and(|b| b.hash == cert.block_hash_hex())
-                && cert
-                    .verify(&ldf.lane_a, &ldf.committee, params.finality_policy_id)
+                && ldf
+                    .verify_certificate(cert, params.finality_policy_id)
                     .is_ok()
         })
     }
@@ -4302,8 +4308,8 @@ impl Blockchain {
         let policy =
             crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
         let ldf = &self.state.settlement.ldf;
-        let verified = cert
-            .verify(&ldf.lane_a, &ldf.committee, policy)
+        let verified = ldf
+            .verify_certificate(&cert, policy)
             .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
         if self
             .get_ldf_certificate(height)

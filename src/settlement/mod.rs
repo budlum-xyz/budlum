@@ -4,6 +4,7 @@ pub mod domains;
 pub mod finality_gate;
 pub mod global_block;
 pub mod hub_echo;
+pub mod hub_gate;
 pub mod liquidation_proof;
 pub mod notary;
 pub mod proof_market;

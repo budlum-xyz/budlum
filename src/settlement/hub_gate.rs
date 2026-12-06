@@ -1,0 +1,177 @@
+//! The hub finality gate.
+//!
+//! Some actions take no effect before the hub checkpoint that holds what
+//! they rely on is LDF-final ([`GatedAction`]): a bridge mint waits for the
+//! checkpoint that recorded its source commitment, a work-lane bond is
+//! destroyed only once the checkpoint that carried its evidence is final, a
+//! passed governance proposal executes only once the checkpoint that tallied
+//! it is final. This module reads what the gate needs from the state: the
+//! LDF `final_height`, the grade of the certified checkpoint holding the
+//! recorded height, and whether any echo domain is live.
+//!
+//! A chain whose work lane seats no committee has no LDF at all (a chain
+//! still bringing its lanes up). There the LDF requirement is open, as it is
+//! for the work-lane slash executor; a chain with both lanes waits for LDF.
+
+use crate::core::account::AccountState;
+use crate::settlement::universal_finality::{FinalityGrade, GateContext, GateRefusal, GatedAction};
+
+/// Whether the chain runs LDF: the work lane seats a committee.
+#[must_use]
+pub fn ldf_running(state: &AccountState) -> bool {
+    state.settlement.ldf.locks_active()
+}
+
+/// Whether hub height `height` is LDF-final (always, on a chain without
+/// LDF).
+#[must_use]
+pub fn is_final(state: &AccountState, height: u64) -> bool {
+    !ldf_running(state) || height <= state.settlement.ldf.final_height
+}
+
+/// The grade of the certified checkpoint that holds hub height `height`:
+/// the first certified checkpoint at or above it. `Dual` until echoes add
+/// to it.
+#[must_use]
+pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
+    let ldf = &state.settlement.ldf;
+    ldf.checkpoint_hashes
+        .range(height..)
+        .next()
+        .and_then(|(checkpoint, _)| ldf.co_finality(*checkpoint))
+        .map_or(FinalityGrade::Dual, |record| record.grade)
+}
+
+/// Whether any echo domain attested one of the last `stale` certified
+/// checkpoints.
+#[must_use]
+pub fn echo_live(state: &AccountState, stale: u64) -> bool {
+    let ldf = &state.settlement.ldf;
+    let window = usize::try_from(stale.max(1)).unwrap_or(usize::MAX);
+    let Some(oldest) = ldf.checkpoint_hashes.keys().rev().take(window).last() else {
+        return false;
+    };
+    ldf.echoes.range((*oldest, 0)..).next().is_some()
+}
+
+/// What the gate knows about hub height `recorded_height`. The vote and
+/// attester flags and the delay are the caller's: it knows the action.
+#[must_use]
+pub fn context(state: &AccountState, recorded_height: u64) -> GateContext {
+    let stale = crate::consensus::ldf::params::LdfParams::testnet().echo_stale_checkpoints;
+    GateContext {
+        ldf_final: is_final(state, recorded_height),
+        grade: grade_at(state, recorded_height),
+        echo_live: echo_live(state, stale),
+        dual_lane_vote: false,
+        both_lane_attesters: false,
+        epochs_since_final: 0,
+    }
+}
+
+/// Whether `action`, relying on what hub height `recorded_height` recorded,
+/// may take effect now.
+///
+/// # Errors
+///
+/// The [`GateRefusal`] naming the first unmet requirement.
+pub fn admit(
+    state: &AccountState,
+    action: GatedAction,
+    recorded_height: u64,
+) -> Result<(), GateRefusal> {
+    action.admits(&context(state, recorded_height))
+}
+
+/// [`admit`] with the caller's knowledge folded into the context: a passed
+/// two-lane vote, attesters from both lanes, or the epochs since finality.
+///
+/// # Errors
+///
+/// The [`GateRefusal`] naming the first unmet requirement.
+pub fn admit_with(
+    state: &AccountState,
+    action: GatedAction,
+    recorded_height: u64,
+    known: impl FnOnce(&mut GateContext),
+) -> Result<(), GateRefusal> {
+    let mut ctx = context(state, recorded_height);
+    known(&mut ctx);
+    action.admits(&ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::ldf::lanes::{LaneMember, LaneSet};
+    use crate::consensus::ldf::sig::{Lane, LaneSigner};
+    use budlum_bpqs::lms::LmsHeight;
+
+    fn with_ldf() -> AccountState {
+        let mut state = AccountState::new();
+        let signer = LaneSigner::lms(LmsHeight::H5, [7; 32], [7; 16]);
+        let mut committee = LaneSet::new(Lane::B);
+        committee
+            .insert(LaneMember {
+                id: [7; 32],
+                weight: 1,
+                key: signer.key(),
+            })
+            .unwrap();
+        state.settlement.ldf.committee = committee;
+        state.settlement.ldf.committee_seats = vec![crate::consensus::ldf::lanes::CommitteeSeat {
+            seat: 0,
+            member: [7; 32],
+        }];
+        state
+    }
+
+    #[test]
+    fn without_ldf_the_gate_is_open() {
+        let state = AccountState::new();
+        assert!(admit(&state, GatedAction::BridgeMint, 500).is_ok());
+    }
+
+    #[test]
+    fn with_ldf_an_action_waits_for_the_final_height() {
+        let mut state = with_ldf();
+        assert_eq!(
+            admit(&state, GatedAction::BridgeMint, 10),
+            Err(GateRefusal::NotFinal)
+        );
+        state.settlement.ldf.final_height = 10;
+        assert!(admit(&state, GatedAction::BridgeMint, 10).is_ok());
+        assert_eq!(
+            admit(&state, GatedAction::BridgeMint, 11),
+            Err(GateRefusal::NotFinal)
+        );
+    }
+
+    #[test]
+    fn a_governance_action_needs_the_two_lane_vote_as_well() {
+        let mut state = with_ldf();
+        state.settlement.ldf.final_height = 20;
+        assert_eq!(
+            admit(&state, GatedAction::GovernanceParam, 15),
+            Err(GateRefusal::NoDualLaneVote)
+        );
+        assert!(admit_with(&state, GatedAction::GovernanceParam, 15, |c| {
+            c.dual_lane_vote = true;
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn an_irreversible_slash_waits_out_its_delay_after_finality() {
+        let mut state = with_ldf();
+        state.settlement.ldf.final_height = 20;
+        assert!(matches!(
+            admit(&state, GatedAction::IrreversibleSlash, 15),
+            Err(GateRefusal::Delayed { .. })
+        ));
+        assert!(admit_with(&state, GatedAction::IrreversibleSlash, 15, |c| {
+            c.epochs_since_final = u64::MAX;
+        })
+        .is_ok());
+    }
+}

@@ -21,9 +21,21 @@ mod tests {
         let proposer = addr(1);
         let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
         p.add_vote(proposer, 1_000_000, true, 0).unwrap();
-        p.finalize(1_000_000, 50, 5);
+        p.finalize(
+            crate::core::governance::LaneTotals {
+                lane_a: 1_000_000,
+                lane_b: 0,
+            },
+            5,
+        );
         assert_eq!(p.status, ProposalStatus::Active);
-        p.finalize(1_000_000, 50, 10);
+        p.finalize(
+            crate::core::governance::LaneTotals {
+                lane_a: 1_000_000,
+                lane_b: 0,
+            },
+            10,
+        );
         assert_eq!(p.status, ProposalStatus::Passed);
     }
 

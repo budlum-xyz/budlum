@@ -353,6 +353,22 @@ pub enum ProposalType {
     },
 }
 
+impl ProposalType {
+    /// The finality gate the proposal's execution passes: a domain record
+    /// change is a domain registry action, everything else a governance
+    /// parameter change. Both need the two-lane vote and LDF.
+    #[must_use]
+    pub const fn gated_action(&self) -> crate::settlement::universal_finality::GatedAction {
+        use crate::settlement::universal_finality::GatedAction;
+        match self {
+            Self::UnfreezeConsensusDomain { .. }
+            | Self::PoaAddAdmin { .. }
+            | Self::PoaRemoveAdmin { .. } => GatedAction::DomainRegistry,
+            _ => GatedAction::GovernanceParam,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ProposalStatus {
     Active,
@@ -381,6 +397,42 @@ pub struct Proposal {
     /// Optional delayed activation epoch after a proposal passes.
     #[serde(default)]
     pub activation_epoch: Option<u64>,
+    /// Lane B (work lane) weight voting for, in bonded units.
+    #[serde(default)]
+    pub lane_b_for: u128,
+    /// Lane B weight voting against.
+    #[serde(default)]
+    pub lane_b_against: u128,
+    /// Each lane B voter's bond at the time of its vote.
+    #[serde(default)]
+    pub lane_b_weights: BTreeMap<Address, u128>,
+    /// The hub height of the block that tallied the proposal: it executes
+    /// only once that height is LDF-final.
+    #[serde(default)]
+    pub tallied_height: Option<u64>,
+}
+
+/// The eligible weight of each lane when a proposal is tallied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaneTotals {
+    /// Lane A: eligible validator stake.
+    pub lane_a: u128,
+    /// Lane B: the bonds of the work-lane members.
+    pub lane_b: u128,
+}
+
+impl LaneTotals {
+    /// Whether `a_for` and `b_for` reach two thirds of each lane's whole
+    /// eligible weight, each lane on its own. A lane that holds no weight at
+    /// all (a chain still bringing its work lane up) cannot block; a chain
+    /// with no weight in either lane passes nothing.
+    #[must_use]
+    pub fn passes(&self, a_for: u128, b_for: u128) -> bool {
+        let lane = |votes: u128, total: u128| {
+            total == 0 || votes.saturating_mul(3) >= total.saturating_mul(2)
+        };
+        (self.lane_a > 0 || self.lane_b > 0) && lane(a_for, self.lane_a) && lane(b_for, self.lane_b)
+    }
 }
 
 /// Stand-in bytes hashed when a governance record cannot be serialized.
@@ -410,6 +462,10 @@ impl Proposal {
             voters: BTreeMap::new(),
             voter_weights: BTreeMap::new(),
             activation_epoch: None,
+            lane_b_for: 0,
+            lane_b_against: 0,
+            lane_b_weights: BTreeMap::new(),
+            tallied_height: None,
         }
     }
 
@@ -456,6 +512,39 @@ impl Proposal {
         Ok(())
     }
 
+    /// A lane B (work lane) member's vote, weighted by its bond. The voter
+    /// map is shared with lane A: the lanes are disjoint, and nobody votes
+    /// twice.
+    ///
+    /// # Errors
+    ///
+    /// The proposal is not active, its window closed, or the voter voted.
+    pub fn add_lane_b_vote(
+        &mut self,
+        voter: Address,
+        bond: u128,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        if self.status != ProposalStatus::Active {
+            return Err("Proposal is not active".into());
+        }
+        if current_epoch >= self.end_epoch {
+            return Err("Voting period has ended".into());
+        }
+        if self.voters.contains_key(&voter) {
+            return Err("Already voted".into());
+        }
+        if vote_for {
+            self.lane_b_for = self.lane_b_for.saturating_add(bond);
+        } else {
+            self.lane_b_against = self.lane_b_against.saturating_add(bond);
+        }
+        self.voters.insert(voter, vote_for);
+        self.lane_b_weights.insert(voter, bond);
+        Ok(())
+    }
+
     #[must_use]
     pub fn vote_weight_of(&self, voter: &Address) -> u64 {
         self.voter_weights.get(voter).copied().unwrap_or(0)
@@ -481,11 +570,11 @@ impl Proposal {
             .insert(*voter, current.saturating_sub(applied));
     }
 
-    /// Finalize proposal - now requires `current_epoch` >= `end_epoch`.
-    /// Previously, finalize could be called at any time, allowing early-finalize
-    /// Attacks where a proposal with sufficient votes could be forced through
-    /// Before the voting period ended.
-    pub fn finalize(&mut self, total_stake: u64, quorum_pct: u64, current_epoch: u64) {
+    /// Tally the proposal once its window has closed: it passes when the
+    /// weight voting for it reaches two thirds of the whole eligible weight
+    /// of each lane, lane A and lane B separately. There is no participation
+    /// floor beside that: abstaining weight counts against.
+    pub fn finalize(&mut self, totals: LaneTotals, current_epoch: u64) {
         if self.status != ProposalStatus::Active {
             return;
         }
@@ -493,11 +582,7 @@ impl Proposal {
         if current_epoch < self.end_epoch {
             return;
         }
-        // Use u128 to prevent overflow in the quorum calculation
-        let total_votes = u128::from(self.votes_for) + u128::from(self.votes_against);
-        let quorum_threshold = u128::from(total_stake) * u128::from(quorum_pct);
-        let reached_quorum = total_votes * 100 >= quorum_threshold;
-        if reached_quorum && self.votes_for > self.votes_against {
+        if totals.passes(u128::from(self.votes_for), self.lane_b_for) {
             self.status = ProposalStatus::Passed;
         } else {
             self.status = ProposalStatus::Failed;
@@ -1065,6 +1150,41 @@ pub enum GovernanceAction {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_proposal_needs_two_thirds_of_each_lane_separately() {
+        let totals = LaneTotals {
+            lane_a: 900,
+            lane_b: 300,
+        };
+        assert!(totals.passes(600, 200));
+        // Lane A alone at full weight cannot carry lane B.
+        assert!(!totals.passes(900, 199));
+        assert!(!totals.passes(599, 300));
+        // A chain without a work lane tallies lane A alone; a chain with
+        // no weight passes nothing.
+        let bring_up = LaneTotals {
+            lane_a: 900,
+            lane_b: 0,
+        };
+        assert!(bring_up.passes(600, 0));
+        assert!(!LaneTotals::default().passes(0, 0));
+
+        let proposer = Address::from([1u8; 32]);
+        let worker = Address::from([2u8; 32]);
+        let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(2), 0, 10);
+        p.add_vote(proposer, 600, true, 0).unwrap();
+        p.add_lane_b_vote(worker, 150, true, 0).unwrap();
+        assert!(p.add_lane_b_vote(worker, 150, true, 0).is_err());
+        let mut short = p.clone();
+        short.finalize(totals, 10);
+        assert_eq!(short.status, ProposalStatus::Failed);
+        p.add_lane_b_vote(Address::from([3u8; 32]), 50, true, 0)
+            .unwrap();
+        p.finalize(totals, 10);
+        assert_eq!(p.status, ProposalStatus::Passed);
+    }
+
     use super::*;
     use crate::core::address::Address;
     use crate::core::constitution::{ConstitutionParameterKey, ConstitutionValue};

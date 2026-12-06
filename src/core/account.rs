@@ -4089,21 +4089,58 @@ impl AccountState {
         }
     }
 
+    /// The eligible weight of each lane a governance proposal is tallied
+    /// against: lane A is the eligible validator stake, lane B the bonds of
+    /// the work-lane members.
+    #[must_use]
+    pub fn governance_lane_totals(&self) -> crate::core::governance::LaneTotals {
+        crate::core::governance::LaneTotals {
+            lane_a: u128::from(self.get_total_stake()),
+            lane_b: self
+                .settlement
+                .work_lane
+                .members
+                .values()
+                .map(|m| m.bond)
+                .fold(0u128, u128::saturating_add),
+        }
+    }
+
     pub fn advance_epoch(&mut self, current_timestamp: u128, chain_id: u64) {
-        let total_stake = self.get_total_stake();
-        let quorum_pct = 33; // 33% stake required for quorum
+        // Two thirds of each lane's whole eligible weight, each lane on its
+        // own; no participation floor and no committee authority beside it.
+        let totals = self.governance_lane_totals();
 
         let current_epoch = self.epoch_index;
+        let tally_height = self.current_block_height;
         let mut to_execute = Vec::new();
 
         for proposal in &mut self.governance.proposals {
             if proposal.status == crate::core::governance::ProposalStatus::Active
                 && current_epoch >= proposal.end_epoch
             {
-                proposal.finalize(total_stake, quorum_pct, current_epoch);
+                proposal.finalize(totals, current_epoch);
+                if proposal.status == crate::core::governance::ProposalStatus::Passed {
+                    proposal.tallied_height = Some(tally_height);
+                }
             }
-            if proposal.status == crate::core::governance::ProposalStatus::Passed
-                && proposal.activation_ready(current_epoch)
+        }
+        // A passed proposal executes once its activation epoch has come and
+        // the block that tallied it is LDF-final.
+        for proposal in &self.governance.proposals {
+            if proposal.status != crate::core::governance::ProposalStatus::Passed
+                || !proposal.activation_ready(current_epoch)
+            {
+                continue;
+            }
+            let tallied = proposal.tallied_height.unwrap_or(0);
+            if crate::settlement::hub_gate::admit_with(
+                self,
+                proposal.p_type.gated_action(),
+                tallied,
+                |ctx| ctx.dual_lane_vote = true,
+            )
+            .is_ok()
             {
                 to_execute.push(proposal.clone());
             }
@@ -6890,9 +6927,9 @@ mod tests {
         proposal.add_vote(offender, 1_000, true, 0).unwrap();
         state.governance.proposals.push(proposal);
 
-        // A quarter of the eligible stake, below the 33% quorum.
+        // A quarter of the eligible stake, below two thirds of lane A.
         let mut before = state.governance.proposals[0].clone();
-        before.finalize(state.get_total_stake(), 33, 10);
+        before.finalize(state.governance_lane_totals(), 10);
         assert_eq!(before.status, ProposalStatus::Failed);
 
         let report = crate::registry::evidence::SlashingReport::consensus_double_sign(
@@ -6926,11 +6963,11 @@ mod tests {
             "the address stays recorded, so it cannot vote a second time"
         );
         let mut after = proposal.clone();
-        after.finalize(state.get_total_stake(), 33, 10);
+        after.finalize(state.governance_lane_totals(), 10);
         assert_eq!(
             after.status,
             ProposalStatus::Failed,
-            "without the fix this 1_000 reads as 33% of the 3_000 that is left"
+            "the offender's weight left the numerator with its stake"
         );
     }
     #[test]

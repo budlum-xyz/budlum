@@ -371,6 +371,27 @@ pub fn lock(
 /// A closed or unsettled source domain, a proof the verifier refuses, an
 /// event that is not this transfer's lock, or the supply ceiling. Every
 /// check runs before the bridge state moves.
+/// The hub finality gate of a bridge value door: the hub checkpoint that
+/// recorded the source commitment must be LDF-final before value moves on
+/// it. A commitment the registry holds no acceptance height for was
+/// recorded at genesis.
+fn ensure_source_commitment_final(
+    state: &AccountState,
+    action: crate::settlement::universal_finality::GatedAction,
+    proven: &ProvenBridgeEvent,
+) -> Result<(), String> {
+    let recorded = state
+        .settlement
+        .commitments
+        .accepted_height(proven.domain, proven.height, proven.sequence)
+        .unwrap_or(0);
+    crate::settlement::hub_gate::admit(state, action, recorded).map_err(|e| {
+        format!(
+            "Bridge value door waits for hub finality of the commitment recorded at {recorded}: {e}"
+        )
+    })
+}
+
 pub fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
@@ -418,6 +439,11 @@ pub fn mint_from_verified_event(
             domain.last_committed_height
         ));
     }
+    ensure_source_commitment_final(
+        state,
+        crate::settlement::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
 
     let verified = verify_domain_event_proof(
         state,
@@ -657,6 +683,13 @@ pub fn unlock_from_verified_event(
             proven.height, domain.last_committed_height
         ));
     }
+    // Releasing value back to a holder on the hub creates spendable value
+    // from the other side's burn: the same gate as a mint.
+    ensure_source_commitment_final(
+        state,
+        crate::settlement::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
 
     let verified = verify_domain_event_proof(
         state,

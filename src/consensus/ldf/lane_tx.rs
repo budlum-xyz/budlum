@@ -556,14 +556,34 @@ pub fn prospective_sets(
 /// height is LDF-final (or every one, on a chain without lane B locks).
 /// Runs at an epoch boundary inside the block transition.
 pub fn execute_matured_slashes(state: &mut AccountState, epoch: u64) {
-    let final_height = state.settlement.ldf.final_height;
-    let locks_active = state.settlement.ldf.locks_active();
+    use crate::settlement::universal_finality::GatedAction;
+    // The burn is an irreversible penalty: LDF over the evidence height, then
+    // the slash delay (counted from the evidence epoch, the earliest the
+    // checkpoint can have become final).
+    let admitted: Vec<bool> = state
+        .settlement
+        .work_lane
+        .slashes
+        .iter()
+        .map(|s| {
+            crate::settlement::hub_gate::admit_with(
+                state,
+                GatedAction::IrreversibleSlash,
+                s.recorded_height,
+                |ctx| {
+                    ctx.epochs_since_final = epoch
+                        .saturating_add(SLASH_EXECUTION_DELAY_EPOCHS)
+                        .saturating_sub(s.execute_epoch);
+                },
+            )
+            .is_ok()
+        })
+        .collect();
     let work: &mut WorkLaneState = &mut state.settlement.work_lane;
+    let mut gate = admitted.into_iter();
     let (due, keep): (Vec<WorkSlash>, Vec<WorkSlash>) = std::mem::take(&mut work.slashes)
         .into_iter()
-        .partition(|s| {
-            epoch >= s.execute_epoch && (!locks_active || final_height >= s.recorded_height)
-        });
+        .partition(|_| gate.next().unwrap_or(false));
     work.slashes = keep;
     let destroyed: u128 = due.iter().map(|s| s.amount).sum();
     if destroyed > 0 {

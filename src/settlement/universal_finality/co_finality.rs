@@ -296,6 +296,22 @@ pub struct GateContext {
     pub epochs_since_final: u64,
 }
 
+impl GateContext {
+    /// A context that knows only whether the checkpoint is LDF-final: the
+    /// grade is the LDF floor, no echo is live, and nothing else is claimed.
+    #[must_use]
+    pub const fn ldf_only(ldf_final: bool) -> Self {
+        Self {
+            ldf_final,
+            grade: FinalityGrade::Dual,
+            echo_live: false,
+            dual_lane_vote: false,
+            both_lane_attesters: false,
+            epochs_since_final: 0,
+        }
+    }
+}
+
 /// Why a gated action was held back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateRefusal {
@@ -318,6 +334,22 @@ pub enum GateRefusal {
         left: u64,
     },
 }
+
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFinal => write!(f, "the checkpoint it relies on is not LDF-final yet"),
+            Self::NoDualLaneVote => write!(f, "no two-lane two-thirds vote"),
+            Self::NoBothLaneAttesters => write!(f, "no attesters from both lanes"),
+            Self::GradeTooLow { need, have } => {
+                write!(f, "finality grade {have:?} is below {need:?}")
+            }
+            Self::Delayed { left } => write!(f, "{left} more epoch(s) to wait after finality"),
+        }
+    }
+}
+
+impl std::error::Error for GateRefusal {}
 
 impl GatedAction {
     /// What the action needs.
@@ -560,5 +592,174 @@ mod tests {
             GatedAction::BudSuccessorOrReplace.admits(&fin),
             Err(GateRefusal::NoBothLaneAttesters)
         );
+    }
+}
+
+/// The algebra and grade laws as property tests.
+#[cfg(test)]
+mod laws {
+    use super::*;
+    use crate::crypto::facts::QuantumClass;
+    use crate::settlement::domains::CommitmentAttestation;
+    use crate::settlement::universal_finality::FinalityReversibility;
+    use proptest::prelude::*;
+
+    fn family() -> impl Strategy<Value = FinalityFamily> {
+        prop_oneof![
+            Just(FinalityFamily::StakeQuorum),
+            Just(FinalityFamily::Work),
+            Just(FinalityFamily::Authority),
+            Just(FinalityFamily::Validity),
+        ]
+    }
+
+    fn reversibility() -> impl Strategy<Value = FinalityReversibility> {
+        prop_oneof![
+            (0u64..100).prop_map(|confirmations| FinalityReversibility::ProbabilisticWork {
+                confirmations
+            }),
+            (0u16..64).prop_map(
+                |min_samples| FinalityReversibility::DataAvailabilitySampled { min_samples }
+            ),
+            Just(FinalityReversibility::DeterministicQuorum),
+            Just(FinalityReversibility::CryptographicValidity),
+        ]
+    }
+
+    fn quantum() -> impl Strategy<Value = QuantumClass> {
+        prop_oneof![
+            Just(QuantumClass::Classical),
+            Just(QuantumClass::Lattice),
+            Just(QuantumClass::Hash),
+        ]
+    }
+
+    fn guarantee() -> impl Strategy<Value = FinalityGuarantee> {
+        (
+            reversibility(),
+            quantum(),
+            any::<[bool; 4]>(),
+            any::<bool>(),
+            0u16..=10_000,
+        )
+            .prop_map(|(reversibility, quantum_posture, roots, slashable, bps)| {
+                FinalityGuarantee {
+                    reversibility,
+                    quantum_posture,
+                    attestation: CommitmentAttestation {
+                        state_root: roots[0],
+                        tx_root: roots[1],
+                        event_root: roots[2],
+                        parent: roots[3],
+                        hub_echo: false,
+                    },
+                    slashable_backing: slashable,
+                    fault_tolerance_bps: bps,
+                }
+            })
+    }
+
+    fn legs() -> impl Strategy<Value = Vec<CoFinalityLeg>> {
+        prop::collection::vec((1u32..12, family(), guarantee()), 0..8).prop_map(|v| {
+            v.into_iter()
+                .map(|(domain, family, guarantee)| CoFinalityLeg {
+                    domain,
+                    family,
+                    guarantee,
+                })
+                .collect()
+        })
+    }
+
+    fn record(hub: FinalityGuarantee, echoes: &[CoFinalityLeg]) -> CoFinality {
+        let mut c = CoFinality::ldf(hub);
+        for leg in echoes {
+            c.add_echo(*leg);
+        }
+        c
+    }
+
+    proptest! {
+        #[test]
+        fn meet_is_commutative_associative_idempotent_and_never_stronger(
+            a in guarantee(), b in guarantee(), c in guarantee()
+        ) {
+            prop_assert_eq!(a.meet(&b), b.meet(&a));
+            prop_assert_eq!(a.meet(&b).meet(&c), a.meet(&b.meet(&c)));
+            let aa = a.meet(&a);
+            prop_assert_eq!(aa.fault_tolerance_bps, a.fault_tolerance_bps.min(10_000));
+            prop_assert_eq!(aa.reversibility, a.reversibility);
+            let m = a.meet(&b);
+            prop_assert!(m.fault_tolerance_bps <= a.fault_tolerance_bps);
+            prop_assert!(m.fault_tolerance_bps <= b.fault_tolerance_bps);
+            prop_assert!(!m.slashable_backing || (a.slashable_backing && b.slashable_backing));
+            prop_assert!(!m.attestation.event_root
+                || (a.attestation.event_root && b.attestation.event_root));
+        }
+
+        #[test]
+        fn the_grade_never_touches_the_ldf_guarantee(hub in guarantee(), echoes in legs()) {
+            let c = record(hub, &echoes);
+            prop_assert_eq!(c.hub_guarantee(), hub);
+            prop_assert_eq!(c.legs[0].domain, HUB_DOMAIN);
+        }
+
+        #[test]
+        fn a_domain_counts_once(hub in guarantee(), echoes in legs()) {
+            let once = record(hub, &echoes);
+            let mut twice_legs = echoes.clone();
+            twice_legs.extend(echoes.iter().copied());
+            let twice = record(hub, &twice_legs);
+            prop_assert_eq!(once.grade, twice.grade);
+            prop_assert_eq!(once.legs.len(), twice.legs.len());
+            let domains: BTreeSet<u32> = once.legs.iter().map(|l| l.domain).collect();
+            prop_assert_eq!(domains.len(), once.legs.len());
+        }
+
+        #[test]
+        fn validity_is_listed_but_never_counted(hub in guarantee(), echoes in legs(), d in 20u32..30) {
+            let without = record(hub, &echoes);
+            let mut with = without.clone();
+            with.add_echo(CoFinalityLeg { domain: d, family: FinalityFamily::Validity, guarantee: hub });
+            prop_assert_eq!(without.grade, with.grade);
+            prop_assert!(with.legs.iter().any(|l| l.domain == d));
+        }
+
+        #[test]
+        fn adding_an_echo_never_lowers_the_grade(hub in guarantee(), echoes in legs(), extra in (12u32..20, family(), guarantee())) {
+            let before = record(hub, &echoes);
+            let mut after = before.clone();
+            after.add_echo(CoFinalityLeg { domain: extra.0, family: extra.1, guarantee: extra.2 });
+            prop_assert!(after.grade >= before.grade);
+        }
+
+        #[test]
+        fn a_frozen_domain_drops_out_and_the_grade_is_recomputed(hub in guarantee(), echoes in legs(), pick in 0usize..8) {
+            let mut c = record(hub, &echoes);
+            let Some(domain) = c.legs.iter().skip(1).nth(pick).map(|l| l.domain) else {
+                return Ok(());
+            };
+            c.freeze(domain);
+            prop_assert!(c.legs.iter().all(|l| l.domain != domain));
+            prop_assert_eq!(c.grade, grade_of(&c.legs));
+            let dropped = c.break_conditions.iter().all(|b| match b {
+                BreakCondition::Domain { domain: d, .. } => *d != domain,
+                BreakCondition::LdfDoubleSign { .. } => true,
+            });
+            prop_assert!(dropped);
+            // The hub leg cannot be frozen away.
+            c.freeze(HUB_DOMAIN);
+            prop_assert_eq!(c.legs[0].domain, HUB_DOMAIN);
+        }
+
+        #[test]
+        fn a_route_is_as_graded_as_its_weakest_stop(hub in guarantee(), stops in prop::collection::vec(legs(), 1..5)) {
+            let records: Vec<CoFinality> = stops.iter().map(|e| record(hub, e)).collect();
+            let least = records.iter().map(|r| r.grade).min();
+            prop_assert_eq!(route_grade(&records), least);
+            for r in &records {
+                prop_assert!(route_grade(&records) <= Some(r.grade));
+            }
+        }
     }
 }

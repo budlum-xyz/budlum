@@ -158,6 +158,21 @@ pub(crate) fn verify_lane(
     attestations: &[LaneAttestation],
     quorum: fn(&LaneSet, u128) -> bool,
 ) -> Result<Vec<([u8; 32], u32)>, CertificateError> {
+    verify_lane_with(lane, set, height, message, attestations, &|set, signers| {
+        quorum(set, set.weight_of(signers.iter()))
+    })
+}
+
+/// [`verify_lane`] with a quorum rule that sees the signer set itself (the
+/// leak melts the weight of the members outside it).
+pub(crate) fn verify_lane_with(
+    lane: Lane,
+    set: &LaneSet,
+    height: u64,
+    message: &[u8],
+    attestations: &[LaneAttestation],
+    quorum: &dyn Fn(&LaneSet, &BTreeSet<[u8; 32]>) -> bool,
+) -> Result<Vec<([u8; 32], u32)>, CertificateError> {
     let mut seen = BTreeSet::new();
     let mut leaves = Vec::new();
     for a in attestations {
@@ -183,7 +198,7 @@ pub(crate) fn verify_lane(
         }
     }
     let signed = set.weight_of(seen.iter());
-    if !quorum(set, signed) {
+    if !quorum(set, &seen) {
         return Err(CertificateError::NoQuorum {
             lane,
             signed,
@@ -242,6 +257,63 @@ impl LdfCertificate {
             &self.subject.message(Lane::B),
             &self.lane_b,
             LaneSet::reaches_two_thirds,
+        )?;
+        Ok(VerifiedCertificate {
+            digest: self.digest(),
+            lms_leaves,
+        })
+    }
+
+    /// Verify the certificate with the leak in force. After `missed`
+    /// checkpoints without a certificate, beyond the leak start, the weight
+    /// of each lane's members that did not sign this certificate melts
+    /// ([`super::leak::apply_leak`]) and two thirds is measured against what
+    /// remains of the lane. The subject still names the unmelted sets: the
+    /// leak lowers the bar, it does not change who the lanes are. At or
+    /// below the leak start this is [`Self::verify`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify`].
+    pub fn verify_leaked(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+        missed: u64,
+        params: &super::params::LdfParams,
+    ) -> Result<VerifiedCertificate, CertificateError> {
+        if missed <= params.leak_start_checkpoints {
+            return self.verify(lane_a, committee, policy_id);
+        }
+        if self.subject.policy_id != policy_id {
+            return Err(CertificateError::PolicyMismatch);
+        }
+        if self.subject.lane_set_roots.lane_a != lane_a.root()
+            || self.subject.lane_set_roots.lane_b != committee.root()
+        {
+            return Err(CertificateError::LaneSetMismatch);
+        }
+        let leaked = |set: &LaneSet, signers: &BTreeSet<[u8; 32]>| {
+            let melted = super::leak::apply_leak(set, signers, missed, params);
+            melted.reaches_two_thirds(melted.weight_of(signers.iter()))
+        };
+        let h = self.subject.height;
+        verify_lane_with(
+            Lane::A,
+            lane_a,
+            h,
+            &self.subject.message(Lane::A),
+            &self.lane_a,
+            &leaked,
+        )?;
+        let lms_leaves = verify_lane_with(
+            Lane::B,
+            committee,
+            h,
+            &self.subject.message(Lane::B),
+            &self.lane_b,
+            &leaked,
         )?;
         Ok(VerifiedCertificate {
             digest: self.digest(),
@@ -431,6 +503,28 @@ pub(crate) mod tests {
         let mut fewer = c.clone();
         fewer.lane_a.pop();
         assert_ne!(fewer.digest(), c.digest());
+    }
+
+    #[test]
+    fn after_the_leak_the_signers_that_stayed_certify_alone() {
+        let p = crate::consensus::ldf::params::LdfParams::testnet();
+        let mut l = lanes(3);
+        let s = subject(&l, 10, 1);
+        let c = certify(&mut l, s, 1, 1);
+        assert!(matches!(
+            c.verify(&l.a, &l.b, P),
+            Err(CertificateError::NoQuorum { .. })
+        ));
+        assert!(c
+            .verify_leaked(&l.a, &l.b, P, p.leak_start_checkpoints, &p)
+            .is_err());
+        let melted = p.leak_start_checkpoints + crate::consensus::ldf::leak::LEAK_SPAN_CHECKPOINTS;
+        let v = c.verify_leaked(&l.a, &l.b, P, melted, &p).unwrap();
+        assert_eq!(v.digest, c.digest());
+        // A forged signature still fails under the leak.
+        let mut forged = c.clone();
+        forged.lane_b[0].signature[12] ^= 1;
+        assert!(forged.verify_leaked(&l.a, &l.b, P, melted, &p).is_err());
     }
 
     #[test]

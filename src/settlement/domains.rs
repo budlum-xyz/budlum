@@ -2234,6 +2234,23 @@ fn execute_object_layer_tx(
             proof.domain,
         )
         .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+        // The hub checkpoint that recorded the home commitment must be
+        // LDF-final before the object arrives on it.
+        let recorded = state
+            .settlement
+            .commitments
+            .earliest_accepted_height(proof.domain, proof.home_height)
+            .unwrap_or(0);
+        crate::settlement::hub_gate::admit(
+            state,
+            crate::settlement::universal_finality::GatedAction::ObjectLayerTransit,
+            recorded,
+        )
+        .map_err(|e| {
+            SettlementTxError::Refused(format!(
+                "object arrival waits for hub finality of the commitment recorded at {recorded}: {e}"
+            ))
+        })?;
     }
     struct IntakeFinality<'a> {
         domains: &'a crate::domain::ConsensusDomainRegistry,
