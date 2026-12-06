@@ -36,6 +36,7 @@ use super::meter::Meter;
 use super::registry::ObjectKey;
 use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
 use crate::core::hash::hash_fields_bytes;
+use crate::crypto::hpke::{HpkeError, HpkeKeyPair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
@@ -52,6 +53,10 @@ pub const CATALOG_KEY_TAG: &[u8] = b"bud/catalog-key/v1";
 pub const RECEIVE_SEED_TAG: &[u8] = b"bud/receive/v1";
 /// Domain of a vault key.
 pub const VAULT_KEY_TAG: &[u8] = b"bud/vault-key/v1";
+/// Domain of an object's sealing salt.
+pub const SEAL_SALT_TAG: &[u8] = b"bud/seal-salt/v1";
+/// Domain of a sealed NFT's metadata commitment.
+pub const NFT_META_TAG: &[u8] = b"bud/nft-meta/v1";
 
 /// The catalog format version this module writes and reads.
 pub const CATALOG_VERSION: u16 = 1;
@@ -119,6 +124,39 @@ impl DataRoot {
         super::keys::derive_grant_revoke_secret(&self.0, nft_id, grant_nonce)
     }
 
+    /// The X-Wing pair others seal grants to, from [`Self::receive_seed`].
+    ///
+    /// # Errors
+    ///
+    /// [`HpkeError`] if the seed does not make a key (it always does: the
+    /// seed is the 32 bytes X-Wing takes).
+    pub fn receive_key(&self) -> Result<HpkeKeyPair, HpkeError> {
+        HpkeKeyPair::from_seed(&self.receive_seed())
+    }
+
+    /// The sealing salt of object `index` written by `device` over
+    /// `content`. The same content at the same path seals to the same
+    /// object, so an interrupted upload is resumed from the file alone;
+    /// other content at a reused path draws another salt, so a key and
+    /// salt never seal two plaintexts.
+    #[must_use]
+    pub fn seal_salt(&self, device: u32, index: u64, content: &[u8]) -> [u8; SEAL_SALT_LEN] {
+        hash_fields_bytes(&[
+            SEAL_SALT_TAG,
+            &self.0,
+            &device.to_le_bytes(),
+            &index.to_le_bytes(),
+            content,
+        ])
+    }
+
+    /// The metadata commitment of a sealed NFT minted over `object` under
+    /// `name`. Keyed by the root, so it says nothing to anyone else.
+    #[must_use]
+    pub fn nft_meta_commitment(&self, object: &ObjectKey, name: &str) -> [u8; 32] {
+        hash_fields_bytes(&[NFT_META_TAG, &self.0, object, name.as_bytes()])
+    }
+
     /// The key of a vault opened by `passphrase` on top of the seed.
     #[must_use]
     pub fn vault_key(&self, passphrase: &[u8]) -> ContentKey {
@@ -168,6 +206,23 @@ pub struct CatalogGrant {
     pub note: String,
     /// The last epoch it holds.
     pub until_epoch: u64,
+    /// What a given grant hangs on: with the Data Root it rederives the
+    /// revocation secret. None for a received grant.
+    #[serde(default)]
+    pub origin: Option<GrantOrigin>,
+    /// The capsule of a received grant: the wallet's receive key opens the
+    /// content key from it. None for a given grant.
+    #[serde(default)]
+    pub capsule: Option<Vec<u8>>,
+}
+
+/// The NFT and nonce a given grant hangs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantOrigin {
+    /// The 32-byte B.U.D. id of the NFT.
+    pub nft: [u8; 32],
+    /// The grant's nonce.
+    pub grant_nonce: [u8; 32],
 }
 
 /// One operation of a device's log.
@@ -465,6 +520,19 @@ mod tests {
             hex::encode(root.vault_key(b"pass").0),
             "e867ed6c720204044b79e2fcc95c7959b3174a4d3de266c9a0d100b9e3144ffd"
         );
+        assert_eq!(
+            hex::encode(root.seal_salt(1, 2, b"hello")),
+            "ab77d5a64ffdac711a7be861944a6aa5940f1ae26dfba48f617ea93bd924d590"
+        );
+        assert_eq!(
+            hex::encode(root.nft_meta_commitment(&[5u8; 32], "photo.png")),
+            "c20150f15961e245f3209047f4b574d699e6343924d61d1f8231642cde16a542"
+        );
+        assert_ne!(
+            root.seal_salt(1, 2, b"hello"),
+            root.seal_salt(1, 2, b"other")
+        );
+        assert!(root.receive_key().is_ok());
         assert_ne!(root.content_key(1, 2), root.content_key(2, 1));
         assert_ne!(
             DataRoot::from_seed(&[8u8; 32]).catalog_tag(),
@@ -559,6 +627,11 @@ mod tests {
             object: [5u8; 32],
             note: "to a friend".to_owned(),
             until_epoch: 9,
+            origin: Some(GrantOrigin {
+                nft: [4u8; 32],
+                grant_nonce: [3u8; 32],
+            }),
+            capsule: None,
         };
         cat.append(1, CatalogOp::GrantGiven(grant.clone())).unwrap();
         let view = cat.view();

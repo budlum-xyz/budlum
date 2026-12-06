@@ -513,6 +513,36 @@ cache and relays it to the holder, which checks it again. The upload-gateway
 session methods, `bud_storageFetchBundle` and `bud_storageAuditRepairSymbol`
 are node-local and not served on the public RPC.
 
+### CLI: `bud storage`
+
+`bud storage` (`src/bin/support/storage_cli.rs`) is the door for a user who has
+only the CLI and a wallet key file. Every command takes `--key-file` (and
+`--password-file` or `BUD_WALLET_PASSWORD`) and signs with
+`--signing-chain-id`.
+
+| command | what it does |
+|---|---|
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
+| `get <name\|commitment> --out <file>` | Fetches enough symbols of every segment, checks them against the record and opens the object; `--grant <file>` opens one another wallet granted. |
+| `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its BOF-1 text form. |
+| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--play <dir> --out <file>` reads frames back into the bytes. |
+| `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
+| `status <object>` | Custody, expiry and placement. |
+| `renew <object> --days N` | `RenewObject`. |
+| `delete <object>` | `DeleteObject`, and the catalog drops the entry. |
+| `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
+| `revoke <grant tag>` | `RevokeViewGrant` with the secret the Data Root rederives. |
+| `publish <object>` | Sealed to public: a new public object, `MoveNft`, the sealed object deleted. |
+| `reseal <object>` | Public to sealed: a new sealed object, `MoveNft` with the sealed metadata commitment, the public object deleted. |
+| `receive-key` | The wallet's X-Wing receive key, which others seal grants to. |
+
+A new machine needs only the words: `bud wallet import`, then `bud storage ls`
+and `bud storage get` derive the catalog tag, read the pointer, open the
+catalog and every object it lists. The machine's device id (in
+`<key file>.storage/device`) enters every new content-key path, so two machines
+never derive one key for two objects.
+
 ### Client SDK and the wallet's data
 
 `src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and

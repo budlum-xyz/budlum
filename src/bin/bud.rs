@@ -16,6 +16,8 @@
 
 #[path = "support/faucet_client.rs"]
 mod faucet_client;
+#[path = "support/storage_cli.rs"]
+mod storage_cli;
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
@@ -134,6 +136,12 @@ enum Command {
     Wallet {
         #[command(subcommand)]
         action: WalletAction,
+    },
+    /// B.U.D. storage: upload, list, download, share and manage objects.
+    /// Coding and sealing run on this machine.
+    Storage {
+        #[command(subcommand)]
+        action: storage_cli::StorageAction,
     },
     /// Request testnet BUD after solving the faucet's work challenge.
     Faucet {
@@ -2939,11 +2947,22 @@ fn open_wallet_file(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
 ) -> Result<WalletKey, String> {
+    open_key_entropy(key_file, password_file).map(|(key, _)| key)
+}
+
+/// Open a wallet: its keys and the 32-byte entropy its words encode, from
+/// which the Data Root of its stored objects derives.
+fn open_key_entropy(
+    key_file: &std::path::Path,
+    password_file: Option<&std::path::Path>,
+) -> Result<(WalletKey, zeroize::Zeroizing<[u8; 32]>), String> {
     let file = read_key_file(key_file)?;
-    let entropy = file
-        .open(&wallet_password(password_file)?)
-        .map_err(|e| e.to_string())?;
-    WalletKey::from_entropy(&entropy, file.is_legacy()).map_err(|e| e.to_string())
+    let entropy = zeroize::Zeroizing::new(
+        file.open(&wallet_password(password_file)?)
+            .map_err(|e| e.to_string())?,
+    );
+    let key = WalletKey::from_entropy(&entropy, file.is_legacy()).map_err(|e| e.to_string())?;
+    Ok((key, entropy))
 }
 
 /// Sign `tx` with the wallet (its sender, nonce and chain id from the node)
@@ -2951,9 +2970,19 @@ fn open_wallet_file(
 fn send_v5(
     rpc_url: &str,
     key: &WalletKey,
-    mut tx: Transaction,
+    tx: Transaction,
     nonce: Option<u64>,
 ) -> Result<(), String> {
+    send_v5_hash(rpc_url, key, tx, nonce).map(|_| ())
+}
+
+/// As [`send_v5`], returning the transaction hash a receipt is asked by.
+fn send_v5_hash(
+    rpc_url: &str,
+    key: &WalletKey,
+    mut tx: Transaction,
+    nonce: Option<u64>,
+) -> Result<String, String> {
     let from = key.address();
     // Checked before anything is signed, so a wallet transfer is valid on the
     // network the operator named and nowhere else.
@@ -2996,7 +3025,7 @@ fn send_v5(
         Some(returned) => println!("sent \u{2713} - node tx hash: {returned}"),
         None => println!("sent \u{2713} - node response: {r}"),
     }
-    Ok(())
+    Ok(tx.hash)
 }
 
 /// A header-only transaction of `tx_type` for `send_v5` to complete.
@@ -4606,6 +4635,7 @@ fn main() {
             }),
         },
         Command::Faucet { action } => run_faucet(action),
+        Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),
         Command::Alias { address } => run_cli_alias(address),
         Command::Conformance { samples } => run_cli_conformance(*samples),
         Command::Stake { signer, amount_bud } => open_wallet(signer).and_then(|key| {

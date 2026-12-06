@@ -550,6 +550,33 @@ impl BudRpcService {
     /// decimal string) or the 32-byte B.U.D. NFT id in hex; for a `SocialFi`
     /// id the answer adds the NFT itself.
     fn nft_object(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
+        // With `owner` and `object`, the NFTs that owner holds over the
+        // object and whether each is bound to it: what a client reads back
+        // after it mints.
+        if let (Some(owner), Some(object)) = (params.get("owner"), params.get("object")) {
+            let owner: Address = parse_hex32(Some(owner), "owner")?;
+            let object: ObjectKey = parse_hex32(Some(object), "object")?;
+            let nfts = view
+                .nfts
+                .ok_or_else(|| String::from("NFT reads need the NFT registry"))?;
+            let held: Vec<Value> = nfts
+                .ids_over_object(&crate::core::address::Address(owner), &object)
+                .into_iter()
+                .map(|id| {
+                    let bud_nft = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                    json!({
+                        "socialfi_id": id,
+                        "nft_id": hex::encode(bud_nft),
+                        "bound": view.registry.nft_object(&bud_nft) == Some(object),
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "owner": hex::encode(owner),
+                "object": hex::encode(object),
+                "nfts": held,
+            }));
+        }
         let raw = params
             .get("nft")
             .ok_or_else(|| String::from("missing `nft` (a SocialFi id or a 32-byte NFT id)"))?;

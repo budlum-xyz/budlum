@@ -433,6 +433,25 @@ impl NftRegistry {
         plan.head
     }
 
+    /// The ids of the NFTs `owner` holds over `object`, lowest first: what
+    /// a client reads back after minting.
+    #[must_use]
+    pub fn ids_over_object(&self, owner: &Address, object: &[u8; 32]) -> Vec<u64> {
+        self.ownership.get(owner).map_or_else(Vec::new, |ids| {
+            let mut found: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.nfts
+                        .get(id)
+                        .is_some_and(|nft| nft.owner == *owner && nft.object == *object)
+                })
+                .collect();
+            found.sort_unstable();
+            found
+        })
+    }
+
     /// The `SocialFi` id `signer` owns whose derived B.U.D. id is
     /// `bud_nft_id`, bounded like [`Self::signer_owns_bud_nft_id`].
     #[must_use]

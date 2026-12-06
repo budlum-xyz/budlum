@@ -25,8 +25,9 @@ use super::grants::{
 };
 use super::limits::{BudLimits, Profile};
 use super::pipeline::{
-    prepare_public_upload, prepare_sealed_object, prepare_sealed_upload_csprng,
-    verify_object_symbols, view_public, view_sealed, ObjectRecord, PipelineError, PreparedUpload,
+    prepare_public_upload, prepare_sealed_object, prepare_sealed_upload,
+    prepare_sealed_upload_csprng, verify_object_symbols, view_public, view_sealed, ObjectRecord,
+    PipelineError, PreparedUpload,
 };
 use super::registry::{Address, NftId, ObjectKey};
 use super::symbol_protocol::{
@@ -170,6 +171,10 @@ pub fn prepare_upload(
 /// wallet's Data Root and code it for upload. The same seed on another
 /// device derives the same key from the catalog's derivation path.
 ///
+/// The salt derives from the root, the path and the content
+/// ([`DataRoot::seal_salt`]), so the same file at the same path seals to
+/// the same object: an interrupted delivery resumes from the file.
+///
 /// # Errors
 ///
 /// As [`prepare_upload`].
@@ -180,12 +185,14 @@ pub fn seal(
     symbols_per_segment: u32,
     limits: &BudLimits,
 ) -> Result<PreparedUpload, ClientError> {
-    prepare_upload(
+    Ok(prepare_sealed_upload(
         content,
-        Some(&root.content_key(device, index)),
-        symbols_per_segment,
+        &root.content_key(device, index),
+        root.seal_salt(device, index, content),
+        &Profile::P0,
         limits,
-    )
+        symbols_per_segment,
+    )?)
 }
 
 /// Code an already sealed BOF-1 object (a catalog version) for upload.
@@ -382,6 +389,12 @@ mod tests {
         let root = DataRoot::from_seed(&[5u8; 32]);
         let prepared = seal(&content, &root, (1, 0), space(), &BudLimits::default()).unwrap();
         assert_eq!(prepared.record.content_id.kind, ContentIdKind::Sealed);
+        // The same file at the same path seals to the same object, so a
+        // delivery resumes from the file; other content takes another salt.
+        let again = seal(&content, &root, (1, 0), space(), &BudLimits::default()).unwrap();
+        assert_eq!(again.record, prepared.record);
+        let other = seal(&content[1..], &root, (1, 0), space(), &BudLimits::default()).unwrap();
+        assert_ne!(other.record.commitment, prepared.record.commitment);
 
         // Every share is cut with proofs that check against the record.
         let mut delivered = Vec::new();

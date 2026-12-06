@@ -410,6 +410,11 @@ pub struct StoragePlan {
     /// The symbols every segment commits: the repair space the chain's
     /// parameters set, which a registered record must carry.
     pub symbols_per_segment: u32,
+    /// The epoch the plan was drawn at: a client dates a grant's expiry
+    /// and a lifetime from it.
+    pub epoch: u64,
+    /// The chain's epochs per day, which turn days into epochs.
+    pub epochs_per_day: u64,
 }
 
 /// One object.
@@ -1106,6 +1111,8 @@ impl BudRegistry {
             lifetime_epochs,
             symbols_per_segment: super::pipeline::committed_symbols(&profile, &self.params)
                 .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?,
+            epoch,
+            epochs_per_day: self.params.epochs_per_day(),
         })
     }
 
