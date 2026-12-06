@@ -3000,25 +3000,56 @@ impl Blockchain {
             .metrics
             .as_ref()
             .map(|metrics| metrics.storage_read_seconds.start_timer());
-        if let Some(ref store) = self.storage {
-            if let Ok(Some(height)) = store.get_tx_block_height(hash) {
-                return Some(serde_json::json!({
-                    "transactionHash": hash,
-                    "blockNumber": format!("0x{:x}", height),
-                    "status": "0x1"
-                }));
-            }
+        let stored = self
+            .storage
+            .as_ref()
+            .and_then(|store| store.get_tx_block_height(hash).ok().flatten());
+        let height = stored.or_else(|| {
+            self.chain
+                .iter()
+                .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
+                .map(|block| block.index)
+        })?;
+        let mut receipt = serde_json::json!({
+            "transactionHash": hash,
+            "blockNumber": format!("0x{:x}", height),
+            "status": "0x1"
+        });
+        if let (Some(fields), serde_json::Value::Object(status)) =
+            (receipt.as_object_mut(), self.finality_status(height))
+        {
+            fields.extend(status);
         }
-        for block in &self.chain {
-            if block.transactions.iter().any(|tx| tx.hash == hash) {
-                return Some(serde_json::json!({
-                    "transactionHash": hash,
-                    "blockNumber": format!("0x{:x}", block.index),
-                    "status": "0x1"
-                }));
-            }
-        }
-        None
+        Some(receipt)
+    }
+
+    /// Where a block of the chain stands: `finality` is `in_block` until
+    /// both lanes certified a checkpoint at or above it, then `final`;
+    /// `provisional` is set when the block was accepted without a lane B
+    /// lock. Once final, `checkpoint` and `certificateDigest` name the first
+    /// certified checkpoint covering the block and `grade` is its co-finality
+    /// grade, while that checkpoint is still in the certificate window.
+    pub fn finality_status(&self, height: u64) -> serde_json::Value {
+        use crate::consensus::ldf::lock::LaneFlags;
+        let ldf = &self.state.settlement.ldf;
+        let is_final = height <= ldf.final_height && ldf.final_height > 0;
+        let provisional = usize::try_from(height)
+            .ok()
+            .and_then(|at| self.chain.get(at))
+            .map(|block| block.lane_flags.has(LaneFlags::PROVISIONAL));
+        let covering = is_final
+            .then(|| ldf.certificates.range(height..).next())
+            .flatten();
+        let grade = covering
+            .and_then(|(checkpoint, _)| ldf.co_finality(*checkpoint))
+            .map(|record| record.grade.label());
+        serde_json::json!({
+            "finality": if is_final { "final" } else { "in_block" },
+            "provisional": provisional,
+            "checkpoint": covering.map(|(checkpoint, _)| *checkpoint),
+            "certificateDigest": covering.map(|(_, digest)| format!("0x{}", hex::encode(digest))),
+            "grade": grade,
+        })
     }
     pub fn get_nonce(&self, address: &Address) -> u64 {
         self.state.get_nonce(address)

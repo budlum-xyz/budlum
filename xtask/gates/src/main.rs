@@ -134,6 +134,7 @@ mod gates {
     pub mod metrics_are_written;
     pub mod minting_paths_are_counted;
     pub mod mobile_validator_apps;
+    pub mod module_contract;
     pub mod module_coverage;
     pub mod multi_ratio_consensus;
     pub mod named_tests;
@@ -151,6 +152,7 @@ mod gates {
     pub mod no_orphan_source_files;
     pub mod no_out_of_block_consensus_writes;
     pub mod no_pairing_snark_in_verification_path;
+    pub mod no_private_blob_store;
     pub mod no_unicode_dashes;
     pub mod no_upstream_brands;
     pub mod node_classification_gate;
@@ -638,6 +640,22 @@ const GATES: &[Gate] = &[
         run: gates::no_legacy_storage::run,
         run_args: None,
         self_test: gates::no_legacy_storage::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-private-blob-store",
+        replaces: None,
+        run: gates::no_private_blob_store::run,
+        run_args: None,
+        self_test: gates::no_private_blob_store::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "module-contract",
+        replaces: None,
+        run: gates::module_contract::run,
+        run_args: None,
+        self_test: gates::module_contract::self_test,
         run_log: None,
     },
     Gate {

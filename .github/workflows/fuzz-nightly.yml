@@ -67,6 +67,11 @@ jobs:
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
           - bud_qr_frame_decode
+          # The text form arrives through any text channel and the grant
+          # capsule from holders and grant transactions: both parsers read
+          # untrusted input and must hold one canonical form.
+          - bud_text_decode
+          - bud_grant_capsule_decode
           # The aggregation layer: a claim frame arrives from any peer and in
           # every block body, an envelope from any peer. Both parsers read
           # lengths from a header before anything else.

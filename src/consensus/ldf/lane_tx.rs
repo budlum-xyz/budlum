@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::certificate::LdfCertificate;
-use super::lanes::{LaneError, WorkExit, WorkLaneState, WorkSlash, MIN_WORK_BOND};
+use super::lanes::{LaneError, WorkExit, WorkLaneState, WorkSlash};
 use super::lock::{LockEquivocation, LockError};
 use super::sig::{Lane, LaneKey};
 use crate::core::account::AccountState;
@@ -42,7 +42,7 @@ pub const WORK_UNBOND_EPOCHS: u64 = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneTx {
     /// Join the work lane. The transaction amount is the bond, at least
-    /// [`MIN_WORK_BOND`]; `key` is the member's LMS key and
+    /// the chain's [`super::lanes::work_bond_floor`]; `key` is the member's LMS key and
     /// `hcle_commitment` the head of its HCLE chain.
     RegisterWork {
         key: LaneKey,
@@ -390,7 +390,7 @@ pub fn apply(
             hcle_commitment,
         } => {
             let bond = u128::from(ctx.amount);
-            if bond < MIN_WORK_BOND {
+            if bond < super::lanes::work_bond_floor(ctx.chain_id) {
                 return Err(LaneTxError::BondTooLow);
             }
             let work = &state.settlement.work_lane;
@@ -982,7 +982,14 @@ mod tests {
             state
                 .settlement
                 .work_lane
-                .register(*id, MIN_WORK_BOND, signer.key(), [0; 32], 0, &l.a)
+                .register(
+                    *id,
+                    super::super::lanes::MIN_WORK_BOND,
+                    signer.key(),
+                    [0; 32],
+                    0,
+                    &l.a,
+                )
                 .unwrap();
         }
 
@@ -1061,7 +1068,7 @@ mod tests {
         assert!(work.members.contains_key(&[0x83; 32]));
         assert_eq!(work.slashes.len(), 1);
         assert_eq!(work.slashes[0].member, [0x82; 32]);
-        assert_eq!(work.slashes[0].amount, MIN_WORK_BOND);
+        assert_eq!(work.slashes[0].amount, super::super::lanes::MIN_WORK_BOND);
 
         assert_eq!(
             apply(&mut state, &ctx(Address([9; 32]), 0), &submit),

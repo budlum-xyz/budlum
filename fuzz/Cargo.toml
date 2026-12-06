@@ -218,6 +218,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_text_decode"
+path = "fuzz_targets/bud_text_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_grant_capsule_decode"
+path = "fuzz_targets/bud_grant_capsule_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "agg_claim_frame_decode"
 path = "fuzz_targets/agg_claim_frame_decode.rs"
 test = false

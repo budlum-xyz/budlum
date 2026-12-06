@@ -5,6 +5,40 @@ is one model, one module (`src/bud/`), one transaction door (`BudTx`) and one
 RPC service (`BudRpcService`). This page states the model and the part of it
 that is in the tree with a test. It claims nothing that a test does not show.
 
+## Broad Universal Database in ten minutes
+
+```bash
+bud wallet create --key-file ./secrets/wallet.json
+bud faucet request --url https://faucet.<TESTNET_DOMAIN> --address <address>
+K="--key-file ./secrets/wallet.json"
+
+# 1. Store a file. It is sealed on this machine before anything leaves it.
+bud storage put $K ./notes.pdf --days 365
+#    -> commitment 0x...  (this is the object's name)
+
+# 2. Look at it.
+bud storage status $K 0x<commitment>       # who holds it, is it healthy
+bud storage text   $K 0x<commitment> --bof # the object as plain text
+
+# 3. Share it once with a friend (their key from `bud storage receive-key`).
+bud storage grant $K 0x<commitment> --to <receive key> --once
+
+# 4. Publish a post as an NFT. Anyone can read the text under it.
+bud storage put $K ./post.txt --public --mint
+
+# 5. Turn the content into the QR video and the video back into the content.
+bud storage qr $K 0x<commitment> --out-dir ./qr
+bud storage qr $K 0x<commitment> --play ./qr --out ./post.txt
+
+# 6. Delete it. The shares are removed once the deletion is final.
+bud storage delete $K 0x<commitment>
+```
+
+What the chain knows about a sealed object: its commitment, its padded size,
+its owner and its expiry. Its real length, its type and its content stay
+sealed: the commitment and the content id are salted per object, so sealing
+the same file twice shares no value.
+
 ## 1. Model, segmentation and status
 
 ### The one model

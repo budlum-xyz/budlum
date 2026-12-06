@@ -94,6 +94,7 @@ evidence = "wallet_catalog_is_open_on_testnet"
 gates = [
     "a_catalog_seals_names_its_previous_version_and_opens_with_the_seed_alone",
     "guardians_rebuild_the_data_root_and_never_the_seed",
+    "a_policy_account_spends_with_every_device_and_never_reuses_a_leaf",
 ]
 
 [[feature]]

@@ -88,6 +88,20 @@ pub enum FinalityGrade {
     TripleFamily,
 }
 
+impl FinalityGrade {
+    /// The grade as the RPC reports it: `dual`, `dual_family`, `triple`,
+    /// `triple_family`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dual => "dual",
+            Self::DualFamily => "dual_family",
+            Self::Triple => "triple",
+            Self::TripleFamily => "triple_family",
+        }
+    }
+}
+
 /// One leg of a [`CoFinality`] record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoFinalityLeg {

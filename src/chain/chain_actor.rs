@@ -90,6 +90,7 @@ pub enum ChainCommand {
     ValidateAndAddBlock(Block, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
+    GetFinalityStatus(u64, oneshot::Sender<serde_json::Value>),
     TxPrecheck(Transaction, oneshot::Sender<serde_json::Value>),
     GetChainId(oneshot::Sender<u64>),
     GetBaseFee(oneshot::Sender<u64>),
@@ -834,6 +835,17 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetTxReceipt(hash, tx)).await;
         rx.await.unwrap_or(None)
+    }
+
+    /// Where block `height` stands: `finality`, `provisional`, `grade`,
+    /// and the covering checkpoint's `certificateDigest` once final.
+    pub async fn get_finality_status(&self, height: u64) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetFinalityStatus(height, tx))
+            .await;
+        rx.await.unwrap_or(serde_json::Value::Null)
     }
 
     pub async fn tx_precheck(&self, tx_obj: Transaction) -> serde_json::Value {
@@ -2965,6 +2977,9 @@ impl ChainActor {
                 ChainCommand::GetTxReceipt(hash, tx) => {
                     let receipt = self.blockchain.get_transaction_receipt(&hash);
                     let _ = tx.send(receipt);
+                }
+                ChainCommand::GetFinalityStatus(height, tx) => {
+                    let _ = tx.send(self.blockchain.finality_status(height));
                 }
                 ChainCommand::TxPrecheck(tx_obj, tx) => {
                     let _ = tx.send(self.blockchain.tx_precheck(&tx_obj));

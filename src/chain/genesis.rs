@@ -886,10 +886,10 @@ impl GenesisConfig {
             ));
         }
         let bond = u128::from(self.validator_stake());
-        if bond < crate::consensus::ldf::lanes::MIN_WORK_BOND {
+        let floor = crate::consensus::ldf::lanes::work_bond_floor(self.chain_id);
+        if bond < floor {
             return Err(format!(
-                "the genesis bond {bond} is below the work-lane floor {}",
-                crate::consensus::ldf::lanes::MIN_WORK_BOND
+                "the genesis bond {bond} is below the work-lane floor {floor}"
             ));
         }
         Ok(())

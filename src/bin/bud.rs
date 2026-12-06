@@ -382,6 +382,15 @@ enum NotaryAction {
     },
 }
 
+/// The hub lane a validator serves. One address serves one lane.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum HubLane {
+    /// Lane A: proof of stake. Proposes blocks and votes on checkpoints.
+    A,
+    /// Lane B: the work lane. Locks blocks and attests checkpoints.
+    B,
+}
+
 #[derive(Subcommand)]
 enum ValidatorAction {
     /// Generate a validator key set and write the public ceremony record.
@@ -390,6 +399,11 @@ enum ValidatorAction {
     /// refuses it. The record holds only public keys and the proof of
     /// possession bound to `--chain-id` and the validator address.
     Init {
+        /// The lane the keys serve: `a` (proof of stake: BLS with proof of
+        /// possession, the lane A hash key, VRF) or `b` (the work lane: LMS
+        /// key and HCLE chain, as `bud work init`).
+        #[arg(long, value_enum, default_value_t = HubLane::A)]
+        lane: HubLane,
         /// Where to write the new key set. An existing file is never overwritten.
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
@@ -399,6 +413,13 @@ enum ValidatorAction {
         /// The chain the proof of possession is bound to (testnet: 45261).
         #[arg(long, default_value_t = 45_261)]
         chain_id: u64,
+        /// Lane B only: the member's wallet address (hex), the account that
+        /// bonds and signs the lane transactions.
+        #[arg(long)]
+        member: Option<String>,
+        /// Lane B only: the LMS tree height, 10 or 15.
+        #[arg(long, default_value_t = 15)]
+        lms_height: u8,
         /// A display name for the record.
         #[arg(long, default_value = "")]
         moniker: String,
@@ -406,12 +427,24 @@ enum ValidatorAction {
     /// Bond stake and register the consensus keys: the validator becomes
     /// active at the next epoch.
     Join {
-        /// The key set `bud validator init` wrote.
+        /// The lane to join: `a` bonds stake and registers the key set's
+        /// consensus keys; `b` sends `RegisterWork` from the member's wallet
+        /// with the work key file, as `bud work join`.
+        #[arg(long, value_enum, default_value_t = HubLane::A)]
+        lane: HubLane,
+        /// The key set `bud validator init` wrote (lane B: the work key file).
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
         /// Stake to bond, in whole BUD (the network's minimum at least).
         #[arg(long, required = true)]
         stake_bud: u64,
+        /// Lane B only: the member's wallet key file, which signs and bonds.
+        #[arg(long)]
+        wallet_key_file: Option<std::path::PathBuf>,
+        /// Lane B only: a file holding the wallet password; else
+        /// `BUD_WALLET_PASSWORD`.
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
         /// Fee for each of the two transactions (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
@@ -550,7 +583,8 @@ enum WorkAction {
         /// The key file `bud work init` wrote.
         #[arg(long, required = true)]
         work_key_file: std::path::PathBuf,
-        /// The bond, in whole BUD.
+        /// The bond, in whole BUD: at least the network's validator minimum
+        /// stake (1,000 BUD on testnet).
         #[arg(long, required = true)]
         bond_bud: u64,
     },
@@ -1267,9 +1301,10 @@ enum TxAction {
         /// Transaction nonce (fetched from the node with `bud_getNonce` if omitted).
         #[arg(long)]
         nonce: Option<u64>,
-        /// A V5 wallet key file. With it the transfer is signed ML-DSA-87
-        /// (V5, the default for new wallets); without it the retired V4
-        /// Ed25519 seed (`--priv-key-file`) signs.
+        /// A wallet key file. With it the transfer is signed under the
+        /// wallet's account policy (version 9: Ed25519, ML-DSA-87 and this
+        /// device's hash signature key); without it the retired Ed25519 seed
+        /// (`--priv-key-file`) signs.
         #[arg(long, conflicts_with = "priv_key_file")]
         key_file: Option<std::path::PathBuf>,
         /// A file holding the wallet password; else `BUD_WALLET_PASSWORD`.
@@ -4788,16 +4823,58 @@ fn main() {
         Command::Validator { config, action } => match action {
             None => run_validator(config.as_deref()),
             Some(ValidatorAction::Init {
+                lane: HubLane::A,
                 key_file,
                 record_out,
                 chain_id,
                 moniker,
+                ..
             }) => run_validator_init(key_file, record_out, *chain_id, moniker),
+            Some(ValidatorAction::Init {
+                lane: HubLane::B,
+                key_file,
+                record_out,
+                member,
+                lms_height,
+                moniker,
+                ..
+            }) => member
+                .as_deref()
+                .ok_or_else(|| {
+                    String::from("lane B names its member: pass --member <wallet address>")
+                })
+                .and_then(|member| {
+                    run_work_init(member, key_file, record_out, *lms_height, moniker)
+                }),
             Some(ValidatorAction::Join {
+                lane: HubLane::A,
                 key_file,
                 stake_bud,
                 fee,
+                ..
             }) => run_validator_join(&cli.rpc_url, key_file, *stake_bud, *fee),
+            Some(ValidatorAction::Join {
+                lane: HubLane::B,
+                key_file,
+                stake_bud,
+                wallet_key_file,
+                password_file,
+                fee,
+            }) => wallet_key_file
+                .clone()
+                .ok_or_else(|| {
+                    String::from(
+                        "lane B bonds from the member's wallet: pass --wallet-key-file <path>",
+                    )
+                })
+                .and_then(|wallet| {
+                    let signer = V5Signer {
+                        key_file: wallet,
+                        password_file: password_file.clone(),
+                        fee: *fee,
+                    };
+                    run_work_join(&cli.rpc_url, &signer, key_file, *stake_bud)
+                }),
             Some(ValidatorAction::Commission {
                 key_file,
                 rate_ppm,

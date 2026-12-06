@@ -56,3 +56,26 @@ fn restored_state_carries_the_tip_clock() {
     );
     assert_eq!(bc.state.current_block_unix_secs, bc.current_unix_secs());
 }
+
+#[test]
+fn a_block_reports_in_block_until_a_certificate_covers_it() {
+    let mut bc = fresh_chain();
+    let block = bc.produce_block(Address::from([0x33; 32])).unwrap();
+    let status = bc.finality_status(block.index);
+    assert_eq!(status["finality"], "in_block");
+    assert_eq!(status["provisional"], false);
+    assert!(status["grade"].is_null());
+    let checkpoint = block.index.saturating_add(4);
+    bc.state
+        .settlement
+        .ldf
+        .record_certificate(checkpoint, [7; 32])
+        .unwrap();
+    let status = bc.finality_status(block.index);
+    assert_eq!(status["finality"], "final");
+    assert_eq!(status["grade"], "dual");
+    assert_eq!(
+        bc.finality_status(checkpoint.saturating_add(1))["finality"],
+        "in_block"
+    );
+}

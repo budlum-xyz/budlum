@@ -315,8 +315,18 @@ pub struct WorkLaneState {
     pub used_evidence: std::collections::BTreeSet<[u8; 32]>,
 }
 
-/// The smallest work-lane bond.
+/// The smallest work-lane bond on any chain.
 pub const MIN_WORK_BOND: u128 = 10_000;
+
+/// The work-lane bond floor of `chain_id`: the network's validator minimum
+/// stake (1,000 BUD on testnet), so the two lanes ask the same bond, and never
+/// below [`MIN_WORK_BOND`].
+#[must_use]
+pub fn work_bond_floor(chain_id: u64) -> u128 {
+    crate::core::chain_config::Network::from_chain_id(chain_id).map_or(MIN_WORK_BOND, |network| {
+        MIN_WORK_BOND.max(u128::from(network.min_stake()))
+    })
+}
 
 impl WorkLaneState {
     /// Register `id` in the work lane.
@@ -702,6 +712,19 @@ mod tests {
 
     fn lms_key(i: u8) -> LaneKey {
         LaneSigner::lms(LmsHeight::H5, [i; 32], [i; 16]).key()
+    }
+
+    #[test]
+    fn the_work_bond_floor_follows_the_network_stake() {
+        use crate::core::chain_config::Network;
+        let testnet = Network::Testnet.chain_id().value();
+        assert_eq!(
+            work_bond_floor(testnet),
+            u128::from(crate::tokenomics::bud(1_000))
+        );
+        assert_eq!(work_bond_floor(1), MIN_WORK_BOND);
+        let devnet = Network::Devnet.chain_id().value();
+        assert!(work_bond_floor(devnet) >= MIN_WORK_BOND);
     }
 
     fn bpqs_key(i: u8) -> LaneKey {

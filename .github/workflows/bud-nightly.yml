@@ -1,0 +1,51 @@
+name: B.U.D. Nightly
+
+# The real-size B.U.D. battery that is too heavy for every change: a 4 GiB and
+# a 16 GiB object streamed under the bounded segment buffer, and the
+# 10,000-trial RaptorQ acceptance suite under independent and burst loss. The
+# per-change real-size run (64 MiB + 1 byte through placement, loss, repair
+# and view, sealed and public) is the `bud-real-size` job in `ci.yml`.
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # every day 02:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: bud-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bud-real-size-nightly:
+    name: B.U.D. real size (4 GiB, 16 GiB, RaptorQ acceptance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+      - name: Install protoc
+        run: python3 .github/scripts/install_protoc.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bud-real-size
+      - name: Real-size tests (release)
+        # The grep refuses a run that matched none of the three tests: a
+        # renamed test must not turn the nightly into an empty green.
+        run: |
+          set -euo pipefail
+          cargo test --release --lib -- --ignored bud::segment::tests::bud_old_ceilings_are_gone bud::segment::tests::bud_sixteen_gib_object bud::fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
+          for name in bud_old_ceilings_are_gone bud_sixteen_gib_object bud_fountain_acceptance_suite; do
+            grep -Eq "${name} \.\.\. ok" /tmp/bud-nightly.log || {
+              echo "::error::real-size test $name did not pass"
+              exit 1
+            }
+          done
