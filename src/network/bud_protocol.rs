@@ -9,10 +9,9 @@ use futures::prelude::*;
 use libp2p::{identity, request_response, PeerId, StreamProtocol};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::bud::registry::{Address, ObjectKey, SymbolRoot};
+use crate::bud::registry::{Address, ObjectKey, ObjectRoots};
 use crate::bud::symbol_protocol::{
-    verify_symbol_range_response, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
-    MAX_SYMBOLS_PER_REQUEST,
+    SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
 };
 use crate::core::hash::hash_fields_bytes;
 use crate::network::bounded_bincode::decode_bounded_bincode;
@@ -105,7 +104,9 @@ pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
 }
 
 /// Verify a `/budlum/bud/symbols/1` response against the original request and
-/// consensus-registered `(symbol_size, roots)` before accepting any symbol bytes.
+/// the object's consensus roots (`symbol_size`, [`ObjectRoots`]) before
+/// accepting any symbol bytes: each proof carries its segment root and the
+/// path to the record's segments root.
 ///
 /// # Errors
 ///
@@ -116,7 +117,7 @@ pub fn verify_bud_symbols_response(
     req: &BudSymbolsRequest,
     resp: &BudSymbolsResponse,
     symbol_size: u16,
-    roots: &[SymbolRoot],
+    roots: &ObjectRoots,
 ) -> Result<Vec<VerifiedSymbolItem>, String> {
     let BudSymbolsResponse::Symbols(range_resp) = resp else {
         let BudSymbolsResponse::Unavailable(reason) = resp else {
@@ -149,33 +150,8 @@ pub fn verify_bud_symbols_response(
                 "peer returned out-of-range or duplicate B.U.D. ESI",
             ));
         }
-        let Some(sym_root) = roots.iter().find(|r| {
-            r.segment == req.range.segment
-                && r.count > 0
-                && item.symbol.esi >= r.first_esi
-                && item.symbol.esi < r.first_esi.saturating_add(r.count)
-        }) else {
-            return Err(String::from(
-                "missing consensus SymbolRoot covering returned ESI",
-            ));
-        };
-        let expected_pos = u64::from(item.symbol.esi - sym_root.first_esi);
-        if item.proof.position != expected_pos {
-            return Err(String::from(
-                "B.U.D. custody proof position mismatches consensus root",
-            ));
-        }
-        let single = SymbolRangeResponse {
-            items: vec![item.clone()],
-        };
-        verify_symbol_range_response(
-            req.range.segment,
-            sym_root.root,
-            u64::from(sym_root.count),
-            symbol_size,
-            &single,
-        )
-        .map_err(|e| format!("B.U.D. symbol Merkle proof rejected: {e:?}"))?;
+        crate::bud::symbol_protocol::verify_item(roots, symbol_size, req.range.segment, item)
+            .map_err(|e| format!("B.U.D. symbol rejected against consensus roots: {e:?}"))?;
     }
     Ok(range_resp.items.clone())
 }

@@ -3,22 +3,25 @@
 //! * A symbol is cut into 64-byte sub-blocks; the last one is zero-padded.
 //! * Symbol leaf: the Merkle root over the sub-blocks (tag
 //!   `BDLM_BUD_SYMBOL_V1`).
-//! * Symbol root of a segment: the Merkle root over the symbol leaves of the
-//!   placement, in ESI order (tag `BDLM_BUD_SYMBOLS_V1`). The object record
-//!   holds it for the upload symbols and every repair record holds one for the
-//!   new symbols.
+//! * Segment root: the Merkle root over the symbol leaves of the whole
+//!   committed space of a segment, ESI `0..E_max`, in ESI order (tag
+//!   `BDLM_BUD_SYMBOLS_V1`). Repairs take fresh symbols from the same space,
+//!   so they need no new root.
+//! * Segments root: the Merkle root over the segment roots (tag
+//!   `BDLM_BUD_SEGMENTS_V1`). The object record holds only this one value;
+//!   a holder receives its segment roots and their paths with its share.
 //!
-//! Each epoch the audit seed picks at most one audit per custody share, with a
-//! per-class probability in parts per million. An audit names one symbol of
-//! the share and one sub-block of it. The holder answers with the sub-block
-//! bytes and two Merkle paths; block execution checks them against the symbol
-//! root it already holds. The draw uses no floating point and no wall clock.
+//! Each epoch the audit seed picks at most one audit per (object, holder),
+//! with a per-class probability in parts per million. An audit names a
+//! segment the holder holds, one symbol of its share there and one sub-block
+//! of it. The holder answers with the sub-block bytes and three Merkle paths:
+//! sub-block to symbol, symbol to segment root, segment root to the record's
+//! segments root. The draw uses no floating point and no wall clock.
 //!
 //! The Merkle trees here hash an odd node up unchanged and bind the leaf count
 //! into the root, the same rule as the object commitment.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use super::placement::Share;
 use crate::core::hash::hash_fields_bytes;
 
 /// Sub-block size in bytes.
@@ -27,6 +30,8 @@ pub const SUB_BLOCK: usize = 64;
 pub const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
 /// Symbol root tag.
 pub const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
+/// Segments tree tag.
+pub const SEGMENTS_TAG: &[u8] = b"BDLM_BUD_SEGMENTS_V1";
 /// Audit draw tag.
 pub const AUDIT_TAG: &[u8] = b"BDLM_BUD_AUDIT_V1";
 
@@ -222,14 +227,15 @@ mod sub_block_serde {
     }
 }
 
-/// One custody proof: a sub-block of a symbol and its two paths.
+/// One custody proof: a sub-block of a symbol and its three paths.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CustodyProof {
     /// Segment index.
     pub segment: u64,
     /// The symbol's ESI.
     pub esi: u32,
-    /// Position of the symbol in the symbol root.
+    /// Position of the symbol under its root (the ESI minus the root's first
+    /// ESI).
     pub position: u64,
     /// The sub-block index inside the symbol.
     pub sub_block: u64,
@@ -238,12 +244,18 @@ pub struct CustodyProof {
     pub bytes: [u8; SUB_BLOCK],
     /// Path from the sub-block to the symbol leaf.
     pub symbol_path: Vec<PathStep>,
-    /// Path from the symbol leaf to the symbol root.
+    /// Path from the symbol leaf to the segment root.
     pub root_path: Vec<PathStep>,
+    /// The segment root the symbol is under.
+    pub segment_root: [u8; 32],
+    /// Path from the segment root to the record's segments root. Empty when
+    /// the symbol is under a space the chain opened later and stores itself.
+    pub segment_path: Vec<PathStep>,
 }
 
 /// Build the proof a holder sends. `placed` is every `(esi, symbol_leaf)` of
-/// the symbol root in ESI order; `position` is the audited symbol in it.
+/// the root in ESI order; `position` is the audited symbol in it. The
+/// segment path is left empty: [`CustodyProof::with_segment_path`] adds it.
 #[must_use]
 pub fn prove(
     segment: u64,
@@ -256,7 +268,7 @@ pub fn prove(
     let blocks = sub_blocks(symbol);
     let bytes = *blocks.get(sub_block)?;
     let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
-    let (_, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
+    let (segment_root, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
     Some(CustodyProof {
         segment,
         esi,
@@ -265,11 +277,22 @@ pub fn prove(
         bytes,
         symbol_path,
         root_path,
+        segment_root,
+        segment_path: Vec::new(),
     })
 }
 
+impl CustodyProof {
+    /// The proof with the path from its segment root to the segments root.
+    #[must_use]
+    pub fn with_segment_path(mut self, path: Vec<PathStep>) -> Self {
+        self.segment_path = path;
+        self
+    }
+}
+
 /// Convenience: build a Merkle inclusion path from a symbol leaf at `position`
-/// up to the segment symbol root (`SYMBOLS_TAG`) over `placed`.
+/// up to the segment root (`SYMBOLS_TAG`) over `placed`.
 #[must_use]
 pub fn prove_symbol_root_path(
     placed: &[(u32, [u8; 32])],
@@ -301,19 +324,63 @@ pub fn verify_symbol_root_path(
     })
 }
 
+fn segment_leaves(roots: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    roots
+        .iter()
+        .enumerate()
+        .map(|(i, r)| leaf_hash(SEGMENTS_TAG, i as u64, r))
+        .collect()
+}
+
+/// The segments root over every segment root of an object, in segment order:
+/// the one value the object record holds.
+#[must_use]
+pub fn segments_root(roots: &[[u8; 32]]) -> [u8; 32] {
+    merkle(SEGMENTS_TAG, segment_leaves(roots), None).0
+}
+
+/// The path from segment root `index` to the segments root.
+#[must_use]
+pub fn prove_segment_root(roots: &[[u8; 32]], index: usize) -> Option<Vec<PathStep>> {
+    if index >= roots.len() {
+        return None;
+    }
+    Some(merkle(SEGMENTS_TAG, segment_leaves(roots), Some(index)).1)
+}
+
+/// Whether `segment_root` is segment `index` of an object of `count`
+/// segments whose record holds `expected`.
+#[must_use]
+pub fn verify_segment_root(
+    expected: &[u8; 32],
+    count: u64,
+    index: u64,
+    segment_root: &[u8; 32],
+    path: &[PathStep],
+) -> bool {
+    let entry = leaf_hash(SEGMENTS_TAG, index, segment_root);
+    fold(SEGMENTS_TAG, count, index, entry, path).is_some_and(|root| {
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            root.as_slice(),
+            expected.as_slice(),
+        ))
+    })
+}
+
 /// Why a proof failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofError {
     /// The proof answers another audit.
     WrongChallenge,
-    /// A path does not lead to the symbol root.
+    /// A path does not lead to the root.
     BadPath,
 }
 
 /// What block execution knows when it checks a proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProofContext {
-    /// The symbol root of the segment.
+    /// The root the symbol must be under: a segment root already checked
+    /// against the segments root, or a space root the chain stores.
     pub symbol_root: [u8; 32],
     /// Number of symbols under the root.
     pub symbol_count: u64,
@@ -322,7 +389,7 @@ pub struct ProofContext {
 }
 
 impl CustodyProof {
-    /// Check the proof against the audit and the stored symbol root.
+    /// Check the proof against the audit and the root it must be under.
     ///
     /// # Errors
     ///
@@ -335,6 +402,15 @@ impl CustodyProof {
         {
             return Err(ProofError::WrongChallenge);
         }
+        self.verify_symbol(ctx)
+    }
+
+    /// Check only that the sub-block is part of a symbol under `ctx`'s root.
+    ///
+    /// # Errors
+    ///
+    /// [`ProofError::BadPath`] when it does not hash to the root.
+    pub fn verify_symbol(&self, ctx: &ProofContext) -> Result<(), ProofError> {
         let leaf = leaf_hash(SYMBOL_TAG, self.sub_block, &self.bytes);
         let symbol = fold(
             SYMBOL_TAG,
@@ -363,12 +439,12 @@ impl CustodyProof {
     }
 }
 
-/// One audit of one custody share.
+/// One audit: a symbol of a share and a sub-block of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Audit {
     /// Segment index.
     pub segment: u64,
-    /// Position of the audited symbol in the symbol root.
+    /// Position of the audited symbol under its root.
     pub position: u64,
     /// Sub-block index.
     pub sub_block: u64,
@@ -381,27 +457,69 @@ pub struct ShareRef {
     pub segment: u64,
     /// The holder.
     pub holder: [u8; 32],
-    /// First position in the symbol root.
+    /// First position under the root.
     pub first_position: u64,
     /// Number of symbols held.
     pub symbols: u64,
 }
 
-fn draw(seed: &[u8; 32], share: &ShareRef, what: u8) -> u64 {
-    let h = hash_fields_bytes(&[
-        AUDIT_TAG,
-        seed,
-        &share.segment.to_le_bytes(),
-        &share.holder,
-        &[what],
-    ]);
+fn draw_u64(fields: &[&[u8]]) -> u64 {
+    let h = hash_fields_bytes(fields);
     let mut b = [0u8; 8];
     b.copy_from_slice(h.get(..8).unwrap_or(&[0u8; 8]));
     u64::from_le_bytes(b)
 }
 
-/// The audit of `share` this epoch, if the draw selects it. `probability_ppm`
-/// is the class parameter (Full 20 000, Mobile 10 000 at testnet default).
+/// The draws of one (object, holder) audit this epoch, if the holder is
+/// drawn: which segment to try first, which symbol of the share and which
+/// sub-block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HolderDraw {
+    /// Picks the segment: `segment_pick % segments` is tried first.
+    pub segment_pick: u64,
+    /// Picks the symbol inside the share.
+    pub position_pick: u64,
+    /// Picks the sub-block.
+    pub sub_block_pick: u64,
+}
+
+impl HolderDraw {
+    /// The audit of `share` these draws name.
+    #[must_use]
+    pub const fn audit(&self, share: &ShareRef, sub_blocks: u64) -> Option<Audit> {
+        if share.symbols == 0 || sub_blocks == 0 {
+            return None;
+        }
+        Some(Audit {
+            segment: share.segment,
+            position: share.first_position + self.position_pick % share.symbols,
+            sub_block: self.sub_block_pick % sub_blocks,
+        })
+    }
+}
+
+/// Whether `holder` of `object` is audited this epoch: one draw per
+/// (object, holder), against the class probability in ppm.
+#[must_use]
+pub fn holder_draw(
+    seed: &[u8; 32],
+    object: &[u8; 32],
+    holder: &[u8; 32],
+    probability_ppm: u32,
+) -> Option<HolderDraw> {
+    let pick = |what: u8| draw_u64(&[AUDIT_TAG, seed, object, holder, &[what]]);
+    if pick(0) % u64::from(PPM) >= u64::from(probability_ppm.min(PPM)) {
+        return None;
+    }
+    Some(HolderDraw {
+        segment_pick: pick(1),
+        position_pick: pick(2),
+        sub_block_pick: pick(3),
+    })
+}
+
+/// The audit of one share this epoch, if the draw selects it. Used by a
+/// holder that wants to check a single share it keeps.
 #[must_use]
 pub fn audit_for(
     seed: &[u8; 32],
@@ -409,88 +527,62 @@ pub fn audit_for(
     probability_ppm: u32,
     sub_blocks: u64,
 ) -> Option<Audit> {
-    if share.symbols == 0 || sub_blocks == 0 {
-        return None;
-    }
-    if draw(seed, share, 0) % u64::from(PPM) >= u64::from(probability_ppm.min(PPM)) {
-        return None;
-    }
-    Some(Audit {
-        segment: share.segment,
-        position: share.first_position + draw(seed, share, 1) % share.symbols,
-        sub_block: draw(seed, share, 2) % sub_blocks,
-    })
+    let object = hash_fields_bytes(&[AUDIT_TAG, &share.segment.to_le_bytes()]);
+    holder_draw(seed, &object, &share.holder, probability_ppm)?.audit(share, sub_blocks)
 }
 
-/// The testnet audit probability of a Full share, in ppm.
-pub const FULL_AUDIT_PPM: u32 = 20_000;
-/// The testnet audit probability of a Mobile share, in ppm.
-pub const MOBILE_AUDIT_PPM: u32 = 10_000;
-/// Maximum epochs a newly assigned custody holder has to submit `CustodyAck`
-/// before Instant Task Handover reassigns the share (Section 7.6: 3 epochs).
-pub const SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS: u64 = 3;
+/// How many symbols a reclaim must prove, spread over the holder's shares.
+pub const RECLAIM_CHALLENGES: usize = 16;
 
-/// Reassign an unacknowledged custody share to the next eligible candidate
-/// once `SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS` epochs have elapsed (Section 7.6).
+/// The challenges a holder answers to take a lost share back: for each of
+/// [`RECLAIM_CHALLENGES`] draws, one share (by index into `shares`), one
+/// symbol of it and one sub-block. The seed is the epoch seed, so the holder
+/// cannot know them before the epoch opens, and answering them all needs the
+/// whole share at hand.
 #[must_use]
-pub fn reassign_unacked_share(
-    share: &Share,
-    assigned_epoch: u64,
-    acked: bool,
-    current_epoch: u64,
-    ordered_candidates: &[[u8; 32]],
-) -> Option<Share> {
-    if acked || current_epoch.saturating_sub(assigned_epoch) < SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS
-    {
-        return None;
+pub fn reclaim_challenges(
+    seed: &[u8; 32],
+    object: &[u8; 32],
+    holder: &[u8; 32],
+    shares: &[ShareRef],
+    sub_blocks: u64,
+) -> Vec<Audit> {
+    if shares.is_empty() || sub_blocks == 0 {
+        return Vec::new();
     }
-    let next_validator = ordered_candidates
-        .iter()
-        .copied()
-        .find(|v| *v != share.validator)?;
-    Some(Share {
-        validator: next_validator,
-        class: share.class,
-        first_esi: share.first_esi,
-        symbols: share.symbols,
-    })
+    (0..RECLAIM_CHALLENGES as u64)
+        .filter_map(|i| {
+            let pick = |what: u8| {
+                draw_u64(&[
+                    b"BDLM_BUD_RECLAIM_V1",
+                    seed,
+                    object,
+                    holder,
+                    &i.to_le_bytes(),
+                    &[what],
+                ])
+            };
+            let share = shares.get(usize::try_from(pick(0) % shares.len() as u64).ok()?)?;
+            if share.symbols == 0 {
+                return None;
+            }
+            Some(Audit {
+                segment: share.segment,
+                position: share.first_position + pick(1) % share.symbols,
+                sub_block: pick(2) % sub_blocks,
+            })
+        })
+        .collect()
 }
+
+/// The testnet audit probability of a Full holder, in ppm.
+pub const FULL_AUDIT_PPM: u32 = 20_000;
+/// The testnet audit probability of a Mobile holder, in ppm.
+pub const MOBILE_AUDIT_PPM: u32 = 10_000;
 
 /// Client custody-share read timeout before immediate failover to the next
-/// share holder (Instant Duty Handover, Section 7.6).
+/// share holder (Instant Duty Handover).
 pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
-
-/// Epochs an assigned custody share may stay unacknowledged before handing
-/// over to the next ranked candidate (Instant Duty Handover, Section 7.6).
-pub const CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS: u64 = 3;
-
-/// Convenience: whether a pending custody assignment opened at `assigned_epoch`
-/// must hand over at `current_epoch`.
-#[must_use]
-pub const fn assignment_due_for_handover(
-    assigned_epoch: u64,
-    current_epoch: u64,
-    confirmed: bool,
-) -> bool {
-    !confirmed && current_epoch.saturating_sub(assigned_epoch) >= CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS
-}
-
-/// Convenience: pick the next custody holder of `required_class` from an
-/// ordered candidate list, skipping `current` and any address in `excluded`.
-#[must_use]
-pub fn select_next_custody_holder(
-    current: &[u8; 32],
-    excluded: &[[u8; 32]],
-    candidates: &[([u8; 32], super::placement::Class)],
-    required_class: super::placement::Class,
-) -> Option<[u8; 32]> {
-    candidates
-        .iter()
-        .find(|(addr, class)| {
-            *class == required_class && addr != current && !excluded.contains(addr)
-        })
-        .map(|(addr, _)| *addr)
-}
 
 #[cfg(test)]
 mod tests {
@@ -653,5 +745,65 @@ mod tests {
         short.extend_from_slice(&0u64.to_le_bytes());
         short.extend_from_slice(&0u64.to_le_bytes());
         assert!(bincode::deserialize::<CustodyProof>(&short).is_err());
+    }
+
+    #[test]
+    fn segment_roots_prove_against_the_one_record_root() {
+        let roots: Vec<[u8; 32]> = (0..7u8).map(|i| [i + 1; 32]).collect();
+        let top = segments_root(&roots);
+        for (i, r) in roots.iter().enumerate() {
+            let path = prove_segment_root(&roots, i).unwrap();
+            assert!(verify_segment_root(&top, 7, i as u64, r, &path));
+            assert!(!verify_segment_root(&top, 7, i as u64, &[0xEE; 32], &path));
+            assert!(!verify_segment_root(&top, 8, i as u64, r, &path));
+        }
+        assert!(prove_segment_root(&roots, 7).is_none());
+        // A full proof chains sub-block, symbol and segment.
+        let (syms, leaves, ctx) = setup(9, 100);
+        let mut roots = roots;
+        roots[3] = ctx.symbol_root;
+        let p = prove(3, &leaves, 4, &syms[4].1, 1)
+            .unwrap()
+            .with_segment_path(prove_segment_root(&roots, 3).unwrap());
+        assert_eq!(p.segment_root, ctx.symbol_root);
+        assert!(verify_segment_root(
+            &segments_root(&roots),
+            7,
+            3,
+            &p.segment_root,
+            &p.segment_path
+        ));
+        let audit = Audit {
+            segment: 3,
+            position: 4,
+            sub_block: 1,
+        };
+        assert_eq!(p.verify(&audit, &ctx), Ok(()));
+    }
+
+    #[test]
+    fn reclaim_challenges_cover_the_shares_and_follow_the_seed() {
+        let shares: Vec<ShareRef> = (0..5u64)
+            .map(|segment| ShareRef {
+                segment,
+                holder: [7; 32],
+                first_position: 100,
+                symbols: 50,
+            })
+            .collect();
+        let a = reclaim_challenges(&[1; 32], &[2; 32], &[7; 32], &shares, 46);
+        assert_eq!(a.len(), RECLAIM_CHALLENGES);
+        assert_eq!(
+            a,
+            reclaim_challenges(&[1; 32], &[2; 32], &[7; 32], &shares, 46)
+        );
+        assert_ne!(
+            a,
+            reclaim_challenges(&[3; 32], &[2; 32], &[7; 32], &shares, 46)
+        );
+        assert!(a
+            .iter()
+            .all(|c| (100..150).contains(&c.position) && c.sub_block < 46));
+        assert!(reclaim_challenges(&[1; 32], &[2; 32], &[7; 32], &[], 46).is_empty());
     }
 }

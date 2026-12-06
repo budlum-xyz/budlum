@@ -4051,31 +4051,69 @@ impl AccountState {
         Ok(())
     }
 
-    /// The B.U.D. epoch step, at the epoch boundary after the index
-    /// moved: expire unpaid objects, close the audit windows that ended,
-    /// settle repairs whose new shares all hold, then draw this epoch's
-    /// audits. The audit seed binds the block entropy and the epoch, so no
-    /// holder knows its audit before the epoch opens.
+    /// The custodian directory of this epoch: every active Full validator,
+    /// drawn with its declared quota but never below the Full floor, and
+    /// every bonded Mobile validator with a positive quota. Classes come from
+    /// the validator directory, never from a transaction. Native validators
+    /// share consensus domain 0.
+    #[must_use]
+    pub fn bud_custody_directory(&self) -> crate::bud::placement::Directory {
+        use crate::bud::placement::{Class, Directory, Holder, FULL_QUOTA_FLOOR_BYTES};
+        let mut holders = Vec::new();
+        for v in self.validators.values() {
+            if !v.active || v.jailed || v.slashed {
+                continue;
+            }
+            let declared = self
+                .validator_directory
+                .get(&v.address)
+                .map_or(0, |r| r.custody_quota_bytes)
+                .max(self.bud.validator_quota(&v.address.0));
+            holders.push(Holder {
+                address: v.address.0,
+                class: Class::Full,
+                quota_bytes: declared.max(FULL_QUOTA_FLOOR_BYTES),
+                domain: 0,
+            });
+        }
+        for r in self.validator_directory.iter() {
+            let mobile = matches!(
+                r.class,
+                crate::validators::ValidatorClass::Mobile
+                    | crate::validators::ValidatorClass::MobileOpportunistic
+            );
+            if mobile && r.stake > 0 && r.custody_quota_bytes > 0 {
+                holders.push(Holder {
+                    address: r.owner.0,
+                    class: Class::Mobile,
+                    quota_bytes: r.custody_quota_bytes,
+                    domain: 0,
+                });
+            }
+        }
+        Directory::new(holders)
+    }
+
+    /// The B.U.D. epoch step, at the epoch boundary after the index moved:
+    /// expire unpaid objects, then install this epoch's custodian directory
+    /// and seed and run the custody step ([`BudRegistry::begin_epoch`]):
+    /// close audit windows, turn long absences into losses, renew lost
+    /// shares, draw due placements, pay custody rewards and draw audits. The
+    /// seed binds the block entropy and the epoch, so no holder knows its
+    /// audit, and no uploader its placement, before the epoch opens.
+    ///
+    /// [`BudRegistry::begin_epoch`]: crate::bud::registry::BudRegistry::begin_epoch
     fn advance_bud_epoch(&mut self) {
         let epoch = self.epoch_index;
-        let registry = &mut self.bud;
-        if registry.is_empty() {
-            return;
-        }
-        registry.expire(epoch);
-        registry.close_windows(epoch);
-        registry.retire_unacknowledged_repairs(epoch);
-        registry.settle_repairs();
+        let directory = self.bud_custody_directory();
         let seed = crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BUD_AUDIT_SEED_V1",
             &self.current_block_entropy,
             &epoch.to_le_bytes(),
         ]);
-        registry.open_audits(
-            &seed,
-            epoch,
-            &crate::bud::registry::AuditParams::TESTNET_DEFAULT,
-        );
+        let registry = &mut self.bud;
+        registry.expire(epoch);
+        registry.begin_epoch(epoch, seed, directory);
     }
 
     /// Carry out the validator directory changes whose epoch has come. Called
@@ -4566,6 +4604,20 @@ impl AccountState {
                     Err(e) => tracing::warn!("Rejecting ParameterUpdate {key}={value}: {e}"),
                 }
             }
+            ProposalType::RecommitSegment {
+                object,
+                segment,
+                space_root,
+            } => match self.bud.recommit_segment(object, *segment, *space_root) {
+                Ok(first_esi) => tracing::info!(
+                    "Executing Governance: B.U.D. segment {segment} of {} opened a new space at ESI {first_esi}",
+                    hex::encode(object)
+                ),
+                Err(e) => tracing::warn!(
+                    "Rejecting RecommitSegment for segment {segment} of {}: {e:?}",
+                    hex::encode(object)
+                ),
+            },
             ProposalType::WhitelistVerifier { address } => {
                 self.ai_registry.whitelist_verifier(*address);
                 tracing::info!("Executing Governance: Whitelisted verifier {address}");
@@ -4802,6 +4854,11 @@ impl AccountState {
 
     /// Apply a single registry parameter update if it parses and passes bounds.
     fn apply_registry_parameter_update(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key) {
+            let next = self.bud.params().with_update(key, value)?;
+            self.bud.set_params(next);
+            return Ok(());
+        }
         let mut params = *self.registry.params();
         match key {
             "min_stake" => {

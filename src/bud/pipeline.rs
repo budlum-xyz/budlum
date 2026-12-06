@@ -1,10 +1,13 @@
 //! The upload and view paths over the B.U.D. parts.
 //!
-//! Upload: content -> BOF-1 object -> segments -> RFC 6330 symbols (source
-//! and repair, as many as the placement row asks for) -> per-segment symbol
-//! roots -> [`ObjectRecord`]. The record is what the chain keeps: the content
-//! id, the object length, the object commitment, the profile and one symbol
-//! root per segment. The symbols themselves go to the custody shares.
+//! Upload: content -> BOF-1 object -> segments -> RFC 6330 symbols over the
+//! whole committed space of each segment (`E_max`, see
+//! [`committed_symbols`]) -> one root per segment -> one segments root ->
+//! [`ObjectRecord`]. The record is what the chain keeps, and its size does
+//! not grow with the object: the content id, the object length, the object
+//! commitment, the profile and the segments root. The symbols of the first
+//! placement go to the custody shares with their segment roots and paths; the
+//! rest of the space is hashed for the root and left for repairs.
 //!
 //! View: symbols from any holders -> each segment decoded from any `k`
 //! independent symbols -> object bytes checked against the commitment ->
@@ -18,7 +21,7 @@
 
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
-use super::custody::{symbol_leaf, symbol_root};
+use super::custody::{prove_segment_root, segments_root, symbol_leaf, symbol_root, PathStep};
 use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
@@ -38,10 +41,11 @@ pub struct ObjectRecord {
     pub profile: Profile,
     /// The A0 codec the object payload carries.
     pub codec: CodecId,
-    /// Symbols per segment in the placement.
+    /// Symbols committed per segment (`E_max`): the first placement takes
+    /// the start of the space, repairs take fresh symbols from the rest.
     pub symbols_per_segment: u32,
-    /// The symbol root of every segment.
-    pub symbol_roots: Vec<[u8; 32]>,
+    /// The Merkle root over every segment root.
+    pub segments_root: [u8; 32],
 }
 
 /// One object small enough to share a placed segment with other objects.
@@ -97,8 +101,45 @@ pub struct PreparedVolume {
 pub struct PreparedUpload {
     /// The record.
     pub record: ObjectRecord,
-    /// Symbols of each segment, in ESI order.
+    /// Symbols of each segment, in ESI order, over the whole committed
+    /// space.
     pub segments: Vec<Vec<Symbol>>,
+    /// The root of every segment, in segment order. Holders receive theirs
+    /// with their share; the chain keeps only their root.
+    pub segment_roots: Vec<[u8; 32]>,
+}
+
+impl PreparedUpload {
+    /// The path from the root of `segment` to the record's segments root.
+    #[must_use]
+    pub fn segment_path(&self, segment: u64) -> Option<Vec<PathStep>> {
+        prove_segment_root(&self.segment_roots, usize::try_from(segment).ok()?)
+    }
+}
+
+/// The symbols an uploader commits per segment on a chain with `params`:
+/// the repair space of the largest segment of `profile`.
+///
+/// # Errors
+///
+/// [`PipelineError::TooManySymbols`] when the space is above the protocol
+/// ceiling.
+pub fn committed_symbols(
+    profile: &Profile,
+    params: &super::params::BudParams,
+) -> Result<u32, PipelineError> {
+    let space = super::placement::repair_space(
+        profile.k_max,
+        params.repair.space_multiplier,
+        params.placement.max_full_holders,
+    );
+    u32::try_from(space)
+        .ok()
+        .filter(|s| *s <= MAX_SYMBOLS_PER_SEGMENT)
+        .ok_or(PipelineError::TooManySymbols {
+            want: u32::try_from(space).unwrap_or(u32::MAX),
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        })
 }
 
 /// One ceiling for `symbols_per_segment` across registration, the
@@ -208,7 +249,7 @@ fn prepare_public_upload_selected(
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
     let mut segments = Vec::new();
-    let mut symbol_roots = Vec::new();
+    let mut segment_roots = Vec::new();
     for index in 0..seg.count() {
         let start = usize::try_from(seg.offset(index).ok_or(PipelineError::TooLarge)?)
             .map_err(|_| PipelineError::TooLarge)?;
@@ -236,7 +277,7 @@ fn prepare_public_upload_selected(
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        symbol_roots.push(symbol_root(&leaves));
+        segment_roots.push(symbol_root(&leaves));
         segments.push(symbols);
     }
     Ok(PreparedUpload {
@@ -247,9 +288,10 @@ fn prepare_public_upload_selected(
             profile: *profile,
             codec,
             symbols_per_segment,
-            symbol_roots,
+            segments_root: segments_root(&segment_roots),
         },
         segments,
+        segment_roots,
     })
 }
 
@@ -753,7 +795,7 @@ pub fn prepare_sealed_upload(
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
     let mut segments = Vec::new();
-    let mut symbol_roots = Vec::new();
+    let mut segment_roots = Vec::new();
     for index in 0..seg.count() {
         let start = usize::try_from(seg.offset(index).ok_or(PipelineError::TooLarge)?)
             .map_err(|_| PipelineError::TooLarge)?;
@@ -781,7 +823,7 @@ pub fn prepare_sealed_upload(
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        symbol_roots.push(symbol_root(&leaves));
+        segment_roots.push(symbol_root(&leaves));
         segments.push(symbols);
     }
     Ok(PreparedUpload {
@@ -792,9 +834,10 @@ pub fn prepare_sealed_upload(
             profile: *profile,
             codec,
             symbols_per_segment,
-            symbol_roots,
+            segments_root: segments_root(&segment_roots),
         },
         segments,
+        segment_roots,
     })
 }
 
@@ -897,7 +940,7 @@ mod tests {
         let data = content(128 * 16 * 2 + 999);
         let up = prepare_public_upload(&data, &SMALL, &BudLimits::default(), 24).unwrap();
         assert_eq!(up.segments.len(), 3);
-        assert_eq!(up.record.symbol_roots.len(), 3);
+        assert_eq!(up.segment_roots.len(), 3);
         // Lose a third of every segment's symbols.
         let kept = up
             .segments

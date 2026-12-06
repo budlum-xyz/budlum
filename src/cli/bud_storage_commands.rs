@@ -11,16 +11,15 @@ use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::delete::GrantShredAuth;
 use crate::bud::grants::{build_grant_row, compute_grant_tag, GrantBudError, GrantRow};
 use crate::bud::keys::{seal_key_package, KeyPkgBudError};
-use crate::bud::limits::{BudLimits, Profile};
+use crate::bud::limits::Profile;
+use crate::bud::params::BudParams;
 use crate::bud::pipeline::{
-    prepare_public_upload_two_path, view_public_optical, PipelineError, PreparedUpload,
+    committed_symbols, prepare_public_upload_two_path, view_public_optical, PipelineError,
+    PreparedUpload,
 };
-use crate::bud::placement::{
-    place, segment_key, Candidate, Class, PlacementError, PlacementRow, Share,
-};
+use crate::bud::placement::{Class, PlacementError};
 use crate::bud::qr::OpticalSecond;
 use crate::bud::registry::{BudRegistry, NftId, ObjectKey, RegistryError};
-use crate::bud::segment::Segmentation;
 use crate::bud::tx::BudTx;
 use crate::bud::upload::{FinishedUploadSession, UploadError, UploadSessionManager};
 use crate::bud::view::{NetworkSymbolSource, PaidViewReceipt, ViewBudError};
@@ -153,8 +152,6 @@ pub fn cli_storage_upload(
     bud: &BudRegistry,
     params: &CliUploadParams,
     payload: &[u8],
-    row: &PlacementRow,
-    candidates: &[Candidate],
 ) -> Result<FinishedUploadSession, CliBudError> {
     if params.signing_chain_id == 0 {
         return Err(CliBudError::MissingSigningChainId);
@@ -178,7 +175,7 @@ pub fn cli_storage_upload(
     }
 
     sessions
-        .finish_session(sid, &params.profile, row, candidates, bud, params.now_secs)
+        .finish_session(sid, &params.profile, bud, params.now_secs)
         .map_err(CliBudError::Upload)
 }
 
@@ -214,57 +211,34 @@ pub fn cli_storage_view<N: NetworkSymbolSource>(
 
 /// Prepare a public upload through optical two-path verification (Y10-Y12).
 ///
-/// Builds the verified `ObjectRecord` and its unsigned `RegisterObject`
-/// transaction. exposed for `bud storage upload --optical` and
-/// `bud conformance`.
+/// Builds the verified `ObjectRecord`, committing the repair space of the
+/// chain's `bud_params`, and its unsigned `RegisterObject` transaction. The
+/// holders are drawn by rule after registration. exposed for
+/// `bud storage upload --optical` and `bud conformance`.
 ///
 /// # Errors
 ///
-/// Returns [`CliBudError`] if `signing_chain_id == 0`, two-path optical
-/// verification fails, or placement fails.
+/// Returns [`CliBudError`] if `signing_chain_id == 0`, the repair space does
+/// not fit the protocol ceiling, or two-path optical verification fails.
 pub fn cli_storage_upload_optical(
     params: &CliUploadParams,
     payload: &[u8],
-    row: &PlacementRow,
-    candidates: &[Candidate],
+    bud_params: &BudParams,
 ) -> Result<(PreparedUpload, [u8; 32], BudTx), CliBudError> {
     if params.signing_chain_id == 0 {
         return Err(CliBudError::MissingSigningChainId);
     }
-    let symbols_per_segment = u32::try_from(row.total_symbols())
-        .map_err(|_| CliBudError::Placement(PlacementError::RowTooSmall))?;
+    let symbols_per_segment =
+        committed_symbols(&params.profile, bud_params).map_err(CliBudError::Pipeline)?;
     let (prepared, video_commitment) = prepare_public_upload_two_path(
         payload,
         &params.profile,
-        &BudLimits::default(),
+        &bud_params.limits,
         symbols_per_segment,
     )
     .map_err(CliBudError::Pipeline)?;
-    let seg = Segmentation::new(prepared.record.object_len, &params.profile)
-        .ok_or(CliBudError::Placement(PlacementError::RowTooSmall))?;
-    let mut shares: Vec<(u64, Share)> = Vec::new();
-    for index in 0..seg.count() {
-        let k_u64 = seg
-            .source_symbols(index)
-            .ok_or(CliBudError::Placement(PlacementError::RowTooSmall))?;
-        let k = u32::try_from(k_u64)
-            .map_err(|_| CliBudError::Placement(PlacementError::RowTooSmall))?;
-        let skey = segment_key(&prepared.record.commitment, index);
-        let seg_shares = place(
-            &skey,
-            candidates,
-            row,
-            k,
-            u32::from(params.profile.symbol_size),
-        )
-        .map_err(CliBudError::Placement)?;
-        for sh in seg_shares {
-            shares.push((index, sh));
-        }
-    }
     let tx = BudTx::RegisterObject {
         record: prepared.record.clone(),
-        shares,
         lifetime_epochs: params.lifetime_epochs,
         gateway: None,
     };

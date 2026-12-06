@@ -16,13 +16,13 @@
 
 use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{symbol_leaf, symbol_root};
+use super::custody::{prove_segment_root, symbol_leaf, symbol_root, verify_segment_root, PathStep};
 use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::frame::{frames_for_object_bytes, BudFrame};
 use super::meter::Meter;
 use super::pipeline::{view_public, view_sealed, ObjectRecord, PipelineError};
 use super::placement::{Class, Share};
-use super::registry::{Address, BudRegistry, ObjectKey};
+use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots};
 use super::segment::{commit_object, Segmentation};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,12 +66,26 @@ pub trait NetworkSymbolSource {
         first_esi: u32,
         count: u32,
     ) -> Vec<Symbol>;
+
+    /// The root of `segment` of `object` and its path to the record's
+    /// segments root, as `holder` keeps them from the custody push. The
+    /// reader checks the path, so the answer needs no trust. `None` when the
+    /// holder does not know them.
+    fn fetch_segment_path(
+        &self,
+        _holder: &Address,
+        _object: &ObjectKey,
+        _segment: u64,
+    ) -> Option<([u8; 32], Vec<PathStep>)> {
+        None
+    }
 }
 
 /// In-memory network symbol map for tests and local custody pools.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySymbolNetwork {
     holders: BTreeMap<(Address, ObjectKey, u64), Vec<Symbol>>,
+    paths: BTreeMap<(ObjectKey, u64), ([u8; 32], Vec<PathStep>)>,
 }
 
 impl MemorySymbolNetwork {
@@ -84,6 +98,16 @@ impl MemorySymbolNetwork {
         symbols: Vec<Symbol>,
     ) {
         self.holders.insert((holder, object, segment), symbols);
+    }
+
+    /// Record every segment root of `object` and its path to the segments
+    /// root, as the holders keep them.
+    pub fn store_segment_roots(&mut self, object: ObjectKey, segment_roots: &[[u8; 32]]) {
+        for (i, root) in segment_roots.iter().enumerate() {
+            if let Some(path) = prove_segment_root(segment_roots, i) {
+                self.paths.insert((object, i as u64), (*root, path));
+            }
+        }
     }
 }
 
@@ -126,6 +150,18 @@ impl NetworkSymbolSource for MemorySymbolNetwork {
             .cloned()
             .collect()
     }
+
+    fn fetch_segment_path(
+        &self,
+        holder: &Address,
+        object: &ObjectKey,
+        segment: u64,
+    ) -> Option<([u8; 32], Vec<PathStep>)> {
+        self.holders
+            .contains_key(&(*holder, *object, segment))
+            .then(|| self.paths.get(&(*object, segment)).cloned())
+            .flatten()
+    }
 }
 
 /// Errors during B.U.D. view, reveal session, or G8 fallback decode.
@@ -155,10 +191,25 @@ impl From<PipelineError> for ViewBudError {
     }
 }
 
+/// Whether `root` is the committed root of `segment`: its `path` folds to
+/// the record's segments root.
+fn segment_root_proven(
+    roots: &ObjectRoots,
+    segment: u64,
+    root: &[u8; 32],
+    path: &[PathStep],
+) -> bool {
+    verify_segment_root(&roots.segments_root, roots.segments, segment, root, path)
+}
+
+/// Which roots a decoded segment may have: the roots proven against the
+/// record's segments root.
+type RootCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
+
 fn verify_segment_candidate(
     seg: u64,
     seg_len: u64,
-    record: &ObjectRecord,
+    (record, root_ok): (&ObjectRecord, RootCheck<'_>),
     candidate_syms: &[Symbol],
     all_share_batches: &[Vec<Symbol>],
 ) -> Option<Vec<Symbol>> {
@@ -194,10 +245,7 @@ fn verify_segment_candidate(
         enc.repair_symbols(0, initial_count.saturating_sub(k))
             .ok()?,
     );
-    let expected_root = usize::try_from(seg)
-        .ok()
-        .and_then(|idx| record.symbol_roots.get(idx))?;
-    if *expected_root == [0u8; 32] || record.symbols_per_segment < k {
+    if record.symbols_per_segment < k {
         return None;
     }
     let take_n = usize::try_from(record.symbols_per_segment).ok()?;
@@ -206,7 +254,7 @@ fn verify_segment_candidate(
         .take(take_n)
         .map(|s| (s.esi, symbol_leaf(&s.data)))
         .collect();
-    if symbol_root(&leaves) != *expected_root {
+    if !root_ok(&symbol_root(&leaves)) {
         return None;
     }
     let mut verified = Vec::new();
@@ -240,7 +288,7 @@ fn verify_segment_candidate(
 fn isolate_verified_segment_symbols(
     seg: u64,
     seg_len: u64,
-    record: &ObjectRecord,
+    record: (&ObjectRecord, RootCheck<'_>),
     share_batches: &[Vec<Symbol>],
 ) -> Vec<Symbol> {
     let mut all_flat = Vec::new();
@@ -329,16 +377,21 @@ fn isolate_verified_segment_symbols(
 }
 
 fn collect_verified_for_live_key<N: NetworkSymbolSource>(
+    registry: &BudRegistry,
     resolved_key: &ObjectKey,
-    entry: &super::registry::ObjectEntry,
     network: &N,
 ) -> Result<(ObjectRecord, Vec<Symbol>, bool), ViewBudError> {
-    let record = entry.record.clone();
-    let mut shares_ordered: Vec<(u64, Share)> = entry
-        .shares
-        .iter()
-        .filter(|s| !s.lost)
-        .map(|s| (s.segment, s.share))
+    let view = registry
+        .object_view(resolved_key)
+        .ok_or(ViewBudError::UnknownObject)?;
+    let record = view.record.clone();
+    let roots = view.roots();
+    let mut shares_ordered: Vec<(u64, Share)> = (0..view.segments())
+        .flat_map(|seg| {
+            view.live_shares(seg)
+                .into_iter()
+                .map(move |s| (seg, s.share))
+        })
         .collect();
     // G3: Full class first (0), Mobile class second (1).
     shares_ordered.sort_by_key(|(seg, sh)| {
@@ -348,6 +401,16 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
         };
         (*seg, rank, sh.first_esi)
     });
+    // The segment roots a decode may land on: proven against the segments
+    // root through the paths the segment's holders keep.
+    let mut proven: BTreeMap<u64, BTreeSet<[u8; 32]>> = BTreeMap::new();
+    for (seg, sh) in &shares_ordered {
+        if let Some((root, path)) = network.fetch_segment_path(&sh.validator, resolved_key, *seg) {
+            if segment_root_proven(&roots, *seg, &root, &path) {
+                proven.entry(*seg).or_default().insert(root);
+            }
+        }
+    }
 
     let expected_sym_len = usize::from(record.profile.symbol_size);
     let mut per_segment_batches: BTreeMap<u64, Vec<Vec<Symbol>>> = BTreeMap::new();
@@ -398,7 +461,12 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
         let Some(seg_len) = segmentation.len(seg) else {
             continue;
         };
-        let verified = isolate_verified_segment_symbols(seg, seg_len, &record, batches);
+        let known = proven.get(&seg);
+        let root_ok = |root: &[u8; 32]| {
+            known.is_some_and(|k| k.contains(root))
+                || (roots.segments == 1 && segment_root_proven(&roots, seg, root, &[]))
+        };
+        let verified = isolate_verified_segment_symbols(seg, seg_len, (&record, &root_ok), batches);
         if !verified.is_empty() {
             verified_segments = verified_segments.saturating_add(1);
             collected.extend(verified);
@@ -409,7 +477,8 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 
 /// Collect symbols for every segment of `object` from `network`, querying
 /// `Class::Full` shares before `Class::Mobile` shares (Section 6.5 G3) and
-/// isolating Byzantine holder replies against `record.symbol_roots`.
+/// isolating Byzantine holder replies against segment roots proven to the
+/// record's segments root.
 ///
 /// When `object` is a pending `ReplaceObject` successor awaiting custody
 /// confirmation and holders do not yet serve the new shares, transparently falls
@@ -423,19 +492,17 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     object: &ObjectKey,
     network: &N,
 ) -> Result<(ObjectRecord, Vec<Symbol>), ViewBudError> {
-    let (resolved_key, entry) = registry
+    let (resolved_key, _) = registry
         .resolve_live_object(object)
         .ok_or(ViewBudError::UnknownObject)?;
     let (record, collected, complete) =
-        collect_verified_for_live_key(&resolved_key, entry, network)?;
+        collect_verified_for_live_key(registry, &resolved_key, network)?;
     if !complete {
         if let Some(fallback_key) = registry.pending_confirmed_fallback(&resolved_key) {
-            if let Some(fallback_entry) = registry.object(&fallback_key) {
-                if let Ok((fb_record, fb_collected, true)) =
-                    collect_verified_for_live_key(&fallback_key, fallback_entry, network)
-                {
-                    return Ok((fb_record, fb_collected));
-                }
+            if let Ok((fb_record, fb_collected, true)) =
+                collect_verified_for_live_key(registry, &fallback_key, network)
+            {
+                return Ok((fb_record, fb_collected));
             }
         }
     }

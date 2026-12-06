@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::bof1::{codec_is_open_on_testnet, codec_is_registered, CodecId};
 use super::content_id::{ContentId, ContentIdKind};
 use super::pipeline::ObjectRecord;
-use super::placement::{Class, Share};
 use super::registry::{Address, ObjectKey};
 use super::repair::bad_repair_slash_amount;
 use crate::core::hash::hash_fields_bytes;
@@ -16,11 +15,9 @@ use crate::crypto::pq::{ml_dsa_sign, verify, PqError};
 use crate::crypto::scheme::SchemeId;
 
 /// Domain tag binding Full-validator replacement attestations to
-/// `(old_key, new_record, new_shares)`.
+/// `(old_key, new_record)`. The new object is placed by rule, like any
+/// registration, so no placement is signed.
 pub const REPLACE_ATTEST_DOMAIN: &[u8] = b"BDLM_BUD_REPLACE_ATTEST_V1";
-
-/// Domain tag committing a replacement's custody placement on its own.
-pub const REPLACE_PLACEMENT_DOMAIN: &[u8] = b"BDLM_BUD_REPLACE_PLACEMENT_V1";
 
 /// Minimum independent Full validators from the placement group required to
 /// verify `decode(new_object)` produces the exact same `ContentId` (Section 6.14 item 3).
@@ -39,52 +36,13 @@ pub struct ReplaceAttestation {
     pub signature: Vec<u8>,
 }
 
-/// Canonical commitment to the replacement's custody placement.
-///
-/// Every `(segment, share)` pair is folded in a canonical order, so two nodes
-/// that hold the same placement fold the same digest whatever order the shares
-/// arrived in. `new_shares` is signed through
-/// [`replace_attestation_digest`], which is what stops a Full share holder from
-/// collecting a quorum over one placement and committing another.
-#[must_use]
-pub fn replacement_placement_digest(new_shares: &[(u64, Share)]) -> [u8; 32] {
-    let mut rows: Vec<(u64, [u8; 32], u8, u32, u32)> = new_shares
-        .iter()
-        .map(|(segment, share)| {
-            let class = match share.class {
-                Class::Full => 0u8,
-                Class::Mobile => 1u8,
-            };
-            (
-                *segment,
-                share.validator,
-                class,
-                share.first_esi,
-                share.symbols,
-            )
-        })
-        .collect();
-    rows.sort_unstable();
-    let count = (rows.len() as u64).to_le_bytes();
-    let mut flat = Vec::with_capacity(rows.len().saturating_mul(8 + 32 + 1 + 4 + 4));
-    for (segment, validator, class, first_esi, symbols) in rows {
-        flat.extend_from_slice(&segment.to_le_bytes());
-        flat.extend_from_slice(&validator);
-        flat.push(class);
-        flat.extend_from_slice(&first_esi.to_le_bytes());
-        flat.extend_from_slice(&symbols.to_le_bytes());
-    }
-    hash_fields_bytes(&[REPLACE_PLACEMENT_DOMAIN, &count, &flat])
-}
-
 /// Canonical domain-separated digest signed by each placement-group Full
-/// validator over `(chain_id, old_key, new_record, new_shares)`.
+/// validator over `(chain_id, old_key, new_record)`.
 #[must_use]
 pub fn replace_attestation_digest(
     chain_id: u64,
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
-    new_shares: &[(u64, Share)],
 ) -> [u8; 32] {
     let chain_bytes = chain_id.to_le_bytes();
     let kind_byte = [match new_record.content_id.kind {
@@ -100,17 +58,10 @@ pub fn replace_attestation_digest(
     let k_max = new_record.profile.k_max.to_le_bytes();
     let codec = new_record.codec.to_le_bytes();
     let syms_per_seg = new_record.symbols_per_segment.to_le_bytes();
-    let roots_count = (new_record.symbol_roots.len() as u64).to_le_bytes();
-    let mut roots_flat = Vec::with_capacity(new_record.symbol_roots.len().saturating_mul(32));
-    for root in &new_record.symbol_roots {
-        roots_flat.extend_from_slice(root);
-    }
-    let placement = replacement_placement_digest(new_shares);
     hash_fields_bytes(&[
         REPLACE_ATTEST_DOMAIN,
         &chain_bytes,
         old_key,
-        &placement,
         &kind_byte,
         &new_record.content_id.digest,
         &cid_len,
@@ -123,8 +74,7 @@ pub fn replace_attestation_digest(
         &k_max,
         &codec,
         &syms_per_seg,
-        &roots_count,
-        &roots_flat,
+        &new_record.segments_root,
     ])
 }
 
@@ -139,9 +89,8 @@ pub fn sign_replace_attestation_with_chain_id(
     ml_dsa_seed: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
-    new_shares: &[(u64, Share)],
 ) -> Result<ReplaceAttestation, PqError> {
-    let digest = replace_attestation_digest(chain_id, old_key, new_record, new_shares);
+    let digest = replace_attestation_digest(chain_id, old_key, new_record);
     let signature = ml_dsa_sign(
         SchemeId::ML_DSA_65,
         ml_dsa_seed,
@@ -169,7 +118,6 @@ pub fn sign_replace_attestation(
     ml_dsa_seed: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
-    new_shares: &[(u64, Share)],
 ) -> Result<ReplaceAttestation, PqError> {
     sign_replace_attestation_with_chain_id(
         crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -177,7 +125,6 @@ pub fn sign_replace_attestation(
         ml_dsa_seed,
         old_key,
         new_record,
-        new_shares,
     )
 }
 
@@ -301,7 +248,6 @@ pub fn admit_object_replacement(
     chain_id: u64,
     (sender, old_owner, proposer_stake): (&Address, &Address, u64),
     (old_record, new_record): (&ObjectRecord, &ObjectRecord),
-    new_shares: &[(u64, Share)],
     (placement_group_full, validator_keys): (&BTreeSet<Address>, &BTreeMap<Address, Vec<u8>>),
     attestations: &[ReplaceAttestation],
 ) -> Result<(), ReplaceError> {
@@ -353,12 +299,9 @@ pub fn admit_object_replacement(
             "invalid replacement segmentation",
         ));
     };
-    let expected_segments = segmentation.count();
-    if new_record.symbol_roots.len() as u64 != expected_segments
-        || new_record.symbol_roots.contains(&[0u8; 32])
-    {
+    if segmentation.count() == 0 || new_record.segments_root == [0u8; 32] {
         return Err(ReplaceError::InvalidReplacementRecord(
-            "replacement symbol_roots mismatch",
+            "replacement segments root missing",
         ));
     }
 
@@ -394,8 +337,7 @@ pub fn admit_object_replacement(
         return Err(ReplaceError::NoIndependentAttester);
     }
 
-    let digest =
-        replace_attestation_digest(chain_id, &old_record.commitment, new_record, new_shares);
+    let digest = replace_attestation_digest(chain_id, &old_record.commitment, new_record);
     for att in attestations {
         let Some(pk) = validator_keys.get(&att.validator) else {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
@@ -405,58 +347,6 @@ pub fn admit_object_replacement(
         }
     }
 
-    // Validate replacement placement structure after signatures are authenticated so
-    // unsigned wire mutations continue to surface as invalid attestation signatures.
-    if new_shares.is_empty() {
-        return Err(ReplaceError::InvalidReplacementRecord(
-            "empty replacement placement",
-        ));
-    }
-    let mut seen_holders: BTreeSet<(u64, Address)> = BTreeSet::new();
-    let mut per_segment_ranges: BTreeMap<u64, Vec<(u32, u32)>> = BTreeMap::new();
-    for (segment, share) in new_shares {
-        if *segment >= expected_segments {
-            return Err(ReplaceError::InvalidReplacementRecord(
-                "replacement share segment out of range",
-            ));
-        }
-        if share.symbols == 0 {
-            return Err(ReplaceError::InvalidReplacementRecord(
-                "zero-symbol replacement share",
-            ));
-        }
-        let Some(end_esi) = share.first_esi.checked_add(share.symbols) else {
-            return Err(ReplaceError::InvalidReplacementRecord(
-                "replacement share ESI overflow",
-            ));
-        };
-        if end_esi > super::fountain::MAX_ESI {
-            return Err(ReplaceError::InvalidReplacementRecord(
-                "replacement share exceeds MAX_ESI",
-            ));
-        }
-        if !seen_holders.insert((*segment, share.validator)) {
-            return Err(ReplaceError::InvalidReplacementRecord(
-                "duplicate replacement share holder",
-            ));
-        }
-        per_segment_ranges
-            .entry(*segment)
-            .or_default()
-            .push((share.first_esi, end_esi));
-    }
-    for ranges in per_segment_ranges.values_mut() {
-        ranges.sort_unstable();
-        for pair in ranges.windows(2) {
-            if let (Some(&(_, prev_end)), Some(&(next_start, _))) = (pair.first(), pair.get(1)) {
-                if prev_end > next_start {
-                    return Err(ReplaceError::InvalidReplacementRecord(
-                        "overlapping replacement share ESI range",
-                    ));
-                }
-            }
-        }
-    }
     Ok(())
 }
 

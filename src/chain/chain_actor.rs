@@ -24,7 +24,7 @@ pub type BnsContentView = (crate::bud::content_ref::ContentRef, Result<Vec<u8>, 
 #[derive(Debug, Clone)]
 pub struct BudSymbolPage {
     pub symbol_size: u16,
-    pub roots: Vec<crate::bud::registry::SymbolRoot>,
+    pub roots: crate::bud::registry::ObjectRoots,
     pub items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
 }
 

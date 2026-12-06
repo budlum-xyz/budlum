@@ -582,7 +582,10 @@ pub fn build_identity_profile_verified(
             PassportManifestSummary {
                 manifest_id: content_hex(&id),
                 found: true,
-                segment_count: Some(u32::try_from(record.symbol_roots.len()).unwrap_or(u32::MAX)),
+                segment_count: Some(
+                    crate::bud::segment::Segmentation::new(record.object_len, &record.profile)
+                        .map_or(0, |s| u32::try_from(s.count()).unwrap_or(u32::MAX)),
+                ),
                 total_size: Some(record.object_len),
             }
         } else {

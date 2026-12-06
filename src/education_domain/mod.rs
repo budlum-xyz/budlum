@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use crate::bud::content_id::ContentId;
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::pipeline::ObjectRecord;
-use crate::bud::placement::Share;
 use crate::bud::registry::{BudRegistry, ObjectKey, RegistryError};
 use crate::bud::tx::{apply as apply_bud_tx, Applied, BudTx};
 use crate::core::address::Address;
@@ -158,14 +157,9 @@ impl EducationDomainRegistry {
     ///
     /// exposed for: Education Domain transaction construction.
     #[must_use]
-    pub fn build_register_tx(
-        record: ObjectRecord,
-        shares: Vec<(u64, Share)>,
-        lifetime_epochs: u64,
-    ) -> BudTx {
+    pub fn build_register_tx(record: ObjectRecord, lifetime_epochs: u64) -> BudTx {
         BudTx::RegisterObject {
             record,
-            shares,
             lifetime_epochs,
             gateway: None,
         }
@@ -183,7 +177,6 @@ impl EducationDomainRegistry {
         bud: &mut BudRegistry,
         spec: ArtifactRegistrationSpec,
         record: ObjectRecord,
-        shares: Vec<(u64, Share)>,
         lifetime_epochs: u64,
         current_epoch: u64,
     ) -> Result<([u8; 32], Applied), EducationDomainError> {
@@ -205,7 +198,7 @@ impl EducationDomainRegistry {
         };
         artifact.validate()?;
 
-        let tx = Self::build_register_tx(record, shares, lifetime_epochs);
+        let tx = Self::build_register_tx(record, lifetime_epochs);
         let applied = apply_bud_tx(bud, spec.contributor.0, tx, current_epoch)
             .map_err(EducationDomainError::Storage)?;
 
@@ -227,8 +220,8 @@ impl EducationDomainRegistry {
 mod tests {
     use super::*;
     use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::committed_symbols;
     use crate::bud::pipeline::prepare_public_upload;
-    use crate::bud::placement::Class;
     use crate::bud::registry::Registered;
 
     const P: Profile = Profile {
@@ -242,11 +235,12 @@ mod tests {
     #[test]
     fn education_domain_registers_object() {
         let scholar = Address([0x33; 32]);
-        let mut bud = BudRegistry::default();
+        let mut bud = BudRegistry::with_full_custodians(4);
         let mut domain = EducationDomainRegistry::new();
 
         let paper = b"open-access post-quantum cryptography lecture notes".repeat(6);
-        let up = prepare_public_upload(&paper, &P, &BudLimits::default(), 8).expect("upload");
+        let symbols = committed_symbols(&P, bud.params()).expect("space");
+        let up = prepare_public_upload(&paper, &P, &BudLimits::default(), symbols).expect("upload");
         let cid = up.record.content_id;
         let obj_key = up.record.commitment;
 
@@ -262,26 +256,6 @@ mod tests {
                     created_at: 1_700_000_000,
                 },
                 up.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [5u8; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 4,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [6u8; 32],
-                            class: Class::Full,
-                            first_esi: 4,
-                            symbols: 4,
-                        },
-                    ),
-                ],
                 20,
                 1,
             )

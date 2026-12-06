@@ -1,20 +1,18 @@
-//! Network-shrink repair prioritization, decline/release share reassignment, and
-//! B.U.D. storage health metrics.
-//! exposed for validator maintenance engine and `BudRpcService` telemetry.
+//! Repair ordering under network shrink and the B.U.D. storage health
+//! metrics, for the validator maintenance engine and `BudRpcService`
+//! telemetry.
 //!
-//! Per Sections 6.10, 6.13, and  items 9-13:
-//! * As the validator set shrinks, repair prioritizes segments with the smallest
-//!   remaining fault margin (`f - lost_shares`) first (Section 6.13 item 6).
-//! * `DeclineContent` and `ReleaseShares` mark shares for reassignment without
-//!   any stake penalty; replacement candidates exclude the repairer, current
-//!   holders of the segment, and validators that declined the content id.
+//! * Repair fires at the first loss: a lost share is renewed at the next
+//!   epoch boundary. When the backlog is long, the segments with the
+//!   smallest remaining fault margin (`f - lost_shares`) go first.
+//! * The new holder of a renewal is drawn by the placement rule
+//!   ([`super::placement::renewal_holder`]), skipping the segment's holders
+//!   and validators that declined the content.
 //! * Exposes the four canonical B.U.D. Prometheus metrics:
 //!   `budlum_bud_segments_at_risk`, `budlum_bud_repair_backlog`,
 //!   `budlum_bud_audit_latency`, and `budlum_bud_custody_bytes{class}`.
 
-use super::placement::{rank, segment_key, Candidate, Class};
-use super::registry::{Address, ObjectKey};
-use std::collections::BTreeSet;
+use super::registry::ObjectKey;
 use std::fmt::Write as _;
 
 /// Health snapshot of one segment for shrink-aware repair scheduling.
@@ -24,9 +22,9 @@ pub struct SegmentRisk {
     pub object: ObjectKey,
     /// Segment index.
     pub segment: u64,
-    /// Maximum tolerable lost shares (`f`) before symbols drop below `k + 2`.
+    /// Maximum tolerable lost holders (`f`) of the segment's placement.
     pub max_lost_shares: u64,
-    /// Currently lost / declined / released shares on this segment.
+    /// Currently lost, declined or released shares of the segment.
     pub lost_shares: u64,
 }
 
@@ -37,20 +35,15 @@ impl SegmentRisk {
         self.max_lost_shares.saturating_sub(self.lost_shares)
     }
 
-    /// Whether the segment has crossed the lazy-repair threshold (`(f / 2).max(1)`).
+    /// Whether the segment needs repair: any loss does.
     #[must_use]
     pub const fn needs_repair(&self) -> bool {
-        let threshold = if self.max_lost_shares / 2 == 0 {
-            1
-        } else {
-            self.max_lost_shares / 2
-        };
-        self.lost_shares >= threshold
+        self.lost_shares > 0
     }
 }
 
 /// Order due repairs so segments closest to their fault ceiling `f` (smallest
-/// `remaining_margin`) are repaired first during network shrink (Section 6.13.6).
+/// `remaining_margin`) are repaired first during network shrink.
 #[must_use]
 pub fn prioritize_shrink_repairs(segments: &[SegmentRisk]) -> Vec<SegmentRisk> {
     let mut due: Vec<SegmentRisk> = segments
@@ -66,42 +59,6 @@ pub fn prioritize_shrink_repairs(segments: &[SegmentRisk]) -> Vec<SegmentRisk> {
             .then_with(|| a.segment.cmp(&b.segment))
     });
     due
-}
-
-/// Select replacement holders for lost/declined/released shares of `(object, segment)`.
-///
-/// Uses stake-weighted rendezvous hashing, skipping the repairer, existing segment
-/// holders, declined validators, and candidates without enough free quota.
-/// Convenience: exposed for repair reassignment scheduler.
-#[must_use]
-pub fn select_reassignment_holders(
-    target: (&ObjectKey, u64),
-    spec: (Class, u32, u32, usize),
-    excluded: (&Address, &BTreeSet<Address>, &BTreeSet<Address>),
-    candidates: &[Candidate],
-) -> Vec<(Address, Class, u32)> {
-    let (object, segment) = target;
-    let (class, symbols_per_share, symbol_size, want_shares) = spec;
-    let (repairer, existing_holders, declined_validators) = excluded;
-    let share_bytes = u64::from(symbols_per_share).saturating_mul(u64::from(symbol_size));
-    let key = segment_key(object, segment);
-    let ordered = rank(&key, candidates);
-    let mut out = Vec::with_capacity(want_shares);
-    for c in ordered {
-        if out.len() >= want_shares {
-            break;
-        }
-        if c.class != class
-            || c.validator == *repairer
-            || existing_holders.contains(&c.validator)
-            || declined_validators.contains(&c.validator)
-            || c.free_quota_bytes < share_bytes
-        {
-            continue;
-        }
-        out.push((c.validator, class, symbols_per_share));
-    }
-    out
 }
 
 /// Canonical B.U.D. storage maintenance metrics ( item 13).
@@ -168,13 +125,20 @@ mod tests {
                 object: [3; 32],
                 segment: 0,
                 max_lost_shares: 10,
-                lost_shares: 2, // below f/2 = 5 -> not due
+                lost_shares: 1, // margin 9: one loss is already due
+            },
+            SegmentRisk {
+                object: [4; 32],
+                segment: 0,
+                max_lost_shares: 10,
+                lost_shares: 0, // nothing lost
             },
         ];
         let ordered = prioritize_shrink_repairs(&risks);
-        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered.len(), 3);
         assert_eq!(ordered[0].object, [2; 32]);
         assert_eq!(ordered[1].object, [1; 32]);
+        assert_eq!(ordered[2].object, [3; 32]);
     }
 
     #[test]

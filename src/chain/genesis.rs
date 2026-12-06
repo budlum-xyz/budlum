@@ -344,6 +344,13 @@ pub struct GenesisConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregation: Option<crate::aggregation::params::AggParams>,
 
+    /// The B.U.D. parameters: limits, fees, audit windows, placement and the
+    /// repair space. `None` is the testnet set. Either way the epoch length
+    /// is this chain's own (slot duration times slots per epoch), so the
+    /// windows keep their wall-clock length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bud: Option<crate::bud::params::BudParams>,
+
     /// Authorized primary sellers for `.bud` marketplace `Primary` listings.
     /// Defaults to [`crate::bns::BNS_PRIMARY_SELLERS`].
     #[serde(default = "default_bns_primary_sellers")]
@@ -384,6 +391,7 @@ impl Default for GenesisConfig {
             poa_authorities: Vec::new(),
             reward_pool: None,
             aggregation: None,
+            bud: None,
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
             work_lane: Vec::new(),
@@ -745,6 +753,14 @@ impl GenesisConfig {
         self.aggregation.unwrap_or_default()
     }
 
+    /// The B.U.D. parameters of the chain, on this chain's epoch length.
+    #[must_use]
+    pub fn bud_params(&self) -> crate::bud::params::BudParams {
+        self.bud.unwrap_or_default().with_epoch_secs(
+            crate::core::chain_config::epoch_seconds_for_chain_id(self.chain_id),
+        )
+    }
+
     /// Whether the chain may start with its aggregation parameters.
     ///
     /// # Errors
@@ -762,6 +778,9 @@ impl GenesisConfig {
     /// Returns an error if the operation fails.
     pub fn validate_consensus_ceremony(&self, network: Network) -> Result<(), String> {
         self.validate_aggregation()?;
+        self.bud_params()
+            .validate()
+            .map_err(|e| format!("genesis bud parameters: {e}"))?;
         self.validate_pq_scheme()?;
         self.validate_reward_pool_flag()?;
         if self.chain_id != network.chain_id().value() {
@@ -1128,6 +1147,7 @@ impl GenesisConfig {
                 .registry
                 .set_params(crate::registry::RegistryParams::testnet_defaults());
         }
+        state.bud.set_params(self.bud_params());
         state.base_fee = self.base_fee;
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
@@ -1331,6 +1351,11 @@ impl GenesisConfig {
         // one the epoch transition reads, recorded in consensus state so a
         // replay, a snapshot restore and a peer all gate identically.
         state.reward_pool_enabled = self.reward_pool_enabled();
+        // The custodian directory starts from the genesis validators, so an
+        // object registered in the first epoch already has holders to be
+        // drawn from; every epoch boundary rebuilds it.
+        let directory = state.bud_custody_directory();
+        state.bud.set_directory(directory);
         state
     }
 
@@ -1541,6 +1566,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         // `validate_reward_pool_flag` instead of quietly minting nothing.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
+        bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         work_lane: Vec::new(),
@@ -1577,6 +1603,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         // testnet: the reward pool is on, and genesis says so.
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
+        bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         work_lane: Vec::new(),
@@ -1623,6 +1650,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         // devnet: no distribution to fund a pool from.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
+        bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         work_lane: Vec::new(),

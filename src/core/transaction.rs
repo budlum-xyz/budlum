@@ -4603,21 +4603,7 @@ fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<
     encode_bud_profile(&record.profile, out);
     out.extend_from_slice(&record.codec.to_le_bytes());
     put_u32(out, record.symbols_per_segment);
-    put_u64(out, record.symbol_roots.len() as u64);
-    for root in &record.symbol_roots {
-        put_fixed(out, root);
-    }
-}
-
-fn encode_bud_share(share: &crate::bud::placement::Share, out: &mut Vec<u8>) {
-    use crate::bud::placement::Class;
-    put_fixed(out, &share.validator);
-    match share.class {
-        Class::Full => put_u8(out, 0),
-        Class::Mobile => put_u8(out, 1),
-    }
-    put_u32(out, share.first_esi);
-    put_u32(out, share.symbols);
+    put_fixed(out, &record.segments_root);
 }
 
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
@@ -4632,6 +4618,11 @@ fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>
     }
     put_u64(out, proof.root_path.len() as u64);
     for step in &proof.root_path {
+        put_option_fixed32(out, *step);
+    }
+    put_fixed(out, &proof.segment_root);
+    put_u64(out, proof.segment_path.len() as u64);
+    for step in &proof.segment_path {
         put_option_fixed32(out, *step);
     }
 }
@@ -4765,17 +4756,11 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
     match tx {
         BudTx::RegisterObject {
             record,
-            shares,
             lifetime_epochs,
             gateway,
         } => {
             put_u8(out, 0);
             encode_bud_record(record, out);
-            put_u64(out, shares.len() as u64);
-            for (seg, share) in shares {
-                put_u64(out, *seg);
-                encode_bud_share(share, out);
-            }
             put_u64(out, *lifetime_epochs);
             // The gateway is signed: a relay cannot redirect its share.
             put_option_fixed32(out, *gateway);
@@ -4792,58 +4777,12 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
                 encode_bud_proof(proof, out);
             }
         }
-        BudTx::RecordRepair {
-            object,
-            segment,
-            new_shares,
-            new_symbols,
-            new_root,
-            witness,
-        } => {
-            put_u8(out, 3);
+        BudTx::ReclaimShare { object, proofs } => {
+            put_u8(out, 15);
             put_fixed(out, object);
-            put_u64(out, *segment);
-            put_u64(out, new_shares.len() as u64);
-            for share in new_shares {
-                encode_bud_share(share, out);
-            }
-            put_u64(out, new_symbols.len() as u64);
-            for sym in new_symbols {
-                put_u64(out, sym.segment);
-                put_u32(out, sym.esi);
-                put_bytes(out, &sym.data);
-            }
-            put_fixed(out, new_root);
-            match witness {
-                crate::bud::repair::RepairWitness::ProvenSymbols(proofs) => {
-                    put_u8(out, 0);
-                    put_u64(out, u64::try_from(proofs.len()).unwrap_or(u64::MAX));
-                    for p in proofs {
-                        put_u32(out, p.root_index);
-                        put_u64(out, p.position);
-                        put_u64(out, u64::try_from(p.root_path.len()).unwrap_or(u64::MAX));
-                        for step in &p.root_path {
-                            match step {
-                                None => put_u8(out, 0),
-                                Some(h) => {
-                                    put_u8(out, 1);
-                                    put_fixed(out, h);
-                                }
-                            }
-                        }
-                        put_u64(out, p.symbol.segment);
-                        put_u32(out, p.symbol.esi);
-                        put_bytes(out, &p.symbol.data);
-                    }
-                }
-                crate::bud::repair::RepairWitness::ValidatorAttestations(atts) => {
-                    put_u8(out, 1);
-                    put_u64(out, u64::try_from(atts.len()).unwrap_or(u64::MAX));
-                    for att in atts {
-                        put_fixed(out, &att.validator);
-                        put_bytes(out, &att.signature);
-                    }
-                }
+            put_u64(out, proofs.len() as u64);
+            for proof in proofs {
+                encode_bud_proof(proof, out);
             }
         }
         BudTx::BindNft { nft, object } => {
@@ -4916,18 +4855,12 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::ReplaceObject {
             old_object,
             new_record,
-            new_shares,
             attestations,
             proposer_stake,
         } => {
             put_u8(out, 12);
             put_fixed(out, old_object);
             encode_bud_record(new_record, out);
-            put_u64(out, new_shares.len() as u64);
-            for (seg, share) in new_shares {
-                put_u64(out, *seg);
-                encode_bud_share(share, out);
-            }
             put_u64(out, attestations.len() as u64);
             for att in attestations {
                 put_fixed(out, &att.validator);

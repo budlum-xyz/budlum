@@ -125,7 +125,7 @@ struct PendingBudSymbolRequest {
     peer_id: PeerId,
     request: crate::network::bud_protocol::BudSymbolsRequest,
     symbol_size: u16,
-    roots: Vec<crate::bud::registry::SymbolRoot>,
+    roots: crate::bud::registry::ObjectRoots,
     sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
@@ -786,7 +786,7 @@ pub enum NodeCommand {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::bud::registry::SymbolRoot>,
+        roots: crate::bud::registry::ObjectRoots,
         response:
             oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
     },
@@ -968,7 +968,7 @@ impl NodeClient {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::bud::registry::SymbolRoot>,
+        roots: crate::bud::registry::ObjectRoots,
     ) -> Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String> {
         const BUD_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
         let (tx, rx) = oneshot::channel();

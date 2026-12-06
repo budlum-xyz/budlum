@@ -28,13 +28,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::bud::custody::{CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS, CUSTODY_READ_TIMEOUT_MS};
-use crate::bud::placement::Class as StorageClass;
+use crate::bud::custody::CUSTODY_READ_TIMEOUT_MS;
 use crate::bud::registry::{Address, BudRegistry};
 use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
 use crate::consensus::{affordable_leader_round, ROUND_TIMEOUT_MS};
 
 use super::ValidatorClass;
+
+/// The default deadline for a new custody holder to acknowledge, in seconds
+/// (30 minutes). The chain reads the live value from its B.U.D. parameters.
+pub const CUSTODY_ACK_DEADLINE_SECS: u64 = crate::bud::params::BudParams::TESTNET
+    .placement
+    .ack_deadline_secs;
 
 /// Consensus proposer round timeout in milliseconds (`3_000` ms, matching
 /// [`ROUND_TIMEOUT_MS`]).
@@ -112,6 +117,9 @@ pub enum HandoverBound {
     Blocks(u64),
     /// Handover bounded by a fixed number of epochs.
     Epochs(u64),
+    /// Handover bounded by seconds, converted to epochs by the chain's
+    /// epoch length (a governance parameter).
+    Seconds(u64),
     /// Handover bounded by hours unseen before lazy background repair.
     UnseenHours { full_hours: u64, mobile_hours: u64 },
 }
@@ -157,7 +165,7 @@ pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     },
     DutyHandoverSpec {
         duty: DutyKind::NewCustodyAssignment,
-        bound: HandoverBound::Epochs(CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS),
+        bound: HandoverBound::Seconds(CUSTODY_ACK_DEADLINE_SECS),
         full_only: false,
     },
     DutyHandoverSpec {
@@ -229,14 +237,11 @@ pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Optio
         .copied()
 }
 
-/// Convenience: coordinate 3-epoch unacknowledged custody assignment handover on
-/// `registry` (Section 7.6, Row 5).
-pub fn handover_custody_assignments(
-    registry: &mut BudRegistry,
-    current_epoch: u64,
-    candidates: &[(Address, StorageClass)],
-) -> usize {
-    registry.handover_unacked_shares(current_epoch, candidates)
+/// Convenience: hand every custody assignment not acknowledged within the
+/// ack deadline to the next holder the placement rule draws (Section 7.6,
+/// Row 5). Returns how many assignments moved.
+pub fn handover_custody_assignments(registry: &mut BudRegistry, current_epoch: u64) -> usize {
+    registry.handover_unacked(current_epoch)
 }
 
 /// Convenience: coordinate 20-block repair task handover on `scheduler`
@@ -641,7 +646,7 @@ mod tests {
             ),
             (
                 DutyKind::NewCustodyAssignment,
-                HandoverBound::Epochs(CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS),
+                HandoverBound::Seconds(CUSTODY_ACK_DEADLINE_SECS),
             ),
             (
                 DutyKind::RepairTask,

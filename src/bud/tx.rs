@@ -8,24 +8,19 @@
 use super::content_id::ContentId;
 use super::custody::CustodyProof;
 use super::delete::{GrantShredAuth, ShredOutcome};
-use super::fountain::Symbol;
 use super::grants::GrantRow;
 use super::pipeline::ObjectRecord;
-use super::placement::Share;
-use super::registry::{
-    Address, BudRegistry, NftId, ObjectKey, Registered, RegistryError, SegmentRepair,
-};
-use super::repair::RepairWitness;
+use super::registry::{Address, BudRegistry, NftId, ObjectKey, Registered, RegistryError};
 
 /// The `BudTx` transactions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BudTx {
-    /// Register an object. Signed by the uploader.
+    /// Register an object. Signed by the uploader. The transaction carries
+    /// no holder list: the placement is drawn by rule from the seed of epoch
+    /// `e + seed_lag_epochs` and the custody directory of that epoch.
     RegisterObject {
         /// The object record.
         record: ObjectRecord,
-        /// The placement: `(segment, share)`.
-        shares: Vec<(u64, Share)>,
         /// Paid lifetime in epochs.
         lifetime_epochs: u64,
         /// The gateway that served the upload, as its receipt names it: the
@@ -44,20 +39,15 @@ pub enum BudTx {
         /// `(object, proof)` pairs.
         proofs: Vec<(ObjectKey, CustodyProof)>,
     },
-    /// Record a repair. Signed by the repairer.
-    RecordRepair {
+    /// A lost holder that still keeps its shares answers the reclaim
+    /// challenges of the current epoch seed and becomes healthy again; the
+    /// renewals that replace it and are not acknowledged yet are dropped.
+    /// Signed by the holder.
+    ReclaimShare {
         /// The object.
         object: ObjectKey,
-        /// The repaired segment.
-        segment: u64,
-        /// New shares with fresh ESIs.
-        new_shares: Vec<Share>,
-        /// Generated repair symbols matching `new_shares` and `new_root`.
-        new_symbols: Vec<Symbol>,
-        /// Symbol root over the new symbols.
-        new_root: [u8; 32],
-        /// Cryptographic witness binding `new_symbols`/`new_root` to the segment.
-        witness: RepairWitness,
+        /// One proof per reclaim challenge, in challenge order.
+        proofs: Vec<CustodyProof>,
     },
     /// Bind an NFT to an object. Signed by the NFT holder.
     BindNft {
@@ -126,10 +116,9 @@ pub enum BudTx {
     ReplaceObject {
         /// Existing object commitment being replaced.
         old_object: ObjectKey,
-        /// New object record carrying the identical `ContentId`.
+        /// New object record carrying the identical `ContentId`. Its
+        /// placement is drawn by rule like any registration.
         new_record: ObjectRecord,
-        /// Placement shares for `new_record`.
-        new_shares: Vec<(u64, Share)>,
         /// Independent Full-validator attestations (`>= 3`).
         attestations: Vec<super::replace::ReplaceAttestation>,
         /// Proposer stake subject to 1% slash on `ContentId` mismatch.
@@ -155,8 +144,8 @@ pub enum Applied {
     Acked(usize),
     /// Proofs accepted.
     Proved(usize),
-    /// Repair recorded.
-    Repaired,
+    /// A lost holder reclaimed this many shares.
+    Reclaimed(usize),
     /// NFT bound.
     Bound,
     /// Reference burned; `true` when the object was deleted.
@@ -206,8 +195,8 @@ pub fn apply(
 /// supplying the active consensus ML-DSA-65 validator key directory and, for
 /// `BindNft`, the chain-verified owner of the referenced NFT id.
 ///
-/// `RecordRepair` and `ReplaceObject` attestations are verified against the
-/// digest for `chain_id`: a quorum signed for one network is refused on any
+/// `ReplaceObject` attestations are verified against the digest for
+/// `chain_id`: a quorum signed for one network is refused on any
 /// other network that shares the same validators and object keys. Callers
 /// without access to `AccountState::nft_registry` pass `None`, so `BindNft`
 /// fails closed instead of recording an unverified caller-chosen id.
@@ -226,47 +215,18 @@ pub(crate) fn apply_with_validators_and_nft_owner(
     match tx {
         BudTx::RegisterObject {
             record,
-            shares,
             lifetime_epochs,
             ..
         } => registry
-            .register_object(signer, record, shares, epoch, lifetime_epochs)
+            .register_object(signer, record, epoch, lifetime_epochs)
             .map(Applied::Registered),
         BudTx::CustodyAck { object } => registry.ack(&object, &signer).map(Applied::Acked),
         BudTx::CustodyProofBatch { proofs } => registry
             .submit_proofs(&signer, &proofs, epoch)
             .map(Applied::Proved),
-        BudTx::RecordRepair {
-            object,
-            segment,
-            new_shares,
-            new_symbols,
-            new_root,
-            witness,
-        } => {
-            // The repairer must not hold one of the new shares itself: a
-            // repair moves symbols to new holders.
-            if new_shares.iter().any(|s| s.validator == signer) {
-                return Err(RegistryError::BadRepair(
-                    "the repairer cannot take a new share",
-                ));
-            }
-            registry
-                .record_repair_with_validators(
-                    &object,
-                    SegmentRepair {
-                        segment,
-                        new_shares,
-                        new_symbols,
-                        new_root,
-                        witness: &witness,
-                    },
-                    Some(&signer),
-                    validator_keys,
-                    (chain_id, epoch),
-                )
-                .map(|()| Applied::Repaired)
-        }
+        BudTx::ReclaimShare { object, proofs } => registry
+            .reclaim(&signer, &object, &proofs)
+            .map(Applied::Reclaimed),
         BudTx::BindNft { nft, object } => registry
             .bind_nft(nft, signer, verified_nft_owner, &object)
             .map(|()| Applied::Bound),
@@ -281,7 +241,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             extra_epochs,
         } => registry.renew(&object, extra_epochs).map(Applied::Renewed),
         BudTx::DeclineContent { content } => {
-            registry.decline(signer, &content);
+            registry.decline(signer, &content, epoch);
             Ok(Applied::Declined)
         }
         BudTx::IssueViewGrant {
@@ -305,12 +265,11 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             segment,
             lower_quota_bytes,
         } => registry
-            .release_shares(&signer, &object, segment, lower_quota_bytes)
+            .release_shares(&signer, &object, segment, lower_quota_bytes, epoch)
             .map(Applied::Released),
         BudTx::ReplaceObject {
             old_object,
             new_record,
-            new_shares,
             attestations,
             proposer_stake,
         } => registry
@@ -318,7 +277,6 @@ pub(crate) fn apply_with_validators_and_nft_owner(
                 (signer, proposer_stake),
                 &old_object,
                 new_record,
-                new_shares,
                 &attestations,
                 (chain_id, epoch, validator_keys),
             )
@@ -337,7 +295,6 @@ pub(crate) fn apply_with_validators_and_nft_owner(
 mod tests {
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::prepare_public_upload;
-    use super::super::placement::Class;
     use super::*;
 
     const P: Profile = Profile {
@@ -351,23 +308,9 @@ mod tests {
     fn register_tx() -> (BudTx, ObjectKey) {
         let up = prepare_public_upload(b"via the door", &P, &BudLimits::default(), 8).unwrap();
         let key = up.record.commitment;
-        let shares = (0..2u8)
-            .map(|h| {
-                (
-                    0,
-                    Share {
-                        validator: [10 + h; 32],
-                        class: Class::Full,
-                        first_esi: u32::from(h) * 4,
-                        symbols: 4,
-                    },
-                )
-            })
-            .collect();
         (
             BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 50,
                 gateway: None,
             },
@@ -377,20 +320,20 @@ mod tests {
 
     #[test]
     fn the_door_applies_the_object_lifecycle() {
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let (tx, key) = register_tx();
         assert_eq!(
             apply(&mut r, [1; 32], tx, 0),
             Ok(Applied::Registered(Registered::New(key)))
         );
-        assert_eq!(
-            apply(&mut r, [10; 32], BudTx::CustodyAck { object: key }, 1),
-            Ok(Applied::Acked(1))
-        );
-        assert_eq!(
-            apply(&mut r, [11; 32], BudTx::CustodyAck { object: key }, 1),
-            Ok(Applied::Acked(1))
-        );
+        r.place_pending(0);
+        // Four Full custodians, f = 1: every one holds a share.
+        for h in 0..4u8 {
+            assert_eq!(
+                apply(&mut r, [10 + h; 32], BudTx::CustodyAck { object: key }, 3),
+                Ok(Applied::Acked(1))
+            );
+        }
         let empty_keys = std::collections::BTreeMap::new();
         // Direct `apply` carries no verified NFT owner and must fail closed.
         assert_eq!(
@@ -469,7 +412,7 @@ mod tests {
 
     #[test]
     fn the_door_deletes_an_object_by_its_owner_only() {
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let (tx, key) = register_tx();
         assert_eq!(
             apply(&mut r, [1; 32], tx, 0),
@@ -515,116 +458,36 @@ mod tests {
     }
 
     #[test]
-    fn a_repairer_cannot_give_itself_the_new_share() {
-        let mut r = BudRegistry::default();
-        let tx = BudTx::RecordRepair {
-            object: [0; 32],
-            segment: 0,
-            new_shares: vec![Share {
-                validator: [5; 32],
-                class: Class::Full,
-                first_esi: 8,
-                symbols: 4,
-            }],
-            new_symbols: Vec::new(),
-            new_root: [0; 32],
-            witness: RepairWitness::ProvenSymbols(Vec::new()),
-        };
-        assert!(matches!(
-            apply(&mut r, [5; 32], tx, 0),
-            Err(RegistryError::BadRepair(_))
-        ));
+    fn registration_waits_for_four_full_custodians() {
+        let mut r = BudRegistry::with_full_custodians(3);
+        let (tx, _) = register_tx();
+        let before = r.state_root();
+        assert_eq!(
+            apply(&mut r, [1; 32], tx, 0),
+            Err(RegistryError::NotEnoughHolders { full: 3, needed: 4 })
+        );
+        assert_eq!(r.state_root(), before);
     }
 
     #[test]
-    fn record_repair_tx_repairs_segment_on_chain() {
-        use super::super::custody::{symbol_leaf, symbol_root};
-        use super::super::fountain::SegmentEncoder;
-        use super::super::repair::build_repair_proven_witness;
-
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0..1500u32).map(|i| (i % 249) as u8).collect();
-        // The BOF-1 envelope needs 13 source symbols for this fixture; 8
-        // cannot satisfy the upload's k+2 admission rule. Keep enough live
-        // symbols *after* one half is lost to reconstruct a real repair.
-        let up = prepare_public_upload(&content, &P, &BudLimits::default(), 32).unwrap();
-        let total = u32::try_from(up.segments[0].len()).unwrap();
-        let half = total / 2;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: [10u8; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: half,
+    fn only_a_lost_holder_reclaims() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (tx, key) = register_tx();
+        apply(&mut r, [1; 32], tx, 0).unwrap();
+        r.place_pending(0);
+        r.ack_all(&key);
+        assert!(matches!(
+            apply(
+                &mut r,
+                [10; 32],
+                BudTx::ReclaimShare {
+                    object: key,
+                    proofs: Vec::new()
                 },
+                4
             ),
-            (
-                0,
-                Share {
-                    validator: [11u8; 32],
-                    class: Class::Full,
-                    first_esi: half,
-                    symbols: total - half,
-                },
-            ),
-        ];
-        let key = up.record.commitment;
-        let uploader = [1u8; 32];
-        r.register_object(uploader, up.record.clone(), shares.clone(), 0, 1000)
-            .unwrap();
-        for (_, s) in &shares {
-            r.ack(&key, &s.validator).unwrap();
-        }
-        let lost = shares.last().unwrap().1;
-        assert_eq!(r.mark_unseen(&lost.validator), 1);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let next_esi = total;
-        let selected = bud_codec::select(&content);
-        let obj_bytes =
-            super::super::bof1::Object::public_coded(selected.codec, selected.payload, &content)
-                .unwrap()
-                .encode();
-        let enc = SegmentEncoder::new(0, &obj_bytes, &P).unwrap();
-        assert!(
-            half >= enc.k(),
-            "the surviving share must decode the segment"
-        );
-        let fresh = enc
-            .repair_symbols(next_esi - enc.k(), lost.symbols)
-            .unwrap();
-        let leaves: Vec<(u32, [u8; 32])> = fresh
-            .iter()
-            .map(|x| (x.esi, symbol_leaf(&x.data)))
-            .collect();
-        let new_root = symbol_root(&leaves);
-        let new_share = Share {
-            validator: [20u8; 32],
-            class: Class::Full,
-            first_esi: next_esi,
-            symbols: lost.symbols,
-        };
-        let live = &up.segments[0][..usize::try_from(half).unwrap()];
-        let witness = RepairWitness::ProvenSymbols(
-            build_repair_proven_witness(0, &up.segments[0], live).unwrap(),
-        );
-        let tx = BudTx::RecordRepair {
-            object: key,
-            segment: 0,
-            new_shares: vec![new_share],
-            new_symbols: fresh,
-            new_root,
-            witness,
-        };
-        assert_eq!(apply(&mut r, uploader, tx, 100), Ok(Applied::Repaired));
-        r.ack(&key, &[20u8; 32]).unwrap();
-        // The consensus block transition settles confirmed replacement shares
-        // before the obsolete lost shares leave custody accounting. Model that
-        // boundary explicitly: an ACK alone is not a completed repair.
-        assert_eq!(r.settle_repairs(), 1);
-        assert!(r.repairs_due(&key).is_empty());
+            Err(RegistryError::BadRepair(_))
+        ));
     }
 
     #[test]
@@ -647,7 +510,7 @@ mod tests {
         assert!(!nfts.signer_owns_bud_nft_id(&bob, &derived));
         assert!(!nfts.signer_owns_bud_nft_id(&alice, &unminted));
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let (tx, key) = register_tx();
         apply(&mut r, alice.0, tx, 0).unwrap();
 

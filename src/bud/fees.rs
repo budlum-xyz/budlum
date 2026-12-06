@@ -132,6 +132,28 @@ impl FeeRecord {
         }
     }
 
+    /// The physical bytes the placement rule can take for `record`: per
+    /// segment, the Full base at its widest, `ceil(3 (k + 2) / 2)` symbols
+    /// (the fault base never exceeds 1.5x). The fee is fixed when the record
+    /// is registered, before the placement is drawn; Mobile shares are extra
+    /// redundancy the network adds and are not charged to the uploader.
+    #[must_use]
+    pub fn from_rule(record: &ObjectRecord) -> Self {
+        let symbol_bytes = u64::from(record.profile.symbol_size);
+        let Some(seg) = super::segment::Segmentation::new(record.object_len, &record.profile)
+        else {
+            return Self::default();
+        };
+        let symbols = (0..seg.count()).fold(0u64, |acc, i| {
+            let k = seg.source_symbols(i).unwrap_or(0);
+            acc.saturating_add((k.saturating_add(2)).saturating_mul(3).div_ceil(2))
+        });
+        Self {
+            user_physical_bytes: symbols.saturating_mul(symbol_bytes),
+            decentralization_physical_bytes: 0,
+        }
+    }
+
     /// Convenience: split placed physical bytes against the unfloored symbol
     /// count per segment so any Mobile-floor excess is recorded in
     /// `decentralization_physical_bytes`.
@@ -145,7 +167,8 @@ impl FeeRecord {
         let total_symbols = shares
             .iter()
             .fold(0u64, |acc, (_, s)| acc.saturating_add(u64::from(s.symbols)));
-        let segments = record.symbol_roots.len() as u64;
+        let segments = super::segment::Segmentation::new(record.object_len, &record.profile)
+            .map_or(0, |s| s.count());
         let baseline_symbols = segments
             .saturating_mul(unfloored_symbols_per_segment)
             .min(total_symbols);

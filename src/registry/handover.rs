@@ -20,7 +20,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bud::custody::reassign_unacked_share;
 use crate::bud::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
@@ -200,24 +199,26 @@ impl HandoverCoordinator {
             .collect()
     }
 
-    /// Row 5 (New custody share assignment): hand over an unacknowledged share
-    /// after `SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS` (3 epochs).
+    /// Row 5 (New custody share assignment): hand an unacknowledged share to
+    /// the next candidate once `deadline_epochs` (the ack deadline in this
+    /// chain's epochs) have passed since it was assigned. The ESI range
+    /// stays.
     /// Convenience: exposed for epoch custody assignment audit.
     #[must_use]
     pub fn handover_unacked_share(
         share: &Share,
-        assigned_epoch: u64,
-        acked: bool,
-        current_epoch: u64,
+        (assigned_epoch, acked): (u64, bool),
+        (current_epoch, deadline_epochs): (u64, u64),
         ordered_candidates: &[[u8; 32]],
     ) -> Option<Share> {
-        reassign_unacked_share(
-            share,
-            assigned_epoch,
-            acked,
-            current_epoch,
-            ordered_candidates,
-        )
+        if acked || current_epoch.saturating_sub(assigned_epoch) < deadline_epochs {
+            return None;
+        }
+        let next = ordered_candidates.iter().find(|c| **c != share.validator)?;
+        Some(Share {
+            validator: *next,
+            ..*share
+        })
     }
 
     /// Row 6 (Repair task): hand over an unstarted repair duty after
@@ -672,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn custody_assignment_handover_after_3_epochs() {
+    fn custody_assignment_handover_after_the_ack_deadline() {
         let share = Share {
             validator: [10u8; 32],
             class: Class::Mobile,
@@ -680,11 +681,16 @@ mod tests {
             symbols: 2,
         };
         let candidates = [[10u8; 32], [11u8; 32]];
-        assert!(
-            HandoverCoordinator::handover_unacked_share(&share, 5, false, 7, &candidates).is_none()
-        );
+        assert!(HandoverCoordinator::handover_unacked_share(
+            &share,
+            (5, false),
+            (7, 3),
+            &candidates
+        )
+        .is_none());
         let next =
-            HandoverCoordinator::handover_unacked_share(&share, 5, false, 8, &candidates).unwrap();
+            HandoverCoordinator::handover_unacked_share(&share, (5, false), (8, 3), &candidates)
+                .unwrap();
         assert_eq!(next.validator, [11u8; 32]);
         assert_eq!(next.first_esi, 4);
     }

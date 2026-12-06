@@ -1,249 +1,52 @@
-//! Lazy segment repair (`f / 2`), rendezvous repairer assignment with 20-block
-//! Instant Task Handover, fresh-ESI synthesis, and 1% bad-repair slashing.
-//! exposed for maintenance repair sweeps, `HandoverCoordinator`, and RPC repair audit.
+//! Repair: who rebuilds a lost share, and how the new holder checks it.
 //!
-//! Per Section 6.10:
-//! 1. Repair is lazy: a segment enters repair when lost shares reach `(f / 2).max(1)`.
-//! 2. Share loss triggers after 1 day unseen or 2 missed audit windows (Full),
-//!    and 7 days unseen or 3 missed audit windows (Mobile).
-//! 3. Repair tasks are assigned to Full validators via stake-weighted rendezvous
-//!    hashing (`BDLM_BUD_REPAIR_V1`); if the assignee does not begin within
-//!    20 blocks (`REPAIR_HANDOVER_BLOCKS`), the task hands over immediately to
-//!    the next ranked Full validator.
-//! 4. The repairer decodes the segment from `k + 2` live symbols and generates
-//!    fresh contiguous ESIs (`>= next_esi`) for new holders; lost ESIs are never
-//!    reused.
-//! 5. Random 1%-per-epoch repair audits (`REPAIR_AUDIT_PPM = 10_000`) regenerate
-//!    a repaired symbol from source symbols; a mismatch proves a bad repair and
-//!    slashes 1% of the repairer's stake (`BAD_REPAIR_SLASH_BPS = 100`).
+//! When a holder's loss becomes final the chain itself names the new holder
+//! and a fresh ESI range from the segment's committed space (the registry
+//! renewal). No symbol travels on chain. The assigned repairer
+//! ([`assign_repairer`], the rendezvous order of the segment's healthy Full
+//! holders, handing over every [`REPAIR_HANDOVER_BLOCKS`] blocks) rebuilds the
+//! segment off chain from any `k + 2` live symbols, regenerates the fresh
+//! symbols and their Merkle paths to the committed segment root
+//! ([`build_segment_repair`]), and sends them to the new holder. The new
+//! holder checks every symbol against the segment root it can prove against
+//! the record ([`verify_renewal_symbol`]) and acknowledges.
+//!
+//! A random 1% of repairs are audited against the rebuilt segment
+//! ([`should_audit_repair_batch`], [`verify_repaired_symbol`]); a mismatch
+//! proves a bad repair and slashes 1% of the repairer's stake.
 
-use super::custody::{prove_symbol_root_path, symbol_leaf, symbol_root, PathStep};
+use super::custody::{
+    prove_symbol_root_path, symbol_leaf, symbol_root, verify_symbol_root_path, PathStep,
+};
 use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::Profile;
 use super::meter::Meter;
-use super::placement::{rank, Candidate, Class, Share};
 use super::registry::{Address, ObjectKey};
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{ml_dsa_sign, PqError};
-use crate::crypto::scheme::SchemeId;
 
-/// Domain tag for rendezvous repairer assignment and 1% repair-audit draw.
+/// Domain tag for rendezvous repairer assignment and the repair-audit draw.
 pub const REPAIR_TAG: &[u8] = b"BDLM_BUD_REPAIR_V1";
 
-/// Domain tag binding independent Full-validator repair attestations.
-pub const REPAIR_ATTEST_DOMAIN: &[u8] = b"BDLM_BUD_REPAIR_ATTEST_V1";
-
-/// Legacy fixed attestation count retained for wire and tooling compatibility.
-///
-/// Consensus admission rejects attestation-only repairs until the witness carries
-/// a seat- or stake-weighted quorum certificate. Three signatures are not a
-/// finality threshold.
-pub const MIN_REPAIR_ATTESTATIONS: usize = 3;
-
-/// Maximum inline Merkle-verified witness symbols accepted in one `RecordRepair` tx.
-pub const MAX_REPAIR_WITNESS_SYMBOLS: usize = 256;
-
-/// One symbol proven against an existing on-chain `SymbolRoot` (`obj.roots[root_index]`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RepairSymbolProof {
-    /// Index in `obj.roots` whose Merkle root commits to this symbol.
-    pub root_index: u32,
-    /// Zero-based position of `symbol.esi` under `obj.roots[root_index]`.
-    pub position: u64,
-    /// Merkle path from `leaf_hash(SYMBOLS_TAG, esi, symbol_leaf)` to `root`.
-    pub root_path: Vec<PathStep>,
-    /// The verified coded symbol.
-    pub symbol: Symbol,
-}
-
-/// Independent Full-validator attestation verifying repaired symbols for a segment.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RepairAttestation {
-    /// Attesting active `Class::Full` validator address.
-    pub validator: Address,
-    /// ML-DSA-65 signature over [`repair_attestation_digest`] (`ctx::STORAGE_V2`).
-    pub signature: Vec<u8>,
-}
-
-/// Cryptographic witness proving `RecordRepair.new_symbols` and `new_root`
-/// are derived from the object's committed segment rather than fabricated bytes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RepairWitness {
-    /// Merkle-verified live symbols from existing `obj.roots` entries that decode
-    /// the segment and deterministically reproduce `new_symbols`.
-    ProvenSymbols(Vec<RepairSymbolProof>),
-    /// Legacy independent Full-validator ML-DSA-65 attestations over `new_root`.
-    /// The variant remains decodable, but consensus refuses it until it includes
-    /// a seat- or stake-weighted quorum certificate.
-    ValidatorAttestations(Vec<RepairAttestation>),
-}
-
-/// The segment repair a [`RepairAttestation`] covers: the object, the segment
-/// position, the fresh ESI range and both the post-repair and the original
-/// committed segment roots.
-///
-/// Grouping these fields keeps [`repair_attestation_digest`] and
-/// [`sign_repair_attestation_with_chain_id`] from drifting apart: an attestation
-/// that names a different segment, ESI range or root is a different claim, and
-/// the digest commits to every field it carries.
-#[derive(Debug, Clone, Copy)]
-pub struct RepairClaim<'a> {
-    /// Object whose segment is repaired.
-    pub object: &'a ObjectKey,
-    /// Zero-based segment index inside `object`.
-    pub segment: u64,
-    /// First fresh ESI of the repaired symbol range.
-    pub first_esi: u32,
-    /// Number of repaired symbols in the range.
-    pub count: u32,
-    /// Merkle root of the newly repaired symbols.
-    pub new_root: &'a [u8; 32],
-    /// Segment root the object committed to before the repair.
-    pub original_segment_root: &'a [u8; 32],
-}
-
-/// Canonical domain-separated digest signed by each independent Full validator
-/// attesting a segment repair on `chain_id`.
-#[must_use]
-pub fn repair_attestation_digest(chain_id: u64, claim: &RepairClaim<'_>) -> [u8; 32] {
-    hash_fields_bytes(&[
-        REPAIR_ATTEST_DOMAIN,
-        &chain_id.to_le_bytes(),
-        claim.object,
-        &claim.segment.to_le_bytes(),
-        &claim.first_esi.to_le_bytes(),
-        &claim.count.to_le_bytes(),
-        claim.new_root,
-        claim.original_segment_root,
-    ])
-}
-
-/// Sign a [`RepairAttestation`] on `chain_id` with `validator`'s ML-DSA-65 seed under `ctx::STORAGE_V2`.
-///
-/// # Errors
-///
-/// Returns [`PqError`] if `ml_dsa_seed` fails to sign.
-pub fn sign_repair_attestation_with_chain_id(
-    chain_id: u64,
-    validator: Address,
-    ml_dsa_seed: &[u8; 32],
-    claim: &RepairClaim<'_>,
-) -> Result<RepairAttestation, PqError> {
-    let digest = repair_attestation_digest(chain_id, claim);
-    let signature = ml_dsa_sign(
-        SchemeId::ML_DSA_65,
-        ml_dsa_seed,
-        &digest,
-        STORAGE_V2,
-        &[0u8; 32],
-    )?;
-    Ok(RepairAttestation {
-        validator,
-        signature,
-    })
-}
-
-/// Sign a [`RepairAttestation`] on [`crate::core::transaction::DEFAULT_CHAIN_ID`].
-///
-/// Convenience: exposed for repair attester daemons and witness tests.
-///
-/// # Errors
-///
-/// Returns [`PqError`] if `ml_dsa_seed` fails to sign.
-pub fn sign_repair_attestation(
-    validator: Address,
-    ml_dsa_seed: &[u8; 32],
-    claim: &RepairClaim<'_>,
-) -> Result<RepairAttestation, PqError> {
-    sign_repair_attestation_with_chain_id(
-        crate::core::transaction::DEFAULT_CHAIN_ID,
-        validator,
-        ml_dsa_seed,
-        claim,
-    )
-}
-
-/// Build `RepairSymbolProof` witnesses for `live_subset` against the full list of
-/// symbols committed under `obj.roots[root_index]` (sorted by ESI).
-///
-/// Convenience: exposed for repairers constructing inline witnesses for `RecordRepair`.
-#[must_use]
-pub fn build_repair_proven_witness(
-    root_index: u32,
-    placed_root_symbols: &[Symbol],
-    live_subset: &[Symbol],
-) -> Option<Vec<RepairSymbolProof>> {
-    if placed_root_symbols.is_empty()
-        || live_subset.is_empty()
-        || live_subset.len() > MAX_REPAIR_WITNESS_SYMBOLS
-    {
-        return None;
-    }
-    let first_esi = placed_root_symbols.first()?.esi;
-    let seg = placed_root_symbols.first()?.segment;
-    let expected_data_len = placed_root_symbols.first()?.data.len();
-    if expected_data_len == 0 {
-        return None;
-    }
-    for (idx, s) in placed_root_symbols.iter().enumerate() {
-        let expected_esi = first_esi.checked_add(u32::try_from(idx).ok()?)?;
-        if s.segment != seg || s.esi != expected_esi || s.data.len() != expected_data_len {
-            return None;
-        }
-    }
-    let placed_leaves: Vec<(u32, [u8; 32])> = placed_root_symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let mut seen_esis = std::collections::BTreeSet::new();
-    let mut proofs = Vec::with_capacity(live_subset.len());
-    for sym in live_subset {
-        if sym.segment != seg || sym.esi < first_esi || !seen_esis.insert(sym.esi) {
-            return None;
-        }
-        let pos = usize::try_from(sym.esi - first_esi).ok()?;
-        let placed = placed_root_symbols.get(pos)?;
-        if placed.data != sym.data {
-            return None;
-        }
-        let root_path = prove_symbol_root_path(&placed_leaves, pos)?;
-        proofs.push(RepairSymbolProof {
-            root_index,
-            position: u64::try_from(pos).ok()?,
-            root_path,
-            symbol: sym.clone(),
-        });
-    }
-    Some(proofs)
-}
-
-/// Blocks before an unstarted repair task hands over to the next Full validator (Section 6.10.3).
+/// Blocks an assigned repairer has before the duty hands over to the next.
 pub const REPAIR_HANDOVER_BLOCKS: u64 = 20;
-
-/// Full-class unseen loss window in seconds (1 day, TESTNET-DEFAULT Section 6.10.2).
-pub const FULL_UNSEEN_LOSS_SECS: u64 = 86_400;
-
-/// Mobile-class unseen loss window in seconds (7 days, TESTNET-DEFAULT Section 6.10.2).
-pub const MOBILE_UNSEEN_LOSS_SECS: u64 = 7 * 86_400;
 
 /// Per-epoch probability in parts per million that a repair batch is audited against source symbols (1%).
 pub const REPAIR_AUDIT_PPM: u32 = 10_000;
 
-/// Proven bad-repair slash in basis points of validator stake (1% = 100 bps, Section 6.10.8).
+/// Proven bad-repair slash in basis points of validator stake (1% = 100 bps).
 pub const BAD_REPAIR_SLASH_BPS: u64 = 100;
 
-/// Errors building or verifying a segment repair.
+/// Errors building or checking a segment repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepairError {
     /// No eligible Full validator candidate was available.
     NoEligibleRepairer,
     /// Insufficient live symbols to reconstruct the segment.
     SegmentUnrecoverable,
-    /// Fresh starting ESI is below `k` or leaves the RFC 6330 range.
+    /// The fresh range is empty, below `k` or outside the committed space.
     InvalidFreshEsi,
-    /// Replacement candidate list is empty or includes the repairer itself.
-    InvalidNewHolders,
+    /// The rebuilt segment does not hash to the committed segment root.
+    RootMismatch,
     /// Underlying fountain coding error.
     Fountain(FountainError),
 }
@@ -254,29 +57,18 @@ impl From<FountainError> for RepairError {
     }
 }
 
-/// Output of a completed off-chain segment repair ready for `BudTx::RecordRepair`.
+/// What a repairer sends a new holder: the fresh symbols of its share, each
+/// with its path to the committed segment root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedRepair {
-    /// Repaired segment index.
+pub struct RenewalPackage {
+    /// Segment index.
     pub segment: u64,
-    /// Fresh shares assigned to replacement holders.
-    pub new_shares: Vec<Share>,
-    /// Newly generated symbols in contiguous ESI order (`first_esi..first_esi + count`).
-    pub new_symbols: Vec<Symbol>,
-    /// Merkle symbol root over `new_symbols`.
-    pub new_root: [u8; 32],
-    /// Inline Merkle-verified symbol proofs (populated when `live_symbols` is a
-    /// contiguous `obj.roots[0]` set within `MAX_REPAIR_WITNESS_SYMBOLS`).
-    pub witness: Vec<RepairSymbolProof>,
-}
-
-/// Whether `unseen_secs` exceeds the class-specific unseen loss window (`T_F = 1d`, `T_M = 7d`).
-#[must_use]
-pub const fn is_unseen_share_lost(class: Class, unseen_secs: u64) -> bool {
-    match class {
-        Class::Full => unseen_secs >= FULL_UNSEEN_LOSS_SECS,
-        Class::Mobile => unseen_secs >= MOBILE_UNSEEN_LOSS_SECS,
-    }
+    /// The committed segment root the symbols are under.
+    pub segment_root: [u8; 32],
+    /// Symbols in the committed space.
+    pub space: u32,
+    /// `(symbol, path to the segment root)` in ESI order.
+    pub symbols: Vec<(Symbol, Vec<PathStep>)>,
 }
 
 /// Deterministic rendezvous key for assigning a segment repair task.
@@ -285,142 +77,117 @@ pub fn repair_task_key(object: &ObjectKey, segment: u64) -> [u8; 32] {
     hash_fields_bytes(&[REPAIR_TAG, object, &segment.to_le_bytes()])
 }
 
-/// Pick the active Full-class repairer for `(object, segment)` given `elapsed_blocks`
-/// since the repair became due. Every `REPAIR_HANDOVER_BLOCKS` (20 blocks),
-/// assignment advances to the next ranked Full validator (Instant Task Handover).
+/// The repairer of `(object, segment)` among the segment's healthy Full
+/// holders, `elapsed_blocks` after the renewal was assigned: the rendezvous
+/// order of the task key, advancing every [`REPAIR_HANDOVER_BLOCKS`].
 #[must_use]
 pub fn assign_repairer(
     object: &ObjectKey,
     segment: u64,
-    candidates: &[Candidate],
+    holders: &[Address],
     elapsed_blocks: u64,
 ) -> Option<Address> {
-    let full_only: Vec<Candidate> = candidates
+    let key = repair_task_key(object, segment);
+    let mut ordered: Vec<([u8; 32], Address)> = holders
         .iter()
-        .copied()
-        .filter(|c| c.class == Class::Full && c.stake > 0)
+        .map(|h| (hash_fields_bytes(&[REPAIR_TAG, &key, h]), *h))
         .collect();
-    if full_only.is_empty() {
-        return None;
-    }
-    let ordered = rank(&repair_task_key(object, segment), &full_only);
-    let len_u64 = u64::try_from(ordered.len()).ok()?;
-    if len_u64 == 0 {
-        return None;
-    }
-    let slot = usize::try_from((elapsed_blocks / REPAIR_HANDOVER_BLOCKS) % len_u64).unwrap_or(0);
-    ordered.get(slot).map(|c| c.validator)
+    ordered.sort_unstable();
+    ordered.dedup_by(|a, b| a.1 == b.1);
+    let len = u64::try_from(ordered.len()).ok().filter(|l| *l > 0)?;
+    let slot = usize::try_from((elapsed_blocks / REPAIR_HANDOVER_BLOCKS) % len).ok()?;
+    ordered.get(slot).map(|(_, h)| *h)
 }
 
-/// Decode `segment` from live symbols and generate fresh contiguous repair symbols
-/// starting at `next_esi` for `holders` (`(validator, class, symbol_count)`).
+/// Rebuild `segment` from live symbols and produce the fresh symbols
+/// `first_esi..first_esi + count` of its committed space, each with its path
+/// to the segment root. The rebuilt space must hash to `segment_root`, so a
+/// repairer fed bad symbols finds out before it sends anything.
 ///
 /// # Errors
 ///
-/// [`RepairError`] if the repairer appears in `holders`, `holders` has duplicate
-/// or zero-count entries, `live_symbols` cannot reconstruct the segment, or
-/// `next_esi` / symbol counts leave the protocol bounds.
+/// [`RepairError`] when the segment does not rebuild, the range is outside
+/// the space, or the rebuilt space does not match the committed root.
+#[allow(clippy::too_many_arguments)]
 pub fn build_segment_repair<I>(
-    repairer: &Address,
     segment: u64,
     segment_len: u64,
     profile: &Profile,
-    next_esi: u32,
-    holders: &[(Address, Class, u32)],
+    space: u32,
+    segment_root: &[u8; 32],
+    first_esi: u32,
+    count: u32,
     live_symbols: I,
-) -> Result<PreparedRepair, RepairError>
+) -> Result<RenewalPackage, RepairError>
 where
     I: IntoIterator<Item = Symbol>,
 {
-    if holders.is_empty() {
-        return Err(RepairError::InvalidNewHolders);
-    }
-    let mut seen_holders = std::collections::BTreeSet::new();
-    let mut total_new = 0u32;
-    for (validator, _, count) in holders {
-        if validator == repairer || *count == 0 || !seen_holders.insert(*validator) {
-            return Err(RepairError::InvalidNewHolders);
-        }
-        total_new = total_new
-            .checked_add(*count)
-            .ok_or(RepairError::InvalidFreshEsi)?;
-    }
-    if total_new > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
-        return Err(RepairError::InvalidFreshEsi);
-    }
-    let end_esi = next_esi
-        .checked_add(total_new)
+    let end = first_esi
+        .checked_add(count)
         .ok_or(RepairError::InvalidFreshEsi)?;
-    if end_esi > super::fountain::MAX_ESI {
+    if count == 0 || end > space || space > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RepairError::InvalidFreshEsi);
     }
-
     let mut dec = SegmentDecoder::new(segment, segment_len, profile)?;
-    if next_esi < dec.k() {
-        return Err(RepairError::InvalidFreshEsi);
-    }
-
     let max_live = usize::try_from(super::pipeline::MAX_SYMBOLS_PER_SEGMENT).unwrap_or(16_384);
-    let live_vec: Vec<Symbol> = live_symbols.into_iter().take(max_live).collect();
     let mut meter = Meter::new(
         segment_len.saturating_mul(4).saturating_add(1 << 20),
         1 << 20,
     );
-    for sym in &live_vec {
+    for sym in live_symbols.into_iter().take(max_live) {
         if dec.is_done() {
             break;
         }
-        let _ = dec.push(sym.clone(), &mut meter);
+        let _ = dec.push(sym, &mut meter);
     }
     let bytes = dec.into_bytes().ok_or(RepairError::SegmentUnrecoverable)?;
     let enc = SegmentEncoder::new(segment, &bytes, profile)?;
     let k = enc.k();
-    let witness_need = usize::try_from(k)
-        .unwrap_or(MAX_REPAIR_WITNESS_SYMBOLS)
-        .saturating_add(2);
-    let witness = if live_vec.first().is_some_and(|s| s.esi == 0)
-        && witness_need <= MAX_REPAIR_WITNESS_SYMBOLS
-    {
-        let subset = live_vec
-            .get(..live_vec.len().min(witness_need))
-            .unwrap_or(&live_vec);
-        build_repair_proven_witness(0, &live_vec, subset).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if next_esi < k {
+    if first_esi < k || space < k {
         return Err(RepairError::InvalidFreshEsi);
     }
-    let repair_offset = next_esi - k;
-    let new_symbols = enc.repair_symbols(repair_offset, total_new)?;
-
-    let leaves: Vec<(u32, [u8; 32])> = new_symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let new_root = symbol_root(&leaves);
-
-    let mut cursor = next_esi;
-    let mut new_shares = Vec::with_capacity(holders.len());
-    for (validator, class, count) in holders {
-        new_shares.push(Share {
-            validator: *validator,
-            class: *class,
-            first_esi: cursor,
-            symbols: *count,
-        });
-        cursor = cursor
-            .checked_add(*count)
-            .ok_or(RepairError::InvalidFreshEsi)?;
+    let mut all = enc.source_symbols();
+    all.extend(enc.repair_symbols(0, space - k)?);
+    let leaves: Vec<(u32, [u8; 32])> = all.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
+    if symbol_root(&leaves) != *segment_root {
+        return Err(RepairError::RootMismatch);
     }
-
-    Ok(PreparedRepair {
+    let mut symbols = Vec::with_capacity(count as usize);
+    for esi in first_esi..end {
+        let position = esi as usize;
+        let symbol = all
+            .get(position)
+            .cloned()
+            .ok_or(RepairError::InvalidFreshEsi)?;
+        let path = prove_symbol_root_path(&leaves, position).ok_or(RepairError::InvalidFreshEsi)?;
+        symbols.push((symbol, path));
+    }
+    Ok(RenewalPackage {
         segment,
-        new_shares,
-        new_symbols,
-        new_root,
-        witness,
+        segment_root: *segment_root,
+        space,
+        symbols,
     })
+}
+
+/// Whether a symbol a new holder received is the committed symbol at its
+/// ESI: its path leads to `segment_root` over a space of `space` symbols.
+#[must_use]
+pub fn verify_renewal_symbol(
+    segment_root: &[u8; 32],
+    space: u32,
+    symbol: &Symbol,
+    path: &[PathStep],
+) -> bool {
+    symbol.esi < space
+        && verify_symbol_root_path(
+            *segment_root,
+            u64::from(space),
+            u64::from(symbol.esi),
+            symbol.esi,
+            symbol_leaf(&symbol.data),
+            path,
+        )
 }
 
 /// Deterministic 1%-per-epoch draw deciding whether a repair batch is audited
@@ -531,282 +298,98 @@ mod tests {
     const SMALL: Profile = Profile {
         id: 0,
         qr_version: 40,
-        symbol_size: 128,
+        symbol_size: 64,
         fps: 10,
         k_max: 16,
     };
 
     #[test]
-    fn repair_attestation_digest_commits_to_the_chain_and_every_claim_field() {
-        let object = [7u8; 32];
-        let new_root = [8u8; 32];
-        let original = [9u8; 32];
-        let claim = RepairClaim {
-            object: &object,
-            segment: 3,
-            first_esi: 40,
-            count: 5,
-            new_root: &new_root,
-            original_segment_root: &original,
-        };
-        let home = crate::core::transaction::DEFAULT_CHAIN_ID;
-        let base = repair_attestation_digest(home, &claim);
-
-        // A quorum collected on one network is a different message on another.
-        assert_ne!(base, repair_attestation_digest(home + 1, &claim));
-
-        let other_root = [0xAAu8; 32];
-        for changed in [
-            RepairClaim {
-                segment: 4,
-                ..claim
-            },
-            RepairClaim {
-                first_esi: 41,
-                ..claim
-            },
-            RepairClaim { count: 6, ..claim },
-            RepairClaim {
-                new_root: &other_root,
-                ..claim
-            },
-            RepairClaim {
-                original_segment_root: &other_root,
-                ..claim
-            },
-            RepairClaim {
-                object: &other_root,
-                ..claim
-            },
-        ] {
-            assert_ne!(base, repair_attestation_digest(home, &changed));
-        }
-
-        // The default-chain signer and the explicit one agree on the default chain.
-        let seed = [5u8; 32];
-        let a = sign_repair_attestation([5u8; 32], &seed, &claim).unwrap();
-        let b = sign_repair_attestation_with_chain_id(home, [5u8; 32], &seed, &claim).unwrap();
-        assert_eq!(a.validator, b.validator);
-    }
-
-    #[test]
     fn handover_advances_every_twenty_blocks() {
-        let cands: Vec<Candidate> = (1..=4u8)
-            .map(|i| Candidate {
-                validator: [i; 32],
-                account: [i; 32],
-                class: Class::Full,
-                stake: 1_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            })
-            .collect();
-        let first = assign_repairer(&[9; 32], 0, &cands, 0).unwrap();
-        let block_19 = assign_repairer(&[9; 32], 0, &cands, 19).unwrap();
-        let block_20 = assign_repairer(&[9; 32], 0, &cands, 20).unwrap();
+        let holders: Vec<Address> = (1..=4u8).map(|i| [i; 32]).collect();
+        let first = assign_repairer(&[9; 32], 0, &holders, 0).unwrap();
+        let block_19 = assign_repairer(&[9; 32], 0, &holders, 19).unwrap();
+        let block_20 = assign_repairer(&[9; 32], 0, &holders, 20).unwrap();
         assert_eq!(first, block_19);
         assert_ne!(first, block_20);
+        assert!(assign_repairer(&[9; 32], 0, &[], 0).is_none());
     }
 
     #[test]
-    fn bud_bad_repair_is_slashed() {
-        let seg_bytes = b"segment payload reconstructed by honest repairer".repeat(12);
+    fn a_renewal_is_rebuilt_off_chain_and_checked_against_the_committed_root() {
+        let seg_bytes = b"segment payload reconstructed by an honest repairer".repeat(12);
         let enc = SegmentEncoder::new(0, &seg_bytes, &SMALL).unwrap();
         let k = enc.k();
-        let mut live = enc.source_symbols();
-        live.extend(enc.repair_symbols(0, 4).unwrap());
-
-        let repairer = [0xAA; 32];
-        let holder = [0xBB; 32];
-        let prepared = build_segment_repair(
-            &repairer,
+        let space = 4 * k;
+        let mut all = enc.source_symbols();
+        all.extend(enc.repair_symbols(0, space - k).unwrap());
+        let leaves: Vec<(u32, [u8; 32])> =
+            all.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
+        let root = symbol_root(&leaves);
+        // Any k + 2 symbols of the first placement rebuild it.
+        let live: Vec<Symbol> = all.iter().skip(1).take(k as usize + 2).cloned().collect();
+        let package = build_segment_repair(
             0,
             seg_bytes.len() as u64,
             &SMALL,
-            k + 4,
-            &[(holder, Class::Full, 3)],
-            live,
+            space,
+            &root,
+            2 * k,
+            5,
+            live.clone(),
         )
         .unwrap();
-        assert_eq!(prepared.new_symbols.len(), 3);
-        assert_eq!(prepared.new_symbols[0].esi, k + 4);
-        assert!(verify_repaired_symbol(0, &seg_bytes, &SMALL, &prepared.new_symbols[0]).unwrap());
-
-        let mut forged = prepared.new_symbols[0].clone();
-        forged.data[0] ^= 0xFF;
-        assert!(!verify_repaired_symbol(0, &seg_bytes, &SMALL, &forged).unwrap());
-        assert_eq!(bad_repair_slash_amount(500_000), 5_000);
-        // Large validator stakes above u64::MAX / 100 still slash exact 1% without saturating.
-        let large_stake = u64::MAX / 10;
-        assert_eq!(bad_repair_slash_amount(large_stake), large_stake / 100);
-
-        // Duplicate ESIs in repair witness subset are rejected.
-        let enc = SegmentEncoder::new(0, &seg_bytes, &SMALL).unwrap();
-        let src = enc.source_symbols();
-        assert!(build_repair_proven_witness(0, &src, &[src[0].clone(), src[0].clone()]).is_none());
-    }
-
-    #[test]
-    fn build_repair_proven_witness_rejects_mismatched_or_empty_symbol_payload() {
-        let seg_bytes = b"witness payload binding verification bytes".repeat(10);
-        let enc = SegmentEncoder::new(0, &seg_bytes, &SMALL).unwrap();
-        let src = enc.source_symbols();
-
-        // Tamper the symbol bytes in `live_subset` while preserving `(segment, esi)`:
-        // witness builder must refuse instead of pairing honest Merkle siblings with forged bytes.
-        let mut tampered = src[0].clone();
-        tampered.data[0] ^= 0xFF;
-        assert!(
-            build_repair_proven_witness(0, &src, &[tampered]).is_none(),
-            "mismatched symbol payload must not produce a repair symbol proof"
-        );
-
-        // Empty or inconsistent symbol data lengths in `placed_root_symbols` must also refuse.
-        let mut empty_placed = src.clone();
-        empty_placed[0].data.clear();
-        assert!(
-            build_repair_proven_witness(0, &empty_placed, &[empty_placed[0].clone()]).is_none()
-        );
-
-        let mut short_placed = src;
-        short_placed[1].data.pop();
-        assert!(
-            build_repair_proven_witness(0, &short_placed, &[short_placed[0].clone()]).is_none()
-        );
-    }
-
-    #[test]
-    fn build_segment_repair_rejects_duplicate_holders_and_excessive_total_new() {
-        let seg_bytes = b"segment payload for repair holder uniqueness".repeat(12);
-        let enc = SegmentEncoder::new(0, &seg_bytes, &SMALL).unwrap();
-        let k = enc.k();
-        let mut live = enc.source_symbols();
-        live.extend(enc.repair_symbols(0, 4).unwrap());
-
-        let repairer = [0xAA; 32];
-        let holder = [0xBB; 32];
+        assert_eq!(package.symbols.len(), 5);
+        for (symbol, path) in &package.symbols {
+            assert!(verify_renewal_symbol(&root, space, symbol, path));
+            assert!(verify_repaired_symbol(0, &seg_bytes, &SMALL, symbol).unwrap());
+            let mut forged = symbol.clone();
+            forged.data[0] ^= 0xFF;
+            assert!(!verify_renewal_symbol(&root, space, &forged, path));
+            assert!(!verify_repaired_symbol(0, &seg_bytes, &SMALL, &forged).unwrap());
+        }
+        // A wrong root, a range past the space and too few symbols are refused.
         assert_eq!(
             build_segment_repair(
-                &repairer,
                 0,
                 seg_bytes.len() as u64,
                 &SMALL,
-                k + 4,
-                &[(holder, Class::Full, 2), (holder, Class::Full, 2)],
-                live.clone(),
+                space,
+                &[1; 32],
+                2 * k,
+                5,
+                live.clone()
             ),
-            Err(RepairError::InvalidNewHolders)
+            Err(RepairError::RootMismatch)
         );
         assert_eq!(
             build_segment_repair(
-                &repairer,
                 0,
                 seg_bytes.len() as u64,
                 &SMALL,
-                k + 4,
-                &[(holder, Class::Full, 2), (holder, Class::Mobile, 2)],
-                live.clone(),
-            ),
-            Err(RepairError::InvalidNewHolders)
-        );
-
-        // Excessive `total_new` above MAX_SYMBOLS_PER_SEGMENT or exceeding MAX_ESI must refuse.
-        let over_cap = super::super::pipeline::MAX_SYMBOLS_PER_SEGMENT + 1;
-        assert_eq!(
-            build_segment_repair(
-                &repairer,
-                0,
-                seg_bytes.len() as u64,
-                &SMALL,
-                k + 4,
-                &[(holder, Class::Full, over_cap)],
-                live.clone(),
+                space,
+                &root,
+                space - 2,
+                5,
+                live
             ),
             Err(RepairError::InvalidFreshEsi)
         );
         assert_eq!(
             build_segment_repair(
-                &repairer,
                 0,
                 seg_bytes.len() as u64,
                 &SMALL,
-                super::super::fountain::MAX_ESI,
-                &[(holder, Class::Full, 2)],
-                live,
-            ),
-            Err(RepairError::InvalidFreshEsi)
-        );
-    }
-
-    #[test]
-    fn build_segment_repair_bounds_untrusted_live_symbol_iterator_before_oom() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let seg_bytes = b"bounded iterator repair defense".repeat(8);
-        let enc = SegmentEncoder::new(0, &seg_bytes, &SMALL).unwrap();
-        let k = enc.k();
-        let repairer = [0xAA; 32];
-        let holder = [0xBB; 32];
-
-        // Validation errors (e.g., `next_esi < k` or `total_new` overflow) must reject
-        // BEFORE pulling a single symbol from an untrusted iterator.
-        let pulled_pre = AtomicUsize::new(0);
-        let iter_pre = (0..1_000u32).map(|esi| {
-            pulled_pre.fetch_add(1, Ordering::Relaxed);
-            Symbol {
-                segment: 0,
-                esi,
-                data: vec![0u8; usize::from(SMALL.symbol_size)],
-            }
-        });
-        assert_eq!(
-            build_segment_repair(
-                &repairer,
-                0,
-                seg_bytes.len() as u64,
-                &SMALL,
-                k.saturating_sub(1),
-                &[(holder, Class::Full, 2)],
-                iter_pre,
-            ),
-            Err(RepairError::InvalidFreshEsi)
-        );
-        assert_eq!(
-            pulled_pre.load(Ordering::Relaxed),
-            0,
-            "invalid next_esi must reject before draining live_symbols"
-        );
-
-        // An oversized stream of invalid/wrong-segment symbols must stop at the protocol cap.
-        let cap =
-            usize::try_from(super::super::pipeline::MAX_SYMBOLS_PER_SEGMENT).unwrap_or(16_384);
-        let pulled_flood = AtomicUsize::new(0);
-        let flood = (0..(cap + 5_000)).map(|idx| {
-            pulled_flood.fetch_add(1, Ordering::Relaxed);
-            Symbol {
-                segment: 99,
-                esi: u32::try_from(idx).unwrap_or(0),
-                data: vec![0u8; usize::from(SMALL.symbol_size)],
-            }
-        });
-        assert_eq!(
-            build_segment_repair(
-                &repairer,
-                0,
-                seg_bytes.len() as u64,
-                &SMALL,
-                k + 4,
-                &[(holder, Class::Full, 2)],
-                flood,
+                space,
+                &root,
+                2 * k,
+                5,
+                all.iter().take(2).cloned()
             ),
             Err(RepairError::SegmentUnrecoverable)
         );
-        assert!(
-            pulled_flood.load(Ordering::Relaxed) <= cap,
-            "pulled {} symbols exceeding MAX_SYMBOLS_PER_SEGMENT cap {}",
-            pulled_flood.load(Ordering::Relaxed),
-            cap
-        );
+        assert_eq!(bad_repair_slash_amount(500_000), 5_000);
+        let large_stake = u64::MAX / 10;
+        assert_eq!(bad_repair_slash_amount(large_stake), large_stake / 100);
     }
 
     #[test]

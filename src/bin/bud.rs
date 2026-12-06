@@ -1107,17 +1107,10 @@ enum BnsAction {
         /// File (e.g. `index.html`) or static site directory to publish.
         #[arg(long, required = true)]
         path: std::path::PathBuf,
-        /// Paid B.U.D. object lifetime in epochs.
+        /// Paid B.U.D. object lifetime in epochs. The custodians are drawn
+        /// by the chain's placement rule; the transaction names none.
         #[arg(long, default_value_t = 100_000)]
         lifetime_epochs: u64,
-        /// 32-byte custody validator hex, repeatable.
-        ///
-        /// A B.U.D. object refuses a single custodian, so pass at least
-        /// two: `--validator 0x.. --validator 0x..`. Defaults to the signing
-        /// wallet, which alone is never enough, so the CLI refuses to publish
-        /// until a second one is named.
-        #[arg(long)]
-        validator: Vec<String>,
     },
 }
 
@@ -4338,7 +4331,6 @@ fn prepare_publish_site_payloads(
     payload: &[u8],
     mime: &str,
     lifetime_epochs: u64,
-    custody_validators: &[[u8; 32]],
 ) -> Result<
     (
         budlum_core::bud::tx::BudTx,
@@ -4349,9 +4341,9 @@ fn prepare_publish_site_payloads(
     String,
 > {
     use budlum_core::bud::content_ref::ContentRef;
-    use budlum_core::bud::limits::{BudLimits, Profile};
-    use budlum_core::bud::pipeline::prepare_public_upload;
-    use budlum_core::bud::placement::{Class, Share};
+    use budlum_core::bud::limits::Profile;
+    use budlum_core::bud::params::BudParams;
+    use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
     use budlum_core::bud::tx::BudTx;
 
     if !budlum_core::bns::BnsRegistry::is_valid_name(name) {
@@ -4362,15 +4354,6 @@ fn prepare_publish_site_payloads(
     if lifetime_epochs == 0 {
         return Err("--lifetime-epochs must be greater than zero".into());
     }
-    // Placement refuses a segment that one custodian holds end to end, and it
-    // is right to: a lone holder is a lone point of loss. Refusing here, before
-    // the payload is built, names the fix the user can act on.
-    if custody_validators.len() < 2 {
-        return Err(format!(
-            "a B.U.D. object needs at least two custody validators (got {}); pass --validator twice",
-            custody_validators.len()
-        ));
-    }
     const SITE_PROFILE: Profile = Profile {
         id: 0,
         qr_version: 40,
@@ -4378,60 +4361,17 @@ fn prepare_publish_site_payloads(
         fps: 10,
         k_max: 16,
     };
-    let prepared = prepare_public_upload(payload, &SITE_PROFILE, &BudLimits::default(), 8)
+    // Each segment commits the repair space of the chain's parameters; the
+    // custodians are drawn by rule once the record is registered.
+    let params = BudParams::default();
+    let symbols = committed_symbols(&SITE_PROFILE, &params)
+        .map_err(|e| format!("B.U.D. repair space: {e:?}"))?;
+    let prepared = prepare_public_upload(payload, &SITE_PROFILE, &params.limits, symbols)
         .map_err(|e| format!("B.U.D. site encoding failed: {e:?}"))?;
-    // Symbol ranges are split across the custody set in ESI order, so every
-    // segment names each custodian exactly once and together they cover the
-    // coded symbols. Duplicates are refused rather than deduplicated: a user who
-    // passed the same key twice believes two holders exist.
-    let mut seen = std::collections::BTreeSet::new();
-    for v in custody_validators {
-        if !seen.insert(v) {
-            return Err(format!(
-                "custody validator {} appears twice",
-                hex::encode(v)
-            ));
-        }
-    }
-    let n = u32::try_from(custody_validators.len())
-        .map_err(|_| "too many custody validators for one object".to_string())?;
-    let mut shares = Vec::with_capacity(prepared.segments.len() * custody_validators.len());
-    for (seg_idx, syms) in prepared.segments.iter().enumerate() {
-        // A segment that cannot give each custodian a symbol would put an empty
-        // share in the placement, which the registry refuses with a message
-        // about ESIs rather than about the object being too small.
-        let total = u32::try_from(syms.len()).map_err(|_| {
-            format!("segment {seg_idx} carries more coded symbols than one share can name")
-        })?;
-        if n > total {
-            return Err(format!(
-                "segment {seg_idx} has {total} coded symbols, fewer than the {} custody validators; \
-                 use a larger object or fewer `--validator` flags",
-                n
-            ));
-        }
-        let base = total / n;
-        let extra = total % n;
-        let mut first = 0u32;
-        for (i, validator) in custody_validators.iter().enumerate() {
-            let take = base + u32::from(u32::try_from(i).unwrap_or(u32::MAX) < extra);
-            shares.push((
-                seg_idx as u64,
-                Share {
-                    validator: *validator,
-                    class: Class::Full,
-                    first_esi: first,
-                    symbols: take,
-                },
-            ));
-            first += take;
-        }
-    }
     let cref = ContentRef::new(prepared.record.content_id, prepared.record.commitment, None)
         .map_err(|e| format!("invalid ContentRef: {e:?}"))?;
     let storage_tx = BudTx::RegisterObject {
         record: prepared.record,
-        shares,
         lifetime_epochs,
         gateway: None,
     };
@@ -4451,23 +4391,11 @@ fn run_bns_publish_site(
     name: &str,
     path: &std::path::Path,
     lifetime_epochs: u64,
-    validators: &[String],
 ) -> Result<(), String> {
     let key = open_wallet(signer)?;
     let (payload, mime) = bundle_site_payload(path)?;
-    let mut custody_validators: Vec<[u8; 32]> = Vec::with_capacity(validators.len() + 1);
-    for raw in validators {
-        custody_validators.push(parse_address(raw.strip_prefix("0x").unwrap_or(raw))?.0);
-    }
-    // The signing wallet holds a share by default: it is the account paying for
-    // the object, and leaving it out of the placement would mean paying for
-    // custody it never holds.
-    let signer_address = key.address().0;
-    if !custody_validators.contains(&signer_address) {
-        custody_validators.push(signer_address);
-    }
     let (storage_tx, cref, set_content_data, set_records_data) =
-        prepare_publish_site_payloads(name, &payload, &mime, lifetime_epochs, &custody_validators)?;
+        prepare_publish_site_payloads(name, &payload, &mime, lifetime_epochs)?;
     let nonce_val = rpc_call(
         rpc_url,
         "bud_getNonce",
@@ -4888,15 +4816,7 @@ fn main() {
                 name,
                 path,
                 lifetime_epochs,
-                validator,
-            } => run_bns_publish_site(
-                &cli.rpc_url,
-                signer,
-                name,
-                path,
-                *lifetime_epochs,
-                validator,
-            ),
+            } => run_bns_publish_site(&cli.rpc_url, signer, name, path, *lifetime_epochs),
         },
         Command::Node { action } => match action {
             NodeAction::Identity {
@@ -5277,22 +5197,18 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
         k_max: 16,
     };
     let optical_payload = b"budlum g5 optical conformance probe";
-    let optical_candidates: Vec<budlum_core::bud::placement::Candidate> = (0..2u8)
-        .map(|i| budlum_core::bud::placement::Candidate {
-            validator: [0x60 + i; 32],
-            account: [0x60 + i; 32],
-            class: budlum_core::bud::placement::Class::Full,
-            stake: 5_000,
-            free_quota_bytes: u64::MAX,
-            network: None,
-        })
-        .collect();
-    let optical_row = budlum_core::bud::placement::PlacementRow {
-        n_full: 2,
-        s_full: 6,
-        n_mobile: 0,
-        s_mobile: 0,
-    };
+    // Registration needs four Full custodians in the directory: the
+    // placement is drawn by rule from it.
+    let optical_directory = budlum_core::bud::placement::Directory::new(
+        (0..4u8)
+            .map(|i| budlum_core::bud::placement::Holder {
+                address: [0x60 + i; 32],
+                class: budlum_core::bud::placement::Class::Full,
+                quota_bytes: u64::MAX,
+                domain: 0,
+            })
+            .collect(),
+    );
     let optical_params = budlum_core::cli::bud_storage_commands::CliUploadParams {
         uploader: [0x51; 32],
         signing_chain_id: budlum_core::core::chain_config::Network::Testnet
@@ -5307,11 +5223,11 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
         budlum_core::cli::bud_storage_commands::cli_storage_upload_optical(
             &optical_params,
             optical_payload,
-            &optical_row,
-            &optical_candidates,
+            &budlum_core::bud::params::BudParams::default(),
         )
         .map_err(|e| format!("optical upload conformance failed: {e}"))?;
     let mut optical_registry = budlum_core::bud::registry::BudRegistry::default();
+    optical_registry.set_directory(optical_directory);
     budlum_core::bud::tx::apply(
         &mut optical_registry,
         optical_params.uploader,

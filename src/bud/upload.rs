@@ -5,14 +5,14 @@
 
 use super::bof1::{Bof1Error, Flags, Object, CODEC_RAW};
 use super::content_id::{ContentId, PublicHasher};
-use super::custody::{symbol_leaf, symbol_root};
+use super::custody::{segments_root, symbol_leaf, symbol_root};
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::frame::BudFrame;
 use super::limits::{BudLimits, LimitError, Profile};
-use super::pipeline::ObjectRecord;
-use super::placement::{place, segment_key, Candidate, PlacementError, PlacementRow, Share};
+use super::pipeline::{committed_symbols, ObjectRecord, PipelineError};
+use super::placement::PlacementError;
 use super::qr::BudQrError;
-use super::registry::{Address, BudRegistry, ObjectKey, ShareStatus};
+use super::registry::{Address, BudRegistry, ObjectKey};
 use super::seal::{MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN};
 use super::segment::{commit_object, Segmentation};
 use super::tx::BudTx;
@@ -395,7 +395,8 @@ impl UploadSessionManager {
     }
 
     /// Open an upload session parameterized in storage `lifetime_days` (`[30, 3650]` on testnet),
-    /// enforcing [`BudLimits::admit_lifetime`] and converting days to 150-second epochs.
+    /// enforcing [`BudLimits::admit_lifetime`] and converting days to epochs of the
+    /// chain's epoch length (`params`).
     ///
     /// # Errors
     ///
@@ -407,10 +408,10 @@ impl UploadSessionManager {
         raw_flags: u8,
         lifetime_days: u32,
         pre_sealed_object: bool,
-        now_sec: u64,
+        (now_sec, params): (u64, &super::params::BudParams),
     ) -> Result<u64, UploadError> {
         self.limits.admit_lifetime(lifetime_days)?;
-        let lifetime_epochs = u64::from(lifetime_days).saturating_mul(576);
+        let lifetime_epochs = params.lifetime_epochs(lifetime_days);
         self.open_session(
             client,
             declared_len,
@@ -457,19 +458,19 @@ impl UploadSessionManager {
 
     /// `bud_storageUploadFinish`: execute Y3 deduplication, A0/A1 BOF-1 framing,
     /// segment-by-segment RFC 6330 coding, pixel QR sample verification (rule 2),
-    /// Y13 placement, and Y14 zeroization. A0 still buffers the bounded input.
+    /// and Y14 zeroization. A0 still buffers the bounded input. Each segment
+    /// commits the chain's repair space; the holders are drawn later by rule,
+    /// so the registration transaction names none.
     ///
     /// # Errors
     ///
-    /// [`UploadError`] if length mismatches, closed flags appear, pixel check fails,
-    /// or placement fails.
+    /// [`UploadError`] if length mismatches, closed flags appear, the pixel
+    /// check fails, or the repair space does not fit the protocol ceiling.
     /// PARTIAL: allowed - consumes and zeroizes the upload session buffer after verifying chunk completeness so whole-object plaintext is freed before fountain coding.
     pub fn finish_session(
         &mut self,
         session_id: u64,
         profile: &Profile,
-        row: &PlacementRow,
-        candidates: &[Candidate],
         registry: &BudRegistry,
         now_sec: u64,
     ) -> Result<FinishedUploadSession, UploadError> {
@@ -548,19 +549,13 @@ impl UploadSessionManager {
                         && entry.record.object_len == encoded_bytes.len() as u64
                         && entry.record.codec == codec
                         && entry.record.profile == *profile
-                        && entry.custody_confirmed
-                        && !entry.shares.is_empty()
-                        && entry
-                            .shares
-                            .iter()
-                            .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
+                        && entry.custody_stands()
                 }) {
                     let record = existing.record.clone();
                     return Ok(FinishedUploadSession {
                         deduplicated_existing: Some(key),
                         unsigned_tx: BudTx::RegisterObject {
                             record: record.clone(),
-                            shares: Vec::new(),
                             lifetime_epochs: session.lifetime_epochs,
                             gateway: None,
                         },
@@ -575,12 +570,14 @@ impl UploadSessionManager {
         let seg = Segmentation::new(encoded_bytes.len() as u64, profile)
             .ok_or(UploadError::Fountain(FountainError::InvalidProfile))?;
         let symbols_per_segment =
-            u32::try_from(row.total_symbols()).map_err(|_| UploadError::TooLarge)?;
+            committed_symbols(profile, registry.params()).map_err(|e| match e {
+                PipelineError::TooManySymbols { .. } => UploadError::TooLarge,
+                _ => UploadError::Fountain(FountainError::InvalidProfile),
+            })?;
 
         let mut peak_working_bytes = 0usize;
         let mut segments = Vec::new();
-        let mut symbol_roots = Vec::new();
-        let mut all_shares: Vec<(u64, Share)> = Vec::new();
+        let mut segment_roots = Vec::new();
 
         // Segment-by-segment streaming loop: at most one segment's encoder + symbols live at once.
         for index in 0..seg.count() {
@@ -594,7 +591,10 @@ impl UploadSessionManager {
             let enc = SegmentEncoder::new(index, slice, profile)?;
             let k = enc.k();
             if symbols_per_segment < k.saturating_add(2) {
-                return Err(UploadError::Placement(PlacementError::RowTooSmall));
+                return Err(UploadError::Placement(PlacementError::SpaceTooSmall {
+                    needed: u64::from(k.saturating_add(2)),
+                    space: symbols_per_segment,
+                }));
             }
             if symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
                 return Err(UploadError::TooLarge);
@@ -628,13 +628,7 @@ impl UploadSessionManager {
 
             let leaves: Vec<(u32, [u8; 32])> =
                 syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-            symbol_roots.push(symbol_root(&leaves));
-
-            let skey = segment_key(&commitment, index);
-            let seg_shares = place(&skey, candidates, row, k, u32::from(profile.symbol_size))?;
-            for sh in seg_shares {
-                all_shares.push((index, sh));
-            }
+            segment_roots.push(symbol_root(&leaves));
             segments.push(syms);
         }
 
@@ -645,11 +639,10 @@ impl UploadSessionManager {
             profile: *profile,
             codec,
             symbols_per_segment,
-            symbol_roots,
+            segments_root: segments_root(&segment_roots),
         };
         let unsigned_tx = BudTx::RegisterObject {
             record: record.clone(),
-            shares: all_shares,
             lifetime_epochs: session.lifetime_epochs,
             gateway: None,
         };

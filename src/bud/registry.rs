@@ -1,52 +1,51 @@
-//! The B.U.D. chain state: objects, references, shares and audits.
+//! The B.U.D. chain state: objects, references, custody and audits.
 //!
 //! This is the state machine behind `BudTx`. Every map is ordered, no
-//! step reads a clock (windows are epochs), and every refusal leaves the
-//! state unchanged, so two nodes that apply the same transactions reach the
-//! same [`BudRegistry::state_root`].
+//! step reads a clock (windows are epochs, converted from seconds by the
+//! chain parameters), and every refusal leaves the state unchanged, so two
+//! nodes that apply the same transactions reach the same
+//! [`BudRegistry::state_root`].
 //!
 //! * Dedup: the public index maps a public content digest to the live object
 //!   that holds it. Registering public content that is already held stores
 //!   nothing new and returns the existing commitment. Sealed content never
 //!   reads or writes the public index, so dedup reveals nothing about it.
 //! * References: every bound NFT adds one reference. Burning an NFT, or the
-//!   expiry of the object, removes references; at zero the object's shares
-//!   are released and a tombstone is written. Deletion is final.
-//! * Shares: a share starts `Pending` and becomes `Confirmed` with the
-//!   holder's ack. Each epoch the audit seed draws audits for confirmed
-//!   shares; a valid proof inside the window marks a pass, a closed window
-//!   without one marks a miss. A miss withholds the window's reward; it never
-//!   slashes.
+//!   expiry of the object, removes references; at zero the object's custody
+//!   ends and a tombstone is written. Deletion is final.
+//! * Placement: a record registered in epoch `e` is placed by rule at the
+//!   start of epoch `e + 3`, from that epoch's seed and the custodian
+//!   directory. No transaction names holders.
+//! * Custody: the holders acknowledge, then audits run per (object, holder).
+//!   A missed audit makes the holder `Suspect`; only staying unseen for the
+//!   class loss time (one day Full, seven days Mobile) makes it `Lost`. A lost
+//!   share is renewed on a new holder with fresh symbols from the committed
+//!   space; the lost holder can take it back with a reclaim until the renewal
+//!   is acknowledged. A miss withholds the window's reward; it never slashes.
 //!
 //! exposed for `Executor::apply_transaction`, `BudRpcService`, and maintenance sweeps.
 
 use super::content_id::{ContentId, ContentIdKind};
-use super::custody::{
-    audit_for, sub_block_count, symbol_leaf, symbol_root, verify_symbol_root_path, Audit,
-    CustodyProof, ProofContext, ShareRef, FULL_AUDIT_PPM, MOBILE_AUDIT_PPM,
-};
+use super::custody::{holder_draw, reclaim_challenges, sub_block_count, CustodyProof};
 use super::dedup_index::DedupIndex;
 use super::delete::{check_same_owner_dependency, GrantShredAuth, ShredOutcome};
 use super::fees::{
     distribute_object_endowment_epoch, renewal_fee_epochs, split_storage_fee,
-    storage_fee_for_epochs, FeeParams, FeeRecord, ObjectEndowment, ShareRewardInput,
-    PRESENCE_PPM_SCALE,
+    storage_fee_for_epochs, FeeRecord, ObjectEndowment, ShareRewardInput, PRESENCE_PPM_SCALE,
 };
-use super::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
 use super::grants::{GrantBudError, GrantRow};
-use super::meter::Meter;
+pub use super::holdings::{
+    Custody, HolderFlag, LiveShare, ObjectRoots, OpenAudit, Placement, Renewal, SegmentSpace,
+    ShareHealth, SymbolRoot, View,
+};
+use super::params::BudParams;
 use super::pipeline::ObjectRecord;
-use super::placement::{Class, Share};
-use super::repair::{RepairWitness, MAX_REPAIR_WITNESS_SYMBOLS};
+use super::placement::{renewal_holder, Class, Directory, Share};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS, PAID_VIEW_RETENTION_EPOCHS};
 use crate::core::hash::hash_fields_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A Full share is lost after this many missed windows in a row.
-pub const FULL_MISSES_TO_LOSS: u64 = 2;
-/// A Mobile share is lost after this many missed windows in a row.
-pub const MOBILE_MISSES_TO_LOSS: u64 = 3;
 /// Maximum number of bound NFT references tracked on a single B.U.D. object.
 pub const MAX_OBJECT_REFERENCES: usize = 4096;
 /// Maximum concurrent unpruned paid-view receipts across the entire registry.
@@ -55,6 +54,10 @@ const MAX_PAID_VIEWS: usize = 65_536;
 const MAX_PAID_VIEWS_PER_OBJECT: usize = 1024;
 /// Maximum concurrent unpruned paid-view receipts one payer may hold per object.
 const MAX_PAID_VIEWS_PER_PAYER_OBJECT: usize = 8;
+/// An audit draw tries this many segments for one the holder holds.
+const AUDIT_SEGMENT_TRIES: u64 = 8;
+/// The highest ESI a symbol space may reach (RFC 6330 ESIs are 24-bit).
+const MAX_ESI: u64 = 1 << 24;
 
 /// The state-root tag. V2 commits every serialized field and exact index.
 pub const REGISTRY_TAG: &[u8] = b"BDLM_BUD_REGISTRY_V1";
@@ -69,7 +72,7 @@ fn object_leaf_key(key: &ObjectKey) -> Vec<u8> {
 }
 
 /// The digest of what an object record says: owner, content identity,
-/// commitment, profile, codec, symbol roots and paid-through epoch. A light
+/// commitment, profile, codec, segments root and paid-through epoch. A light
 /// client recomputes it from the record it was handed.
 #[must_use]
 pub fn object_record_digest(
@@ -83,12 +86,8 @@ pub fn object_record_digest(
         ContentIdKind::Sealed => 1u8,
     };
     let profile = record.profile;
-    let mut roots = Vec::with_capacity(record.symbol_roots.len() * 32);
-    for root in &record.symbol_roots {
-        roots.extend_from_slice(root);
-    }
     hash_fields_bytes(&[
-        b"BDLM_BUD_OBJECT_RECORD_V1",
+        b"BDLM_BUD_OBJECT_RECORD_V2",
         key,
         owner,
         &[content_kind],
@@ -103,18 +102,104 @@ pub fn object_record_digest(
         &profile.k_max.to_le_bytes(),
         &record.codec.to_le_bytes(),
         &record.symbols_per_segment.to_le_bytes(),
-        &(record.symbol_roots.len() as u64).to_le_bytes(),
-        &roots,
+        &record.segments_root,
         &expires_at.to_le_bytes(),
     ])
 }
 
-/// The digest of an object's custody state: references, endowment, roots,
-/// ESI counters and shares.
+fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Full => "Full",
+        Class::Mobile => "Mobile",
+    }
+}
+
+fn health_name(health: ShareHealth) -> &'static str {
+    match health {
+        ShareHealth::Pending => "pending",
+        ShareHealth::Healthy => "healthy",
+        ShareHealth::Suspect => "suspect",
+        ShareHealth::Lost => "lost",
+    }
+}
+
+/// The JSON form of [`ObjectRoots`], read back by [`roots_from_json`].
+#[must_use]
+pub fn roots_json(roots: &ObjectRoots) -> serde_json::Value {
+    serde_json::json!({
+        "segments_root": hex::encode(roots.segments_root),
+        "segments": roots.segments,
+        "symbols_per_segment": roots.symbols_per_segment,
+        "spaces": roots.spaces.iter().map(|r| serde_json::json!({
+            "segment": r.segment,
+            "root": hex::encode(r.root),
+            "first_esi": r.first_esi,
+            "count": r.count,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Read [`ObjectRoots`] back from [`roots_json`].
+#[must_use]
+pub fn roots_from_json(val: &serde_json::Value) -> Option<ObjectRoots> {
+    let hex32 = |v: &serde_json::Value| -> Option<[u8; 32]> {
+        let s = v.as_str()?;
+        hex::decode(s.strip_prefix("0x").unwrap_or(s))
+            .ok()?
+            .try_into()
+            .ok()
+    };
+    let spaces = val["spaces"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|r| {
+                    Some(SegmentSpace {
+                        segment: r["segment"].as_u64()?,
+                        root: hex32(&r["root"])?,
+                        first_esi: u32::try_from(r["first_esi"].as_u64()?).ok()?,
+                        count: u32::try_from(r["count"].as_u64()?).ok()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ObjectRoots {
+        segments_root: hex32(&val["segments_root"])?,
+        segments: val["segments"].as_u64()?,
+        symbols_per_segment: u32::try_from(val["symbols_per_segment"].as_u64()?).ok()?,
+        spaces,
+    })
+}
+
+fn renewal_json(r: &Renewal) -> serde_json::Value {
+    serde_json::json!({
+        "segment": r.segment,
+        "replaces": hex::encode(r.replaces),
+        "validator": hex::encode(r.share.validator),
+        "class": class_name(r.share.class),
+        "first_esi": r.share.first_esi,
+        "symbols": r.share.symbols,
+        "repairer": hex::encode(r.repairer),
+        "assigned_epoch": r.assigned_epoch,
+        "acked": r.acked,
+    })
+}
+
+fn class_tag(class: Class) -> u8 {
+    match class {
+        Class::Full => 0,
+        Class::Mobile => 1,
+    }
+}
+
+/// The digest of an object's custody state: references, endowment, the
+/// placement, the acknowledgment bitmap and every exception.
 fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
-    let mut acc = hash_fields_bytes(&[b"BDLM_BUD_OBJECT_STATE_V1", b"empty"]);
+    let mut acc = hash_fields_bytes(&[b"BDLM_BUD_OBJECT_STATE_V2", b"empty"]);
     let mut fold = |fields: &[&[u8]]| {
-        let mut all: Vec<&[u8]> = vec![b"BDLM_BUD_OBJECT_STATE_V1", &acc];
+        let mut all: Vec<&[u8]> = vec![b"BDLM_BUD_OBJECT_STATE_V2", &acc];
         all.extend_from_slice(fields);
         acc = hash_fields_bytes(&all);
     };
@@ -130,60 +215,63 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
         &o.endowment.remaining_balance.to_le_bytes(),
         &o.endowment.gateway_paid.to_le_bytes(),
         &o.endowment.forfeited_to_security_pool.to_le_bytes(),
+        &[u8::from(o.custody_confirmed)],
     ]);
-    for r in &o.roots {
-        fold(&[
-            b"root",
-            &r.segment.to_le_bytes(),
-            &r.root,
-            &r.first_esi.to_le_bytes(),
-            &r.count.to_le_bytes(),
-        ]);
-        if r.settled {
-            fold(&[
-                b"root_settled",
-                &r.segment.to_le_bytes(),
-                &r.first_esi.to_le_bytes(),
-            ]);
+    let c = &o.custody;
+    fold(&[b"due", &c.due_epoch.to_le_bytes()]);
+    if let Some(p) = c.placement {
+        fold(&[b"placed", &p.epoch.to_le_bytes(), &p.seed, &p.directory]);
+    }
+    fold(&[b"acks", &c.acks]);
+    for (h, flag) in &c.flags {
+        match flag {
+            HolderFlag::Suspect { since, misses } => {
+                fold(&[b"suspect", h, &since.to_le_bytes(), &misses.to_le_bytes()])
+            }
+            HolderFlag::Lost { since } => fold(&[b"lost", h, &since.to_le_bytes()]),
         }
     }
-    for n in &o.next_esi {
-        fold(&[b"next", &n.to_le_bytes()]);
+    for (h, a) in &c.audits {
+        fold(&[
+            b"audit",
+            h,
+            &a.audit.segment.to_le_bytes(),
+            &a.audit.position.to_le_bytes(),
+            &a.audit.sub_block.to_le_bytes(),
+            &a.deadline.to_le_bytes(),
+        ]);
+    }
+    for r in &c.renewals {
+        fold(&[
+            b"renewal",
+            &r.segment.to_le_bytes(),
+            &r.replaces,
+            &r.share.validator,
+            &[class_tag(r.share.class)],
+            &r.share.first_esi.to_le_bytes(),
+            &r.share.symbols.to_le_bytes(),
+            &r.repairer,
+            &r.assigned_epoch.to_le_bytes(),
+            &[u8::from(r.acked)],
+        ]);
+    }
+    for (segment, cursor) in &c.cursors {
+        fold(&[b"cursor", &segment.to_le_bytes(), &cursor.to_le_bytes()]);
+    }
+    for s in &c.spaces {
+        fold(&[
+            b"space",
+            &s.segment.to_le_bytes(),
+            &s.root,
+            &s.first_esi.to_le_bytes(),
+            &s.count.to_le_bytes(),
+        ]);
+    }
+    for segment in &c.exhausted {
+        fold(&[b"exhausted", &segment.to_le_bytes()]);
     }
     for nft in &o.references {
         fold(&[b"ref", nft]);
-    }
-    for s in &o.shares {
-        let status = [u8::from(s.status == ShareStatus::Confirmed)];
-        let class = match s.share.class {
-            Class::Full => 0u8,
-            Class::Mobile => 1u8,
-        };
-        let (audit_present, audit_segment, audit_position, audit_sub_block, audit_last) = s
-            .open_audit
-            .map_or((0u8, 0u64, 0u64, 0u64, 0u64), |(a, last)| {
-                (1, a.segment, a.position, a.sub_block, last)
-            });
-        fold(&[
-            b"share",
-            &s.segment.to_le_bytes(),
-            &s.share.validator,
-            &[class],
-            &s.share.first_esi.to_le_bytes(),
-            &s.share.symbols.to_le_bytes(),
-            &status,
-            &[audit_present],
-            &audit_segment.to_le_bytes(),
-            &audit_position.to_le_bytes(),
-            &audit_sub_block.to_le_bytes(),
-            &audit_last.to_le_bytes(),
-            &s.passes.to_le_bytes(),
-            &s.misses.to_le_bytes(),
-            &s.consecutive_misses.to_le_bytes(),
-            &[u8::from(s.lost)],
-            &(s.root as u64).to_le_bytes(),
-            &s.assigned_epoch.to_le_bytes(),
-        ]);
     }
     acc
 }
@@ -237,60 +325,6 @@ pub type Address = [u8; 32];
 /// An NFT id.
 pub type NftId = [u8; 32];
 
-/// The life of a share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ShareStatus {
-    /// Placed, not yet acknowledged by the holder.
-    Pending,
-    /// The holder acknowledged it and is audited.
-    Confirmed,
-}
-
-/// One share as the chain tracks it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ShareState {
-    /// Segment index.
-    pub segment: u64,
-    /// Placement.
-    pub share: Share,
-    /// Status.
-    pub status: ShareStatus,
-    /// The open audit and the last epoch a proof is accepted.
-    pub open_audit: Option<(Audit, u64)>,
-    /// Audits passed.
-    pub passes: u64,
-    /// Audits missed.
-    pub misses: u64,
-    /// Misses since the last pass.
-    pub consecutive_misses: u64,
-    /// The share is lost (missed windows or an unseen holder) and waits for
-    /// repair.
-    pub lost: bool,
-    /// Index of the symbol root this share's symbols are under.
-    pub root: usize,
-    /// Epoch when the current holder was assigned this share (for 3-epoch
-    /// unacknowledged assignment handover, Section 7.6).
-    #[serde(default)]
-    pub assigned_epoch: u64,
-}
-
-/// A symbol root and the ESI range it covers. The upload root covers ESI
-/// `0..symbols_per_segment`; each repair adds one root over its new ESIs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SymbolRoot {
-    /// Segment index.
-    pub segment: u64,
-    /// The root.
-    pub root: [u8; 32],
-    /// First ESI under it; position = ESI - `first_esi`.
-    pub first_esi: u32,
-    /// Symbols under it.
-    pub count: u32,
-    /// Whether this repair root has already retired the lost shares it replaced.
-    #[serde(default)]
-    pub settled: bool,
-}
-
 /// One object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectEntry {
@@ -302,27 +336,32 @@ pub struct ObjectEntry {
     pub references: BTreeSet<NftId>,
     /// The last epoch the object is paid for.
     pub expires_at: u64,
-    /// Every share of every segment.
-    pub shares: Vec<ShareState>,
-    /// The upload roots, then the repair roots.
-    pub roots: Vec<SymbolRoot>,
-    /// Per segment, the next ESI never yet used. Repair takes new ESIs from
-    /// here, so a lost ESI is never produced twice.
-    pub next_esi: Vec<u32>,
+    /// The custody state: placement, acknowledgments and exceptions.
+    pub custody: Custody,
     /// Custody Endowment accounting for this object.
     #[serde(default)]
     pub endowment: ObjectEndowment,
-    /// True once all initial shares of this object have confirmed custody via
-    /// `ack`. Only custody-confirmed objects earn a deletion tombstone so an
+    /// True once every first-placement holder acknowledged. Only
+    /// custody-confirmed objects earn a deletion tombstone so an
     /// unconfirmed squatter cannot permanently poison a commitment.
     #[serde(default)]
     pub custody_confirmed: bool,
-    /// Per repair-root index, the lost baseline shares `(validator,
-    /// first_esi)` the repair was recorded to replace. Snapshotted at record
-    /// time so a loss marked later can never consume that root's budget
-    /// before the loss it was actually recorded for.
-    #[serde(default)]
-    pub repair_covers: BTreeMap<usize, Vec<(Address, u32)>>,
+}
+
+impl ObjectEntry {
+    /// Whether the object's custody fully stands: placed, acknowledged by
+    /// every first-placement holder, no holder lost and no renewal waiting.
+    #[must_use]
+    pub fn custody_stands(&self) -> bool {
+        self.custody_confirmed
+            && self.custody.placement.is_some()
+            && !self
+                .custody
+                .flags
+                .values()
+                .any(|f| matches!(f, HolderFlag::Lost { .. }))
+            && self.custody.renewals.iter().all(|r| r.acked)
+    }
 }
 
 /// On-chain record of a paid G8 fallback decode authorization.
@@ -369,46 +408,20 @@ pub struct Replacement {
     pub finalized: bool,
 }
 
-/// Audit windows and probabilities, in epochs and ppm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuditParams {
-    /// Full window, in epochs.
-    pub full_window: u64,
-    /// Mobile window, in epochs (24 hours converted to epochs).
-    pub mobile_window: u64,
-    /// Full audit probability.
-    pub full_ppm: u32,
-    /// Mobile audit probability.
-    pub mobile_ppm: u32,
-}
-
-impl AuditParams {
-    /// TESTNET-DEFAULT values; `mobile_window` assumes one-hour epochs.
-    pub const TESTNET_DEFAULT: Self = Self {
-        full_window: 2,
-        mobile_window: 24,
-        full_ppm: FULL_AUDIT_PPM,
-        mobile_ppm: MOBILE_AUDIT_PPM,
-    };
-
-    /// Convert an hour window to epochs: `ceil(hours x 3600 / (slot x epoch))`.
-    #[must_use]
-    pub const fn hours_to_epochs(hours: u64, slot_secs: u64, epoch_slots: u64) -> u64 {
-        let per = slot_secs.saturating_mul(epoch_slots);
-        if per == 0 {
-            return u64::MAX;
-        }
-        (hours.saturating_mul(3600)).div_ceil(per)
-    }
-}
-
 /// Why a storage transaction was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryError {
     /// The record is malformed (segment count, roots, lengths).
     BadRecord(&'static str),
-    /// The placement does not give distinct ESIs covering `k + 2`.
+    /// The record does not fit the placement rule (its committed space).
     BadPlacement(&'static str),
+    /// Fewer Full custodians than the fault base needs.
+    NotEnoughHolders {
+        /// Full custodians in the directory.
+        full: u32,
+        /// Full custodians the rule needs.
+        needed: u32,
+    },
     /// No such object.
     UnknownObject,
     /// The object was deleted.
@@ -425,7 +438,7 @@ pub enum RegistryError {
     Declined,
     /// The proof answers no open audit, or fails.
     BadProof,
-    /// The segment needs no repair, or the repair does not replace the loss.
+    /// The reclaim, release or space change does not apply.
     BadRepair(&'static str),
     /// The codec is not open: an object carrying it could never produce its
     /// content again on the viewer's device.
@@ -465,6 +478,9 @@ pub enum BudQuery {
     GrantAt([u8; 32], u64),
     /// Resolve an NFT binding (`NftId`) to its live/replaced object metadata.
     Nft(NftId),
+    /// The live shares of one segment of one object, with the object's
+    /// roots: what a reader fetches symbols by.
+    Segment(ObjectKey, u64),
 }
 
 /// What a registration did.
@@ -474,15 +490,6 @@ pub enum Registered {
     New(ObjectKey),
     /// The public content is already held; nothing new was stored.
     Deduplicated(ObjectKey),
-}
-
-/// Bundled segment repair payload passed to [`BudRegistry::record_repair_with_validators`].
-pub struct SegmentRepair<'a> {
-    pub segment: u64,
-    pub new_shares: Vec<Share>,
-    pub new_symbols: Vec<Symbol>,
-    pub new_root: [u8; 32],
-    pub witness: &'a RepairWitness,
 }
 
 /// The registry. It serializes as flat lists, so a JSON snapshot (which
@@ -516,6 +523,16 @@ pub struct BudRegistry {
     /// Verified on-chain paid G8 fallback view receipts (`receipt_id -> record`).
     #[serde(with = "crate::core::map_keys")]
     paid_views: BTreeMap<[u8; 32], PaidViewRecord>,
+    /// The chain's B.U.D. parameters, from genesis and governance.
+    params: BudParams,
+    /// The custodian directory of the current epoch.
+    directory: Directory,
+    /// Directory snapshots that placed live objects, by digest.
+    #[serde(with = "crate::core::map_keys")]
+    snapshots: BTreeMap<[u8; 32], Directory>,
+    /// The current epoch and its seed.
+    epoch: u64,
+    epoch_seed: [u8; 32],
 }
 
 /// The serialized form of [`BudRegistry`].
@@ -540,12 +557,20 @@ struct FlatRegistry {
     base_deps: Vec<(ObjectKey, Vec<ObjectKey>)>,
     #[serde(default)]
     validator_quotas: Vec<(Address, u64)>,
-    /// Added by the object replacement: a snapshot written before it has no
-    /// replacement and reads back as an empty map.
     #[serde(default)]
     replacements: Vec<(ObjectKey, Replacement)>,
     #[serde(default)]
     paid_views: Vec<([u8; 32], PaidViewRecord)>,
+    #[serde(default)]
+    params: BudParams,
+    #[serde(default)]
+    directory: Directory,
+    #[serde(default)]
+    snapshots: Vec<([u8; 32], Directory)>,
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default)]
+    epoch_seed: [u8; 32],
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -569,6 +594,11 @@ impl From<BudRegistry> for FlatRegistry {
             validator_quotas: r.validator_quotas.into_iter().collect(),
             replacements: r.replacements.into_iter().collect(),
             paid_views: r.paid_views.into_iter().collect(),
+            params: r.params,
+            directory: r.directory,
+            snapshots: r.snapshots.into_iter().collect(),
+            epoch: r.epoch,
+            epoch_seed: r.epoch_seed,
         }
     }
 }
@@ -594,108 +624,57 @@ impl From<FlatRegistry> for BudRegistry {
             validator_quotas: f.validator_quotas.into_iter().collect(),
             replacements: f.replacements.into_iter().collect(),
             paid_views: f.paid_views.into_iter().collect(),
+            params: f.params,
+            directory: f.directory,
+            snapshots: f.snapshots.into_iter().collect(),
+            epoch: f.epoch,
+            epoch_seed: f.epoch_seed,
         }
     }
 }
 
-/// The state a record starts with: every share pending, one upload root per
-/// segment, and the next unused ESI of every segment.
-fn initial_state(
-    record: &ObjectRecord,
-    shares: Vec<(u64, Share)>,
-    epoch: u64,
-) -> (Vec<ShareState>, Vec<SymbolRoot>, Vec<u32>) {
-    let shares = shares
-        .into_iter()
-        .map(|(segment, share)| ShareState {
-            segment,
-            share,
-            status: ShareStatus::Pending,
-            open_audit: None,
-            passes: 0,
-            misses: 0,
-            consecutive_misses: 0,
-            lost: false,
-            root: usize::try_from(segment).unwrap_or(usize::MAX),
-            assigned_epoch: epoch,
-        })
-        .collect();
-    let roots = record
-        .symbol_roots
-        .iter()
-        .enumerate()
-        .map(|(i, r)| SymbolRoot {
-            segment: i as u64,
-            root: *r,
-            first_esi: 0,
-            count: record.symbols_per_segment,
-            settled: false,
-        })
-        .collect();
-    let next_esi = vec![record.symbols_per_segment; record.symbol_roots.len()];
-    (shares, roots, next_esi)
-}
-
-fn check_placement(record: &ObjectRecord, shares: &[(u64, Share)]) -> Result<(), RegistryError> {
+/// Check a record against the chain's limits and the placement rule: one
+/// committed space per segment, wide enough for the first placement and
+/// its repairs, under the protocol ceiling.
+fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), RegistryError> {
+    params
+        .limits
+        .admit_content(record.content_id.len)
+        .map_err(|_| RegistryError::BadRecord("content length exceeds the chain ceiling"))?;
+    params
+        .limits
+        .admit_content(record.object_len)
+        .map_err(|_| RegistryError::BadRecord("object length exceeds the chain ceiling"))?;
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or(RegistryError::BadRecord("profile"))?;
-    if record.symbol_roots.len() as u64 != seg.count() {
-        return Err(RegistryError::BadRecord("one symbol root per segment"));
+    if seg.count() == 0 {
+        return Err(RegistryError::BadRecord(
+            "an object has at least one segment",
+        ));
     }
-    if record.symbol_roots.contains(&[0u8; 32]) {
-        return Err(RegistryError::BadRecord("zero symbol root"));
+    if record.segments_root == [0u8; 32] {
+        return Err(RegistryError::BadRecord("zero segments root"));
+    }
+    if record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
+        return Err(RegistryError::BadPlacement(
+            "symbols_per_segment above the protocol ceiling",
+        ));
     }
     for index in 0..seg.count() {
         let k = seg
             .source_symbols(index)
+            .and_then(|k| u32::try_from(k).ok())
             .ok_or(RegistryError::BadRecord("segment"))?;
-        if u64::from(record.symbols_per_segment) < k + 2 {
-            return Err(RegistryError::BadPlacement("fewer than k + 2 symbols"));
-        }
-        if record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
+        let space = super::placement::repair_space(
+            k,
+            params.repair.space_multiplier,
+            params.placement.max_full_holders,
+        );
+        if u64::from(record.symbols_per_segment) < space {
             return Err(RegistryError::BadPlacement(
-                "symbols_per_segment above the protocol ceiling",
+                "the committed space is smaller than the repair space",
             ));
         }
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        let mut distinct_validators = BTreeSet::new();
-        for (s, sh) in shares {
-            if *s == index {
-                if !distinct_validators.insert(sh.validator) {
-                    return Err(RegistryError::BadPlacement(
-                        "duplicate validator in segment",
-                    ));
-                }
-                ranges.push((sh.first_esi, sh.symbols));
-            }
-        }
-        ranges.sort_unstable();
-        let mut next = 0u64;
-        let mut covered = 0u64;
-        for (first, n) in ranges {
-            if n == 0 {
-                return Err(RegistryError::BadPlacement("empty share"));
-            }
-            if u64::from(first) < next {
-                return Err(RegistryError::BadPlacement("overlapping ESIs"));
-            }
-            next = u64::from(first) + u64::from(n);
-            if next > u64::from(record.symbols_per_segment) {
-                return Err(RegistryError::BadPlacement("ESI past the coded symbols"));
-            }
-            covered += u64::from(n);
-        }
-        if distinct_validators.len() < 2 {
-            return Err(RegistryError::BadPlacement(
-                "each segment requires at least two distinct validators",
-            ));
-        }
-        if covered < k + 2 {
-            return Err(RegistryError::BadPlacement("shares hold fewer than k + 2"));
-        }
-    }
-    if shares.iter().any(|(s, _)| *s >= seg.count()) {
-        return Err(RegistryError::BadPlacement("share of a missing segment"));
     }
     Ok(())
 }
@@ -763,18 +742,22 @@ impl BudRegistry {
         self.tombstones.keys()
     }
 
-    /// `RegisterObject`. Public content already held is deduplicated.
+    /// `RegisterObject`: store a record and its fee. The transaction carries
+    /// no placement: the chain draws it by rule at the start of epoch
+    /// `epoch + seed_lag_epochs`, from that epoch's seed, so the uploader
+    /// cannot know its holders while it chooses content or salt. Public
+    /// content already held under the same record is deduplicated.
     ///
     /// # Errors
     ///
     /// [`RegistryError`] for a codec that is not open, a malformed record, a
-    /// bad placement, a zero or overflowing lifetime, a tombstoned commitment,
-    /// or a share on a validator that declined the content.
+    /// committed space smaller than the repair space, fewer Full custodians
+    /// than the fault base needs, a zero or overflowing lifetime, or a
+    /// tombstoned commitment.
     pub fn register_object(
         &mut self,
         owner: Address,
         record: ObjectRecord,
-        shares: Vec<(u64, Share)>,
         epoch: u64,
         lifetime_epochs: u64,
     ) -> Result<Registered, RegistryError> {
@@ -787,12 +770,8 @@ impl BudRegistry {
         {
             return Err(RegistryError::CodecNotOpen(record.codec));
         }
-        super::limits::BudLimits::TESTNET_DEFAULT
-            .admit_content(record.content_id.len)
-            .map_err(|_| RegistryError::BadRecord("content length exceeds testnet ceiling"))?;
-        super::limits::BudLimits::TESTNET_DEFAULT
-            .admit_content(record.object_len)
-            .map_err(|_| RegistryError::BadRecord("object length exceeds testnet ceiling"))?;
+        check_record(&record, &self.params)?;
+        self.check_holders()?;
         if lifetime_epochs == 0 {
             return Err(RegistryError::BadLifetime);
         }
@@ -806,20 +785,16 @@ impl BudRegistry {
         let public = record.content_id.kind == ContentIdKind::Public;
         if public {
             // Reader-verified selection over the candidate row: dedup binds
-            // to the exact commitment, not the declared digest alone, so a
-            // squatter who confirmed custody of DIFFERENT bytes under this
-            // digest can never absorb the true copy's registration.
+            // to the whole record - commitment and segments root included -
+            // so neither a squatter who confirmed custody of different bytes
+            // nor an uploader who poisoned its repair space can absorb the
+            // true copy's registration.
             for existing in self.public_index.candidates(&record.content_id.digest) {
-                if self.objects.get(existing).is_some_and(|entry| {
-                    entry.custody_confirmed
-                        && entry.record.content_id == record.content_id
-                        && entry.record.commitment == record.commitment
-                        && !entry.shares.is_empty()
-                        && entry
-                            .shares
-                            .iter()
-                            .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
-                }) {
+                if self
+                    .objects
+                    .get(existing)
+                    .is_some_and(|entry| entry.custody_stands() && entry.record == record)
+                {
                     return Ok(Registered::Deduplicated(*existing));
                 }
             }
@@ -830,13 +805,8 @@ impl BudRegistry {
         // cannot block the legitimate uploader or hijack custody.
         let key = if let Some(entry) = self.objects.get(&raw_key) {
             if entry.record.content_id.kind == ContentIdKind::Public
-                && entry.custody_confirmed
-                && entry.record.content_id == record.content_id
-                && !entry.shares.is_empty()
-                && entry
-                    .shares
-                    .iter()
-                    .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
+                && entry.custody_stands()
+                && entry.record == record
             {
                 return Ok(Registered::Deduplicated(raw_key));
             }
@@ -855,13 +825,7 @@ impl BudRegistry {
             }
             if let Some(own_entry) = self.objects.get(&scoped) {
                 if own_entry.record.content_id.kind == ContentIdKind::Public {
-                    if own_entry.custody_confirmed
-                        && !own_entry.shares.is_empty()
-                        && own_entry
-                            .shares
-                            .iter()
-                            .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
-                    {
+                    if own_entry.custody_stands() {
                         return Ok(Registered::Deduplicated(scoped));
                     }
                     return Err(RegistryError::BadRecord("awaiting custody confirmation"));
@@ -874,23 +838,15 @@ impl BudRegistry {
         } else {
             raw_key
         };
-        check_placement(&record, &shares)?;
-        let digest = record.content_id.digest;
-        if shares
-            .iter()
-            .any(|(_, s)| self.declines.contains(&(digest, s.validator)))
-        {
-            return Err(RegistryError::Declined);
-        }
-        let fee_record = FeeRecord::from_placed_shares(&record, &shares);
+        let fee_record = FeeRecord::from_rule(&record);
         let initial_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             lifetime_epochs,
-            &FeeParams::TESTNET_DEFAULT,
+            &self.params.fee_schedule(),
         )
         .map_err(|_| RegistryError::BadLifetime)?;
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(initial_fee));
-        let (shares, roots, next_esi) = initial_state(&record, shares, epoch);
+        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.objects.insert(
             key,
             ObjectEntry {
@@ -898,15 +854,118 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                shares,
-                roots,
-                next_esi,
+                custody: Custody::new(due),
                 endowment,
                 custody_confirmed: false,
-                repair_covers: BTreeMap::new(),
             },
         );
         Ok(Registered::New(key))
+    }
+
+    /// The storage fee a registration of `record` for `lifetime_epochs` costs
+    /// on this chain: the rule's widest Full base, priced by the chain's fee
+    /// schedule.
+    #[must_use]
+    pub fn registration_fee(&self, record: &ObjectRecord, lifetime_epochs: u64) -> u64 {
+        storage_fee_for_epochs(
+            FeeRecord::from_rule(record).user_physical_bytes,
+            lifetime_epochs,
+            &self.params.fee_schedule(),
+        )
+        .unwrap_or(0)
+    }
+
+    /// Refuse a registration while the directory has fewer Full custodians
+    /// than the fault base needs.
+    fn check_holders(&self) -> Result<(), RegistryError> {
+        let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
+        let needed = self.params.placement.min_full_holders.max(4);
+        if full < needed {
+            return Err(RegistryError::NotEnoughHolders { full, needed });
+        }
+        Ok(())
+    }
+
+    /// The chain's B.U.D. parameters.
+    #[must_use]
+    pub const fn params(&self) -> &BudParams {
+        &self.params
+    }
+
+    /// Install the chain's B.U.D. parameters (genesis, or a passed proposal).
+    pub fn set_params(&mut self, params: BudParams) {
+        self.params = params;
+    }
+
+    /// The custodian directory of the current epoch.
+    #[must_use]
+    pub const fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    /// Install the custodian directory (genesis, and the epoch step).
+    pub fn set_directory(&mut self, directory: Directory) {
+        self.directory = directory;
+    }
+
+    /// The current epoch's seed: the seed reclaims and renewals are drawn from.
+    #[must_use]
+    pub const fn epoch_seed(&self) -> [u8; 32] {
+        self.epoch_seed
+    }
+
+    /// The view that expands `obj`'s custody into shares, once it is placed.
+    fn view<'a>(&'a self, obj: &'a ObjectEntry) -> Option<View<'a>> {
+        let placement = obj.custody.placement?;
+        let directory = self.snapshots.get(&placement.directory)?;
+        Some(View {
+            record: &obj.record,
+            custody: &obj.custody,
+            directory,
+            params: &self.params,
+        })
+    }
+
+    /// Every live share of `key` by segment, and the renewals still waiting
+    /// for their new holder: what an uploader or a repairer sends where.
+    #[must_use]
+    pub fn shares_of(&self, key: &ObjectKey) -> Vec<LiveShare> {
+        let Some(obj) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        let Some(view) = self.view(obj) else {
+            return Vec::new();
+        };
+        let mut out: Vec<LiveShare> = (0..view.segments())
+            .flat_map(|segment| view.live_shares(segment))
+            .collect();
+        for (i, r) in obj.custody.renewals.iter().enumerate() {
+            if !r.acked {
+                out.push(LiveShare {
+                    segment: r.segment,
+                    share: r.share,
+                    renewal: Some(i),
+                    acked: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// The live shares `holder` keeps of `key`, and the renewals assigned to it.
+    #[must_use]
+    pub fn holder_shares(&self, key: &ObjectKey, holder: &Address) -> Vec<LiveShare> {
+        self.shares_of(key)
+            .into_iter()
+            .filter(|s| s.share.validator == *holder)
+            .collect()
+    }
+
+    /// The health of `holder` in `key`.
+    #[must_use]
+    pub fn holder_health(&self, key: &ObjectKey, holder: &Address) -> Option<ShareHealth> {
+        let obj = self.objects.get(key)?;
+        self.view(obj).map(|v| v.health(holder))
     }
 
     /// The replacement of `old`, if one was proposed.
@@ -1349,11 +1408,7 @@ impl BudRegistry {
             self.objects.get(candidate).map_or(0, |e| {
                 if !e.custody_confirmed {
                     0
-                } else if e.shares.is_empty()
-                    || e.shares
-                        .iter()
-                        .any(|s| s.status != ShareStatus::Confirmed || s.lost)
-                {
+                } else if !e.custody_stands() {
                     1
                 } else {
                     2
@@ -1940,6 +1995,7 @@ impl BudRegistry {
         let (target_key, _) = self
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
+        let fees = self.params.fee_schedule();
         let obj = self
             .objects
             .get_mut(&target_key)
@@ -1952,7 +2008,7 @@ impl BudRegistry {
             let fee = renewal_fee_epochs(
                 obj.endowment.fee_record.user_physical_bytes,
                 extra_epochs,
-                &FeeParams::TESTNET_DEFAULT,
+                &fees,
             )
             .map_err(|_| RegistryError::BadLifetime)?;
             obj.endowment.deposit(split_storage_fee(fee));
@@ -1983,22 +2039,22 @@ impl BudRegistry {
     /// `ReplaceObject` (Section 6.14): propose a second representation of the
     /// same content under the canonical attested transaction encoding.
     ///
-    /// A public proposal comes from a Full validator holding an old share;
+    /// A public proposal comes from a Full holder of the old placement;
     /// sealed content additionally requires its owner. Three distinct Full
-    /// placement-group attestations verify the identical `ContentId`.
-    /// References move at proposal, but old shares and their endowment stay
-    /// until every new share is acknowledged. The old commitment then remains
-    /// as a finalized redirect instead of becoming a deletion tombstone.
+    /// holders of the old placement attest the identical `ContentId`. The new
+    /// object is placed by rule like any registration. References move at
+    /// proposal, but the old custody and its endowment stay until the new
+    /// placement is acknowledged. The old commitment then remains as a
+    /// finalized redirect instead of becoming a deletion tombstone.
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError`] if the object, authorization, shares, or attestations are invalid.
+    /// Returns [`RegistryError`] if the object, authorization, record, or attestations are invalid.
     pub fn replace_object(
         &mut self,
         proposer: (Address, u64),
         old_key: &ObjectKey,
         new_record: ObjectRecord,
-        new_shares: Vec<(u64, Share)>,
         attestations: &[super::replace::ReplaceAttestation],
         (chain_id, epoch, validator_keys): (u64, u64, &BTreeMap<Address, Vec<u8>>),
     ) -> Result<ObjectKey, RegistryError> {
@@ -2016,40 +2072,38 @@ impl BudRegistry {
                 super::replace::ReplaceError::ReplacementAlreadyPending,
             ));
         }
+        let pg_full: BTreeSet<Address> = self
+            .view(&old_entry)
+            .map(|v| {
+                v.first_holders()
+                    .into_iter()
+                    .filter(|h| {
+                        v.directory
+                            .get_custodian(h)
+                            .is_some_and(|c| c.class == Class::Full)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if old_entry.record.content_id.kind == ContentIdKind::Sealed {
             if sender != old_entry.owner {
                 return Err(RegistryError::NotAuthorized);
             }
-        } else if !old_entry
-            .shares
-            .iter()
-            .any(|s| s.share.validator == sender && s.share.class == Class::Full)
-        {
+        } else if !pg_full.contains(&sender) {
             return Err(RegistryError::NotAuthorized);
         }
-        let pg_full: BTreeSet<Address> = old_entry
-            .shares
-            .iter()
-            .filter(|s| s.share.class == Class::Full)
-            .map(|s| s.share.validator)
-            .collect();
         super::replace::admit_object_replacement(
             chain_id,
             (&sender, &old_entry.owner, proposer_stake),
             (&old_entry.record, &new_record),
-            &new_shares,
             (&pg_full, validator_keys),
             attestations,
         )
         .map_err(RegistryError::BadReplacement)?;
 
         let new_key = new_record.commitment;
-        super::limits::BudLimits::TESTNET_DEFAULT
-            .admit_content(new_record.content_id.len)
-            .map_err(|_| RegistryError::BadRecord("content length exceeds testnet ceiling"))?;
-        super::limits::BudLimits::TESTNET_DEFAULT
-            .admit_content(new_record.object_len)
-            .map_err(|_| RegistryError::BadRecord("object length exceeds testnet ceiling"))?;
+        check_record(&new_record, &self.params)?;
+        self.check_holders()?;
         if self.tombstones.contains_key(&new_key)
             || self.objects.contains_key(&new_key)
             || self.replacements.contains_key(&new_key)
@@ -2058,26 +2112,17 @@ impl BudRegistry {
                 super::replace::ReplaceError::CommitmentAlreadyLive,
             ));
         }
-        check_placement(&new_record, &new_shares)?;
-        let digest = new_record.content_id.digest;
-        if new_shares
-            .iter()
-            .any(|(_, s)| self.declines.contains(&(digest, s.validator)))
-        {
-            return Err(RegistryError::Declined);
-        }
 
         let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
         let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
-        let fee_record = FeeRecord::from_placed_shares(&new_record, &new_shares);
+        let fee_record = FeeRecord::from_rule(&new_record);
         let new_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             remaining_epochs,
-            &FeeParams::TESTNET_DEFAULT,
+            &self.params.fee_schedule(),
         )
         .map_err(|_| RegistryError::BadLifetime)?;
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(new_fee));
-        let (shares, roots, next_esi) = initial_state(&new_record, new_shares, epoch);
         let references = old_entry.references.clone();
         for nft in &references {
             if let Some((_, holder)) = self.nfts.get(nft).copied() {
@@ -2086,6 +2131,7 @@ impl BudRegistry {
         }
         let content = old_entry.record.content_id;
         let new_object_len = new_record.object_len;
+        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.objects.insert(
             new_key,
             ObjectEntry {
@@ -2093,12 +2139,9 @@ impl BudRegistry {
                 owner: old_entry.owner,
                 references,
                 expires_at,
-                shares,
-                roots,
-                next_esi,
+                custody: Custody::new(due),
                 endowment,
                 custody_confirmed: false,
-                repair_covers: BTreeMap::new(),
             },
         );
         if let Some(old) = self.objects.get_mut(old_key) {
@@ -2117,6 +2160,18 @@ impl BudRegistry {
             },
         );
         Ok(new_key)
+    }
+
+    /// The fee a replacement of `old` by `new_record` costs at `epoch`: the
+    /// rule's widest base over the old object's remaining lifetime.
+    #[must_use]
+    pub fn replacement_fee(&self, old: &ObjectKey, new_record: &ObjectRecord, epoch: u64) -> u64 {
+        let Some(old_entry) = self.objects.get(old) else {
+            return 0;
+        };
+        let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
+        let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
+        self.registration_fee(new_record, remaining_epochs)
     }
 
     /// Expire every object and unlinkable view grant past its paid lifetime.
@@ -2167,22 +2222,29 @@ impl BudRegistry {
         due
     }
 
-    /// `DeclineContent`: a validator refuses shares of `content`. Any existing
-    /// share held by `validator` on an object with `content` enters share-loss
-    /// reassignment without penalty ( item 10).
-    pub fn decline(&mut self, validator: Address, content: &ContentId) {
+    /// `DeclineContent`: a validator refuses shares of `content`. Every
+    /// share it holds of an object with that content is renewed elsewhere
+    /// without penalty, and no renewal picks it again.
+    pub fn decline(&mut self, validator: Address, content: &ContentId, epoch: u64) {
         self.declines.insert((content.digest, validator));
-        for obj in self.objects.values_mut() {
-            if obj.record.content_id.digest == content.digest {
-                for s in obj
-                    .shares
-                    .iter_mut()
-                    .filter(|s| s.share.validator == validator && !s.lost)
-                {
-                    s.lost = true;
-                    s.open_audit = None;
-                }
+        let keys: Vec<ObjectKey> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.record.content_id.digest == content.digest)
+            .filter(|(_, o)| {
+                self.view(o)
+                    .is_some_and(|v| !v.holder_shares(&validator).is_empty())
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(obj) = self.objects.get_mut(&key) {
+                obj.custody
+                    .flags
+                    .insert(validator, HolderFlag::Lost { since: epoch });
+                obj.custody.audits.remove(&validator);
             }
+            self.renew_object(&key, epoch);
         }
     }
 
@@ -2208,14 +2270,9 @@ impl BudRegistry {
         let row = self.public_index.candidates(public_digest);
         row.iter()
             .find(|key| {
-                self.objects.get(*key).is_some_and(|entry| {
-                    entry.custody_confirmed
-                        && !entry.shares.is_empty()
-                        && entry
-                            .shares
-                            .iter()
-                            .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
-                })
+                self.objects
+                    .get(*key)
+                    .is_some_and(ObjectEntry::custody_stands)
             })
             .or_else(|| row.first())
             .copied()
@@ -2274,12 +2331,9 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                shares: Vec::new(),
-                roots: Vec::new(),
-                next_esi: Vec::new(),
+                custody: Custody::default(),
                 endowment: ObjectEndowment::default(),
                 custody_confirmed: true,
-                repair_covers: BTreeMap::new(),
             },
         );
         if let Some(digest) = public {
@@ -2295,10 +2349,10 @@ impl BudRegistry {
         self.tombstones.contains_key(key)
     }
 
-    /// `ReleaseShares`: `holder` voluntarily releases its share(s) of `key`
-    /// (on `segment`, or across all segments when `None`) and lowers its
-    /// declared quota by `lower_quota_bytes` without any slash or penalty
-    /// ( item 11). Released shares enter the share-loss reassignment path.
+    /// `ReleaseShares`: `holder` voluntarily gives up its share of `segment`
+    /// of `key` (or every share of `key` when `None`) and lowers its declared
+    /// quota by `lower_quota_bytes`, without slash or penalty. The released
+    /// shares are renewed elsewhere at once.
     ///
     /// # Errors
     ///
@@ -2309,18 +2363,30 @@ impl BudRegistry {
         key: &ObjectKey,
         segment: Option<u64>,
         lower_quota_bytes: u64,
+        epoch: u64,
     ) -> Result<usize, RegistryError> {
-        let obj = self
-            .objects
-            .get_mut(key)
-            .ok_or(RegistryError::UnknownObject)?;
-        let mut released = 0usize;
-        for s in &mut obj.shares {
-            let seg_matches = segment.is_none_or(|want| s.segment == want);
-            if s.share.validator == *holder && seg_matches && !s.lost {
-                s.lost = true;
-                s.open_audit = None;
-                released += 1;
+        let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
+        let released: Vec<LiveShare> = self
+            .view(obj)
+            .map(|v| v.holder_shares(holder))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| segment.is_none_or(|want| s.segment == want))
+            .collect();
+        match segment {
+            None if !released.is_empty() => {
+                if let Some(obj) = self.objects.get_mut(key) {
+                    obj.custody
+                        .flags
+                        .insert(*holder, HolderFlag::Lost { since: epoch });
+                    obj.custody.audits.remove(holder);
+                }
+                self.renew_object(key, epoch);
+            }
+            _ => {
+                for share in &released {
+                    self.renew_share(key, share, epoch);
+                }
             }
         }
         if lower_quota_bytes > 0 {
@@ -2328,48 +2394,74 @@ impl BudRegistry {
             self.validator_quotas
                 .insert(*holder, current.saturating_sub(lower_quota_bytes));
         }
-        Ok(released)
+        Ok(released.len())
     }
 
-    /// `CustodyAck`: the holder confirms its shares of `key`. Returns how many
-    /// moved from pending to confirmed.
+    /// `CustodyAck`: the holder confirms it keeps its shares of `key`: its
+    /// first-placement shares (its bit in the bitmap) and every renewal
+    /// assigned to it. Returns how many renewals and placements it
+    /// confirmed. A lost holder does not come back by acknowledging; it
+    /// reclaims.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::UnknownObject`].
+    /// [`RegistryError::UnknownObject`], or a record not placed yet.
     pub fn ack(&mut self, key: &ObjectKey, holder: &Address) -> Result<usize, RegistryError> {
-        let (n, complete, public_digest) = {
-            let obj = self
-                .objects
-                .get_mut(key)
-                .ok_or(RegistryError::UnknownObject)?;
-            let mut n = 0;
-            for s in obj
-                .shares
-                .iter_mut()
-                .filter(|s| s.share.validator == *holder)
-            {
-                if s.status == ShareStatus::Pending {
-                    s.status = ShareStatus::Confirmed;
+        let (bit, first_holder, renewals) = {
+            let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
+            let view = self
+                .view(obj)
+                .ok_or(RegistryError::BadRecord("the placement is not drawn yet"))?;
+            let index = view.directory.index_of(holder);
+            let first_holder = index.is_some() && view.first_holders().contains(holder);
+            let renewals: Vec<usize> = obj
+                .custody
+                .renewals
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.share.validator == *holder && !r.acked)
+                .map(|(i, _)| i)
+                .collect();
+            (index, first_holder, renewals)
+        };
+        let mut n = 0;
+        let mut public_digest = None;
+        let mut complete = false;
+        if let Some(obj) = self.objects.get_mut(key) {
+            if first_holder && !obj.custody.is_lost(holder) {
+                if let Some(i) = bit.filter(|i| !obj.custody.acked(*i)) {
+                    obj.custody.set_acked(i);
                     n += 1;
                 }
             }
-            let complete = !obj.shares.is_empty()
-                && obj
-                    .shares
-                    .iter()
-                    .all(|s| s.status == ShareStatus::Confirmed && !s.lost);
-            if complete {
-                obj.custody_confirmed = true;
+            for i in renewals {
+                if let Some(r) = obj.custody.renewals.get_mut(i) {
+                    r.acked = true;
+                    n += 1;
+                }
             }
-            let public_digest = (obj.record.content_id.kind == ContentIdKind::Public)
+            public_digest = (obj.record.content_id.kind == ContentIdKind::Public)
                 .then_some(obj.record.content_id.digest);
-            (n, complete, public_digest)
-        };
+        }
+        if n > 0 {
+            self.settle_lost(key);
+            complete = self.first_placement_complete(key);
+            if complete {
+                if let Some(obj) = self.objects.get_mut(key) {
+                    obj.custody_confirmed = true;
+                }
+            }
+        }
         // The new object carries the content from here on, so it enters the
-        // public dedup index and any replaced object may let its shares go
+        // public dedup index and any replaced object may let its custody go
         // (section 6.14, item 6).
-        if n > 0 && complete {
+        if n > 0
+            && complete
+            && self
+                .objects
+                .get(key)
+                .is_some_and(ObjectEntry::custody_stands)
+        {
             if let Some(digest) = public_digest {
                 self.admit_public_candidate(digest, *key);
             }
@@ -2378,74 +2470,52 @@ impl BudRegistry {
         Ok(n)
     }
 
-    /// Convenience: hand over every unacknowledged custody assignment whose
-    /// 3-epoch confirmation window (`CUSTODY_ASSIGNMENT_HANDOVER_EPOCHS`) has
-    /// elapsed by `current_epoch` to the next eligible candidate in
-    /// `candidates`. Returns the number of shares reassigned.
-    pub fn handover_unacked_shares(
-        &mut self,
-        current_epoch: u64,
-        candidates: &[(Address, Class)],
-    ) -> usize {
-        let mut moved = 0;
-        for obj in self.objects.values_mut() {
-            let digest = obj.record.content_id.digest;
-            let len = obj.shares.len();
-            for idx in 0..len {
-                let Some((segment, current_holder, class, assigned_epoch, confirmed, lost)) =
-                    obj.shares.get(idx).map(|s| {
-                        (
-                            s.segment,
-                            s.share.validator,
-                            s.share.class,
-                            s.assigned_epoch,
-                            s.status == ShareStatus::Confirmed,
-                            s.lost,
-                        )
-                    })
-                else {
-                    continue;
-                };
-                if lost
-                    || !super::custody::assignment_due_for_handover(
-                        assigned_epoch,
-                        current_epoch,
-                        confirmed,
-                    )
-                {
-                    continue;
-                }
-                let mut excluded: Vec<Address> = obj
-                    .shares
-                    .iter()
-                    .filter(|s| s.segment == segment && !s.lost)
-                    .map(|s| s.share.validator)
-                    .collect();
-                for (declined_digest, validator) in &self.declines {
-                    if *declined_digest == digest {
-                        excluded.push(*validator);
-                    }
-                }
-                if let Some(next_holder) = super::custody::select_next_custody_holder(
-                    &current_holder,
-                    &excluded,
-                    candidates,
-                    class,
-                ) {
-                    if let Some(slot) = obj.shares.get_mut(idx) {
-                        slot.share.validator = next_holder;
-                        slot.assigned_epoch = current_epoch;
-                        slot.status = ShareStatus::Pending;
-                        moved += 1;
-                    }
-                }
-            }
-        }
-        moved
+    /// Whether every first-placement holder of `key` acknowledged, or was
+    /// replaced by acknowledged renewals.
+    fn first_placement_complete(&self, key: &ObjectKey) -> bool {
+        let Some(obj) = self.objects.get(key) else {
+            return false;
+        };
+        let Some(view) = self.view(obj) else {
+            return false;
+        };
+        let live = view.holder_symbols();
+        view.first_holders().iter().all(|h| {
+            view.directory
+                .index_of(h)
+                .is_some_and(|i| obj.custody.acked(i))
+                || !live.contains_key(h)
+        })
     }
 
-    /// Convenience: every `(object_key, segment)` pair currently due for lazy
-    /// repair across the registry.
+    /// Drop the flag of every lost holder of `key` that no longer holds a
+    /// live share: every share it had was renewed and acknowledged.
+    fn settle_lost(&mut self, key: &ObjectKey) {
+        let gone: Vec<Address> = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            let live = view.holder_symbols();
+            obj.custody
+                .flags
+                .iter()
+                .filter(|(h, f)| matches!(f, HolderFlag::Lost { .. }) && !live.contains_key(*h))
+                .map(|(h, _)| *h)
+                .collect()
+        };
+        if let Some(obj) = self.objects.get_mut(key) {
+            for h in gone {
+                obj.custody.flags.remove(&h);
+                obj.custody.audits.remove(&h);
+            }
+        }
+    }
+
+    /// Every `(object, segment)` with a renewal waiting for its new holder:
+    /// the open repair duties.
     #[must_use]
     pub fn all_repairs_due(&self) -> Vec<(ObjectKey, u64)> {
         let mut out = Vec::new();
@@ -2457,61 +2527,201 @@ impl BudRegistry {
         out
     }
 
-    /// Open this epoch's audits from `seed`. A share with an audit still
-    /// open is not drawn again. Returns the number opened.
-    pub fn open_audits(&mut self, seed: &[u8; 32], epoch: u64, params: &AuditParams) -> usize {
-        let mut opened = 0;
-        for obj in self.objects.values_mut() {
-            let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
-            for s in &mut obj.shares {
-                if s.status != ShareStatus::Confirmed || s.open_audit.is_some() || s.lost {
-                    continue;
-                }
-                let Some(root) = obj.roots.get(s.root) else {
-                    continue;
-                };
-                let (ppm, window) = match s.share.class {
-                    Class::Full => (params.full_ppm, params.full_window),
-                    Class::Mobile => (params.mobile_ppm, params.mobile_window),
-                };
-                let r = ShareRef {
-                    segment: s.segment,
-                    holder: s.share.validator,
-                    first_position: u64::from(s.share.first_esi.saturating_sub(root.first_esi)),
-                    symbols: u64::from(s.share.symbols),
-                };
-                if let Some(a) = audit_for(seed, &r, ppm, subs) {
-                    s.open_audit = Some((a, epoch.saturating_add(window)));
-                    opened += 1;
-                }
-            }
-        }
-        opened
+    /// The segments of `key` with a renewal waiting for its new holder.
+    #[must_use]
+    pub fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
+        let Some(obj) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        obj.custody
+            .renewals
+            .iter()
+            .filter(|r| !r.acked)
+            .map(|r| r.segment)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
-    /// Convenience: list every currently open `(object, audit, deadline_epoch)`
-    /// assigned to `holder`.
+    /// The renewals assigned to `holder` and not acknowledged yet, with
+    /// their objects: what the holder waits to receive.
     #[must_use]
-    pub fn open_audits_for(
-        &self,
-        holder: &Address,
-    ) -> Vec<(ObjectKey, super::custody::Audit, u64)> {
+    pub fn renewals_for(&self, holder: &Address) -> Vec<(ObjectKey, Renewal)> {
         let mut out = Vec::new();
         for (key, obj) in &self.objects {
-            for s in &obj.shares {
-                if s.share.validator == *holder && !s.lost {
-                    if let Some((audit, deadline)) = s.open_audit {
-                        out.push((*key, audit, deadline));
-                    }
+            for r in &obj.custody.renewals {
+                if !r.acked && (r.share.validator == *holder || r.repairer == *holder) {
+                    out.push((*key, *r));
                 }
             }
         }
         out
     }
 
+    /// The epoch step, at the boundary after the epoch index moved: install
+    /// the directory and the epoch seed, close the audit windows that ended,
+    /// turn holders unseen past their loss time into losses, renew lost
+    /// shares, draw the placements that are due, pay the epoch's custody
+    /// rewards and draw this epoch's audits.
+    pub fn begin_epoch(&mut self, epoch: u64, seed: [u8; 32], directory: Directory) {
+        self.epoch = epoch;
+        self.epoch_seed = seed;
+        self.directory = directory;
+        self.close_windows(epoch);
+        self.mark_losses(epoch);
+        self.renew_all(epoch);
+        self.place_due(epoch);
+        self.tick_endowments_at_epoch(epoch);
+        self.open_audits(epoch);
+        self.prune_snapshots();
+    }
+
+    /// Draw the placement of every record whose seed epoch has come. While
+    /// the directory has fewer Full custodians than the fault base needs the
+    /// record waits.
+    fn place_due(&mut self, epoch: u64) {
+        if self.check_holders().is_err() {
+            return;
+        }
+        let due: Vec<ObjectKey> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.custody.placement.is_none() && o.custody.due_epoch <= epoch)
+            .map(|(k, _)| *k)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let digest = self.directory.digest();
+        self.snapshots
+            .entry(digest)
+            .or_insert_with(|| self.directory.clone());
+        for key in due {
+            if let Some(obj) = self.objects.get_mut(&key) {
+                obj.custody.placement = Some(Placement {
+                    epoch,
+                    seed: self.epoch_seed,
+                    directory: digest,
+                });
+            }
+        }
+    }
+
+    /// Forget directory snapshots no live object was placed under.
+    fn prune_snapshots(&mut self) {
+        let used: BTreeSet<[u8; 32]> = self
+            .objects
+            .values()
+            .filter_map(|o| o.custody.placement.map(|p| p.directory))
+            .collect();
+        self.snapshots.retain(|d, _| used.contains(d));
+    }
+
+    /// The class `holder` holds `obj` in: its directory class, or the class
+    /// of a renewal it took.
+    fn holder_class(view: &View<'_>, holder: &Address) -> Class {
+        view.directory
+            .get_custodian(holder)
+            .map(|h| h.class)
+            .or_else(|| {
+                view.custody
+                    .renewals
+                    .iter()
+                    .find(|r| r.share.validator == *holder)
+                    .map(|r| r.share.class)
+            })
+            .unwrap_or(Class::Full)
+    }
+
+    /// Draw this epoch's audits: at most one per (object, holder), for every
+    /// acknowledged holder that is not lost and has no audit open. The audit
+    /// names a segment the holder holds, a symbol of its share there and a
+    /// sub-block. Returns the number opened.
+    pub fn open_audits(&mut self, epoch: u64) -> usize {
+        let seed = self.epoch_seed;
+        let audit = self.params.audit_epochs();
+        let mut opened: Vec<(ObjectKey, Address, OpenAudit)> = Vec::new();
+        for (key, obj) in &self.objects {
+            let Some(view) = self.view(obj) else {
+                continue;
+            };
+            let segments = view.segments();
+            if segments == 0 {
+                continue;
+            }
+            let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
+            for (holder, (class, _)) in view.holder_symbols() {
+                if obj
+                    .custody
+                    .flags
+                    .get(&holder)
+                    .is_some_and(|f| matches!(f, HolderFlag::Lost { .. }))
+                    || obj.custody.audits.contains_key(&holder)
+                    || view.health(&holder) == ShareHealth::Pending
+                {
+                    continue;
+                }
+                let (ppm, window) = match class {
+                    Class::Full => (audit.full_ppm, audit.full_window),
+                    Class::Mobile => (audit.mobile_ppm, audit.mobile_window),
+                };
+                let Some(draw) = holder_draw(&seed, key, &holder, ppm) else {
+                    continue;
+                };
+                for t in 0..AUDIT_SEGMENT_TRIES.min(segments) {
+                    let segment = draw.segment_pick.wrapping_add(t) % segments;
+                    let Some(share) = view
+                        .live_shares(segment)
+                        .into_iter()
+                        .find(|s| s.share.validator == holder && s.acked)
+                    else {
+                        continue;
+                    };
+                    let Some(a) = view.share_ref(&share).and_then(|r| draw.audit(&r, subs)) else {
+                        continue;
+                    };
+                    opened.push((
+                        *key,
+                        holder,
+                        OpenAudit {
+                            audit: a,
+                            deadline: epoch.saturating_add(window),
+                        },
+                    ));
+                    break;
+                }
+            }
+        }
+        let n = opened.len();
+        for (key, holder, a) in opened {
+            if let Some(obj) = self.objects.get_mut(&key) {
+                obj.custody.audits.insert(holder, a);
+            }
+        }
+        n
+    }
+
+    /// Every open `(object, audit, deadline_epoch)` of `holder`.
+    #[must_use]
+    pub fn open_audits_for(
+        &self,
+        holder: &Address,
+    ) -> Vec<(ObjectKey, super::custody::Audit, u64)> {
+        self.objects
+            .iter()
+            .filter_map(|(key, obj)| {
+                obj.custody
+                    .audits
+                    .get(holder)
+                    .map(|a| (*key, a.audit, a.deadline))
+            })
+            .collect()
+    }
+
     /// `CustodyProofBatch`: check each proof of `holder` against its open
-    /// audit. Valid proofs mark a pass; the batch refuses as a whole if any
-    /// proof is invalid, so a refused batch changes nothing.
+    /// audit. A valid proof closes the audit and clears a `Suspect` flag; the
+    /// batch refuses as a whole if any proof is invalid, so a refused batch
+    /// changes nothing.
     ///
     /// # Errors
     ///
@@ -2522,121 +2732,530 @@ impl BudRegistry {
         proofs: &[(ObjectKey, CustodyProof)],
         epoch: u64,
     ) -> Result<usize, RegistryError> {
-        // Check everything first.
-        let mut hits = Vec::new();
+        let mut hits: Vec<ObjectKey> = Vec::new();
         for (key, proof) in proofs {
             let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
-            let idx = obj
-                .shares
-                .iter()
-                .position(|s| {
-                    s.share.validator == *holder
-                        && s.segment == proof.segment
-                        && s.open_audit
-                            .is_some_and(|(a, last)| a.position == proof.position && epoch <= last)
-                })
+            let open = obj
+                .custody
+                .audits
+                .get(holder)
+                .filter(|a| epoch <= a.deadline)
                 .ok_or(RegistryError::BadProof)?;
-            let share = obj.shares.get(idx).ok_or(RegistryError::BadProof)?;
-            let (audit, _) = share.open_audit.ok_or(RegistryError::BadProof)?;
-            let root = obj.roots.get(share.root).ok_or(RegistryError::BadProof)?;
-            let ctx = ProofContext {
-                symbol_root: root.root,
-                symbol_count: u64::from(root.count),
-                sub_blocks: sub_block_count(usize::from(obj.record.profile.symbol_size)),
-            };
-            proof
-                .verify(&audit, &ctx)
-                .map_err(|_| RegistryError::BadProof)?;
-            if hits.contains(&(*key, idx)) {
+            let view = self.view(obj).ok_or(RegistryError::BadProof)?;
+            // The audited symbol must sit in the holder's own share.
+            let owns = view.live_shares(proof.segment).iter().any(|s| {
+                s.share.validator == *holder
+                    && proof.esi >= s.share.first_esi
+                    && u64::from(proof.esi)
+                        < u64::from(s.share.first_esi) + u64::from(s.share.symbols)
+            });
+            if !owns || !view.verify(&open.audit, proof) || hits.contains(key) {
                 return Err(RegistryError::BadProof);
             }
-            hits.push((*key, idx));
+            hits.push(*key);
         }
-        for (key, idx) in &hits {
-            if let Some(s) = self
-                .objects
-                .get_mut(key)
-                .and_then(|o| o.shares.get_mut(*idx))
-            {
-                s.open_audit = None;
-                s.passes += 1;
-                s.consecutive_misses = 0;
+        for key in &hits {
+            if let Some(obj) = self.objects.get_mut(key) {
+                obj.custody.audits.remove(holder);
+                if obj.custody.is_suspect(holder) {
+                    obj.custody.flags.remove(holder);
+                }
             }
         }
         Ok(hits.len())
     }
 
-    /// Close every audit window that ended before `epoch`: each is a miss,
-    /// then settle this epoch's Custody Endowment rewards across live objects.
-    /// Missed windows withhold that window's reward and route it to the Network
-    /// Security Pool without slashing stake. Returns the number of misses.
+    /// `ReclaimShare`: a lost holder shows it still keeps its shares of
+    /// `key` by answering the reclaim challenges of this epoch's seed (one
+    /// symbol and sub-block each, spread over its shares). It becomes healthy
+    /// again; renewals that replace it and are not acknowledged yet are
+    /// dropped. Segments whose renewal was already acknowledged stay with the
+    /// new holder.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::BadRepair`] when the holder is not lost or holds
+    /// nothing left, [`RegistryError::BadProof`] when an answer is missing or
+    /// wrong.
+    pub fn reclaim(
+        &mut self,
+        holder: &Address,
+        key: &ObjectKey,
+        proofs: &[CustodyProof],
+    ) -> Result<usize, RegistryError> {
+        let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
+        if !obj.custody.is_lost(holder) {
+            return Err(RegistryError::BadRepair("only a lost holder reclaims"));
+        }
+        let view = self.view(obj).ok_or(RegistryError::BadProof)?;
+        let shares = view.holder_shares(holder);
+        if shares.is_empty() {
+            return Err(RegistryError::BadRepair("every share was already renewed"));
+        }
+        let refs: Vec<_> = shares.iter().filter_map(|s| view.share_ref(s)).collect();
+        let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
+        let challenges = reclaim_challenges(&self.epoch_seed, key, holder, &refs, subs);
+        if challenges.is_empty() || challenges.len() != proofs.len() {
+            return Err(RegistryError::BadProof);
+        }
+        for (challenge, proof) in challenges.iter().zip(proofs) {
+            if !view.verify(challenge, proof) {
+                return Err(RegistryError::BadProof);
+            }
+        }
+        let restored = shares.len();
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.custody.flags.remove(holder);
+            obj.custody.audits.remove(holder);
+            obj.custody
+                .renewals
+                .retain(|r| r.acked || r.replaces != *holder);
+        }
+        Ok(restored)
+    }
+
+    /// The reclaim challenges `holder` must answer for `key` this epoch.
+    #[must_use]
+    pub fn reclaim_challenges(
+        &self,
+        key: &ObjectKey,
+        holder: &Address,
+    ) -> Vec<super::custody::Audit> {
+        let Some(obj) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        let Some(view) = self.view(obj) else {
+            return Vec::new();
+        };
+        let refs: Vec<_> = view
+            .holder_shares(holder)
+            .iter()
+            .filter_map(|s| view.share_ref(s))
+            .collect();
+        let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
+        reclaim_challenges(&self.epoch_seed, key, holder, &refs, subs)
+    }
+
+    /// Close every audit window that ended before `epoch`: each is a miss
+    /// and makes its holder `Suspect`. Only staying unseen for the loss time
+    /// makes a holder lost ([`Self::begin_epoch`]). Returns the number of
+    /// misses.
     pub fn close_windows(&mut self, epoch: u64) -> usize {
-        // Retire unacknowledged repair shares once their 3-epoch acknowledgment
-        // window elapses so a silent recipient cannot freeze future repairs.
-        let _ = self.retire_unacknowledged_repairs(epoch);
         let mut missed = 0;
         for obj in self.objects.values_mut() {
-            for s in &mut obj.shares {
-                if s.open_audit.is_some_and(|(_, last)| last < epoch) {
-                    s.open_audit = None;
-                    s.misses += 1;
-                    s.consecutive_misses += 1;
-                    missed += 1;
-                    let limit = match s.share.class {
-                        Class::Full => FULL_MISSES_TO_LOSS,
-                        Class::Mobile => MOBILE_MISSES_TO_LOSS,
+            let ended: Vec<Address> = obj
+                .custody
+                .audits
+                .iter()
+                .filter(|(_, a)| a.deadline < epoch)
+                .map(|(h, _)| *h)
+                .collect();
+            for h in ended {
+                obj.custody.audits.remove(&h);
+                missed += 1;
+                let next = match obj.custody.flags.get(&h) {
+                    Some(HolderFlag::Lost { .. }) => continue,
+                    Some(HolderFlag::Suspect { since, misses }) => HolderFlag::Suspect {
+                        since: *since,
+                        misses: misses.saturating_add(1),
+                    },
+                    None => HolderFlag::Suspect {
+                        since: epoch,
+                        misses: 1,
+                    },
+                };
+                obj.custody.flags.insert(h, next);
+            }
+        }
+        missed
+    }
+
+    /// Turn into losses every `Suspect` holder unseen past its class loss
+    /// time, and every first-placement holder that never acknowledged by the
+    /// deadline.
+    fn mark_losses(&mut self, epoch: u64) {
+        let audit = self.params.audit_epochs();
+        let ack_deadline = self.params.ack_deadline_epochs();
+        let mut lost: Vec<(ObjectKey, Address)> = Vec::new();
+        for (key, obj) in &self.objects {
+            let Some(view) = self.view(obj) else {
+                continue;
+            };
+            for (h, flag) in &obj.custody.flags {
+                if let HolderFlag::Suspect { since, .. } = flag {
+                    let limit = match Self::holder_class(&view, h) {
+                        Class::Full => audit.full_loss,
+                        Class::Mobile => audit.mobile_loss,
                     };
-                    if s.consecutive_misses >= limit {
-                        s.lost = true;
+                    if epoch.saturating_sub(*since) >= limit {
+                        lost.push((*key, *h));
+                    }
+                }
+            }
+            let placed_at = obj.custody.placement.map_or(epoch, |p| p.epoch);
+            if !obj.custody_confirmed && epoch.saturating_sub(placed_at) >= ack_deadline {
+                for h in view.first_holders() {
+                    let acked = view
+                        .directory
+                        .index_of(&h)
+                        .is_some_and(|i| obj.custody.acked(i));
+                    if !acked && obj.custody.flag(&h).is_none() {
+                        lost.push((*key, h));
                     }
                 }
             }
         }
-        self.tick_endowments_at_epoch(epoch);
-        missed
+        for (key, h) in lost {
+            if let Some(obj) = self.objects.get_mut(&key) {
+                obj.custody
+                    .flags
+                    .insert(h, HolderFlag::Lost { since: epoch });
+                obj.custody.audits.remove(&h);
+            }
+        }
+    }
+
+    /// Hand every assignment not acknowledged within the ack deadline to
+    /// the next holder: first-placement holders that never acknowledged
+    /// become lost and are renewed, and renewals past the deadline move on.
+    /// Returns how many assignments moved.
+    pub fn handover_unacked(&mut self, epoch: u64) -> usize {
+        let deadline = self.params.ack_deadline_epochs();
+        let stale: usize = self
+            .objects
+            .values()
+            .map(|o| {
+                o.custody
+                    .renewals
+                    .iter()
+                    .filter(|r| !r.acked && epoch.saturating_sub(r.assigned_epoch) >= deadline)
+                    .count()
+            })
+            .sum();
+        let lost = |r: &Self| -> usize {
+            r.objects
+                .values()
+                .map(|o| {
+                    o.custody
+                        .flags
+                        .values()
+                        .filter(|f| matches!(f, HolderFlag::Lost { .. }))
+                        .count()
+                })
+                .sum()
+        };
+        let before = lost(self);
+        self.mark_losses(epoch);
+        let newly_lost = lost(self).saturating_sub(before);
+        self.renew_all(epoch);
+        stale + newly_lost
+    }
+
+    /// Renew the shares of every lost holder, and hand every renewal its
+    /// new holder did not acknowledge in time to the next holder.
+    fn renew_all(&mut self, epoch: u64) {
+        let keys: Vec<ObjectKey> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                !o.custody.flags.is_empty() || o.custody.renewals.iter().any(|r| !r.acked)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            self.renew_object(&key, epoch);
+        }
+    }
+
+    /// Renew every live share of every lost holder of `key` that has no
+    /// renewal waiting, and reassign renewals past their deadline.
+    fn renew_object(&mut self, key: &ObjectKey, epoch: u64) {
+        let ack_deadline = self.params.ack_deadline_epochs();
+        let (todo, stale): (Vec<LiveShare>, Vec<usize>) = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            let mut todo = Vec::new();
+            for (h, flag) in &obj.custody.flags {
+                if !matches!(flag, HolderFlag::Lost { .. }) {
+                    continue;
+                }
+                for share in view.holder_shares(h) {
+                    let waiting = obj
+                        .custody
+                        .renewals
+                        .iter()
+                        .any(|r| !r.acked && r.segment == share.segment && r.replaces == *h);
+                    if !waiting {
+                        todo.push(share);
+                    }
+                }
+            }
+            let stale = obj
+                .custody
+                .renewals
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.acked && epoch.saturating_sub(r.assigned_epoch) >= ack_deadline)
+                .map(|(i, _)| i)
+                .collect();
+            (todo, stale)
+        };
+        for share in &todo {
+            self.renew_share(key, share, epoch);
+        }
+        for i in stale {
+            self.reassign_renewal(key, i, epoch);
+        }
+    }
+
+    /// The holders a renewal of `segment` must avoid: the segment's live
+    /// holders, holders of renewals waiting, and validators that declined
+    /// the content.
+    fn renewal_exclusions(&self, obj: &ObjectEntry, view: &View<'_>, segment: u64) -> Vec<Address> {
+        let mut exclude: Vec<Address> = view
+            .live_shares(segment)
+            .iter()
+            .map(|s| s.share.validator)
+            .collect();
+        exclude.extend(
+            obj.custody
+                .renewals
+                .iter()
+                .filter(|r| r.segment == segment && !r.acked)
+                .map(|r| r.share.validator),
+        );
+        let digest = obj.record.content_id.digest;
+        exclude.extend(
+            self.declines
+                .iter()
+                .filter(|(d, _)| *d == digest)
+                .map(|(_, v)| *v),
+        );
+        exclude
+    }
+
+    /// Where the next `size` fresh symbols of `segment` start: after the
+    /// first placement or the last renewal, inside the committed space or a
+    /// space opened later.
+    fn fresh_range(view: &View<'_>, segment: u64, size: u32) -> Option<u32> {
+        let cursor = match view.custody.cursors.get(&segment) {
+            Some(c) => *c,
+            None => view.first_placement(segment).ok()?.end_esi(),
+        };
+        let mut spaces: Vec<(u32, u32)> = vec![(0, view.record.symbols_per_segment)];
+        spaces.extend(
+            view.custody
+                .spaces
+                .iter()
+                .filter(|s| s.segment == segment)
+                .map(|s| (s.first_esi, s.count)),
+        );
+        spaces.sort_unstable();
+        spaces.into_iter().find_map(|(first, count)| {
+            let end = u64::from(first) + u64::from(count);
+            let start = cursor.max(first);
+            (u64::from(start) + u64::from(size) <= end).then_some(start)
+        })
+    }
+
+    /// Renew one live share of `key` on a new holder with fresh symbols. A
+    /// segment whose space ran out is marked for a new space.
+    fn renew_share(&mut self, key: &ObjectKey, lost: &LiveShare, epoch: u64) {
+        let renewal = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            let segment = lost.segment;
+            let mut exclude = self.renewal_exclusions(obj, &view, segment);
+            exclude.push(lost.share.validator);
+            let Some(start) = Self::fresh_range(&view, segment, lost.share.symbols) else {
+                if let Some(obj) = self.objects.get_mut(key) {
+                    obj.custody.exhausted.insert(segment);
+                }
+                return;
+            };
+            let Some(next) = renewal_holder(
+                &self.epoch_seed,
+                &obj.record.commitment,
+                segment,
+                &self.directory,
+                lost.share.class,
+                &exclude,
+            ) else {
+                return;
+            };
+            let repairers: Vec<Address> = view
+                .live_shares(segment)
+                .iter()
+                .filter(|s| {
+                    s.acked
+                        && s.share.class == Class::Full
+                        && s.share.validator != lost.share.validator
+                        && obj.custody.flag(&s.share.validator).is_none()
+                })
+                .map(|s| s.share.validator)
+                .collect();
+            let repairer =
+                super::repair::assign_repairer(key, segment, &repairers, 0).unwrap_or(next.address);
+            Renewal {
+                segment,
+                replaces: lost.share.validator,
+                share: Share {
+                    validator: next.address,
+                    class: next.class,
+                    first_esi: start,
+                    symbols: lost.share.symbols,
+                },
+                repairer,
+                assigned_epoch: epoch,
+                acked: false,
+            }
+        };
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.custody.cursors.insert(
+                renewal.segment,
+                renewal
+                    .share
+                    .first_esi
+                    .saturating_add(renewal.share.symbols),
+            );
+            obj.custody.renewals.push(renewal);
+        }
+    }
+
+    /// Hand renewal `index` of `key`, unacknowledged past its deadline, to
+    /// the next holder. The fresh range stays: no one acknowledged it.
+    fn reassign_renewal(&mut self, key: &ObjectKey, index: usize, epoch: u64) {
+        let next = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            let Some(r) = obj.custody.renewals.get(index).copied() else {
+                return;
+            };
+            let mut exclude = self.renewal_exclusions(obj, &view, r.segment);
+            exclude.push(r.replaces);
+            renewal_holder(
+                &self.epoch_seed,
+                &obj.record.commitment,
+                r.segment,
+                &self.directory,
+                r.share.class,
+                &exclude,
+            )
+        };
+        if let (Some(next), Some(obj)) = (next, self.objects.get_mut(key)) {
+            if let Some(r) = obj.custody.renewals.get_mut(index) {
+                r.share.validator = next.address;
+                r.share.class = next.class;
+                r.assigned_epoch = epoch;
+            }
+        }
+    }
+
+    /// Open a new symbol space for `segment` of `key` after the committed one
+    /// ran out: the root over `count` fresh symbols starting after every
+    /// space so far. Runs only from a passed governance decision (two lanes,
+    /// LDF final). Returns the first ESI of the space.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownObject`], or [`RegistryError::BadRepair`] for
+    /// a segment that does not exist, a zero root or a space past the ESI
+    /// range.
+    pub fn recommit_segment(
+        &mut self,
+        key: &ObjectKey,
+        segment: u64,
+        root: [u8; 32],
+    ) -> Result<u32, RegistryError> {
+        let obj = self
+            .objects
+            .get_mut(key)
+            .ok_or(RegistryError::UnknownObject)?;
+        let segments =
+            Segmentation::new(obj.record.object_len, &obj.record.profile).map_or(0, |s| s.count());
+        if segment >= segments || root == [0u8; 32] {
+            return Err(RegistryError::BadRepair("no such segment, or a zero root"));
+        }
+        let count = obj.record.symbols_per_segment;
+        let first = obj
+            .custody
+            .spaces
+            .iter()
+            .filter(|s| s.segment == segment)
+            .map(|s| u64::from(s.first_esi) + u64::from(s.count))
+            .max()
+            .unwrap_or(u64::from(count));
+        if first + u64::from(count) > MAX_ESI {
+            return Err(RegistryError::BadRepair("the space is past the ESI range"));
+        }
+        let first_esi = u32::try_from(first).map_err(|_| RegistryError::BadRepair("ESI"))?;
+        obj.custody.spaces.push(SegmentSpace {
+            segment,
+            root,
+            first_esi,
+            count,
+        });
+        obj.custody.exhausted.remove(&segment);
+        Ok(first_esi)
     }
 
     fn tick_endowments_at_epoch(&mut self, epoch: u64) {
-        let declines = &self.declines;
-        let presence = &self.presence_ppm;
-        let credits = &mut self.custody_credits;
-        let forfeited_total = &mut self.forfeited_pool_total;
-        for obj in self.objects.values_mut() {
+        let mut payouts: Vec<(ObjectKey, Vec<ShareRewardInput>)> = Vec::new();
+        for (key, obj) in &self.objects {
             if obj.endowment.remaining_balance == 0 {
                 continue;
             }
-            let remaining_epochs = obj.expires_at.saturating_sub(epoch).saturating_add(1);
+            let Some(view) = self.view(obj) else {
+                continue;
+            };
             let symbol_size = u64::from(obj.record.profile.symbol_size);
             let digest = obj.record.content_id.digest;
-            let inputs: Vec<ShareRewardInput> = obj
-                .shares
-                .iter()
-                .map(|s| {
-                    let declined = declines.contains(&(digest, s.share.validator));
-                    let eligible = s.status == ShareStatus::Confirmed
-                        && !s.lost
-                        && !declined
-                        && s.consecutive_misses == 0;
-                    let presence_ppm = presence
-                        .get(&s.share.validator)
-                        .copied()
-                        .unwrap_or(PRESENCE_PPM_SCALE);
+            let inputs = view
+                .holder_symbols()
+                .into_iter()
+                .map(|(holder, (_, symbols))| {
+                    let declined = self.declines.contains(&(digest, holder));
+                    let eligible = view.health(&holder) == ShareHealth::Healthy && !declined;
                     ShareRewardInput {
-                        validator: s.share.validator,
-                        symbol_bytes: u64::from(s.share.symbols).saturating_mul(symbol_size),
+                        validator: holder,
+                        symbol_bytes: symbols.saturating_mul(symbol_size),
                         eligible,
-                        presence_ppm,
+                        presence_ppm: self
+                            .presence_ppm
+                            .get(&holder)
+                            .copied()
+                            .unwrap_or(PRESENCE_PPM_SCALE),
                     }
                 })
                 .collect();
+            payouts.push((*key, inputs));
+        }
+        for (key, inputs) in payouts {
+            let Some(obj) = self.objects.get_mut(&key) else {
+                continue;
+            };
+            let remaining_epochs = obj.expires_at.saturating_sub(epoch).saturating_add(1);
             let settlement =
                 distribute_object_endowment_epoch(&mut obj.endowment, remaining_epochs, &inputs, 0);
             for (validator, amount) in settlement.holder_payouts {
-                let entry = credits.entry(validator).or_insert(0);
+                let entry = self.custody_credits.entry(validator).or_insert(0);
                 *entry = entry.saturating_add(amount);
             }
-            *forfeited_total =
-                forfeited_total.saturating_add(settlement.forfeited_to_security_pool);
+            self.forfeited_pool_total = self
+                .forfeited_pool_total
+                .saturating_add(settlement.forfeited_to_security_pool);
         }
     }
 
@@ -2660,63 +3279,85 @@ impl BudRegistry {
         self.forfeited_pool_total
     }
 
-    /// Mark every share of `holder` lost: the holder was unseen for its
-    /// class window (one day Full, seven days Mobile). Returns how many.
-    pub fn mark_unseen(&mut self, holder: &Address) -> usize {
-        let mut n = 0;
-        for obj in self.objects.values_mut() {
-            for s in obj
-                .shares
-                .iter_mut()
-                .filter(|s| s.share.validator == *holder)
-            {
-                if !s.lost {
-                    s.lost = true;
-                    s.open_audit = None;
-                    n += 1;
-                }
+    /// The presence layer saw `holder` absent at `epoch`: every object it
+    /// holds marks it `Suspect` from then on (an existing flag keeps its
+    /// start). Loss still waits for the class loss time. Returns how many
+    /// objects changed.
+    pub fn mark_unseen(&mut self, holder: &Address, epoch: u64) -> usize {
+        let keys: Vec<ObjectKey> = self
+            .objects
+            .iter()
+            .filter(|(_, obj)| {
+                obj.custody.flag(holder).is_none()
+                    && self.view(obj).is_some_and(|v| {
+                        v.first_holders().contains(holder)
+                            || obj
+                                .custody
+                                .renewals
+                                .iter()
+                                .any(|r| r.share.validator == *holder)
+                    })
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for key in &keys {
+            if let Some(obj) = self.objects.get_mut(key) {
+                obj.custody.flags.insert(
+                    *holder,
+                    HolderFlag::Suspect {
+                        since: epoch,
+                        misses: 0,
+                    },
+                );
             }
         }
-        n
+        keys.len()
     }
 
-    /// Ages of currently open audits, derived without changing consensus state.
-    /// The stored deadline is `opened + class_window`, so the opening epoch is
-    /// recoverable from the canonical tuple and the same audit parameters used
-    /// by the chain.
+    /// Ages of currently open audits: the opening epoch is the deadline
+    /// minus the class window.
     #[must_use]
-    pub fn open_audit_ages(&self, epoch: u64, params: &AuditParams) -> Vec<u64> {
+    pub fn open_audit_ages(&self, epoch: u64) -> Vec<u64> {
+        let audit = self.params.audit_epochs();
         let mut ages = Vec::new();
-        for object in self.objects.values() {
-            for share in &object.shares {
-                let Some((_, deadline)) = share.open_audit else {
-                    continue;
+        for obj in self.objects.values() {
+            let Some(view) = self.view(obj) else {
+                continue;
+            };
+            for (holder, a) in &obj.custody.audits {
+                let window = match Self::holder_class(&view, holder) {
+                    Class::Full => audit.full_window,
+                    Class::Mobile => audit.mobile_window,
                 };
-                let window = match share.share.class {
-                    Class::Full => params.full_window,
-                    Class::Mobile => params.mobile_window,
-                };
-                let opened = deadline.saturating_sub(window);
-                ages.push(epoch.saturating_sub(opened));
+                ages.push(epoch.saturating_sub(a.deadline.saturating_sub(window)));
             }
         }
         ages
     }
 
-    /// Segments with at least one lost share. This deterioration signal is
-    /// intentionally earlier than the lazy repair threshold.
+    /// Segments of `key` with a loss not yet made good: a renewal waiting, a
+    /// space run out, or a lost holder's share not renewed yet.
     #[must_use]
     pub fn segments_at_risk(&self, key: &ObjectKey) -> usize {
-        let Some(object) = self.objects.get(key) else {
+        let Some(obj) = self.objects.get(key) else {
             return 0;
         };
-        object
-            .shares
+        let mut at_risk: BTreeSet<u64> = obj
+            .custody
+            .renewals
             .iter()
-            .filter(|share| share.lost)
-            .map(|share| share.segment)
-            .collect::<BTreeSet<_>>()
-            .len()
+            .filter(|r| !r.acked)
+            .map(|r| r.segment)
+            .collect();
+        at_risk.extend(obj.custody.exhausted.iter().copied());
+        if let Some(view) = self.view(obj) {
+            for (h, flag) in &obj.custody.flags {
+                if matches!(flag, HolderFlag::Lost { .. }) {
+                    at_risk.extend(view.holder_shares(h).iter().map(|s| s.segment));
+                }
+            }
+        }
+        at_risk.len()
     }
 
     /// Sum of [`Self::segments_at_risk`] over every live object.
@@ -2732,23 +3373,26 @@ impl BudRegistry {
     #[must_use]
     pub fn repair_backlog(&self) -> usize {
         self.objects
-            .keys()
-            .map(|key| self.repairs_due(key).len())
+            .values()
+            .map(|o| o.custody.renewals.iter().filter(|r| !r.acked).count())
             .sum()
     }
 
-    /// Physical custody required by the live placement, as `(full, mobile)`.
-    /// Lost shares remain included until repair settles because the placement
-    /// still requires those bytes; this is not an observation of remote disks.
+    /// Physical custody required by the live placements, as `(full,
+    /// mobile)` bytes. Lost shares stay counted until their renewal is
+    /// acknowledged; this is not an observation of remote disks.
     #[must_use]
     pub fn custody_bytes_by_class(&self) -> (u64, u64) {
         let mut full = 0u64;
         let mut mobile = 0u64;
         for object in self.objects.values() {
+            let Some(view) = self.view(object) else {
+                continue;
+            };
             let symbol_size = u64::from(object.record.profile.symbol_size);
-            for share in &object.shares {
-                let bytes = u64::from(share.share.symbols).saturating_mul(symbol_size);
-                match share.share.class {
+            for (class, symbols) in view.holder_symbols().into_values() {
+                let bytes = symbols.saturating_mul(symbol_size);
+                match class {
                     Class::Full => full = full.saturating_add(bytes),
                     Class::Mobile => mobile = mobile.saturating_add(bytes),
                 }
@@ -2763,672 +3407,27 @@ impl BudRegistry {
         self.objects.len()
     }
 
-    /// The segments of `key` that need repair. Repair is lazy: a segment is
-    /// due once its lost shares reach half its tolerance `f`, where `f` is the
-    /// number of its largest shares it can lose and keep `k + 2` symbols.
+    /// The custody view of `key`: its shares, recomputed from the placement
+    /// rule. `None` for an unknown object or one not placed yet.
     #[must_use]
-    pub fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
-        let Some(obj) = self.objects.get(key) else {
-            return Vec::new();
-        };
-        let Some(seg) = Segmentation::new(obj.record.object_len, &obj.record.profile) else {
-            return Vec::new();
-        };
-        let upload_roots = obj.record.symbol_roots.len();
-        (0..seg.count())
-            .filter(|&index| {
-                let need = seg
-                    .source_symbols(index)
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(2);
-                // Exclude unacknowledged repair shares from coverage arithmetic so
-                // a phantom pending repair cannot mask a real custody loss.
-                let mut sizes: Vec<u64> = obj
-                    .shares
-                    .iter()
-                    .filter(|s| {
-                        s.segment == index
-                            && (s.root < upload_roots
-                                || (s.status == ShareStatus::Confirmed
-                                    && obj.roots.get(s.root).is_some_and(|r| r.settled)))
-                    })
-                    .map(|s| u64::from(s.share.symbols))
-                    .collect();
-                sizes.sort_unstable_by(|a, b| b.cmp(a));
-                let total: u64 = sizes.iter().sum();
-                let mut f = 0u64;
-                let mut left = total;
-                for sz in &sizes {
-                    if left.saturating_sub(*sz) < need {
-                        break;
-                    }
-                    left -= sz;
-                    f += 1;
-                }
-                let lost = obj
-                    .shares
-                    .iter()
-                    .filter(|s| s.segment == index && s.lost)
-                    .count() as u64;
-                f > 0 && lost > 0 && lost >= (f / 2).max(1)
-            })
-            .collect()
+    pub fn object_view(&self, key: &ObjectKey) -> Option<View<'_>> {
+        self.objects.get(key).and_then(|o| self.view(o))
     }
 
-    /// `RecordRepair`: a Full repairer decoded the segment and placed new
-    /// symbols with new ESIs on new holders. The new shares start pending at
-    /// `epoch` (their three-epoch acknowledgment deadline begins here); the
-    /// lost shares they replace stay until every new share is confirmed.
-    ///
-    /// # Errors
-    ///
-    /// [`RegistryError::BadRepair`] when the segment needs no repair, the new
-    /// ESIs reuse an old one or overlap, the new symbols do not replace the
-    /// lost ones, or the cryptographic repair witness fails;
-    /// [`RegistryError::UnknownObject`].
-    pub fn record_repair(
-        &mut self,
-        key: &ObjectKey,
-        repair: SegmentRepair<'_>,
-        epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.record_repair_with_validators(
-            key,
-            repair,
-            None,
-            &BTreeMap::new(),
-            (crate::core::transaction::DEFAULT_CHAIN_ID, epoch),
-        )
+    /// The roots a reader checks symbols of `key` against.
+    #[must_use]
+    pub fn object_roots(&self, key: &ObjectKey) -> Option<ObjectRoots> {
+        self.objects
+            .get(key)
+            .map(|o| ObjectRoots::of(&o.record, &o.custody))
     }
 
-    /// Verify and record a segment repair from Merkle-proven live symbols.
-    ///
-    /// The legacy validator-attestation witness stays decodable for wire
-    /// compatibility, but is refused until it carries a seat- or stake-weighted
-    /// quorum certificate. A fixed signature count is not finality.
-    ///
-    /// Convenience: called by `super::tx::apply_with_validators_and_nft_owner` with the
-    /// consensus active Full validator key directory and by direct registry callers.
-    ///
-    /// A validator attestation is verified against the digest for `chain_id`,
-    /// so a quorum signed for one network cannot be replayed on another.
-    ///
-    /// # Errors
-    ///
-    /// [`RegistryError::BadRepair`] or [`RegistryError::UnknownObject`].
-    pub fn record_repair_with_validators(
-        &mut self,
-        key: &ObjectKey,
-        repair: SegmentRepair<'_>,
-        repairer: Option<&Address>,
-        validator_keys: &BTreeMap<Address, Vec<u8>>,
-        (_chain_id, epoch): (u64, u64),
-    ) -> Result<(), RegistryError> {
-        let SegmentRepair {
-            segment,
-            new_shares,
-            new_symbols,
-            new_root,
-            witness,
-        } = repair;
-        if !self.repairs_due(key).contains(&segment) {
-            return Err(RegistryError::BadRepair("segment needs no repair"));
-        }
-        // Compute current held custody bytes per declared-quota validator once so
-        // repair placements cannot force unlimited bytes onto a validator that
-        // declared a smaller (or zero) custody quota.
-        let held_by_validator: BTreeMap<Address, u64> = if self.validator_quotas.is_empty() {
-            BTreeMap::new()
-        } else {
-            let mut held = BTreeMap::new();
-            for other in self.objects.values() {
-                let sym_b = u64::from(other.record.profile.symbol_size);
-                for st in &other.shares {
-                    if !st.lost && self.validator_quotas.contains_key(&st.share.validator) {
-                        let bytes = u64::from(st.share.symbols).saturating_mul(sym_b);
-                        let entry = held.entry(st.share.validator).or_insert(0u64);
-                        *entry = entry.saturating_add(bytes);
-                    }
-                }
-            }
-            held
-        };
-        let obj = self
-            .objects
-            .get_mut(key)
-            .ok_or(RegistryError::UnknownObject)?;
-        let upload_roots = obj.record.symbol_roots.len();
-        // Refuse overlapping repairs while an earlier repair for this segment
-        // still has pending shares inside their 3-epoch acknowledgment window.
-        // Once that deadline passes, a silent recipient no longer blocks a fresh
-        // repair and its expired pending share is pruned when the new repair lands.
-        let is_expired_pending_repair = |s: &ShareState| {
-            s.segment == segment
-                && s.root >= upload_roots
-                && s.status == ShareStatus::Pending
-                && epoch.saturating_sub(s.assigned_epoch)
-                    >= super::custody::SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS
-        };
-        if obj.shares.iter().any(|s| {
-            s.segment == segment
-                && s.root >= upload_roots
-                && s.status == ShareStatus::Pending
-                && !s.lost
-                && epoch.saturating_sub(s.assigned_epoch)
-                    < super::custody::SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS
-        }) {
-            return Err(RegistryError::BadRepair(
-                "segment already has an unsettled repair",
-            ));
-        }
-        let seg_idx = usize::try_from(segment).map_err(|_| RegistryError::BadRepair("segment"))?;
-        let seg_layout = Segmentation::new(obj.record.object_len, &obj.record.profile)
-            .ok_or(RegistryError::BadRepair("invalid object profile"))?;
-        let seg_len = seg_layout
-            .len(segment)
-            .ok_or(RegistryError::BadRepair("segment out of bounds"))?;
-        let k_u64 = seg_layout
-            .source_symbols(segment)
-            .ok_or(RegistryError::BadRepair("segment out of bounds"))?;
-        let k_u32 = u32::try_from(k_u64).map_err(|_| RegistryError::BadRepair("ESI range"))?;
-        let first = *obj
-            .next_esi
-            .get(seg_idx)
-            .ok_or(RegistryError::BadRepair("segment"))?;
-        if first < k_u32 {
-            return Err(RegistryError::BadRepair("repair ESIs must exceed k"));
-        }
-        let mut sorted = new_shares;
-        sorted.sort_by_key(|s| s.first_esi);
-        let content_digest = obj.record.content_id.digest;
-        let existing_holders: BTreeSet<Address> = obj
-            .shares
-            .iter()
-            .filter(|s| s.segment == segment && !is_expired_pending_repair(s))
-            .map(|s| s.share.validator)
-            .collect();
-        let mut seen_new_holders = BTreeSet::new();
-        if let Some(rep) = repairer {
-            if !validator_keys.is_empty() && !validator_keys.contains_key(rep) {
-                return Err(RegistryError::BadRepair(
-                    "repairer is not an active consensus Full validator",
-                ));
-            }
-        }
-        let mut next = u64::from(first);
-        for s in &sorted {
-            if s.symbols == 0 || u64::from(s.first_esi) != next {
-                return Err(RegistryError::BadRepair(
-                    "new ESIs must be fresh and contiguous",
-                ));
-            }
-            if s.validator == [0u8; 32] {
-                return Err(RegistryError::BadRepair(
-                    "zero address cannot receive repair share",
-                ));
-            }
-            if self.declines.contains(&(content_digest, s.validator)) {
-                return Err(RegistryError::Declined);
-            }
-            if existing_holders.contains(&s.validator) || !seen_new_holders.insert(s.validator) {
-                return Err(RegistryError::BadRepair(
-                    "duplicate or already-holding repair validator",
-                ));
-            }
-            if !validator_keys.is_empty()
-                && s.class == Class::Full
-                && !validator_keys.contains_key(&s.validator)
-            {
-                return Err(RegistryError::BadRepair(
-                    "repair recipient is not an active consensus Full validator",
-                ));
-            }
-            if let Some(&quota) = self.validator_quotas.get(&s.validator) {
-                let add_bytes =
-                    u64::from(s.symbols).saturating_mul(u64::from(obj.record.profile.symbol_size));
-                let already = held_by_validator.get(&s.validator).copied().unwrap_or(0);
-                if already.saturating_add(add_bytes) > quota {
-                    return Err(RegistryError::BadRepair(
-                        "repair recipient custody quota exceeded",
-                    ));
-                }
-            }
-            next = next
-                .checked_add(u64::from(s.symbols))
-                .ok_or(RegistryError::BadRepair("ESI range"))?;
-        }
-        if next > u64::from(super::fountain::MAX_ESI) {
-            return Err(RegistryError::BadRepair("ESI range"));
-        }
-        let added = next - u64::from(first);
-        // Settled-or-upload roots only: a lost baseline share counts toward
-        // the deficit until its replacement repair root settles.
-        let is_settled_or_upload = |s: &ShareState, roots: &[SymbolRoot]| {
-            s.root < upload_roots || roots.get(s.root).is_some_and(|r| r.settled)
-        };
-        let lost: u64 = obj
-            .shares
-            .iter()
-            .filter(|s| s.segment == segment && s.lost && is_settled_or_upload(s, &obj.roots))
-            .map(|s| u64::from(s.share.symbols))
-            .sum();
-        // Subtract any already-confirmed live symbols belonging to an earlier
-        // unsettled partial repair root (whose other pending share expired) so
-        // retrying the repair replaces only the still-uncovered deficit.
-        let unsettled_confirmed_repair: u64 = obj
-            .shares
-            .iter()
-            .filter(|s| {
-                s.segment == segment
-                    && !is_settled_or_upload(s, &obj.roots)
-                    && s.status == ShareStatus::Confirmed
-                    && !s.lost
-            })
-            .map(|s| u64::from(s.share.symbols))
-            .sum();
-        let deficit = lost.saturating_sub(unsettled_confirmed_repair);
-        if deficit == 0 {
-            return Err(RegistryError::BadRepair("segment needs no repair"));
-        }
-        if added < deficit {
-            return Err(RegistryError::BadRepair("fewer new symbols than lost"));
-        }
-        if added > deficit {
-            return Err(RegistryError::BadRepair("more new symbols than lost"));
-        }
-        let count = u32::try_from(added).map_err(|_| RegistryError::BadRepair("ESI range"))?;
-        let symbol_bytes = usize::from(obj.record.profile.symbol_size);
-        let mut sorted_syms = new_symbols;
-        if sorted_syms.len() != count as usize {
-            return Err(RegistryError::BadRepair(
-                "new symbols count mismatch against shares",
-            ));
-        }
-        sorted_syms.sort_by_key(|s| s.esi);
-        let mut leaves = Vec::with_capacity(sorted_syms.len());
-        for (idx, sym) in sorted_syms.iter().enumerate() {
-            let expected_esi = first.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
-            if sym.segment != segment || sym.esi != expected_esi || sym.data.len() != symbol_bytes {
-                return Err(RegistryError::BadRepair(
-                    "repair symbol ESI, segment, or length mismatch",
-                ));
-            }
-            leaves.push((sym.esi, symbol_leaf(&sym.data)));
-        }
-        if symbol_root(&leaves) != new_root {
-            return Err(RegistryError::BadRepair(
-                "repair symbol root does not match supplied symbols",
-            ));
-        }
-        match witness {
-            RepairWitness::ProvenSymbols(proofs) => {
-                if proofs.is_empty() || proofs.len() > MAX_REPAIR_WITNESS_SYMBOLS {
-                    return Err(RegistryError::BadRepair(
-                        "invalid inline repair symbol witness count",
-                    ));
-                }
-                let mut seen_esis = BTreeSet::new();
-                let mut dec = SegmentDecoder::new(segment, seg_len, &obj.record.profile)
-                    .map_err(|_| RegistryError::BadRepair("repair decoder init failed"))?;
-                let mut meter =
-                    Meter::new(seg_len.saturating_mul(4).saturating_add(1 << 20), 1 << 20);
-                for p in proofs {
-                    let root_entry = obj
-                        .roots
-                        .get(usize::try_from(p.root_index).unwrap_or(usize::MAX))
-                        .ok_or(RegistryError::BadRepair("unknown repair witness root"))?;
-                    if root_entry.segment != segment {
-                        return Err(RegistryError::BadRepair(
-                            "repair witness root belongs to another segment",
-                        ));
-                    }
-                    if p.symbol.segment != segment || p.symbol.data.len() != symbol_bytes {
-                        return Err(RegistryError::BadRepair(
-                            "repair witness symbol segment or length mismatch",
-                        ));
-                    }
-                    let expected_esi = u64::from(root_entry.first_esi)
-                        .checked_add(p.position)
-                        .ok_or(RegistryError::BadRepair("repair witness position overflow"))?;
-                    if u64::from(p.symbol.esi) != expected_esi {
-                        return Err(RegistryError::BadRepair(
-                            "repair witness ESI does not match root position",
-                        ));
-                    }
-                    if !seen_esis.insert(p.symbol.esi) {
-                        return Err(RegistryError::BadRepair("duplicate ESI in repair witness"));
-                    }
-                    if !verify_symbol_root_path(
-                        root_entry.root,
-                        u64::from(root_entry.count),
-                        p.position,
-                        p.symbol.esi,
-                        symbol_leaf(&p.symbol.data),
-                        &p.root_path,
-                    ) {
-                        return Err(RegistryError::BadRepair(
-                            "repair witness symbol Merkle proof failed",
-                        ));
-                    }
-                    let _ = dec
-                        .push(p.symbol.clone(), &mut meter)
-                        .map_err(|_| RegistryError::BadRepair("bad repair witness symbol"))?;
-                }
-                let seg_bytes = dec.into_bytes().ok_or(RegistryError::BadRepair(
-                    "repair witness did not decode segment",
-                ))?;
-                let enc = SegmentEncoder::new(segment, &seg_bytes, &obj.record.profile)
-                    .map_err(|_| RegistryError::BadRepair("repair witness re-encode failed"))?;
-                let expected_syms = enc
-                    .repair_symbols(first - k_u32, count)
-                    .map_err(|_| RegistryError::BadRepair("repair symbol derivation failed"))?;
-                if expected_syms != sorted_syms {
-                    return Err(RegistryError::BadRepair(
-                        "repair symbols do not match reconstructed segment",
-                    ));
-                }
-            }
-            RepairWitness::ValidatorAttestations(_) => {
-                return Err(RegistryError::BadRepair(
-                    "validator repair attestations require a seat- or stake-weighted quorum certificate",
-                ));
-            }
-        }
-        // Drop any expired unacknowledged repair shares on this segment only
-        // after every validation check above has passed, and shrink any partial
-        // repair root's expected count to its already-confirmed live symbols so
-        // those confirmed symbols can retire their portion of the deficit once.
-        let mut expired_by_root: BTreeMap<usize, u32> = BTreeMap::new();
-        for s in &obj.shares {
-            if is_expired_pending_repair(s) {
-                let entry = expired_by_root.entry(s.root).or_insert(0);
-                *entry = entry.saturating_add(s.share.symbols);
-            }
-        }
-        obj.shares.retain(|s| !is_expired_pending_repair(s));
-        for (root_idx, pruned_syms) in expired_by_root {
-            if let Some(r) = obj.roots.get_mut(root_idx) {
-                if !r.settled {
-                    let confirmed_live: u32 = obj
-                        .shares
-                        .iter()
-                        .filter(|s| {
-                            s.root == root_idx && s.status == ShareStatus::Confirmed && !s.lost
-                        })
-                        .fold(0u32, |acc, s| acc.saturating_add(s.share.symbols));
-                    let _ = pruned_syms;
-                    if confirmed_live == 0 {
-                        r.settled = true;
-                    }
-                }
-            }
-        }
-        // Snapshot the lost baseline shares this repair replaces, skipping
-        // shares an earlier unsettled repair root already covers, so a loss
-        // marked after this record can never consume this root's budget.
-        let already_covered: BTreeSet<(Address, u32)> = obj
-            .repair_covers
-            .iter()
-            .filter(|(idx, _)| obj.roots.get(**idx).is_some_and(|r| !r.settled))
-            .flat_map(|(_, pairs)| pairs.iter().copied())
-            .collect();
-        let upload_root_count = obj.record.symbol_roots.len();
-        let mut covers: Vec<(Address, u32)> = Vec::new();
-        let mut cover_budget = u64::from(count);
-        for s in &obj.shares {
-            if s.segment != segment || !s.lost {
-                continue;
-            }
-            let is_baseline =
-                s.root < upload_root_count || obj.roots.get(s.root).is_some_and(|r| r.settled);
-            if !is_baseline {
-                continue;
-            }
-            let id = (s.share.validator, s.share.first_esi);
-            if already_covered.contains(&id) {
-                continue;
-            }
-            let need = u64::from(s.share.symbols);
-            if need <= cover_budget {
-                cover_budget -= need;
-                covers.push(id);
-            }
-        }
-        obj.roots.push(SymbolRoot {
-            segment,
-            root: new_root,
-            first_esi: first,
-            count,
-            settled: false,
-        });
-        let root = obj.roots.len() - 1;
-        if !covers.is_empty() {
-            obj.repair_covers.insert(root, covers);
-        }
-        for share in sorted {
-            obj.shares.push(ShareState {
-                segment,
-                share,
-                status: ShareStatus::Pending,
-                open_audit: None,
-                passes: 0,
-                misses: 0,
-                consecutive_misses: 0,
-                lost: false,
-                root,
-                assigned_epoch: epoch,
-            });
-        }
-        if let Some(n) = obj.next_esi.get_mut(seg_idx) {
-            *n = first.saturating_add(count);
-        }
-        Ok(())
-    }
-
-    /// Drop the lost shares covered by each newly confirmed repair root.
-    ///
-    /// Each repair root settles at most once and retires at most the number of
-    /// confirmed non-lost symbols it added, so a previously settled repair can
-    /// never silently erase subsequent share losses and a concurrent extra loss
-    /// stays marked `lost` until its own repair is confirmed.
-    /// Retire pending repair shares that remained unacknowledged past
-    /// `SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS`, across every segment of every
-    /// object (the proactive, all-segments counterpart of the lazy pruning
-    /// `record_repair` performs for the one segment it touches).
-    ///
-    /// A repair root whose pending shares are all pruned and that has no
-    /// confirmed live symbols left is marked `settled`; partially confirmed
-    /// roots stay unsettled so their confirmed symbols keep exact-budget
-    /// retirement. Returns how many shares were retired.
-    pub(crate) fn retire_unacknowledged_repairs(&mut self, epoch: u64) -> usize {
-        let mut retired = 0;
-        for obj in self.objects.values_mut() {
-            let upload_roots = obj.record.symbol_roots.len();
-            let is_retired = |s: &ShareState| {
-                s.root >= upload_roots
-                    && s.status == ShareStatus::Pending
-                    && epoch.saturating_sub(s.assigned_epoch)
-                        >= super::custody::SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS
-            };
-            let mut touched_roots: BTreeSet<usize> = BTreeSet::new();
-            for s in &obj.shares {
-                if is_retired(s) {
-                    touched_roots.insert(s.root);
-                }
-            }
-            if touched_roots.is_empty() {
-                continue;
-            }
-            let before = obj.shares.len();
-            obj.shares.retain(|s| !is_retired(s));
-            retired += before - obj.shares.len();
-            for root_idx in touched_roots {
-                if let Some(r) = obj.roots.get_mut(root_idx) {
-                    if r.settled {
-                        continue;
-                    }
-                    let confirmed_live: u64 = obj
-                        .shares
-                        .iter()
-                        .filter(|s| {
-                            s.root == root_idx && s.status == ShareStatus::Confirmed && !s.lost
-                        })
-                        .map(|s| u64::from(s.share.symbols))
-                        .sum();
-                    let has_open_pending = obj
-                        .shares
-                        .iter()
-                        .any(|s| s.root == root_idx && s.status != ShareStatus::Confirmed);
-                    if confirmed_live == 0 && !has_open_pending {
-                        r.settled = true;
-                    }
-                }
-            }
-        }
-        retired
-    }
-
-    pub fn settle_repairs(&mut self) -> usize {
-        let mut dropped = 0;
-        for obj in self.objects.values_mut() {
-            let upload_roots = obj.record.symbol_roots.len();
-            // Group ready (all-confirmed, unsettled) repair roots by segment.
-            let mut ready_by_seg: BTreeMap<u64, (Vec<usize>, u64)> = BTreeMap::new();
-            for (i, r) in obj.roots.iter().enumerate().skip(upload_roots) {
-                if r.settled || r.count == 0 {
-                    continue;
-                }
-                let has_pending = obj
-                    .shares
-                    .iter()
-                    .any(|s| s.root == i && s.status != ShareStatus::Confirmed && !s.lost);
-                if has_pending {
-                    continue;
-                }
-                let confirmed_symbols: u64 = obj
-                    .shares
-                    .iter()
-                    .filter(|s| s.root == i && s.status == ShareStatus::Confirmed && !s.lost)
-                    .map(|s| u64::from(s.share.symbols))
-                    .sum();
-                if confirmed_symbols > 0 && confirmed_symbols <= u64::from(r.count) {
-                    let entry = ready_by_seg.entry(r.segment).or_insert((Vec::new(), 0));
-                    entry.0.push(i);
-                    entry.1 = entry.1.saturating_add(confirmed_symbols);
-                }
-            }
-            if ready_by_seg.is_empty() {
-                continue;
-            }
-            // The lost shares the ready roots were recorded to replace: these
-            // are retired first, so a loss marked after a repair was recorded
-            // can never consume that repair's budget before the loss it was
-            // actually recorded for.
-            let covered_now: BTreeSet<(u64, Address, u32)> = ready_by_seg
-                .values()
-                .flat_map(|(indices, _)| indices.iter())
-                .filter_map(|&i| {
-                    let seg = obj.roots.get(i)?.segment;
-                    Some((seg, obj.repair_covers.get(&i)?))
-                })
-                .flat_map(|(seg, pairs)| pairs.iter().map(move |&(v, e)| (seg, v, e)))
-                .collect();
-            // Snapshot currently-settled root flags so we distinguish lost
-            // baseline shares (which consume repair budget) from lost shares of
-            // one of the roots settling right now (which never backed baseline
-            // coverage and can be cleaned up once spent == budget).
-            let mut retire_rem: BTreeMap<u64, u64> = BTreeMap::new();
-            let mut ready_roots_set: BTreeSet<usize> = BTreeSet::new();
-            for (&seg, (indices, budget)) in &ready_by_seg {
-                // Only settle a segment's ready roots once their pooled
-                // confirmed symbols fully retire an exact subset of lost
-                // baseline shares (consuming the entire budget so no repair
-                // symbol is ever wasted or double-counted). Covered losses
-                // consume the budget before uncovered ones.
-                let mut rem = *budget;
-                for pass in 0..2u8 {
-                    for s in &obj.shares {
-                        if s.segment != seg || !s.lost {
-                            continue;
-                        }
-                        let is_baseline = s.root < upload_roots
-                            || obj.roots.get(s.root).is_some_and(|r| r.settled);
-                        if !is_baseline {
-                            continue;
-                        }
-                        let covered = covered_now.contains(&(
-                            s.segment,
-                            s.share.validator,
-                            s.share.first_esi,
-                        ));
-                        if (pass == 0) != covered {
-                            continue;
-                        }
-                        let need = u64::from(s.share.symbols);
-                        if need <= rem {
-                            rem -= need;
-                        }
-                    }
-                }
-                if rem == 0 {
-                    retire_rem.insert(seg, *budget);
-                    for &idx in indices {
-                        ready_roots_set.insert(idx);
-                    }
-                }
-            }
-            if retire_rem.is_empty() {
-                continue;
-            }
-            // Decide the exact drop set in the same covered-first order the
-            // budget was proven against, then retain by index.
-            let mut drop_idx: BTreeSet<usize> = BTreeSet::new();
-            for (i, s) in obj.shares.iter().enumerate() {
-                if s.lost && ready_roots_set.contains(&s.root) {
-                    drop_idx.insert(i);
-                }
-            }
-            for pass in 0..2u8 {
-                for (i, s) in obj.shares.iter().enumerate() {
-                    if !s.lost || drop_idx.contains(&i) {
-                        continue;
-                    }
-                    let is_baseline =
-                        s.root < upload_roots || obj.roots.get(s.root).is_some_and(|r| r.settled);
-                    if !is_baseline {
-                        continue;
-                    }
-                    let covered =
-                        covered_now.contains(&(s.segment, s.share.validator, s.share.first_esi));
-                    if (pass == 0) != covered {
-                        continue;
-                    }
-                    let Some(rem) = retire_rem.get_mut(&s.segment) else {
-                        continue;
-                    };
-                    let need = u64::from(s.share.symbols);
-                    if need <= *rem {
-                        *rem -= need;
-                        drop_idx.insert(i);
-                    }
-                }
-            }
-            let before = obj.shares.len();
-            let mut walk = 0usize;
-            obj.shares.retain(|_| {
-                let keep = !drop_idx.contains(&walk);
-                walk += 1;
-                keep
-            });
-            for idx in ready_roots_set {
-                if let Some(r) = obj.roots.get_mut(idx) {
-                    r.settled = true;
-                }
-                obj.repair_covers.remove(&idx);
-            }
-            dropped += before - obj.shares.len();
-        }
-        dropped
+    /// The live shares of `segment` of `key`.
+    #[must_use]
+    pub fn segment_shares(&self, key: &ObjectKey, segment: u64) -> Vec<LiveShare> {
+        self.object_view(key)
+            .map(|v| v.live_shares(segment))
+            .unwrap_or_default()
     }
 
     /// The RPC read: one object, or one validator's shares.
@@ -3448,8 +3447,14 @@ impl BudRegistry {
                         "codec": o.record.codec,
                         "codec_name": bud_codec::registry::entry(o.record.codec).map_or("unknown", |row| row.name),
                         "symbols_per_segment": o.record.symbols_per_segment,
-                        "segments": o.record.symbol_roots.len(),
-                        "symbol_roots": o.roots.iter().map(|r| serde_json::json!({
+                        "segments": Segmentation::new(o.record.object_len, &o.record.profile).map_or(0, |s| s.count()),
+                        "segments_root": hex::encode(o.record.segments_root),
+                        "placement": o.custody.placement.map(|p| serde_json::json!({
+                            "epoch": p.epoch,
+                            "seed": hex::encode(p.seed),
+                            "directory": hex::encode(p.directory),
+                        })),
+                        "spaces": o.custody.spaces.iter().map(|r| serde_json::json!({
                             "segment": r.segment,
                             "root": hex::encode(r.root),
                             "first_esi": r.first_esi,
@@ -3498,113 +3503,138 @@ impl BudRegistry {
                 }
             }
             BudQuery::Placement(key) => {
-                if let Some(o) = self.objects.get(key) {
-                    let mut n_full: u64 = 0;
-                    let mut n_mobile: u64 = 0;
-                    let mut total_full_symbols: u64 = 0;
-                    let mut total_mobile_symbols: u64 = 0;
-                    let mut active_symbols: u64 = 0;
-                    let shares: Vec<serde_json::Value> = o
-                        .shares
-                        .iter()
-                        .map(|s| {
-                            if !s.lost {
-                                active_symbols =
-                                    active_symbols.saturating_add(u64::from(s.share.symbols));
-                                match s.share.class {
+                let Some(o) = self.objects.get(key) else {
+                    return self.query_json(&BudQuery::Object(*key));
+                };
+                let view = self.view(o);
+                let mut n_full: u64 = 0;
+                let mut n_mobile: u64 = 0;
+                let mut total_full_symbols: u64 = 0;
+                let mut total_mobile_symbols: u64 = 0;
+                let holders: Vec<serde_json::Value> = view
+                    .as_ref()
+                    .map(|v| {
+                        v.holder_symbols()
+                            .into_iter()
+                            .map(|(holder, (class, symbols))| {
+                                match class {
                                     Class::Full => {
-                                        n_full = n_full.saturating_add(1);
-                                        total_full_symbols = total_full_symbols
-                                            .saturating_add(u64::from(s.share.symbols));
+                                        n_full += 1;
+                                        total_full_symbols =
+                                            total_full_symbols.saturating_add(symbols);
                                     }
                                     Class::Mobile => {
-                                        n_mobile = n_mobile.saturating_add(1);
-                                        total_mobile_symbols = total_mobile_symbols
-                                            .saturating_add(u64::from(s.share.symbols));
+                                        n_mobile += 1;
+                                        total_mobile_symbols =
+                                            total_mobile_symbols.saturating_add(symbols);
                                     }
                                 }
-                            }
-                            serde_json::json!({
-                                "validator": hex::encode(s.share.validator),
-                                "class": match s.share.class {
-                                    Class::Full => "Full",
-                                    Class::Mobile => "Mobile",
-                                },
-                                "segment": s.segment,
-                                "first_esi": s.share.first_esi,
-                                "symbols": s.share.symbols,
-                                "root": s.root,
-                                "confirmed": s.status == ShareStatus::Confirmed,
-                                "lost": s.lost,
-                                "passes": s.passes,
-                                "misses": s.misses,
-                                "assigned_epoch": s.assigned_epoch,
-                            })
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "commitment": hex::encode(key),
-                        "status": "live",
-                        "content_digest": hex::encode(o.record.content_id.digest),
-                        "content_len": o.record.content_id.len,
-                        "sealed": o.record.content_id.kind == ContentIdKind::Sealed,
-                        "object_len": o.record.object_len,
-                        "symbol_size": o.record.profile.symbol_size,
-                        "segments": o.record.symbol_roots.len(),
-                        "custody_confirmed": o.custody_confirmed,
-                        "expires_at_epoch": o.expires_at,
-                        "repairs_due": self.repairs_due(key),
-                        "n_full": n_full,
-                        "n_mobile": n_mobile,
-                        "total_full_symbols": total_full_symbols,
-                        "total_mobile_symbols": total_mobile_symbols,
-                        "active_symbols": active_symbols,
-                        "user_physical_bytes": o.endowment.fee_record.user_physical_bytes,
-                        "decentralization_physical_bytes": o.endowment.fee_record.decentralization_physical_bytes,
-                        "total_physical_bytes": o.endowment.fee_record.total_physical_bytes(),
-                        "symbol_roots": o.roots.iter().map(|r| serde_json::json!({
-                            "segment": r.segment,
-                            "root": hex::encode(r.root),
-                            "first_esi": r.first_esi,
-                            "count": r.count,
-                        })).collect::<Vec<_>>(),
-                        "shares": shares,
-                    })
-                } else {
-                    self.query_json(&BudQuery::Object(*key))
-                }
-            }
-            BudQuery::Custody(validator) => {
-                let shares: Vec<serde_json::Value> = self
-                    .objects
-                    .iter()
-                    .flat_map(|(k, o)| {
-                        o.shares
-                            .iter()
-                            .filter(|s| s.share.validator == *validator)
-                            .map(move |s| {
                                 serde_json::json!({
-                                    "commitment": hex::encode(k),
-                                    "segment": s.segment,
-                                    "first_esi": s.share.first_esi,
-                                    "symbols": s.share.symbols,
-                                    "confirmed": s.status == ShareStatus::Confirmed,
-                                    "lost": s.lost,
-                                    "open_audit": s.open_audit.map(|(a, last)| serde_json::json!({
-                                        "position": a.position,
-                                        "sub_block": a.sub_block,
-                                        "last_epoch": last,
-                                    })),
-                                    "passes": s.passes,
-                                    "misses": s.misses,
+                                    "validator": hex::encode(holder),
+                                    "class": class_name(class),
+                                    "symbols": symbols,
+                                    "health": health_name(v.health(&holder)),
                                 })
                             })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let renewals: Vec<serde_json::Value> =
+                    o.custody.renewals.iter().map(|r| renewal_json(r)).collect();
+                serde_json::json!({
+                    "commitment": hex::encode(key),
+                    "status": "live",
+                    "content_digest": hex::encode(o.record.content_id.digest),
+                    "content_len": o.record.content_id.len,
+                    "sealed": o.record.content_id.kind == ContentIdKind::Sealed,
+                    "object_len": o.record.object_len,
+                    "symbol_size": o.record.profile.symbol_size,
+                    "segments": view.as_ref().map_or(0, View::segments),
+                    "segments_root": hex::encode(o.record.segments_root),
+                    "placed": o.custody.placement.is_some(),
+                    "due_epoch": o.custody.due_epoch,
+                    "custody_confirmed": o.custody_confirmed,
+                    "expires_at_epoch": o.expires_at,
+                    "repairs_due": self.repairs_due(key),
+                    "segments_at_risk": self.segments_at_risk(key),
+                    "n_full": n_full,
+                    "n_mobile": n_mobile,
+                    "total_full_symbols": total_full_symbols,
+                    "total_mobile_symbols": total_mobile_symbols,
+                    "active_symbols": total_full_symbols.saturating_add(total_mobile_symbols),
+                    "user_physical_bytes": o.endowment.fee_record.user_physical_bytes,
+                    "decentralization_physical_bytes": o.endowment.fee_record.decentralization_physical_bytes,
+                    "total_physical_bytes": o.endowment.fee_record.total_physical_bytes(),
+                    "holders": holders,
+                    "renewals": renewals,
+                })
+            }
+            BudQuery::Custody(validator) => {
+                let mut objects: Vec<serde_json::Value> = Vec::new();
+                for (k, o) in &self.objects {
+                    let Some(view) = self.view(o) else {
+                        continue;
+                    };
+                    let shares = view.holder_shares(validator);
+                    let assigned: Vec<&Renewal> = o
+                        .custody
+                        .renewals
+                        .iter()
+                        .filter(|r| !r.acked && r.share.validator == *validator)
+                        .collect();
+                    if shares.is_empty() && assigned.is_empty() {
+                        continue;
+                    }
+                    objects.push(serde_json::json!({
+                        "commitment": hex::encode(k),
+                        "health": health_name(view.health(validator)),
+                        "shares": shares.iter().map(|s| serde_json::json!({
+                            "segment": s.segment,
+                            "first_esi": s.share.first_esi,
+                            "symbols": s.share.symbols,
+                            "acked": s.acked,
+                        })).collect::<Vec<_>>(),
+                        "waiting": assigned.into_iter().map(renewal_json).collect::<Vec<_>>(),
+                        "open_audit": o.custody.audits.get(validator).map(|a| serde_json::json!({
+                            "segment": a.audit.segment,
+                            "position": a.audit.position,
+                            "sub_block": a.audit.sub_block,
+                            "deadline_epoch": a.deadline,
+                        })),
+                    }));
+                }
+                serde_json::json!({
+                    "validator": hex::encode(validator),
+                    "count": objects.len(),
+                    "earned_custody_rewards": self.validator_custody_credit(validator),
+                    "objects": objects,
+                })
+            }
+            BudQuery::Segment(key, segment) => {
+                let Some(o) = self.objects.get(key) else {
+                    return self.query_json(&BudQuery::Object(*key));
+                };
+                let roots = ObjectRoots::of(&o.record, &o.custody);
+                let shares: Vec<serde_json::Value> = self
+                    .segment_shares(key, *segment)
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "validator": hex::encode(s.share.validator),
+                            "class": class_name(s.share.class),
+                            "first_esi": s.share.first_esi,
+                            "symbols": s.share.symbols,
+                            "acked": s.acked,
+                            "renewal": s.renewal.is_some(),
+                        })
                     })
                     .collect();
                 serde_json::json!({
-                    "validator": hex::encode(validator),
-                    "count": shares.len(),
-                    "earned_custody_rewards": self.validator_custody_credit(validator),
+                    "commitment": hex::encode(key),
+                    "status": "live",
+                    "segment": segment,
+                    "symbol_size": o.record.profile.symbol_size,
+                    "roots": roots_json(&roots),
                     "shares": shares,
                 })
             }
@@ -3696,6 +3726,11 @@ impl BudRegistry {
             && self.validator_quotas.is_empty()
             && self.replacements.is_empty()
             && self.paid_views.is_empty()
+            && self.params == BudParams::default()
+            && self.directory.holders().is_empty()
+            && self.snapshots.is_empty()
+            && self.epoch == 0
+            && self.epoch_seed == [0u8; 32]
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -3815,7 +3850,72 @@ impl BudRegistry {
                 &[u8::from(pv.consumed)],
             ]);
         }
+        // Parameters and the custody directory are consensus state. Each
+        // folds only when it differs from the empty registry, so a registry
+        // without storage keeps its root.
+        if self.params != BudParams::default() {
+            let bytes = bincode::serialize(&self.params).unwrap_or_default();
+            fold(&[b"params", &bytes]);
+        }
+        if !self.directory.holders().is_empty() {
+            fold(&[b"directory", &self.directory.digest()]);
+        }
+        for digest in self.snapshots.keys() {
+            fold(&[b"snapshot", digest]);
+        }
+        if self.epoch != 0 || self.epoch_seed != [0u8; 32] {
+            fold(&[b"epoch", &self.epoch.to_le_bytes(), &self.epoch_seed]);
+        }
         acc
+    }
+}
+
+/// Test fixtures shared by the B.U.D. modules.
+#[cfg(test)]
+impl BudRegistry {
+    /// A directory of `n` Full custodians `[10 + i; 32]` with equal quota,
+    /// in domain 0.
+    pub(crate) fn full_directory(n: u8) -> Directory {
+        Directory::new(
+            (0..n)
+                .map(|i| super::placement::Holder {
+                    address: [10u8.wrapping_add(i); 32],
+                    class: Class::Full,
+                    quota_bytes: 1 << 40,
+                    domain: 0,
+                })
+                .collect(),
+        )
+    }
+
+    /// A registry whose directory holds `n` Full custodians
+    /// ([`Self::full_directory`]).
+    pub(crate) fn with_full_custodians(n: u8) -> Self {
+        let mut r = Self::default();
+        r.directory = Self::full_directory(n);
+        r
+    }
+
+    /// Run the epoch step at the seed epoch of a record registered at
+    /// `registered_at`, so its placement is drawn. Returns that epoch.
+    pub(crate) fn place_pending(&mut self, registered_at: u64) -> u64 {
+        let epoch = registered_at + self.params.placement.seed_lag_epochs;
+        let directory = self.directory.clone();
+        self.begin_epoch(epoch, [epoch as u8; 32], directory);
+        epoch
+    }
+
+    /// Acknowledge every first-placement holder of `key`.
+    pub(crate) fn ack_all(&mut self, key: &ObjectKey) {
+        let holders = self
+            .objects
+            .get(key)
+            .and_then(|o| self.view(o))
+            .map(|v| v.first_holders())
+            .unwrap_or_default();
+        for h in holders {
+            let _ = self.ack(key, &h);
+        }
     }
 }
 

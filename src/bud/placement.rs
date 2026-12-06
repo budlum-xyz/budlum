@@ -1,39 +1,45 @@
-//! Class-aware wide-stripe placement.
+//! Rule placement: which custodians hold which symbols of a segment.
 //!
-//! The symbols of one segment go to `n = n_F + n_M` validators: `n_F` Full
-//! shares of `s_F` symbols and `n_M` Mobile shares of `s_M` symbols. Every
-//! share holds distinct ESIs, and any `k + 2` symbols of the union rebuild the
-//! segment.
+//! Placement is a pure function of the object commitment, the segment index,
+//! the epoch seed and a snapshot of the custodian directory:
+//! `place_segment(commitment, segment, seed, directory, rule)`. Every node
+//! computes the same answer and no transaction carries it, so an uploader
+//! cannot pile shares onto holders it chose.
 //!
-//! The placement group is chosen by stake-weighted rendezvous hashing. Each
-//! candidate draws `h = H(segment key, validator)`; its score is
-//! `stake / -ln(u)` with `u = (h + 1) / 2^64`, which is the weighted
-//! rendezvous rule. The logarithm is a Q32 fixed-point `log2` computed with
-//! integers only, so every node ranks candidates identically. The choice is
-//! sticky: a joining or leaving validator only moves the shares it wins or
-//! held.
+//! * Order. Each holder draws `h = H(tag, seed, commitment, segment, holder)`
+//!   and is ranked by the weighted rendezvous rule: the score is
+//!   `-ln(u) / quota` with `u = (h + 1) / 2^64`, smaller first. The logarithm
+//!   is a Q32 fixed-point `log2` computed with integers only.
+//! * Fault base. With `n` Full holders the chain tolerates
+//!   `f = floor((n - 1) / 3)` of them failing: every Full holder takes
+//!   `s = ceil((k + 2) / (n - f))` symbols, so any `n - f` of them still hold
+//!   `k + 2`. Redundancy is `n / (n - f)`, at most 1.5x. Fewer than four Full
+//!   holders is refused.
+//! * Mobile shares are extra: they follow the Full shares in the symbol space
+//!   and never count towards the base.
+//! * Domain diversity. When the population allows, the members of one
+//!   consensus domain hold fewer than `k` symbols of a segment, so the loss of
+//!   a whole domain never takes a segment with it.
+//! * Repair space. The uploader commits `E_max` symbols of every segment
+//!   ([`repair_space`]). The first placement takes at most the first half;
+//!   repairs take fresh symbols from the rest.
 //!
-//! A candidate whose free quota is below one share is skipped. Diversity: one
-//! account holds at most `max(1, n / 64)` shares of a segment, and one network
-//! prefix (IPv4 /24 or IPv6 /48, from the presence signal) at most
-//! `max(2, n / 32)`. The network rule is a heuristic; the security argument
-//! rests on stake weight.
-//!
-//! The [`PlacementTable`] is a genesis parameter computed off chain from the
-//! class loss and availability rates. The consensus path only reads it, by
-//! integer comparison.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
+//! Which seed: a record registered in epoch `e` is placed with the seed of
+//! epoch `e + 3` (the epoch seed is derived from reveals two epochs back), so
+//! the uploader cannot know its holders while it chooses content or salt.
 
 use crate::core::hash::hash_fields_bytes;
 
 /// Rendezvous draw tag.
-pub const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V1";
+pub const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V2";
+/// Directory snapshot digest tag.
+pub const DIRECTORY_TAG: &[u8] = b"BDLM_BUD_DIRECTORY_V1";
 
-/// Mobile symbol share floor (`phi = 30%`, expressed in thousandths `300 / 1000`,
-/// Section 6.9.2 TESTNET-DEFAULT).
-pub const MOBILE_SYMBOL_FLOOR_MILLI: u64 = 300;
+/// The weight a Full custodian is drawn with when it declared less: a Full
+/// validator runs a server, so its declared quota is never read below 1 TiB.
+pub const FULL_QUOTA_FLOOR_BYTES: u64 = 1 << 40;
 
-/// The validator class as placement sees it.
+/// The custodian class as placement sees it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -44,24 +50,16 @@ pub enum Class {
     Mobile,
 }
 
-/// One placement candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Candidate {
-    /// Validator address.
-    pub validator: [u8; 32],
-    /// The owning account (several validators may share one).
-    pub account: [u8; 32],
-    /// Class.
-    pub class: Class,
-    /// Stake, the rendezvous weight. Zero stake is never chosen.
-    pub stake: u64,
-    /// Declared quota left, in bytes.
-    pub free_quota_bytes: u64,
-    /// Network prefix key from the presence signal, if known.
-    pub network: Option<[u8; 8]>,
+impl Class {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Mobile => 1,
+        }
+    }
 }
 
-/// One custody share of the placement.
+/// One custody share: a holder and a contiguous ESI range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Share {
     /// The holder.
@@ -70,233 +68,165 @@ pub struct Share {
     pub class: Class,
     /// First ESI of the share.
     pub first_esi: u32,
-    /// Number of consecutive ESIs.
+    /// Number of symbols.
     pub symbols: u32,
 }
 
-/// One row of the placement table.
+/// One custodian as a directory snapshot lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Holder {
+    /// Address.
+    pub address: [u8; 32],
+    /// Class, from the directory, never from a transaction.
+    pub class: Class,
+    /// Declared custody quota in bytes: the weight of the draw.
+    pub quota_bytes: u64,
+    /// The consensus domain the holder belongs to.
+    pub domain: u32,
+}
+
+/// A snapshot of the custodian directory: every class, ordered by address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Directory {
+    holders: Vec<Holder>,
+}
+
+impl Directory {
+    /// A snapshot of `holders`: ordered by address, one entry per address,
+    /// holders without quota dropped.
+    #[must_use]
+    pub fn new(mut holders: Vec<Holder>) -> Self {
+        holders.retain(|h| h.quota_bytes > 0);
+        holders.sort_by(|a, b| a.address.cmp(&b.address));
+        holders.dedup_by(|a, b| a.address == b.address);
+        Self { holders }
+    }
+
+    /// The holders, ordered by address.
+    #[must_use]
+    pub fn holders(&self) -> &[Holder] {
+        &self.holders
+    }
+
+    /// The custodian at `address`, with its class.
+    #[must_use]
+    pub fn get_custodian(&self, address: &[u8; 32]) -> Option<&Holder> {
+        self.index_of(address).and_then(|i| self.holders.get(i))
+    }
+
+    /// The index of `address` in the snapshot.
+    #[must_use]
+    pub fn index_of(&self, address: &[u8; 32]) -> Option<usize> {
+        self.holders
+            .binary_search_by(|h| h.address.cmp(address))
+            .ok()
+    }
+
+    /// The number of Full holders.
+    #[must_use]
+    pub fn full_count(&self) -> usize {
+        self.holders
+            .iter()
+            .filter(|h| h.class == Class::Full)
+            .count()
+    }
+
+    /// The digest the objects placed under this snapshot refer to.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut acc =
+            hash_fields_bytes(&[DIRECTORY_TAG, &(self.holders.len() as u64).to_le_bytes()]);
+        for h in &self.holders {
+            acc = hash_fields_bytes(&[
+                DIRECTORY_TAG,
+                &acc,
+                &h.address,
+                &[h.class.tag()],
+                &h.quota_bytes.to_le_bytes(),
+                &h.domain.to_le_bytes(),
+            ]);
+        }
+        acc
+    }
+}
+
+/// The bounds placement runs with: from the chain parameters and the
+/// record's committed symbol space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlacementRow {
-    /// Full shares.
-    pub n_full: u32,
-    /// Symbols per Full share.
-    pub s_full: u32,
-    /// Mobile shares.
-    pub n_mobile: u32,
-    /// Symbols per Mobile share.
-    pub s_mobile: u32,
+pub struct Rule {
+    /// Fewest Full holders.
+    pub min_full: u32,
+    /// Most Full holders of one segment.
+    pub max_full: u32,
+    /// Most Mobile holders of one segment.
+    pub max_mobile: u32,
+    /// Committed symbols per segment (`E_max`).
+    pub space: u32,
 }
 
-impl PlacementRow {
-    /// Total symbols of a segment.
+impl Rule {
+    /// The rule of `params` over a committed space of `space` symbols.
     #[must_use]
-    pub const fn total_symbols(&self) -> u64 {
-        (self.n_full as u64 * self.s_full as u64)
-            .saturating_add(self.n_mobile as u64 * self.s_mobile as u64)
-    }
-
-    /// Redundancy in thousandths: `total / k`.
-    #[must_use]
-    pub const fn redundancy_milli(&self, k: u32) -> u64 {
-        if k == 0 {
-            return 0;
+    pub const fn new(params: &super::params::PlacementParams, space: u32) -> Self {
+        Self {
+            min_full: params.min_full_holders,
+            max_full: params.max_full_holders,
+            max_mobile: params.max_mobile_holders,
+            space,
         }
-        let total = self.n_full as u128 * self.s_full as u128
-            + self.n_mobile as u128 * self.s_mobile as u128;
-        let scaled = total * 1000 / (k as u128);
-        if scaled > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            scaled as u64
-        }
-    }
-
-    /// Symbols the Full shares hold on their own.
-    #[must_use]
-    pub const fn full_only_symbols(&self) -> u64 {
-        self.n_full as u64 * self.s_full as u64
-    }
-
-    /// Whether the segment survives every Mobile validator leaving at once:
-    /// the Full shares alone hold `k + 2` symbols.
-    #[must_use]
-    pub const fn survives_mobile_exit(&self, k: u32) -> bool {
-        self.full_only_symbols() >= k as u64 + 2
-    }
-
-    /// The Mobile share of the symbols, in thousandths.
-    #[must_use]
-    pub const fn mobile_share_milli(&self) -> u64 {
-        let mobile = self.n_mobile as u128 * self.s_mobile as u128;
-        let total = self.n_full as u128 * self.s_full as u128 + mobile;
-        if total == 0 {
-            return 0;
-        }
-        (mobile * 1000 / total) as u64
     }
 }
 
-/// Why a placement was refused.
+/// Why a segment cannot be placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementError {
-    /// No table row fits the candidates.
-    NoRow,
-    /// A row cannot rebuild the segment (`total < k + 2`).
-    RowTooSmall,
-    /// Fewer eligible candidates of a class than the row needs.
-    NotEnough { class: Class, want: u32, got: u32 },
-    /// The ESIs would leave the RFC 6330 range.
-    EsiOverflow,
-}
-
-/// The placement table: rows by network size and class mix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlacementTable {
-    /// Source symbols per segment the rows are computed for.
-    pub k: u32,
-    /// The rows.
-    pub rows: Vec<PlacementRow>,
-}
-
-impl PlacementTable {
-    /// The TESTNET-DEFAULT table for `k = 4096` (a computation, not a
-    /// measurement; the off-chain tool recomputes it from measured rates).
-    #[must_use]
-    pub fn testnet_default() -> Self {
-        let r = |n_full, s_full, n_mobile, s_mobile| PlacementRow {
-            n_full,
-            s_full,
-            n_mobile,
-            s_mobile,
-        };
-        Self {
-            k: 4096,
-            rows: vec![
-                r(8, 443, 256, 13),
-                r(16, 456, 0, 0),
-                r(16, 242, 256, 8),
-                r(32, 171, 0, 0),
-                r(32, 116, 256, 7),
-                r(64, 76, 0, 0),
-                r(64, 54, 512, 4),
-                r(128, 36, 0, 0),
-                r(128, 26, 1024, 2),
-            ],
-        }
-    }
-
-    /// Check every row rebuilds a segment with valid non-empty shares and bounded ESIs.
-    ///
-    /// # Errors
-    ///
-    /// [`PlacementError::RowTooSmall`] or [`PlacementError::EsiOverflow`].
-    pub fn validate(&self) -> Result<(), PlacementError> {
-        if self.k == 0 || self.rows.is_empty() {
-            return Err(PlacementError::RowTooSmall);
-        }
-        let need = u64::from(self.k) + 2;
-        if need > u64::from(super::fountain::MAX_ESI) {
-            return Err(PlacementError::EsiOverflow);
-        }
-        for r in &self.rows {
-            if (r.n_full > 0 && r.s_full == 0)
-                || (r.n_mobile > 0 && r.s_mobile == 0)
-                || r.total_symbols() < need
-            {
-                return Err(PlacementError::RowTooSmall);
-            }
-            if r.total_symbols() > u64::from(super::fountain::MAX_ESI) {
-                return Err(PlacementError::EsiOverflow);
-            }
-        }
-        Ok(())
-    }
-
-    /// The row for `full` and `mobile` eligible candidates: the largest
-    /// `n_full` that fits, then the largest `n_mobile` that fits.
-    #[must_use]
-    pub fn lookup(&self, full: u32, mobile: u32) -> Option<PlacementRow> {
-        self.rows
-            .iter()
-            .filter(|r| r.n_full <= full && r.n_mobile <= mobile)
-            .max_by_key(|r| (r.n_full, r.n_mobile))
-            .copied()
-    }
-
-    /// Lookup with the Section 6.13 network-shrink fallback: if the active Full
-    /// validator count drops below every table bucket (down to `full == 1`),
-    /// each remaining Full validator holds `ceil((k + 2) / full)` symbols so a
-    /// single surviving Full validator still holds at least `k + 2` symbols.
-    #[must_use]
-    pub fn lookup_with_shrink(&self, full: u32, mobile: u32) -> Option<PlacementRow> {
-        if self.k == 0 {
-            return None;
-        }
-        let need = u64::from(self.k).saturating_add(2);
-        if need > u64::from(super::fountain::MAX_ESI) {
-            return None;
-        }
-        if let Some(row) = self.lookup(full, mobile) {
-            if row.total_symbols() >= need
-                && row.total_symbols() <= u64::from(super::fountain::MAX_ESI)
-                && (row.n_full == 0 || row.s_full > 0)
-                && (row.n_mobile == 0 || row.s_mobile > 0)
-            {
-                return Some(row);
-            }
-        }
-        if full == 0 {
-            return None;
-        }
-        let per_full_u64 = need.div_ceil(u64::from(full));
-        let s_full = u32::try_from(per_full_u64).ok()?;
-        let row = PlacementRow {
-            n_full: full,
-            s_full,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        if row.total_symbols() > u64::from(super::fountain::MAX_ESI) {
-            return None;
-        }
-        Some(row)
-    }
-
-    /// Split physical bytes per segment into `(user_physical_bytes, decentralization_physical_bytes)`
-    /// per Section 6.9.5:
-    /// - `user_physical_bytes` is the cost-optimal Full-only row's physical byte
-    ///   footprint when a matching `(n_full, 0)` bucket exists (or the chosen
-    ///   row itself when Mobile makes early-testnet placement cheaper).
-    /// - `decentralization_physical_bytes` is the extra physical byte footprint
-    ///   introduced by the `phi = 30%` Mobile symbol floor, paid from the Network
-    ///   Security Pool rather than by the uploader.
-    #[must_use]
-    pub fn physical_bytes_split(
-        &self,
+    /// Fewer Full holders than the fault base needs.
+    NotEnoughHolders {
+        /// Full holders in the snapshot.
         full: u32,
-        mobile: u32,
-        symbol_size: u32,
-    ) -> Option<(u64, u64)> {
-        let chosen = self.lookup_with_shrink(full, mobile)?;
-        let total_bytes = chosen
-            .total_symbols()
-            .saturating_mul(u64::from(symbol_size));
-        if chosen.n_mobile == 0 {
-            return Some((total_bytes, 0));
-        }
-        let baseline_bytes = self
-            .lookup(chosen.n_full, 0)
-            .map_or(total_bytes, |full_only| {
-                full_only
-                    .total_symbols()
-                    .saturating_mul(u64::from(symbol_size))
-            });
-        if total_bytes > baseline_bytes {
-            Some((baseline_bytes, total_bytes - baseline_bytes))
-        } else {
-            Some((total_bytes, 0))
-        }
+        /// Full holders the rule needs.
+        needed: u32,
+    },
+    /// The committed space cannot take the first placement in its first half.
+    SpaceTooSmall {
+        /// Symbols the first placement needs.
+        needed: u64,
+        /// Committed symbols.
+        space: u32,
+    },
+    /// The segment has no source symbols.
+    EmptySegment,
+}
+
+/// The fault base of `n` Full holders over `k` source symbols: the tolerated
+/// failures `f = floor((n - 1) / 3)` and the symbols per holder
+/// `s = ceil((k + 2) / (n - f))`.
+#[must_use]
+pub const fn fault_base(n: u32, k: u32) -> (u32, u32) {
+    if n == 0 {
+        return (0, 0);
     }
+    let f = (n - 1) / 3;
+    let s = (k + 2).div_ceil(n - f);
+    (f, s)
+}
+
+/// The largest Full range a first placement takes, over every network size
+/// from four Full holders to `max_full`.
+#[must_use]
+pub fn base_bound(k: u32, max_full: u32) -> u64 {
+    (4..=max_full.max(4))
+        .map(|n| u64::from(n) * u64::from(fault_base(n, k).1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The symbols an uploader commits for a segment of `k` source symbols
+/// (`E_max`): `multiplier * k`, and never less than twice the largest first
+/// placement, so repairs always have room.
+#[must_use]
+pub fn repair_space(k: u32, multiplier: u32, max_full: u32) -> u64 {
+    (u64::from(multiplier) * u64::from(k)).max(2 * base_bound(k, max_full))
 }
 
 /// `log2(x)` in Q32 fixed point for `x >= 1`, integers only.
@@ -323,578 +253,387 @@ fn log2_q32(x: u128) -> u64 {
 }
 
 /// `-log2(u)` in Q32 for `u = (h + 1) / 2^64`; at least 1 so no score is
-/// infinite.
+/// zero.
 fn neg_log2_unit_q32(h: u64) -> u64 {
     let v = u128::from(h) + 1;
     ((64u64 << 32).saturating_sub(log2_q32(v))).max(1)
 }
 
-fn draw(segment_key: &[u8; 32], validator: &[u8; 32]) -> u64 {
-    let h = hash_fields_bytes(&[PLACEMENT_TAG, segment_key, validator]);
+fn draw(seed: &[u8; 32], commitment: &[u8; 32], segment: u64, holder: &[u8; 32]) -> u64 {
+    let h = hash_fields_bytes(&[
+        PLACEMENT_TAG,
+        seed,
+        commitment,
+        &segment.to_le_bytes(),
+        holder,
+    ]);
     let mut b = [0u8; 8];
     b.copy_from_slice(h.get(..8).unwrap_or(&[0u8; 8]));
     u64::from_le_bytes(b)
 }
 
-/// A candidate with its rendezvous score `stake / l`.
-#[derive(Clone, Copy)]
-struct Ranked {
-    c: Candidate,
-    l: u64,
+/// The weighted rendezvous order of the `class` holders of `directory` for
+/// one segment, best first, as indices into the snapshot.
+#[must_use]
+pub fn rank(
+    seed: &[u8; 32],
+    commitment: &[u8; 32],
+    segment: u64,
+    directory: &Directory,
+    class: Class,
+) -> Vec<usize> {
+    let mut scored: Vec<(u64, u64, usize)> = directory
+        .holders
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.class == class && h.quota_bytes > 0)
+        .map(|(i, h)| {
+            (
+                neg_log2_unit_q32(draw(seed, commitment, segment, &h.address)),
+                h.quota_bytes,
+                i,
+            )
+        })
+        .collect();
+    // Smaller -ln(u) / quota first: compare l_a * q_b with l_b * q_a.
+    scored.sort_by(|a, b| {
+        let left = u128::from(a.0) * u128::from(b.1);
+        let right = u128::from(b.0) * u128::from(a.1);
+        left.cmp(&right).then(a.2.cmp(&b.2))
+    });
+    scored.into_iter().map(|(_, _, i)| i).collect()
 }
 
-impl Ranked {
-    /// `self` ranks before `other`: higher `stake / l`, ties by address.
-    fn before(&self, other: &Self) -> core::cmp::Ordering {
-        let a = u128::from(self.c.stake) * u128::from(other.l);
-        let b = u128::from(other.c.stake) * u128::from(self.l);
-        b.cmp(&a).then(self.c.validator.cmp(&other.c.validator))
+/// The first placement of one segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentPlacement {
+    /// Full shares in ESI order, then Mobile shares.
+    pub shares: Vec<Share>,
+    /// Full holders of the segment (`n`).
+    pub full: u32,
+    /// Tolerated Full failures (`f`).
+    pub faults: u32,
+    /// Symbols per holder (`s`).
+    pub per_holder: u32,
+}
+
+impl SegmentPlacement {
+    /// The first ESI no share of the first placement uses.
+    #[must_use]
+    pub fn end_esi(&self) -> u32 {
+        self.shares
+            .iter()
+            .map(|s| s.first_esi.saturating_add(s.symbols))
+            .max()
+            .unwrap_or(0)
     }
 }
 
-/// The rendezvous order of `candidates` for `segment_key`, best first.
-/// Zero-stake candidates are dropped and duplicate validator entries are
-/// deduplicated so each validator appears at most once.
-#[must_use]
-pub fn rank(segment_key: &[u8; 32], candidates: &[Candidate]) -> Vec<Candidate> {
-    let mut ranked: Vec<Ranked> = candidates
-        .iter()
-        .filter(|c| c.stake > 0)
-        .map(|c| Ranked {
-            c: *c,
-            l: neg_log2_unit_q32(draw(segment_key, &c.validator)),
-        })
-        .collect();
-    ranked.sort_by(Ranked::before);
-    let mut seen_validators: std::collections::BTreeSet<[u8; 32]> = Default::default();
-    ranked
-        .into_iter()
-        .filter(|r| seen_validators.insert(r.c.validator))
-        .map(|r| r.c)
-        .collect()
-}
-
-/// The segment key: the object commitment and the segment index.
-#[must_use]
-pub fn segment_key(object_commitment: &[u8; 32], segment: u64) -> [u8; 32] {
-    hash_fields_bytes(&[PLACEMENT_TAG, object_commitment, &segment.to_le_bytes()])
-}
-
-/// Place one segment.
-///
-/// `symbol_size` sizes a share against each candidate's free quota. Full
-/// shares take the lowest ESIs, in rank order, then the Mobile shares.
+/// Place one segment of `k` source symbols.
 ///
 /// # Errors
 ///
-/// [`PlacementError`] when the row is too small, a class has too few
-/// eligible candidates, or the ESIs overflow.
-pub fn place(
-    segment_key: &[u8; 32],
-    candidates: &[Candidate],
-    row: &PlacementRow,
+/// [`PlacementError::NotEnoughHolders`] below the Full minimum,
+/// [`PlacementError::SpaceTooSmall`] when the committed space cannot take the
+/// Full base in its first half, [`PlacementError::EmptySegment`] for `k = 0`.
+pub fn place_segment(
+    seed: &[u8; 32],
+    commitment: &[u8; 32],
+    segment: u64,
     k: u32,
-    symbol_size: u32,
-) -> Result<Vec<Share>, PlacementError> {
-    if k == 0
-        || symbol_size == 0
-        || (row.n_full > 0 && row.s_full == 0)
-        || (row.n_mobile > 0 && row.s_mobile == 0)
-        || row.total_symbols() < u64::from(k) + 2
+    directory: &Directory,
+    rule: &Rule,
+) -> Result<SegmentPlacement, PlacementError> {
+    if k == 0 {
+        return Err(PlacementError::EmptySegment);
+    }
+    let full_ranked = rank(seed, commitment, segment, directory, Class::Full);
+    let available = u32::try_from(full_ranked.len()).unwrap_or(u32::MAX);
+    let needed = rule.min_full.max(4);
+    if available < needed {
+        return Err(PlacementError::NotEnoughHolders {
+            full: available,
+            needed,
+        });
+    }
+    let n = available.min(rule.max_full.max(needed));
+    let (f, s) = fault_base(n, k);
+    let base = u64::from(n) * u64::from(s);
+    let half = u64::from(rule.space) / 2;
+    if base > half {
+        return Err(PlacementError::SpaceTooSmall {
+            needed: base.saturating_mul(2),
+            space: rule.space,
+        });
+    }
+    // Domain diversity: a domain keeps fewer than k symbols while the
+    // population allows; the rest fill in rank order.
+    let per_domain = if s == 0 { u32::MAX } else { (k - 1) / s };
+    let mut chosen: Vec<usize> = Vec::with_capacity(n as usize);
+    let mut deferred: Vec<usize> = Vec::new();
+    let mut members: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for &i in &full_ranked {
+        if chosen.len() as u32 == n {
+            break;
+        }
+        let Some(h) = directory.holders.get(i) else {
+            continue;
+        };
+        let count = members.entry(h.domain).or_insert(0);
+        if *count >= per_domain {
+            deferred.push(i);
+            continue;
+        }
+        *count += 1;
+        chosen.push(i);
+    }
+    for i in deferred {
+        if chosen.len() as u32 == n {
+            break;
+        }
+        chosen.push(i);
+    }
+    // ESIs follow rank order.
+    let order: std::collections::BTreeMap<usize, usize> = full_ranked
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| (i, pos))
+        .collect();
+    chosen.sort_by_key(|i| order.get(i).copied().unwrap_or(usize::MAX));
+    let mut shares = Vec::with_capacity(chosen.len());
+    let mut next: u32 = 0;
+    for i in chosen {
+        let Some(h) = directory.holders.get(i) else {
+            continue;
+        };
+        shares.push(Share {
+            validator: h.address,
+            class: Class::Full,
+            first_esi: next,
+            symbols: s,
+        });
+        next = next.saturating_add(s);
+    }
+    // Mobile shares: extra redundancy after the base, inside the first half.
+    let room = half.saturating_sub(u64::from(next)) / u64::from(s.max(1));
+    let mobile_slots = u64::from(rule.max_mobile).min(room);
+    for i in rank(seed, commitment, segment, directory, Class::Mobile)
+        .into_iter()
+        .take(usize::try_from(mobile_slots).unwrap_or(0))
     {
-        return Err(PlacementError::RowTooSmall);
+        let Some(h) = directory.holders.get(i) else {
+            continue;
+        };
+        shares.push(Share {
+            validator: h.address,
+            class: Class::Mobile,
+            first_esi: next,
+            symbols: s,
+        });
+        next = next.saturating_add(s);
     }
-    if row.total_symbols() > u64::from(super::fountain::MAX_ESI) {
-        return Err(PlacementError::EsiOverflow);
+    Ok(SegmentPlacement {
+        shares,
+        full: n,
+        faults: f,
+        per_holder: s,
+    })
+}
+
+/// The holder a lost share of a segment moves to: the best-ranked holder of
+/// the same class (a Full holder when no Mobile one is left) that is not in
+/// `exclude`. `seed` is the seed of the epoch the loss is final in.
+#[must_use]
+pub fn renewal_holder(
+    seed: &[u8; 32],
+    commitment: &[u8; 32],
+    segment: u64,
+    directory: &Directory,
+    class: Class,
+    exclude: &[[u8; 32]],
+) -> Option<Holder> {
+    let pick = |c: Class| {
+        rank(seed, commitment, segment, directory, c)
+            .into_iter()
+            .filter_map(|i| directory.holders.get(i).copied())
+            .find(|h| !exclude.contains(&h.address))
+    };
+    match class {
+        Class::Full => pick(Class::Full),
+        Class::Mobile => pick(Class::Mobile).or_else(|| pick(Class::Full)),
     }
-    let n = row.n_full.saturating_add(row.n_mobile);
-    let account_cap = (n / 64).max(1);
-    let network_cap = (n / 32).max(2);
-    let ordered = rank(segment_key, candidates);
-    let mut seen_validators: std::collections::BTreeSet<[u8; 32]> = Default::default();
-    let mut per_account: std::collections::BTreeMap<[u8; 32], u32> = Default::default();
-    let mut per_network: std::collections::BTreeMap<[u8; 8], u32> = Default::default();
-    let mut shares = Vec::new();
-    let mut next_esi: u32 = 0;
-    for (class, want, per) in [
-        (Class::Full, row.n_full, row.s_full),
-        (Class::Mobile, row.n_mobile, row.s_mobile),
-    ] {
-        let share_bytes = u64::from(per) * u64::from(symbol_size);
-        let mut got = 0u32;
-        for c in ordered.iter().filter(|c| c.class == class) {
-            if got == want {
-                break;
-            }
-            if seen_validators.contains(&c.validator) || c.free_quota_bytes < share_bytes {
-                continue;
-            }
-            let acc = per_account.entry(c.account).or_insert(0);
-            if *acc >= account_cap {
-                continue;
-            }
-            if let Some(net) = c.network {
-                if per_network.get(&net).copied().unwrap_or(0) >= network_cap {
-                    continue;
-                }
-                *per_network.entry(net).or_insert(0) += 1;
-            }
-            seen_validators.insert(c.validator);
-            *acc += 1;
-            shares.push(Share {
-                validator: c.validator,
-                class,
-                first_esi: next_esi,
-                symbols: per,
-            });
-            next_esi = next_esi
-                .checked_add(per)
-                .ok_or(PlacementError::EsiOverflow)?;
-            got += 1;
-        }
-        if got < want {
-            return Err(PlacementError::NotEnough { class, want, got });
-        }
-    }
-    Ok(shares)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn cand(i: u32, class: Class, stake: u64) -> Candidate {
-        let mut v = [0u8; 32];
-        v[..4].copy_from_slice(&i.to_le_bytes());
-        Candidate {
-            validator: v,
-            account: v,
+    fn holder(b: u8, class: Class, domain: u32) -> Holder {
+        Holder {
+            address: [b; 32],
             class,
-            stake,
-            free_quota_bytes: u64::MAX,
-            network: None,
+            quota_bytes: 1 << 40,
+            domain,
         }
     }
 
-    fn pool(full: u32, mobile: u32) -> Vec<Candidate> {
-        (0..full)
-            .map(|i| cand(i, Class::Full, 1000))
-            .chain((0..mobile).map(|i| cand(100_000 + i, Class::Mobile, 10)))
-            .collect()
+    fn full(n: u8) -> Directory {
+        Directory::new((1..=n).map(|b| holder(b, Class::Full, 0)).collect())
     }
 
-    #[test]
-    fn log2_fixed_point_is_exact_on_powers_and_close_elsewhere() {
-        assert_eq!(log2_q32(1), 0);
-        assert_eq!(log2_q32(1 << 40), 40u64 << 32);
-        // log2(3) = 1.584962500721156...
-        let l3 = log2_q32(3) as f64 / (1u64 << 32) as f64;
-        assert!((l3 - 1.584_962_500_721_156).abs() < 1e-8, "{l3}");
-        assert_eq!(neg_log2_unit_q32(u64::MAX), 1, "never an infinite score");
-        assert_eq!(neg_log2_unit_q32(0), 64u64 << 32);
-    }
+    const RULE: Rule = Rule {
+        min_full: 4,
+        max_full: 128,
+        max_mobile: 1024,
+        space: 16_384,
+    };
 
     #[test]
-    fn testnet_table_rows_rebuild_and_match_the_computation() {
-        let t = PlacementTable::testnet_default();
-        assert!(t.validate().is_ok());
-        let first = t.rows[0];
-        assert_eq!(first.redundancy_milli(t.k), 1677);
-        assert_eq!(first.mobile_share_milli(), 484);
-        assert_eq!(t.lookup(8, 300), Some(first));
-        assert_eq!(t.lookup(20, 0), Some(t.rows[1]));
-        assert_eq!(t.lookup(40, 300), Some(t.rows[4]));
-        assert_eq!(t.lookup(7, 1000), None);
-        let mut bad = t.clone();
-        bad.rows.push(PlacementRow {
-            n_full: 1,
-            s_full: 10,
-            n_mobile: 0,
-            s_mobile: 0,
-        });
-        assert_eq!(bad.validate(), Err(PlacementError::RowTooSmall));
-    }
-
-    #[test]
-    fn mobile_exit_survival_is_measured_per_row() {
-        let t = PlacementTable::testnet_default();
-        let failing: Vec<_> = t
-            .rows
-            .iter()
-            .filter(|r| !r.survives_mobile_exit(t.k))
-            .collect();
-        // The mixed rows of the default table do not survive a full Mobile
-        // exit; this is the open table-versus-launch-gate decision.
-        assert!(failing.iter().all(|r| r.n_mobile > 0));
-        assert!(t
-            .rows
-            .iter()
-            .filter(|r| r.n_mobile == 0)
-            .all(|r| r.survives_mobile_exit(t.k)));
-    }
-
-    #[test]
-    fn placement_gives_distinct_esis_and_the_row_shape() {
-        let t = PlacementTable::testnet_default();
-        let row = t.lookup(8, 256).unwrap();
-        let shares = place(&[1; 32], &pool(10, 300), &row, t.k, 2911).unwrap();
-        assert_eq!(shares.iter().filter(|s| s.class == Class::Full).count(), 8);
-        assert_eq!(
-            shares.iter().filter(|s| s.class == Class::Mobile).count(),
-            256
-        );
-        let mut next = 0u32;
-        for s in &shares {
-            assert_eq!(s.first_esi, next, "contiguous, distinct ESIs");
-            next += s.symbols;
+    fn the_fault_base_matches_the_table() {
+        for (n, f, s) in [
+            (4, 1, 1366),
+            (7, 2, 820),
+            (10, 3, 586),
+            (16, 5, 373),
+            (128, 42, 48),
+        ] {
+            assert_eq!(fault_base(n, 4096), (f, s), "n = {n}");
         }
-        assert_eq!(u64::from(next), row.total_symbols());
-        let mut holders: Vec<_> = shares.iter().map(|s| s.validator).collect();
-        holders.sort();
-        holders.dedup();
-        assert_eq!(holders.len(), shares.len(), "one share per validator here");
+        assert!(repair_space(4096, 4, 128) <= 16_384);
+        assert!(repair_space(10, 4, 128) >= 2 * 128);
     }
 
     #[test]
-    fn placement_is_sticky() {
-        let row = PlacementRow {
-            n_full: 16,
-            s_full: 456,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let mut c = pool(40, 0);
-        let before = place(&[7; 32], &c, &row, 4096, 2911).unwrap();
-        c.push(cand(999, Class::Full, 1000));
-        let after = place(&[7; 32], &c, &row, 4096, 2911).unwrap();
-        let b: std::collections::BTreeSet<_> = before.iter().map(|s| s.validator).collect();
-        let a: std::collections::BTreeSet<_> = after.iter().map(|s| s.validator).collect();
-        assert!(
-            b.difference(&a).count() <= 1,
-            "one joiner moves at most one share"
-        );
-    }
-
-    #[test]
-    fn stake_weight_drives_selection() {
-        // Ten heavy and thirty light Full candidates, 16 shares, many segments:
-        // the heavy ones win far more than their head count.
-        let mut c: Vec<Candidate> = (0..10).map(|i| cand(i, Class::Full, 100_000)).collect();
-        c.extend((10..40).map(|i| cand(i, Class::Full, 1_000)));
-        let row = PlacementRow {
-            n_full: 4,
-            s_full: 1100,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let mut heavy = 0u32;
-        for seg in 0..200u64 {
-            let key = segment_key(&[3; 32], seg);
-            for s in place(&key, &c, &row, 4096, 2911).unwrap() {
-                if u32::from_le_bytes(s.validator[..4].try_into().unwrap()) < 10 {
-                    heavy += 1;
+    fn any_f_full_holders_may_go_and_k_plus_two_symbols_remain() {
+        for n in [4u8, 5, 7, 10, 16, 40] {
+            let dir = full(n);
+            for k in [1u32, 2, 17, 400, 4096] {
+                let rule = Rule {
+                    space: u32::try_from(repair_space(k, 4, 128)).unwrap(),
+                    ..RULE
+                };
+                let p = place_segment(&[3; 32], &[9; 32], 0, k, &dir, &rule).unwrap();
+                assert_eq!(p.shares.len(), usize::from(n));
+                let mut sizes: Vec<u32> = p.shares.iter().map(|s| s.symbols).collect();
+                sizes.sort_unstable();
+                // Remove the f largest shares: the rest still hold k + 2.
+                let kept: u32 = sizes.iter().take(sizes.len() - p.faults as usize).sum();
+                assert!(kept >= k + 2, "n = {n}, k = {k}");
+                // Distinct, contiguous ESIs inside the first half.
+                let mut next = 0;
+                for s in &p.shares {
+                    assert_eq!(s.first_esi, next);
+                    next += s.symbols;
                 }
+                assert!(u64::from(next) <= u64::from(rule.space) / 2);
             }
         }
-        assert!(
-            heavy > 700,
-            "{heavy} of 800 shares went to the heavy quarter"
-        );
-        let zero = vec![cand(1, Class::Full, 0)];
-        assert!(
-            rank(&[0; 32], &zero).is_empty(),
-            "zero stake is never chosen"
-        );
     }
 
     #[test]
-    fn quota_and_diversity_caps_are_enforced() {
-        let row = PlacementRow {
-            n_full: 4,
-            s_full: 1100,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        // All candidates in one /24: at most max(2, 4/32) = 2 shares.
-        let mut c = pool(10, 0);
-        for x in &mut c {
-            x.network = Some([1; 8]);
-        }
+    fn fewer_than_four_full_holders_is_refused_and_mobile_is_extra() {
         assert_eq!(
-            place(&[2; 32], &c, &row, 4096, 2911),
-            Err(PlacementError::NotEnough {
-                class: Class::Full,
-                want: 4,
-                got: 2
-            })
+            place_segment(&[1; 32], &[2; 32], 0, 100, &full(3), &RULE),
+            Err(PlacementError::NotEnoughHolders { full: 3, needed: 4 })
         );
-        // One account behind every validator: one share.
-        let mut c = pool(10, 0);
-        for x in &mut c {
-            x.account = [5; 32];
-        }
-        assert!(matches!(
-            place(&[2; 32], &c, &row, 4096, 2911),
-            Err(PlacementError::NotEnough { got: 1, .. })
-        ));
-        // A full quota is skipped, not chosen.
-        let mut c = pool(5, 0);
-        c[0].free_quota_bytes = 0;
-        let shares = place(&[2; 32], &c, &row, 4096, 2911).unwrap();
-        assert!(shares.iter().all(|s| s.validator != c[0].validator));
-    }
-
-    #[test]
-    fn bud_mobile_floor_holds() {
-        let table = PlacementTable::testnet_default();
-        table.validate().unwrap();
-        for row in &table.rows {
-            if row.n_mobile > 0 && row.n_full >= 16 {
-                assert!(
-                    row.mobile_share_milli() >= MOBILE_SYMBOL_FLOOR_MILLI,
-                    "row {row:?} violated 30% mobile floor: {} milli",
-                    row.mobile_share_milli()
-                );
-            }
-        }
-        // At 64 Full + 512 Mobile, the 30% floor adds decentralization_physical_bytes > 0.
-        let (user_b, dec_b) = table.physical_bytes_split(64, 512, 2911).unwrap();
-        assert_eq!(user_b, 64 * 76 * 2911);
-        assert!(dec_b > 0);
-        assert_eq!(user_b + dec_b, (64 * 54 + 512 * 4) * 2911);
-    }
-
-    #[test]
-    fn bud_mobile_churn_no_loss() {
-        use super::super::limits::{BudLimits, Profile};
-        use super::super::pipeline::{prepare_public_upload, view_public};
-
-        let table = PlacementTable::testnet_default();
-        let row = table.lookup(8, 256).unwrap();
-        assert_eq!(
-            (row.n_full, row.s_full, row.n_mobile, row.s_mobile),
-            (8, 443, 256, 13)
-        );
-
-        // 8 Full + 256 Mobile validators place an object; all 256 Mobile validators
-        // disappear simultaneously; the object decodes bit-identically from Full shares alone.
-        let candidates = pool(8, 256);
-        let payload = b"B.U.D. survives complete 256-phone churn on 8 Full validators".repeat(64);
-        let total_syms = u32::try_from(row.total_symbols()).unwrap();
-        let up = prepare_public_upload(&payload, &Profile::P0, &BudLimits::default(), total_syms)
-            .unwrap();
-        let seg_key = segment_key(&up.record.commitment, 0);
-        let shares = place(
-            &seg_key,
-            &candidates,
-            &row,
-            16,
-            u32::from(Profile::P0.symbol_size),
-        )
-        .unwrap();
-        assert_eq!(shares.iter().filter(|s| s.class == Class::Full).count(), 8);
-        assert_eq!(
-            shares.iter().filter(|s| s.class == Class::Mobile).count(),
-            256
-        );
-
-        // Drop every Mobile share completely; collect only Full validator ESIs.
-        let full_symbols: Vec<_> = shares
+        let mut holders: Vec<Holder> = (1..=4).map(|b| holder(b, Class::Full, 0)).collect();
+        holders.extend((10..20).map(|b| holder(b, Class::Mobile, 0)));
+        let dir = Directory::new(holders);
+        let p = place_segment(&[1; 32], &[2; 32], 0, 100, &dir, &RULE).unwrap();
+        let full_symbols: u32 = p
+            .shares
             .iter()
             .filter(|s| s.class == Class::Full)
-            .flat_map(|s| {
-                let start = s.first_esi as usize;
-                let end = start + s.symbols as usize;
-                up.segments[0][start..end].iter().cloned()
-            })
-            .collect();
-        let recovered = view_public(&up.record, full_symbols).unwrap();
-        assert_eq!(recovered, payload);
+            .map(|s| s.symbols)
+            .sum();
+        let (_, s) = fault_base(4, 100);
+        assert_eq!(full_symbols, 4 * s);
+        assert_eq!(
+            p.shares.iter().filter(|s| s.class == Class::Mobile).count(),
+            10
+        );
+        // Mobile alone never satisfies the base.
+        let mobile_only = Directory::new((10..20).map(|b| holder(b, Class::Mobile, 0)).collect());
+        assert!(place_segment(&[1; 32], &[2; 32], 0, 100, &mobile_only, &RULE).is_err());
     }
 
     #[test]
-    fn bud_network_shrink_down_to_single_full_validator() {
-        let table = PlacementTable::testnet_default();
-        for full in [4u32, 2, 1] {
-            let row = table.lookup_with_shrink(full, 0).unwrap();
-            assert_eq!(row.n_full, full);
-            assert!(row.survives_mobile_exit(table.k));
+    fn placement_is_the_same_everywhere_and_depends_on_the_seed() {
+        let dir = Directory::new((1..=200).map(|b| holder(b, Class::Full, 0)).collect());
+        let a = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
+        let b = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir.clone(), &RULE).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.full, 128);
+        let c = place_segment(&[7; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
+        assert_ne!(a.shares, c.shares);
+    }
+
+    #[test]
+    fn an_uploader_trying_salts_cannot_steer_its_holders() {
+        // 32 Full holders, 128 slots? No: 200 holders, 128 chosen. For each
+        // of 400 salts (commitments) count how often a fixed coalition of 20
+        // holders is chosen. Without a seed the uploader controls, the rate
+        // stays at its fair share, whatever salt is tried.
+        let dir = Directory::new((1..=200).map(|b| holder(b, Class::Full, 0)).collect());
+        let coalition: Vec<[u8; 32]> = (1..=20u8).map(|b| [b; 32]).collect();
+        let seed = [42u8; 32];
+        let mut best = 0usize;
+        let mut total = 0usize;
+        for salt in 0u32..400 {
+            let mut commitment = [0u8; 32];
+            commitment[..4].copy_from_slice(&salt.to_le_bytes());
+            let p = place_segment(&seed, &commitment, 0, 4096, &dir, &RULE).unwrap();
+            let hit = p
+                .shares
+                .iter()
+                .filter(|s| coalition.contains(&s.validator))
+                .count();
+            best = best.max(hit);
+            total += hit;
         }
-        let single = table.lookup_with_shrink(1, 0).unwrap();
-        assert_eq!(single.s_full, table.k + 2);
-
-        // Extreme PlacementRow ratios never overflow u64 in milli calculations.
-        let extreme = PlacementRow {
-            n_full: u32::MAX,
-            s_full: u32::MAX,
-            n_mobile: u32::MAX,
-            s_mobile: u32::MAX,
-        };
-        assert_eq!(extreme.total_symbols(), u64::MAX);
-        assert_eq!(extreme.mobile_share_milli(), 500);
-        assert!(extreme.redundancy_milli(u32::MAX) > 0);
+        let fair = 20.0_f64 * 128.0 / 200.0;
+        let mean = total as f64 / 400.0;
+        assert!((mean - fair).abs() < 1.0, "mean {mean} vs fair {fair}");
+        // The best salt still leaves the coalition far below the f bound.
+        assert!(best < 42, "best salt gave the coalition {best} shares");
     }
 
     #[test]
-    fn rank_and_place_deduplicate_duplicate_validator_candidates() {
-        let mut cands = pool(3, 0);
-        // Duplicate validator 0 under a second owning account and network prefix:
-        // neither `rank` nor `place` may hand two shares of one segment to the same validator.
-        let mut dup = cands[0];
-        dup.account = [0xEE; 32];
-        dup.network = Some([0x77; 8]);
-        cands.push(dup);
-
-        let ranked = rank(&[0x42; 32], &cands);
-        assert_eq!(
-            ranked.len(),
-            3,
-            "rank must emit each unique validator at most once"
-        );
-
-        let row = PlacementRow {
-            n_full: 4,
-            s_full: 4,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        assert_eq!(
-            place(&[0x42; 32], &cands, &row, 8, 256),
-            Err(PlacementError::NotEnough {
-                class: Class::Full,
-                want: 4,
-                got: 3,
-            }),
-            "duplicate candidate entries must not satisfy missing Full slots"
-        );
-
-        // Cross-class duplicate: one validator listed as both Full and Mobile
-        // must never hold both a Full and a Mobile share of the same segment.
-        let mut mixed = pool(4, 1);
-        let mut cross = mixed[0];
-        cross.class = Class::Mobile;
-        cross.account = [0xDD; 32];
-        mixed.push(cross);
-        let mixed_row = PlacementRow {
-            n_full: 4,
-            s_full: 4,
-            n_mobile: 2,
-            s_mobile: 2,
-        };
-        assert_eq!(
-            place(&[0x43; 32], &mixed, &mixed_row, 8, 256),
-            Err(PlacementError::NotEnough {
-                class: Class::Mobile,
-                want: 2,
-                got: 1,
-            }),
-            "a validator already placed in Full must not also take a Mobile share"
-        );
-    }
-
-    #[test]
-    fn place_rejects_zero_symbol_ghost_shares_and_zero_symbol_size_quota_bypass() {
-        let cands = pool(6, 4);
-        // Ghost Mobile shares (`n_mobile = 2`, `s_mobile = 0`) would emit 0-symbol shares.
-        let ghost_mobile = PlacementRow {
-            n_full: 4,
-            s_full: 4,
-            n_mobile: 2,
-            s_mobile: 0,
-        };
-        assert_eq!(
-            place(&[0x11; 32], &cands, &ghost_mobile, 4, 256),
-            Err(PlacementError::RowTooSmall)
-        );
-
-        let ghost_full = PlacementRow {
-            n_full: 2,
-            s_full: 0,
-            n_mobile: 4,
-            s_mobile: 4,
-        };
-        assert_eq!(
-            place(&[0x11; 32], &cands, &ghost_full, 4, 256),
-            Err(PlacementError::RowTooSmall)
-        );
-
-        // `symbol_size == 0` collapses `share_bytes` to 0 and would bypass free-quota checks.
-        let mut zero_quota = pool(4, 0);
-        for c in &mut zero_quota {
-            c.free_quota_bytes = 0;
+    fn one_domain_keeps_fewer_than_k_symbols_when_the_population_allows() {
+        // Domain 7 holds half the population; it must not reach k symbols.
+        let mut holders: Vec<Holder> = (1..=8).map(|b| holder(b, Class::Full, 7)).collect();
+        holders.extend((9..=16).map(|b| holder(b, Class::Full, u32::from(b))));
+        let dir = Directory::new(holders);
+        let k = 600;
+        for segment in 0..20 {
+            let p = place_segment(&[9; 32], &[1; 32], segment, k, &dir, &RULE).unwrap();
+            let in_domain: u32 = p
+                .shares
+                .iter()
+                .filter(|s| s.validator[0] <= 8)
+                .map(|s| s.symbols)
+                .sum();
+            assert!(in_domain < k, "segment {segment}: domain holds {in_domain}");
         }
-        let valid_row = PlacementRow {
-            n_full: 4,
-            s_full: 4,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        assert_eq!(
-            place(&[0x12; 32], &zero_quota, &valid_row, 4, 0),
-            Err(PlacementError::RowTooSmall)
-        );
-
-        // `k == 0` is invalid for RFC 6330 segment coding.
-        assert_eq!(
-            place(&[0x13; 32], &cands, &valid_row, 0, 256),
-            Err(PlacementError::RowTooSmall)
-        );
     }
 
     #[test]
-    fn placement_table_validate_rejects_zero_k_empty_rows_ghost_shares_and_esi_overflow() {
-        let zero_k = PlacementTable {
-            k: 0,
-            rows: vec![PlacementRow {
-                n_full: 2,
-                s_full: 2,
-                n_mobile: 0,
-                s_mobile: 0,
-            }],
-        };
-        assert_eq!(zero_k.validate(), Err(PlacementError::RowTooSmall));
-
-        let empty_rows = PlacementTable {
-            k: 4,
-            rows: Vec::new(),
-        };
-        assert_eq!(empty_rows.validate(), Err(PlacementError::RowTooSmall));
-
-        let ghost_row = PlacementTable {
-            k: 4,
-            rows: vec![PlacementRow {
-                n_full: 4,
-                s_full: 4,
-                n_mobile: 2,
-                s_mobile: 0,
-            }],
-        };
-        assert_eq!(ghost_row.validate(), Err(PlacementError::RowTooSmall));
-
-        let overflow_row = PlacementTable {
-            k: 4,
-            rows: vec![PlacementRow {
-                n_full: 65_536,
-                s_full: 1_000,
-                n_mobile: 0,
-                s_mobile: 0,
-            }],
-        };
-        assert_eq!(overflow_row.validate(), Err(PlacementError::EsiOverflow));
-    }
-
-    #[test]
-    fn lookup_with_shrink_rejects_zero_k_and_esi_overflow() {
-        let zero_k = PlacementTable {
-            k: 0,
-            rows: Vec::new(),
-        };
-        assert_eq!(zero_k.lookup_with_shrink(1, 0), None);
-
-        let too_large_k = PlacementTable {
-            k: super::super::fountain::MAX_ESI,
-            rows: Vec::new(),
-        };
-        assert_eq!(too_large_k.lookup_with_shrink(1, 0), None);
+    fn a_renewal_skips_current_holders_and_falls_back_to_full() {
+        let mut holders: Vec<Holder> = (1..=5).map(|b| holder(b, Class::Full, 0)).collect();
+        holders.push(holder(9, Class::Mobile, 0));
+        let dir = Directory::new(holders);
+        let exclude: Vec<[u8; 32]> = (1..=4u8).map(|b| [b; 32]).collect();
+        let h = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Full, &exclude).unwrap();
+        assert_eq!(h.address, [5; 32]);
+        let m = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &exclude).unwrap();
+        assert_eq!(m.address, [9; 32]);
+        let mut all = exclude.clone();
+        all.push([5; 32]);
+        all.push([9; 32]);
+        assert!(renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &all).is_none());
+        assert_eq!(
+            dir.get_custodian(&[9; 32]).map(|h| h.class),
+            Some(Class::Mobile)
+        );
     }
 }

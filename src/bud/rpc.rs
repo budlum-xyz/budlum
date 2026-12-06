@@ -17,10 +17,9 @@ use super::fountain::Symbol;
 use super::grants::GrantRow;
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
-use super::placement::{Candidate, PlacementRow};
 use super::registry::{Address, BudQuery, BudRegistry, NftId, ObjectKey};
 use super::repair::verify_repaired_symbol;
-use super::segment::Segmentation;
+
 use super::symbol_protocol::SymbolPeerLimiter;
 use super::tx::BudTx;
 use super::upload::UploadSessionManager;
@@ -139,9 +138,8 @@ impl BudRpcService {
         params: &Value,
         registry: &BudRegistry,
         network: &N,
-        placement_ctx: (&PlacementRow, &[Candidate], u64),
+        now_sec: u64,
     ) -> Result<Value, String> {
-        let (placement_row, candidates, now_sec) = placement_ctx;
         match method {
             "bud_storageUploadOpen" => {
                 let account: Address = parse_hex32(params.get("account"), "account")?;
@@ -172,7 +170,7 @@ impl BudRpcService {
                                 raw_flags,
                                 days,
                                 pre_sealed,
-                                now_sec,
+                                (now_sec, registry.params()),
                             )
                             .map_err(|e| format!("{e:?}"))?
                     } else {
@@ -208,14 +206,7 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("missing `session_id`"))?;
                 let done = self
                     .uploads
-                    .finish_session(
-                        sid,
-                        &Profile::P0,
-                        placement_row,
-                        candidates,
-                        registry,
-                        now_sec,
-                    )
+                    .finish_session(sid, &Profile::P0, registry, now_sec)
                     .map_err(|e| format!("{e:?}"))?;
                 // The current symbol protocol defines custody push messages but
                 // has no network send/receipt implementation. Until every new
@@ -233,35 +224,24 @@ impl BudRpcService {
                     "deduplicated_existing": done.deduplicated_existing.map(hex::encode),
                 }))
             }
-            "bud_storageGetObject" | "bud_storageGetPlacement" => {
+            "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
-                let mut val = registry.query_json(&BudQuery::Object(key));
-                if method == "bud_storageGetPlacement" {
-                    if let Some((live_key, entry)) = registry.resolve_live_object(&key) {
-                        let total_src =
-                            Segmentation::new(entry.record.object_len, &entry.record.profile)
-                                .map_or(0, |s| s.total_source_symbols());
-                        let k_seg = u32::try_from(total_src).unwrap_or(1).max(1);
-                        if let Some(map) = val.as_object_mut() {
-                            if live_key != key {
-                                map.insert(
-                                    "resolved_commitment".to_owned(),
-                                    json!(hex::encode(live_key)),
-                                );
-                            }
-                            map.insert(
-                                "mobile_share_milli".to_owned(),
-                                json!(placement_row.mobile_share_milli()),
-                            );
-                            map.insert(
-                                "redundancy_milli".to_owned(),
-                                json!(placement_row.redundancy_milli(k_seg)),
-                            );
-                            map.insert(
-                                "total_physical_bytes".to_owned(),
-                                json!(entry.endowment.fee_record.total_physical_bytes()),
-                            );
-                        }
+                Ok(registry.query_json(&BudQuery::Object(key)))
+            }
+            "bud_storageGetPlacement" => {
+                // The placement is drawn by rule; the read names its holders,
+                // their health and the renewals in flight.
+                let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                let Some((live_key, _)) = registry.resolve_live_object(&key) else {
+                    return Ok(registry.query_json(&BudQuery::Object(key)));
+                };
+                let mut val = registry.query_json(&BudQuery::Placement(live_key));
+                if live_key != key {
+                    if let Some(map) = val.as_object_mut() {
+                        map.insert(
+                            "resolved_commitment".to_owned(),
+                            json!(hex::encode(live_key)),
+                        );
                     }
                 }
                 Ok(val)
@@ -535,30 +515,9 @@ mod upload_delivery_tests {
     use super::super::view::MemorySymbolNetwork;
     use super::*;
 
-    fn placement() -> (PlacementRow, Vec<Candidate>) {
-        (
-            PlacementRow {
-                n_full: 1,
-                s_full: 3,
-                n_mobile: 0,
-                s_mobile: 0,
-            },
-            vec![Candidate {
-                validator: [10; 32],
-                account: [10; 32],
-                class: Class::Full,
-                stake: 1_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            }],
-        )
-    }
-
     fn upload_from_rpc(
         service: &mut BudRpcService,
         registry: &BudRegistry,
-        row: &PlacementRow,
-        candidates: &[Candidate],
         content: &[u8],
     ) -> Result<Value, String> {
         let network = MemorySymbolNetwork::default();
@@ -567,7 +526,7 @@ mod upload_delivery_tests {
             &json!({ "account": hex::encode([2u8; 32]), "declared_len": content.len() }),
             registry,
             &network,
-            (row, candidates, 100),
+            100,
         )?;
         let sid = open["session_id"].as_u64().unwrap();
         service.handle(
@@ -575,25 +534,22 @@ mod upload_delivery_tests {
             &json!({ "session_id": sid, "chunk_hex": hex::encode(content) }),
             registry,
             &network,
-            (row, candidates, 101),
+            101,
         )?;
         service.handle(
             "bud_storageUploadFinish",
             &json!({ "session_id": sid }),
             registry,
             &network,
-            (row, candidates, 102),
+            102,
         )
     }
 
     #[test]
     fn upload_finish_refuses_new_object_without_custody_delivery_receipts() {
-        let (row, candidates) = placement();
         let err = upload_from_rpc(
             &mut BudRpcService::default(),
             &BudRegistry::default(),
-            &row,
-            &candidates,
             b"new object needs custody",
         )
         .unwrap_err();
@@ -638,15 +594,7 @@ mod upload_delivery_tests {
         );
         registry.ack(&key, &[10; 32]).unwrap();
         registry.ack(&key, &[11; 32]).unwrap();
-        let (row, candidates) = placement();
-        let reply = upload_from_rpc(
-            &mut BudRpcService::default(),
-            &registry,
-            &row,
-            &candidates,
-            content,
-        )
-        .unwrap();
+        let reply = upload_from_rpc(&mut BudRpcService::default(), &registry, content).unwrap();
         assert_eq!(reply["deduplicated_existing"], hex::encode(key));
         assert_eq!(reply["object_commitment"], hex::encode(key));
     }
@@ -702,7 +650,6 @@ mod upload_delivery_tests {
             .unwrap();
 
         let mut rpc = BudRpcService::default();
-        let (row, candidates) = placement();
         let req = json!({
             "payer": hex::encode(payer),
             "object": hex::encode(key),
@@ -711,24 +658,12 @@ mod upload_delivery_tests {
             "current_epoch": 1,
         });
         let first = rpc
-            .handle(
-                "bud_storageGetContent",
-                &req,
-                &registry,
-                &net,
-                (&row, &candidates, 10),
-            )
+            .handle("bud_storageGetContent", &req, &registry, &net, 10)
             .unwrap();
         assert_eq!(first["content_hex"], hex::encode(&content));
 
         let replay = rpc
-            .handle(
-                "bud_storageGetContent",
-                &req,
-                &registry,
-                &net,
-                (&row, &candidates, 11),
-            )
+            .handle("bud_storageGetContent", &req, &registry, &net, 11)
             .unwrap_err();
         assert!(replay.contains("already consumed"), "{replay}");
 
@@ -760,7 +695,7 @@ mod upload_delivery_tests {
                 }),
                 &registry,
                 &net,
-                (&row, &candidates, 12),
+                12,
             )
             .unwrap_err();
         assert!(omitted_epoch_err.contains("expired"), "{omitted_epoch_err}");
@@ -780,7 +715,7 @@ mod upload_delivery_tests {
             }),
             &registry,
             &net,
-            (&row, &candidates, 13),
+            13,
         );
         assert!(stale_probe.is_err());
         assert!(
@@ -793,7 +728,6 @@ mod upload_delivery_tests {
     fn rpc_get_symbols_rejects_burst_above_symbol_peer_rate_limit() {
         let registry = BudRegistry::default();
         let net = MemorySymbolNetwork::default();
-        let (row, candidates) = placement();
         let mut rpc = BudRpcService::default();
         let req = json!({
             "holder": hex::encode([0x42; 32]),
@@ -803,23 +737,11 @@ mod upload_delivery_tests {
             "count": 1,
         });
         for _ in 0..crate::bud::symbol_protocol::MAX_SYMBOL_REQUESTS_PER_SEC {
-            rpc.handle(
-                "bud_storageGetSymbols",
-                &req,
-                &registry,
-                &net,
-                (&row, &candidates, 77),
-            )
-            .expect("within per-second symbol budget");
+            rpc.handle("bud_storageGetSymbols", &req, &registry, &net, 77)
+                .expect("within per-second symbol budget");
         }
         let burst_err = rpc
-            .handle(
-                "bud_storageGetSymbols",
-                &req,
-                &registry,
-                &net,
-                (&row, &candidates, 77),
-            )
+            .handle("bud_storageGetSymbols", &req, &registry, &net, 77)
             .expect_err("burst past MAX_SYMBOL_REQUESTS_PER_SEC must be refused");
         assert!(
             burst_err.contains("RateLimited") || burst_err.contains("rate"),
@@ -948,14 +870,13 @@ mod upload_delivery_tests {
         net.store_holder_share(validators[2], new_key, 0, syms_new[12..16].to_vec());
 
         let mut rpc = BudRpcService::default();
-        let (row, candidates) = placement();
         let placement_reply = rpc
             .handle(
                 "bud_storageGetPlacement",
                 &json!({ "object": hex::encode(old_key) }),
                 &registry,
                 &net,
-                (&row, &candidates, 20),
+                20,
             )
             .unwrap();
         assert_eq!(placement_reply["status"], "replaced");
@@ -968,7 +889,7 @@ mod upload_delivery_tests {
                 &json!({ "object": hex::encode(old_key) }),
                 &registry,
                 &net,
-                (&row, &candidates, 21),
+                21,
             )
             .unwrap();
         assert_eq!(bundle_reply["object"], hex::encode(new_key));
@@ -980,7 +901,6 @@ mod upload_delivery_tests {
         let mut rpc = BudRpcService::default();
         let registry = BudRegistry::default();
         let net = MemorySymbolNetwork::default();
-        let (row, candidates) = placement();
 
         for acct_byte in [1u8, 2u8, 3u8] {
             let reply = rpc
@@ -989,7 +909,7 @@ mod upload_delivery_tests {
                     &json!({ "account": hex::encode([acct_byte; 32]), "declared_len": 128 }),
                     &registry,
                     &net,
-                    (&row, &candidates, 100),
+                    100,
                 )
                 .expect("distinct accounts must not share a single [0u8; 16] IP cap");
             assert!(reply["session_id"].as_u64().is_some());
@@ -1009,7 +929,7 @@ mod upload_delivery_tests {
                     }),
                     &registry,
                     &net,
-                    (&row, &candidates, 101),
+                    101,
                 )
                 .unwrap_err();
             assert!(err.contains("invalid hex"), "unexpected error: {err}");
@@ -1037,7 +957,7 @@ mod upload_delivery_tests {
                 }),
                 &registry,
                 &net,
-                (&row, &candidates, 102),
+                102,
             )
             .expect("malformed calls must not leak custody stream slots");
         assert_eq!(

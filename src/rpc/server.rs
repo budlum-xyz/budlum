@@ -2415,33 +2415,15 @@ fn parse_opt_hex32(hex_str: &str) -> Option<[u8; 32]> {
     Some(arr)
 }
 
-fn parse_placement_roots(val: &serde_json::Value) -> Vec<crate::bud::registry::SymbolRoot> {
-    let Some(items) = val["symbol_roots"].as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|r| {
-            Some(crate::bud::registry::SymbolRoot {
-                segment: r["segment"].as_u64()?,
-                root: parse_opt_hex32(r["root"].as_str()?)?,
-                first_esi: u32::try_from(r["first_esi"].as_u64()?).ok()?,
-                count: u32::try_from(r["count"].as_u64()?).ok()?,
-                settled: false,
-            })
-        })
-        .collect()
-}
-
-fn parse_placement_shares(val: &serde_json::Value) -> Vec<(u64, u8, u32, u32, [u8; 32])> {
+/// The live shares of one segment read, as `(class rank, first_esi,
+/// symbols, holder)`, Full holders first.
+fn parse_segment_shares(val: &serde_json::Value) -> Vec<(u8, u32, u32, [u8; 32])> {
     let Some(items) = val["shares"].as_array() else {
         return Vec::new();
     };
-    let mut shares: Vec<(u64, u8, u32, u32, [u8; 32])> = items
+    let mut shares: Vec<(u8, u32, u32, [u8; 32])> = items
         .iter()
-        .filter(|s| !s["lost"].as_bool().unwrap_or(false))
         .filter_map(|s| {
-            let segment = s["segment"].as_u64()?;
             let rank = match s["class"].as_str()? {
                 "Full" => 0u8,
                 _ => 1u8,
@@ -2449,7 +2431,7 @@ fn parse_placement_shares(val: &serde_json::Value) -> Vec<(u64, u8, u32, u32, [u
             let first_esi = u32::try_from(s["first_esi"].as_u64()?).ok()?;
             let symbols = u32::try_from(s["symbols"].as_u64()?).ok()?;
             let holder = parse_opt_hex32(s["validator"].as_str()?)?;
-            Some((segment, rank, first_esi, symbols, holder))
+            Some((rank, first_esi, symbols, holder))
         })
         .collect();
     shares.sort_unstable();
@@ -2490,73 +2472,94 @@ impl RpcServer {
         if placement["status"].as_str() != Some("live") {
             return;
         }
-        let Some(symbol_size) = placement["symbol_size"]
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-        else {
-            return;
-        };
-        let all_roots = parse_placement_roots(&placement);
-        let shares = parse_placement_shares(&placement);
-        for (seg, _, first_esi, symbols, holder) in shares {
-            let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await else {
-                continue;
-            };
-            let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes)
+        let segments = placement["segments"].as_u64().unwrap_or(0);
+        for seg in 0..segments {
+            let Ok(page) = self
+                .chain
+                .bud(crate::bud::registry::BudQuery::Segment(target_key, seg))
+                .await
             else {
                 continue;
             };
-            if peer_id == self.node.peer_id {
+            let Some(symbol_size) = page["symbol_size"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+            else {
                 continue;
+            };
+            let Some(roots) = crate::bud::registry::roots_from_json(&page["roots"]) else {
+                continue;
+            };
+            for (_, first_esi, symbols, holder) in parse_segment_shares(&page) {
+                self.hydrate_share_from_peer(
+                    (target_key, seg),
+                    (holder, first_esi, symbols),
+                    symbol_size,
+                    &roots,
+                )
+                .await;
             }
-            let seg_roots: Vec<crate::bud::registry::SymbolRoot> = all_roots
-                .iter()
-                .filter(|r| r.segment == seg)
-                .copied()
-                .collect();
-            let mut cursor = first_esi;
-            let mut remaining = symbols;
-            while remaining > 0 {
-                let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
-                let local_complete = matches!(
-                    self.chain
-                        .bud_get_symbols(holder, target_key, seg, cursor, chunk)
-                        .await,
-                    Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
-                );
-                if !local_complete {
-                    if let Ok(items) = self
-                        .node
-                        .bud_fetch_symbols(
-                            peer_id,
-                            crate::network::bud_protocol::BudSymbolsRequest {
-                                holder,
-                                range: crate::bud::symbol_protocol::SymbolRangeRequest {
-                                    object: target_key,
-                                    segment: seg,
-                                    first_esi: cursor,
-                                    count: chunk,
-                                },
+        }
+    }
+
+    async fn hydrate_share_from_peer(
+        &self,
+        (target_key, seg): ([u8; 32], u64),
+        (holder, first_esi, symbols): ([u8; 32], u32, u32),
+        symbol_size: u16,
+        roots: &crate::bud::registry::ObjectRoots,
+    ) {
+        let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await else {
+            return;
+        };
+        let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes) else {
+            return;
+        };
+        if peer_id == self.node.peer_id {
+            return;
+        }
+        let mut cursor = first_esi;
+        let mut remaining = symbols;
+        while remaining > 0 {
+            let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+            let local_complete = matches!(
+                self.chain
+                    .bud_get_symbols(holder, target_key, seg, cursor, chunk)
+                    .await,
+                Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
+            );
+            if !local_complete {
+                if let Ok(items) = self
+                    .node
+                    .bud_fetch_symbols(
+                        peer_id,
+                        crate::network::bud_protocol::BudSymbolsRequest {
+                            holder,
+                            range: crate::bud::symbol_protocol::SymbolRangeRequest {
+                                object: target_key,
+                                segment: seg,
+                                first_esi: cursor,
+                                count: chunk,
                             },
-                            symbol_size,
-                            seg_roots.clone(),
-                        )
-                        .await
-                    {
-                        if !items.is_empty() {
-                            let _ = self
-                                .chain
-                                .bud_store_verified_symbols(holder, target_key, seg, items)
-                                .await;
-                        }
+                        },
+                        symbol_size,
+                        roots.clone(),
+                    )
+                    .await
+                {
+                    if !items.is_empty() {
+                        let _ = self
+                            .chain
+                            .bud_store_verified_symbols(holder, target_key, seg, items)
+                            .await;
                     }
                 }
-                remaining -= chunk;
-                let Some(next) = cursor.checked_add(chunk) else {
-                    break;
-                };
-                cursor = next;
             }
+            remaining -= chunk;
+            let Some(next) = cursor.checked_add(chunk) else {
+                break;
+            };
+            cursor = next;
         }
     }
 
@@ -8853,12 +8856,7 @@ impl BudlumApiServer for RpcServer {
             "first_esi": first_esi,
             "count": count,
             "symbol_size": page.symbol_size,
-            "symbol_roots": page.roots.iter().map(|r| serde_json::json!({
-                "segment": r.segment,
-                "root": hex::encode(r.root),
-                "first_esi": r.first_esi,
-                "count": r.count,
-            })).collect::<Vec<_>>(),
+            "roots": crate::bud::registry::roots_json(&page.roots),
             "items": items,
         }))
     }

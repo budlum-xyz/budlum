@@ -49,12 +49,14 @@ pub mod fees;
 pub mod fountain;
 pub mod frame;
 pub mod grants;
+pub mod holdings;
 pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod live_broadcast;
 pub mod maintenance;
 pub mod meter;
+pub mod params;
 pub mod pipeline;
 pub mod placement;
 pub mod private_dedup;
@@ -114,10 +116,9 @@ pub use live_broadcast::{
     BroadcastDriver, BroadcastError, LiveGateway, LiveGatewayRefusal, MAX_LIVE_PENDING_SYMBOLS,
     MAX_LIVE_SUBSCRIBERS,
 };
-pub use maintenance::{
-    prioritize_shrink_repairs, select_reassignment_holders, BudStorageMetrics, SegmentRisk,
-};
+pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk};
 pub use meter::{Meter, MeterError};
+pub use params::{AuditTimes, BudParams, PlacementParams, RepairParams, BUD_GOVERNANCE_KEYS};
 pub use pipeline::{
     prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
     prepare_volume_upload, view_public, view_public_optical, view_sealed, view_volume_bytes,
@@ -125,20 +126,17 @@ pub use pipeline::{
     VolumeRecord,
 };
 pub use placement::{
-    place, rank, segment_key, Candidate, Class, PlacementError, PlacementRow, PlacementTable,
-    Share, MOBILE_SYMBOL_FLOOR_MILLI,
+    base_bound, fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory,
+    Holder, PlacementError, Rule, SegmentPlacement, Share,
 };
 pub use qr::{
     frame_to_matrix, frame_to_png, png_to_frame, render_optical_seconds, render_p1_optical_seconds,
     BudQrError, OpticalSecond,
 };
 pub use repair::{
-    assign_repairer, bad_repair_slash_amount, build_repair_proven_witness, build_segment_repair,
-    is_unseen_share_lost, repair_attestation_digest, repair_task_key, should_audit_repair_batch,
-    sign_repair_attestation, verify_repaired_symbol, PreparedRepair, RepairAttestation,
-    RepairClaim, RepairError, RepairSymbolProof, RepairWitness, BAD_REPAIR_SLASH_BPS,
-    FULL_UNSEEN_LOSS_SECS, MAX_REPAIR_WITNESS_SYMBOLS, MIN_REPAIR_ATTESTATIONS,
-    MOBILE_UNSEEN_LOSS_SECS, REPAIR_ATTEST_DOMAIN, REPAIR_AUDIT_PPM, REPAIR_HANDOVER_BLOCKS,
+    assign_repairer, bad_repair_slash_amount, build_segment_repair, repair_task_key,
+    should_audit_repair_batch, verify_renewal_symbol, verify_repaired_symbol, RenewalPackage,
+    RepairError, BAD_REPAIR_SLASH_BPS, REPAIR_AUDIT_PPM, REPAIR_HANDOVER_BLOCKS,
 };
 pub use replace::{
     admit_object_replacement, select_codec_with_fast_probe, PendingReplacementBarrier,
@@ -154,11 +152,12 @@ pub use seal::{
 };
 pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 pub use symbol_protocol::{
-    build_symbol_range_response, verify_item_against_entry, verify_symbol_range_response,
-    BudSymbolStore, CustodyPushMessage, LinkMetering, MobileServePolicy, SymbolPeerLimiter,
-    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
-    CUSTODY_PROTOCOL_ID, MAX_CUSTODY_STREAMS_PER_PEER, MAX_STREAMS_PER_SHARE,
-    MAX_SYMBOLS_PER_REQUEST, MAX_SYMBOL_REQUESTS_PER_SEC, SYMBOLS_PROTOCOL_ID,
+    build_symbol_range_response, build_symbol_range_response_with_path, verify_item,
+    verify_item_against_entry, verify_symbol_range_response, BudSymbolStore, CustodyPushMessage,
+    LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest,
+    SymbolRangeResponse, VerifiedSymbolItem, CUSTODY_PROTOCOL_ID, MAX_CUSTODY_STREAMS_PER_PEER,
+    MAX_STREAMS_PER_SHARE, MAX_SYMBOLS_PER_REQUEST, MAX_SYMBOL_REQUESTS_PER_SEC,
+    SYMBOLS_PROTOCOL_ID,
 };
 pub use two_path::{
     decode_logical_path, decode_optical_path, extract_object_from_frames,

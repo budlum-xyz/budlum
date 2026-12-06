@@ -372,16 +372,11 @@ impl Blockchain {
         m.bud_custody_bytes
             .with_label_values(&["mobile"])
             .set(i64::try_from(mobile_bytes).unwrap_or(i64::MAX));
-        // How long an open audit has waited. The unit is
-        // seconds, so the epoch length of this chain is the conversion; a
-        // series in epochs would be unreadable next to the windows in
-        // `AuditParams`, which are stated in epochs but compared against a
-        // histogram whose buckets are minutes.
-        let epoch_seconds = crate::core::chain_config::epoch_seconds_for_chain_id(self.chain_id);
-        for age in registry.open_audit_ages(
-            self.state.epoch_index,
-            &crate::bud::registry::AuditParams::TESTNET_DEFAULT,
-        ) {
+        // How long an open audit has waited. The unit is seconds, so the
+        // epoch length of this chain is the conversion: the answer windows
+        // are set in seconds and the histogram buckets are minutes.
+        let epoch_seconds = registry.params().epoch_secs;
+        for age in registry.open_audit_ages(self.state.epoch_index) {
             let seconds =
                 crate::core::metrics::histogram_seconds_from_u64(age.saturating_mul(epoch_seconds));
             m.bud_audit_latency_seconds.observe(seconds);
@@ -10848,23 +10843,22 @@ impl Blockchain {
     ) -> Result<
         (
             u16,
-            Vec<crate::bud::registry::SymbolRoot>,
+            crate::bud::registry::ObjectRoots,
             Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
         ),
         String,
     > {
         let resp = self.fetch_verified_bud_symbols(holder, object, segment, first_esi, count)?;
-        let (_, entry) = self
+        let (live_key, entry) = self
             .state
             .bud
             .resolve_live_object(object)
             .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
-        let roots = entry
-            .roots
-            .iter()
-            .filter(|r| r.segment == segment)
-            .copied()
-            .collect();
+        let roots = self
+            .state
+            .bud
+            .object_roots(&live_key)
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
         Ok((entry.record.profile.symbol_size, roots, resp.items))
     }
 
@@ -10915,11 +10909,16 @@ impl Blockchain {
                 "symbol count must be within 1..={MAX_SYMBOLS_PER_REQUEST}"
             ));
         }
-        let (live_key, entry) = self
+        let (live_key, _) = self
             .state
             .bud
             .resolve_live_object(object)
             .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
+        let view = self
+            .state
+            .bud
+            .object_view(&live_key)
+            .ok_or_else(|| "the B.U.D. object is not placed yet".to_string())?;
         let mut by_esi: BTreeMap<u32, VerifiedSymbolItem> = BTreeMap::new();
         let mem = self.bud_symbols.verified_range(
             &self.state.bud,
@@ -10937,7 +10936,7 @@ impl Blockchain {
                 .get_bud_verified_symbols(holder, &live_key, segment, first_esi, count)
                 .map_err(|e| format!("failed to read persisted symbols: {e}"))?;
             for item in disk_items {
-                verify_item_against_entry(entry, holder, segment, &item).map_err(|e| {
+                verify_item_against_entry(&view, holder, segment, &item).map_err(|e| {
                     format!(
                         "stored symbol esi {} failed Merkle verification: {e:?}",
                         item.symbol.esi
@@ -11003,7 +11002,10 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
         count: u32,
     ) -> Vec<crate::bud::fountain::Symbol> {
         use crate::bud::symbol_protocol::{verify_item_against_entry, MAX_SYMBOLS_PER_REQUEST};
-        let Some((live_key, entry)) = self.registry.resolve_live_object(object) else {
+        let Some((live_key, _)) = self.registry.resolve_live_object(object) else {
+            return Vec::new();
+        };
+        let Some(view) = self.registry.object_view(&live_key) else {
             return Vec::new();
         };
         if count == 0 {
@@ -11031,7 +11033,7 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
                 {
                     for item in disk_items {
                         if !collected.contains_key(&item.symbol.esi)
-                            && verify_item_against_entry(entry, holder, segment, &item).is_ok()
+                            && verify_item_against_entry(&view, holder, segment, &item).is_ok()
                         {
                             collected.insert(item.symbol.esi, item.symbol);
                         }
@@ -11045,6 +11047,45 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
             cursor = next;
         }
         collected.into_values().collect()
+    }
+
+    fn fetch_segment_path(
+        &self,
+        holder: &crate::bud::registry::Address,
+        object: &crate::bud::registry::ObjectKey,
+        segment: u64,
+    ) -> Option<([u8; 32], Vec<crate::bud::custody::PathStep>)> {
+        // A verified item of the holder's committed share carries the segment
+        // root and its path to the segments root.
+        let (live_key, _) = self.registry.resolve_live_object(object)?;
+        let symbols_per_segment = self.registry.object(&live_key)?.record.symbols_per_segment;
+        let share = self
+            .registry
+            .segment_shares(&live_key, segment)
+            .into_iter()
+            .find(|s| s.share.validator == *holder && s.share.first_esi < symbols_per_segment)?;
+        let from_memory = self
+            .symbols
+            .verified_range(
+                self.registry,
+                holder,
+                &live_key,
+                segment,
+                share.share.first_esi,
+                1,
+            )
+            .items
+            .into_iter()
+            .next();
+        let item = from_memory.or_else(|| {
+            self.storage.and_then(|store| {
+                store
+                    .get_bud_verified_symbols(holder, &live_key, segment, share.share.first_esi, 1)
+                    .ok()
+                    .and_then(|items| items.into_iter().next())
+            })
+        })?;
+        Some((item.proof.segment_root, item.proof.segment_path))
     }
 }
 

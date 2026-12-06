@@ -4315,15 +4315,13 @@ impl Executor {
                 use crate::bud::content_id::ContentIdKind;
                 use crate::bud::fees::{
                     custody_endowment_account, renewal_fee_epochs, split_storage_fee,
-                    storage_fee_for_epochs, FeeParams, FeeRecord,
                 };
-                use crate::bud::registry::{Registered, ShareStatus};
+                use crate::bud::registry::Registered;
                 use crate::bud::tx::{Applied, BudTx};
 
                 let pre_storage_fee = match storage_tx.as_ref() {
                     BudTx::RegisterObject {
                         record,
-                        shares,
                         lifetime_epochs,
                         ..
                     } => {
@@ -4331,14 +4329,11 @@ impl Executor {
                             && bud_codec::is_open(record.codec)
                             && crate::bud::bof1::codec_is_open_on_testnet(record.codec);
                         let sender_bytes = *tx.from.as_bytes();
+                        // Dedup binds to the whole record, as the registry does.
                         let share_confirmed = |e: &crate::bud::registry::ObjectEntry| {
                             e.record.content_id.kind == ContentIdKind::Public
-                                && e.custody_confirmed
-                                && e.record.content_id == record.content_id
-                                && !e.shares.is_empty()
-                                && e.shares
-                                    .iter()
-                                    .all(|s| s.status == ShareStatus::Confirmed && !s.lost)
+                                && e.custody_stands()
+                                && e.record == *record
                         };
                         let will_dedup = state
                             .bud
@@ -4370,19 +4365,12 @@ impl Executor {
                         if !codec_ok || will_dedup || *lifetime_epochs == 0 {
                             0
                         } else {
-                            let fee_rec = FeeRecord::from_placed_shares(record, shares);
-                            storage_fee_for_epochs(
-                                fee_rec.user_physical_bytes,
-                                *lifetime_epochs,
-                                &FeeParams::TESTNET_DEFAULT,
-                            )
-                            .unwrap_or(0)
+                            state.bud.registration_fee(record, *lifetime_epochs)
                         }
                     }
                     BudTx::ReplaceObject {
                         old_object,
                         new_record,
-                        new_shares,
                         ..
                     } => {
                         // Match `BudRegistry::replace_object`: replacement mints a fresh
@@ -4396,19 +4384,10 @@ impl Executor {
                                 );
                         if !codec_ok {
                             0
-                        } else if let Some(old_entry) = state.bud.object(old_object) {
-                            let epoch = state.epoch_index;
-                            let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
-                            let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
-                            let fee_rec = FeeRecord::from_placed_shares(new_record, new_shares);
-                            storage_fee_for_epochs(
-                                fee_rec.user_physical_bytes,
-                                remaining_epochs,
-                                &FeeParams::TESTNET_DEFAULT,
-                            )
-                            .unwrap_or(0)
                         } else {
-                            0
+                            state
+                                .bud
+                                .replacement_fee(old_object, new_record, state.epoch_index)
                         }
                     }
                     BudTx::RenewObject {
@@ -4424,7 +4403,7 @@ impl Executor {
                                 renewal_fee_epochs(
                                     obj.endowment.fee_record.user_physical_bytes,
                                     *extra_epochs,
-                                    &FeeParams::TESTNET_DEFAULT,
+                                    &state.bud.params().fee_schedule(),
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -4500,63 +4479,20 @@ impl Executor {
 
                 let mut validator_keys = std::collections::BTreeMap::new();
                 match storage_tx.as_ref() {
-                    BudTx::RegisterObject { record, shares, .. } => {
+                    BudTx::RegisterObject { record, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
                         // its digest could confirm it or fetch it unpaid.
+                        // The transaction names no holders: the placement is
+                        // drawn by rule from the custodian directory.
                         if record.content_id.kind == ContentIdKind::Public {
                             state
                                 .marketplace
                                 .check_content_may_be_public(&record.content_id)
                                 .map_err(|e| BudlumError::validation("bud_refused", e))?;
                         }
-                        if shares.is_empty() {
-                            return Err(BudlumError::validation(
-                                "bud_refused",
-                                "RegisterObject requires at least one consensus validator share holder",
-                            ));
-                        }
-                        for (_, share) in shares {
-                            let holder = Address::from(share.validator);
-                            let active_validator = state
-                                .get_validator(&holder)
-                                .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
-                            if !active_validator {
-                                return Err(BudlumError::validation(
-                                    "bud_refused",
-                                    "RegisterObject share holder is not an active consensus validator",
-                                ));
-                            }
-                        }
                     }
-                    BudTx::CustodyAck { .. } => {
-                        let active_validator = state
-                            .get_validator(&tx.from)
-                            .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
-                        if !active_validator {
-                            return Err(BudlumError::validation(
-                                "bud_refused",
-                                "CustodyAck signer is not an active consensus validator",
-                            ));
-                        }
-                    }
-                    BudTx::ReplaceObject {
-                        attestations,
-                        new_shares,
-                        ..
-                    } => {
-                        for (_, share) in new_shares {
-                            let holder = Address::from(share.validator);
-                            let active_validator = state
-                                .get_validator(&holder)
-                                .is_some_and(|v| v.active && !v.slashed && !v.jailed && v.stake > 0);
-                            if !active_validator {
-                                return Err(BudlumError::validation(
-                                    "bud_refused",
-                                    "ReplaceObject share holder is not an active consensus validator",
-                                ));
-                            }
-                        }
+                    BudTx::ReplaceObject { attestations, .. } => {
                         for att in attestations {
                             let v_addr = Address::from(att.validator);
                             // Never fall back to `validator_directory` when a validator is
@@ -4585,82 +4521,6 @@ impl Executor {
                             };
                             if let Some(pk) = key_opt {
                                 validator_keys.insert(att.validator, pk);
-                            }
-                        }
-                    }
-                    BudTx::RecordRepair {
-                        object,
-                        segment,
-                        new_shares,
-                        ..
-                    } => {
-                        // Collect all active, unslashed, unjailed consensus Full validators
-                        // so `record_repair_with_validators` authenticates both the repairer
-                        // and every Full share recipient (not only attestation signers).
-                        let mut full_candidates = Vec::new();
-                        for (v_addr, v) in &state.validators {
-                            if !v.active || v.slashed || v.jailed || v.stake == 0 {
-                                continue;
-                            }
-                            if state
-                                .validator_directory
-                                .get(v_addr)
-                                .is_some_and(|r| r.class != crate::validators::ValidatorClass::Full)
-                            {
-                                continue;
-                            }
-                            let key = if !v.lane_key.is_empty() {
-                                v.lane_key.clone()
-                            } else if let Some(rec) = state.validator_directory.get(v_addr) {
-                                rec.operator_key.clone()
-                            } else {
-                                v_addr.as_bytes().to_vec()
-                            };
-                            validator_keys.insert(*v_addr.as_bytes(), key);
-                            full_candidates.push(crate::bud::placement::Candidate {
-                                validator: *v_addr.as_bytes(),
-                                account: *v_addr.as_bytes(),
-                                class: crate::bud::placement::Class::Full,
-                                stake: v.stake.max(1),
-                                free_quota_bytes: u64::MAX,
-                                network: None,
-                            });
-                        }
-                        if validator_keys.is_empty() {
-                            return Err(BudlumError::validation(
-                                "bud_refused",
-                                "RecordRepair requires an active consensus Full validator set",
-                            ));
-                        }
-                        // Also check Mobile share recipients are registered active validators
-                        // (never fall back to `validator_directory` for a slashed/jailed/inactive validator).
-                        for s in new_shares {
-                            let recipient_addr = Address::from(s.validator);
-                            let active_validator = match state.get_validator(&recipient_addr) {
-                                Some(v) => v.active && !v.slashed && !v.jailed && v.stake > 0,
-                                None => state.validator_directory.get(&recipient_addr).is_some(),
-                            };
-                            if !active_validator {
-                                return Err(BudlumError::validation(
-                                    "bud_refused",
-                                    "repair share recipient is not a registered active validator",
-                                ));
-                            }
-                        }
-                        // Enforce deterministic rendezvous repairer assignment
-                        // (handover rotates to the next ranked Full validator
-                        // every `REPAIR_HANDOVER_BLOCKS = 20` blocks).
-                        if let Some(assigned) = crate::bud::repair::assign_repairer(
-                            object,
-                            *segment,
-                            &full_candidates,
-                            state.current_block_height,
-                        ) {
-                            if *tx.from.as_bytes() != assigned {
-                                return Err(BudlumError::validation(
-                                    "bud_refused",
-                                    "RecordRepair signer is not the assigned rendezvous repairer for this handover slot",
-                                ));
                             }
                         }
                     }

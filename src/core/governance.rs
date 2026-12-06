@@ -84,6 +84,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::DewhitelistVerifier { .. }
         | ProposalType::PoaRemoveAdmin { .. }
         | ProposalType::FreezePoaAccount { .. }
+        | ProposalType::RecommitSegment { .. }
         | ProposalType::UnfreezePoaAccount { .. } => GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS,
     }
 }
@@ -109,6 +110,7 @@ pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
 #[must_use]
 pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
     GOVERNANCE_PARAMETER_WHITELIST.contains(&key)
+        || crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key)
 }
 
 /// Performs the requested operation.
@@ -119,6 +121,13 @@ pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
 pub fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
     if !is_governance_parameter_whitelisted(key) {
         return Err(format!("governance parameter is not whitelisted: {key}"));
+    }
+    if crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key) {
+        // Parsed and bounded against the testnet set here; the executing
+        // block checks it again against the chain's own set.
+        return crate::bud::params::BudParams::TESTNET
+            .with_update(key, value)
+            .map(|_| ());
     }
 
     let mut params = RegistryParams::default();
@@ -361,6 +370,17 @@ pub enum ProposalType {
         domain_id: u32,
         policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
         justification_hash: [u8; 32],
+    },
+    /// Open a new symbol space for one segment of a B.U.D. object whose
+    /// committed space ran out of fresh symbols. `space_root` is the root
+    /// over the space's symbols, computed off chain by a repairer that
+    /// rebuilt the segment; no symbol goes on chain. A passed vote (two
+    /// lanes and LDF, like any parameter change) appends the space after
+    /// every space the segment has.
+    RecommitSegment {
+        object: [u8; 32],
+        segment: u64,
+        space_root: [u8; 32],
     },
 }
 
@@ -1110,6 +1130,7 @@ impl GovernanceState {
                 | ProposalType::PoaAddAdmin { .. }
                 | ProposalType::PoaRemoveAdmin { .. }
                 | ProposalType::FreezePoaAccount { .. }
+                | ProposalType::RecommitSegment { .. }
                 | ProposalType::UnfreezePoaAccount { .. } => None,
             };
             if let Some(a) = action {
