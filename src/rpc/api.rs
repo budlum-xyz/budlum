@@ -1481,6 +1481,24 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Bases for a near copy: `{"sketch"}` (48 hex digits) answers the
+    /// public, standalone, live objects sharing a super-feature with it,
+    /// from this node's own similarity index.
+    #[method(name = "bud_storageFindBase")]
+    async fn storage_find_base(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// A retiring base: `{"object", "elapsed_blocks"?}` answers its
+    /// successor, the dependents still to move with their worker, the
+    /// rebases and the NFT moves its completion must prove; null otherwise.
+    #[method(name = "bud_storageGetRetirement")]
+    async fn storage_get_retirement(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The B.U.D. object an NFT names. `{"nft"}` is a `SocialFi` id (a number
     /// or its decimal string) or a 32-byte `NftId` in hex; null when unbound.
     #[method(name = "bud_storageGetNftObject")]

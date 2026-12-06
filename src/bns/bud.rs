@@ -555,6 +555,7 @@ mod tests {
             codec: 0,
             symbols_per_segment: crate::bud::pipeline::test_space(&P),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&new_leaves)]),
+            reference: Default::default(),
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [10u8, 11, 12]
             .into_iter()

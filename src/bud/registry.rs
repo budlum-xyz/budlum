@@ -45,9 +45,11 @@ use super::key_release::{
     check_board_capsule, select_members, BoardKey, Consumption, KeyReleaseError,
     MAX_BOARD_CAPSULE_DAYS,
 };
+use super::lineage::{LineageError, Transition, TransitionKind};
 use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{renewal_holder, Class, Directory, Share};
+use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT, MAX_DEPENDENTS};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
 use crate::consensus::ldf::sig::Lane;
@@ -94,25 +96,43 @@ pub fn object_record_digest(
         ContentIdKind::Sealed => 1u8,
     };
     let profile = record.profile;
-    hash_fields_bytes(&[
+    let id = profile.id.to_le_bytes();
+    let symbol_size = profile.symbol_size.to_le_bytes();
+    let fps = profile.fps.to_le_bytes();
+    let k_max = profile.k_max.to_le_bytes();
+    let codec = record.codec.to_le_bytes();
+    let content_len = record.content_id.len.to_le_bytes();
+    let object_len = record.object_len.to_le_bytes();
+    let symbols = record.symbols_per_segment.to_le_bytes();
+    let expires = expires_at.to_le_bytes();
+    let reference = record.reference.encode();
+    let kind = [content_kind];
+    let qr_version = [profile.qr_version];
+    let mut fields: Vec<&[u8]> = vec![
         b"BDLM_BUD_OBJECT_RECORD_V2",
         key,
         owner,
-        &[content_kind],
+        &kind,
         &record.content_id.digest,
-        &record.content_id.len.to_le_bytes(),
-        &record.object_len.to_le_bytes(),
+        &content_len,
+        &object_len,
         &record.commitment,
-        &profile.id.to_le_bytes(),
-        &[profile.qr_version],
-        &profile.symbol_size.to_le_bytes(),
-        &profile.fps.to_le_bytes(),
-        &profile.k_max.to_le_bytes(),
-        &record.codec.to_le_bytes(),
-        &record.symbols_per_segment.to_le_bytes(),
+        &id,
+        &qr_version,
+        &symbol_size,
+        &fps,
+        &k_max,
+        &codec,
+        &symbols,
         &record.segments_root,
-        &expires_at.to_le_bytes(),
-    ])
+        &expires,
+    ];
+    // A record naming no base and no sketch hashes as before; one that does
+    // adds one more length-prefixed field, so the two never collide.
+    if !record.reference.is_default() {
+        fields.push(&reference);
+    }
+    hash_fields_bytes(&fields)
 }
 
 fn class_name(class: Class) -> &'static str {
@@ -518,6 +538,73 @@ pub struct Replacement {
     pub finalized: bool,
 }
 
+/// One dependent moved off a retiring base: its old and new object, and
+/// the epoch its replacement became final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Rebase {
+    /// The dependent before.
+    pub old: ObjectKey,
+    /// The object that carries its content now.
+    pub new: ObjectKey,
+    /// The epoch the replacement became final, once it did.
+    pub settled_at: Option<u64>,
+}
+
+/// A base on its way out ([`super::reference`]): `Retiring` until every
+/// dependent stands on a successor, then deleted by `CompleteRetire`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Retirement {
+    /// `OwnerDeleted` for a burn or a delete, `Takedown` for governance.
+    pub kind: TombstoneKind,
+    /// The epoch the retirement began.
+    pub began_at: u64,
+    /// The NFT left `Burning` and its holder: deleted only at completion.
+    pub burning: Option<(NftId, Address)>,
+    /// The successor drawn among the dependents, and the epoch of the draw.
+    pub successor: Option<(ObjectKey, u64)>,
+    /// The dependents moved so far.
+    pub rebases: Vec<Rebase>,
+}
+
+/// A moved NFT's lineage, as `CompleteRetire` carries it: the chain from
+/// the mint through the move, and the old and new records proven against
+/// checkpoint roots.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LineageEvidence {
+    /// The NFT.
+    pub nft: NftId,
+    /// Its whole chain, the move last.
+    pub links: Vec<Transition>,
+    /// The head the NFT record holds once the move is written: filled by
+    /// the executor from the NFT registry, never read from the sender.
+    #[serde(default)]
+    pub head: [u8; 32],
+    /// The old object's record at a checkpoint: the epoch and the proof.
+    pub old_inclusion: (u64, BudObjectInclusion),
+    /// The new object's record at a checkpoint.
+    pub new_inclusion: (u64, BudObjectInclusion),
+    /// The public object holding the zkVM lineage proof.
+    pub proof_object: ObjectKey,
+}
+
+/// An NFT a retirement moves from a dependent's old object to its new one:
+/// a succession for the successor's NFTs, a rebind for the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireMove {
+    /// The NFT.
+    pub nft: NftId,
+    /// Its holder.
+    pub holder: Address,
+    /// The dependent before.
+    pub old: ObjectKey,
+    /// The object after.
+    pub new: ObjectKey,
+    /// `Succession` or `Rebind`.
+    pub kind: TransitionKind,
+    /// The epoch the move became final: the link's epoch.
+    pub epoch: u64,
+}
+
 /// Why a storage transaction was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryError {
@@ -559,7 +646,8 @@ pub enum RegistryError {
     Grant(GrantBudError),
     /// A dependent delta or derived object attempted cross-owner base binding.
     CrossOwnerDependency,
-    /// A base object still has live dependent objects and must be detached first.
+    /// A sealed base still has its owner's derivatives: a social delete
+    /// takes them first.
     HasDependents,
     /// Object replacement failed `ContentId` or placement-group attestation checks.
     BadReplacement(super::replace::ReplaceError),
@@ -567,6 +655,13 @@ pub enum RegistryError {
     BadQuota(super::limits::LimitError),
     /// On-chain G8 paid fallback view payment was invalid or already recorded.
     InvalidPaidView(&'static str),
+    /// A record's base does not qualify, or the record and its base
+    /// disagree ([`super::reference`]).
+    BadBase(&'static str),
+    /// A retirement step does not apply, yet or any more.
+    Retire(&'static str),
+    /// A lineage chain does not prove what it claims.
+    BadLineage(LineageError),
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -656,6 +751,15 @@ pub struct BudRegistry {
     board_grants: BTreeMap<[u8; 32], Vec<Address>>,
     /// Consumed board grants and their release fees, by grant tag.
     consumptions: BTreeMap<[u8; 32], Consumption>,
+    /// Bases retiring through a successor.
+    retirements: BTreeMap<ObjectKey, Retirement>,
+    /// The registry root at the start of each epoch while a retirement is
+    /// open: the checkpoint roots a lineage's record inclusions are checked
+    /// against.
+    epoch_roots: BTreeMap<u64, [u8; 32]>,
+    /// The node-local similarity index: not consensus state, rebuilt from
+    /// the records' sketches.
+    sketch_index: SketchIndex,
     /// The chain's B.U.D. parameters, from genesis and governance.
     params: BudParams,
     /// The custodian directory of the current epoch.
@@ -707,6 +811,10 @@ struct FlatRegistry {
     #[serde(default)]
     consumptions: Vec<([u8; 32], Consumption)>,
     #[serde(default)]
+    retirements: Vec<(ObjectKey, Retirement)>,
+    #[serde(default)]
+    epoch_roots: Vec<(u64, [u8; 32])>,
+    #[serde(default)]
     params: BudParams,
     #[serde(default)]
     directory: Directory,
@@ -745,6 +853,8 @@ impl From<BudRegistry> for FlatRegistry {
             board_keys: r.board_keys.into_iter().collect(),
             board_grants: r.board_grants.into_iter().collect(),
             consumptions: r.consumptions.into_iter().collect(),
+            retirements: r.retirements.into_iter().collect(),
+            epoch_roots: r.epoch_roots.into_iter().collect(),
             params: r.params,
             directory: r.directory,
             snapshots: r.snapshots.into_iter().collect(),
@@ -756,8 +866,10 @@ impl From<BudRegistry> for FlatRegistry {
 
 impl From<FlatRegistry> for BudRegistry {
     fn from(f: FlatRegistry) -> Self {
+        let objects: BTreeMap<ObjectKey, ObjectEntry> = f.objects.into_iter().collect();
+        let sketch_index = sketch_index_of(&objects);
         Self {
-            objects: f.objects.into_iter().collect(),
+            objects,
             public_index: f.public_index.into_iter().collect(),
             nfts: f.nfts.into_iter().collect(),
             tombstones: f.tombstones.into_iter().collect(),
@@ -781,6 +893,9 @@ impl From<FlatRegistry> for BudRegistry {
             board_keys: f.board_keys.into_iter().collect(),
             board_grants: f.board_grants.into_iter().collect(),
             consumptions: f.consumptions.into_iter().collect(),
+            retirements: f.retirements.into_iter().collect(),
+            epoch_roots: f.epoch_roots.into_iter().collect(),
+            sketch_index,
             params: f.params,
             directory: f.directory,
             snapshots: f.snapshots.into_iter().collect(),
@@ -788,6 +903,54 @@ impl From<FlatRegistry> for BudRegistry {
             epoch_seed: f.epoch_seed,
         }
     }
+}
+
+/// Index `entry` under its sketch when it may serve as a base: public,
+/// standalone, not refusing dependents.
+fn index_entry(index: &mut SketchIndex, key: &ObjectKey, entry: &ObjectEntry) {
+    let refs = &entry.record.reference;
+    if entry.record.content_id.kind == ContentIdKind::Public && refs.base.is_none() && !refs.no_base
+    {
+        if let Some(sketch) = refs.sketch {
+            index.insert(*key, sketch);
+        }
+    }
+}
+
+/// The similarity index of `objects`, rebuilt after a snapshot loads.
+fn sketch_index_of(objects: &BTreeMap<ObjectKey, ObjectEntry>) -> SketchIndex {
+    let mut index = SketchIndex::default();
+    for (key, entry) in objects {
+        index_entry(&mut index, key, entry);
+    }
+    index
+}
+
+/// The reference fields agree with the record: a base codec (10, 11) names
+/// a base and only a base codec does; a derivative carries no sketch and
+/// no `no_base` (it is never a base itself); sealed content carries no
+/// sketch, since only public content is indexed.
+fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
+    let refs = &record.reference;
+    let base_codec = matches!(
+        record.codec,
+        bud_codec::codecs::DERIVATION | bud_codec::codecs::VERSION_DELTA
+    );
+    if base_codec != refs.base.is_some() {
+        return Err(RegistryError::BadBase(
+            "a base codec names a base, no other does",
+        ));
+    }
+    if refs.base.is_some() && (refs.sketch.is_some() || refs.no_base) {
+        return Err(RegistryError::BadBase("a derivative is never a base"));
+    }
+    if record.content_id.kind == ContentIdKind::Sealed && refs.sketch.is_some() {
+        return Err(RegistryError::BadBase("sealed content carries no sketch"));
+    }
+    if refs.base == Some(record.commitment) {
+        return Err(RegistryError::BadBase("an object is not its own base"));
+    }
+    Ok(())
 }
 
 /// Check a record against the chain's limits and the placement rule: one
@@ -812,6 +975,7 @@ fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), Registr
     if record.segments_root == [0u8; 32] {
         return Err(RegistryError::BadRecord("zero segments root"));
     }
+    check_reference_fields(record)?;
     if record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RegistryError::BadPlacement(
             "symbols_per_segment above the protocol ceiling",
@@ -909,6 +1073,236 @@ impl BudRegistry {
     #[must_use]
     pub fn is_retiring(&self, key: &ObjectKey) -> bool {
         self.retiring.contains(key)
+    }
+
+    /// A retiring base's state.
+    #[must_use]
+    pub fn retirement(&self, key: &ObjectKey) -> Option<&Retirement> {
+        self.retirements.get(key)
+    }
+
+    /// How many derivatives stand on `key`.
+    #[must_use]
+    pub fn dependents(&self, key: &ObjectKey) -> usize {
+        self.base_deps.get(key).map_or(0, BTreeSet::len)
+    }
+
+    /// The derivatives standing on `key`, in key order.
+    #[must_use]
+    pub fn dependents_of(&self, key: &ObjectKey) -> Vec<ObjectKey> {
+        self.base_deps
+            .get(key)
+            .map_or_else(Vec::new, |d| d.iter().copied().collect())
+    }
+
+    /// The epochs whose start roots open retirements check inclusions
+    /// against.
+    #[must_use]
+    pub fn checkpoint_epochs(&self) -> Vec<u64> {
+        self.epoch_roots.keys().copied().collect()
+    }
+
+    /// Whether `nft` is `Burning`: its base retires, so it neither moves nor
+    /// shows, and it is deleted when the retirement completes.
+    #[must_use]
+    pub fn is_burning(&self, nft: &NftId) -> bool {
+        self.retirements
+            .values()
+            .any(|r| r.burning.is_some_and(|(n, _)| n == *nft))
+    }
+
+    /// Whether a retirement has run past its deadline: its work goes first,
+    /// and the base stays, since data others stand on is never deleted.
+    #[must_use]
+    pub fn retire_overdue(&self, key: &ObjectKey, epoch: u64) -> bool {
+        self.retirements
+            .get(key)
+            .is_some_and(|r| epoch > r.began_at.saturating_add(self.epochs_per_day()))
+    }
+
+    /// `bud_storageFindBase`: the objects that may serve as a base and share
+    /// at least one super-feature with `sketch`, most shared first. Only
+    /// public, standalone, live objects that accept dependents and have
+    /// room for one are answered, so sealed content never is.
+    #[must_use]
+    pub fn find_base(&self, sketch: &Sketch) -> Vec<(ObjectKey, usize)> {
+        self.sketch_index
+            .find(sketch)
+            .into_iter()
+            .filter(|(key, _)| {
+                self.objects.get(key).is_some_and(|e| {
+                    e.custody_confirmed
+                        && e.record.content_id.kind == ContentIdKind::Public
+                        && e.record.reference.base.is_none()
+                        && !e.record.reference.no_base
+                        && !self.takedowns.contains(&e.record.content_id.digest)
+                }) && !self.retiring.contains(key)
+                    && self.replacements.get(key).is_none_or(|r| r.finalized)
+                    && self.base_deps.get(key).map_or(0, BTreeSet::len) < MAX_DEPENDENTS
+            })
+            .take(FIND_BASE_LIMIT)
+            .collect()
+    }
+
+    /// The worker that rebases `dependent`, `elapsed_blocks` after its base's
+    /// successor was drawn: the repair ranking over the dependent's Full
+    /// holders, handing over every 20 blocks.
+    #[must_use]
+    pub fn retire_worker(&self, dependent: &ObjectKey, elapsed_blocks: u64) -> Option<Address> {
+        let entry = self.objects.get(dependent)?;
+        let view = self.view(entry)?;
+        let holders: Vec<Address> = view
+            .first_holders()
+            .into_iter()
+            .filter(|h| {
+                view.directory
+                    .get_custodian(h)
+                    .is_some_and(|c| c.class == Class::Full)
+                    && !matches!(entry.custody.flags.get(h), Some(HolderFlag::Lost { .. }))
+            })
+            .collect();
+        super::reference::retire_worker(dependent, &holders, elapsed_blocks)
+    }
+
+    /// The NFTs a retirement moves: every reference now on a settled
+    /// rebase's new object, a succession for the drawn successor's and a
+    /// rebind for the rest.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Retire`] when `object` is not retiring.
+    pub fn retire_moves(&self, object: &ObjectKey) -> Result<Vec<RetireMove>, RegistryError> {
+        let ret = self
+            .retirements
+            .get(object)
+            .ok_or(RegistryError::Retire("not retiring"))?;
+        let successor = ret.successor.map(|(s, _)| s);
+        let mut moves = Vec::new();
+        for rb in &ret.rebases {
+            let (Some(epoch), Some(entry)) = (rb.settled_at, self.objects.get(&rb.new)) else {
+                continue;
+            };
+            let kind = if Some(rb.old) == successor {
+                TransitionKind::Succession
+            } else {
+                TransitionKind::Rebind
+            };
+            for nft in &entry.references {
+                if let Some((_, holder)) = self.nfts.get(nft) {
+                    moves.push(RetireMove {
+                        nft: *nft,
+                        holder: *holder,
+                        old: rb.old,
+                        new: rb.new,
+                        kind,
+                        epoch,
+                    });
+                }
+            }
+        }
+        Ok(moves)
+    }
+
+    /// `CompleteRetire`: once no dependent stands on `object`, every rebase
+    /// is final behind a later checkpoint, and each moved NFT's lineage
+    /// checks (its chain to the head the NFT record will hold, the old and
+    /// new records against checkpoint roots, the zkVM proof recorded), the
+    /// base's shares are released, it is deleted, and only now its burning
+    /// NFT goes. Returns that NFT and its holder.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Retire`] for a step that does not apply yet, and
+    /// [`RegistryError::BadLineage`] for a chain that does not prove its
+    /// head.
+    pub fn complete_retire(
+        &mut self,
+        object: &ObjectKey,
+        evidence: &[LineageEvidence],
+        epoch: u64,
+    ) -> Result<Option<(NftId, Address)>, RegistryError> {
+        let ret = self
+            .retirements
+            .get(object)
+            .cloned()
+            .ok_or(RegistryError::Retire("not retiring"))?;
+        if ret.kind == TombstoneKind::Takedown {
+            return Err(RegistryError::Retire(
+                "a takedown completes when its last dependent is gone",
+            ));
+        }
+        if self.has_dependents(object) {
+            return Err(RegistryError::Retire("dependents still stand on the base"));
+        }
+        let mut last_settled = None;
+        for rb in &ret.rebases {
+            if self.replacements.contains_key(&rb.old) || self.objects.contains_key(&rb.new) {
+                let settled = rb
+                    .settled_at
+                    .ok_or(RegistryError::Retire("a rebase is not final"))?;
+                last_settled = Some(last_settled.map_or(settled, |l: u64| l.max(settled)));
+            }
+        }
+        if last_settled.is_some_and(|l| epoch <= l) {
+            return Err(RegistryError::Retire(
+                "the last rebase is not behind a checkpoint yet",
+            ));
+        }
+        for mv in self.retire_moves(object)? {
+            let ev = evidence
+                .iter()
+                .find(|e| e.nft == mv.nft)
+                .ok_or(RegistryError::Retire("a moved NFT carries no lineage"))?;
+            self.check_lineage(ev, &mv)?;
+        }
+        self.retirements.remove(object);
+        self.retiring.remove(object);
+        if let Some((nft, _)) = ret.burning {
+            self.nfts.remove(&nft);
+            if let Some(entry) = self.objects.get_mut(object) {
+                entry.references.remove(&nft);
+            }
+        }
+        self.delete(object, epoch, ret.kind);
+        Ok(ret.burning)
+    }
+
+    fn check_lineage(&self, ev: &LineageEvidence, mv: &RetireMove) -> Result<(), RegistryError> {
+        super::lineage::verify_chain(&ev.links, &ev.head).map_err(RegistryError::BadLineage)?;
+        let last = ev
+            .links
+            .last()
+            .ok_or(RegistryError::BadLineage(LineageError::Empty))?;
+        if last.kind != mv.kind
+            || last.old_object != mv.old
+            || last.new_object != mv.new
+            || last.epoch != mv.epoch
+        {
+            return Err(RegistryError::Retire(
+                "the lineage's last link is not the move",
+            ));
+        }
+        for (proven, object) in [(&ev.old_inclusion, mv.old), (&ev.new_inclusion, mv.new)] {
+            let (at, inclusion) = proven;
+            let root = self
+                .epoch_roots
+                .get(at)
+                .ok_or(RegistryError::Retire("no checkpoint root at that epoch"))?;
+            if inclusion.key != object
+                || inclusion.record.content_id != last.content_id
+                || !inclusion.verify(root)
+            {
+                return Err(RegistryError::Retire("a record inclusion does not hold"));
+            }
+        }
+        let proof = self
+            .objects
+            .get(&ev.proof_object)
+            .ok_or(RegistryError::Retire("the lineage proof is not recorded"))?;
+        if proof.record.content_id.kind != ContentIdKind::Public {
+            return Err(RegistryError::Retire("the lineage proof is not public"));
+        }
+        Ok(())
     }
 
     /// Sizes of the sets that retire records: tombstones, revoked grants
@@ -1029,6 +1423,10 @@ impl BudRegistry {
         } else {
             raw_key
         };
+        let base = record.reference.base;
+        if let Some(base) = &base {
+            self.check_base(&owner, &record, base, false)?;
+        }
         let fee_record = FeeRecord::from_rule(&record);
         let initial_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
@@ -1051,7 +1449,105 @@ impl BudRegistry {
                 custody_confirmed: false,
             },
         );
+        // The gate writes the dependency edge itself, and the base lives at
+        // least as long as the derivative.
+        if let Some(base) = base {
+            self.base_deps.entry(base).or_default().insert(key);
+            self.bond_base_lifetime(&base, expires_at);
+        }
+        if let Some(entry) = self.objects.get(&key) {
+            index_entry(&mut self.sketch_index, &key, entry);
+        }
         Ok(Registered::New(key))
+    }
+
+    /// Whether `base` may carry `record` as a derivative: it exists, stands
+    /// alone, accepts dependents and has room for one more, is not retiring
+    /// or being replaced away, and is live (custody confirmed; a rebase may
+    /// also name a successor still being placed). A public derivative
+    /// stands on public content of anyone; a sealed one only on its owner's
+    /// own sealed content.
+    fn check_base(
+        &self,
+        owner: &Address,
+        record: &ObjectRecord,
+        base: &ObjectKey,
+        rebase: bool,
+    ) -> Result<(), RegistryError> {
+        let entry = self
+            .objects
+            .get(base)
+            .ok_or(RegistryError::BadBase("unknown base"))?;
+        if self.retiring.contains(base) {
+            return Err(RegistryError::BadBase("the base is retiring"));
+        }
+        if entry.record.reference.base.is_some() {
+            return Err(RegistryError::BadBase("a base stands alone"));
+        }
+        if entry.record.reference.no_base {
+            return Err(RegistryError::BadBase("the base refuses dependents"));
+        }
+        if self.base_deps.get(base).map_or(0, BTreeSet::len) >= MAX_DEPENDENTS {
+            return Err(RegistryError::BadBase("the base has its most dependents"));
+        }
+        let public = record.content_id.kind == ContentIdKind::Public;
+        if public != (entry.record.content_id.kind == ContentIdKind::Public) {
+            return Err(RegistryError::BadBase(
+                "a base and its derivative share their visibility",
+            ));
+        }
+        if !public && !check_same_owner_dependency(owner, &entry.owner) {
+            return Err(RegistryError::CrossOwnerDependency);
+        }
+        if self.replacements.get(base).is_some_and(|r| !r.finalized) {
+            return Err(RegistryError::BadBase("the base is being replaced"));
+        }
+        let being_placed = self
+            .replacements
+            .values()
+            .any(|r| r.new == *base && !r.finalized);
+        if !(entry.custody_confirmed || (rebase && being_placed)) {
+            return Err(RegistryError::BadBase("the base is not live"));
+        }
+        Ok(())
+    }
+
+    /// A base outlives its derivatives: a derivative paid past its base
+    /// extends the base to its own end, the extension paid with the
+    /// derivative's registration ([`Self::base_bond_fee`]).
+    fn bond_base_lifetime(&mut self, base: &ObjectKey, expires_at: u64) {
+        let fees = self.params.fee_schedule();
+        if let Some(entry) = self.objects.get_mut(base) {
+            let extra = expires_at.saturating_sub(entry.expires_at);
+            if extra == 0 {
+                return;
+            }
+            let bytes = entry.endowment.fee_record.user_physical_bytes;
+            if bytes > 0 {
+                if let Ok(fee) = renewal_fee_epochs(bytes, extra, &fees) {
+                    entry.endowment.deposit(split_storage_fee(fee));
+                }
+            }
+            entry.expires_at = expires_at;
+        }
+    }
+
+    /// What extending `record`'s base to the derivative's end costs, at the
+    /// base's renewal price: zero without a base or when the base already
+    /// outlives it.
+    fn base_bond_fee(&self, record: &ObjectRecord, lifetime_epochs: u64) -> u64 {
+        let Some(entry) = record.reference.base.and_then(|b| self.objects.get(&b)) else {
+            return 0;
+        };
+        let extra = self
+            .epoch
+            .saturating_add(lifetime_epochs)
+            .saturating_sub(entry.expires_at);
+        let bytes = entry.endowment.fee_record.user_physical_bytes;
+        if extra == 0 || bytes == 0 {
+            return 0;
+        }
+        renewal_fee_epochs(bytes, extra, &self.params.fee_schedule()).unwrap_or(0)
     }
 
     fn is_taken_down_key(&self, key: &ObjectKey) -> bool {
@@ -1071,6 +1567,7 @@ impl BudRegistry {
             &self.params.fee_schedule(),
         )
         .unwrap_or(0)
+        .saturating_add(self.base_bond_fee(record, lifetime_epochs))
     }
 
     /// The canonical plan for storing an object of `object_len` bytes for
@@ -1563,8 +2060,19 @@ impl BudRegistry {
             .filter(|(_, r)| r.new == *key && !r.finalized)
             .map(|(old, _)| *old)
             .collect();
+        let new_base = self.objects.get(key).and_then(|o| o.record.reference.base);
+        let epoch = self.epoch;
         for old in superseded {
+            self.sketch_index.remove(&old);
             if let Some(obj) = self.objects.remove(&old) {
+                let old_base = obj.record.reference.base;
+                for ret in self.retirements.values_mut() {
+                    for rb in &mut ret.rebases {
+                        if rb.old == old && rb.new == *key {
+                            rb.settled_at = Some(epoch);
+                        }
+                    }
+                }
                 if obj.record.content_id.kind == ContentIdKind::Public {
                     let digest = obj.record.content_id.digest;
                     self.public_index.remove_candidate(&digest, &old);
@@ -1576,11 +2084,18 @@ impl BudRegistry {
                 if let Some(deps) = self.base_deps.remove(&old) {
                     self.base_deps.entry(*key).or_default().extend(deps);
                 }
-                for dep_set in self.base_deps.values_mut() {
+                // An edge the old record named moves only if the new
+                // record names the same base: a rebase left that base, and
+                // wrote its new edge when it was proposed.
+                for (base, dep_set) in &mut self.base_deps {
                     if dep_set.remove(&old) {
-                        dep_set.insert(*key);
+                        let moved_off = old_base == Some(*base) && new_base != Some(*base);
+                        if !moved_off {
+                            dep_set.insert(*key);
+                        }
                     }
                 }
+                self.base_deps.retain(|_, deps| !deps.is_empty());
                 for rec in self.paid_views.values_mut() {
                     if rec.object == old {
                         rec.object = *key;
@@ -1615,6 +2130,11 @@ impl BudRegistry {
         nft_owner: Option<Address>,
         key: &ObjectKey,
     ) -> Result<(), RegistryError> {
+        if self.retiring.contains(key) {
+            return Err(RegistryError::Retire(
+                "a retiring object takes no new reference",
+            ));
+        }
         if nft_owner != Some(holder) {
             return Err(RegistryError::NotAuthorized);
         }
@@ -1755,10 +2275,18 @@ impl BudRegistry {
     /// Delete every taken-down object whose last dependent is gone.
     fn complete_retirements(&mut self, epoch: u64) {
         loop {
+            // A burned or deleted base waits for `CompleteRetire`, which
+            // checks the moved NFTs' lineage; a takedown completes here.
             let done: Vec<ObjectKey> = self
                 .retiring
                 .iter()
-                .filter(|k| !self.has_dependents(k))
+                .filter(|k| {
+                    !self.has_dependents(k)
+                        && self
+                            .retirements
+                            .get(*k)
+                            .is_none_or(|r| r.kind == TombstoneKind::Takedown)
+                })
                 .copied()
                 .collect();
             if done.is_empty() {
@@ -1848,6 +2376,8 @@ impl BudRegistry {
     /// shares. The replacement record, if any, is the caller's business.
     fn drop_object(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
         self.retiring.remove(key);
+        self.retirements.remove(key);
+        self.sketch_index.remove(key);
         if let Some(obj) = self.objects.remove(key) {
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
@@ -1880,13 +2410,14 @@ impl BudRegistry {
     }
 
     /// `BurnReference`. At zero references the object is deleted. Returns
-    /// whether it was.
+    /// whether it was. The last reference of a base others stand on deletes
+    /// nothing yet: the base turns `Retiring` and the NFT `Burning` until
+    /// `CompleteRetire`.
     ///
     /// # Errors
     ///
     /// [`RegistryError::UnknownNft`], [`RegistryError::NotAuthorized`], or
-    /// [`RegistryError::HasDependents`] when burning the last NFT of a base
-    /// object that still has dependent delta/derived objects.
+    /// [`RegistryError::Retire`] for an NFT already burning.
     pub fn burn_reference(
         &mut self,
         nft: &NftId,
@@ -1907,8 +2438,23 @@ impl BudRegistry {
             .into_iter()
             .any(|k| self.base_deps.get(&k).is_some_and(|d| !d.is_empty()));
         let nft_count = self.objects.get(&key).map_or(0, |o| o.references.len());
+        if self.is_burning(nft) {
+            return Err(RegistryError::Retire("the NFT is already burning"));
+        }
         if nft_count <= 1 && has_deps {
-            return Err(RegistryError::HasDependents);
+            // The last reference of a base others stand on: the base turns
+            // `Retiring`, the NFT `Burning`, and both go only once every
+            // dependent stands on the successor (`CompleteRetire`).
+            if owner != *signer {
+                return Err(RegistryError::NotAuthorized);
+            }
+            self.begin_retire(
+                key,
+                TombstoneKind::OwnerDeleted,
+                Some((*nft, holder)),
+                epoch,
+            );
+            return Ok(false);
         }
         // Emptying the reference set deletes the object and writes a tombstone
         // that keeps its commitment from ever being registered again, so only
@@ -1930,8 +2476,8 @@ impl BudRegistry {
         Ok(deleted)
     }
 
-    /// Delete an object outright. Only the object's owner may do this, and
-    /// only while no dependent delta/derived objects stand on it. Third-party
+    /// Delete an object outright. Only the object's owner may do this; an
+    /// object others stand on retires through a successor instead. Third-party
     /// NFT references do not block the owner: they are unbound along with the
     /// object (their holders keep the NFT itself; only this registry's
     /// reference to it is dropped). The commitment is tombstoned when the
@@ -1940,8 +2486,8 @@ impl BudRegistry {
     /// # Errors
     ///
     /// [`RegistryError::UnknownObject`], [`RegistryError::NotAuthorized`] when
-    /// `signer` is not the object's owner, or [`RegistryError::HasDependents`]
-    /// when dependent objects still stand on it.
+    /// `signer` is not the object's owner, or [`RegistryError::Retire`] for an
+    /// object already retiring.
     pub fn delete_object(
         &mut self,
         key: &ObjectKey,
@@ -1968,10 +2514,36 @@ impl BudRegistry {
             .iter()
             .any(|k| self.base_deps.get(k).is_some_and(|d| !d.is_empty()));
         if has_deps {
-            return Err(RegistryError::HasDependents);
+            // Others stand on it: it retires through a successor instead.
+            if self.retirements.contains_key(key)
+                || lineage.iter().any(|k| self.retirements.contains_key(k))
+            {
+                return Err(RegistryError::Retire("already retiring"));
+            }
+            self.begin_retire(*key, TombstoneKind::OwnerDeleted, None, epoch);
+            return Ok(());
         }
         self.delete(key, epoch, TombstoneKind::OwnerDeleted);
         Ok(())
+    }
+
+    /// Turn `key` `Retiring`: refused as a base from now on, served only to
+    /// resolve its dependents, its successor drawn at the seed epoch.
+    fn begin_retire(
+        &mut self,
+        key: ObjectKey,
+        kind: TombstoneKind,
+        burning: Option<(NftId, Address)>,
+        epoch: u64,
+    ) {
+        self.retiring.insert(key);
+        self.retirements.entry(key).or_insert(Retirement {
+            kind,
+            began_at: epoch,
+            burning,
+            successor: None,
+            rebases: Vec::new(),
+        });
     }
 
     /// Check whether a chain-verified NFT transfer (`from -> to`) is permitted
@@ -1997,11 +2569,16 @@ impl BudRegistry {
         if holder != *from {
             return Err(RegistryError::NotAuthorized);
         }
+        if self.is_burning(nft) {
+            return Err(RegistryError::Retire("a burning NFT does not move"));
+        }
         let obj = self.objects.get(&key).ok_or(RegistryError::UnknownObject)?;
         if self.tombstones.contains_key(&key) {
             return Err(RegistryError::UnknownObject);
         }
-        if from != to && obj.owner == *from {
+        // Public bases and derivatives belong to anyone; only a sealed
+        // dependency keeps its two objects with one owner.
+        if from != to && obj.owner == *from && obj.record.content_id.kind == ContentIdKind::Sealed {
             let lineage = self.pending_replacement_sources(&key);
             for (base, deps) in &self.base_deps {
                 if lineage.iter().any(|k| deps.contains(k)) {
@@ -2084,13 +2661,13 @@ impl BudRegistry {
         Ok(())
     }
 
-    /// Check whether a chain-verified `NftBurn` can safely release `nft` without
-    /// leaving orphaned base dependencies (`HasDependents`).
+    /// Check whether a chain-verified `NftBurn` can release `nft`: the last
+    /// reference of a base with dependents begins its retirement.
     ///
     /// # Errors
     ///
     /// [`RegistryError::NotAuthorized`], [`RegistryError::UnknownObject`], or
-    /// [`RegistryError::HasDependents`].
+    /// [`RegistryError::Retire`] for an NFT already burning.
     pub fn can_release_verified_nft_reference(
         &self,
         nft: &NftId,
@@ -2102,13 +2679,13 @@ impl BudRegistry {
         if holder != *signer {
             return Err(RegistryError::NotAuthorized);
         }
-        let obj = self.objects.get(&key).ok_or(RegistryError::UnknownObject)?;
-        let has_deps = self
-            .pending_replacement_sources(&key)
-            .into_iter()
-            .any(|k| self.base_deps.get(&k).is_some_and(|d| !d.is_empty()));
-        if obj.references.len() <= 1 && has_deps {
-            return Err(RegistryError::HasDependents);
+        if !self.objects.contains_key(&key) {
+            return Err(RegistryError::UnknownObject);
+        }
+        // The last reference of a base with dependents begins its
+        // retirement rather than failing.
+        if self.is_burning(nft) {
+            return Err(RegistryError::Retire("the NFT is already burning"));
         }
         Ok(true)
     }
@@ -2121,7 +2698,7 @@ impl BudRegistry {
     /// # Errors
     ///
     /// [`RegistryError::NotAuthorized`], [`RegistryError::UnknownObject`], or
-    /// [`RegistryError::HasDependents`].
+    /// [`RegistryError::Retire`].
     pub fn release_verified_nft_reference(
         &mut self,
         nft: &NftId,
@@ -2148,12 +2725,14 @@ impl BudRegistry {
     }
 
     /// Register a same-owner dependency (`dependent` relies on `base` via delta or crop).
+    /// Records name their base themselves; this edge exists for tests only.
     ///
     /// # Errors
     ///
     /// [`RegistryError::UnknownObject`], [`RegistryError::CrossOwnerDependency`],
     /// or [`RegistryError::BadRecord`] for a base that was taken down.
-    pub fn register_dependency(
+    #[cfg(test)]
+    pub(crate) fn register_dependency(
         &mut self,
         dependent: ObjectKey,
         base: ObjectKey,
@@ -2181,8 +2760,14 @@ impl BudRegistry {
         Ok(())
     }
 
-    /// Convenience: detach `dependent` from `base` after standalone rehydration.
-    pub fn detach_dependency(&mut self, dependent: &ObjectKey, base: &ObjectKey, epoch: u64) {
+    /// Detach `dependent` from `base` after standalone rehydration (tests only).
+    #[cfg(test)]
+    pub(crate) fn detach_dependency(
+        &mut self,
+        dependent: &ObjectKey,
+        base: &ObjectKey,
+        epoch: u64,
+    ) {
         let dep_keys = self.pending_replacement_sources(dependent);
         let base_keys = self.pending_replacement_sources(base);
         for base_k in base_keys {
@@ -2711,6 +3296,22 @@ impl BudRegistry {
             ));
         }
 
+        // A replacement keeps its base, stands alone, or, off a retiring
+        // base, moves onto the successor: a rebase.
+        let old_base = old_entry.record.reference.base;
+        let new_base = new_record.reference.base;
+        let retiring_base =
+            old_base.filter(|b| self.retirements.contains_key(b) && new_base != old_base);
+        if new_base != old_base {
+            if let Some(nb) = &new_base {
+                if retiring_base.is_none() {
+                    return Err(RegistryError::BadBase(
+                        "a replacement keeps its base unless that base retires",
+                    ));
+                }
+                self.check_base(&old_entry.owner, &new_record, nb, true)?;
+            }
+        }
         let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
         let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
         let fee_record = FeeRecord::from_rule(&new_record);
@@ -2721,6 +3322,15 @@ impl BudRegistry {
         )
         .map_err(|_| RegistryError::BadLifetime)?;
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(new_fee));
+        // A rebase is paid from the retiring base's unspent endowment
+        // ([`Self::replacement_fee`] charges the sender only the rest).
+        if let Some(x) = &retiring_base {
+            let covered = self.rebase_cover(x, new_fee);
+            if let Some(entry) = self.objects.get_mut(x) {
+                entry.endowment.remaining_balance =
+                    entry.endowment.remaining_balance.saturating_sub(covered);
+            }
+        }
         let references = old_entry.references.clone();
         for nft in &references {
             if let Some((_, holder)) = self.nfts.get(nft).copied() {
@@ -2744,6 +3354,24 @@ impl BudRegistry {
         );
         if let Some(old) = self.objects.get_mut(old_key) {
             old.references.clear();
+        }
+        if new_base != old_base {
+            if let Some(nb) = new_base {
+                self.base_deps.entry(nb).or_default().insert(new_key);
+                self.bond_base_lifetime(&nb, expires_at);
+            }
+        }
+        if let Some(x) = retiring_base {
+            if let Some(ret) = self.retirements.get_mut(&x) {
+                ret.rebases.push(Rebase {
+                    old: *old_key,
+                    new: new_key,
+                    settled_at: None,
+                });
+            }
+        }
+        if let Some(entry) = self.objects.get(&new_key) {
+            index_entry(&mut self.sketch_index, &new_key, entry);
         }
         self.replacements.insert(
             *old_key,
@@ -2769,7 +3397,25 @@ impl BudRegistry {
         };
         let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
         let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
-        self.registration_fee(new_record, remaining_epochs)
+        let fee = self.registration_fee(new_record, remaining_epochs);
+        // A rebase off a retiring base is paid from that base's endowment.
+        match old_entry
+            .record
+            .reference
+            .base
+            .filter(|b| self.retirements.contains_key(b) && new_record.reference.base != Some(*b))
+        {
+            Some(x) => fee.saturating_sub(self.rebase_cover(&x, fee)),
+            None => fee,
+        }
+    }
+
+    /// What of a rebase's `fee` the retiring base `x`'s unspent endowment
+    /// covers.
+    fn rebase_cover(&self, x: &ObjectKey, fee: u64) -> u64 {
+        self.objects
+            .get(x)
+            .map_or(0, |e| e.endowment.remaining_balance.min(fee))
     }
 
     /// Expire every object and unlinkable view grant past its paid lifetime.
@@ -2978,6 +3624,9 @@ impl BudRegistry {
         );
         if let Some(digest) = public {
             self.admit_public_candidate(digest, key);
+        }
+        if let Some(entry) = self.objects.get(&key) {
+            index_entry(&mut self.sketch_index, &key, entry);
         }
         key
     }
@@ -3204,6 +3853,9 @@ impl BudRegistry {
     /// shares, draw the placements that are due, pay the epoch's custody
     /// rewards and draw this epoch's audits.
     pub fn begin_epoch(&mut self, epoch: u64, seed: [u8; 32], directory: Directory) {
+        // The root open retirements prove records against: the registry as
+        // the last block before this step committed it.
+        let opening_root = (!self.retirements.is_empty()).then(|| self.state_root());
         self.epoch = epoch;
         self.epoch_seed = seed;
         self.directory = directory;
@@ -3213,7 +3865,61 @@ impl BudRegistry {
         self.place_due(epoch);
         self.tick_endowments_at_epoch(epoch);
         self.open_audits(epoch);
+        self.advance_retirements(epoch, opening_root);
         self.prune_snapshots();
+    }
+
+    /// Keep the checkpoint roots open retirements check lineages against,
+    /// and draw each retirement's successor once its seed epoch has come,
+    /// again if the one drawn is gone before its rebase.
+    fn advance_retirements(&mut self, epoch: u64, opening_root: Option<[u8; 32]>) {
+        if self.retirements.is_empty() {
+            self.epoch_roots.clear();
+            return;
+        }
+        if let Some(root) = opening_root {
+            self.epoch_roots.insert(epoch, root);
+        }
+        let oldest = self
+            .retirements
+            .values()
+            .map(|r| r.began_at)
+            .min()
+            .unwrap_or(epoch);
+        self.epoch_roots.retain(|e, _| *e >= oldest);
+        let lag = self.params.placement.seed_lag_epochs;
+        let keys: Vec<ObjectKey> = self.retirements.keys().copied().collect();
+        for key in keys {
+            let Some(ret) = self.retirements.get(&key) else {
+                continue;
+            };
+            if epoch < ret.began_at.saturating_add(lag) {
+                continue;
+            }
+            let standing = ret.successor.is_some_and(|(s, _)| {
+                self.objects.contains_key(&s) || ret.rebases.iter().any(|rb| rb.old == s)
+            });
+            if standing {
+                continue;
+            }
+            let moved: BTreeSet<ObjectKey> = ret.rebases.iter().map(|rb| rb.old).collect();
+            let candidates: Vec<(ObjectKey, u64)> = self
+                .base_deps
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .filter(|d| !moved.contains(*d))
+                .filter_map(|d| {
+                    self.objects
+                        .get(d)
+                        .map(|o| (*d, o.expires_at.saturating_sub(epoch)))
+                })
+                .collect();
+            let pick = select_successor(&self.epoch_seed, &key, &candidates);
+            if let Some(r) = self.retirements.get_mut(&key) {
+                r.successor = pick.map(|s| (s, epoch));
+            }
+        }
     }
 
     /// Draw the placement of every record whose seed epoch has come. While
@@ -4143,6 +4849,8 @@ impl BudRegistry {
                             "count": r.count,
                         })).collect::<Vec<_>>(),
                         "references": o.references.len(),
+                        "retiring": self.retiring.contains(key),
+                        "dependents": self.dependents(key),
                         "custody_confirmed": o.custody_confirmed,
                         "expires_at_epoch": o.expires_at,
                         "repairs_due": self.repairs_due(key),
@@ -4423,6 +5131,8 @@ impl BudRegistry {
             && self.validator_quotas.is_empty()
             && self.replacements.is_empty()
             && self.paid_views.is_empty()
+            && self.retirements.is_empty()
+            && self.epoch_roots.is_empty()
             && self.params == BudParams::default()
             && self.directory.holders().is_empty()
             && self.snapshots.is_empty()
@@ -4555,6 +5265,29 @@ impl BudRegistry {
                 &ptr.object,
                 &ptr.epoch.to_le_bytes(),
             ]);
+        }
+        for (key, r) in &self.retirements {
+            let burning = r.burning.map_or_else(Vec::new, |(n, h)| [n, h].concat());
+            let successor = r
+                .successor
+                .map_or_else(Vec::new, |(s, at)| [&s[..], &at.to_le_bytes()].concat());
+            fold(&[
+                b"retire",
+                key,
+                r.kind.tag(),
+                &r.began_at.to_le_bytes(),
+                &burning,
+                &successor,
+            ]);
+            for rb in &r.rebases {
+                let settled = rb
+                    .settled_at
+                    .map_or_else(Vec::new, |e| e.to_le_bytes().to_vec());
+                fold(&[b"rebase", key, &rb.old, &rb.new, &settled]);
+            }
+        }
+        for (epoch, root) in &self.epoch_roots {
+            fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);
         }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry
@@ -4720,6 +5453,20 @@ mod tests {
     /// Upload content committing the default repair space.
     fn upload(content: &[u8]) -> PreparedUpload {
         prepare_public_upload(content, &P, &BudLimits::default(), space()).unwrap()
+    }
+
+    /// A sealed upload: sealed dependencies are the ones bound to one owner.
+    fn sealed(content: &[u8], salt: u8) -> PreparedUpload {
+        let ck = super::super::keys::derive_object_content_key(&[salt; 32], 1);
+        super::super::pipeline::prepare_sealed_upload(
+            content,
+            &ck,
+            [salt; 32],
+            &P,
+            &BudLimits::default(),
+            space(),
+        )
+        .unwrap()
     }
 
     /// Register `record`, then run the epoch step of its seed epoch so its
@@ -5792,15 +6539,13 @@ mod tests {
         placed(&mut r, owner, dep_exp_up.record, 0, 5).unwrap();
         r.register_dependency(dep_exp_key, base_key).unwrap();
         assert_eq!(r.refcount(&base_key), 2);
-        assert_eq!(
-            r.burn_reference(&base_nft, &owner, 1),
-            Err(RegistryError::HasDependents)
-        );
+        assert_eq!(r.dependents(&base_key), 1);
 
         // Expiring the dependent removes it from `base_deps[base_key]` too.
         r.expire(6);
         assert!(r.object(&dep_exp_key).is_none());
         assert_eq!(r.refcount(&base_key), 1);
+        assert_eq!(r.dependents(&base_key), 0);
 
         // Burning a second dependent also clears `base_deps[base_key]` and unblocks `base_nft` burn.
         let dep_burn_up = upload(b"burnable dependent delta object");
@@ -5894,14 +6639,14 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
         let outsider = addr(99);
-        let base_up = upload(b"pending replacement base dependency object");
+        let base_up = sealed(b"pending replacement base dependency object", 0x31);
         let base_old = base_up.record.commitment;
         placed(&mut r, owner, base_up.record.clone(), 0, 50).unwrap();
         let base_nft = [0xD1; 32];
         r.bind_nft(base_nft, owner, Some(owner), &base_old).unwrap();
         r.ack_all(&base_old);
 
-        let dep_up = upload(b"dependent child object referencing base");
+        let dep_up = sealed(b"dependent child object referencing base", 0x32);
         let dep_key = dep_up.record.commitment;
         placed(&mut r, owner, dep_up.record, 0, 50).unwrap();
         r.register_dependency(dep_key, base_old).unwrap();
@@ -5938,19 +6683,30 @@ mod tests {
             .unwrap();
 
         // While replacement is pending, `base_nft` already points at `base_new`
-        // while `base_deps` still keys off `base_old`: burn, release, cross-owner
-        // transfer, and pending-old deletion via detach must all uphold dependency safety.
+        // while `base_deps` still keys off `base_old`: a sealed base keeps its
+        // dependent's owner, and its last burn retires it instead of deleting.
         assert_eq!(
             r.can_release_verified_nft_reference(&base_nft, &owner),
-            Err(RegistryError::HasDependents)
-        );
-        assert_eq!(
-            r.burn_reference(&base_nft, &owner, 2),
-            Err(RegistryError::HasDependents)
+            Ok(true)
         );
         assert_eq!(
             r.can_transfer_nft_reference(&base_nft, &owner, &outsider),
             Err(RegistryError::CrossOwnerDependency)
+        );
+        assert_eq!(r.burn_reference(&base_nft, &owner, 2), Ok(false));
+        assert!(r.is_retiring(&base_new));
+        assert!(r.is_burning(&base_nft));
+        assert_eq!(
+            r.burn_reference(&base_nft, &owner, 2),
+            Err(RegistryError::Retire("the NFT is already burning"))
+        );
+        assert_eq!(
+            r.can_transfer_nft_reference(&base_nft, &owner, &outsider),
+            Err(RegistryError::Retire("a burning NFT does not move"))
+        );
+        assert_eq!(
+            r.complete_retire(&base_new, &[], 3),
+            Err(RegistryError::Retire("dependents still stand on the base"))
         );
         r.detach_dependency(&dep_key, &base_old, 2);
         assert!(
@@ -5960,7 +6716,13 @@ mod tests {
         assert!(r.resolve_live_object(&base_new).is_some());
 
         r.ack_all(&base_new);
-        assert!(r.burn_reference(&base_nft, &owner, 3).unwrap());
+        assert_eq!(
+            r.complete_retire(&base_new, &[], 3),
+            Ok(Some((base_nft, owner)))
+        );
+        assert!(r.object(&base_new).is_none());
+        assert!(!r.is_burning(&base_nft));
+        assert!(!r.is_retiring(&base_new));
     }
 
     #[test]
@@ -5972,12 +6734,12 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(2);
         let outsider = addr(88);
-        let base_up = upload(b"immutable base object owned by alice");
+        let base_up = sealed(b"immutable base object owned by alice", 0x33);
         let base_key = base_up.record.commitment;
         placed(&mut r, owner, base_up.record, 0, 50).unwrap();
         r.ack_all(&base_key);
 
-        let dep_up = upload(b"dependent object slated for replacement");
+        let dep_up = sealed(b"dependent object slated for replacement", 0x34);
         let dep_old = dep_up.record.commitment;
         placed(&mut r, owner, dep_up.record.clone(), 0, 50).unwrap();
         let dep_nft = [0xD3; 32];
@@ -6160,7 +6922,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_object_rejects_pending_replacement_with_base_dependents() {
+    fn delete_object_retires_a_pending_replacement_with_base_dependents() {
         use super::super::replace::sign_replace_attestation;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
@@ -6208,19 +6970,18 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(
-            r.delete_object(&base_new, &owner, 2),
-            Err(RegistryError::HasDependents)
-        );
+        // A base others stand on retires rather than going, once.
+        r.delete_object(&base_new, &owner, 2).unwrap();
+        assert!(r.is_retiring(&base_new));
         assert_eq!(
             r.delete_object(&base_old, &owner, 2),
-            Err(RegistryError::HasDependents)
+            Err(RegistryError::Retire("already retiring"))
         );
         assert!(r.object(&base_old).is_some());
         assert!(r.object(&base_new).is_some());
 
         r.detach_dependency(&dep_key, &base_old, 2);
-        r.delete_object(&base_new, &owner, 2).unwrap();
+        assert_eq!(r.complete_retire(&base_new, &[], 3), Ok(None));
         assert!(r.object(&base_old).is_none());
         assert!(r.object(&base_new).is_none());
         assert!(r.replacement(&base_old).is_none());
@@ -6700,6 +7461,7 @@ mod tests {
             symbols_per_segment: super::super::pipeline::committed_symbols(&Profile::P0, &params)
                 .unwrap(),
             segments_root: [9; 32],
+            reference: Default::default(),
         };
         let segments = Segmentation::new(record.object_len, &record.profile)
             .unwrap()
@@ -6973,5 +7735,475 @@ mod tests {
         assert_eq!(r.retired_set_sizes().2, start.2);
         r.decline(addr(40), &id(3), 24 + r.params().decline_epochs())
             .unwrap();
+    }
+
+    /// `n` blocks of 32 bytes no codec shrinks.
+    fn fabric_content(tag: &[u8], n: u64) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| hash_fields_bytes(&[tag, &i.to_le_bytes()]))
+            .collect()
+    }
+
+    /// `content` with a few bytes changed at a place `salt` picks.
+    fn near_copy(content: &[u8], salt: u8) -> Vec<u8> {
+        let mut out = content.to_vec();
+        let at = usize::from(salt).saturating_mul(97) % out.len().saturating_sub(8).max(1);
+        for b in out.iter_mut().skip(at).take(8) {
+            *b ^= salt | 1;
+        }
+        out
+    }
+
+    fn derived(content: &[u8], base: (&[u8], ObjectKey)) -> PreparedUpload {
+        super::super::pipeline::prepare_derived_upload(
+            content,
+            base,
+            &P,
+            &BudLimits::default(),
+            space(),
+        )
+        .unwrap()
+        .expect("a near copy pays as a delta")
+    }
+
+    fn replace_keys() -> BTreeMap<Address, Vec<u8>> {
+        use crate::crypto::pq::ml_dsa_public_key;
+        use crate::crypto::scheme::SchemeId;
+        [10u8, 11, 12, 13]
+            .into_iter()
+            .map(|v| {
+                (
+                    addr(v),
+                    ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Replace `old` with `new` as `proposer`, attested by three holders.
+    fn replace_as(
+        r: &mut BudRegistry,
+        proposer: Address,
+        old: &ObjectKey,
+        new: &ObjectRecord,
+        epoch: u64,
+    ) -> Result<ObjectKey, RegistryError> {
+        use super::super::replace::sign_replace_attestation;
+        let atts: Vec<_> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], old, new).unwrap())
+            .collect();
+        r.replace_object(
+            (proposer, 10_000),
+            old,
+            new.clone(),
+            &atts,
+            (
+                crate::core::transaction::DEFAULT_CHAIN_ID,
+                epoch,
+                &replace_keys(),
+            ),
+        )
+    }
+
+    /// A base `x` owned by `alice` with two public derivatives owned by
+    /// others, burned, its successor drawn, both dependents moved and final.
+    struct Retired {
+        r: BudRegistry,
+        alice: Address,
+        x: ObjectKey,
+        x_nft: NftId,
+        /// The NFT on a dependent and the evidence its move needs.
+        evidence: LineageEvidence,
+        settled: u64,
+    }
+
+    fn retire_fixture() -> Retired {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let lag = r.params().placement.seed_lag_epochs;
+        let (alice, bob, carol) = (addr(1), addr(2), addr(3));
+        let base = fabric_content(b"retire base", 96);
+        let x_up = upload(&base);
+        let x = x_up.record.commitment;
+        placed(&mut r, alice, x_up.record, 0, 100).unwrap();
+        r.ack_all(&x);
+        let x_nft = [0xA1; 32];
+        r.bind_nft(x_nft, alice, Some(alice), &x).unwrap();
+        let proof_up = upload(b"the zkVM proof of a lineage");
+        let proof_object = proof_up.record.commitment;
+        placed(&mut r, carol, proof_up.record, 0, 100).unwrap();
+
+        let d1_content = near_copy(&base, 1);
+        let d2_content = near_copy(&base, 2);
+        let d1_up = derived(&d1_content, (&base, x));
+        let d2_up = derived(&d2_content, (&base, x));
+        let (d1, d2) = (d1_up.record.commitment, d2_up.record.commitment);
+        placed(&mut r, bob, d1_up.record, 0, 60).unwrap();
+        placed(&mut r, carol, d2_up.record, 0, 80).unwrap();
+        r.ack_all(&d1);
+        r.ack_all(&d2);
+        let d2_nft = [0xA2; 32];
+        r.bind_nft(d2_nft, carol, Some(carol), &d2).unwrap();
+        assert_eq!(r.dependents(&x), 2);
+        assert_eq!(r.dependents_of(&x), {
+            let mut v = vec![d1, d2];
+            v.sort_unstable();
+            v
+        });
+
+        // The last NFT of a base others stand on: the base retires.
+        let began = lag + 1;
+        assert_eq!(r.burn_reference(&x_nft, &alice, began), Ok(false));
+        assert!(r.is_retiring(&x));
+        assert!(r.is_burning(&x_nft));
+        assert!(r.object(&x).is_some(), "the base serves its dependents");
+        assert_eq!(r.retirement(&x).unwrap().successor, None);
+        assert_eq!(
+            r.burn_reference(&x_nft, &alice, began),
+            Err(RegistryError::Retire("the NFT is already burning"))
+        );
+
+        // The successor is drawn among the dependents at the seed epoch.
+        let drawn_at = began + lag;
+        let directory = r.directory.clone();
+        r.begin_epoch(drawn_at, [7; 32], directory);
+        let (succ, at) = r
+            .retirement(&x)
+            .unwrap()
+            .successor
+            .expect("a successor is drawn at the seed epoch");
+        assert_eq!(at, drawn_at);
+        assert!(succ == d1 || succ == d2);
+        let (other, succ_content, other_content) = if succ == d1 {
+            (d2, &d1_content, &d2_content)
+        } else {
+            (d1, &d2_content, &d1_content)
+        };
+
+        // The successor stands alone; the other dependent moves onto it.
+        let worker = r.retire_worker(&succ, 0).expect("a holder rebases");
+        let succ_new_up = upload(succ_content);
+        let succ_new = replace_as(&mut r, worker, &succ, &succ_new_up.record, drawn_at).unwrap();
+        let other_new_up = derived(other_content, (succ_content, succ_new));
+        let other_worker = r.retire_worker(&other, 0).unwrap();
+        let other_new =
+            replace_as(&mut r, other_worker, &other, &other_new_up.record, drawn_at).unwrap();
+        assert_eq!(r.retirement(&x).unwrap().rebases.len(), 2);
+        assert_eq!(
+            r.complete_retire(&x, &[], drawn_at + 1),
+            Err(RegistryError::Retire("dependents still stand on the base"))
+        );
+
+        // A checkpoint opens with both records of each move standing; the
+        // new copies confirm and every move is final.
+        let settled = drawn_at + lag;
+        let checkpoint = r.clone();
+        let directory = r.directory.clone();
+        r.begin_epoch(settled, [8; 32], directory);
+        assert!(r.checkpoint_epochs().contains(&settled));
+        r.ack_all(&succ_new);
+        r.ack_all(&other_new);
+        assert_eq!(r.dependents(&x), 0);
+        assert_eq!(r.dependents_of(&succ_new), vec![other_new]);
+        assert!(r
+            .retirement(&x)
+            .unwrap()
+            .rebases
+            .iter()
+            .all(|rb| rb.settled_at == Some(settled)));
+
+        let moves = r.retire_moves(&x).unwrap();
+        assert_eq!(moves.len(), 1);
+        let mv = moves[0];
+        assert_eq!(mv.nft, d2_nft);
+        assert_eq!(mv.holder, carol);
+        assert_eq!(mv.old, d2);
+        let (kind, generation) = if succ == d2 {
+            (TransitionKind::Succession, 1)
+        } else {
+            (TransitionKind::Rebind, 0)
+        };
+        assert_eq!(mv.kind, kind);
+        assert_eq!(mv.epoch, settled);
+        let content_id = ContentId::public(&d2_content);
+        let links = vec![
+            Transition {
+                kind: TransitionKind::Mint,
+                old_object: [0u8; 32],
+                new_object: d2,
+                content_id,
+                epoch: 0,
+                generation: 0,
+            },
+            Transition {
+                kind,
+                old_object: mv.old,
+                new_object: mv.new,
+                content_id,
+                epoch: mv.epoch,
+                generation,
+            },
+        ];
+        let evidence = LineageEvidence {
+            nft: d2_nft,
+            head: super::super::lineage::head_of(&links),
+            links,
+            old_inclusion: (settled, checkpoint.prove_object(&mv.old).unwrap()),
+            new_inclusion: (settled, checkpoint.prove_object(&mv.new).unwrap()),
+            proof_object,
+        };
+        Retired {
+            r,
+            alice,
+            x,
+            x_nft,
+            evidence,
+            settled,
+        }
+    }
+
+    #[test]
+    fn a_burned_base_retires_through_a_successor_and_completes_on_its_lineage() {
+        let Retired {
+            mut r,
+            alice,
+            x,
+            x_nft,
+            evidence,
+            settled,
+        } = retire_fixture();
+        // The last move must sit behind a later checkpoint.
+        assert_eq!(
+            r.complete_retire(&x, std::slice::from_ref(&evidence), settled),
+            Err(RegistryError::Retire(
+                "the last rebase is not behind a checkpoint yet"
+            ))
+        );
+        assert_eq!(
+            r.complete_retire(&x, &[], settled + 1),
+            Err(RegistryError::Retire("a moved NFT carries no lineage"))
+        );
+        assert_eq!(
+            r.complete_retire(&x, &[evidence], settled + 1),
+            Ok(Some((x_nft, alice)))
+        );
+        assert!(r.object(&x).is_none());
+        assert!(r.is_tombstoned(&x));
+        assert!(!r.is_retiring(&x));
+        assert!(!r.is_burning(&x_nft));
+        assert!(r.retirement(&x).is_none());
+        // The checkpoints close with the last retirement.
+        let directory = r.directory.clone();
+        r.begin_epoch(settled + 2, [9; 32], directory);
+        assert!(r.checkpoint_epochs().is_empty());
+    }
+
+    #[test]
+    fn a_tampered_lineage_does_not_complete_a_retirement() {
+        let Retired {
+            r,
+            x,
+            evidence,
+            settled,
+            ..
+        } = retire_fixture();
+        let at = settled + 1;
+        // A link changed under the head the NFT record holds.
+        let mut forged = evidence.clone();
+        forged.links[0].epoch = 5;
+        assert_eq!(
+            r.clone().complete_retire(&x, &[forged], at),
+            Err(RegistryError::BadLineage(LineageError::HeadMismatch))
+        );
+        // A chain that proves its head but not this move.
+        let mut elsewhere = evidence.clone();
+        elsewhere.links[1].new_object = [0xEE; 32];
+        elsewhere.head = super::super::lineage::head_of(&elsewhere.links);
+        assert_eq!(
+            r.clone().complete_retire(&x, &[elsewhere], at),
+            Err(RegistryError::Retire(
+                "the lineage's last link is not the move"
+            ))
+        );
+        // Records proven against a root no checkpoint holds.
+        let mut unrooted = evidence.clone();
+        unrooted.old_inclusion.0 = at + 40;
+        assert_eq!(
+            r.clone().complete_retire(&x, &[unrooted], at),
+            Err(RegistryError::Retire("no checkpoint root at that epoch"))
+        );
+        // The new record proven in the old record's place.
+        let mut swapped = evidence.clone();
+        swapped.new_inclusion = swapped.old_inclusion.clone();
+        assert_eq!(
+            r.clone().complete_retire(&x, &[swapped], at),
+            Err(RegistryError::Retire("a record inclusion does not hold"))
+        );
+        // A record altered after it was proven.
+        let mut altered = evidence.clone();
+        altered.old_inclusion.1.expires_at += 1;
+        assert_eq!(
+            r.clone().complete_retire(&x, &[altered], at),
+            Err(RegistryError::Retire("a record inclusion does not hold"))
+        );
+        // A proof that was never recorded.
+        let mut unproven = evidence.clone();
+        unproven.proof_object = [0xEF; 32];
+        assert_eq!(
+            r.clone().complete_retire(&x, &[unproven], at),
+            Err(RegistryError::Retire("the lineage proof is not recorded"))
+        );
+        // The honest chain completes.
+        assert!(r.clone().complete_retire(&x, &[evidence], at).is_ok());
+    }
+
+    #[test]
+    fn a_retirement_past_its_deadline_stays_and_its_worker_hands_over() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let owner = addr(1);
+        let base = fabric_content(b"deadline base", 96);
+        let x_up = upload(&base);
+        let x = x_up.record.commitment;
+        placed(&mut r, owner, x_up.record, 0, 400).unwrap();
+        r.ack_all(&x);
+        let d_up = derived(&near_copy(&base, 3), (&base, x));
+        let d = d_up.record.commitment;
+        placed(&mut r, addr(2), d_up.record, 0, 400).unwrap();
+        r.ack_all(&d);
+
+        r.delete_object(&x, &owner, 4).unwrap();
+        assert!(r.is_retiring(&x));
+        assert_eq!(
+            r.delete_object(&x, &owner, 4),
+            Err(RegistryError::Retire("already retiring"))
+        );
+        // The rebase worker is the repair ranking, handed over every 20
+        // blocks and around again.
+        let first = r.retire_worker(&d, 0).unwrap();
+        assert_eq!(r.retire_worker(&d, 19), Some(first));
+        let second = r.retire_worker(&d, 20).unwrap();
+        assert_ne!(first, second);
+        assert!((10u8..=13).any(|b| addr(b) == second));
+
+        // Past the deadline the work is overdue, yet a base others stand
+        // on is never deleted.
+        let day = r.epochs_per_day();
+        assert!(!r.retire_overdue(&x, 4 + day));
+        assert!(r.retire_overdue(&x, 5 + day));
+        let directory = r.directory.clone();
+        r.begin_epoch(5 + day, [3; 32], directory);
+        assert!(r.is_retiring(&x));
+        assert!(r.object(&x).is_some());
+        assert_eq!(r.dependents(&x), 1);
+        assert!(r.retirement(&x).unwrap().successor.is_some());
+        assert_eq!(
+            r.complete_retire(&x, &[], 6 + day),
+            Err(RegistryError::Retire("dependents still stand on the base"))
+        );
+    }
+
+    #[test]
+    fn deleted_content_uploads_again_and_is_offered_as_a_base_again() {
+        let Retired {
+            mut r,
+            x,
+            evidence,
+            settled,
+            ..
+        } = retire_fixture();
+        r.complete_retire(&x, &[evidence], settled + 1).unwrap();
+        let base = fabric_content(b"retire base", 96);
+        let base_sketch = super::super::reference::sketch(&base).unwrap();
+        assert!(r.find_base(&base_sketch).iter().all(|(k, _)| *k != x));
+        // Anyone uploads the deleted base again: a new record and owner.
+        let again = upload(&base);
+        assert_eq!(again.record.commitment, x);
+        assert_eq!(
+            placed(&mut r, addr(5), again.record, settled + 2, 50),
+            Ok(Registered::New(x))
+        );
+        r.ack_all(&x);
+        assert_eq!(r.object(&x).unwrap().owner, addr(5));
+        assert_eq!(r.find_base(&base_sketch).first(), Some(&(x, 3)));
+        // And a near copy stands on it once more.
+        let d_up = derived(&near_copy(&base, 9), (&base, x));
+        placed(&mut r, addr(6), d_up.record, settled + 2, 30).unwrap();
+        assert_eq!(r.dependents(&x), 1);
+    }
+
+    #[test]
+    fn sealed_content_is_never_offered_as_a_base() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let content = fabric_content(b"private plaintext", 96);
+        let plain_sketch = super::super::reference::sketch(&content).unwrap();
+        let mut sealed_up = sealed(&content, 0x41);
+        assert!(sealed_up.record.reference.sketch.is_none());
+        let sealed_key = sealed_up.record.commitment;
+        placed(&mut r, addr(1), sealed_up.record.clone(), 0, 50).unwrap();
+        r.ack_all(&sealed_key);
+        assert!(r.find_base(&plain_sketch).is_empty());
+        // A sealed record that carries a sketch is refused outright.
+        sealed_up.record.reference.sketch = Some(plain_sketch);
+        sealed_up.record.commitment = [0x42; 32];
+        assert_eq!(
+            r.register_object(addr(1), sealed_up.record, 0, 50),
+            Err(RegistryError::BadBase("sealed content carries no sketch"))
+        );
+        // A public near copy cannot stand on the sealed object either.
+        let d_up = derived(&near_copy(&content, 4), (&content, sealed_key));
+        assert_eq!(
+            r.register_object(addr(1), d_up.record, 0, 50),
+            Err(RegistryError::BadBase(
+                "a base and its derivative share their visibility"
+            ))
+        );
+        // The same plaintext uploaded public is the only answer.
+        let public_up = upload(&content);
+        let public_key = public_up.record.commitment;
+        placed(&mut r, addr(2), public_up.record, 0, 50).unwrap();
+        r.ack_all(&public_key);
+        assert_eq!(r.find_base(&plain_sketch), vec![(public_key, 3)]);
+    }
+
+    #[test]
+    fn a_base_that_refuses_dependents_or_is_full_is_not_offered() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let content = fabric_content(b"a base that opts out", 96);
+        let s = super::super::reference::sketch(&content).unwrap();
+        let mut opt_out = upload(&content);
+        opt_out.record.reference.no_base = true;
+        let key = opt_out.record.commitment;
+        placed(&mut r, addr(1), opt_out.record, 0, 50).unwrap();
+        r.ack_all(&key);
+        assert!(r.find_base(&s).is_empty());
+        let d_up = derived(&near_copy(&content, 5), (&content, key));
+        assert_eq!(
+            r.register_object(addr(2), d_up.record, 0, 50),
+            Err(RegistryError::BadBase("the base refuses dependents"))
+        );
+        // A derivative never opts out nor carries a sketch: it is no base.
+        let mut odd = derived(&near_copy(&content, 6), (&content, key));
+        odd.record.reference.no_base = true;
+        assert_eq!(
+            r.register_object(addr(2), odd.record, 0, 50),
+            Err(RegistryError::BadBase("a derivative is never a base"))
+        );
+
+        let other = fabric_content(b"a base that fills up", 96);
+        let other_sketch = super::super::reference::sketch(&other).unwrap();
+        let up = upload(&other);
+        let base = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 50).unwrap();
+        r.ack_all(&base);
+        assert_eq!(r.find_base(&other_sketch), vec![(base, 3)]);
+        r.base_deps.entry(base).or_default().extend(
+            (0..MAX_DEPENDENTS).map(|i| hash_fields_bytes(&[b"dependent", &i.to_le_bytes()])),
+        );
+        assert!(r.find_base(&other_sketch).is_empty());
+        let d_up = derived(&near_copy(&other, 7), (&other, base));
+        assert_eq!(
+            r.register_object(addr(2), d_up.record, 0, 50),
+            Err(RegistryError::BadBase("the base has its most dependents"))
+        );
     }
 }

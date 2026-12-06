@@ -322,6 +322,67 @@ strict `content_len` bounds and zero `unsafe`:
  with independent `OwnerKeyWrap` entries; releasing Owner A (`ref_count: 2 -> 1`)
  leaves Owner B's decryption intact until `ref_count == 0`.
 
+### Reference Fabric: bases, retirement and succession
+
+Public content is stored once at three levels (`src/bud/reference/`). An
+exact copy is found through the public index and deduplicated. A near copy is
+stored as a derivative of a base: codec 11 (`VERSION_DELTA`, copy and insert
+operations against the base, zstd) or codec 10 (`DERIVATION`, one byte range
+of the base), and the record names the base in `reference.base`. Everything
+else is stored standalone. Every record pays at least the minimum fee.
+
+**Sketch.** A public upload carries a 24-byte sketch of its content (domain
+`bud/sketch/v1`): Gear content-defined chunks (average 16 KiB, at least
+4 KiB, at most 64 KiB), SHA-256 per chunk, twelve feature maxima under frozen
+keys, grouped by four into three 8-byte super-features. Two contents sharing
+a super-feature are likely near copies. The sketch is computed while the
+content streams, never from a sealed object, and the chain refuses a sealed
+record that carries one. The node keeps a local `SketchIndex`, rebuilt from
+the records on load, and `bud_storageFindBase` answers the candidates sharing
+a super-feature: public, standalone, confirmed, not retiring, not opted out
+(`reference.no_base`) and under 1 024 dependents, at most 16. The client takes
+a candidate only when the delta is less than half the standalone object
+(`delta_pays`); `bud storage put --public` does this on its own.
+
+**Rules.** One level only: a base stands alone, and a derivative carries no
+sketch and never opts out. A public derivative may stand on anyone's public
+base; a sealed one only on its own owner's sealed base. A base outlives its
+derivatives: one paid past its base extends the base, paid with the
+derivative's registration.
+
+**Retirement.** Burning the last NFT of a base others stand on, or deleting
+it, deletes nothing. The base turns `Retiring` (refused as a base, served
+only to resolve its dependents) and the NFT `Burning` (it neither moves nor
+shows). At the seed epoch the chain draws a successor among the dependents,
+`H("bud/successor/v1", seed, base)`, weighted by remaining lifetime plus one,
+and draws again if it leaves before its move. The worker for each dependent
+is the repair ranking over its Full holders, handed over every 20 blocks.
+The successor is replaced by a standalone copy and every other dependent by
+a delta on the successor, through `ReplaceObject`, paid from the retiring
+base's unspent endowment. Past a day (`RETIRE_DEADLINE_SECS`) the work is
+overdue, and the base still stays: data others stand on is never deleted.
+
+**Completion.** `CompleteRetire` deletes the base and only then burns its
+NFT, once no dependent stands on it, every move is final behind a later
+checkpoint, and every NFT the moves carried proves its lineage: the chain
+checks against the head the executor computes for the NFT record (never one
+the sender writes), its last link is exactly the move (a succession for the
+successor's NFTs, a rebind for the rest), the old and new records are proven
+against the registry roots kept at each epoch start while retirements are
+open, and the zkVM lineage proof is recorded as a public object. A takedown
+needs none of this: it completes when its last dependent is gone.
+`bud_storageGetRetirement` answers a retirement's state, its successor, its
+moves and the worker for a dependent.
+
+The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back`
+(a 256 KiB near copy is a delta under 1 % and views back only on its base),
+`a_burned_base_retires_through_a_successor_and_completes_on_its_lineage`,
+`a_tampered_lineage_does_not_complete_a_retirement`,
+`deleted_content_uploads_again_and_is_offered_as_a_base_again`,
+`sealed_content_is_never_offered_as_a_base`,
+`a_base_that_refuses_dependents_or_is_full_is_not_offered` and
+`a_retirement_past_its_deadline_stays_and_its_worker_hands_over`.
+
 ## 4. Measurements
 
 ### Measurement status
@@ -530,6 +591,8 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
 | `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
+| `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
+| `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |
 | `bud_storageGetText` | a line range of public text, at most 10 000 lines |

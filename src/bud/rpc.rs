@@ -54,6 +54,8 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetNftObject",
     "bud_storageGetCatalog",
     "bud_storageGetBoard",
+    "bud_storageFindBase",
+    "bud_storageGetRetirement",
     "bud_storagePlan",
     "bud_storageGetSymbols",
     "bud_storageGetContent",
@@ -524,6 +526,88 @@ impl BudRpcService {
                     "threshold": super::key_release::BOARD_THRESHOLD,
                     "members": members,
                     "consumption": consumption,
+                }))
+            }
+            "bud_storageFindBase" => {
+                // Bases for a near copy: public, standalone, live objects
+                // sharing a super-feature with the sketch. The index is
+                // this node's own, rebuilt from the records.
+                let sketch = params
+                    .get("sketch")
+                    .and_then(Value::as_str)
+                    .and_then(super::reference::Sketch::from_hex)
+                    .ok_or_else(|| "sketch: 48 hex digits".to_string())?;
+                let candidates: Vec<Value> = registry
+                    .find_base(&sketch)
+                    .into_iter()
+                    .filter_map(|(key, shared)| {
+                        registry.object(&key).map(|e| {
+                            json!({
+                                "object": hex::encode(key),
+                                "shared": shared,
+                                "content_len": e.record.content_id.len,
+                                "object_len": e.record.object_len,
+                                "expires_at": e.expires_at,
+                                "dependents": registry.dependents(&key),
+                            })
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageGetRetirement" => {
+                // A retiring base: its successor, the dependents still to
+                // move with the worker each has now, the rebases so far and
+                // the moves `CompleteRetire` must prove.
+                let object: [u8; 32] = parse_hex32(params.get("object"), "object")?;
+                let elapsed = params
+                    .get("elapsed_blocks")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let Some(ret) = registry.retirement(&object) else {
+                    return Ok(Value::Null);
+                };
+                let pending: Vec<Value> = registry
+                    .dependents_of(&object)
+                    .into_iter()
+                    .map(|d| {
+                        json!({
+                            "dependent": hex::encode(d),
+                            "worker": registry.retire_worker(&d, elapsed).map(hex::encode),
+                        })
+                    })
+                    .collect();
+                let moves: Vec<Value> = registry
+                    .retire_moves(&object)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "nft": hex::encode(m.nft),
+                            "old": hex::encode(m.old),
+                            "new": hex::encode(m.new),
+                            "kind": m.kind.label(),
+                            "epoch": m.epoch,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "object": hex::encode(object),
+                    "state": "retiring",
+                    "kind": format!("{:?}", ret.kind),
+                    "began_at": ret.began_at,
+                    "burning": ret.burning.map(|(n, _)| hex::encode(n)),
+                    "successor": ret.successor.map(|(s, _)| hex::encode(s)),
+                    "drawn_at": ret.successor.map(|(_, at)| at),
+                    "overdue": registry.retire_overdue(&object, registry.epoch()),
+                    "pending": pending,
+                    "rebases": ret.rebases.iter().map(|rb| json!({
+                        "old": hex::encode(rb.old),
+                        "new": hex::encode(rb.new),
+                        "settled_at": rb.settled_at,
+                    })).collect::<Vec<_>>(),
+                    "moves": moves,
+                    "checkpoint_epochs": registry.checkpoint_epochs(),
                 }))
             }
             "bud_storagePrepareBurn"
@@ -1019,6 +1103,7 @@ mod upload_delivery_tests {
             codec: raw_obj.header.codec,
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
+            reference: Default::default(),
         };
 
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];

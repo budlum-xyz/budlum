@@ -406,6 +406,69 @@ impl Object {
         })
     }
 
+    /// A public derivative: `payload` is a base codec's (10 or 11) delta of
+    /// `content` against `base`, and the header names the base by its
+    /// content digest. The payload must decode to exactly `content` against
+    /// the base.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::ContentMismatch`] when the payload does not rebuild the
+    /// content against the base.
+    pub fn public_derived(
+        codec: CodecId,
+        payload: Vec<u8>,
+        content: &[u8],
+        base: &[u8],
+    ) -> Result<Self, Bof1Error> {
+        let id = ContentId::public(content);
+        let decoded = bud_codec::decode_with_base(codec, &payload, base, id.len)
+            .map_err(|_| Bof1Error::ContentMismatch)?;
+        if decoded != content {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        Ok(Self {
+            header: Header {
+                flags: Flags(Flags::HAS_BASE),
+                profile: Profile::P0.id,
+                codec,
+                dictionary: 0,
+                base: Some(ContentId::public(base).digest),
+                content_len: id.len,
+                content_digest: id.digest,
+                payload_len: payload.len() as u64,
+                prev_object: None,
+                context_manifest: None,
+            },
+            payload,
+        })
+    }
+
+    /// The content of a public derivative, rebuilt against its base's
+    /// content. The base must be the one the header names.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::ContentMismatch`] for a sealed object, an object without
+    /// a base, another base, or a payload that does not rebuild the content.
+    pub fn public_content_with_base(&self, base: &[u8]) -> Result<Vec<u8>, Bof1Error> {
+        let h = &self.header;
+        if h.is_sealed() || h.base != Some(ContentId::public(base).digest) {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        let content = bud_codec::decode_with_base(h.codec, &self.payload, base, h.content_len)
+            .map_err(|_| Bof1Error::ContentMismatch)?;
+        let id = ContentId {
+            kind: ContentIdKind::Public,
+            digest: h.content_digest,
+            len: h.content_len,
+        };
+        if !id.matches_public(&content) {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        Ok(content)
+    }
+
     /// The canonical binary encoding. A field is written exactly when its
     /// flag is set.
     ///

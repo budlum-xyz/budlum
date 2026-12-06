@@ -834,6 +834,7 @@ mod tests {
             codec: 0,
             symbols_per_segment: new_up.record.symbols_per_segment,
             segments_root: new_up.record.segments_root,
+            reference: Default::default(),
         };
         let vkeys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()

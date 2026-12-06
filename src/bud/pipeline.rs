@@ -47,6 +47,10 @@ pub struct ObjectRecord {
     pub symbols_per_segment: u32,
     /// The Merkle root over every segment root.
     pub segments_root: [u8; 32],
+    /// The base the object is a delta against, its sketch and its
+    /// `no_base` flag ([`super::reference`]).
+    #[serde(default)]
+    pub reference: super::reference::ReferenceFields,
 }
 
 /// One object small enough to share a placed segment with other objects.
@@ -252,8 +256,81 @@ fn prepare_public_upload_selected(
     profile: &Profile,
     symbols_per_segment: u32,
 ) -> Result<PreparedUpload, PipelineError> {
-    let codec = selected.codec;
-    let object = Object::public_coded(codec, selected.payload, content)?;
+    let object = Object::public_coded(selected.codec, selected.payload, content)?;
+    // Public content carries its sketch, so a later near copy finds it as
+    // a base.
+    let reference = super::reference::ReferenceFields {
+        sketch: super::reference::sketch(content),
+        ..super::reference::ReferenceFields::default()
+    };
+    code_public_object(
+        &object,
+        ContentId::public(content),
+        profile,
+        symbols_per_segment,
+        reference,
+    )
+}
+
+/// Prepare public content as a derivative of a base: the object carries
+/// only the delta of `content` against `base_content` (codec 11) and the
+/// record names the base by `base_key`. `None` when no delta pays: the
+/// content is too long for a base codec, or the delta is not under half of
+/// the content stored alone ([`super::reference::delta_pays`]).
+///
+/// # Errors
+///
+/// [`PipelineError`] for a refused length, a too-small placement or a coding
+/// error.
+pub fn prepare_derived_upload(
+    content: &[u8],
+    (base_content, base_key): (&[u8], [u8; 32]),
+    profile: &Profile,
+    limits: &BudLimits,
+    symbols_per_segment: u32,
+) -> Result<Option<PreparedUpload>, PipelineError> {
+    let len = u64::try_from(content.len()).map_err(|_| PipelineError::TooLarge)?;
+    limits.admit_content(len).map_err(PipelineError::Limit)?;
+    if len > bud_codec::MAX_BLOCK_BYTES || base_content.is_empty() {
+        return Ok(None);
+    }
+    let codec = bud_codec::codecs::VERSION_DELTA;
+    let Ok(payload) = bud_codec::encode_with_base(codec, content, base_content) else {
+        return Ok(None);
+    };
+    let standalone = bud_codec::select(content).payload.len();
+    let (delta_len, alone_len) = (
+        u64::try_from(payload.len()).map_err(|_| PipelineError::TooLarge)?,
+        u64::try_from(standalone).map_err(|_| PipelineError::TooLarge)?,
+    );
+    if !super::reference::delta_pays(delta_len, alone_len) {
+        return Ok(None);
+    }
+    let object = Object::public_derived(codec, payload, content, base_content)?;
+    let reference = super::reference::ReferenceFields {
+        base: Some(base_key),
+        ..super::reference::ReferenceFields::default()
+    };
+    code_public_object(
+        &object,
+        ContentId::public(content),
+        profile,
+        symbols_per_segment,
+        reference,
+    )
+    .map(Some)
+}
+
+/// Code a public object's bytes into segments and symbols, and build its
+/// record.
+fn code_public_object(
+    object: &Object,
+    content_id: ContentId,
+    profile: &Profile,
+    symbols_per_segment: u32,
+    reference: super::reference::ReferenceFields,
+) -> Result<PreparedUpload, PipelineError> {
+    let codec = object.header.codec;
     let bytes = object.encode()?;
     let seg = Segmentation::new(bytes.len() as u64, profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
@@ -292,13 +369,14 @@ fn prepare_public_upload_selected(
     }
     Ok(PreparedUpload {
         record: ObjectRecord {
-            content_id: ContentId::public(content),
+            content_id,
             object_len: bytes.len() as u64,
             commitment,
             profile: *profile,
             codec,
             symbols_per_segment,
             segments_root: segments_root(&segment_roots),
+            reference,
         },
         segments,
         segment_roots,
@@ -546,6 +624,40 @@ where
     }
     let content = parsed
         .public_content()
+        .map_err(|_| PipelineError::ContentMismatch)?;
+    if !record.content_id.matches_public(&content) {
+        return Err(PipelineError::ContentMismatch);
+    }
+    Ok(content)
+}
+
+/// Rebuild a public derivative from verified symbols and its base's
+/// content: the object decodes, names the base, and its delta rebuilds the
+/// content the record names.
+///
+/// # Errors
+///
+/// [`PipelineError`] when a segment does not decode, or the object, the
+/// base or the content does not match the record.
+pub fn view_derived<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base_content: &[u8],
+) -> Result<Vec<u8>, PipelineError>
+where
+    I: IntoIterator<Item = VerifiedSymbol>,
+{
+    let object = decode_object(record, symbols)?;
+    let mut parse_meter = Meter::for_object(record.object_len);
+    let parsed = Object::decode(&object, &mut parse_meter)?;
+    if parsed.header.codec != record.codec
+        || parsed.header.content_digest != record.content_id.digest
+        || parsed.header.content_len != record.content_id.len
+    {
+        return Err(PipelineError::ContentMismatch);
+    }
+    let content = parsed
+        .public_content_with_base(base_content)
         .map_err(|_| PipelineError::ContentMismatch)?;
     if !record.content_id.matches_public(&content) {
         return Err(PipelineError::ContentMismatch);
@@ -958,6 +1070,7 @@ pub fn prepare_sealed_object(
             codec,
             symbols_per_segment,
             segments_root: segments_root(&segment_roots),
+            reference: Default::default(),
         },
         segments,
         segment_roots,
@@ -1198,6 +1311,62 @@ mod tests {
             data
         );
     }
+    #[test]
+    fn a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back() {
+        let base: Vec<u8> = (0u64..8192)
+            .flat_map(|i| crate::core::hash::hash_fields_bytes(&[b"NEAR_COPY", &i.to_le_bytes()]))
+            .collect();
+        let mut edited = base.clone();
+        for b in edited.iter_mut().skip(100_000).take(16) {
+            *b ^= 0x5A;
+        }
+        let profile = Profile::P0;
+        let sps = committed_symbols(&profile, &super::super::params::BudParams::default()).unwrap();
+        let base_up = prepare_public_upload(&base, &profile, &BudLimits::default(), sps).unwrap();
+        let base_key = base_up.record.commitment;
+        let derived = prepare_derived_upload(
+            &edited,
+            (&base, base_key),
+            &profile,
+            &BudLimits::default(),
+            sps,
+        )
+        .unwrap()
+        .expect("a near copy pays as a delta");
+        assert_eq!(derived.record.codec, bud_codec::codecs::VERSION_DELTA);
+        assert_eq!(derived.record.reference.base, Some(base_key));
+        assert!(derived.record.reference.sketch.is_none());
+        assert_eq!(derived.record.content_id, ContentId::public(&edited));
+        let content_len = u64::try_from(edited.len()).unwrap();
+        assert!(
+            derived.record.object_len.saturating_mul(100) < content_len,
+            "a delta of {} bytes for {} bytes of content",
+            derived.record.object_len,
+            content_len
+        );
+        let symbols = || checked(&derived.record, derived.segments.concat());
+        assert_eq!(
+            view_derived(&derived.record, symbols(), &base).unwrap(),
+            edited
+        );
+        // Another base never yields the content.
+        assert!(view_derived(&derived.record, symbols(), &edited).is_err());
+        // The base carries a sketch its near copy shares; a stranger pays
+        // no delta.
+        let near = super::super::reference::sketch(&edited).unwrap();
+        assert!(base_up.record.reference.sketch.unwrap().shared(&near) > 0);
+        let stranger = content(base.len());
+        assert!(prepare_derived_upload(
+            &stranger,
+            (&base, base_key),
+            &profile,
+            &BudLimits::default(),
+            sps
+        )
+        .unwrap()
+        .is_none());
+    }
+
     use super::super::volume::{Visibility, VolumeError};
 
     fn small_object(bytes: &[u8]) -> SmallObject {

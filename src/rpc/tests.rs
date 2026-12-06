@@ -4215,6 +4215,7 @@ mod rpc_tests {
             codec: 0,
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
+            reference: Default::default(),
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()

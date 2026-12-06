@@ -46,7 +46,7 @@ use budlum_core::bud::wallet_data::{
 use budlum_core::socialfi::nft_folders::derive_bud_nft_id;
 use budlum_core::socialfi::{NftMeta, NftMintData};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,9 @@ const POLL: Duration = Duration::from_secs(3);
 /// Symbols fetched beyond a segment's source count before decoding: the
 /// fountain decodes from `k` with a small overhead.
 const FETCH_SLACK: u64 = 4;
+
+/// Base candidates a near-copy upload views before storing alone.
+const BASE_CANDIDATES: usize = 3;
 
 /// Retries of one symbol read the node's rate limit refused.
 const RATE_LIMIT_RETRIES: u32 = 20;
@@ -949,6 +952,20 @@ impl Session {
         out: &mut dyn Write,
     ) -> Result<u64, String> {
         let (record, seg) = self.record_of(object)?;
+        // A derivative is small (one base-codec block): its base is viewed
+        // first, then its delta rebuilds the content against it.
+        if let Some(base) = record.reference.base {
+            let mut base_content = Vec::new();
+            self.view_to(&base, None, &mut base_content)?;
+            let mut symbols = Vec::new();
+            for segment in 0..seg.count() {
+                symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+            }
+            let content = client::open_view_derived(&record, symbols, &base_content)
+                .map_err(|e| e.to_string())?;
+            out.write_all(&content).map_err(|e| e.to_string())?;
+            return u64::try_from(content.len()).map_err(|e| e.to_string());
+        }
         client::open_view_stream(&record, key, out, |segment| {
             self.fetch_segment(object, &seg, segment)
                 .map_err(|e| PipelineError::Fountain(FountainError::Io(e)))
@@ -1058,6 +1075,79 @@ impl Session {
         Ok(id)
     }
 
+    /// A delta of public `source` against a near copy the network already
+    /// holds, when one pays: the node's own similarity index names the
+    /// candidates, the client views each and keeps the first delta under
+    /// half of storing the content alone. `None`: store it alone.
+    fn derive_from_base(
+        &self,
+        source: &FileSource,
+        record: &ObjectRecord,
+        symbols_per_segment: u32,
+    ) -> Result<Option<PreparedUpload>, String> {
+        let Some(sketch) = record.reference.sketch else {
+            return Ok(None);
+        };
+        if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
+            return Ok(None);
+        }
+        // A node without the index answers an error: the content is then
+        // stored alone, as it always may be.
+        let Ok(answer) = self.call(
+            "bud_storageFindBase",
+            json!({ "sketch": hex::encode(sketch.0) }),
+        ) else {
+            return Ok(None);
+        };
+        let candidates: Vec<ObjectKey> = answer
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|c| {
+                        c.get("content_len")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|l| l <= 2 * bud_codec::MAX_BLOCK_BYTES)
+                    })
+                    .filter_map(|c| c.get("object").and_then(Value::as_str))
+                    .filter_map(|h| hex::decode(h).ok()?.try_into().ok())
+                    .take(BASE_CANDIDATES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut content = Vec::new();
+        source
+            .reopen()
+            .and_then(|mut r| r.read_to_end(&mut content))
+            .map_err(|e| format!("cannot read the source: {e}"))?;
+        for base in candidates {
+            let mut base_content = Vec::new();
+            if self.view_to(&base, None, &mut base_content).is_err() {
+                continue;
+            }
+            if let Some(prepared) = client::prepare_derived(
+                &content,
+                (&base_content, base),
+                symbols_per_segment,
+                &self.limits,
+            )
+            .map_err(|e| format!("coding: {e}"))?
+            {
+                println!(
+                    "near copy of {}: storing a {}-byte delta",
+                    hex::encode(base),
+                    prepared.record.object_len
+                );
+                return Ok(Some(prepared));
+            }
+        }
+        Ok(None)
+    }
+
     fn nfts_over(&self, object: &ObjectKey) -> Result<Vec<u64>, String> {
         let answer = self.call(
             "bud_storageGetNftObject",
@@ -1110,6 +1200,13 @@ fn put(
         plan.symbols_per_segment,
     )?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    // Public content close to a base already held is stored as a delta.
+    let derived = if public {
+        s.derive_from_base(&source, &record, plan.symbols_per_segment)?
+    } else {
+        None
+    };
+    let record = derived.as_ref().map_or(record, |d| d.record.clone());
     let object = record.commitment;
     if cat.view().entries.contains_key(&object) {
         return Err(format!(
@@ -1153,7 +1250,10 @@ fn put(
     let mut pending = Vec::new();
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
-    s.deliver_stream(&stream, &object, &roots)?;
+    match &derived {
+        Some(prepared) => s.deliver(prepared)?,
+        None => s.deliver_stream(&stream, &object, &roots)?,
+    }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
     Ok(())

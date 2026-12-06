@@ -451,6 +451,52 @@ where
     }
 }
 
+/// Code public `content` as a derivative of a base whose content the
+/// client fetched: only the delta is stored, the record names `base_key`.
+/// `None` when no delta pays ([`super::reference::delta_pays`]); the content
+/// is then stored alone.
+///
+/// # Errors
+///
+/// As [`prepare_upload`].
+pub fn prepare_derived(
+    content: &[u8],
+    base: (&[u8], ObjectKey),
+    symbols_per_segment: u32,
+    limits: &BudLimits,
+) -> Result<Option<PreparedUpload>, ClientError> {
+    Ok(super::pipeline::prepare_derived_upload(
+        content,
+        base,
+        &Profile::P0,
+        limits,
+        symbols_per_segment,
+    )?)
+}
+
+/// Check fetched symbols of a public derivative against its record and
+/// rebuild the content against its base's content, which the client viewed
+/// first (a base stands alone, so this is at most two objects).
+///
+/// # Errors
+///
+/// [`ClientError`] when the symbols, the object or the base do not match.
+pub fn open_view_derived<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base_content: &[u8],
+) -> Result<Vec<u8>, ClientError>
+where
+    I: IntoIterator<Item = Symbol>,
+{
+    let verified = verify_object_symbols(record, symbols)?;
+    Ok(super::pipeline::view_derived(
+        record,
+        verified,
+        base_content,
+    )?)
+}
+
 /// What a grant opens and how long.
 #[derive(Debug, Clone, Copy)]
 pub struct GrantRequest<'a> {

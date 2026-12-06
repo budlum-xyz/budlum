@@ -84,6 +84,14 @@ pub struct RebindPlan {
     links: Vec<crate::bud::lineage::Transition>,
 }
 
+impl RebindPlan {
+    /// The lineage head the NFT record holds once the move is written.
+    #[must_use]
+    pub const fn head(&self) -> &[u8; 32] {
+        &self.head
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NftRegistry {
     /// Id -> nft

@@ -244,6 +244,7 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
         codec: crate::bud::bof1::CODEC_RAW,
         symbols_per_segment: 6,
         segments_root: [seed; 32],
+        reference: Default::default(),
     };
     state
         .bud

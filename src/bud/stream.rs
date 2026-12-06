@@ -33,6 +33,7 @@ use super::fountain::verify::verify_segment;
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, Profile};
 use super::pipeline::{ObjectRecord, PipelineError, MAX_SYMBOLS_PER_SEGMENT};
+use super::reference::{ReferenceFields, Sketch, SketchBuilder};
 use super::seal::{
     open_sealed_chunk, padme_padded_len, parse_sealed_inner_prefix, sealed_id_key,
     sealed_inner_prefix, sealed_payload_len, ChunkSealer, SealBudError, SEAL_AUTH_TAG_LEN,
@@ -164,22 +165,28 @@ impl Drop for Spool {
 /// The content id being folded: public or keyed.
 #[derive(Clone)]
 enum ContentHasher {
-    Public(PublicHasher),
+    /// Public content; an upload folds its sketch in the same pass.
+    Public(PublicHasher, Option<Box<SketchBuilder>>),
     Sealed(SealedHasher),
 }
 
 impl ContentHasher {
     fn update(&mut self, bytes: &[u8]) {
         match self {
-            Self::Public(h) => h.update(bytes),
+            Self::Public(h, sketch) => {
+                h.update(bytes);
+                if let Some(sketch) = sketch {
+                    sketch.update(bytes);
+                }
+            }
             Self::Sealed(h) => h.update(bytes),
         }
     }
 
-    fn finish(self) -> ContentId {
+    fn finish(self) -> (ContentId, Option<Sketch>) {
         match self {
-            Self::Public(h) => h.finish(),
-            Self::Sealed(h) => h.finish(),
+            Self::Public(h, sketch) => (h.finish(), sketch.and_then(|s| s.finish())),
+            Self::Sealed(h) => (h.finish(), None),
         }
     }
 }
@@ -325,6 +332,7 @@ pub struct StreamUpload<'a> {
     source: &'a dyn Reopen,
     sealing: Option<(ContentKey, [u8; SEAL_SALT_LEN])>,
     content_id: ContentId,
+    sketch: Option<Sketch>,
     codec: CodecId,
     spool: Option<Spool>,
     payload_len: u64,
@@ -405,7 +413,7 @@ impl<'a> StreamUpload<'a> {
         }
         let mut hasher = Self::hasher(sealing.as_ref());
         let (codec, spool, payload_len) = code_content(source, spool_dir, &mut hasher)?;
-        let content_id = hasher.finish();
+        let (content_id, sketch) = hasher.finish();
         let header = match &sealing {
             Some(_) => {
                 let prefix = sealed_inner_prefix(len, codec, payload_len);
@@ -440,6 +448,7 @@ impl<'a> StreamUpload<'a> {
             source,
             sealing,
             content_id,
+            sketch,
             codec,
             spool,
             payload_len,
@@ -454,7 +463,7 @@ impl<'a> StreamUpload<'a> {
             Some((key, salt)) => {
                 ContentHasher::Sealed(SealedHasher::new(&sealed_id_key(key, salt)))
             }
-            None => ContentHasher::Public(PublicHasher::new()),
+            None => ContentHasher::Public(PublicHasher::new(), Some(Box::default())),
         }
     }
 
@@ -566,7 +575,8 @@ impl<'a> StreamUpload<'a> {
             let reread = Rc::try_unwrap(check)
                 .map_err(|_| PipelineError::ContentMismatch)?
                 .into_inner()
-                .finish();
+                .finish()
+                .0;
             if reread != self.content_id {
                 return Err(PipelineError::Fountain(FountainError::Io(
                     "the source changed since it was first read".into(),
@@ -606,6 +616,10 @@ impl<'a> StreamUpload<'a> {
                 codec: self.header.codec,
                 symbols_per_segment: self.symbols_per_segment,
                 segments_root: super::custody::segments_root(&roots),
+                reference: ReferenceFields {
+                    sketch: self.sketch,
+                    ..ReferenceFields::default()
+                },
             },
             roots,
         ))
@@ -865,7 +879,7 @@ impl ContentSink {
         if self.written != self.content_len {
             return Err(PipelineError::ContentMismatch);
         }
-        Ok(self.hasher.finish())
+        Ok(self.hasher.finish().0)
     }
 }
 
@@ -1013,7 +1027,7 @@ impl<'k> ObjectParser<'k> {
                     h.codec,
                     h.content_len,
                     h.payload_len,
-                    ContentHasher::Public(PublicHasher::new()),
+                    ContentHasher::Public(PublicHasher::new(), None),
                 ));
             }
         }

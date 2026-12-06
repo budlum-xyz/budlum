@@ -10,7 +10,9 @@ use super::custody::CustodyProof;
 use super::delete::{GrantShredAuth, ShredOutcome};
 use super::grants::GrantRow;
 use super::pipeline::ObjectRecord;
-use super::registry::{Address, BudRegistry, NftId, ObjectKey, Registered, RegistryError};
+use super::registry::{
+    Address, BudRegistry, LineageEvidence, NftId, ObjectKey, Registered, RegistryError,
+};
 
 /// The `BudTx` transactions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -189,6 +191,17 @@ pub enum BudTx {
         /// Paid fee in BUD base units (`>= MIN_PAID_VIEW_FEE_ATOMS`).
         amount_atoms: u64,
     },
+    /// Finish a base's retirement once every dependent stands on the
+    /// successor: the moved NFTs' lineages are checked, the base's shares
+    /// released, and its burning NFT deleted. Signed by anyone (the worker);
+    /// the evidence, not the signer, decides. Appended last: the wire
+    /// encodes the variant index.
+    CompleteRetire {
+        /// The retiring base.
+        object: ObjectKey,
+        /// One lineage per moved NFT.
+        evidence: Vec<LineageEvidence>,
+    },
 }
 
 /// What an applied transaction did.
@@ -234,6 +247,8 @@ pub enum Applied {
     GrantConsumed(u64),
     /// A release report paid this many atoms from the grant's escrow.
     ReleaseReported(u64),
+    /// A retirement completed; the burning NFT it deleted and its holder.
+    RetireCompleted(Option<(NftId, Address)>),
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -424,6 +439,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::ReportRelease { grant_tag } => registry
             .report_release(&signer, &grant_tag, epoch)
             .map(Applied::ReleaseReported),
+        BudTx::CompleteRetire { object, evidence } => registry
+            .complete_retire(&object, &evidence, epoch)
+            .map(Applied::RetireCompleted),
     }
 }
 

@@ -58,7 +58,8 @@ pub fn replace_attestation_digest(
     let k_max = new_record.profile.k_max.to_le_bytes();
     let codec = new_record.codec.to_le_bytes();
     let syms_per_seg = new_record.symbols_per_segment.to_le_bytes();
-    hash_fields_bytes(&[
+    let reference = new_record.reference.encode();
+    let mut fields: Vec<&[u8]> = vec![
         REPLACE_ATTEST_DOMAIN,
         &chain_bytes,
         old_key,
@@ -75,7 +76,12 @@ pub fn replace_attestation_digest(
         &codec,
         &syms_per_seg,
         &new_record.segments_root,
-    ])
+    ];
+    // A rebase names its new base: the attesters sign it with the rest.
+    if !new_record.reference.is_default() {
+        fields.push(&reference);
+    }
+    hash_fields_bytes(&fields)
 }
 
 /// Sign a [`ReplaceAttestation`] on `chain_id` with `validator`'s ML-DSA-65 seed under `ctx::STORAGE_V2`.
@@ -391,6 +397,7 @@ mod tests {
             codec,
             symbols_per_segment: 6,
             segments_root: [0xAA; 32],
+            reference: Default::default(),
         }
     }
 

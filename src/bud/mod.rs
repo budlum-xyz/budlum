@@ -64,6 +64,7 @@ pub mod pipeline;
 pub mod placement;
 pub mod private_dedup;
 pub mod qr;
+pub mod reference;
 pub mod registry;
 pub mod repair;
 pub mod replace;

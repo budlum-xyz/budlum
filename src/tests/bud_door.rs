@@ -955,21 +955,58 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
         .register_dependency(delta_key, alice_base)
         .unwrap();
     assert_eq!(state.bud.refcount(&alice_base), 2);
-    assert!(
-        apply(
-            &mut state,
-            &storage_tx(alice, 6, 1, 0, BudTx::BurnReference { nft: base_nft }),
-        )
-        .is_err(),
-        "base object with live dependent must refuse deletion"
-    );
-    state.bud.detach_dependency(&delta_key, &alice_base, 0);
+    // The last reference of a base with a live dependent retires it: the
+    // base stays, the NFT is `Burning`, and it burns only once.
     apply(
         &mut state,
         &storage_tx(alice, 6, 1, 0, BudTx::BurnReference { nft: base_nft }),
     )
     .unwrap();
+    assert!(state.bud.is_retiring(&alice_base));
+    assert!(state.bud.is_burning(&base_nft));
+    assert!(!state.bud.is_tombstoned(&alice_base));
+    assert!(
+        apply(
+            &mut state,
+            &storage_tx(alice, 7, 1, 0, BudTx::BurnReference { nft: base_nft }),
+        )
+        .is_err(),
+        "a burning NFT does not burn twice"
+    );
+    assert!(
+        apply(
+            &mut state,
+            &storage_tx(
+                alice,
+                7,
+                1,
+                0,
+                BudTx::CompleteRetire {
+                    object: alice_base,
+                    evidence: Vec::new(),
+                },
+            ),
+        )
+        .is_err(),
+        "a retirement completes only once no dependent stands on the base"
+    );
+    state.bud.detach_dependency(&delta_key, &alice_base, 0);
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            7,
+            1,
+            0,
+            BudTx::CompleteRetire {
+                object: alice_base,
+                evidence: Vec::new(),
+            },
+        ),
+    )
+    .unwrap();
     assert!(state.bud.is_tombstoned(&alice_base));
+    assert!(!state.bud.is_burning(&base_nft));
 }
 
 #[test]

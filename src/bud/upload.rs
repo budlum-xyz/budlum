@@ -654,6 +654,7 @@ impl UploadSessionManager {
             codec,
             symbols_per_segment,
             segments_root: segments_root(&segment_roots),
+            reference: Default::default(),
         };
         let unsigned_tx = BudTx::RegisterObject {
             record: record.clone(),

@@ -278,6 +278,7 @@ mod tests {
             codec: raw_obj.header.codec,
             symbols_per_segment: space(),
             segments_root: segments_root(&[root_new]),
+            reference: Default::default(),
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);

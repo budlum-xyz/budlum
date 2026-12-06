@@ -2111,15 +2111,12 @@ impl Executor {
 
                 let cid = state
                     .nft_registry
-                    .burn(id, &tx.from)
-                    .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
-
-                // An empty folder token that is burned must not stay registered.
-                if state.vault.is_folder(id) {
-                    state.vault.close_folder(id).map_err(|e| {
-                        BudlumError::validation("vault_close_failed", e.to_string())
+                    .get_nft(id)
+                    .filter(|n| n.owner == tx.from)
+                    .map(|n| n.content_id)
+                    .ok_or_else(|| {
+                        BudlumError::validation("nft_burn_failed", "not the NFT's owner")
                     })?;
-                }
 
                 if has_bud_ref {
                     state
@@ -2128,6 +2125,21 @@ impl Executor {
                         .map_err(|e| {
                             BudlumError::validation("bud_nft_burn_failed", format!("{e:?}"))
                         })?;
+                }
+
+                // The last reference of a base others stand on leaves the NFT
+                // `Burning`: it stays until `CompleteRetire` deletes it.
+                if !state.bud.is_burning(&bud_nft_id) {
+                    state
+                        .nft_registry
+                        .burn(id, &tx.from)
+                        .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                    // An empty folder token that is burned must not stay registered.
+                    if state.vault.is_folder(id) {
+                        state.vault.close_folder(id).map_err(|e| {
+                            BudlumError::validation("vault_close_failed", e.to_string())
+                        })?;
+                    }
                 }
 
                 // Constitution section 1: when an NFT is burned the data is physically deleted from B.U.D. storage.
@@ -4607,6 +4619,22 @@ impl Executor {
                         .then_some(*tx.from.as_bytes()),
                     _ => None,
                 };
+                // A retirement moves NFTs too: each move is planned on the NFT
+                // registry, and the head each record will hold is handed to
+                // the storage registry, so a tampered chain cannot match it.
+                let retire_plans = match &mut verified_storage_tx {
+                    BudTx::CompleteRetire { object, evidence } => {
+                        let plans = plan_retire_moves(state, object);
+                        for ev in evidence.iter_mut() {
+                            ev.head = plans
+                                .iter()
+                                .find(|(nft, _)| *nft == ev.nft)
+                                .map_or([0u8; 32], |(_, plan)| *plan.head());
+                        }
+                        plans
+                    }
+                    _ => Vec::new(),
+                };
                 // A move changes the NFT's lineage in the same step: the link
                 // is checked before the storage registry changes and written
                 // only after it did, so either both move or neither does.
@@ -4629,6 +4657,19 @@ impl Executor {
                 .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
                 if let Some(plan) = nft_move {
                     state.nft_registry.commit_rebind(plan);
+                }
+                for (_, plan) in retire_plans {
+                    state.nft_registry.commit_rebind(plan);
+                }
+                // The base is gone: only now does its burning NFT go.
+                if let Applied::RetireCompleted(Some((nft, holder))) = applied {
+                    let holder = Address::from(holder);
+                    if let Some(id) = state.nft_registry.owned_id_for_bud_nft(&holder, &nft) {
+                        state
+                            .nft_registry
+                            .burn(id, &holder)
+                            .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                    }
                 }
 
                 let charged_storage_fee = match applied {
@@ -5689,6 +5730,33 @@ impl Executor {
 
         Ok(())
     }
+}
+
+/// Plan every NFT move a retirement of `object` makes: the `SocialFi` NFT
+/// behind each moved reference, rebound to the dependent's new object as a
+/// succession or a rebind at the epoch the rebase became final. A move whose
+/// NFT or object is not found plans nothing, and the registry then refuses
+/// the completion for want of a matching head.
+fn plan_retire_moves(
+    state: &AccountState,
+    object: &crate::bud::registry::ObjectKey,
+) -> Vec<(crate::bud::registry::NftId, crate::socialfi::RebindPlan)> {
+    let Ok(moves) = state.bud.retire_moves(object) else {
+        return Vec::new();
+    };
+    moves
+        .into_iter()
+        .filter_map(|mv| {
+            let holder = Address::from(mv.holder);
+            let id = state.nft_registry.owned_id_for_bud_nft(&holder, &mv.nft)?;
+            let cid = state.bud.object(&mv.new)?.record.content_id;
+            let plan = state
+                .nft_registry
+                .plan_rebind(id, mv.kind, mv.new, cid, mv.epoch, None)
+                .ok()?;
+            Some((mv.nft, plan))
+        })
+        .collect()
 }
 
 /// Check the lineage link of a `MoveNft`: the `SocialFi` NFT the signer owns

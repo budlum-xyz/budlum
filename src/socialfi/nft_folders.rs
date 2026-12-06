@@ -291,10 +291,15 @@ impl NftFolderRegistry {
                 .map_err(SocialFiBudError::Registry)?;
         }
 
-        nft_reg
-            .burn(id, caller)
-            .map_err(|e| SocialFiBudError::Nft(e.to_string()))?;
-        self.commitments.remove(&id);
+        // The last reference of a base others stand on leaves the NFT
+        // `Burning`: it stays, out of every folder, until the base's
+        // retirement completes and deletes it.
+        if !bud_reg.is_burning(&meta.nft_id) {
+            nft_reg
+                .burn(id, caller)
+                .map_err(|e| SocialFiBudError::Nft(e.to_string()))?;
+            self.commitments.remove(&id);
+        }
 
         if let Some(fids) = self.owner_folders.get(caller).cloned() {
             for fid in fids {

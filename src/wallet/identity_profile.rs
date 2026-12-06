@@ -1651,6 +1651,7 @@ mod tests {
             codec: 0,
             symbols_per_segment: 12,
             segments_root: [0x5B; 32],
+            reference: Default::default(),
         };
         let matching_manifest = record(b"anchored-manifest");
         let wrong_manifest = record(b"other-manifest");

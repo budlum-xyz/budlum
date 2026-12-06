@@ -4608,6 +4608,9 @@ fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<
     out.extend_from_slice(&record.codec.to_le_bytes());
     put_u32(out, record.symbols_per_segment);
     put_fixed(out, &record.segments_root);
+    // The base, the sketch and `no_base` are signed: a relay cannot point a
+    // registration at another base.
+    out.extend_from_slice(&record.reference.encode());
 }
 
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
@@ -4932,6 +4935,34 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::ReportRelease { grant_tag } => {
             put_u8(out, 21);
             put_fixed(out, grant_tag);
+        }
+        BudTx::CompleteRetire { object, evidence } => {
+            put_u8(out, 22);
+            put_fixed(out, object);
+            put_u64(out, evidence.len() as u64);
+            for ev in evidence {
+                put_fixed(out, &ev.nft);
+                put_u64(out, ev.links.len() as u64);
+                for link in &ev.links {
+                    put_bytes(out, &link.encode());
+                }
+                put_fixed(out, &ev.head);
+                for (epoch, inclusion) in [&ev.old_inclusion, &ev.new_inclusion] {
+                    put_u64(out, *epoch);
+                    put_fixed(out, &inclusion.key);
+                    put_fixed(out, &inclusion.owner);
+                    encode_bud_record(&inclusion.record, out);
+                    put_u64(out, inclusion.expires_at);
+                    put_fixed(out, &inclusion.state_digest);
+                    put_u64(out, inclusion.proof.index);
+                    put_u64(out, inclusion.proof.leaf_count);
+                    put_u64(out, inclusion.proof.siblings.len() as u64);
+                    for sibling in &inclusion.proof.siblings {
+                        put_fixed(out, sibling);
+                    }
+                }
+                put_fixed(out, &ev.proof_object);
+            }
         }
     }
 }
