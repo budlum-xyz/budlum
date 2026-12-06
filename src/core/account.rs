@@ -4116,6 +4116,22 @@ impl AccountState {
         registry.begin_epoch(epoch, seed, directory);
     }
 
+    /// Install the custody directory built from the validator set, as
+    /// genesis does.
+    #[cfg(test)]
+    pub(crate) fn install_bud_directory(&mut self) {
+        let directory = self.bud_custody_directory();
+        self.bud.set_directory(directory);
+    }
+
+    /// Move to `epoch` and run the B.U.D. part of its boundary: expiry, then
+    /// the custody epoch step.
+    #[cfg(test)]
+    pub(crate) fn step_bud_epoch(&mut self, epoch: u64) {
+        self.epoch_index = epoch;
+        self.advance_bud_epoch();
+    }
+
     /// Carry out the validator directory changes whose epoch has come. Called
     /// at the epoch boundary, after the epoch index moved.
     fn activate_validator_changes(&mut self, chain_id: u64) {

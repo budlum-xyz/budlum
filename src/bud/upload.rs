@@ -227,6 +227,10 @@ pub struct FinishedUploadSession {
     pub unsigned_tx: BudTx,
     /// Per-segment symbols to push to holders via `/budlum/bud/custody/1`.
     pub segments: Vec<Vec<Symbol>>,
+    /// The root of every segment, in segment order. Holders receive theirs
+    /// with their share, and readers prove it against the record's
+    /// `segments_root`; the chain keeps only that one root.
+    pub segment_roots: Vec<[u8; 32]>,
     /// Largest segment slice plus materialized symbols (excludes input and A0 buffers).
     /// This is not a measurement of total process memory.
     pub peak_working_bytes: usize,
@@ -561,6 +565,7 @@ impl UploadSessionManager {
                         },
                         record,
                         segments: Vec::new(),
+                        segment_roots: Vec::new(),
                         peak_working_bytes: 0,
                     });
                 }
@@ -651,6 +656,7 @@ impl UploadSessionManager {
             record,
             unsigned_tx,
             segments,
+            segment_roots,
             peak_working_bytes,
         })
     }
@@ -664,8 +670,8 @@ pub const fn max_two_segment_memory_bytes(profile: &Profile) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::params::BudParams;
     use super::super::pipeline::prepare_public_upload;
-    use super::super::placement::Class;
     use super::super::registry::Registered;
     use super::*;
 
@@ -677,17 +683,9 @@ mod tests {
         k_max: 16,
     };
 
-    fn full_candidates(n: u8) -> Vec<Candidate> {
-        (0..n)
-            .map(|i| Candidate {
-                validator: [10 + i; 32],
-                account: [10 + i; 32],
-                class: Class::Full,
-                stake: 1_000,
-                free_quota_bytes: u64::MAX,
-                network: None,
-            })
-            .collect()
+    /// The symbols a segment commits on a chain with default parameters.
+    fn space() -> u32 {
+        committed_symbols(&SMALL, &BudParams::default()).unwrap()
     }
 
     #[test]
@@ -832,40 +830,16 @@ mod tests {
     #[test]
     fn repeated_public_upload_reuses_registered_symbols_without_encoding_again() {
         let content = b"the same public object submitted by another owner";
-        let prepared = prepare_public_upload(content, &SMALL, &BudLimits::default(), 20).unwrap();
+        let prepared =
+            prepare_public_upload(content, &SMALL, &BudLimits::default(), space()).unwrap();
         let key = prepared.record.commitment;
-        let mut reg = BudRegistry::default();
+        let mut reg = BudRegistry::with_full_custodians(4);
         assert_eq!(
-            reg.register_object(
-                [1; 32],
-                prepared.record.clone(),
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: [10; 32],
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 10,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: [11; 32],
-                            class: Class::Full,
-                            first_esi: 10,
-                            symbols: 10,
-                        },
-                    ),
-                ],
-                0,
-                20,
-            ),
+            reg.register_object([1; 32], prepared.record.clone(), 0, 20),
             Ok(Registered::New(key))
         );
-        reg.ack(&key, &[10; 32]).unwrap();
-        reg.ack(&key, &[11; 32]).unwrap();
+        reg.place_pending(0);
+        reg.ack_all(&key);
 
         let mut mgr = UploadSessionManager::new(BudLimits::default());
         let sid = mgr
@@ -876,25 +850,13 @@ mod tests {
         }
         // A new object would need both valid placement and candidates. Dedup
         // must return before any new symbols are encoded or placed.
-        let empty_row = PlacementRow {
-            n_full: 0,
-            s_full: 0,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let finished = mgr
-            .finish_session(sid, &SMALL, &empty_row, &[], &reg, 502)
-            .unwrap();
+        let finished = mgr.finish_session(sid, &SMALL, &reg, 502).unwrap();
         assert_eq!(finished.deduplicated_existing, Some(key));
         assert_eq!(finished.record, prepared.record);
         assert!(finished.segments.is_empty());
         assert_eq!(finished.peak_working_bytes, 0);
-        assert!(matches!(&finished.unsigned_tx,
-            BudTx::RegisterObject { shares, .. } if shares.is_empty()
-        ));
         let BudTx::RegisterObject {
             record,
-            shares,
             lifetime_epochs,
             gateway: None,
         } = finished.unsigned_tx
@@ -902,7 +864,7 @@ mod tests {
             panic!("deduplicated uploads must produce a registration transaction");
         };
         assert_eq!(
-            reg.register_object([2; 32], record, shares, 1, lifetime_epochs),
+            reg.register_object([2; 32], record, 1, lifetime_epochs),
             Ok(Registered::Deduplicated(key))
         );
     }
@@ -910,7 +872,7 @@ mod tests {
     #[test]
     fn bud_buffered_upload_reports_actual_peak_and_session_finish() {
         let mut mgr = UploadSessionManager::new(BudLimits::default());
-        let reg = BudRegistry::default();
+        let reg = BudRegistry::with_full_custodians(4);
         let data: Vec<u8> = (0..1320u32)
             .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
             .collect();
@@ -920,15 +882,7 @@ mod tests {
         for chunk in data.chunks(257) {
             mgr.append_chunk(sid, chunk, 501).unwrap();
         }
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 10,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let finished = mgr
-            .finish_session(sid, &SMALL, &row, &full_candidates(4), &reg, 502)
-            .unwrap();
+        let finished = mgr.finish_session(sid, &SMALL, &reg, 502).unwrap();
         // This eager path is not yet two-segment streaming. The measurement
         // must not be silently clamped to the desired ceiling.
         assert!(
@@ -938,7 +892,7 @@ mod tests {
         assert!(finished.segments.len() >= 2);
         assert_eq!(finished.record.content_id, ContentId::public(&data));
         assert!(matches!(
-            mgr.finish_session(sid, &SMALL, &row, &full_candidates(4), &reg, 502),
+            mgr.finish_session(sid, &SMALL, &reg, 502),
             Err(UploadError::UnknownOrExpiredSession)
         ));
     }
@@ -946,24 +900,18 @@ mod tests {
     #[test]
     fn an_empty_upload_is_explicit_and_an_early_stream_is_not_empty() {
         let mut mgr = UploadSessionManager::new(BudLimits::default());
-        let reg = BudRegistry::default();
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 10,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
+        let reg = BudRegistry::with_full_custodians(4);
         let client = ([7; 32], [4; 16]);
 
         let stopped = mgr.open_session(client, 1, 0, 20, false, 500).unwrap();
         assert!(matches!(
-            mgr.finish_session(stopped, &SMALL, &row, &full_candidates(4), &reg, 501),
+            mgr.finish_session(stopped, &SMALL, &reg, 501),
             Err(UploadError::LengthMismatch { .. })
         ));
 
         let empty = mgr.open_session(client, 0, 0, 20, false, 502).unwrap();
         let finished = mgr
-            .finish_session(empty, &SMALL, &row, &full_candidates(4), &reg, 503)
+            .finish_session(empty, &SMALL, &reg, 503)
             .expect("a declared zero-length upload is a deliberate empty object");
         assert_eq!(finished.record.content_id, ContentId::public(b""));
 
@@ -988,14 +936,7 @@ mod tests {
         use super::super::seal::seal_object;
 
         let mut mgr = UploadSessionManager::new(BudLimits::default());
-        let reg = BudRegistry::default();
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 10,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let candidates = full_candidates(4);
+        let reg = BudRegistry::with_full_custodians(4);
         let client = ([9; 32], [5; 16]);
 
         // Contradictory flags (`SEALED` without `pre_sealed_object = true`) must fail closed.
@@ -1018,7 +959,7 @@ mod tests {
             .unwrap();
         mgr.append_chunk(sid_bad, &unsealed_bof1, 102).unwrap();
         assert!(matches!(
-            mgr.finish_session(sid_bad, &SMALL, &row, &candidates, &reg, 103),
+            mgr.finish_session(sid_bad, &SMALL, &reg, 103),
             Err(UploadError::Bof1(Bof1Error::ContentMismatch))
         ));
 
@@ -1058,7 +999,7 @@ mod tests {
                 .unwrap();
             mgr.append_chunk(sid_short, &encoded_short, 105).unwrap();
             assert!(matches!(
-                mgr.finish_session(sid_short, &SMALL, &row, &candidates, &reg, 106),
+                mgr.finish_session(sid_short, &SMALL, &reg, 106),
                 Err(UploadError::Bof1(Bof1Error::ContentMismatch))
             ));
         }
@@ -1081,9 +1022,7 @@ mod tests {
         for chunk in sealed_bytes.chunks(31) {
             mgr.append_chunk(sid_ok, chunk, 108).unwrap();
         }
-        let finished = mgr
-            .finish_session(sid_ok, &SMALL, &row, &candidates, &reg, 109)
-            .unwrap();
+        let finished = mgr.finish_session(sid_ok, &SMALL, &reg, 109).unwrap();
         assert_eq!(
             finished.record.content_id.kind,
             super::super::content_id::ContentIdKind::Sealed
@@ -1101,90 +1040,46 @@ mod tests {
     #[test]
     fn public_dedup_ignores_lost_custody_entry() {
         let content = b"lost-share object must not short-circuit";
-        let prepared = prepare_public_upload(content, &SMALL, &BudLimits::default(), 10).unwrap();
+        let prepared =
+            prepare_public_upload(content, &SMALL, &BudLimits::default(), space()).unwrap();
         let key = prepared.record.commitment;
-        let mut reg = BudRegistry::default();
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: [10; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 5,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: [11; 32],
-                    class: Class::Full,
-                    first_esi: 5,
-                    symbols: 5,
-                },
-            ),
-        ];
+        let mut reg = BudRegistry::with_full_custodians(4);
         assert_eq!(
-            reg.register_object([1; 32], prepared.record, shares, 1, 20),
+            reg.register_object([1; 32], prepared.record, 1, 20),
             Ok(Registered::New(key))
         );
-        reg.ack(&key, &[10; 32]).unwrap();
-        reg.ack(&key, &[11; 32]).unwrap();
-        assert_eq!(reg.mark_unseen(&[10; 32]), 1);
-        // Share is now marked lost (`s.lost == true`), so upload must NOT
-        // deduplicate with empty shares.
+        reg.place_pending(1);
+        reg.ack_all(&key);
+        assert!(reg.object(&key).unwrap().custody_stands());
+        // A holder declines the content: its shares are lost and renewed, so
+        // the copy no longer stands and the upload must not deduplicate.
+        reg.decline([10; 32], &ContentId::public(content), 5);
+        assert!(!reg.object(&key).unwrap().custody_stands());
         let mut mgr = UploadSessionManager::new(BudLimits::default());
         let sid = mgr
             .open_session(([2; 32], [3; 16]), content.len() as u64, 0, 20, false, 500)
             .unwrap();
         mgr.append_chunk(sid, content, 501).unwrap();
-        let row = PlacementRow {
-            n_full: 2,
-            s_full: 10,
-            n_mobile: 0,
-            s_mobile: 0,
-        };
-        let finished = mgr
-            .finish_session(sid, &SMALL, &row, &full_candidates(4), &reg, 502)
-            .unwrap();
+        let finished = mgr.finish_session(sid, &SMALL, &reg, 502).unwrap();
         assert!(finished.deduplicated_existing.is_none());
         assert!(!finished.segments.is_empty());
 
         // A confirmed squatter entry in `public_index` whose `commitment` does
         // not match the canonical BOF-1 commitment of `content` must never be
         // absorbed as a deduplicated copy during `finish_session`.
-        let mut squatter_reg = BudRegistry::default();
-        let mut forged_record = prepare_public_upload(content, &SMALL, &BudLimits::default(), 10)
-            .unwrap()
-            .record;
+        let mut squatter_reg = BudRegistry::with_full_custodians(4);
+        let mut forged_record =
+            prepare_public_upload(content, &SMALL, &BudLimits::default(), space())
+                .unwrap()
+                .record;
         let forged_key = [0xFE; 32];
         forged_record.commitment = forged_key;
-        let squatter_shares = vec![
-            (
-                0,
-                Share {
-                    validator: [10; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 5,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: [11; 32],
-                    class: Class::Full,
-                    first_esi: 5,
-                    symbols: 5,
-                },
-            ),
-        ];
         assert_eq!(
-            squatter_reg.register_object([9; 32], forged_record, squatter_shares, 1, 20),
+            squatter_reg.register_object([9; 32], forged_record, 1, 20),
             Ok(Registered::New(forged_key))
         );
-        squatter_reg.ack(&forged_key, &[10; 32]).unwrap();
-        squatter_reg.ack(&forged_key, &[11; 32]).unwrap();
+        squatter_reg.place_pending(1);
+        squatter_reg.ack_all(&forged_key);
         assert_eq!(
             squatter_reg.public_object(&ContentId::public(content).digest),
             Some(forged_key)
@@ -1195,14 +1090,7 @@ mod tests {
             .unwrap();
         mgr.append_chunk(sid_honest, content, 504).unwrap();
         let honest_finished = mgr
-            .finish_session(
-                sid_honest,
-                &SMALL,
-                &row,
-                &full_candidates(4),
-                &squatter_reg,
-                505,
-            )
+            .finish_session(sid_honest, &SMALL, &squatter_reg, 505)
             .unwrap();
         assert_eq!(
             honest_finished.deduplicated_existing, None,

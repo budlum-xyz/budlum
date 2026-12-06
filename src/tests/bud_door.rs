@@ -4,7 +4,6 @@
 use crate::bud::fees::custody_endowment_account;
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::pipeline::{prepare_public_upload, view_public};
-use crate::bud::placement::{Class, Share};
 use crate::bud::tx::BudTx;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
@@ -38,6 +37,27 @@ fn apply(state: &mut AccountState, t: &Transaction) -> Result<(), String> {
     Executor::apply_transaction_checked(state, t).map_err(|e| e.code().to_string())
 }
 
+/// Bond `ids` as validators and install them as the custody directory, as
+/// genesis does.
+fn bond_custodians(state: &mut AccountState, ids: &[u8]) {
+    for id in ids {
+        state.add_validator(Address::from([*id; 32]), 50_000);
+    }
+    state.install_bud_directory();
+}
+
+/// The symbols a segment commits under the default chain parameters.
+fn space() -> u32 {
+    crate::bud::pipeline::committed_symbols(&P, &crate::bud::BudParams::default()).unwrap()
+}
+
+/// Run the epoch boundary at the seed epoch of what was registered in the
+/// current epoch, so its placement is drawn.
+fn place(state: &mut AccountState) {
+    let epoch = state.epoch_index + state.bud.params().placement.seed_lag_epochs;
+    state.step_bud_epoch(epoch);
+}
+
 fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8; 32] {
     let id = state
         .nft_registry
@@ -58,29 +78,12 @@ fn register_bind_and_view_through_the_executor() {
     let mut state = AccountState::new();
     state.add_balance(&uploader, 10_000);
     state.add_balance(&holder, 1_000);
-    for id in [10u8, 11] {
-        state.add_validator(Address::from([id; 32]), 50_000);
-    }
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
     let empty_root = state.calculate_state_root();
 
     let content = b"stored on the testnet".repeat(20);
-    let up = prepare_public_upload(&content, &P, &BudLimits::default(), 12).unwrap();
+    let up = prepare_public_upload(&content, &P, &BudLimits::default(), space()).unwrap();
     let key = up.record.commitment;
-    let shares = (0..up.segments.len() as u64)
-        .flat_map(|seg| {
-            (0..2u8).map(move |h| {
-                (
-                    seg,
-                    Share {
-                        validator: [10 + h; 32],
-                        class: Class::Full,
-                        first_esi: u32::from(h) * 6,
-                        symbols: 6,
-                    },
-                )
-            })
-        })
-        .collect();
     let register = storage_tx(
         uploader,
         0,
@@ -88,7 +91,6 @@ fn register_bind_and_view_through_the_executor() {
         0,
         BudTx::RegisterObject {
             record: up.record.clone(),
-            shares,
             lifetime_epochs: 100,
             gateway: None,
         },
@@ -124,11 +126,19 @@ fn register_bind_and_view_through_the_executor() {
         0
     );
 
+    // A holder cannot acknowledge before the placement is drawn.
+    assert!(apply(
+        &mut state,
+        &storage_tx(holder, 0, 1, 0, BudTx::CustodyAck { object: key }),
+    )
+    .is_err());
+    place(&mut state);
     apply(
         &mut state,
         &storage_tx(holder, 0, 1, 0, BudTx::CustodyAck { object: key }),
     )
     .unwrap();
+    state.bud.ack_all(&key);
     let bound_nft = mint_bud_nft(&mut state, uploader, key);
     apply(
         &mut state,
@@ -152,7 +162,7 @@ fn register_bind_and_view_through_the_executor() {
     assert_eq!(obj["status"], "live");
     assert_eq!(obj["references"], 1);
     let custody = state.bud.query_json(&BudQuery::Custody([10; 32]));
-    assert_eq!(custody["shares"][0]["confirmed"], true);
+    assert_eq!(custody["objects"][0]["shares"][0]["acked"], true);
     assert!(state.bud.query_json(&BudQuery::Object([0; 32])).is_null());
 
     // A viewer rebuilds the content from the holders' symbols.
@@ -184,30 +194,9 @@ fn the_epoch_boundary_expires_and_audits() {
     let uploader = Address::from([3u8; 32]);
     let mut state = AccountState::new();
     state.add_balance(&uploader, 10_000);
-    state.add_validator(Address::from([11u8; 32]), 50_000);
-    state.add_validator(Address::from([12u8; 32]), 50_000);
-    let up = prepare_public_upload(b"short lease", &P, &BudLimits::default(), 6).unwrap();
+    bond_custodians(&mut state, &[11, 12, 13, 14]);
+    let up = prepare_public_upload(b"short lease", &P, &BudLimits::default(), space()).unwrap();
     let key = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [11; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [12; 32],
-                class: Class::Full,
-                first_esi: 3,
-                symbols: 3,
-            },
-        ),
-    ];
     let t = storage_tx(
         uploader,
         0,
@@ -215,14 +204,21 @@ fn the_epoch_boundary_expires_and_audits() {
         0,
         BudTx::RegisterObject {
             record: up.record,
-            shares,
-            lifetime_epochs: 2,
+            lifetime_epochs: 5,
             gateway: None,
         },
     );
     apply(&mut state, &t).unwrap();
-    // Confirm custody from both validators so the expired object earns a deletion tombstone.
-    for id in [11u8, 12] {
+    let start = state.epoch_index;
+    // The placement is drawn at the boundary into the seed epoch, from the
+    // directory the validator set builds there.
+    for _ in 0..3 {
+        assert!(state.bud.object(&key).unwrap().custody.placement.is_none());
+        state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    }
+    assert!(state.bud.object(&key).unwrap().custody.placement.is_some());
+    // Confirm custody from every holder so the expired object earns a deletion tombstone.
+    for id in [11u8, 12, 13, 14] {
         let holder = Address::from([id; 32]);
         state.add_balance(&holder, 1_000);
         apply(
@@ -231,11 +227,11 @@ fn the_epoch_boundary_expires_and_audits() {
         )
         .unwrap();
     }
-    let start = state.epoch_index;
+    assert!(state.bud.object(&key).unwrap().custody_stands());
     for _ in 0..3 {
         state.advance_epoch(0, DEFAULT_CHAIN_ID);
     }
-    assert!(state.epoch_index > start + 2);
+    assert!(state.epoch_index > start + 5);
     assert!(
         state.bud.object(&key).is_none(),
         "the unpaid object expired"
@@ -250,27 +246,10 @@ fn closed_codecs_refuse_on_testnet() {
     let uploader = Address::from([4u8; 32]);
     let mut state = AccountState::new();
     state.add_balance(&uploader, 1_000);
-    for id in [10u8, 11] {
-        state.add_validator(Address::from([id; 32]), 50_000);
-    }
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
     let root = state.calculate_state_root();
     let content = b"closed codecs carry no content".repeat(20);
-    let up = prepare_public_upload(&content, &P, &BudLimits::default(), 12).unwrap();
-    let shares: Vec<(u64, Share)> = (0..up.segments.len() as u64)
-        .flat_map(|seg| {
-            (0..2u8).map(move |h| {
-                (
-                    seg,
-                    Share {
-                        validator: [10 + h; 32],
-                        class: Class::Full,
-                        first_esi: u32::from(h) * 6,
-                        symbols: 6,
-                    },
-                )
-            })
-        })
-        .collect();
+    let up = prepare_public_upload(&content, &P, &BudLimits::default(), space()).unwrap();
     // Reserved (9) and unregistered (27+) codec ids are refused with CodecNotOpen.
     for closed in [9u16, 27, 99] {
         let mut record = up.record.clone();
@@ -285,7 +264,6 @@ fn closed_codecs_refuse_on_testnet() {
             Network::Testnet.chain_id().value(),
             TransactionType::Bud(Box::new(BudTx::RegisterObject {
                 record,
-                shares: shares.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
             })),
@@ -316,33 +294,16 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     let mut state = AccountState::new();
     state.add_balance(&uploader, 10_000);
     state.add_balance(&confirmed_holder, 1_000);
-    for v_addr in [confirmed_holder, unconfirmed_holder] {
-        state.add_validator(v_addr, 50_000);
-    }
+    bond_custodians(&mut state, &[30, 31, 32, 33]);
 
-    let up =
-        prepare_public_upload(b"endowment-priced payload", &P, &BudLimits::default(), 12).unwrap();
+    let up = prepare_public_upload(
+        b"endowment-priced payload",
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
     let key = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [30; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 6,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [31; 32],
-                class: Class::Full,
-                first_esi: 6,
-                symbols: 6,
-            },
-        ),
-    ];
 
     apply(
         &mut state,
@@ -353,7 +314,6 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
             0,
             BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 10,
                 gateway: None,
             },
@@ -366,7 +326,8 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     assert_eq!(obj["endowment"]["total_deposited"], 950);
     assert_eq!(obj["endowment"]["gateway_paid"], 50);
 
-    // Only holder 30 acknowledges its share; holder 31 remains pending.
+    // Only holder 30 acknowledges its share; the others remain pending.
+    place(&mut state);
     apply(
         &mut state,
         &storage_tx(confirmed_holder, 0, 1, 0, BudTx::CustodyAck { object: key }),
@@ -417,9 +378,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
     let owner = Address::from([41u8; 32]);
     let mut state = AccountState::new();
     state.add_balance(&owner, 50_000);
-    for id in [50u8, 51] {
-        state.add_validator(Address::from([id; 32]), 50_000);
-    }
+    bond_custodians(&mut state, &[50, 51, 52, 53]);
 
     let owner_secret = [0x91u8; 32];
     let content_key = derive_object_content_key(&owner_secret, 1);
@@ -430,30 +389,10 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
         [0x77; 24],
         &P,
         &BudLimits::default(),
-        12,
+        space(),
     )
     .unwrap();
     let obj_commitment = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [50; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 6,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [51; 32],
-                class: Class::Full,
-                first_esi: 6,
-                symbols: 6,
-            },
-        ),
-    ];
 
     apply(
         &mut state,
@@ -464,7 +403,6 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
             0,
             BudTx::RegisterObject {
                 record: up.record.clone(),
-                shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -543,12 +481,6 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
 
     let mut rpc = crate::bud::rpc::BudRpcService::default();
     let network = crate::bud::view::MemorySymbolNetwork::default();
-    let placement = crate::bud::placement::PlacementRow {
-        n_full: 0,
-        s_full: 0,
-        n_mobile: 0,
-        s_mobile: 0,
-    };
     for (epoch, expected) in [(14, true), (15, false)] {
         let response = rpc
             .handle(
@@ -559,7 +491,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
                 }),
                 &state.bud,
                 &network,
-                (&placement, &[], 0),
+                0,
             )
             .unwrap();
         assert_eq!(response["may_view"], serde_json::json!(expected));
@@ -606,9 +538,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
     let owner = Address::from([42u8; 32]);
     let mut state = AccountState::new();
     state.add_balance(&owner, 50_000);
-    for id in [60u8, 61] {
-        state.add_validator(Address::from([id; 32]), 50_000);
-    }
+    bond_custodians(&mut state, &[60, 61, 62, 63]);
 
     let owner_secret = [0x82u8; 32];
     let content_key = derive_object_content_key(&owner_secret, 1);
@@ -618,30 +548,10 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
         [0x55; 24],
         &P,
         &BudLimits::default(),
-        12,
+        space(),
     )
     .unwrap();
     let obj_commitment = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [60; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 6,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [61; 32],
-                class: Class::Full,
-                first_esi: 6,
-                symbols: 6,
-            },
-        ),
-    ];
 
     apply(
         &mut state,
@@ -652,14 +562,14 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
             0,
             BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
         ),
     )
     .unwrap();
-    for holder_byte in [60u8, 61] {
+    place(&mut state);
+    for holder_byte in [60u8, 61, 62, 63] {
         let holder = Address::from([holder_byte; 32]);
         state.add_balance(&holder, 1_000);
         apply(
@@ -761,37 +671,15 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     let mut state = AccountState::new();
     state.add_balance(&alice, 50_000);
     state.add_balance(&bob, 50_000);
-    for id in [80u8, 81] {
-        state.add_validator(Address::from([id; 32]), 50_000);
-    }
-
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [80; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 6,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [81; 32],
-                class: Class::Full,
-                first_esi: 6,
-                symbols: 6,
-            },
-        ),
-    ];
+    bond_custodians(&mut state, &[80, 81, 82, 83]);
 
     // Public dedup across two uploaders shares one physical object commitment
     // once the initial custody shares are confirmed.
     let pub_up =
-        prepare_public_upload(b"shared public content", &P, &BudLimits::default(), 12).unwrap();
+        prepare_public_upload(b"shared public content", &P, &BudLimits::default(), space())
+            .unwrap();
     let pub_key = pub_up.record.commitment;
-    for holder in [80u8, 81] {
+    for holder in [80u8, 81, 82, 83] {
         state.add_balance(&Address::from([holder; 32]), 1_000);
     }
     apply(
@@ -803,14 +691,14 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
             0,
             BudTx::RegisterObject {
                 record: pub_up.record.clone(),
-                shares: shares.clone(),
                 lifetime_epochs: 10,
                 gateway: None,
             },
         ),
     )
     .unwrap();
-    for holder in [80u8, 81] {
+    place(&mut state);
+    for holder in [80u8, 81, 82, 83] {
         apply(
             &mut state,
             &storage_tx(
@@ -833,7 +721,6 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
             0,
             BudTx::RegisterObject {
                 record: pub_up.record,
-                shares: shares.clone(),
                 lifetime_epochs: 15,
                 gateway: None,
             },
@@ -909,7 +796,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
         [0x11; 24],
         &P,
         &BudLimits::default(),
-        12,
+        space(),
     )
     .unwrap();
     let bob_sealed = prepare_sealed_upload(
@@ -918,7 +805,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
         [0x22; 24],
         &P,
         &BudLimits::default(),
-        12,
+        space(),
     )
     .unwrap();
     assert_ne!(alice_sealed.record.commitment, bob_sealed.record.commitment);
@@ -933,14 +820,14 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
             0,
             BudTx::RegisterObject {
                 record: alice_sealed.record,
-                shares: shares.clone(),
                 lifetime_epochs: 10,
                 gateway: None,
             },
         ),
     )
     .unwrap();
-    for holder in [80u8, 81] {
+    place(&mut state);
+    for holder in [80u8, 81, 82, 83] {
         apply(
             &mut state,
             &storage_tx(
@@ -962,7 +849,6 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
             0,
             BudTx::RegisterObject {
                 record: bob_sealed.record,
-                shares: shares.clone(),
                 lifetime_epochs: 10,
                 gateway: None,
             },
@@ -983,7 +869,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
         [0x33; 24],
         &P,
         &BudLimits::default(),
-        12,
+        space(),
     )
     .unwrap();
     let delta_key = alice_delta.record.commitment;
@@ -996,7 +882,6 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
             0,
             BudTx::RegisterObject {
                 record: alice_delta.record,
-                shares,
                 lifetime_epochs: 10,
                 gateway: None,
             },
@@ -1041,50 +926,23 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
 }
 
 #[test]
-fn bud_decline_content_reassigns_and_release_shares_lowers_quota_without_penalty() {
-    use crate::bud::repair::build_segment_repair;
+fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_penalty() {
+    use crate::bud::repair::{build_segment_repair, verify_renewal_symbol};
+    use crate::bud::segment::Segmentation;
 
     let uploader = Address::from([90u8; 32]);
-    let holder_a = Address::from([91u8; 32]);
-    let holder_b = Address::from([92u8; 32]);
-    let repairer = Address::from([93u8; 32]);
-    let replacement = Address::from([94u8; 32]);
-
+    let ids = [91u8, 92, 93, 94, 95, 96];
     let mut state = AccountState::new();
-    for addr in [uploader, holder_a, holder_b, repairer, replacement] {
-        state.add_balance(&addr, 20_000);
+    state.add_balance(&uploader, 20_000);
+    for id in ids {
+        state.add_balance(&Address::from([id; 32]), 20_000);
     }
-    for v_addr in [holder_a, holder_b, repairer, replacement] {
-        state.add_validator(v_addr, 50_000);
-    }
-    state.bud.set_validator_quota(*holder_b.as_bytes(), 100_000);
+    bond_custodians(&mut state, &ids);
 
     let payload = b"content subject to voluntary decline and share release";
-    let up = prepare_public_upload(payload, &P, &BudLimits::default(), 16).unwrap();
+    let up = prepare_public_upload(payload, &P, &BudLimits::default(), space()).unwrap();
     let obj_key = up.record.commitment;
     let content_id = up.record.content_id;
-
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: *holder_a.as_bytes(),
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 8,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: *holder_b.as_bytes(),
-                class: Class::Full,
-                first_esi: 8,
-                symbols: 8,
-            },
-        ),
-    ];
-
     apply(
         &mut state,
         &storage_tx(
@@ -1094,15 +952,28 @@ fn bud_decline_content_reassigns_and_release_shares_lowers_quota_without_penalty
             0,
             BudTx::RegisterObject {
                 record: up.record.clone(),
-                shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
         ),
     )
     .unwrap();
+    place(&mut state);
+    state.bud.ack_all(&obj_key);
+    assert!(state.bud.object(&obj_key).unwrap().custody_stands());
+    let holders: Vec<[u8; 32]> = state
+        .bud
+        .object_view(&obj_key)
+        .unwrap()
+        .first_holders()
+        .into_iter()
+        .collect();
+    let holder_a = Address::from(holders[0]);
+    let holder_b = Address::from(holders[1]);
+    state.bud.set_validator_quota(holders[1], 100_000);
 
-    // Holder A declines the content: no balance penalty beyond tx fee, and segment 0 becomes due for repair.
+    // Holder A declines the content: no penalty beyond the tx fee; its
+    // shares are lost and renewed on other holders with fresh ESIs.
     let bal_before = state.get_balance(&holder_a);
     apply(
         &mut state,
@@ -1118,101 +989,87 @@ fn bud_decline_content_reassigns_and_release_shares_lowers_quota_without_penalty
     )
     .unwrap();
     assert_eq!(state.get_balance(&holder_a), bal_before - 1);
+    let obj = state.bud.object(&obj_key).unwrap();
+    assert!(obj.custody.is_lost(holders.first().unwrap()));
+    assert!(!obj.custody_stands());
     assert_eq!(state.bud.repairs_due(&obj_key), vec![0]);
+    let renewals = obj.custody.renewals.clone();
+    assert!(!renewals.is_empty());
+    let first_end = state
+        .bud
+        .object_view(&obj_key)
+        .unwrap()
+        .first_placement(0)
+        .unwrap()
+        .end_esi();
+    for renewal in &renewals {
+        assert_ne!(
+            renewal.share.validator, holders[0],
+            "a decliner is never picked"
+        );
+        assert!(
+            renewal.share.first_esi >= first_end,
+            "renewals take fresh ESIs past the first placement"
+        );
+    }
 
-    // Advance block height to the rendezvous handover slot assigned to `repairer`.
-    let candidates: Vec<_> = [holder_a, holder_b, repairer, replacement]
-        .into_iter()
-        .map(|a| crate::bud::placement::Candidate {
-            validator: *a.as_bytes(),
-            account: *a.as_bytes(),
-            class: Class::Full,
-            stake: 50_000,
-            free_quota_bytes: u64::MAX,
-            network: None,
-        })
-        .collect();
-    let repair_height = (0u64..8)
-        .map(|slot| slot * crate::bud::repair::REPAIR_HANDOVER_BLOCKS)
-        .find(|&h| {
-            crate::bud::repair::assign_repairer(&obj_key, 0, &candidates, h)
-                == Some(*repairer.as_bytes())
-        })
-        .expect("repairer is assigned a handover slot");
-    state.current_block_height = repair_height;
-
-    // An unauthorized non-validator (uploader) cannot submit RecordRepair.
-    let rogue_prep = build_segment_repair(
-        uploader.as_bytes(),
-        0,
-        up.record.object_len,
-        &P,
-        16,
-        &[(*replacement.as_bytes(), Class::Full, 8)],
-        up.segments[0].clone(),
-    )
-    .unwrap();
-    assert!(apply(
-        &mut state,
-        &storage_tx(
-            uploader,
-            1,
-            1,
+    // Each renewal holder rebuilds its fresh symbols from live ones, checks
+    // them against the segment root, and acknowledges.
+    let seg_len = Segmentation::new(up.record.object_len, &P)
+        .unwrap()
+        .len(0)
+        .unwrap();
+    for renewal in &renewals {
+        let package = build_segment_repair(
             0,
-            BudTx::RecordRepair {
-                object: obj_key,
-                segment: 0,
-                new_shares: rogue_prep.new_shares,
-                new_symbols: rogue_prep.new_symbols,
-                new_root: rogue_prep.new_root,
-                witness: crate::bud::repair::RepairWitness::ProvenSymbols(rogue_prep.witness),
-            },
-        ),
-    )
-    .is_err());
+            seg_len,
+            &P,
+            space(),
+            &up.segment_roots[0],
+            renewal.share.first_esi,
+            renewal.share.symbols,
+            up.segments[0].iter().skip(3).cloned(),
+        )
+        .unwrap();
+        assert_eq!(package.symbols.len(), renewal.share.symbols as usize);
+        for (symbol, path) in &package.symbols {
+            assert!(verify_renewal_symbol(
+                &up.segment_roots[0],
+                space(),
+                symbol,
+                path
+            ));
+        }
+    }
+    let new_holders: std::collections::BTreeSet<[u8; 32]> =
+        renewals.iter().map(|r| r.share.validator).collect();
+    for holder in new_holders {
+        let new_holder = Address::from(holder);
+        let nonce = state.get_nonce(&new_holder);
+        apply(
+            &mut state,
+            &storage_tx(
+                new_holder,
+                nonce,
+                1,
+                0,
+                BudTx::CustodyAck { object: obj_key },
+            ),
+        )
+        .unwrap();
+    }
+    assert!(state.bud.repairs_due(&obj_key).is_empty());
+    assert!(state.bud.object(&obj_key).unwrap().custody_stands());
 
-    // Repairer reconstructs segment 0 and assigns fresh ESIs (16..24) to `replacement`.
-    let prep = build_segment_repair(
-        repairer.as_bytes(),
-        0,
-        up.record.object_len,
-        &P,
-        16,
-        &[(*replacement.as_bytes(), Class::Full, 8)],
-        up.segments[0].clone(),
-    )
-    .unwrap();
-    apply(
-        &mut state,
-        &storage_tx(
-            repairer,
-            0,
-            1,
-            0,
-            BudTx::RecordRepair {
-                object: obj_key,
-                segment: 0,
-                new_shares: prep.new_shares,
-                new_symbols: prep.new_symbols,
-                new_root: prep.new_root,
-                witness: crate::bud::repair::RepairWitness::ProvenSymbols(prep.witness),
-            },
-        ),
-    )
-    .unwrap();
-
-    // Replacement confirms its share; Holder B voluntarily releases its share and lowers quota without penalty.
-    apply(
-        &mut state,
-        &storage_tx(replacement, 0, 1, 0, BudTx::CustodyAck { object: obj_key }),
-    )
-    .unwrap();
+    // Holder B voluntarily releases its share of segment 0 and lowers its
+    // quota without penalty.
     let holder_b_before = state.get_balance(&holder_b);
+    let nonce_b = state.get_nonce(&holder_b);
     apply(
         &mut state,
         &storage_tx(
             holder_b,
-            0,
+            nonce_b,
             1,
             0,
             BudTx::ReleaseShares {
@@ -1230,42 +1087,31 @@ fn bud_decline_content_reassigns_and_release_shares_lowers_quota_without_penalty
 #[test]
 fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
     use crate::bud::custody::{prove, symbol_leaf, PPM};
-    use crate::bud::registry::AuditParams;
+    use crate::bud::holdings::ShareHealth;
 
     let uploader = Address::from([101u8; 32]);
     let honest_holder = Address::from([102u8; 32]);
     let sleepy_holder = Address::from([103u8; 32]);
     let mut state = AccountState::new();
-    for addr in [uploader, honest_holder, sleepy_holder] {
-        state.add_balance(&addr, 50_000);
+    state.add_balance(&uploader, 50_000);
+    let ids = [102u8, 103, 104, 105];
+    for id in ids {
+        state.add_balance(&Address::from([id; 32]), 50_000);
     }
-    for v_addr in [honest_holder, sleepy_holder] {
-        state.add_validator(v_addr, 50_000);
-    }
+    bond_custodians(&mut state, &ids);
+    // Audit every acknowledged holder every epoch.
+    let mut params = *state.bud.params();
+    params.audit.full_ppm = PPM;
+    state.bud.set_params(params);
 
-    let up =
-        prepare_public_upload(b"audited custody payload", &P, &BudLimits::default(), 12).unwrap();
+    let up = prepare_public_upload(
+        b"audited custody payload",
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
     let obj_key = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: *honest_holder.as_bytes(),
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 6,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: *sleepy_holder.as_bytes(),
-                class: Class::Full,
-                first_esi: 6,
-                symbols: 6,
-            },
-        ),
-    ];
     apply(
         &mut state,
         &storage_tx(
@@ -1274,61 +1120,49 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
             1,
             0,
             BudTx::RegisterObject {
-                record: up.record,
-                shares,
-                lifetime_epochs: 20,
+                record: up.record.clone(),
+                lifetime_epochs: 40,
                 gateway: None,
             },
         ),
     )
     .unwrap();
-    apply(
-        &mut state,
-        &storage_tx(
-            honest_holder,
-            0,
-            1,
-            0,
-            BudTx::CustodyAck { object: obj_key },
-        ),
-    )
-    .unwrap();
-    apply(
-        &mut state,
-        &storage_tx(
-            sleepy_holder,
-            0,
-            1,
-            0,
-            BudTx::CustodyAck { object: obj_key },
-        ),
-    )
-    .unwrap();
+    place(&mut state);
+    for holder in [honest_holder, sleepy_holder] {
+        apply(
+            &mut state,
+            &storage_tx(holder, 0, 1, 0, BudTx::CustodyAck { object: obj_key }),
+        )
+        .unwrap();
+    }
+    state.bud.ack_all(&obj_key);
 
-    // Open guaranteed audits (100% probability, 1-epoch window) for both confirmed holders.
-    let opened = state.bud.open_audits(
-        &[0x55; 32],
-        1,
-        &AuditParams {
-            full_ppm: PPM,
-            mobile_ppm: PPM,
-            full_window: 1,
-            mobile_window: 1,
-        },
-    );
-    assert_eq!(opened, 2);
+    // The next boundary opens one audit per acknowledged holder.
+    let next = state.epoch_index + 1;
+    state.step_bud_epoch(next);
+    let open_honest = state.bud.open_audits_for(honest_holder.as_bytes());
+    assert_eq!(open_honest.len(), 1);
+    assert_eq!(state.bud.open_audits_for(sleepy_holder.as_bytes()).len(), 1);
 
-    // Honest holder builds and submits a valid CustodyProofBatch.
-    let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+    // The honest holder proves the named sub-block against the segment root
+    // and the record's segments root.
+    let (_, audit, deadline) = open_honest[0];
+    let seg = usize::try_from(audit.segment).unwrap();
+    let leaves: Vec<(u32, [u8; 32])> = up.segments[seg]
         .iter()
         .map(|s| (s.esi, symbol_leaf(&s.data)))
         .collect();
-    let open_honest = state.bud.open_audits_for(honest_holder.as_bytes());
-    assert_eq!(open_honest.len(), 1);
-    let (_, audit, _) = open_honest[0];
     let pos = usize::try_from(audit.position).unwrap();
     let sub = usize::try_from(audit.sub_block).unwrap();
-    let proof = prove(0, &leaves, pos, &up.segments[0][pos].data, sub).unwrap();
+    let proof = prove(
+        audit.segment,
+        &leaves,
+        pos,
+        &up.segments[seg][pos].data,
+        sub,
+    )
+    .unwrap()
+    .with_segment_path(up.segment_path(audit.segment).unwrap());
     apply(
         &mut state,
         &storage_tx(
@@ -1343,23 +1177,28 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
     )
     .unwrap();
 
-    // Sleepy holder misses its window at epoch 3: balance is untouched (zero slash!),
-    // while its missed-window reward routes to the security pool.
+    // The sleepy holder misses its window: its balance is untouched (no
+    // slash), it turns Suspect, and that epoch's reward routes to the
+    // security pool while the honest holder is paid.
     let sleepy_balance_before = state.get_balance(&sleepy_holder);
-    let missed = state.bud.close_windows(3);
-    assert_eq!(missed, 1);
+    let honest_credit = state.bud.validator_custody_credit(honest_holder.as_bytes());
+    let sleepy_credit = state.bud.validator_custody_credit(sleepy_holder.as_bytes());
+    let forfeited = state.bud.forfeited_security_pool_total();
+    state.step_bud_epoch(deadline + 1);
+    let view = state.bud.object_view(&obj_key).unwrap();
+    assert_eq!(view.health(sleepy_holder.as_bytes()), ShareHealth::Suspect);
+    assert_eq!(view.health(honest_holder.as_bytes()), ShareHealth::Healthy);
     assert_eq!(state.get_balance(&sleepy_holder), sleepy_balance_before);
-    assert!(state.bud.validator_custody_credit(honest_holder.as_bytes()) > 0);
+    assert!(state.bud.validator_custody_credit(honest_holder.as_bytes()) > honest_credit);
     assert_eq!(
         state.bud.validator_custody_credit(sleepy_holder.as_bytes()),
-        0
+        sleepy_credit
     );
+    assert!(state.bud.forfeited_security_pool_total() > forfeited);
 }
 
 #[test]
 fn bud_e2e_upload_register_view() {
-    use crate::bud::placement::Candidate;
-    use crate::bud::placement::PlacementRow;
     use crate::bud::rpc::BudRpcService;
     use crate::bud::upload::UploadSessionManager;
     use crate::bud::view::{view_from_network, MemorySymbolNetwork, MIN_PAID_VIEW_FEE_ATOMS};
@@ -1369,26 +1208,7 @@ fn bud_e2e_upload_register_view() {
     let mut state = AccountState::new();
     state.add_balance(&uploader, 100_000);
     state.add_balance(&payer, 100_000);
-    for i in 0..4u8 {
-        state.add_validator(Address::from([120 + i; 32]), 50_000);
-    }
-
-    let candidates: Vec<Candidate> = (0..4u8)
-        .map(|i| Candidate {
-            validator: [120 + i; 32],
-            account: [120 + i; 32],
-            class: Class::Full,
-            stake: 5_000,
-            free_quota_bytes: u64::MAX,
-            network: None,
-        })
-        .collect();
-    let row = PlacementRow {
-        n_full: 2,
-        s_full: 6,
-        n_mobile: 0,
-        s_mobile: 0,
-    };
+    bond_custodians(&mut state, &[120, 121, 122, 123]);
 
     let original = b"full B.U.D. upload -> block register -> second-device network view".repeat(25);
     let mut upload_mgr = UploadSessionManager::new(BudLimits::default());
@@ -1406,7 +1226,7 @@ fn bud_e2e_upload_register_view() {
         upload_mgr.append_chunk(sid, chunk, 1_001).unwrap();
     }
     let finished = upload_mgr
-        .finish_session(sid, &P, &row, &candidates, &state.bud, 1_002)
+        .finish_session(sid, &P, &state.bud, 1_002)
         .unwrap();
     let obj_key = finished.record.commitment;
 
@@ -1417,17 +1237,22 @@ fn bud_e2e_upload_register_view() {
     )
     .unwrap();
 
-    // Distribute coded symbols to the assigned custody holders on the network.
+    // The placement is drawn at the seed epoch; each holder then receives
+    // its share and its segment's root.
+    place(&mut state);
+    state.bud.ack_all(&obj_key);
     let mut net = MemorySymbolNetwork::default();
-    if let BudTx::RegisterObject { shares, .. } = &finished.unsigned_tx {
-        for (seg, sh) in shares {
-            let start = sh.first_esi as usize;
-            let end = start + sh.symbols as usize;
+    net.store_segment_roots(obj_key, &finished.segment_roots);
+    let view = state.bud.object_view(&obj_key).unwrap();
+    for seg in 0..view.segments() {
+        for live in view.live_shares(seg) {
+            let start = live.share.first_esi as usize;
+            let end = start + live.share.symbols as usize;
             net.store_holder_share(
-                sh.validator,
+                live.share.validator,
                 obj_key,
-                *seg,
-                finished.segments[*seg as usize][start..end].to_vec(),
+                seg,
+                finished.segments[seg as usize][start..end].to_vec(),
             );
         }
     }
@@ -1450,7 +1275,7 @@ fn bud_e2e_upload_register_view() {
             }),
             &state.bud,
             &net,
-            (&row, &candidates, 1_005),
+            1_005,
         )
         .is_err());
     // Spoofed off-chain receipt without an on-chain PayFallbackView tx must also fail.
@@ -1465,7 +1290,7 @@ fn bud_e2e_upload_register_view() {
             }),
             &state.bud,
             &net,
-            (&row, &candidates, 1_005),
+            1_005,
         )
         .is_err());
 
@@ -1505,7 +1330,7 @@ fn bud_e2e_upload_register_view() {
             }),
             &state.bud,
             &net,
-            (&row, &candidates, 1_005),
+            1_005,
         )
         .unwrap();
     assert_eq!(
@@ -1526,51 +1351,19 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
     let mut state = AccountState::new();
     state.add_balance(&alice, 100_000);
     state.add_balance(&proposer, 100_000);
-    for id in [201u8, 202, 203] {
+    for id in [201u8, 202, 203, 204] {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
             ml_dsa_public_key(SchemeId::ML_DSA_65, &[id; 32]).unwrap();
     }
+    state.install_bud_directory();
 
     let body: Vec<u8> = (0..750u32)
         .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
         .collect();
-    let old_up = prepare_public_upload(&body, &P, &BudLimits::default(), 48).unwrap();
+    let old_up = prepare_public_upload(&body, &P, &BudLimits::default(), space()).unwrap();
     let old_key = old_up.record.commitment;
-    let old_shares: Vec<(u64, Share)> = (0..old_up.segments.len() as u64)
-        .flat_map(|seg| {
-            [
-                (
-                    seg,
-                    Share {
-                        validator: [201; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 16,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [202; 32],
-                        class: Class::Full,
-                        first_esi: 16,
-                        symbols: 16,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [203; 32],
-                        class: Class::Full,
-                        first_esi: 32,
-                        symbols: 16,
-                    },
-                ),
-            ]
-        })
-        .collect();
     let nft = mint_bud_nft(&mut state, alice, old_key);
     apply(
         &mut state,
@@ -1581,7 +1374,6 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
             0,
             BudTx::RegisterObject {
                 record: old_up.record.clone(),
-                shares: old_shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -1602,6 +1394,8 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         ),
     )
     .unwrap();
+    place(&mut state);
+    state.bud.ack_all(&old_key);
 
     // Build a valid replacement record for the identical ContentId under a distinct coding layout.
     let p_alt = Profile {
@@ -1611,51 +1405,23 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         fps: 10,
         k_max: 64,
     };
-    let new_up = prepare_public_upload(&body, &p_alt, &BudLimits::default(), 24).unwrap();
+    let alt_space = crate::bud::pipeline::committed_symbols(&p_alt, state.bud.params()).unwrap();
+    let new_up = prepare_public_upload(&body, &p_alt, &BudLimits::default(), alt_space).unwrap();
     let new_key = new_up.record.commitment;
     assert_ne!(old_key, new_key);
     assert_eq!(old_up.record.content_id, new_up.record.content_id);
 
-    let half_new = new_up.record.symbols_per_segment / 2;
-    let new_shares = vec![
-        (
-            0,
-            Share {
-                validator: [201; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: half_new,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [202; 32],
-                class: Class::Full,
-                first_esi: half_new,
-                symbols: new_up.record.symbols_per_segment - half_new,
-            },
-        ),
-    ];
     let attestations: Vec<_> = [201u8, 202, 203]
         .into_iter()
-        .map(|id| {
-            sign_replace_attestation([id; 32], &[id; 32], &old_key, &new_up.record, &new_shares)
-                .unwrap()
-        })
+        .map(|id| sign_replace_attestation([id; 32], &[id; 32], &old_key, &new_up.record).unwrap())
         .collect();
     let proposer_bal_before = state.get_balance(&proposer);
     let endowment_acct = crate::bud::fees::custody_endowment_account();
     let endowment_bal_before = state.get_balance(&endowment_acct);
-    let expected_replace_fee = {
-        let fee_rec = crate::bud::fees::FeeRecord::from_placed_shares(&new_up.record, &new_shares);
-        crate::bud::fees::storage_fee_for_epochs(
-            fee_rec.user_physical_bytes,
-            20,
-            &crate::bud::fees::FeeParams::TESTNET_DEFAULT,
-        )
-        .unwrap()
-    };
+    let expected_replace_fee =
+        state
+            .bud
+            .replacement_fee(&old_key, &new_up.record, state.epoch_index);
     assert!(expected_replace_fee > 0);
     apply(
         &mut state,
@@ -1667,7 +1433,6 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
             BudTx::ReplaceObject {
                 old_object: old_key,
                 new_record: new_up.record,
-                new_shares,
                 attestations,
                 proposer_stake: 50_000,
             },
@@ -1689,24 +1454,16 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         state.bud.object(&old_key).is_some(),
         "old shares stay until replacement custody ack"
     );
+    // The new object is placed by rule at its seed epoch; once every holder
+    // acknowledges, the old one retires and the references follow.
+    place(&mut state);
+    assert!(state.bud.object(&old_key).is_some());
     apply(
         &mut state,
         &storage_tx(proposer, 1, 1, 0, BudTx::CustodyAck { object: new_key }),
     )
     .unwrap();
-    let second_holder = Address::from([202u8; 32]);
-    state.add_balance(&second_holder, 1_000);
-    apply(
-        &mut state,
-        &storage_tx(
-            second_holder,
-            0,
-            1,
-            0,
-            BudTx::CustodyAck { object: new_key },
-        ),
-    )
-    .unwrap();
+    state.bud.ack_all(&new_key);
 
     assert!(state.bud.object(&old_key).is_none());
     assert_eq!(state.bud.object(&new_key).unwrap().references.len(), 1);
@@ -1984,145 +1741,58 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
 }
 
 #[test]
-fn non_validator_share_holder_and_custody_ack_are_refused() {
+fn registration_needs_four_full_custodians_and_only_holders_acknowledge() {
     let uploader = Address::from([0xD1; 32]);
     let sockpuppet = Address::from([0xD2; 32]);
-    let validator = Address::from([0xD3; 32]);
-    let validator2 = Address::from([0xD4; 32]);
     let mut state = AccountState::new();
     state.add_balance(&uploader, 50_000);
     state.add_balance(&sockpuppet, 10_000);
-    state.add_balance(&validator, 10_000);
-    state.add_balance(&validator2, 10_000);
-    state.add_validator(validator, 50_000);
-    state.add_validator(validator2, 50_000);
+    bond_custodians(&mut state, &[0xD3, 0xD4, 0xD5]);
 
     let up = prepare_public_upload(
-        b"custody must come from consensus validators",
+        b"custody comes from the custodian directory",
         &P,
         &BudLimits::default(),
-        6,
+        space(),
     )
     .unwrap();
     let key = up.record.commitment;
-    let fake_shares = vec![
-        (
-            0,
-            Share {
-                validator: *sockpuppet.as_bytes(),
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: *validator.as_bytes(),
-                class: Class::Full,
-                first_esi: 3,
-                symbols: 3,
-            },
-        ),
-    ];
-    let root_before = state.calculate_state_root();
-    assert!(
-        apply(
-            &mut state,
-            &storage_tx(
-                uploader,
-                0,
-                1,
-                0,
-                BudTx::RegisterObject {
-                    record: up.record.clone(),
-                    shares: fake_shares,
-                    lifetime_epochs: 10,
-                    gateway: None,
-                },
-            ),
-        )
-        .is_err(),
-        "non-validator share holder must be refused at RegisterObject"
-    );
-    assert_eq!(state.calculate_state_root(), root_before);
-
-    // A single active validator holding all symbols of a segment cannot self-certify custody.
-    let solo_shares = vec![(
+    let register = storage_tx(
+        uploader,
         0,
-        Share {
-            validator: *validator.as_bytes(),
-            class: Class::Full,
-            first_esi: 0,
-            symbols: 6,
+        1,
+        0,
+        BudTx::RegisterObject {
+            record: up.record,
+            lifetime_epochs: 10,
+            gateway: None,
         },
-    )];
-    assert!(
-        apply(
-            &mut state,
-            &storage_tx(
-                uploader,
-                0,
-                1,
-                0,
-                BudTx::RegisterObject {
-                    record: up.record.clone(),
-                    shares: solo_shares,
-                    lifetime_epochs: 10,
-                    gateway: None,
-                },
-            ),
-        )
-        .is_err(),
-        "single-validator placement must be refused"
     );
+    // Three Full holders are below the floor of four: refused, nothing written.
+    let root_before = state.calculate_state_root();
+    let err = apply(&mut state, &register).expect_err("three holders are too few");
+    assert_eq!(err, "bud_refused");
     assert_eq!(state.calculate_state_root(), root_before);
+    assert_eq!(state.get_balance(&uploader), 50_000);
 
-    // Two distinct active validators succeed, and a non-validator CustodyAck is refused.
-    let valid_shares = vec![
-        (
-            0,
-            Share {
-                validator: *validator.as_bytes(),
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: *validator2.as_bytes(),
-                class: Class::Full,
-                first_esi: 3,
-                symbols: 3,
-            },
-        ),
-    ];
-    apply(
-        &mut state,
-        &storage_tx(
-            uploader,
-            0,
-            1,
-            0,
-            BudTx::RegisterObject {
-                record: up.record,
-                shares: valid_shares,
-                lifetime_epochs: 10,
-                gateway: None,
-            },
-        ),
-    )
-    .expect("two distinct active validators placement succeeds");
+    // A fourth Full validator joins the directory: the same transaction passes.
+    bond_custodians(&mut state, &[0xD6]);
+    apply(&mut state, &register).expect("four Full holders place the object");
+    place(&mut state);
+    let holders = state.bud.object_view(&key).unwrap().first_holders();
+    assert_eq!(holders.len(), 4);
+    assert!(!holders.contains(sockpuppet.as_bytes()));
+
+    // An account holding no share cannot acknowledge one.
     assert!(
         apply(
             &mut state,
             &storage_tx(sockpuppet, 0, 1, 0, BudTx::CustodyAck { object: key }),
         )
         .is_err(),
-        "non-validator CustodyAck must be refused"
+        "a CustodyAck from a non-holder must be refused"
     );
+    assert_eq!(state.get_balance(&sockpuppet), 10_000);
 }
 
 #[test]
@@ -2134,37 +1804,16 @@ fn bind_nft_through_executor_requires_minted_nft_ownership() {
     for acct in [uploader, owner, squatter] {
         state.add_balance(&acct, 50_000);
     }
-    state.add_validator(Address::from([0xE4; 32]), 50_000);
-    state.add_validator(Address::from([0xE5; 32]), 50_000);
+    bond_custodians(&mut state, &[0xE4, 0xE5, 0xE6, 0xE7]);
 
     let up = prepare_public_upload(
         b"nft ownership must be verified before BindNft",
         &P,
         &BudLimits::default(),
-        6,
+        space(),
     )
     .unwrap();
     let key = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: [0xE4; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: [0xE5; 32],
-                class: Class::Full,
-                first_esi: 3,
-                symbols: 3,
-            },
-        ),
-    ];
     apply(
         &mut state,
         &storage_tx(
@@ -2174,7 +1823,6 @@ fn bind_nft_through_executor_requires_minted_nft_ownership() {
             0,
             BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -2250,8 +1898,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
     let mut state = AccountState::new();
     state.add_balance(&squatter, 50_000);
     state.add_balance(&alice, 50_000);
-    state.add_validator(Address::from(val_a), 50_000);
-    state.add_validator(Address::from(val_b), 50_000);
+    bond_custodians(&mut state, &[val_a[0], val_b[0], 0xF5, 0xF6]);
 
     let up = prepare_sealed_upload(
         b"scoped claimant dedup payload for exact pre_storage_fee accounting",
@@ -2259,30 +1906,10 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
         [0x13; SEAL_SALT_LEN],
         &P,
         &BudLimits::default(),
-        6,
+        space(),
     )
     .unwrap();
     let raw_key = up.record.commitment;
-    let shares = vec![
-        (
-            0,
-            Share {
-                validator: val_a,
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        ),
-        (
-            0,
-            Share {
-                validator: val_b,
-                class: Class::Full,
-                first_esi: 3,
-                symbols: 3,
-            },
-        ),
-    ];
 
     // Squatter places an unconfirmed entry at `raw_key`.
     apply(
@@ -2294,7 +1921,6 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
             0,
             BudTx::RegisterObject {
                 record: up.record.clone(),
-                shares: shares.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -2312,7 +1938,6 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
             0,
             BudTx::RegisterObject {
                 record: up.record.clone(),
-                shares: shares.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -2334,7 +1959,6 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
             0,
             BudTx::RegisterObject {
                 record: up.record,
-                shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -2346,7 +1970,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
 
 #[test]
 fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
-    use crate::bud::fees::{renewal_fee_epochs, split_storage_fee, FeeParams};
+    use crate::bud::fees::{renewal_fee_epochs, split_storage_fee};
     use crate::bud::replace::sign_replace_attestation;
     use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
     use crate::crypto::pq::ml_dsa_public_key;
@@ -2356,59 +1980,28 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
     let proposer = Address::from([205u8; 32]);
     let second_holder = Address::from([206u8; 32]);
     let third_holder = Address::from([207u8; 32]);
+    let fourth_holder = Address::from([208u8; 32]);
     let viewer = Address::from([0xE2; 32]);
     let mut state = AccountState::new();
     state.add_balance(&uploader, 5_000_000);
     state.add_balance(&proposer, 5_000_000);
     state.add_balance(&second_holder, 100_000);
     state.add_balance(&third_holder, 100_000);
+    state.add_balance(&fourth_holder, 100_000);
     state.add_balance(&viewer, 5_000_000);
-    for id in [205u8, 206, 207] {
+    for id in [205u8, 206, 207, 208] {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
             ml_dsa_public_key(SchemeId::ML_DSA_65, &[id; 32]).unwrap();
     }
+    state.install_bud_directory();
 
     let body: Vec<u8> = (0..750u32)
         .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
         .collect();
-    let old_up = prepare_public_upload(&body, &P, &BudLimits::default(), 48).unwrap();
+    let old_up = prepare_public_upload(&body, &P, &BudLimits::default(), space()).unwrap();
     let old_key = old_up.record.commitment;
-    let t_old = old_up.record.symbols_per_segment / 3;
-    let old_shares: Vec<(u64, Share)> = (0..old_up.segments.len() as u64)
-        .flat_map(|seg| {
-            [
-                (
-                    seg,
-                    Share {
-                        validator: [205; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: t_old,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [206; 32],
-                        class: Class::Full,
-                        first_esi: t_old,
-                        symbols: t_old,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [207; 32],
-                        class: Class::Full,
-                        first_esi: t_old * 2,
-                        symbols: old_up.record.symbols_per_segment - t_old * 2,
-                    },
-                ),
-            ]
-        })
-        .collect();
     apply(
         &mut state,
         &storage_tx(
@@ -2418,14 +2011,14 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
             0,
             BudTx::RegisterObject {
                 record: old_up.record.clone(),
-                shares: old_shares,
                 lifetime_epochs: 20,
                 gateway: None,
             },
         ),
     )
     .unwrap();
-    for holder in [proposer, second_holder, third_holder] {
+    place(&mut state);
+    for holder in [proposer, second_holder, third_holder, fourth_holder] {
         apply(
             &mut state,
             &storage_tx(holder, 0, 1, 0, BudTx::CustodyAck { object: old_key }),
@@ -2440,49 +2033,13 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
         fps: 10,
         k_max: 64,
     };
-    let new_up = prepare_public_upload(&body, &p_alt, &BudLimits::default(), 24).unwrap();
+    let alt_space = crate::bud::pipeline::committed_symbols(&p_alt, state.bud.params()).unwrap();
+    let new_up = prepare_public_upload(&body, &p_alt, &BudLimits::default(), alt_space).unwrap();
     let new_key = new_up.record.commitment;
     assert_ne!(old_key, new_key);
-    let t_new = new_up.record.symbols_per_segment / 3;
-    let new_shares: Vec<(u64, Share)> = (0..new_up.segments.len() as u64)
-        .flat_map(|seg| {
-            [
-                (
-                    seg,
-                    Share {
-                        validator: [205; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: t_new,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [206; 32],
-                        class: Class::Full,
-                        first_esi: t_new,
-                        symbols: t_new,
-                    },
-                ),
-                (
-                    seg,
-                    Share {
-                        validator: [207; 32],
-                        class: Class::Full,
-                        first_esi: t_new * 2,
-                        symbols: new_up.record.symbols_per_segment - t_new * 2,
-                    },
-                ),
-            ]
-        })
-        .collect();
     let attestations: Vec<_> = [205u8, 206, 207]
         .into_iter()
-        .map(|id| {
-            sign_replace_attestation([id; 32], &[id; 32], &old_key, &new_up.record, &new_shares)
-                .unwrap()
-        })
+        .map(|id| sign_replace_attestation([id; 32], &[id; 32], &old_key, &new_up.record).unwrap())
         .collect();
     apply(
         &mut state,
@@ -2494,17 +2051,18 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
             BudTx::ReplaceObject {
                 old_object: old_key,
                 new_record: new_up.record,
-                new_shares,
                 attestations,
                 proposer_stake: 50_000,
             },
         ),
     )
     .unwrap();
+    place(&mut state);
     for (holder, nonce) in [
         (proposer, 2u64),
         (second_holder, 1u64),
         (third_holder, 1u64),
+        (fourth_holder, 1u64),
     ] {
         apply(
             &mut state,
@@ -2522,7 +2080,8 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
         .endowment
         .fee_record
         .user_physical_bytes;
-    let expected_renew_fee = renewal_fee_epochs(new_phys, 5, &FeeParams::TESTNET_DEFAULT).unwrap();
+    let expected_renew_fee =
+        renewal_fee_epochs(new_phys, 5, &state.bud.params().fee_schedule()).unwrap();
     assert!(expected_renew_fee > 0);
     let viewer_bal_0 = state.get_balance(&viewer);
     let end_bal_0 = state.get_balance(&custody_endowment_account());

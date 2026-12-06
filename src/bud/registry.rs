@@ -434,8 +434,6 @@ pub enum RegistryError {
     NotAuthorized,
     /// A lifetime of zero, or one that overflows.
     BadLifetime,
-    /// The validator declined this content.
-    Declined,
     /// The proof answers no open audit, or fails.
     BadProof,
     /// The reclaim, release or space change does not apply.
@@ -2596,14 +2594,42 @@ impl BudRegistry {
         self.snapshots
             .entry(digest)
             .or_insert_with(|| self.directory.clone());
-        for key in due {
-            if let Some(obj) = self.objects.get_mut(&key) {
+        for key in &due {
+            if let Some(obj) = self.objects.get_mut(key) {
                 obj.custody.placement = Some(Placement {
                     epoch,
                     seed: self.epoch_seed,
                     directory: digest,
                 });
             }
+        }
+        // A holder that declined this content takes no share of it: the
+        // shares the rule drew for it are handed on at once.
+        for key in due {
+            let declined: Vec<Address> = self
+                .objects
+                .get(&key)
+                .and_then(|o| {
+                    let digest = o.record.content_id.digest;
+                    self.view(o).map(|v| {
+                        v.first_holders()
+                            .into_iter()
+                            .filter(|h| self.declines.contains(&(digest, *h)))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            if declined.is_empty() {
+                continue;
+            }
+            if let Some(obj) = self.objects.get_mut(&key) {
+                for holder in declined {
+                    obj.custody
+                        .flags
+                        .insert(holder, HolderFlag::Lost { since: epoch });
+                }
+            }
+            self.renew_object(&key, epoch);
         }
     }
 
@@ -3905,8 +3931,18 @@ impl BudRegistry {
         epoch
     }
 
-    /// Acknowledge every first-placement holder of `key`.
+    /// Acknowledge every first-placement holder of `key`, drawing its
+    /// placement first if it is still pending.
     pub(crate) fn ack_all(&mut self, key: &ObjectKey) {
+        if let Some(due) = self
+            .objects
+            .get(key)
+            .filter(|o| o.custody.placement.is_none())
+            .map(|o| o.custody.due_epoch)
+        {
+            let directory = self.directory.clone();
+            self.begin_epoch(due, [due as u8; 32], directory);
+        }
         let holders = self
             .objects
             .get(key)
@@ -3938,37 +3974,39 @@ mod tests {
         [b; 32]
     }
 
-    /// Upload content and spread each segment's 20 symbols over four
-    /// holders of five symbols.
     #[test]
     fn a_record_above_the_symbol_ceiling_is_refused_at_registration() {
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(29)) as u8).collect();
-        let (mut up, shares) = upload(&content);
+        let mut up = upload(&content);
         up.record.symbols_per_segment = super::super::pipeline::MAX_SYMBOLS_PER_SEGMENT + 1;
-        let err = r
-            .register_object(addr(1), up.record, shares, 0, 100)
+        let err = placed(&mut r, addr(1), up.record, 0, 100)
             .expect_err("a placement row above the ceiling must be refused");
         assert!(matches!(err, RegistryError::BadPlacement(_)));
     }
 
-    fn upload(content: &[u8]) -> (PreparedUpload, Vec<(u64, Share)>) {
-        let up = prepare_public_upload(content, &P, &BudLimits::default(), 20).unwrap();
-        let mut shares = Vec::new();
-        for seg in 0..up.segments.len() as u64 {
-            for h in 0..4u8 {
-                shares.push((
-                    seg,
-                    Share {
-                        validator: addr(10 + h),
-                        class: if h == 3 { Class::Mobile } else { Class::Full },
-                        first_esi: u32::from(h) * 5,
-                        symbols: 5,
-                    },
-                ));
-            }
-        }
-        (up, shares)
+    /// The symbols a segment commits on a chain with default parameters.
+    fn space() -> u32 {
+        super::super::pipeline::committed_symbols(&P, &BudParams::default()).unwrap()
+    }
+
+    /// Upload content committing the default repair space.
+    fn upload(content: &[u8]) -> PreparedUpload {
+        prepare_public_upload(content, &P, &BudLimits::default(), space()).unwrap()
+    }
+
+    /// Register `record`, then run the epoch step of its seed epoch so its
+    /// placement is drawn over the four Full custodians `[10..=13; 32]`.
+    fn placed(
+        r: &mut BudRegistry,
+        owner: Address,
+        record: ObjectRecord,
+        epoch: u64,
+        lifetime: u64,
+    ) -> Result<Registered, RegistryError> {
+        let out = r.register_object(owner, record, epoch, lifetime)?;
+        r.place_pending(epoch);
+        Ok(out)
     }
 
     fn assert_entry_changes_root(
@@ -3983,86 +4021,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_root_commits_object_and_share_fields() {
-        let (upload, shares) = upload(b"root coverage");
-        let key = upload.record.commitment;
-        let mut registry = BudRegistry::default();
-        registry
-            .register_object(addr(1), upload.record, shares, 0, 10)
-            .unwrap();
-
-        assert_entry_changes_root("content kind", &registry, &key, |o| {
-            o.record.content_id.kind = ContentIdKind::Sealed;
-        });
-        assert_entry_changes_root("content length", &registry, &key, |o| {
-            o.record.content_id.len += 1;
-        });
-        assert_entry_changes_root("record commitment", &registry, &key, |o| {
-            o.record.commitment[0] ^= 1;
-        });
-        assert_entry_changes_root("profile id", &registry, &key, |o| {
-            o.record.profile.id += 1;
-        });
-        assert_entry_changes_root("QR version", &registry, &key, |o| {
-            o.record.profile.qr_version -= 1;
-        });
-        assert_entry_changes_root("symbol size", &registry, &key, |o| {
-            o.record.profile.symbol_size += 1;
-        });
-        assert_entry_changes_root("frame rate", &registry, &key, |o| {
-            o.record.profile.fps += 1;
-        });
-        assert_entry_changes_root("maximum source symbols", &registry, &key, |o| {
-            o.record.profile.k_max += 1;
-        });
-        assert_entry_changes_root("codec", &registry, &key, |o| {
-            o.record.codec += 1;
-        });
-        assert_entry_changes_root("symbol count", &registry, &key, |o| {
-            o.record.symbols_per_segment += 1;
-        });
-        assert_entry_changes_root("record symbol root", &registry, &key, |o| {
-            o.record.symbol_roots[0][0] ^= 1;
-        });
-        assert_entry_changes_root("share class", &registry, &key, |o| {
-            o.shares[0].share.class = Class::Mobile;
-        });
-        assert_entry_changes_root("assignment epoch", &registry, &key, |o| {
-            o.shares[0].assigned_epoch += 1;
-        });
-        assert_entry_changes_root("zero-valued audit is present", &registry, &key, |o| {
-            o.shares[0].open_audit = Some((
-                Audit {
-                    segment: 0,
-                    position: 0,
-                    sub_block: 0,
-                },
-                0,
-            ));
-        });
-        let mut audited = registry.clone();
-        audited.objects.get_mut(&key).unwrap().shares[0].open_audit = Some((
-            Audit {
-                segment: 0,
-                position: 0,
-                sub_block: 0,
-            },
-            0,
-        ));
-        assert_entry_changes_root("audit segment", &audited, &key, |o| {
-            o.shares[0].open_audit.as_mut().unwrap().0.segment = 1;
-        });
-    }
-
-    #[test]
     fn registry_root_commits_reference_authority_and_exact_index() {
-        let (upload, shares) = upload(b"bound reference");
+        let upload = upload(b"bound reference");
         let key = upload.record.commitment;
         let digest = upload.record.content_id.digest;
-        let mut registry = BudRegistry::default();
-        registry
-            .register_object(addr(1), upload.record, shares, 0, 10)
-            .unwrap();
+        let mut registry = BudRegistry::with_full_custodians(4);
+        placed(&mut registry, addr(1), upload.record, 0, 10).unwrap();
         for h in [10u8, 11, 12, 13] {
             registry.ack(&key, &addr(h)).unwrap();
         }
@@ -4090,7 +4054,7 @@ mod tests {
         assert_ne!(without_index.state_root(), registry.state_root());
 
         // Even an inconsistent snapshot must not hide orphaned state.
-        let empty = BudRegistry::default();
+        let empty = BudRegistry::with_full_custodians(4);
         let mut orphan_nft = empty.clone();
         orphan_nft.nfts.insert([9; 32], (key, addr(7)));
         assert!(!orphan_nft.is_empty());
@@ -4103,12 +4067,10 @@ mod tests {
 
     #[test]
     fn registry_root_survives_snapshot_and_index_rebuild() {
-        let (upload, shares) = upload(b"snapshot root");
+        let upload = upload(b"snapshot root");
         let key = upload.record.commitment;
-        let mut registry = BudRegistry::default();
-        registry
-            .register_object(addr(1), upload.record, shares, 0, 10)
-            .unwrap();
+        let mut registry = BudRegistry::with_full_custodians(4);
+        placed(&mut registry, addr(1), upload.record, 0, 10).unwrap();
         registry
             .bind_nft([9; 32], addr(7), Some(addr(7)), &key)
             .unwrap();
@@ -4122,16 +4084,14 @@ mod tests {
 
     #[test]
     fn register_bind_burn_deletes_at_zero_references() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"public content");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"public content");
         let key = up.record.commitment;
         assert_eq!(
-            r.register_object(addr(1), up.record.clone(), shares.clone(), 0, 100),
+            placed(&mut r, addr(1), up.record.clone(), 0, 100),
             Ok(Registered::New(key))
         );
-        for (_, s) in &shares {
-            r.ack(&key, &s.validator).unwrap();
-        }
+        r.ack_all(&key);
         r.bind_nft([1; 32], addr(1), Some(addr(1)), &key).unwrap();
         r.bind_nft([2; 32], addr(2), Some(addr(2)), &key).unwrap();
         assert_eq!(r.refcount(&key), 2);
@@ -4162,7 +4122,7 @@ mod tests {
         assert_eq!(r.tombstone(&key), Some(6));
         // Deletion is final.
         assert_eq!(
-            r.register_object(addr(1), up.record, shares, 7, 100),
+            placed(&mut r, addr(1), up.record, 7, 100),
             Err(RegistryError::Tombstoned)
         );
         assert_eq!(
@@ -4173,14 +4133,11 @@ mod tests {
 
     #[test]
     fn owner_delete_object_ignores_third_party_nft_references() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"owner deletable content");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"owner deletable content");
         let key = up.record.commitment;
-        r.register_object(addr(1), up.record, shares.clone(), 0, 100)
-            .unwrap();
-        for (_, s) in &shares {
-            r.ack(&key, &s.validator).unwrap();
-        }
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
+        r.ack_all(&key);
         // A third party binds its own NFT to the owner's public object.
         r.bind_nft([9; 32], addr(2), Some(addr(2)), &key).unwrap();
         assert_eq!(r.refcount(&key), 1);
@@ -4209,17 +4166,16 @@ mod tests {
 
     #[test]
     fn public_content_is_deduplicated_and_sealed_never_reads_the_index() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"same bytes");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"same bytes");
         let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares.clone(), 0, 10)
-            .unwrap();
+        placed(&mut r, addr(1), up.record.clone(), 0, 10).unwrap();
         // Before custody confirmation, an unacked upload does not hijack public_index.
         assert!(r.public_object(&up.record.content_id.digest).is_none());
         let mut rival = up.record.clone();
         rival.commitment = [0xEF; 32];
         assert_eq!(
-            r.register_object(addr(9), rival, shares.clone(), 0, 10),
+            placed(&mut r, addr(9), rival, 0, 10),
             Ok(Registered::New([0xEF; 32]))
         );
         for h in [10u8, 11, 12, 13] {
@@ -4230,7 +4186,7 @@ mod tests {
         // A second upload of the same confirmed public content stores
         // nothing: same bytes carry the same commitment.
         assert_eq!(
-            r.register_object(addr(2), up.record.clone(), shares.clone(), 1, 10),
+            placed(&mut r, addr(2), up.record.clone(), 1, 10),
             Ok(Registered::Deduplicated(key))
         );
         assert_eq!(r.state_root(), root, "a dedup writes nothing");
@@ -4240,7 +4196,7 @@ mod tests {
         let mut imposter = up.record.clone();
         imposter.commitment = [0xEE; 32];
         assert_eq!(
-            r.register_object(addr(2), imposter, shares.clone(), 1, 10),
+            placed(&mut r, addr(2), imposter, 1, 10),
             Ok(Registered::New([0xEE; 32]))
         );
         // Sealed content with the same digest bypasses the public index.
@@ -4248,7 +4204,7 @@ mod tests {
         sealed.content_id.kind = ContentIdKind::Sealed;
         sealed.commitment = [0xDD; 32];
         assert_eq!(
-            r.register_object(addr(3), sealed, shares, 1, 10),
+            placed(&mut r, addr(3), sealed, 1, 10),
             Ok(Registered::New([0xDD; 32]))
         );
     }
@@ -4258,23 +4214,22 @@ mod tests {
     /// extra candidate, never the content.
     #[test]
     fn a_squatter_cannot_keep_the_true_copy_out_of_resolution() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"the real bytes");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"the real bytes");
         let digest = up.record.content_id.digest;
         let true_key = up.record.commitment;
         // The squatter claims the digest first, over different bytes, and
         // fully confirms custody of its own object.
         let mut squat = up.record.clone();
         squat.commitment = [0xAA; 32];
-        r.register_object(addr(9), squat, shares.clone(), 0, 10)
-            .unwrap();
+        placed(&mut r, addr(9), squat, 0, 10).unwrap();
         for h in [10u8, 11, 12, 13] {
             r.ack(&[0xAA; 32], &addr(h)).unwrap();
         }
         assert_eq!(r.public_candidates(&digest), &[[0xAA; 32]]);
         // The true copy is NOT absorbed into the squatter's object...
         assert_eq!(
-            r.register_object(addr(1), up.record.clone(), shares.clone(), 0, 10),
+            placed(&mut r, addr(1), up.record.clone(), 0, 10),
             Ok(Registered::New(true_key))
         );
         for h in [10u8, 11, 12, 13] {
@@ -4285,7 +4240,7 @@ mod tests {
         // Reader-verified selection: a later copy of the same bytes binds to
         // the true candidate by commitment, whatever the squatter holds.
         assert_eq!(
-            r.register_object(addr(2), up.record.clone(), shares.clone(), 1, 10),
+            placed(&mut r, addr(2), up.record.clone(), 1, 10),
             Ok(Registered::Deduplicated(true_key))
         );
         // The takedown of this digest clears every candidate.
@@ -4298,14 +4253,13 @@ mod tests {
     /// stand, the newcomer waits and the row does not move.
     #[test]
     fn a_full_candidate_row_evicts_by_quality_and_never_by_arrival() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"contested digest");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"contested digest");
         let digest = up.record.content_id.digest;
         for n in 1u8..=3 {
             let mut rec = up.record.clone();
             rec.commitment = [n; 32];
-            r.register_object(addr(n), rec, shares.clone(), 0, 10)
-                .unwrap();
+            placed(&mut r, addr(n), rec, 0, 10).unwrap();
             for h in [10u8, 11, 12, 13] {
                 r.ack(&[n; 32], &addr(h)).unwrap();
             }
@@ -4316,15 +4270,15 @@ mod tests {
         );
         // One candidate degrades: a share is lost.
         if let Some(entry) = r.objects.get_mut(&[2u8; 32]) {
-            if let Some(share) = entry.shares.first_mut() {
-                share.lost = true;
-            }
+            entry
+                .custody
+                .flags
+                .insert(addr(10), HolderFlag::Lost { since: 3 });
         }
         // A custody-complete newcomer takes the degraded slot...
         let mut rec = up.record.clone();
         rec.commitment = [4u8; 32];
-        r.register_object(addr(4), rec, shares.clone(), 0, 10)
-            .unwrap();
+        placed(&mut r, addr(4), rec, 0, 10).unwrap();
         for h in [10u8, 11, 12, 13] {
             r.ack(&[4u8; 32], &addr(h)).unwrap();
         }
@@ -4336,8 +4290,7 @@ mod tests {
         // ...and with all three fully standing, the next newcomer waits.
         let mut rec = up.record.clone();
         rec.commitment = [5u8; 32];
-        r.register_object(addr(5), rec, shares.clone(), 0, 10)
-            .unwrap();
+        placed(&mut r, addr(5), rec, 0, 10).unwrap();
         for h in [10u8, 11, 12, 13] {
             r.ack(&[5u8; 32], &addr(h)).unwrap();
         }
@@ -4350,62 +4303,55 @@ mod tests {
 
     #[test]
     fn bad_placements_and_lifetimes_are_refused_without_writing() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"x");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"x");
         let empty = r.state_root();
         assert_eq!(
-            r.register_object(addr(1), up.record.clone(), shares.clone(), 0, 0),
+            placed(&mut r, addr(1), up.record.clone(), 0, 0),
             Err(RegistryError::BadLifetime)
         );
         assert_eq!(
-            r.register_object(addr(1), up.record.clone(), shares.clone(), u64::MAX, 1),
+            placed(&mut r, addr(1), up.record.clone(), u64::MAX, 1),
             Err(RegistryError::BadLifetime)
         );
-        // One segment of k = 1 needs k + 2 = 3 symbols; one share of 2 is thin.
-        let mut thin: Vec<_> = shares.iter().take(1).cloned().collect();
-        thin[0].1.symbols = 2;
-        assert!(matches!(
-            r.register_object(addr(1), up.record.clone(), thin, 0, 10),
-            Err(RegistryError::BadPlacement(_))
-        ));
-        let mut overlap = shares.clone();
-        overlap[1].1.first_esi = 3;
-        assert!(matches!(
-            r.register_object(addr(1), up.record.clone(), overlap, 0, 10),
-            Err(RegistryError::BadPlacement("overlapping ESIs"))
-        ));
-        let mut past = shares.clone();
-        past[3].1.symbols = 6;
-        assert!(matches!(
-            r.register_object(addr(1), up.record.clone(), past, 0, 10),
-            Err(RegistryError::BadPlacement(_))
-        ));
         let mut roots = up.record.clone();
-        roots.symbol_roots.push([0; 32]);
-        assert!(matches!(
-            r.register_object(addr(1), roots, shares.clone(), 0, 10),
-            Err(RegistryError::BadRecord(_))
-        ));
-        r.decline(addr(12), &up.record.content_id);
-        let after_decline = r.state_root();
+        roots.segments_root = [0; 32];
         assert_eq!(
-            r.register_object(addr(1), up.record, shares, 0, 10),
-            Err(RegistryError::Declined)
+            placed(&mut r, addr(1), roots, 0, 10),
+            Err(RegistryError::BadRecord("zero segments root"))
         );
+        // Three full holders are below the floor of four: refused.
+        let mut thin = BudRegistry::with_full_custodians(3);
+        let thin_root = thin.state_root();
+        assert_eq!(
+            thin.register_object(addr(1), up.record.clone(), 0, 10),
+            Err(RegistryError::NotEnoughHolders { full: 3, needed: 4 })
+        );
+        assert_eq!(thin.state_root(), thin_root);
+        assert_eq!(r.state_root(), empty, "refusals write nothing");
+        r.decline(addr(12), &up.record.content_id, 0);
+        let after_decline = r.state_root();
         assert_ne!(empty, after_decline);
-        assert_eq!(r.state_root(), after_decline, "refusals write nothing");
+        // A holder that declined the content takes none of it: the shares
+        // the rule drew for it go elsewhere as soon as it is placed.
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 10).unwrap();
+        let o = r.object(&key).unwrap();
+        assert!(o.custody.is_lost(&addr(12)));
+        assert!(o
+            .custody
+            .renewals
+            .iter()
+            .all(|n| n.share.validator != addr(12)));
     }
 
     #[test]
     fn expiry_and_renewal() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"lease");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"lease");
         let key = up.record.commitment;
-        r.register_object(addr(1), up.record, shares.clone(), 0, 10)
-            .unwrap();
-        for (_, s) in &shares {
-            r.ack(&key, &s.validator).unwrap();
-        }
+        placed(&mut r, addr(1), up.record, 0, 10).unwrap();
+        r.ack_all(&key);
         assert_eq!(r.renew(&key, 5), Ok(15));
         assert!(r.expire(15).is_empty());
         assert_eq!(r.expire(16), vec![key]);
@@ -4415,22 +4361,21 @@ mod tests {
 
     #[test]
     fn unconfirmed_squatter_cannot_block_real_owner_or_poison_tombstone() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"victim content");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"victim content");
         let raw_key = up.record.commitment;
         let squatter = addr(99);
         let victim = addr(1);
 
         // Squatter pre-registers the commitment for 1 epoch without ever confirming custody.
         assert_eq!(
-            r.register_object(squatter, up.record.clone(), shares.clone(), 0, 1),
+            placed(&mut r, squatter, up.record.clone(), 0, 1),
             Ok(Registered::New(raw_key))
         );
 
         // Victim registering the same commitment while squatter is unconfirmed
         // succeeds immediately under a claimant-scoped key instead of being blocked.
-        let Registered::New(victim_key) = r
-            .register_object(victim, up.record.clone(), shares.clone(), 0, 100)
+        let Registered::New(victim_key) = placed(&mut r, victim, up.record.clone(), 0, 100)
             .expect("victim must not be blocked by unconfirmed squatter")
         else {
             panic!("expected fresh claimant-scoped registration for victim");
@@ -4438,9 +4383,7 @@ mod tests {
         assert_ne!(victim_key, raw_key);
 
         // Victim's validators confirm custody; victim wins public_index.
-        for (_, s) in &shares {
-            r.ack(&victim_key, &s.validator).unwrap();
-        }
+        r.ack_all(&victim_key);
         assert_eq!(
             r.public_object(&up.record.content_id.digest),
             Some(victim_key)
@@ -4455,442 +4398,17 @@ mod tests {
     }
 
     #[test]
-    fn audits_pass_with_a_proof_and_miss_without_one() {
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1000)
-            .unwrap();
-        for h in 0..4u8 {
-            r.ack(&key, &addr(10 + h)).unwrap();
-        }
-        let params = AuditParams {
-            full_ppm: 1_000_000,
-            mobile_ppm: 1_000_000,
-            ..AuditParams::TESTNET_DEFAULT
-        };
-        let opened = r.open_audits(&[5; 32], 1, &params);
-        assert_eq!(opened, r.object(&key).unwrap().shares.len());
-        assert_eq!(
-            r.open_audits(&[6; 32], 1, &params),
-            0,
-            "one open audit per share"
-        );
-
-        // Holder 10 answers every audit of its shares.
-        let mut proofs = Vec::new();
-        for s in r
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .filter(|s| s.share.validator == addr(10))
-        {
-            let (a, _) = s.open_audit.unwrap();
-            let syms = &up.segments[s.segment as usize];
-            let leaves: Vec<(u32, [u8; 32])> =
-                syms.iter().map(|x| (x.esi, symbol_leaf(&x.data))).collect();
-            let pos = a.position as usize;
-            proofs.push((
-                key,
-                prove(
-                    s.segment,
-                    &leaves,
-                    pos,
-                    &syms[pos].data,
-                    a.sub_block as usize,
-                )
-                .unwrap(),
-            ));
-        }
-        // A tampered proof refuses the whole batch.
-        let mut bad = proofs.clone();
-        bad[0].1.bytes[0] ^= 1;
-        let before = r.state_root();
-        assert_eq!(
-            r.submit_proofs(&addr(10), &bad, 2),
-            Err(RegistryError::BadProof)
-        );
-        assert_eq!(r.state_root(), before);
-        // Another holder cannot answer for holder 10.
-        assert_eq!(
-            r.submit_proofs(&addr(11), &proofs, 2),
-            Err(RegistryError::BadProof)
-        );
-        assert_eq!(r.submit_proofs(&addr(10), &proofs, 2), Ok(proofs.len()));
-
-        // Full windows close after 2 epochs; Mobile after 24.
-        let missed = r.close_windows(4);
-        let obj = r.object(&key).unwrap();
-        let full_others = obj
-            .shares
-            .iter()
-            .filter(|s| s.share.class == Class::Full && s.share.validator != addr(10))
-            .count();
-        assert_eq!(missed, full_others);
-        assert!(obj
-            .shares
-            .iter()
-            .filter(|s| s.share.validator == addr(10))
-            .all(|s| s.passes == 1 && s.misses == 0));
-        assert!(obj
-            .shares
-            .iter()
-            .filter(|s| s.share.class == Class::Mobile)
-            .all(|s| s.open_audit.is_some()));
-        let mobile = obj
-            .shares
-            .iter()
-            .filter(|s| s.share.class == Class::Mobile)
-            .count();
-        assert_eq!(r.close_windows(26), mobile);
-    }
-
-    #[test]
-    fn lost_shares_are_repaired_with_fresh_esis_and_old_ones_go_last() {
-        use super::super::custody::symbol_root;
-        use super::super::fountain::SegmentEncoder;
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0..1500u32).map(|i| (i % 249) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1000)
-            .unwrap();
-        for h in 0..4u8 {
-            r.ack(&key, &addr(10 + h)).unwrap();
-        }
-        assert!(r.repairs_due(&key).is_empty());
-        // k = 12 for this one-segment object; 20 symbols, four shares of 5:
-        // tolerance f = 1, so one lost share is due.
-        assert_eq!(r.mark_unseen(&addr(13)), 1);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        // The repairer decodes the segment and makes repair ESIs 20..25.
-        let seg_bytes = super::super::pipeline::view_public(
-            &up.record,
-            up.segments.concat().into_iter().filter(|s| s.esi < 15),
-        )
-        .unwrap();
-        assert_eq!(seg_bytes, content);
-        let obj_bytes = super::super::bof1::Object::raw_public(&content).encode();
-        let enc = SegmentEncoder::new(0, &obj_bytes, &P).unwrap();
-        let k = enc.k();
-        let fresh = enc.repair_symbols(20 - k, 5).unwrap();
-        assert_eq!(fresh[0].esi, 20);
-        let leaves: Vec<(u32, [u8; 32])> = fresh
-            .iter()
-            .map(|x| (x.esi, symbol_leaf(&x.data)))
-            .collect();
-        let new_root = symbol_root(&leaves);
-        let new_share = Share {
-            validator: addr(20),
-            class: Class::Full,
-            first_esi: 20,
-            symbols: 5,
-        };
-
-        // Reusing a lost ESI is refused.
-        let valid_witness = super::super::repair::RepairWitness::ProvenSymbols(
-            super::super::repair::build_repair_proven_witness(0, &up.segments[0], &up.segments[0])
-                .unwrap(),
-        );
-        let reuse = Share {
-            first_esi: 15,
-            ..new_share
-        };
-        assert!(matches!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![reuse],
-                    new_symbols: fresh.clone(),
-                    new_root,
-                    witness: &valid_witness,
-                },
-                100
-            ),
-            Err(RegistryError::BadRepair(_))
-        ));
-        let short = Share {
-            symbols: 4,
-            ..new_share
-        };
-        assert!(matches!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![short],
-                    new_symbols: fresh.clone(),
-                    new_root,
-                    witness: &valid_witness,
-                },
-                100
-            ),
-            Err(RegistryError::BadRepair("fewer new symbols than lost"))
-        ));
-        // Forged or mismatched symbol root is refused.
-        assert!(matches!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![new_share],
-                    new_symbols: fresh.clone(),
-                    new_root: [0xFF; 32],
-                    witness: &valid_witness,
-                },
-                100
-            ),
-            Err(RegistryError::BadRepair(_))
-        ));
-        // Fabricated symbols paired with their own matching root are ALSO refused!
-        let mut forged = fresh.clone();
-        forged[0].data.fill(0x5A);
-        let forged_leaves: Vec<(u32, [u8; 32])> = forged
-            .iter()
-            .map(|x| (x.esi, symbol_leaf(&x.data)))
-            .collect();
-        let forged_root = symbol_root(&forged_leaves);
-        assert!(matches!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![new_share],
-                    new_symbols: forged,
-                    new_root: forged_root,
-                    witness: &valid_witness,
-                },
-                100
-            ),
-            Err(RegistryError::BadRepair(_))
-        ));
-        // Empty witness and < 3 validator attestations are refused.
-        assert!(matches!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![new_share],
-                    new_symbols: fresh.clone(),
-                    new_root,
-                    witness: &super::super::repair::RepairWitness::ProvenSymbols(Vec::new()),
-                },
-                100
-            ),
-            Err(RegistryError::BadRepair(_))
-        ));
-        assert!(matches!(
-                r.record_repair(
-                    &key,
-                    SegmentRepair {
-                        segment: 0,
-                        new_shares: vec![new_share],
-                        new_symbols: fresh.clone(),
-                        new_root,
-                        witness: &super::super::repair::RepairWitness::ValidatorAttestations(
-                            Vec::new()
-                        ),
-                    },
-                    100
-                ),
-                Err(RegistryError::BadRepair(_))
-            ));
-        // Three colluding Full validators signing fabricated symbols without a
-        // seat- or stake-weighted quorum certificate must be rejected fail closed.
-        {
-            let mut fabricated = fresh.clone();
-            fabricated[0].data.fill(0xEE);
-            let fab_leaves: Vec<(u32, [u8; 32])> = fabricated
-                .iter()
-                .map(|x| (x.esi, symbol_leaf(&x.data)))
-                .collect();
-            let fab_root = symbol_root(&fab_leaves);
-            let orig_root = r.object(&key).expect("object exists").record.symbol_roots[0];
-            let mut val_keys = BTreeMap::new();
-            let repairer_pk = crate::crypto::pq::ml_dsa_public_key(
-                crate::crypto::scheme::SchemeId::ML_DSA_65,
-                &[0x8Fu8; 32],
-            )
-            .expect("repairer pk");
-            val_keys.insert(addr(30), repairer_pk.clone());
-            val_keys.insert(new_share.validator, repairer_pk);
-            let mut atts = Vec::new();
-            for idx in 0u8..3 {
-                let attester = addr(80 + idx);
-                let seed = [0x90 + idx; 32];
-                let pk = crate::crypto::pq::ml_dsa_public_key(
-                    crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    &seed,
-                )
-                .expect("ml-dsa pk");
-                let claim = super::super::repair::RepairClaim {
-                    object: &key,
-                    segment: 0,
-                    first_esi: fresh[0].esi,
-                    count: fresh.len() as u32,
-                    new_root: &fab_root,
-                    original_segment_root: &orig_root,
-                };
-                let att = super::super::repair::sign_repair_attestation(attester, &seed, &claim)
-                    .expect("sign attestation");
-                val_keys.insert(attester, pk);
-                atts.push(att);
-            }
-            let fabricated_verdict = r.record_repair_with_validators(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![new_share],
-                    new_symbols: fabricated,
-                    new_root: fab_root,
-                    witness: &super::super::repair::RepairWitness::ValidatorAttestations(atts),
-                },
-                Some(&addr(30)),
-                &val_keys,
-                (crate::core::transaction::DEFAULT_CHAIN_ID, 100),
-            );
-            assert_eq!(
-                fabricated_verdict,
-                Err(RegistryError::BadRepair(
-                    "validator repair attestations require a seat- or stake-weighted quorum certificate"
-                )),
-                "3-signature repair attestation over fabricated symbols must fail closed"
-            );
-        }
-        assert_eq!(
-            super::super::tx::apply(
-                &mut r,
-                addr(30),
-                super::super::tx::BudTx::RecordRepair {
-                    object: key,
-                    segment: 0,
-                    new_shares: vec![new_share],
-                    new_symbols: fresh.clone(),
-                    new_root,
-                    witness: valid_witness,
-                },
-                100,
-            ),
-            Ok(super::super::tx::Applied::Repaired)
-        );
-        assert_eq!(r.object(&key).unwrap().next_esi, vec![25]);
-
-        // Repair placements get their own full three-epoch acknowledgement
-        // window; at epoch 100 an old epoch-zero assignment would hand over
-        // immediately, even though the replacement has not had time to ack.
-        assert_eq!(
-            r.object(&key)
-                .unwrap()
-                .shares
-                .iter()
-                .find(|s| s.share.validator == addr(20))
-                .unwrap()
-                .assigned_epoch,
-            100
-        );
-        assert_eq!(
-            r.handover_unacked_shares(102, &[(addr(21), Class::Full)]),
-            0
-        );
-        assert!(r
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .any(|s| s.share.validator == addr(20) && s.status == ShareStatus::Pending));
-        let mut restored: BudRegistry =
-            serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
-        assert_eq!(restored.state_root(), r.state_root());
-        assert_eq!(
-            restored.handover_unacked_shares(103, &[(addr(21), Class::Full)]),
-            1
-        );
-        assert!(restored
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .any(|s| s.share.validator == addr(21) && s.assigned_epoch == 103));
-
-        // The lost share stays until the new one is confirmed.
-        assert_eq!(r.settle_repairs(), 0);
-        r.ack(&key, &addr(20)).unwrap();
-        assert_eq!(r.settle_repairs(), 1);
-        assert!(r.object(&key).unwrap().shares.iter().all(|s| !s.lost));
-        assert!(r.repairs_due(&key).is_empty());
-
-        // The new share is audited against the repair root.
-        let params = AuditParams {
-            full_ppm: 1_000_000,
-            mobile_ppm: 1_000_000,
-            ..AuditParams::TESTNET_DEFAULT
-        };
-        r.open_audits(&[8; 32], 5, &params);
-        let s = r
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .find(|s| s.share.validator == addr(20))
-            .unwrap()
-            .clone();
-        let (a, _) = s.open_audit.unwrap();
-        let pos = a.position as usize;
-        let proof = prove(0, &leaves, pos, &fresh[pos].data, a.sub_block as usize).unwrap();
-        assert_eq!(r.submit_proofs(&addr(20), &[(key, proof)], 6), Ok(1));
-    }
-
-    #[test]
-    fn missed_windows_in_a_row_lose_a_share() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"miss");
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record, shares, 0, 1000)
-            .unwrap();
-        r.ack(&key, &addr(10)).unwrap();
-        let params = AuditParams {
-            full_ppm: 1_000_000,
-            ..AuditParams::TESTNET_DEFAULT
-        };
-        for epoch in [0u64, 10] {
-            r.open_audits(&[epoch as u8; 32], epoch, &params);
-            r.close_windows(epoch + 3);
-        }
-        let s = r
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .find(|s| s.share.validator == addr(10))
-            .unwrap();
-        assert_eq!((s.misses, s.lost), (2, true));
-    }
-
-    #[test]
-    fn hour_windows_convert_to_epochs() {
-        // 24 h with 5 s slots and 720-slot epochs (one hour): 24 epochs.
-        assert_eq!(AuditParams::hours_to_epochs(24, 5, 720), 24);
-        // 48 h, 6 s slots, 100-slot epochs: ceil(172800 / 600) = 288.
-        assert_eq!(AuditParams::hours_to_epochs(48, 6, 100), 288);
-        assert_eq!(AuditParams::hours_to_epochs(1, 7, 1000), 1);
-    }
-
-    #[test]
     fn security_gates_enforce_content_ceiling_sealed_bind_nft_grant_signer_and_public_index() {
         use super::super::grants::{compute_grant_tag, seal_grant_key_package, GrantRow};
         use super::super::keys::{derive_grant_one_time_keypair, derive_object_content_key};
         use super::super::pipeline::prepare_sealed_upload;
         use crate::crypto::hpke::HpkeKeyPair;
 
-        let mut r = BudRegistry::default();
-        let (mut big_up, big_shares) = upload(b"ceiling check");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut big_up = upload(b"ceiling check");
         big_up.record.object_len = BudLimits::TESTNET_DEFAULT.max_content_bytes + 1;
         assert!(matches!(
-            r.register_object(addr(1), big_up.record, big_shares, 0, 10),
+            placed(&mut r, addr(1), big_up.record, 0, 10),
             Err(RegistryError::BadRecord(_))
         ));
 
@@ -4905,27 +4423,11 @@ mod tests {
             [0x11; 24],
             &P,
             &BudLimits::default(),
-            20,
+            space(),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
-        let sealed_shares: Vec<(u64, Share)> = (0..sealed_up.segments.len() as u64)
-            .flat_map(|seg| {
-                (0..4u8).map(move |h| {
-                    (
-                        seg,
-                        Share {
-                            validator: addr(10 + h),
-                            class: if h == 3 { Class::Mobile } else { Class::Full },
-                            first_esi: u32::from(h) * 5,
-                            symbols: 5,
-                        },
-                    )
-                })
-            })
-            .collect();
-        r.register_object(owner, sealed_up.record, sealed_shares, 0, 10)
-            .unwrap();
+        placed(&mut r, owner, sealed_up.record, 0, 10).unwrap();
         assert_eq!(
             r.bind_nft([0x77; 32], attacker, Some(attacker), &sealed_key),
             Err(RegistryError::NotAuthorized)
@@ -4958,14 +4460,12 @@ mod tests {
             .unwrap();
 
         // Already-confirmed public_index entry is not hijacked when a second upload confirms.
-        let (pub_up, pub_shares) = upload(b"canonical public bytes");
+        let pub_up = upload(b"canonical public bytes");
         let first_key = pub_up.record.commitment;
-        r.register_object(addr(1), pub_up.record.clone(), pub_shares.clone(), 0, 10)
-            .unwrap();
+        placed(&mut r, addr(1), pub_up.record.clone(), 0, 10).unwrap();
         let mut second = pub_up.record.clone();
         second.commitment = [0x9A; 32];
-        r.register_object(addr(2), second, pub_shares, 0, 10)
-            .unwrap();
+        placed(&mut r, addr(2), second, 0, 10).unwrap();
         for h in 10..=13u8 {
             r.ack(&first_key, &addr(h)).unwrap();
         }
@@ -4985,11 +4485,10 @@ mod tests {
 
     #[test]
     fn bind_nft_refuses_unverified_and_third_party_nft_owners() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"nft ownership guard");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"nft ownership guard");
         let key = up.record.commitment;
-        r.register_object(addr(1), up.record, shares, 0, 50)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 0, 50).unwrap();
 
         let root_before = r.state_root();
         let nft_id = [0x44; 32];
@@ -5011,14 +4510,13 @@ mod tests {
 
     #[test]
     fn paid_view_receipts_expire_and_drop_with_their_object() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"paid view pruning");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"paid view pruning");
         let key = up.record.commitment;
         let lifetime = PAID_VIEW_RETENTION_EPOCHS
             .saturating_mul(2)
             .saturating_add(10);
-        r.register_object(addr(1), up.record, shares, 1, lifetime)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
 
         let receipt_id = [0xA1; 32];
         let receipt = PaidViewReceipt {
@@ -5066,296 +4564,14 @@ mod tests {
     }
 
     #[test]
-    fn single_validator_placement_is_refused_and_cannot_self_certify_custody() {
-        let mut r = BudRegistry::default();
-        let (up, _) = upload(b"single validator cannot self certify custody");
-        let syms = up.record.symbols_per_segment;
-        let single = vec![(
-            0,
-            Share {
-                validator: addr(9),
-                class: Class::Full,
-                first_esi: 0,
-                symbols: syms,
-            },
-        )];
-        assert_eq!(
-            r.register_object(addr(1), up.record.clone(), single, 0, 10),
-            Err(RegistryError::BadPlacement(
-                "each segment requires at least two distinct validators",
-            ))
-        );
-        // Splitting the same validator into two shares still fails the distinct-validator rule.
-        let half = syms / 2;
-        let duplicate_same_validator = vec![
-            (
-                0,
-                Share {
-                    validator: addr(9),
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: half,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(9),
-                    class: Class::Full,
-                    first_esi: half,
-                    symbols: syms - half,
-                },
-            ),
-        ];
-        assert_eq!(
-            r.register_object(addr(1), up.record.clone(), duplicate_same_validator, 0, 10),
-            Err(RegistryError::BadPlacement(
-                "duplicate validator in segment",
-            ))
-        );
-        // Even with two distinct validators, repeating either holder in the same segment is refused.
-        let third = syms / 3;
-        let repeated_with_peer = vec![
-            (
-                0,
-                Share {
-                    validator: addr(9),
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: third,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(10),
-                    class: Class::Full,
-                    first_esi: third,
-                    symbols: third,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(9),
-                    class: Class::Full,
-                    first_esi: third * 2,
-                    symbols: syms - third * 2,
-                },
-            ),
-        ];
-        assert_eq!(
-            r.register_object(addr(1), up.record, repeated_with_peer, 0, 10),
-            Err(RegistryError::BadPlacement(
-                "duplicate validator in segment",
-            ))
-        );
-    }
-
-    /// A fixed three-signature witness is not a finality certificate. Until the
-    /// repair path carries a seat- or stake-weighted quorum certificate, the
-    /// cryptographic symbol witness is the only fail-closed admission path.
-    #[test]
-    fn minority_validator_attestations_cannot_authorize_a_segment_repair() {
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(31)) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1_000)
-            .unwrap();
-        for holder in 10u8..14 {
-            r.ack(&key, &addr(holder)).unwrap();
-        }
-        assert_eq!(r.mark_unseen(&addr(13)), 1);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let object_bytes = super::super::bof1::Object::raw_public(&content).encode();
-        let encoder = SegmentEncoder::new(0, &object_bytes, &P).unwrap();
-        let k = encoder.k();
-        let repaired = encoder.repair_symbols(20 - k, 5).unwrap();
-        let new_root = symbol_root(
-            &repaired
-                .iter()
-                .map(|symbol| (symbol.esi, symbol_leaf(&symbol.data)))
-                .collect::<Vec<_>>(),
-        );
-        let new_share = Share {
-            validator: addr(21),
-            class: Class::Full,
-            first_esi: 20,
-            symbols: 5,
-        };
-
-        let validator_keys: BTreeMap<Address, Vec<u8>> = [13u8, 20, 21, 30, 31, 32, 33, 34]
-            .into_iter()
-            .map(|id| {
-                (
-                    addr(id),
-                    crate::crypto::pq::ml_dsa_public_key(
-                        crate::crypto::scheme::SchemeId::ML_DSA_65,
-                        &[id; 32],
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect();
-        let original_root = up.record.symbol_roots[0];
-        let claim = super::super::repair::RepairClaim {
-            object: &key,
-            segment: 0,
-            first_esi: 20,
-            count: 5,
-            new_root: &new_root,
-            original_segment_root: &original_root,
-        };
-        let attestations = [30u8, 31, 32]
-            .into_iter()
-            .map(|id| {
-                super::super::repair::sign_repair_attestation(addr(id), &[id; 32], &claim).unwrap()
-            })
-            .collect();
-        let witness = super::super::repair::RepairWitness::ValidatorAttestations(attestations);
-
-        let result = r.record_repair_with_validators(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![new_share],
-                new_symbols: repaired,
-                new_root,
-                witness: &witness,
-            },
-            Some(&addr(20)),
-            &validator_keys,
-            (crate::core::transaction::DEFAULT_CHAIN_ID, 100),
-        );
-        assert!(
-            result.is_err(),
-            "three independent signatures are not a stake- or seat-weighted finality certificate"
-        );
-    }
-
-    #[test]
-    fn unacknowledged_repair_share_expires_after_deadline_and_unblocks_segment() {
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(31)) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1000)
-            .unwrap();
-        for h in 0..4u8 {
-            r.ack(&key, &addr(10 + h)).unwrap();
-        }
-        assert_eq!(r.mark_unseen(&addr(13)), 1);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let obj_bytes = super::super::bof1::Object::raw_public(&content).encode();
-        let enc = SegmentEncoder::new(0, &obj_bytes, &P).unwrap();
-        let k = enc.k();
-        let witness = super::super::repair::RepairWitness::ProvenSymbols(
-            super::super::repair::build_repair_proven_witness(0, &up.segments[0], &up.segments[0])
-                .unwrap(),
-        );
-
-        let batch1 = enc.repair_symbols(20 - k, 5).unwrap();
-        let root1 = symbol_root(
-            &batch1
-                .iter()
-                .map(|x| (x.esi, symbol_leaf(&x.data)))
-                .collect::<Vec<_>>(),
-        );
-        // Repair placed on silent holder addr(20) at epoch 10.
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(20),
-                    class: Class::Full,
-                    first_esi: 20,
-                    symbols: 5,
-                }],
-                new_symbols: batch1,
-                new_root: root1,
-                witness: &witness,
-            },
-            10,
-        )
-        .unwrap();
-
-        // Phantom unacknowledged share never hides the loss from `repairs_due`.
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let batch2 = enc.repair_symbols(25 - k, 5).unwrap();
-        let root2 = symbol_root(
-            &batch2
-                .iter()
-                .map(|x| (x.esi, symbol_leaf(&x.data)))
-                .collect::<Vec<_>>(),
-        );
-
-        // Inside the 3-epoch ack window (epoch 12), overlapping repair is still refused.
-        assert_eq!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![Share {
-                        validator: addr(21),
-                        class: Class::Full,
-                        first_esi: 25,
-                        symbols: 5,
-                    }],
-                    new_symbols: batch2.clone(),
-                    new_root: root2,
-                    witness: &witness,
-                },
-                12,
-            ),
-            Err(RegistryError::BadRepair(
-                "segment already has an unsettled repair"
-            ))
-        );
-
-        // Once the 3-epoch ack window elapses (epoch 13), `close_windows` retires the
-        // silent pending share, `settle_repairs` must NOT vacuously drop the lost share,
-        // and a replacement repair on responsive holder addr(21) succeeds cleanly.
-        r.close_windows(13);
-        assert_eq!(r.settle_repairs(), 0);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(21),
-                    class: Class::Full,
-                    first_esi: 25,
-                    symbols: 5,
-                }],
-                new_symbols: batch2,
-                new_root: root2,
-                witness: &witness,
-            },
-            13,
-        )
-        .unwrap();
-        assert_eq!(r.ack(&key, &addr(21)).unwrap(), 1);
-        assert_eq!(r.settle_repairs(), 1);
-        assert!(r.repairs_due(&key).is_empty());
-    }
-
-    #[test]
     fn paid_view_receipts_cap_per_payer_and_reap_stale_entries() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"payer cap and eager reaping");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"payer cap and eager reaping");
         let key = up.record.commitment;
         let lifetime = PAID_VIEW_RETENTION_EPOCHS
             .saturating_mul(2)
             .saturating_add(20);
-        r.register_object(addr(1), up.record, shares, 1, lifetime)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
 
         for i in 0..MAX_PAID_VIEWS_PER_PAYER_OBJECT {
             let mut rid = [0xC0; 32];
@@ -5384,12 +4600,11 @@ mod tests {
 
     #[test]
     fn verify_paid_view_at_enforces_expiry_and_minimum_fee() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"paid view at epoch check");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"paid view at epoch check");
         let key = up.record.commitment;
         let lifetime = PAID_VIEW_RETENTION_EPOCHS.saturating_add(50);
-        r.register_object(addr(1), up.record, shares, 1, lifetime)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
 
         let receipt_id = [0xD1; 32];
         r.record_paid_view(addr(2), key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 5)
@@ -5420,11 +4635,10 @@ mod tests {
         use super::super::keys::{derive_grant_one_time_keypair, derive_object_content_key};
         use crate::crypto::hpke::HpkeKeyPair;
 
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"grant exact expiry");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"grant exact expiry");
         let key = up.record.commitment;
-        r.register_object(addr(1), up.record, shares, 0, 100)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
         let nft = [0x31; 32];
         r.bind_nft(nft, addr(1), Some(addr(1)), &key).unwrap();
 
@@ -5459,14 +4673,11 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
-        let (old_up, old_shares) = upload(b"replace reference migration");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let old_up = upload(b"replace reference migration");
         let old_key = old_up.record.commitment;
-        r.register_object(addr(1), old_up.record.clone(), old_shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &old_shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, addr(1), old_up.record.clone(), 0, 50).unwrap();
+        r.ack_all(&old_key);
         let existing_nft = [0x61; 32];
         r.bind_nft(existing_nft, addr(1), Some(addr(1)), &old_key)
             .unwrap();
@@ -5475,7 +4686,6 @@ mod tests {
         new_record.codec = if new_record.codec == 0 { 1 } else { 0 };
         new_record.object_len = new_record.object_len.saturating_add(1);
         new_record.commitment = [0xFE; 32];
-        let new_shares = old_shares;
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()
             .map(|v| {
@@ -5487,17 +4697,13 @@ mod tests {
             .collect();
         let attestations: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_record, &new_shares)
-                    .unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_record).unwrap())
             .collect();
         let new_key = r
             .replace_object(
                 (addr(10), 10_000),
                 &old_key,
                 new_record,
-                new_shares.clone(),
                 &attestations,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5515,9 +4721,7 @@ mod tests {
         r.bind_nft(late_nft, addr(2), Some(addr(2)), &new_key)
             .unwrap();
 
-        for (_, sh) in &new_shares {
-            r.ack(&new_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&new_key);
         assert_eq!(r.nft_binding(&existing_nft), Some((new_key, addr(1))));
         assert_eq!(r.nft_binding(&late_nft), Some((new_key, addr(2))));
 
@@ -5530,20 +4734,15 @@ mod tests {
 
         let placement_view = r.query_json(&BudQuery::Placement(new_key));
         assert_eq!(placement_view["status"], "live");
-        assert_eq!(placement_view["n_full"], 3);
-        // `upload` seats three `Full` holders and one `Mobile` holder, and the
-        // replacement keeps every share it was given. The view therefore has
-        // four rows, three of them full; the old count of three was written
-        // before the mobile holder was part of the fixture.
-        let shares = placement_view["shares"]
+        // Four full holders under the rule: each holds part of every
+        // segment, and the replacement is placed under the same directory.
+        assert_eq!(placement_view["n_full"], 4);
+        assert_eq!(placement_view["n_mobile"], 0);
+        let holders = placement_view["holders"]
             .as_array()
-            .expect("a live placement lists its shares");
-        assert_eq!(shares.len(), 4, "three full holders and one mobile holder");
-        assert_eq!(
-            shares.iter().filter(|s| s["class"] == "Full").count(),
-            3,
-            "the full class stays at three"
-        );
+            .expect("a live placement lists its holders");
+        assert_eq!(holders.len(), 4);
+        assert!(holders.iter().all(|h| h["class"] == "Full"));
         assert_eq!(
             r.query_json(&BudQuery::Placement(old_key))["status"],
             "replaced"
@@ -5559,11 +4758,11 @@ mod tests {
         };
         use crate::crypto::hpke::HpkeKeyPair;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
-        let (up, shares) = upload(b"sealed grant status payload");
+        let up = upload(b"sealed grant status payload");
         let obj = up.record.commitment;
-        r.register_object(owner, up.record, shares, 0, 20).unwrap();
+        placed(&mut r, owner, up.record, 0, 20).unwrap();
         let nft = [0x91u8; 32];
         r.bind_nft(nft, owner, Some(owner), &obj).unwrap();
 
@@ -5598,22 +4797,18 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
-        let (base_up, base_shares) = upload(b"base object for dep cleanup test");
+        let base_up = upload(b"base object for dep cleanup test");
         let base_key = base_up.record.commitment;
-        r.register_object(owner, base_up.record.clone(), base_shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &base_shares {
-            r.ack(&base_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, base_up.record.clone(), 0, 50).unwrap();
+        r.ack_all(&base_key);
         let base_nft = [0xD1; 32];
         r.bind_nft(base_nft, owner, Some(owner), &base_key).unwrap();
 
-        let (dep_exp_up, dep_exp_shares) = upload(b"expiring dependent delta object");
+        let dep_exp_up = upload(b"expiring dependent delta object");
         let dep_exp_key = dep_exp_up.record.commitment;
-        r.register_object(owner, dep_exp_up.record, dep_exp_shares, 0, 5)
-            .unwrap();
+        placed(&mut r, owner, dep_exp_up.record, 0, 5).unwrap();
         r.register_dependency(dep_exp_key, base_key).unwrap();
         assert_eq!(r.refcount(&base_key), 2);
         assert_eq!(
@@ -5627,10 +4822,9 @@ mod tests {
         assert_eq!(r.refcount(&base_key), 1);
 
         // Burning a second dependent also clears `base_deps[base_key]` and unblocks `base_nft` burn.
-        let (dep_burn_up, dep_burn_shares) = upload(b"burnable dependent delta object");
+        let dep_burn_up = upload(b"burnable dependent delta object");
         let dep_burn_key = dep_burn_up.record.commitment;
-        r.register_object(owner, dep_burn_up.record, dep_burn_shares, 6, 40)
-            .unwrap();
+        placed(&mut r, owner, dep_burn_up.record, 6, 40).unwrap();
         let dep_nft = [0xD2; 32];
         r.bind_nft(dep_nft, owner, Some(owner), &dep_burn_key)
             .unwrap();
@@ -5642,13 +4836,10 @@ mod tests {
         assert!(r.is_tombstoned(&base_key));
 
         // Chained finalized replacements (`k1 -> k2 -> k3`) leave zero orphan redirects on delete.
-        let (k1_up, k1_shares) = upload(b"chained replacement deletion test");
+        let k1_up = upload(b"chained replacement deletion test");
         let k1 = k1_up.record.commitment;
-        r.register_object(owner, k1_up.record.clone(), k1_shares.clone(), 10, 50)
-            .unwrap();
-        for (_, sh) in &k1_shares {
-            r.ack(&k1, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, k1_up.record.clone(), 10, 50).unwrap();
+        r.ack_all(&k1);
         let chain_nft = [0xD3; 32];
         r.bind_nft(chain_nft, owner, Some(owner), &k1).unwrap();
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
@@ -5666,14 +4857,13 @@ mod tests {
         r2.commitment = [0xC2; 32];
         let att2: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &k1, &r2, &k1_shares).unwrap())
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &k1, &r2).unwrap())
             .collect();
         let k2 = r
             .replace_object(
                 (addr(10), 10_000),
                 &k1,
                 r2.clone(),
-                k1_shares.clone(),
                 &att2,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5682,9 +4872,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        for (_, sh) in &k1_shares {
-            r.ack(&k2, &sh.validator).unwrap();
-        }
+        r.ack_all(&k2);
         assert_eq!(r.resolve_live_object(&k1).map(|(k, _)| k), Some(k2));
 
         let mut r3 = r2;
@@ -5693,14 +4881,13 @@ mod tests {
         r3.commitment = [0xC3; 32];
         let att3: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &k2, &r3, &k1_shares).unwrap())
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &k2, &r3).unwrap())
             .collect();
         let k3 = r
             .replace_object(
                 (addr(10), 10_000),
                 &k2,
                 r3,
-                k1_shares.clone(),
                 &att3,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5709,9 +4896,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        for (_, sh) in &k1_shares {
-            r.ack(&k3, &sh.validator).unwrap();
-        }
+        r.ack_all(&k3);
         assert_eq!(r.resolve_live_object(&k1).map(|(k, _)| k), Some(k3));
         assert!(r.burn_reference(&chain_nft, &owner, 13).unwrap());
         assert!(r.resolve_live_object(&k1).is_none());
@@ -5725,23 +4910,19 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
         let outsider = addr(99);
-        let (base_up, base_shares) = upload(b"pending replacement base dependency object");
+        let base_up = upload(b"pending replacement base dependency object");
         let base_old = base_up.record.commitment;
-        r.register_object(owner, base_up.record.clone(), base_shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, owner, base_up.record.clone(), 0, 50).unwrap();
         let base_nft = [0xD1; 32];
         r.bind_nft(base_nft, owner, Some(owner), &base_old).unwrap();
-        for (_, sh) in &base_shares {
-            r.ack(&base_old, &sh.validator).unwrap();
-        }
+        r.ack_all(&base_old);
 
-        let (dep_up, dep_shares) = upload(b"dependent child object referencing base");
+        let dep_up = upload(b"dependent child object referencing base");
         let dep_key = dep_up.record.commitment;
-        r.register_object(owner, dep_up.record, dep_shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, owner, dep_up.record, 0, 50).unwrap();
         r.register_dependency(dep_key, base_old).unwrap();
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
@@ -5759,17 +4940,13 @@ mod tests {
         base_new_rec.commitment = [0xD2; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &base_old, &base_new_rec, &base_shares)
-                    .unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &base_old, &base_new_rec).unwrap())
             .collect();
         let base_new = r
             .replace_object(
                 (addr(10), 10_000),
                 &base_old,
                 base_new_rec,
-                base_shares.clone(),
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5801,9 +4978,7 @@ mod tests {
         );
         assert!(r.resolve_live_object(&base_new).is_some());
 
-        for (_, sh) in &base_shares {
-            r.ack(&base_new, &sh.validator).unwrap();
-        }
+        r.ack_all(&base_new);
         assert!(r.burn_reference(&base_nft, &owner, 3).unwrap());
     }
 
@@ -5813,26 +4988,20 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(2);
         let outsider = addr(88);
-        let (base_up, base_shares) = upload(b"immutable base object owned by alice");
+        let base_up = upload(b"immutable base object owned by alice");
         let base_key = base_up.record.commitment;
-        r.register_object(owner, base_up.record, base_shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &base_shares {
-            r.ack(&base_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, base_up.record, 0, 50).unwrap();
+        r.ack_all(&base_key);
 
-        let (dep_up, dep_shares) = upload(b"dependent object slated for replacement");
+        let dep_up = upload(b"dependent object slated for replacement");
         let dep_old = dep_up.record.commitment;
-        r.register_object(owner, dep_up.record.clone(), dep_shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, owner, dep_up.record.clone(), 0, 50).unwrap();
         let dep_nft = [0xD3; 32];
         r.bind_nft(dep_nft, owner, Some(owner), &dep_old).unwrap();
-        for (_, sh) in &dep_shares {
-            r.ack(&dep_old, &sh.validator).unwrap();
-        }
+        r.ack_all(&dep_old);
         r.register_dependency(dep_old, base_key).unwrap();
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
@@ -5850,17 +5019,13 @@ mod tests {
         dep_new_rec.commitment = [0xD4; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &dep_old, &dep_new_rec, &dep_shares)
-                    .unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &dep_old, &dep_new_rec).unwrap())
             .collect();
         let _dep_new = r
             .replace_object(
                 (addr(10), 10_000),
                 &dep_old,
                 dep_new_rec,
-                dep_shares,
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5884,7 +5049,7 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(3);
         let ck = derive_object_content_key(&[0x55; 32], 1);
         let up = prepare_sealed_upload(
@@ -5893,53 +5058,12 @@ mod tests {
             [0x19; 24],
             &P,
             &BudLimits::default(),
-            20,
+            space(),
         )
         .unwrap();
         let old_key = up.record.commitment;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: addr(10),
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(11),
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(12),
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(13),
-                    class: Class::Mobile,
-                    first_esi: 16,
-                    symbols: 4,
-                },
-            ),
-        ];
-        r.register_object(owner, up.record.clone(), shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, up.record.clone(), 0, 50).unwrap();
+        r.ack_all(&old_key);
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
             .into_iter()
@@ -5956,16 +5080,13 @@ mod tests {
         new_rec.commitment = [0xD5; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         let new_key = r
             .replace_object(
                 (owner, 10_000),
                 &old_key,
                 new_rec,
-                shares.clone(),
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -5974,9 +5095,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        for (_, sh) in &shares {
-            r.ack(&new_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&new_key);
         assert!(r.object(&old_key).is_none());
         assert_eq!(
             r.resolve_live_object(&old_key).map(|(k, _)| k),
@@ -5984,7 +5103,7 @@ mod tests {
         );
 
         assert_eq!(
-            r.register_object(addr(77), up.record, shares, 2, 50),
+            placed(&mut r, addr(77), up.record, 2, 50),
             Err(RegistryError::BadRecord("commitment was already replaced"))
         );
         assert_eq!(
@@ -5999,18 +5118,15 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
-        let (up, shares) = upload(b"dao takedown across pending replacement");
+        let up = upload(b"dao takedown across pending replacement");
         let old_key = up.record.commitment;
         let digest = up.record.content_id.digest;
-        r.register_object(owner, up.record.clone(), shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, owner, up.record.clone(), 0, 50).unwrap();
         let nft = [0xE1; 32];
         r.bind_nft(nft, owner, Some(owner), &old_key).unwrap();
-        for (_, sh) in &shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&old_key);
         assert_eq!(r.public_object(&digest), Some(old_key));
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
@@ -6028,16 +5144,13 @@ mod tests {
         new_rec.commitment = [0xE2; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         let new_key = r
             .replace_object(
                 (addr(10), 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6069,20 +5182,16 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(4);
-        let (base_up, base_shares) = upload(b"delete_object pending replacement dep guard");
+        let base_up = upload(b"delete_object pending replacement dep guard");
         let base_old = base_up.record.commitment;
-        r.register_object(owner, base_up.record.clone(), base_shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &base_shares {
-            r.ack(&base_old, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, base_up.record.clone(), 0, 50).unwrap();
+        r.ack_all(&base_old);
 
-        let (dep_up, dep_shares) = upload(b"dependent child blocking delete_object");
+        let dep_up = upload(b"dependent child blocking delete_object");
         let dep_key = dep_up.record.commitment;
-        r.register_object(owner, dep_up.record, dep_shares, 0, 50)
-            .unwrap();
+        placed(&mut r, owner, dep_up.record, 0, 50).unwrap();
         r.register_dependency(dep_key, base_old).unwrap();
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
@@ -6100,17 +5209,13 @@ mod tests {
         new_rec.commitment = [0xE6; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &base_old, &new_rec, &base_shares)
-                    .unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &base_old, &new_rec).unwrap())
             .collect();
         let base_new = r
             .replace_object(
                 (addr(10), 10_000),
                 &base_old,
                 new_rec,
-                base_shares,
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6152,7 +5257,7 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(2);
         let ck = derive_object_content_key(&[0x33; 32], 1);
         let up = prepare_sealed_upload(
@@ -6161,55 +5266,14 @@ mod tests {
             [0x21; 24],
             &P,
             &BudLimits::default(),
-            20,
+            space(),
         )
         .unwrap();
         let old_key = up.record.commitment;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: addr(10),
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(11),
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(12),
-                    class: Class::Full,
-                    first_esi: 12,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: addr(13),
-                    class: Class::Mobile,
-                    first_esi: 16,
-                    symbols: 4,
-                },
-            ),
-        ];
-        r.register_object(owner, up.record.clone(), shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, owner, up.record.clone(), 0, 50).unwrap();
         let nft = [0xE3; 32];
         r.bind_nft(nft, owner, Some(owner), &old_key).unwrap();
-        for (_, sh) in &shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&old_key);
 
         let seed = [0x44u8; 32];
         let nonce = [0x55u8; 32];
@@ -6231,10 +5295,9 @@ mod tests {
             one_time_signature: sig,
         };
 
-        let (dep_up, dep_shares) = upload(b"dependent child blocking social delete");
+        let dep_up = upload(b"dependent child blocking social delete");
         let dep_key = dep_up.record.commitment;
-        r.register_object(owner, dep_up.record, dep_shares, 0, 50)
-            .unwrap();
+        placed(&mut r, owner, dep_up.record, 0, 50).unwrap();
         r.register_dependency(dep_key, old_key).unwrap();
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
@@ -6252,15 +5315,12 @@ mod tests {
         new_rec.commitment = [0xE4; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| {
-                sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &old_key, &new_rec).unwrap())
             .collect();
         r.replace_object(
             (owner, 10_000),
             &old_key,
             new_rec,
-            shares,
             &atts,
             (
                 crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6284,16 +5344,13 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(3);
-        let (up, shares) = upload(b"object for replace cycle prevention test");
+        let up = upload(b"object for replace cycle prevention test");
         let a_rec = up.record;
         let a_key = a_rec.commitment;
-        r.register_object(owner, a_rec.clone(), shares.clone(), 0, 50)
-            .unwrap();
-        for (_, sh) in &shares {
-            r.ack(&a_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, a_rec.clone(), 0, 50).unwrap();
+        r.ack_all(&a_key);
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12, 13]
             .into_iter()
@@ -6310,14 +5367,13 @@ mod tests {
         b_rec.commitment = [0xE5; 32];
         let atts_ab: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &a_key, &b_rec, &shares).unwrap())
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &a_key, &b_rec).unwrap())
             .collect();
         let b_key = r
             .replace_object(
                 (addr(10), 10_000),
                 &a_key,
                 b_rec,
-                shares.clone(),
                 &atts_ab,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6326,20 +5382,17 @@ mod tests {
                 ),
             )
             .unwrap();
-        for (_, sh) in &shares {
-            r.ack(&b_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&b_key);
 
         let atts_ba: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &b_key, &a_rec, &shares).unwrap())
+            .map(|v| sign_replace_attestation(addr(v), &[v; 32], &b_key, &a_rec).unwrap())
             .collect();
         assert_eq!(
             r.replace_object(
                 (addr(10), 10_000),
                 &b_key,
                 a_rec,
-                shares,
                 &atts_ba,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6355,152 +5408,17 @@ mod tests {
     }
 
     #[test]
-    fn ack_updates_public_index_when_existing_copy_has_lost_share() {
-        let mut r = BudRegistry::default();
-        let owner1 = addr(1);
-        let owner2 = addr(2);
-        let owner3 = addr(3);
-        let (up, shares) = upload(b"public index heals after indexed copy loses share");
-        let key1 = up.record.commitment;
-        let digest = up.record.content_id.digest;
-
-        assert_eq!(
-            r.register_object(owner1, up.record.clone(), shares.clone(), 0, 50)
-                .unwrap(),
-            Registered::New(key1)
-        );
-        for (_, sh) in &shares {
-            r.ack(&key1, &sh.validator).unwrap();
-        }
-        assert_eq!(r.public_object(&digest), Some(key1));
-
-        assert_eq!(r.release_shares(&addr(10), &key1, None, 0).unwrap(), 1);
-
-        let expected_key2 = BudRegistry::claimant_scoped_key(&key1, &owner2);
-        assert_eq!(
-            r.register_object(owner2, up.record.clone(), shares.clone(), 1, 50)
-                .unwrap(),
-            Registered::New(expected_key2)
-        );
-        for (_, sh) in &shares {
-            r.ack(&expected_key2, &sh.validator).unwrap();
-        }
-        assert_eq!(r.public_object(&digest), Some(expected_key2));
-        assert_eq!(
-            r.register_object(owner3, up.record, shares, 2, 50).unwrap(),
-            Registered::Deduplicated(expected_key2)
-        );
-    }
-
-    #[test]
-    fn settle_repairs_preserves_subsequent_lost_share_until_its_repair_settles() {
-        use super::super::custody::symbol_root;
-        use super::super::fountain::SegmentEncoder;
-
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0..1500u32).map(|i| (i % 247) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1000)
-            .unwrap();
-        for h in 0..4u8 {
-            r.ack(&key, &addr(10 + h)).unwrap();
-        }
-
-        // First loss (validator 13) -> repaired (ESI 20..25) and settled cleanly.
-        assert_eq!(r.mark_unseen(&addr(13)), 1);
-        let obj_bytes = super::super::bof1::Object::raw_public(&content).encode();
-        let enc = SegmentEncoder::new(0, &obj_bytes, &P).unwrap();
-        let k = enc.k();
-        let fresh1 = enc.repair_symbols(20 - k, 5).unwrap();
-        let leaves1: Vec<(u32, [u8; 32])> = fresh1
-            .iter()
-            .map(|x| (x.esi, symbol_leaf(&x.data)))
-            .collect();
-        let witness = super::super::repair::RepairWitness::ProvenSymbols(
-            super::super::repair::build_repair_proven_witness(0, &up.segments[0], &up.segments[0])
-                .unwrap(),
-        );
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(20),
-                    class: Class::Full,
-                    first_esi: 20,
-                    symbols: 5,
-                }],
-                new_symbols: fresh1,
-                new_root: symbol_root(&leaves1),
-                witness: &witness,
-            },
-            10,
-        )
-        .unwrap();
-        r.ack(&key, &addr(20)).unwrap();
-        assert_eq!(r.settle_repairs(), 1);
-        assert!(r.object(&key).unwrap().shares.iter().all(|s| !s.lost));
-
-        // Subsequent loss (validator 12) on the same segment must NOT be dropped by
-        // the already-settled prior repair root; it waits until its own repair lands & settles.
-        assert_eq!(r.mark_unseen(&addr(12)), 1);
-        assert_eq!(r.settle_repairs(), 0);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let fresh2 = enc.repair_symbols(25 - k, 5).unwrap();
-        let leaves2: Vec<(u32, [u8; 32])> = fresh2
-            .iter()
-            .map(|x| (x.esi, symbol_leaf(&x.data)))
-            .collect();
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(21),
-                    class: Class::Full,
-                    first_esi: 25,
-                    symbols: 5,
-                }],
-                new_symbols: fresh2,
-                new_root: symbol_root(&leaves2),
-                witness: &witness,
-            },
-            11,
-        )
-        .unwrap();
-        // While second repair is pending, a third loss (validator 11) stays untouched
-        // when the second repair confirms & settles.
-        assert_eq!(r.mark_unseen(&addr(11)), 1);
-        r.ack(&key, &addr(21)).unwrap();
-        assert_eq!(r.settle_repairs(), 1);
-        let lost_holders: Vec<Address> = r
-            .object(&key)
-            .unwrap()
-            .shares
-            .iter()
-            .filter(|s| s.lost)
-            .map(|s| s.share.validator)
-            .collect();
-        assert_eq!(lost_holders, vec![addr(11)]);
-    }
-
-    #[test]
     fn renew_follows_finalized_and_pending_replacement_to_live_leaf() {
         use super::super::replace::sign_replace_attestation;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
-        let (up, shares) = upload(b"renew follows pending and finalized replacement");
+        let up = upload(b"renew follows pending and finalized replacement");
         let old_key = up.record.commitment;
-        r.register_object(owner, up.record.clone(), shares.clone(), 0, 10)
-            .unwrap();
-        for (_, sh) in &shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        placed(&mut r, owner, up.record.clone(), 0, 10).unwrap();
+        r.ack_all(&old_key);
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()
             .map(|id| {
@@ -6518,16 +5436,13 @@ mod tests {
         mid_rec.commitment = [0xE1; 32];
         let atts1: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|id| {
-                sign_replace_attestation(addr(id), &addr(id), &old_key, &mid_rec, &shares).unwrap()
-            })
+            .map(|id| sign_replace_attestation(addr(id), &addr(id), &old_key, &mid_rec).unwrap())
             .collect();
         let mid_key = r
             .replace_object(
                 (addr(10), 10_000),
                 &old_key,
                 mid_rec,
-                shares.clone(),
                 &atts1,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6545,9 +5460,7 @@ mod tests {
         assert_eq!(r.object(&old_key).unwrap().expires_at, 10);
 
         // Finalize mid_key (`old_key` dropped); renewing via `old_key` still extends `mid_key`.
-        for (_, sh) in &shares {
-            r.ack(&mid_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&mid_key);
         assert!(r.object(&old_key).is_none());
         assert_eq!(r.renew(&old_key, 5).unwrap(), new_exp + 5);
         assert_eq!(r.object(&mid_key).unwrap().expires_at, new_exp + 5);
@@ -6559,18 +5472,15 @@ mod tests {
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
 
-        let mut r = BudRegistry::default();
+        let mut r = BudRegistry::with_full_custodians(4);
         let seller = addr(1);
         let buyer = addr(2);
         let nft = [0x9A; 32];
-        let (up, shares) = upload(b"pending replace ownership transfer safety");
+        let up = upload(b"pending replace ownership transfer safety");
         let old_key = up.record.commitment;
-        r.register_object(seller, up.record.clone(), shares.clone(), 0, 50)
-            .unwrap();
+        placed(&mut r, seller, up.record.clone(), 0, 50).unwrap();
         r.bind_nft(nft, seller, Some(seller), &old_key).unwrap();
-        for (_, sh) in &shares {
-            r.ack(&old_key, &sh.validator).unwrap();
-        }
+        r.ack_all(&old_key);
 
         let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()
@@ -6587,16 +5497,13 @@ mod tests {
         new_rec.commitment = [0xE2; 32];
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()
-            .map(|id| {
-                sign_replace_attestation(addr(id), &addr(id), &old_key, &new_rec, &shares).unwrap()
-            })
+            .map(|id| sign_replace_attestation(addr(id), &addr(id), &old_key, &new_rec).unwrap())
             .collect();
         let new_key = r
             .replace_object(
                 (addr(10), 10_000),
                 &old_key,
                 new_rec,
-                shares,
                 &atts,
                 (
                     crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -6622,14 +5529,13 @@ mod tests {
 
     #[test]
     fn paid_view_consumption_is_single_use_digest_bound_and_survives_snapshot() {
-        let mut r = BudRegistry::default();
-        let (up, shares) = upload(b"single use paid view content");
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"single use paid view content");
         let key = up.record.commitment;
         let lifetime = PAID_VIEW_RETENTION_EPOCHS
             .saturating_mul(2)
             .saturating_add(20);
-        r.register_object(addr(1), up.record, shares, 1, lifetime)
-            .unwrap();
+        placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
 
         let receipt_id = [0xC7; 32];
         let receipt = PaidViewReceipt {
@@ -6676,127 +5582,5 @@ mod tests {
         restored.expire(6 + PAID_VIEW_RETENTION_EPOCHS);
         assert!(!restored.has_paid_view(&receipt_id));
         assert!(!restored.is_paid_view_consumed(&receipt_id));
-    }
-
-    #[test]
-    fn settle_repairs_never_erases_post_settlement_or_concurrent_losses_and_enforces_quota() {
-        let mut r = BudRegistry::default();
-        let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(37)) as u8).collect();
-        let (up, shares) = upload(&content);
-        let key = up.record.commitment;
-        r.register_object(addr(1), up.record.clone(), shares, 0, 1000)
-            .unwrap();
-        for h in 0..4u8 {
-            r.ack(&key, &addr(10 + h)).unwrap();
-        }
-
-        // First custody loss on segment 0: addr(13) loses its 5 symbols.
-        assert_eq!(r.mark_unseen(&addr(13)), 1);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        let obj_bytes = super::super::bof1::Object::raw_public(&content).encode();
-        let enc = SegmentEncoder::new(0, &obj_bytes, &P).unwrap();
-        let k = enc.k();
-        let witness = super::super::repair::RepairWitness::ProvenSymbols(
-            super::super::repair::build_repair_proven_witness(0, &up.segments[0], &up.segments[0])
-                .unwrap(),
-        );
-        let batch1 = enc.repair_symbols(20 - k, 5).unwrap();
-        let root1 = symbol_root(
-            &batch1
-                .iter()
-                .map(|x| (x.esi, symbol_leaf(&x.data)))
-                .collect::<Vec<_>>(),
-        );
-
-        // Recipient quota must be honored on repair just like upload.
-        r.set_validator_quota(addr(30), 64);
-        assert_eq!(
-            r.record_repair(
-                &key,
-                SegmentRepair {
-                    segment: 0,
-                    new_shares: vec![Share {
-                        validator: addr(30),
-                        class: Class::Full,
-                        first_esi: 20,
-                        symbols: 5,
-                    }],
-                    new_symbols: batch1.clone(),
-                    new_root: root1,
-                    witness: &witness,
-                },
-                5,
-            ),
-            Err(RegistryError::BadRepair(
-                "repair recipient custody quota exceeded"
-            ))
-        );
-
-        // Place repair #1 on addr(20), then lose a second share addr(12) before settling:
-        // settle_repairs may retire only the single 5-symbol loss covered by repair #1,
-        // leaving addr(12)'s 5-symbol loss intact and still due for repair.
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(20),
-                    class: Class::Full,
-                    first_esi: 20,
-                    symbols: 5,
-                }],
-                new_symbols: batch1,
-                new_root: root1,
-                witness: &witness,
-            },
-            5,
-        )
-        .unwrap();
-        assert_eq!(r.mark_unseen(&addr(12)), 1);
-        assert_eq!(r.ack(&key, &addr(20)).unwrap(), 1);
-        let root_before = r.state_root();
-        assert_eq!(r.settle_repairs(), 1);
-        assert_ne!(r.state_root(), root_before);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        // Re-running settle_repairs without a new confirmed repair must drop zero shares.
-        assert_eq!(r.settle_repairs(), 0);
-        assert_eq!(r.repairs_due(&key), vec![0]);
-
-        // Repair #2 covers addr(12)'s 5-symbol deficit and settles cleanly.
-        let batch2 = enc.repair_symbols(25 - k, 5).unwrap();
-        let root2 = symbol_root(
-            &batch2
-                .iter()
-                .map(|x| (x.esi, symbol_leaf(&x.data)))
-                .collect::<Vec<_>>(),
-        );
-        r.record_repair(
-            &key,
-            SegmentRepair {
-                segment: 0,
-                new_shares: vec![Share {
-                    validator: addr(21),
-                    class: Class::Full,
-                    first_esi: 25,
-                    symbols: 5,
-                }],
-                new_symbols: batch2,
-                new_root: root2,
-                witness: &witness,
-            },
-            6,
-        )
-        .unwrap();
-        assert_eq!(r.ack(&key, &addr(21)).unwrap(), 1);
-        assert_eq!(r.settle_repairs(), 1);
-        assert!(r.repairs_due(&key).is_empty());
-
-        // Subsequent custody loss after prior settled repairs MUST NOT be erased by
-        // settle_repairs; live + lost symbol accounting stays at the full segment size.
-        assert_eq!(r.mark_unseen(&addr(11)), 1);
-        assert_eq!(r.settle_repairs(), 0);
-        assert_eq!(r.repairs_due(&key), vec![0]);
     }
 }

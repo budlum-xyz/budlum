@@ -220,7 +220,7 @@ pub enum ReplaceError {
     AttesterOutsidePlacementGroup(Address),
     InvalidAttestationSignature(Address),
     NoIndependentAttester,
-    /// Replacement record or placement shares violate structural B.U.D. invariants.
+    /// The replacement record violates structural B.U.D. invariants.
     InvalidReplacementRecord(&'static str),
     /// Different content produced: rejected AND proposer is slashed 1% under bad-repair rule!
     ContentIdMismatch {
@@ -234,8 +234,9 @@ pub enum ReplaceError {
 /// 3. If `new_record.content_id != old_record.content_id`, refuses AND computes the
 ///    1% bad-repair slash (`bad_repair_slash_amount(proposer_stake)`).
 /// 4. Requires structurally valid `new_record` metadata (non-zero commitment, non-empty
-///    object length, valid profile, bounded `symbols_per_segment`, segment-aligned
-///    non-zero `symbol_roots`) and well-formed `new_shares` placement.
+///    object length, valid profile, bounded `symbols_per_segment`, a segmentation
+///    and a non-zero `segments_root`). The new object is placed by rule, so no
+///    placement travels with it.
 /// 5. Requires at least `MIN_REPLACE_ATTESTATIONS` (3) distinct Full validators from
 ///    `placement_group_full` signing `(old_record.commitment, new_record)` with their
 ///    registered consensus ML-DSA-65 keys, including at least one attester independent
@@ -389,7 +390,7 @@ mod tests {
             },
             codec,
             symbols_per_segment: 6,
-            symbol_roots: vec![[0xAA; 32]],
+            segments_root: [0xAA; 32],
         }
     }
 
@@ -403,38 +404,19 @@ mod tests {
             .collect()
     }
 
-    fn sample_shares(ids: &[u8]) -> Vec<(u64, Share)> {
-        ids.iter()
-            .enumerate()
-            .map(|(index, b)| {
-                (
-                    0,
-                    Share {
-                        validator: [*b; 32],
-                        class: Class::Full,
-                        first_esi: u32::try_from(index).unwrap_or(0),
-                        symbols: 1,
-                    },
-                )
-            })
-            .collect()
-    }
-
     #[test]
     fn closed_codecs_refuse_on_testnet() {
         let cid = ContentId::public(b"closed codec test");
         let old_rec = sample_record([1u8; 32], cid, 0);
         let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
         let keys = key_map(&[1, 2, 3]);
-        let shares = sample_shares(&[1, 2, 3]);
 
         for closed in [9u16, 27u16] {
             let bad = sample_record([2u8; 32], cid, closed);
             let atts: Vec<ReplaceAttestation> = [1u8, 2, 3]
                 .into_iter()
                 .map(|b| {
-                    sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, &bad, &shares)
-                        .unwrap()
+                    sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, &bad).unwrap()
                 })
                 .collect();
             assert_eq!(
@@ -442,7 +424,6 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     (&[1u8; 32], &[1u8; 32], 50_000),
                     (&old_rec, &bad),
-                    &shares,
                     (&pg, &keys),
                     &atts
                 ),
@@ -472,13 +453,12 @@ mod tests {
         let new_rec = sample_record([20u8; 32], cid, 1);
         let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]].into();
         let keys = key_map(&[1, 2, 3, 4]);
-        let shares = sample_shares(&[1, 2, 3]);
         let home = crate::core::transaction::DEFAULT_CHAIN_ID;
         let other = home + 1;
 
         assert_ne!(
-            replace_attestation_digest(home, &old_rec.commitment, &new_rec, &shares),
-            replace_attestation_digest(other, &old_rec.commitment, &new_rec, &shares),
+            replace_attestation_digest(home, &old_rec.commitment, &new_rec),
+            replace_attestation_digest(other, &old_rec.commitment, &new_rec),
             "the digest must commit to the chain it was signed for"
         );
 
@@ -491,7 +471,6 @@ mod tests {
                     &[v; 32],
                     &old_rec.commitment,
                     &new_rec,
-                    &shares,
                 )
                 .unwrap()
             })
@@ -500,7 +479,6 @@ mod tests {
             home,
             (&[9u8; 32], &[1u8; 32], 100_000),
             (&old_rec, &new_rec),
-            &shares,
             (&pg, &keys),
             &quorum,
         )
@@ -513,7 +491,6 @@ mod tests {
                 other,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
-                &shares,
                 (&pg, &keys),
                 &quorum,
             ),
@@ -528,32 +505,16 @@ mod tests {
         let new_rec = sample_record([20u8; 32], cid, 1);
         let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]].into();
         let keys = key_map(&[1, 2, 3, 4]);
-        let shares = sample_shares(&[1, 2, 3]);
 
         let two_att = vec![
-            sign_replace_attestation(
-                [1u8; 32],
-                &[1u8; 32],
-                &old_rec.commitment,
-                &new_rec,
-                &shares,
-            )
-            .unwrap(),
-            sign_replace_attestation(
-                [2u8; 32],
-                &[2u8; 32],
-                &old_rec.commitment,
-                &new_rec,
-                &shares,
-            )
-            .unwrap(),
+            sign_replace_attestation([1u8; 32], &[1u8; 32], &old_rec.commitment, &new_rec).unwrap(),
+            sign_replace_attestation([2u8; 32], &[2u8; 32], &old_rec.commitment, &new_rec).unwrap(),
         ];
         assert!(matches!(
             admit_object_replacement(
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
-                &shares,
                 (&pg, &keys),
                 &two_att
             ),
@@ -562,20 +523,12 @@ mod tests {
 
         let mut att_three = two_att;
         att_three.push(
-            sign_replace_attestation(
-                [3u8; 32],
-                &[3u8; 32],
-                &old_rec.commitment,
-                &new_rec,
-                &shares,
-            )
-            .unwrap(),
+            sign_replace_attestation([3u8; 32], &[3u8; 32], &old_rec.commitment, &new_rec).unwrap(),
         );
         admit_object_replacement(
             crate::core::transaction::DEFAULT_CHAIN_ID,
             (&[9u8; 32], &[1u8; 32], 100_000),
             (&old_rec, &new_rec),
-            &shares,
             (&pg, &keys),
             &att_three,
         )
@@ -589,7 +542,6 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
-                &shares,
                 (&pg, &keys),
                 &forged
             ),
@@ -603,7 +555,6 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &bad_rec),
-                &shares,
                 (&pg, &keys),
                 &att_three
             ),
@@ -613,72 +564,10 @@ mod tests {
         );
     }
 
-    /// The quorum is over the placement too, not only over the record: a Full
-    /// share holder that collected signatures for one placement cannot commit
-    /// another one under them and delete every other copy of the object.
+    /// The quorum is over the whole record: signatures collected for one
+    /// record admit no other under the same commitment.
     #[test]
-    fn a_replacement_quorum_does_not_transfer_to_a_different_placement() {
-        let cid = ContentId::public(b"placement binding");
-        let old_rec = sample_record([10u8; 32], cid, 0);
-        let new_rec = sample_record([20u8; 32], cid, 1);
-        let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
-        let keys = key_map(&[1, 2, 3]);
-        let attesters = [1u8, 2, 3];
-        let signed_shares = sample_shares(&[1, 2, 3]);
-        // The same object, placed entirely on the proposer's own share.
-        let swapped_shares: Vec<(u64, Share)> = vec![(
-            0,
-            Share {
-                validator: [9u8; 32],
-                class: Class::Full,
-                first_esi: 0,
-                symbols: 3,
-            },
-        )];
-        assert_ne!(
-            replacement_placement_digest(&signed_shares),
-            replacement_placement_digest(&swapped_shares),
-            "a different placement must fold to a different digest"
-        );
-
-        let atts: Vec<ReplaceAttestation> = attesters
-            .into_iter()
-            .map(|b| {
-                sign_replace_attestation(
-                    [b; 32],
-                    &[b; 32],
-                    &old_rec.commitment,
-                    &new_rec,
-                    &signed_shares,
-                )
-                .unwrap()
-            })
-            .collect();
-        admit_object_replacement(
-            crate::core::transaction::DEFAULT_CHAIN_ID,
-            (&[9u8; 32], &[1u8; 32], 100_000),
-            (&old_rec, &new_rec),
-            &signed_shares,
-            (&pg, &keys),
-            &atts,
-        )
-        .expect("the placement the quorum signed is admitted");
-        assert_eq!(
-            admit_object_replacement(
-                crate::core::transaction::DEFAULT_CHAIN_ID,
-                (&[9u8; 32], &[1u8; 32], 100_000),
-                (&old_rec, &new_rec),
-                &swapped_shares,
-                (&pg, &keys),
-                &atts
-            ),
-            Err(ReplaceError::InvalidAttestationSignature([1u8; 32])),
-            "the same signatures must not admit a placement they never signed"
-        );
-    }
-
-    #[test]
-    fn duplicate_validator_attestations_are_rejected_and_every_share_field_is_bound() {
+    fn duplicate_validator_attestations_are_rejected_and_every_record_field_is_bound() {
         let cid = ContentId {
             kind: ContentIdKind::Public,
             len: 4_096,
@@ -688,31 +577,25 @@ mod tests {
         let new_rec = sample_record([0x62; 32], cid, 1);
         let keys = key_map(&[1, 2, 3, 4]);
         let pg: BTreeSet<Address> = [1u8, 2, 3, 4].into_iter().map(|b| [b; 32]).collect();
-        let shares = sample_shares(&[1, 2, 3]);
 
-        // Mutating class, first_esi, symbols, or segment must each fail signature check.
-        let mut class_mut = shares.clone();
-        class_mut[0].1.class = Class::Mobile;
-        let mut esi_mut = shares.clone();
-        esi_mut[0].1.first_esi += 1;
-        let mut sym_mut = shares.clone();
-        sym_mut[0].1.symbols += 1;
-        let mut seg_mut = shares.clone();
-        seg_mut[0].0 = 1;
+        let mut root_mut = new_rec.clone();
+        root_mut.segments_root = [0xAB; 32];
+        let mut len_mut = new_rec.clone();
+        len_mut.object_len -= 1;
+        let mut syms_mut = new_rec.clone();
+        syms_mut.symbols_per_segment += 1;
         let atts: Vec<_> = [1u8, 2, 3]
             .into_iter()
             .map(|b| {
-                sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, &new_rec, &shares)
-                    .unwrap()
+                sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, &new_rec).unwrap()
             })
             .collect();
-        for mutated in [class_mut, esi_mut, sym_mut, seg_mut] {
+        for mutated in [root_mut, len_mut, syms_mut] {
             assert_eq!(
                 admit_object_replacement(
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     (&[9u8; 32], &[1u8; 32], 100_000),
-                    (&old_rec, &new_rec),
-                    &mutated,
+                    (&old_rec, &mutated),
                     (&pg, &keys),
                     &atts,
                 ),
@@ -720,9 +603,9 @@ mod tests {
             );
         }
 
-        // Duplicate entries for the same attester must be refused fail-closed even
-        // when three distinct signers are also present, preventing PQ signature-check
-        // amplification via padded attestation vectors.
+        // Duplicate entries for the same attester are refused fail-closed even
+        // when three distinct signers are also present, so a padded list
+        // cannot amplify post-quantum signature checks.
         let mut dup = atts.clone();
         dup.push(atts[0].clone());
         assert_eq!(
@@ -730,12 +613,10 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
-                &shares,
                 (&pg, &keys),
                 &dup,
             ),
             Err(ReplaceError::DuplicateAttester([1u8; 32])),
-            "duplicate replacement attester must be rejected before repeated PQ verification"
         );
     }
 
@@ -775,14 +656,12 @@ mod tests {
         let old_rec = sample_record([10u8; 32], cid, 0);
         let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
         let keys = key_map(&[1, 2, 3]);
-        let shares = sample_shares(&[1, 2, 3]);
 
         let sign_all = |rec: &ObjectRecord| -> Vec<ReplaceAttestation> {
             [1u8, 2, 3]
                 .into_iter()
                 .map(|b| {
-                    sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, rec, &shares)
-                        .unwrap()
+                    sign_replace_attestation([b; 32], &[b; 32], &old_rec.commitment, rec).unwrap()
                 })
                 .collect()
         };
@@ -798,9 +677,7 @@ mod tests {
         let mut over_syms = sample_record([24u8; 32], cid, 1);
         over_syms.symbols_per_segment = super::super::pipeline::MAX_SYMBOLS_PER_SEGMENT + 1;
         let mut zero_root = sample_record([25u8; 32], cid, 1);
-        zero_root.symbol_roots = vec![[0u8; 32]];
-        let mut empty_roots = sample_record([26u8; 32], cid, 1);
-        empty_roots.symbol_roots = Vec::new();
+        zero_root.segments_root = [0u8; 32];
 
         for bad_rec in [
             zero_commit,
@@ -809,14 +686,12 @@ mod tests {
             zero_syms,
             over_syms,
             zero_root,
-            empty_roots,
         ] {
             let atts = sign_all(&bad_rec);
             let res = admit_object_replacement(
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &bad_rec),
-                &shares,
                 (&pg, &keys),
                 &atts,
             );
@@ -825,155 +700,5 @@ mod tests {
                 "malformed replacement record {bad_rec:?} must be refused"
             );
         }
-    }
-
-    #[test]
-    fn admit_object_replacement_rejects_empty_zero_symbol_duplicate_and_overlapping_new_shares() {
-        let cid = ContentId::public(b"replacement placement integrity check");
-        let old_rec = sample_record([10u8; 32], cid, 0);
-        let new_rec = sample_record([20u8; 32], cid, 1);
-        let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
-        let keys = key_map(&[1, 2, 3]);
-
-        let bad_placements: Vec<Vec<(u64, Share)>> = vec![
-            // Empty placement
-            Vec::new(),
-            // Zero-symbol share
-            vec![(
-                0,
-                Share {
-                    validator: [1u8; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 0,
-                },
-            )],
-            // Duplicate (segment, validator) holder
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [1u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 1,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [1u8; 32],
-                        class: Class::Full,
-                        first_esi: 1,
-                        symbols: 1,
-                    },
-                ),
-            ],
-            // Overlapping ESI ranges on segment 0
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [1u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 2,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [2u8; 32],
-                        class: Class::Full,
-                        first_esi: 1,
-                        symbols: 2,
-                    },
-                ),
-            ],
-            // Out-of-range segment index (object has only 1 segment)
-            vec![(
-                1,
-                Share {
-                    validator: [1u8; 32],
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 1,
-                },
-            )],
-            // ESI overflow past MAX_ESI
-            vec![(
-                0,
-                Share {
-                    validator: [1u8; 32],
-                    class: Class::Full,
-                    first_esi: super::super::fountain::MAX_ESI,
-                    symbols: 2,
-                },
-            )],
-        ];
-
-        for bad_shares in bad_placements {
-            let atts: Vec<ReplaceAttestation> = [1u8, 2, 3]
-                .into_iter()
-                .map(|b| {
-                    sign_replace_attestation(
-                        [b; 32],
-                        &[b; 32],
-                        &old_rec.commitment,
-                        &new_rec,
-                        &bad_shares,
-                    )
-                    .unwrap()
-                })
-                .collect();
-            let res = admit_object_replacement(
-                crate::core::transaction::DEFAULT_CHAIN_ID,
-                (&[9u8; 32], &[1u8; 32], 100_000),
-                (&old_rec, &new_rec),
-                &bad_shares,
-                (&pg, &keys),
-                &atts,
-            );
-            assert!(
-                res.is_err(),
-                "signed malformed replacement shares {bad_shares:?} must be refused"
-            );
-        }
-    }
-
-    #[test]
-    fn admit_object_replacement_rejects_unsigned_share_mutation_as_invalid_signature() {
-        let cid = ContentId::public(b"unsigned share mutation signature error");
-        let old_rec = sample_record([10u8; 32], cid, 0);
-        let new_rec = sample_record([20u8; 32], cid, 1);
-        let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
-        let keys = key_map(&[1, 2, 3]);
-        let signed_shares = sample_shares(&[1, 2, 3]);
-        let atts: Vec<ReplaceAttestation> = [1u8, 2, 3]
-            .into_iter()
-            .map(|b| {
-                sign_replace_attestation(
-                    [b; 32],
-                    &[b; 32],
-                    &old_rec.commitment,
-                    &new_rec,
-                    &signed_shares,
-                )
-                .unwrap()
-            })
-            .collect();
-
-        // Tampering placement to empty after signing must still fail signature verification.
-        assert_eq!(
-            admit_object_replacement(
-                crate::core::transaction::DEFAULT_CHAIN_ID,
-                (&[9u8; 32], &[1u8; 32], 100_000),
-                (&old_rec, &new_rec),
-                &[],
-                (&pg, &keys),
-                &atts,
-            ),
-            Err(ReplaceError::InvalidAttestationSignature([1u8; 32]))
-        );
     }
 }

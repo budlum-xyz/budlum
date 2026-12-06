@@ -220,7 +220,13 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => registry
             .register_object(signer, record, epoch, lifetime_epochs)
             .map(Applied::Registered),
-        BudTx::CustodyAck { object } => registry.ack(&object, &signer).map(Applied::Acked),
+        // An acknowledgement that acknowledges nothing - from an account that
+        // holds no share, or one already acknowledged - is refused, so it
+        // pays no fee for an empty write.
+        BudTx::CustodyAck { object } => match registry.ack(&object, &signer)? {
+            0 => Err(RegistryError::NotAuthorized),
+            n => Ok(Applied::Acked(n)),
+        },
         BudTx::CustodyProofBatch { proofs } => registry
             .submit_proofs(&signer, &proofs, epoch)
             .map(Applied::Proved),
