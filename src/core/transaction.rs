@@ -852,6 +852,12 @@ pub enum TransactionType {
     /// the chain executes Stage 2 (`verify_algebra`) against `AirRegistry`.
     /// Appended last because `bincode` encodes the variant index.
     VerifyStark(Box<crate::aggregation::programs::pcs_claim::VerifyStarkTx>),
+    /// A lane write, applied in block: joining, renewing and leaving the work
+    /// lane (`WORK_VALIDATOR`), and the lane evidence door (a lock
+    /// equivocation or an LMS leaf reuse). The sender is the member; the
+    /// amount is the bond of a registration and zero otherwise. Appended last
+    /// because `bincode` encodes the variant index.
+    Lane(crate::consensus::ldf::lane_tx::LaneTx),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2504,6 +2510,26 @@ impl Transaction {
                     return false;
                 }
             }
+            TransactionType::Lane(lane_tx) => {
+                // Only a registration carries value: its bond.
+                let bonded = matches!(
+                    lane_tx,
+                    crate::consensus::ldf::lane_tx::LaneTx::RegisterWork { .. }
+                );
+                if (!bonded && self.amount != 0)
+                    || self.to != Address::zero()
+                    || !self.data.is_empty()
+                {
+                    debug!(
+                        "Lane transactions require zero recipient and empty data; only a work-lane registration carries an amount"
+                    );
+                    return false;
+                }
+                if self.fee == 0 {
+                    debug!("Lane transaction fee cannot be 0 (cost-floor)");
+                    return false;
+                }
+            }
             TransactionType::ExternalDomain(_) => {
                 // Bonds are named in the payload and escrowed by the door;
                 // the header carries no value.
@@ -2756,6 +2782,10 @@ impl Transaction {
             TransactionType::Bud(_) => schedule.contract_call_gas * 2,
             // Stage 2 (`verify_algebra`) constraint evaluation without FRI.
             TransactionType::VerifyStark(_) => schedule.contract_call_gas,
+            // A lane write; evidence verifies two LMS signatures.
+            TransactionType::Lane(_) => {
+                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
+            }
             TransactionType::RoleBond { .. } => schedule.contract_call_gas,
             // One registry insert behind a relayer-bond lookup: priced like
             // the registry arms above.
@@ -3266,6 +3296,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::BnsRemoveSubdomain => 77,
         TransactionType::BnsSetSubdomainContent => 79,
         TransactionType::VerifyStark(_) => 80,
+        TransactionType::Lane(_) => 81,
     }
 }
 fn encode_chain(chain: ExternalChain, out: &mut Vec<u8>) {
@@ -4010,6 +4041,10 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, 80);
             encode_verify_stark_tx(verify_tx, out);
         }
+        TransactionType::Lane(lane_tx) => {
+            put_u8(out, 81);
+            encode_lane_tx(lane_tx, out);
+        }
         TransactionType::ExternalDomain(external_tx) => {
             put_u8(out, 53);
             encode_external_domain_tx(external_tx, out);
@@ -4541,6 +4576,53 @@ fn encode_bud_shred_auth(auth: &crate::bud::delete::GrantShredAuth, out: &mut Ve
     put_bytes(out, &auth.one_time_signature);
 }
 
+fn encode_block_lock(lock: &crate::consensus::ldf::lock::BlockLock, out: &mut Vec<u8>) {
+    put_bytes(out, &lock.message());
+    put_bytes(out, &lock.signature);
+}
+fn encode_signed_lane_message(
+    m: &crate::consensus::ldf::lane_tx::SignedLaneMessage,
+    out: &mut Vec<u8>,
+) {
+    put_u64(out, m.height);
+    put_bytes(out, &m.message);
+    put_bytes(out, &m.signature);
+}
+fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>) {
+    use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
+    match tx {
+        LaneTx::RegisterWork {
+            key,
+            hcle_commitment,
+        } => {
+            put_u8(out, 0);
+            put_bytes(out, &key.to_bytes());
+            put_fixed(out, hcle_commitment);
+        }
+        LaneTx::RefreshWorkHcle { hcle_commitment } => {
+            put_u8(out, 1);
+            put_fixed(out, hcle_commitment);
+        }
+        LaneTx::ExitWork => put_u8(out, 2),
+        LaneTx::WithdrawWork => put_u8(out, 3),
+        LaneTx::SubmitEvidence(evidence) => {
+            put_u8(out, 4);
+            match evidence.as_ref() {
+                LaneEvidence::LockEquivocation(e) => {
+                    put_u8(out, 0);
+                    encode_block_lock(&e.first, out);
+                    encode_block_lock(&e.second, out);
+                }
+                LaneEvidence::LeafReuse(r) => {
+                    put_u8(out, 1);
+                    put_fixed(out, &r.member);
+                    encode_signed_lane_message(&r.first, out);
+                    encode_signed_lane_message(&r.second, out);
+                }
+            }
+        }
+    }
+}
 fn encode_verify_stark_tx(
     tx: &crate::aggregation::programs::pcs_claim::VerifyStarkTx,
     out: &mut Vec<u8>,

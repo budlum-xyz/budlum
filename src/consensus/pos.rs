@@ -122,6 +122,9 @@ pub struct PoSEngine {
     /// The work-lane HCLE chain of that member: each lock it leads opens one
     /// link.
     lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
+    /// The sign-once store of the lane B leaf counter, written before every
+    /// lane B signature.
+    lane_b_store: Option<std::path::PathBuf>,
 }
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -151,6 +154,7 @@ impl PoSEngine {
             lane_a: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
             lane_b_hcle: None,
+            lane_b_store: None,
         }
     }
 
@@ -174,6 +178,7 @@ impl PoSEngine {
             lane_a: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
             lane_b_hcle: None,
+            lane_b_store: None,
         }
     }
 
@@ -192,6 +197,17 @@ impl PoSEngine {
         }
         self.lane_b_hcle = Some(Arc::new(hcle));
         self
+    }
+
+    /// Lock and attest for the work lane with a loaded work-lane key; its
+    /// leaf counter is written to the key's sign-once store before every
+    /// signature.
+    #[must_use]
+    pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
+        let store = key.counter_path.clone();
+        let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
+        engine.lane_b_store = Some(store);
+        engine
     }
 
     /// Produce with `chain` once its commitment is registered and active.
@@ -1270,6 +1286,13 @@ impl ConsensusEngine for PoSEngine {
                     .lock()
                     .map_err(|_| "lane B signer lock is poisoned")?;
                 let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
+                // Write-ahead: the leaf is marked spent on disk before it
+                // signs, so a crash between the two loses a leaf, never
+                // reuses one.
+                if let (Some(store), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
+                    crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
+                        .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
+                }
                 let signature = signer.sign(height, msg)?;
                 Ok((*member, signature))
             }

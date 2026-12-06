@@ -868,6 +868,11 @@ pub struct AccountState {
     /// before every application. Transaction validity must not depend on it,
     /// because the block producer selects transactions before the VRF exists.
     pub current_block_entropy: [u8; 32],
+    /// The lane B leader whose lock the block being applied carries, if
+    /// any: the work lane's fee share of the block goes to it. Block context
+    /// like `current_block_entropy`: not hashed, not persisted, set before
+    /// every application.
+    pub current_block_lock_leader: Option<Address>,
     pub governance: GovernanceState,
     pub base_fee: u64,
     /// Legacy EIP-1559 preview records. Not part of live flat-fee settlement.
@@ -1013,6 +1018,7 @@ impl AccountState {
             current_block_height: 0,
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
+            current_block_lock_leader: None,
             governance: GovernanceState::default(),
             bns_registry: crate::bns::BnsRegistry::new(),
             nft_registry: crate::socialfi::NftRegistry::new(),
@@ -1082,6 +1088,7 @@ impl AccountState {
             current_block_height: 0,
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
+            current_block_lock_leader: None,
             governance: GovernanceState::default(),
             ai_registry: crate::ai::registry::AiRegistry::new(),
             note_registry: crate::privacy::L1NoteRegistry::new(),
@@ -1167,6 +1174,7 @@ impl AccountState {
             current_block_height: 0,
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
+            current_block_lock_leader: None,
             governance: GovernanceState::default(),
             bns_registry: crate::bns::BnsRegistry::new(),
             nft_registry: crate::socialfi::NftRegistry::new(),
@@ -1292,6 +1300,7 @@ impl AccountState {
             current_block_height: snapshot.height,
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
+            current_block_lock_leader: None,
             last_epoch_time: snapshot.last_epoch_time,
             bns_registry: {
                 // B13: the expiry index is derived state and serde skips it, so

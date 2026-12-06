@@ -4707,6 +4707,27 @@ impl Executor {
                     }
                 }
             }
+            TransactionType::Lane(lane_tx) => {
+                if tx.to != Address::zero() || !tx.data.is_empty() {
+                    return Err(BudlumError::validation(
+                        "lane_tx_shape",
+                        "a lane transaction requires zero recipient and empty data",
+                    ));
+                }
+                let ctx = crate::consensus::ldf::lane_tx::LaneTxContext {
+                    sender: tx.from,
+                    amount: tx.amount,
+                    epoch: state.epoch_index,
+                    height: state.current_block_height,
+                };
+                crate::consensus::ldf::lane_tx::apply(state, &ctx, lane_tx)
+                    .map_err(|e| BudlumError::validation("lane_tx_refused", e.to_string()))?;
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "balance underflow")
+                })?;
+                sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+            }
             TransactionType::RoleBond { role } => {
                 // The verifier family's production
                 // registration door. The bond is the signed amount; the role
@@ -5348,11 +5369,37 @@ impl Executor {
                             .map_err(|e| BudlumError::validation("application_fee_overflow", &e))?;
                     }
                 }
-                if split.protocol > 0 {
+                // The work lane's share of the protocol fee (U-09) goes to the
+                // lane B leader whose lock this block carries; one eighth of
+                // that share stays with the proposer that carried the lock.
+                // No new issuance and no new pool: it is a split of the same
+                // fee. A block without a lock pays the proposer in full.
+                let leader_share = match state.current_block_lock_leader {
+                    Some(leader) if leader != *producer => {
+                        let bps = crate::consensus::ldf::params::LdfParams::for_chain(tx.chain_id)
+                            .work_fee_share_bps;
+                        let work = u64::try_from(crate::consensus::ldf::lock::penalty(
+                            u128::from(split.protocol),
+                            bps,
+                        ))
+                        .unwrap_or(0);
+                        work.saturating_sub(work / 8)
+                    }
+                    _ => 0,
+                };
+                if leader_share > 0 {
+                    if let Some(leader) = state.current_block_lock_leader {
+                        state
+                            .try_add_balance(&leader, leader_share)
+                            .map_err(|e| BudlumError::validation("work_fee_overflow", &e))?;
+                    }
+                }
+                let producer_share = split.protocol.saturating_sub(leader_share);
+                if producer_share > 0 {
                     // Use try_add_balance for both fee recipients to prevent
                     // silent u64 overflow capping on accumulated rewards.
                     state
-                        .try_add_balance(producer, split.protocol)
+                        .try_add_balance(producer, producer_share)
                         .map_err(|e| BudlumError::validation("producer_fee_overflow", &e))?;
                 }
             }

@@ -248,11 +248,46 @@ pub struct WorkMember {
     pub joined_epoch: u64,
 }
 
+/// A member that left the work lane, waiting for its bond.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkExit {
+    /// The bond, still slashable.
+    pub bond: u128,
+    /// The key it signed with, so evidence against it still verifies.
+    pub key: LaneKey,
+    /// The epoch from which the bond can be withdrawn.
+    pub release_epoch: u64,
+}
+
+/// A slashed work bond waiting to be destroyed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSlash {
+    /// The offender.
+    pub member: [u8; 32],
+    /// The slashed bond.
+    pub amount: u128,
+    /// The evidence digest.
+    pub evidence: [u8; 32],
+    /// The height of the block that carried the evidence.
+    pub recorded_height: u64,
+    /// The epoch from which it may be destroyed.
+    pub execute_epoch: u64,
+}
+
 /// The work-lane state: the `work_lane_v1` leaf of the Module Root Tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkLaneState {
     /// Members by account id.
     pub members: BTreeMap<[u8; 32], WorkMember>,
+    /// Members that left, by account id.
+    #[serde(default)]
+    pub exits: BTreeMap<[u8; 32], WorkExit>,
+    /// Slashed bonds waiting for the execution delay.
+    #[serde(default)]
+    pub slashes: Vec<WorkSlash>,
+    /// Digests of evidence already used.
+    #[serde(default)]
+    pub used_evidence: std::collections::BTreeSet<[u8; 32]>,
 }
 
 /// The smallest work-lane bond.
@@ -341,6 +376,15 @@ impl WorkLaneState {
         Ok(())
     }
 
+    /// The lane key of a member or of a member that is leaving.
+    #[must_use]
+    pub fn key_of(&self, member: &[u8; 32]) -> Option<&LaneKey> {
+        self.members
+            .get(member)
+            .map(|m| &m.key)
+            .or_else(|| self.exits.get(member).map(|e| &e.key))
+    }
+
     /// Credit `member` with `amount` of work.
     pub fn credit(&mut self, member: &[u8; 32], amount: u128) {
         if let Some(m) = self.members.get_mut(member) {
@@ -392,6 +436,37 @@ impl WorkLaneState {
                     &m.joined_epoch.to_le_bytes(),
                 ]),
             );
+        }
+        for (id, e) in &self.exits {
+            let mut key = b"exit/".to_vec();
+            key.extend_from_slice(id);
+            tree.insert(
+                key,
+                hash_fields_bytes(&[
+                    &e.bond.to_le_bytes(),
+                    &e.key.digest(),
+                    &e.release_epoch.to_le_bytes(),
+                ]),
+            );
+        }
+        for (i, slash) in self.slashes.iter().enumerate() {
+            let mut key = b"slash/".to_vec();
+            key.extend_from_slice(&(i as u64).to_be_bytes());
+            tree.insert(
+                key,
+                hash_fields_bytes(&[
+                    &slash.member,
+                    &slash.amount.to_le_bytes(),
+                    &slash.evidence,
+                    &slash.recorded_height.to_le_bytes(),
+                    &slash.execute_epoch.to_le_bytes(),
+                ]),
+            );
+        }
+        for digest in &self.used_evidence {
+            let mut key = b"evidence/".to_vec();
+            key.extend_from_slice(digest);
+            tree.insert(key, *digest);
         }
         tree.root()
     }

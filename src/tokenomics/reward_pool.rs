@@ -338,8 +338,10 @@ pub fn pay_epoch(
         .map(|(address, v)| (*address, v.stake))
         .collect();
     let pool_balance = state.get_balance(&pool);
-    let payouts = reward_for_epoch(*schedule, closed_epoch, pool_balance, &eligible);
-    let mut paid = 0u64;
+    let mut payouts = reward_for_epoch(*schedule, closed_epoch, pool_balance, &eligible);
+    // The work lane's share of the consensus payout (U-09), by the work
+    // credit its members earned with locks this epoch.
+    let mut paid = pay_work_lane_share(state, &mut payouts);
     for (address, raw_amount) in payouts {
         let remaining_pool = pool_balance.saturating_sub(paid);
         let amount = raw_amount.min(remaining_pool);
@@ -410,6 +412,58 @@ pub fn pay_epoch(
         let account = state.get_or_create(&pool);
         account.balance = account.balance.saturating_sub(paid);
         state.mark_dirty(&pool);
+    }
+    paid
+}
+
+/// Carve the work lane's share out of the validator payouts and pay it to
+/// the work-lane members by the work credit they earned; the credits start
+/// again from zero. Without credited members nothing is carved. Returns what
+/// was paid.
+fn pay_work_lane_share(
+    state: &mut crate::core::account::AccountState,
+    payouts: &mut [(Address, u64)],
+) -> u64 {
+    let credited: Vec<([u8; 32], u128)> = state
+        .settlement
+        .work_lane
+        .members
+        .iter()
+        .filter(|(_, m)| m.work_credit > 0)
+        .map(|(id, m)| (*id, m.work_credit))
+        .collect();
+    for member in state.settlement.work_lane.members.values_mut() {
+        member.work_credit = 0;
+    }
+    let total_credit: u128 = credited.iter().map(|(_, c)| *c).sum();
+    if total_credit == 0 {
+        return 0;
+    }
+    let bps = crate::consensus::ldf::params::LdfParams::testnet().work_share_of_consensus_bps;
+    let mut work_total = 0u64;
+    for (_, amount) in payouts.iter_mut() {
+        let cut = u64::try_from(crate::consensus::ldf::lock::penalty(
+            u128::from(*amount),
+            bps,
+        ))
+        .unwrap_or(0);
+        *amount = amount.saturating_sub(cut);
+        work_total = work_total.saturating_add(cut);
+    }
+    let mut paid = 0u64;
+    let last = credited.len().saturating_sub(1);
+    for (i, (id, credit)) in credited.iter().enumerate() {
+        let share = if i == last {
+            work_total.saturating_sub(paid)
+        } else {
+            u64::try_from(u128::from(work_total) * credit / total_credit).unwrap_or(0)
+        };
+        if share == 0 {
+            continue;
+        }
+        if state.try_add_balance(&Address::from(*id), share).is_ok() {
+            paid = paid.saturating_add(share);
+        }
     }
     paid
 }

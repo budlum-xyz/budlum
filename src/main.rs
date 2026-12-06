@@ -1136,8 +1136,26 @@ async fn async_main() {
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            Arc::new(match hcle_chain {
+            let engine = match hcle_chain {
                 Some(chain) => engine.with_hcle_chain(chain),
+                None => engine,
+            };
+            // Work-lane key: a node that is also a lane B member locks and
+            // attests with it. The file is named by the environment only.
+            let work_key_file =
+                std::env::var(budlum_core::consensus::ldf::work_key::WORK_LANE_KEY_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty());
+            Arc::new(match work_key_file {
+                Some(path) => {
+                    match budlum_core::consensus::ldf::work_key::load(std::path::Path::new(&path)) {
+                        Ok(key) => engine.with_work_lane_key(key),
+                        Err(e) => {
+                            eprintln!("CRITICAL: work-lane key not loaded: {e}; refusing to start");
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 None => engine,
             })
         }

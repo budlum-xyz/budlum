@@ -164,6 +164,10 @@ fn decode_bud_tx(data: &[u8]) -> Result<crate::bud::tx::BudTx, String> {
         .map_err(|e| format!("Invalid BudTx payload: {e}"))
 }
 
+/// The largest `LaneTx` payload a peer may send: two locks or two signed
+/// messages with LMS signatures.
+const MAX_LANE_TX_BYTES: usize = 64 * 1024;
+
 /// The largest `VerifyStarkTx` payload a peer may send.
 const MAX_VERIFY_STARK_TX_BYTES: usize = 1 << 20;
 
@@ -457,6 +461,12 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 pb::ProtoTransactionType::Bud as i32,
                 Some(pb::proto_transaction::TypePayload::Bud(pb::ProtoBudTx {
                     data: bincode_payload_or_log("BudTx", storage_tx.as_ref()),
+                })),
+            ),
+            TransactionType::Lane(lane_tx) => (
+                pb::ProtoTransactionType::Lane as i32,
+                Some(pb::proto_transaction::TypePayload::Lane(pb::ProtoLaneTx {
+                    data: bincode_payload_or_log("LaneTx", lane_tx),
                 })),
             ),
             TransactionType::VerifyStark(verify_tx) => (
@@ -1537,6 +1547,16 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     _ => return Err("Missing or mismatched Bud payload".into()),
                 };
                 TransactionType::Bud(Box::new(decode_bud_tx(&payload.data)?))
+            }
+            pb::ProtoTransactionType::Lane => {
+                let payload = match proto.type_payload {
+                    Some(pb::proto_transaction::TypePayload::Lane(p)) => p,
+                    _ => return Err("Missing or mismatched Lane payload".into()),
+                };
+                TransactionType::Lane(
+                    decode_bounded_bincode(&payload.data, MAX_LANE_TX_BYTES)
+                        .map_err(|e| format!("Invalid lane transaction payload: {e}"))?,
+                )
             }
             pb::ProtoTransactionType::VerifyStark => {
                 let payload = match proto.type_payload {

@@ -5726,12 +5726,44 @@ impl Blockchain {
             next_lane_set_root: block.next_lane_set_root,
             parent_lock: block.parent_lock.as_ref(),
         };
+        let next_sets =
+            crate::consensus::ldf::lane_tx::prospective_sets(state, block.chain_id, block.index);
         let settlement = &mut state.settlement;
-        settlement
+        let status = settlement
             .ldf
-            .apply_block_lock(&mut settlement.work_lane, &view, parent.as_ref())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .apply_block_lock(
+                &mut settlement.work_lane,
+                &view,
+                parent.as_ref(),
+                next_sets.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+        state.current_block_lock_leader = match (status, block.parent_lock.as_ref()) {
+            (Some(crate::consensus::ldf::lock::LockStatus::Locked), Some(lock)) => {
+                Some(Address(lock.leader))
+            }
+            _ => None,
+        };
+        // The lanes hand over at an epoch boundary once the checkpoint that
+        // committed them is LDF-final; slashed work bonds burn after their
+        // delay at the same boundary.
+        if state
+            .settlement
+            .ldf
+            .maybe_rotate(block.index, block.chain_id)
+        {
+            info!(height = block.index, "lane sets handed over");
+        }
+        let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+            .epoch_blocks()
+            .max(1);
+        if block.index > 0 && block.index % epoch_blocks == 0 {
+            crate::consensus::ldf::lane_tx::execute_matured_slashes(
+                state,
+                block.index / epoch_blocks,
+            );
+        }
+        Ok(())
     }
 
     fn apply_block_effects(
@@ -6175,10 +6207,16 @@ impl Blockchain {
         // delivered one, else a provisional block from the round the rule
         // allows; the ladder, the flags and the next set commitments.
         let parent_lock = self.take_parent_lock(block.index);
+        let next_sets = crate::consensus::ldf::lane_tx::prospective_sets(
+            &self.state,
+            block.chain_id,
+            block.index,
+        );
         let fields = self.state.settlement.ldf.header_lock_fields(
             block.chain_id,
             block.index,
             parent_lock.as_ref(),
+            next_sets.as_ref(),
         );
         if fields
             .lane_flags

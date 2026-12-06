@@ -269,6 +269,29 @@ impl LaneSigner {
         Self::Lms(Box::new(LmsSigner::new(height, seed, identifier)))
     }
 
+    /// A lane B signer that continues at `next_leaf`: the leaves below it
+    /// are spent.
+    #[must_use]
+    pub fn lms_resume(
+        height: LmsHeight,
+        seed: [u8; 32],
+        identifier: [u8; 16],
+        next_leaf: u32,
+    ) -> Self {
+        Self::Lms(Box::new(LmsSigner::resume(
+            height, seed, identifier, next_leaf,
+        )))
+    }
+
+    /// The next unused LMS leaf of a lane B signer; `None` for lane A.
+    #[must_use]
+    pub fn next_leaf(&self) -> Option<u32> {
+        match self {
+            Self::Lms(s) => Some(s.next_leaf()),
+            _ => None,
+        }
+    }
+
     /// The public key.
     #[must_use]
     pub fn key(&self) -> LaneKey {
