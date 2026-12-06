@@ -203,12 +203,22 @@ jobs:
           echo "/tmp/agave/solana-release/bin" >> "$GITHUB_PATH"
       - name: SVM deployable program (SBF) and digest
         env:
-          # The platform tools ship their own rustc; resolve dependencies that
-          # compiler can build rather than the newest ones the host test used.
+          # The platform tools ship Rust 1.84, the program's declared
+          # rust-version; resolve dependencies that compiler can build rather
+          # than the newest ones the host test used.
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
           set -euo pipefail
+          manifest=contracts/object-layer/svm/Cargo.toml
           rm -f contracts/object-layer/svm/Cargo.lock
+          "$CARGO_HOME/bin/cargo" generate-lockfile --manifest-path "$manifest"
+          # blake3 1.8.3 and later are edition 2024 (and pull digest 0.11 from
+          # 1.8.4), and ahash 0.8.12 and later pull getrandom 0.3 or 0.4, which
+          # the SBF target has no backend for. None of them declares a
+          # rust-version that says so, so hold both on the last releases the
+          # platform tools build.
+          "$CARGO_HOME/bin/cargo" update --manifest-path "$manifest" -p blake3 --precise 1.8.2
+          "$CARGO_HOME/bin/cargo" update --manifest-path "$manifest" -p ahash --precise 0.8.11
           cargo-build-sbf --tools-version v1.48 \
             --manifest-path contracts/object-layer/svm/Cargo.toml \
             --sbf-out-dir /tmp/sbf-out
