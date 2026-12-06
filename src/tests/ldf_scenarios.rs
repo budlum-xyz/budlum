@@ -8,20 +8,31 @@
 //! | G4 | A lane B member signs two locks for one height and round | Slashed |
 //! | C1 | An echo domain stops or contradicts | The grade falls or the domain freezes; finality goes on |
 //! | C2 | Lane B loses its quorum | No finality, the leak; the quorum returns |
+//! | D1 | Lock candidates and echo eligibility on one input | The same on every node (golden vectors) |
+//! | D2 | Algebra and grade laws | The property tests pass |
+//! | B1 | Lock record size and pruning | Inside the witness budget; after retention only the header fields stay |
 //!
 //! G3 runs end to end in `block_lock_chain` (a node records the conflict
 //! and the next block slashes both lanes) and at the transaction door in
-//! `consensus::ldf::lane_tx`; G4 at the same door.
+//! `consensus::ldf::lane_tx`; G4 at the same door. D2 runs as the property
+//! tests of `settlement::universal_finality::co_finality` and of
+//! `universal_finality_properties`.
 
 use crate::consensus::ldf::certificate::tests::{certify, lanes, subject, Lanes};
 use crate::consensus::ldf::certificate::CertificateError;
-use crate::consensus::ldf::echo::EchoAttestation;
-use crate::consensus::ldf::lanes::{WorkLaneState, WorkMember};
+use crate::consensus::ldf::echo::{
+    check_echo, EchoAttestation, EchoContext, EchoDomain, EchoRefusal,
+};
+use crate::consensus::ldf::lanes::{
+    intersection_bps, select_committee, LaneMember, LaneSet, WorkLaneState, WorkMember,
+};
 use crate::consensus::ldf::leak::LEAK_SPAN_CHECKPOINTS;
+use crate::consensus::ldf::lock::lock_order;
 use crate::consensus::ldf::params::LdfParams;
-use crate::consensus::ldf::sig::Lane;
+use crate::consensus::ldf::sig::{Lane, LaneKey};
 use crate::consensus::ldf::{LdfError, LdfState};
 use crate::settlement::universal_finality::{FinalityFamily, FinalityGrade, FinalityGuarantee};
+use std::collections::BTreeMap;
 
 const P: u32 = crate::settlement::global_block::FINALITY_POLICY_ID;
 
@@ -188,4 +199,321 @@ fn c2_the_leak_never_lets_a_forged_signature_through() {
     forged.lane_a[0].signature[20] ^= 1;
     assert!(s.apply_certificate(&forged, &mut w, P).is_err());
     assert_eq!(s.final_height, 0);
+}
+
+// The D1 golden vectors. Every node computes these from the same input. They
+// were worked out by a second implementation of the same rules outside the
+// node (plain SHA-256 and integer arithmetic), so a change to the committee
+// draw, the lock ranking or the echo rules shows here. They are regenerated
+// before genesis when a rule changes on purpose.
+
+const D1_RANDOMNESS: [u8; 32] = [0x5a; 32];
+const D1_EPOCH: u64 = 7;
+
+/// The member of each committee seat, in seat order (member `i` is `[i; 32]`).
+const D1_COMMITTEE: [u8; 32] = [
+    8, 20, 8, 11, 18, 15, 16, 19, 7, 14, 13, 20, 10, 7, 12, 10, 12, 17, 19, 14, 16, 11, 15, 18, 9,
+    17, 6, 6, 13, 9, 5, 4,
+];
+
+/// `(height, round, lock leaders in rank order)`.
+const D1_LOCK_LEADERS: [(u64, u32, [u8; 3]); 4] = [
+    (100, 0, [19, 18, 15]),
+    (100, 1, [18, 16, 19]),
+    (101, 0, [15, 18, 6]),
+    (12_345, 2, [6, 8, 17]),
+];
+
+/// The digest of the attestation [`d1_attestation`] gives for domain 3.
+const D1_ECHO_DIGEST: &str = "9492f17fa53283aa805808e5e683ec2ff1e6785bd57a09321be639f48a11a64b";
+
+/// Lane B of the vectors: twenty members `[i; 32]`, `i = 1..=20`, with bonds
+/// `1000 i + 7 i^2`. Members 1 to 3 draw no seat; 4 and 5 draw one.
+fn d1_lane_b() -> LaneSet {
+    let mut set = LaneSet::new(Lane::B);
+    for i in 1..=20u8 {
+        let n = u128::from(i);
+        set.insert(LaneMember {
+            id: [i; 32],
+            weight: 1_000 * n + 7 * n * n,
+            key: LaneKey::Lms {
+                public_key: vec![i; 56],
+            },
+            export_key: Vec::new(),
+        })
+        .unwrap();
+    }
+    set
+}
+
+fn d1_set(pairs: &[(u8, u128)]) -> BTreeMap<[u8; 32], u128> {
+    pairs.iter().map(|(i, w)| ([*i; 32], *w)).collect()
+}
+
+fn d1_domain(id: u32, family: FinalityFamily, signers: &[(u8, u128)]) -> EchoDomain {
+    EchoDomain {
+        domain_id: id,
+        family,
+        adapter: "bft-quorum-commit".into(),
+        signers: d1_set(signers),
+        shares_hub_engine: false,
+    }
+}
+
+fn d1_attestation(domain: u32, checkpoint: u64, confirmations: u64) -> EchoAttestation {
+    EchoAttestation {
+        checkpoint,
+        checkpoint_hash: [6; 32],
+        certificate_digest: [7; 32],
+        domain_id: domain,
+        family: FinalityFamily::StakeQuorum,
+        domain_height: 100,
+        commitment_digest: [5; 32],
+        domain_finality_digest: [8; 32],
+        confirmations,
+        guarantee: FinalityGuarantee::settlement_hub(),
+    }
+}
+
+#[test]
+fn d1_the_committee_draw_matches_its_golden_vector() {
+    let seats = select_committee(
+        &d1_lane_b(),
+        &D1_RANDOMNESS,
+        D1_EPOCH,
+        &LdfParams::testnet(),
+    );
+    let drawn: Vec<u8> = seats.iter().map(|s| s.member[0]).collect();
+    assert_eq!(drawn, D1_COMMITTEE);
+    for (i, seat) in seats.iter().enumerate() {
+        assert_eq!(usize::try_from(seat.seat).unwrap(), i);
+        assert_eq!(seat.member, [seat.member[0]; 32]);
+    }
+}
+
+#[test]
+fn d1_lock_leaders_match_their_golden_vectors() {
+    let params = LdfParams::testnet();
+    let seats = select_committee(&d1_lane_b(), &D1_RANDOMNESS, D1_EPOCH, &params);
+    for (height, round, leaders) in D1_LOCK_LEADERS {
+        let expected: Vec<[u8; 32]> = leaders.iter().map(|i| [*i; 32]).collect();
+        assert_eq!(
+            lock_order(&seats, &D1_RANDOMNESS, height, round, &params),
+            expected,
+            "the lock leaders of height {height}, round {round}"
+        );
+    }
+    // The mainnet target ranks the same way: the rank count is the same.
+    let mainnet = LdfParams::mainnet();
+    for (height, round, leaders) in D1_LOCK_LEADERS {
+        let expected: Vec<[u8; 32]> = leaders.iter().map(|i| [*i; 32]).collect();
+        assert_eq!(
+            lock_order(&seats, &D1_RANDOMNESS, height, round, &mainnet),
+            expected
+        );
+    }
+}
+
+#[test]
+fn d1_echo_overlaps_match_their_golden_vectors() {
+    let lane_a = d1_set(&[(1, 10), (2, 10), (3, 10)]);
+    let lane_b = d1_set(&[(4, 5), (5, 5)]);
+    let apart = d1_set(&[(20, 7), (21, 9)]);
+    // (signers, bps against lane A, lane B and `apart`)
+    let vectors: [(&[(u8, u128)], u16, u16, u16); 5] = [
+        (&[(20, 7), (21, 9)], 0, 0, 10_000),
+        (&[(1, 10), (20, 20)], 3_333, 0, 4_375),
+        (&[(1, 10), (2, 10), (20, 5)], 8_000, 0, 3_125),
+        (&[(4, 2), (22, 8)], 0, 2_000, 0),
+        (&[(20, 7), (23, 9)], 0, 0, 4_375),
+    ];
+    for (signers, a, b, c) in vectors {
+        let set = d1_set(signers);
+        assert_eq!(
+            (
+                intersection_bps(&set, &lane_a),
+                intersection_bps(&set, &lane_b),
+                intersection_bps(&set, &apart)
+            ),
+            (a, b, c),
+            "the overlaps of {signers:?}"
+        );
+    }
+    assert_eq!(
+        hex::encode(d1_attestation(3, 100, 0).digest()),
+        D1_ECHO_DIGEST
+    );
+}
+
+#[test]
+fn d1_echo_eligibility_matches_its_golden_vectors() {
+    use EchoRefusal as R;
+    use FinalityFamily::{StakeQuorum as S, Work as W};
+    let testnet = LdfParams::testnet();
+    let mainnet = LdfParams::mainnet();
+    let lane_a = d1_set(&[(1, 10), (2, 10), (3, 10)]);
+    let lane_b = d1_set(&[(4, 5), (5, 5)]);
+    let apart = d1_domain(2, S, &[(20, 7), (21, 9)]);
+    let touch_a = d1_domain(3, S, &[(1, 10), (20, 20)]);
+    let heavy_a = d1_domain(4, S, &[(1, 10), (2, 10), (20, 5)]);
+    let touch_b = d1_domain(5, S, &[(4, 2), (22, 8)]);
+    let twin = d1_domain(6, S, &[(20, 7), (23, 9)]);
+    let work = d1_domain(7, W, &[]);
+    let mut hub = apart.clone();
+    hub.shares_hub_engine = true;
+
+    let counted = [&apart];
+    let alone = EchoContext {
+        lane_a: &lane_a,
+        lane_b: &lane_b,
+        counted_same_family: &[],
+        current_checkpoint: 100,
+        recorded_certificate: Some([7; 32]),
+        params: &testnet,
+    };
+    let with_apart = EchoContext {
+        counted_same_family: &counted,
+        ..alone
+    };
+    let on_mainnet = EchoContext {
+        params: &mainnet,
+        ..alone
+    };
+    let mut other_certificate = d1_attestation(2, 100, 0);
+    other_certificate.certificate_digest = [9; 32];
+
+    let vectors: Vec<(
+        &str,
+        EchoAttestation,
+        &EchoDomain,
+        &EchoContext<'_>,
+        Result<(), R>,
+    )> = vec![
+        (
+            "apart, counted itself",
+            d1_attestation(2, 100, 0),
+            &apart,
+            &with_apart,
+            Ok(()),
+        ),
+        (
+            "touch_a alone",
+            d1_attestation(3, 100, 0),
+            &touch_a,
+            &alone,
+            Ok(()),
+        ),
+        (
+            "touch_a next to apart",
+            d1_attestation(3, 100, 0),
+            &touch_a,
+            &with_apart,
+            Err(R::Overlap {
+                bps: 4_375,
+                cap: 3_334,
+            }),
+        ),
+        (
+            "heavy_a",
+            d1_attestation(4, 100, 0),
+            &heavy_a,
+            &alone,
+            Err(R::Overlap {
+                bps: 8_000,
+                cap: 3_334,
+            }),
+        ),
+        (
+            "touch_b next to apart",
+            d1_attestation(5, 100, 0),
+            &touch_b,
+            &with_apart,
+            Ok(()),
+        ),
+        (
+            "twin next to apart",
+            d1_attestation(6, 100, 0),
+            &twin,
+            &with_apart,
+            Err(R::Overlap {
+                bps: 4_375,
+                cap: 3_334,
+            }),
+        ),
+        (
+            "work, five confirmations",
+            d1_attestation(7, 100, 5),
+            &work,
+            &alone,
+            Err(R::NotDeepEnough { have: 5, need: 6 }),
+        ),
+        (
+            "work, six confirmations",
+            d1_attestation(7, 100, 6),
+            &work,
+            &alone,
+            Ok(()),
+        ),
+        (
+            "forty blocks back",
+            d1_attestation(2, 60, 0),
+            &apart,
+            &alone,
+            Ok(()),
+        ),
+        (
+            "forty-one blocks back",
+            d1_attestation(2, 59, 0),
+            &apart,
+            &alone,
+            Err(R::Stale {
+                checkpoint: 59,
+                current: 100,
+            }),
+        ),
+        (
+            "another certificate",
+            other_certificate,
+            &apart,
+            &alone,
+            Err(R::CertificateMismatch),
+        ),
+        (
+            "the hub's engine",
+            d1_attestation(2, 100, 0),
+            &hub,
+            &alone,
+            Err(R::SharesHubEngine),
+        ),
+        (
+            "another domain",
+            d1_attestation(3, 100, 0),
+            &apart,
+            &alone,
+            Err(R::DomainMismatch),
+        ),
+        (
+            "touch_a on mainnet",
+            d1_attestation(3, 100, 0),
+            &touch_a,
+            &on_mainnet,
+            Err(R::Overlap {
+                bps: 3_333,
+                cap: 1_000,
+            }),
+        ),
+        (
+            "touch_b on mainnet",
+            d1_attestation(5, 100, 0),
+            &touch_b,
+            &on_mainnet,
+            Err(R::Overlap {
+                bps: 2_000,
+                cap: 1_000,
+            }),
+        ),
+    ];
+    for (name, attestation, domain, ctx, expected) in vectors {
+        assert_eq!(check_echo(&attestation, domain, ctx), expected, "{name}");
+    }
 }
