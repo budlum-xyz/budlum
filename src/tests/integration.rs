@@ -149,17 +149,15 @@ mod integration_tests {
 
         Executor::apply_transaction(&mut state, &vote_tx).unwrap();
 
-        // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
-        // check before incrementing, so 11 calls reach the close of voting
-        // (epoch 0→10, the 11th sees 10>=10 and finalises the tally).
-        for _ in 0..11 {
-            state.advance_epoch(1000, crate::core::transaction::DEFAULT_CHAIN_ID);
-        }
+        // Under the dual-lane rule a proposal closes as soon as yes holds two
+        // thirds of both lanes. The one validator's vote is the whole signing
+        // lane and no work lane is bonded, so the next epoch boundary closes
+        // the vote early and starts the activation delay from there.
+        state.advance_epoch(1000, crate::core::transaction::DEFAULT_CHAIN_ID);
 
         // Voting is over and the proposal carried, but it is not applied yet.
-        // Every proposal type now waits out an activation delay, so there is a
-        // window in which a passed vote is visible before it binds. This used
-        // to be `Executed` here because `ChangeBaseFee` had no delay at all.
+        // Every proposal type waits out an activation delay, so there is a
+        // window in which a passed vote is visible before it binds.
         assert_eq!(
             state.governance.proposals[0].status,
             crate::core::governance::ProposalStatus::Passed,

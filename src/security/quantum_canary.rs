@@ -1660,7 +1660,7 @@ mod tests {
     /// and has to be a deliberate, reviewed change.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 9] = [
+        let pins: [(CanaryId, &str); 13] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",
@@ -1697,6 +1697,22 @@ mod tests {
                 CanaryId::Slh256s,
                 "b7deea0b5b5a771b92d515f688a2573fc3637332e9b53312be816b74fcbfbfc9",
             ),
+            (
+                CanaryId::Bpqs2,
+                "386c96083095562d1d3818b01a4b428a3d4072ba96a52fd56abbc59e93077096",
+            ),
+            (
+                CanaryId::Lms,
+                "3909d44fccf764f63361cba5a2eda7c936e11db97e21172f80d86a1e5131a634",
+            ),
+            (
+                CanaryId::ProofFalse,
+                "3d9aacfba14cf59b8815dc9def7a849058efba6e8ad848685512654ed5117704",
+            ),
+            (
+                CanaryId::Bpqs2UsedLeaf,
+                "7538392be27763ee367368866ed1a05cc78ed0bce91cbd4073c761eab5d99989",
+            ),
         ];
         for (id, expected) in pins {
             assert_eq!(
@@ -1711,9 +1727,11 @@ mod tests {
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
+        // The set digest moved again when the BPQS-2, LMS, proof and
+        // used-leaf canaries joined the genesis set.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "5f5cfb7d09594a88a89b924dd9a25827f0cba015e8a73d6708e144e40facb54b"
+            "95763972c17d37e4f704bc37c9920dda8eaed916e66359b4fc2446eccba7de28"
         );
     }
 }
@@ -1732,7 +1750,7 @@ mod state_tests {
             assert_eq!(usize::from(id.code()), index);
             assert_eq!(CanaryId::from_code(id.code()), Some(*id));
         }
-        assert_eq!(CanaryId::from_code(12), None);
+        assert_eq!(CanaryId::from_code(16), None);
         assert_eq!(CanaryId::from_code(255), None);
     }
 

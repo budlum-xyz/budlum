@@ -828,10 +828,21 @@ impl ConsensusEngine for PohEngine {
     }
 }
 
+/// The start of a domain commitment's run: the parent digest with the height
+/// absorbed. A ladder tick carries no counter, so the height has to enter the
+/// value itself, or one digest would continue its parent at every height.
+fn commitment_start(parent_hash: &[u8; 32], height: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    for (slot, byte) in word.iter_mut().skip(24).zip(height.to_be_bytes()) {
+        *slot = byte;
+    }
+    ladder_absorb(parent_hash, &word)
+}
+
 pub fn commitment_digest(parent_hash: &[u8; 32], height: u64, hashes_per_slot: u64) -> [u8; 32] {
     let steps = commitment_step_count(hashes_per_slot);
     let start_count = height.saturating_mul(steps);
-    let mut current = *parent_hash;
+    let mut current = commitment_start(parent_hash, height);
     for offset in 0..steps {
         current = poh_step(&current, start_count.saturating_add(offset));
     }
@@ -856,7 +867,12 @@ pub fn verify_commitment_poh_sequence(
     let Some(start_count) = height.checked_mul(steps) else {
         return false;
     };
-    verify_poh_sequence(parent_hash, start_count, steps, block_hash)
+    verify_poh_sequence(
+        &commitment_start(parent_hash, height),
+        start_count,
+        steps,
+        block_hash,
+    )
 }
 
 const fn commitment_step_count(hashes_per_slot: u64) -> u64 {

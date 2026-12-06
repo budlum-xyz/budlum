@@ -256,6 +256,24 @@ pub fn merkle_rebuild_root_u64(
 }
 
 // ---------------------------------------------------------------------------
+// Locked dual finality quorum (mirrors `ldf::params::quorum`)
+// ---------------------------------------------------------------------------
+//
+// Both lanes finalise a checkpoint at `floor(2 total / 3) + 1` of their
+// weight, and governance decides by the same threshold. The scheme of a
+// signature is never inferred from its length (the `scheme-is-never-inferred`
+// gate), so the bounded logic worth proving on the finality path is this
+// threshold: it must be strictly more than two thirds and the smallest such
+// weight. `budlum-core`'s `ldf_quorum_matches_the_kani_mirror` keeps it in
+// step with `ldf::params::quorum`.
+
+/// The quorum of a lane of `total` weight.
+#[must_use]
+pub const fn ldf_quorum(total: u64) -> u64 {
+    (total as u128 * 2 / 3) as u64 + 1
+}
+
+// ---------------------------------------------------------------------------
 // Finality certificate bitmap accounting (mirrors `chain::finality`)
 // ---------------------------------------------------------------------------
 //
@@ -996,6 +1014,29 @@ mod proofs {
             voted + u128::from(stakes[pick]),
             "one more signer bit must add exactly that validator's stake"
         );
+    }
+
+    /// The LDF quorum is strictly more than two thirds of the lane and the
+    /// smallest weight that is: one unit less is at most two thirds. Two
+    /// quorums of one lane therefore always share more than a third.
+    #[kani::proof]
+    fn ldf_quorum_is_the_least_weight_above_two_thirds() {
+        let total: u64 = kani::any();
+        let q = ldf_quorum(total);
+        assert!(
+            u128::from(q) * 3 > u128::from(total) * 2,
+            "a quorum must be more than two thirds"
+        );
+        assert!(
+            u128::from(q - 1) * 3 <= u128::from(total) * 2,
+            "one unit less than a quorum must not be more than two thirds"
+        );
+        if total > 0 {
+            assert!(
+                u128::from(q) * 2 > u128::from(total) + u128::from(total) / 3,
+                "two quorums overlap in more than a third"
+            );
+        }
     }
 
     /// Fractional attoBUD addition and subtraction keep `frac_attos < 10^12`

@@ -196,7 +196,11 @@ mod tests {
             assert!(!seen.contains(ctx), "duplicate context string");
             seen.push(ctx);
         }
-        assert_eq!(TABLE.len(), 20, "section 6.5 lists twenty contexts");
+        assert_eq!(
+            TABLE.len(),
+            16,
+            "section 6.5 keeps sixteen contexts: the anchor, Root Seal, cold committee and reseal rows are retired"
+        );
     }
 
     #[test]

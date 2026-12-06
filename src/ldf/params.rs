@@ -359,6 +359,24 @@ pub const fn quorum(total: u64) -> u64 {
 mod params_tests {
     use super::*;
 
+    /// The Kani harness `ldf_quorum_is_the_least_weight_above_two_thirds`
+    /// proves its property on a literal copy of [`quorum`] in
+    /// `kani/src/lib.rs`; this test fails when the two drift apart.
+    #[test]
+    fn ldf_quorum_matches_the_kani_mirror() {
+        let kani = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kani/src/lib.rs"),
+        )
+        .expect("kani mirror");
+        assert!(kani.contains(
+            "pub const fn ldf_quorum(total: u64) -> u64 {\n    (total as u128 * 2 / 3) as u64 + 1\n}"
+        ));
+        for total in [0u64, 1, 2, 3, 4, 40, 128, u64::MAX] {
+            assert!(u128::from(quorum(total)) * 3 > u128::from(total) * 2);
+            assert!(u128::from(quorum(total) - 1) * 3 <= u128::from(total) * 2);
+        }
+    }
+
     #[test]
     fn defaults_sit_inside_their_bounds_and_relations_hold_on_every_network() {
         for p in LaneParam::ALL {
