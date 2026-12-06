@@ -2,8 +2,8 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: 430317a9bd2e592ef8184d0cc86f296f30404c8896bc716309e6a7deb8bbed56
-entries: 102
+digest: 1d04513ff538fa616c031935dd41482ce09448156c65f85360147fccfd23280d
+entries: 101
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
 bin	src/bin/budlum-domain-producer.rs
@@ -75,7 +75,7 @@ workflow	.github/workflows/cargo-vet.yml
 workflow	.github/workflows/churn-nightly.yml
 workflow	.github/workflows/ci.yml
 workflow	.github/workflows/code-scanning-sarif.yml
-workflow	.github/workflows/conformance-nightly.yml
+workflow	.github/workflows/conformance-weekly.yml
 workflow	.github/workflows/contract-lockfiles.yml
 workflow	.github/workflows/dependency-review.yml
 workflow	.github/workflows/dependency-submission.yml
@@ -89,7 +89,6 @@ workflow	.github/workflows/grype.yml
 workflow	.github/workflows/kani-slow.yml
 workflow	.github/workflows/miri-storage-weekly.yml
 workflow	.github/workflows/miri.yml
-workflow	.github/workflows/mobile-ios.yml
 workflow	.github/workflows/mobile.yml
 workflow	.github/workflows/native-security-review.yml
 workflow	.github/workflows/osv-scanner.yml

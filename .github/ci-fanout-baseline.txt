@@ -15,21 +15,21 @@
 # Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- ci-pull-request-fanout-is-budgeted --print-baseline
 workflows: 24
-jobs: 75
-fanout: 85
+jobs: 74
+fanout: 79
 opaque: 0
 .github/workflows/audit-guard.yml	2	2	0
 .github/workflows/benchmark.yml	1	1	0
 .github/workflows/cargo-vet.yml	1	1	0
-.github/workflows/ci.yml	28	32	0
+.github/workflows/ci.yml	27	31	0
 .github/workflows/code-scanning-sarif.yml	3	3	0
 .github/workflows/contract-lockfiles.yml	1	1	0
 .github/workflows/dependency-review.yml	1	1	0
-.github/workflows/determinism.yml	5	10	0
 .github/workflows/docker-smoke.yml	2	2	0
 .github/workflows/extra-tooling.yml	4	4	0
 .github/workflows/grype.yml	1	1	0
 .github/workflows/miri.yml	2	2	0
+.github/workflows/mobile.yml	4	4	0
 .github/workflows/native-security-review.yml	1	1	0
 .github/workflows/osv-scanner.yml	1	1	0
 .github/workflows/pkcs11-pq.yml	1	1	0
@@ -38,7 +38,7 @@ opaque: 0
 .github/workflows/security-audit.yml	8	9	0
 .github/workflows/semgrep.yml	1	1	0
 .github/workflows/semver.yml	1	1	0
-.github/workflows/solidity.yml	2	2	0
+.github/workflows/solidity.yml	3	3	0
 .github/workflows/supply-chain-extra.yml	2	2	0
 .github/workflows/testnet-rehearsal.yml	2	2	0
 .github/workflows/typos.yml	2	2	0
