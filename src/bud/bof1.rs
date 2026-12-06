@@ -117,8 +117,6 @@ pub enum Bof1Error {
     UnknownDictionary(u64),
     /// The context manifest bit is set; no context is registered yet.
     ContextNotOpen,
-    /// The live-stream segment bit is set; live streaming is closed at testnet launch.
-    LiveNotOpen,
     /// A sealed object wrote a non-zero `content_len`.
     SealedContentLen,
     /// The input ended inside a field.
@@ -594,19 +592,18 @@ impl Object {
         Ok(content)
     }
 
-    /// Enforce public-testnet launch admission on a parsed object.
+    /// Enforce public-testnet launch admission on a parsed object. A live
+    /// segment (bit1) is admitted with its `prev_object` link.
     ///
     /// # Errors
     ///
-    /// Returns [`Bof1Error::LiveNotOpen`] or [`Bof1Error::ContextNotOpen`]
-    /// for post-launch flags and [`Bof1Error::UnknownCodec`] for a codec that
-    /// is not admitted at launch.
+    /// Returns [`Bof1Error::Truncated`] for a live segment with no
+    /// `prev_object`, [`Bof1Error::ContextNotOpen`] for a shared-context
+    /// object, and [`Bof1Error::UnknownCodec`] for a codec that is not
+    /// admitted at launch.
     pub const fn validate_testnet(&self) -> Result<(), Bof1Error> {
-        if self.header.flags.has(Flags::LIVE) {
-            if self.header.prev_object.is_none() {
-                return Err(Bof1Error::Truncated("prev_object"));
-            }
-            return Err(Bof1Error::LiveNotOpen);
+        if self.header.flags.has(Flags::LIVE) && self.header.prev_object.is_none() {
+            return Err(Bof1Error::Truncated("prev_object"));
         }
         if self.header.flags.has(Flags::HAS_CONTEXT) {
             return Err(Bof1Error::ContextNotOpen);
@@ -1154,7 +1151,7 @@ mod tests {
         obj.header.prev_object = Some([2u8; 32]);
         let back = Object::decode(&obj.encode().unwrap(), &mut meter()).unwrap();
         assert_eq!(back, obj);
-        assert_eq!(back.validate_testnet(), Err(Bof1Error::LiveNotOpen));
+        assert_eq!(back.validate_testnet(), Ok(()));
     }
 
     #[test]
@@ -1255,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn live_flag_refused_on_testnet() {
+    fn a_live_segment_is_admitted_with_its_link() {
         let mut obj = Object::raw_public(b"segment");
         obj.header.flags = Flags::from_byte(Flags::LIVE).unwrap();
         assert_eq!(
@@ -1263,6 +1260,6 @@ mod tests {
             Err(Bof1Error::Truncated("prev_object"))
         );
         obj.header.prev_object = Some([4u8; 32]);
-        assert_eq!(obj.validate_testnet(), Err(Bof1Error::LiveNotOpen));
+        assert_eq!(obj.validate_testnet(), Ok(()));
     }
 }

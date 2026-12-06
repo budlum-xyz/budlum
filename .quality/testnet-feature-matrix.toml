@@ -139,8 +139,12 @@ evidence = "app_binding_is_closed_on_testnet"
 
 [[feature]]
 id = "bud_live"
-state = "closed"
-evidence = "bud_live_is_closed_on_testnet"
+state = "open"
+evidence = "bud_live_is_open_on_testnet"
+gates = [
+    "bud_live_stream_segments_chain_in_order",
+    "a_live_segment_is_admitted_with_its_link",
+]
 
 [[feature]]
 id = "cairo"
@@ -169,8 +173,12 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "closed"
-evidence = "live_stream_is_closed_on_testnet"
+state = "open"
+evidence = "live_stream_is_open_on_testnet"
+gates = [
+    "bud_live_viewer_join_goes_through_the_gateway",
+    "bud_live_broadcast_emits_sources_before_repairs",
+]
 
 [[feature]]
 id = "move_sui"

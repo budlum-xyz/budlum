@@ -83,7 +83,8 @@ pub enum UploadError {
     UnknownOrExpiredSession,
     /// Appended bytes differed from `declared_len` at finish, or overflowed `declared_len`.
     LengthMismatch { declared: u64, received: u64 },
-    /// Closed feature flag (`Flags::LIVE` bit1 or closed bit3) refused on testnet.
+    /// A flag the testnet refuses: the shared-context bit3, or an unknown
+    /// bit.
     ClosedFeatureFlag(u8),
     ///BOF-1 or pipeline failure.
     Bof1(Bof1Error),
@@ -129,8 +130,8 @@ impl From<BudQrError> for UploadError {
 
 /// Whether raw BOF-1 flag byte `raw_flags` is admitted on testnet.
 ///
-/// `SEALED` bit0 and `HAS_BASE` bit2 are admitted. `LIVE` bit1,
-/// `HAS_CONTEXT` bit3, and unknown high bits are closed at launch.
+/// `SEALED` bit0, `LIVE` bit1 (a live segment) and `HAS_BASE` bit2 are
+/// admitted. `HAS_CONTEXT` bit3 and unknown high bits are refused.
 ///
 /// # Errors
 ///
@@ -139,7 +140,7 @@ impl From<BudQrError> for UploadError {
 pub fn admit_testnet_flags(raw_flags: u8) -> Result<Flags, UploadError> {
     let flags =
         Flags::from_byte(raw_flags).map_err(|_| UploadError::ClosedFeatureFlag(raw_flags))?;
-    if flags.has(Flags::LIVE) || flags.has(Flags::HAS_CONTEXT) {
+    if flags.has(Flags::HAS_CONTEXT) {
         return Err(UploadError::ClosedFeatureFlag(raw_flags));
     }
     Ok(flags)
@@ -703,11 +704,11 @@ mod tests {
         let mut mgr = UploadSessionManager::new(BudLimits::default());
         let acc = [1u8; 32];
 
-        // LIVE (bit1), HAS_CONTEXT (bit3), and unknown high bits are closed on testnet.
-        assert_eq!(
-            mgr.open_session((acc, [1; 16]), 16, Flags::LIVE, 10, false, 100),
-            Err(UploadError::ClosedFeatureFlag(Flags::LIVE))
-        );
+        // A live segment (bit1) opens a session; HAS_CONTEXT (bit3) and
+        // unknown high bits are refused on testnet.
+        assert!(mgr
+            .open_session((acc, [1; 16]), 16, Flags::LIVE, 10, false, 100)
+            .is_ok());
         assert_eq!(
             mgr.open_session((acc, [2; 16]), 16, CLOSED_FLAG_BIT3, 10, false, 100),
             Err(UploadError::ClosedFeatureFlag(CLOSED_FLAG_BIT3))

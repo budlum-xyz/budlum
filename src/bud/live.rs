@@ -20,14 +20,16 @@
 //! * The optical transfer: the frames are the RFC 6330 symbols of the
 //!   segment object. [`RatiolessPlan`] yields the order they are sent in;
 //!   the sender maps each frame to its symbol through `SegmentEncoder`.
-//! * The gate: live segments are closed at public-testnet launch
-//!   (`ACTIVATION` holds `height: None`). `LiveContext::testnet(h)` therefore
-//!   refuses bit1 objects until a later release commits an activation height.
+//! * The gate: live segments are open from the first block (`ACTIVATION`
+//!   holds `height: Some(0)`). A chain with no activation height, or one not
+//!   reached yet, refuses bit1 objects with [`LiveError::Closed`].
 //!
-//! WIRING: unwired - the block executor reaches live segments through the
-//! live `BudTx` variants once the activation height is set, and the final
-//! NFT binding is written through `BudTx::BindNft`. Until then the
-//! state machine is exercised by its tests, like the rest of `bud`.
+//! WIRING: a segment is an ordinary BOF-1 object with its `prev_object`
+//! link, so the upload door (`upload::admit_testnet_flags`), the object
+//! check (`Object::validate_testnet`) and `BudTx::RegisterObject` admit it
+//! like any other object; the final NFT binding is written through
+//! `BudTx::BindNft`. The broadcast driver and the gateway door are in
+//! `live_broadcast`.
 
 use super::bof1::{Bof1Error, Flags, Header, Object, CODEC_RAW};
 use super::content_id::ContentId;
@@ -67,8 +69,9 @@ impl LiveActivation {
     }
 }
 
-/// Public-testnet launch configuration: live streaming is closed.
-pub const ACTIVATION: LiveActivation = LiveActivation { height: None };
+/// Public-testnet launch configuration: live streaming is open from the
+/// first block.
+pub const ACTIVATION: LiveActivation = LiveActivation { height: Some(0) };
 
 /// The gate context of one live call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +92,8 @@ impl LiveContext {
         }
     }
 
-    /// The public-testnet launch context at `height` (closed by default).
+    /// The public-testnet launch context at `height` (open from the first
+    /// block).
     #[must_use]
     pub const fn testnet(height: u64) -> Self {
         Self {
@@ -598,12 +602,23 @@ mod tests {
     }
 
     #[test]
-    fn bud_live_is_closed_on_testnet() {
-        assert_eq!(ACTIVATION.height, None);
+    fn bud_live_is_open_on_testnet() {
+        // Open from the first block: a testnet stream begins at height 0 and
+        // its segments are objects the testnet object check admits.
+        assert_eq!(ACTIVATION.height, Some(0));
+        let mut live = LiveStream::begin(ORIGINATOR, NONCE, LiveContext::testnet(0)).unwrap();
+        let first = live.push_segment(0, b"frame zero").unwrap();
+        let second = live.push_segment(LIVE_SEGMENT_MS, b"frame one").unwrap();
+        assert_eq!(first.object.validate_testnet(), Ok(()));
+        assert_eq!(second.object.validate_testnet(), Ok(()));
+        assert_eq!(second.object.header.prev_object, Some(first.commitment));
         assert_eq!(
-            LiveStream::begin(ORIGINATOR, NONCE, LiveContext::testnet(0)).map(|_| ()),
-            Err(LiveError::Closed)
+            crate::bud::upload::admit_testnet_flags(Flags::LIVE).map(|f| f.has(Flags::LIVE)),
+            Ok(true)
         );
+        let end = live.finish(NFT).unwrap();
+        assert_eq!(end.segments, 2);
+        // A chain without an activation height still refuses every step.
         assert_eq!(
             LiveStream::begin(ORIGINATOR, NONCE, LiveContext::closed()).map(|_| ()),
             Err(LiveError::Closed)

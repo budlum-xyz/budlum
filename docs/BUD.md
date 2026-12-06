@@ -789,6 +789,17 @@ and holds the whole process under 256 MB resident: 48 MiB by default, and with
 upload session (`src/bud/upload.rs`) still buffers its input and takes small
 objects only.
 
+### Live content
+
+A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain
+of ordinary objects: each 2-second segment is an object with the live flag
+(bit1) and a `prev_object` link to the segment before it, the first linking
+to the stream id. Segments are uploaded, held and repaired like any other
+object, and the broadcast's last commitment is bound to an NFT when it ends.
+A viewer joins at the newest complete segment within two segment durations.
+Live content is open from the first block (`bud_live_is_open_on_testnet`,
+`live_stream_is_open_on_testnet`).
+
 ### Client SDK and the wallet's data
 
 `src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and

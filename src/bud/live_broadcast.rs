@@ -7,16 +7,15 @@
 //! objects on the testnet chain id, and the activation-height check that opens
 //! the feature after launch (M7). This module delivers all three.
 //!
-//! Directive 6.16 and 1.5: a live segment is a T-Expansion feature behind an
-//! activation height. The public-testnet gateway has no launch activation and
-//! refuses every bit1 object. `live_stream_is_closed_on_testnet` proves the
-//! refusal at the object door rather than in a comment.
+//! A live segment is open from the first block: the public-testnet gateway
+//! admits bit1 objects at every height, and a chain with no activation height
+//! (or one it has not reached) still refuses them.
+//! `live_stream_is_open_on_testnet` proves the admission at the object door,
+//! the viewer door and the stream state machine.
 //!
-//! Supplies [`LiveGateway`] and
-//! [`BroadcastDriver`], but the current content gateway and block executor do
-//! not call them. The existing BOF-1 testnet admission path remains the live
-//! flag refusal of record until that wiring lands. No float or wall clock is
-//! used. Subscriber count and each subscriber queue have named bounds; the
+//! Supplies [`LiveGateway`] and [`BroadcastDriver`]. The segments themselves
+//! enter the chain through the ordinary object path, which admits bit1 with
+//! its `prev_object` link. No float or wall clock is used. Subscriber count and each subscriber queue have named bounds; the
 //! driver still snapshots every supplied segment and is not a bounded,
 //! persistent, incremental broadcast lifecycle.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
@@ -90,7 +89,8 @@ impl LiveGateway {
         }
     }
 
-    /// The public-testnet launch gateway: bit1 objects are closed.
+    /// The public-testnet launch gateway: bit1 objects are open from the
+    /// first block.
     #[must_use]
     pub fn testnet() -> Self {
         Self::for_chain(Network::Testnet.chain_id(), ACTIVATION)
@@ -441,22 +441,13 @@ mod tests {
     }
 
     #[test]
-    fn live_stream_is_closed_on_testnet() {
+    fn live_stream_is_open_on_testnet() {
         let gateway = LiveGateway::testnet();
         let segments = two_segments();
-        assert_eq!(
-            gateway.admit_object(&segments[0].object, 1),
-            Err(LiveGatewayRefusal::ClosedOnTestnet {
-                chain_id: Network::Testnet.chain_id().value(),
-                height: 1,
-            })
-        );
+        assert_eq!(gateway.admit_object(&segments[0].object, 0), Ok(()));
         assert_eq!(
             gateway.admit_live_object(&segments[0].object, 1_000_000),
-            Err(LiveGatewayRefusal::ClosedOnTestnet {
-                chain_id: Network::Testnet.chain_id().value(),
-                height: 1_000_000,
-            })
+            Ok(())
         );
         // Plain objects remain admitted; the live-only door still requires bit1.
         let mut plain = segments[0].object.clone();
@@ -466,12 +457,13 @@ mod tests {
             gateway.admit_live_object(&plain, 1),
             Err(LiveGatewayRefusal::NotLive)
         );
+        assert!(LiveStream::begin(ORIGINATOR, NONCE, gateway.context(1)).is_ok());
+        assert!(gateway.admit_viewer(&two_segments_stream(), 0, 1).is_ok());
+        // A testnet gateway with no activation height refuses bit1 objects.
+        let closed =
+            LiveGateway::for_chain(Network::Testnet.chain_id(), LiveActivation { height: None });
         assert_eq!(
-            LiveStream::begin(ORIGINATOR, NONCE, gateway.context(1)).map(|_| ()),
-            Err(LiveError::Closed)
-        );
-        assert_eq!(
-            gateway.admit_viewer(&two_segments_stream(), 0, 1),
+            closed.admit_object(&segments[0].object, 1),
             Err(LiveGatewayRefusal::ClosedOnTestnet {
                 chain_id: Network::Testnet.chain_id().value(),
                 height: 1,
