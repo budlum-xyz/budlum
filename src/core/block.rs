@@ -47,8 +47,8 @@ pub struct BlockHeader {
     pub nonce: u64,
     pub epoch: u64,
     pub slot: u64,
-    pub vrf_output: Vec<u8>,
-    pub vrf_proof: Vec<u8>,
+    pub eligibility_output: Vec<u8>,
+    pub eligibility_proof: Vec<u8>,
     pub validator_set_hash: String,
     pub storage_root: Option<crate::domain::types::Hash32>,
     /// Shards commitment (state-machine sharding, Whitepaper v1.3). `None`
@@ -78,6 +78,12 @@ pub struct BlockHeader {
     /// another chain.
     #[serde(default)]
     pub frame_hash: Option<[u8; 32]>,
+    /// The LDF fields of the header: proposal commitment, parent-lock digest,
+    /// the parent lock's ladder tip, lane flags and, at an epoch's last
+    /// checkpoint, the next lane sets. Folded into the block hash when
+    /// present.
+    #[serde(default)]
+    pub ldf: Option<Box<crate::ldf::lock::HeaderLdfFields>>,
 }
 
 /// Stand-in bytes hashed when slashing evidence cannot be serialized.
@@ -103,14 +109,15 @@ struct BlockPreimage<'a> {
     state_root: &'a str,
     epoch: u64,
     slot: u64,
-    vrf_output: &'a [u8],
-    vrf_proof: &'a [u8],
+    eligibility_output: &'a [u8],
+    eligibility_proof: &'a [u8],
     validator_set_hash: &'a str,
     storage_root: Option<crate::domain::types::Hash32>,
     shards_root: Option<&'a [u8; 32]>,
     witness_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
+    ldf: Option<&'a crate::ldf::lock::HeaderLdfFields>,
 }
 
 fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
@@ -183,8 +190,8 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         p.state_root.as_bytes(),
         &epoch_bytes,
         &slot_bytes,
-        &p.vrf_output,
-        &p.vrf_proof,
+        &p.eligibility_output,
+        &p.eligibility_proof,
         p.validator_set_hash.as_bytes(),
         &storage_root_bytes,
     ];
@@ -212,6 +219,13 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         fields.push(b"BDLM_BLOCK_FRAME_HASH_V1");
         fields.push(frame_hash.as_slice());
     }
+    // The LDF fields, tagged and folded only when present like the ones
+    // above, so the lock's digest and ladder tip are sealed by the header.
+    let ldf_bytes = p.ldf.map(crate::ldf::lock::HeaderLdfFields::encode);
+    if let Some(bytes) = &ldf_bytes {
+        fields.push(b"BDLM_BLOCK_LDF_FIELDS_V1");
+        fields.push(bytes.as_slice());
+    }
     hash_fields_bytes(&fields)
 }
 
@@ -233,14 +247,15 @@ impl BlockHeader {
             nonce: block.nonce,
             epoch: block.epoch,
             slot: block.slot,
-            vrf_output: block.vrf_output.clone(),
-            vrf_proof: block.vrf_proof.clone(),
+            eligibility_output: block.eligibility_output.clone(),
+            eligibility_proof: block.eligibility_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
             storage_root: block.storage_root,
             shards_root: block.shards_root,
             witness_root: block.witness_root,
             seat_participation: block.seat_participation.clone(),
             frame_hash: block.frame_hash,
+            ldf: block.ldf.clone(),
         }
     }
 
@@ -264,14 +279,15 @@ impl BlockHeader {
             state_root: &self.state_root,
             epoch: self.epoch,
             slot: self.slot,
-            vrf_output: &self.vrf_output,
-            vrf_proof: &self.vrf_proof,
+            eligibility_output: &self.eligibility_output,
+            eligibility_proof: &self.eligibility_proof,
             validator_set_hash: &self.validator_set_hash,
             storage_root: self.storage_root,
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
+            ldf: self.ldf.as_deref(),
         })
     }
 
@@ -329,8 +345,8 @@ pub struct Block {
     pub tx_root: String,
     pub epoch: u64,
     pub slot: u64,
-    pub vrf_output: Vec<u8>,
-    pub vrf_proof: Vec<u8>,
+    pub eligibility_output: Vec<u8>,
+    pub eligibility_proof: Vec<u8>,
     pub validator_set_hash: String,
     #[serde(default)]
     pub storage_root: Option<crate::domain::types::Hash32>,
@@ -366,6 +382,16 @@ pub struct Block {
     /// body; the header commits to it through `frame_hash`.
     #[serde(default)]
     pub claim_frame: Option<crate::aggregation::frame::ClaimFrame>,
+    /// The LDF fields of the header (see [`BlockHeader::ldf`]). `None` until
+    /// the chain records its first LDF certificate; from then on every block
+    /// carries them.
+    #[serde(default)]
+    pub ldf: Option<Box<crate::ldf::lock::HeaderLdfFields>>,
+    /// The parent block's lock (R5), part of the body. The header binds it
+    /// through `ldf.parent.parent_lock_hash`; a provisional block (R6)
+    /// carries none.
+    #[serde(default)]
+    pub parent_lock: Option<Box<crate::ldf::lock::BlockLock>>,
 }
 
 impl Block {
@@ -403,8 +429,8 @@ impl Block {
             tx_root: String::new(),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            eligibility_output: Vec::new(),
+            eligibility_proof: Vec::new(),
             validator_set_hash: String::new(),
             storage_root: None,
             shards_root: None,
@@ -412,6 +438,8 @@ impl Block {
             seat_participation: None,
             frame_hash: None,
             claim_frame: None,
+            ldf: None,
+            parent_lock: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
@@ -592,14 +620,15 @@ impl Block {
             state_root: &self.state_root,
             epoch: self.epoch,
             slot: self.slot,
-            vrf_output: &self.vrf_output,
-            vrf_proof: &self.vrf_proof,
+            eligibility_output: &self.eligibility_output,
+            eligibility_proof: &self.eligibility_proof,
             validator_set_hash: &self.validator_set_hash,
             storage_root: self.storage_root,
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
+            ldf: self.ldf.as_deref(),
         })
     }
     pub fn sign(&mut self, keypair: &KeyPair) {

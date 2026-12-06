@@ -893,11 +893,11 @@ pub struct AccountState {
     /// application.
     pub current_block_unix_secs: u64,
     /// Entropy of the block being applied, derived from the previous block
-    /// hash and the block VRF output. A signer cannot know it when signing,
+    /// hash and the block eligibility output. A signer cannot know it when signing,
     /// so in-block execution may use it as a randomness source. Block context
     /// like `current_block_unix_secs`: not hashed, not persisted, and set
     /// before every application. Transaction validity must not depend on it,
-    /// because the block producer selects transactions before the VRF exists.
+    /// because the block producer selects transactions before the eligibility output exists.
     pub current_block_entropy: [u8; 32],
     pub governance: GovernanceState,
     pub base_fee: u64,

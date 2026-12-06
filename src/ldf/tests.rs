@@ -27,9 +27,9 @@ use super::grade::{
 };
 use super::keys::{ConsensusKey, KeyRegistry};
 use super::lock::{
-    apply_catch_up, check_parent_lock_fields, may_vote_on, proposal_attempt, sealed_digest,
-    verify_lock, BlockLock, DoubleLockEvidence, LaneFlags, LockContext, LockState,
-    ParentLockFields,
+    apply_catch_up, check_header_lock, check_parent_lock_fields, may_vote_on, proposal_attempt,
+    sealed_digest, verify_lock, BlockLock, DoubleLockEvidence, HeaderLdfFields, HeaderLockContext,
+    LaneFlags, LockContext, LockState, NextLaneSets, ParentLockFields,
 };
 use super::params::{quorum, LaneParam, LaneParams};
 use super::slashing::{OffenceKind, SlashQueue};
@@ -488,6 +488,123 @@ fn a_block_lock_verifies_its_rank_seal_ladder_and_signature() {
         not_evidence.check(&leader.pk),
         Err(LdfError::NotEvidence(_))
     ));
+}
+
+#[test]
+fn the_header_lock_rule_binds_the_body_lock_to_the_parent() {
+    let mut leader = work_member(1);
+    let parent_tip = ladder_seed(CHAIN, &[0; 32]);
+    let lock = lock_for(&mut leader, 1, 0, b"header of block 5", parent_tip);
+    let ctx_ = HeaderLockContext {
+        chain_id: CHAIN,
+        parent_height: 5,
+        parent_hash: [5; 32],
+        round: 0,
+        provisional_min_round: 2,
+        checkpoint: false,
+        required: false,
+    };
+    let locked = HeaderLdfFields {
+        proposal_commit: [9; 32],
+        parent: ParentLockFields {
+            parent_lock_hash: lock.digest(),
+            ladder_index: lock.tip().index,
+            ladder_value: lock.tip().value,
+            lane_flags: LaneFlags(0),
+        },
+        next_sets: None,
+    };
+    // R5: the locked child binds the lock's digest and ladder tip.
+    assert_eq!(check_header_lock(Some(&locked), Some(&lock), &ctx_), Ok(()));
+    // Before the lanes run, a block may carry nothing; once required, not.
+    assert_eq!(check_header_lock(None, None, &ctx_), Ok(()));
+    let required = HeaderLockContext {
+        required: true,
+        ..ctx_
+    };
+    assert_eq!(
+        check_header_lock(None, None, &required),
+        Err(LdfError::Lock("the block carries no LDF fields"))
+    );
+    // A body lock the header does not bind is refused.
+    assert_eq!(
+        check_header_lock(None, Some(&lock), &ctx_),
+        Err(LdfError::Lock(
+            "a parent lock in the body needs the header's LDF fields"
+        ))
+    );
+    // The lock must lock the parent: chain, height and hash.
+    for wrong in [
+        HeaderLockContext {
+            parent_height: 4,
+            ..ctx_
+        },
+        HeaderLockContext {
+            parent_hash: [6; 32],
+            ..ctx_
+        },
+    ] {
+        assert_eq!(
+            check_header_lock(Some(&locked), Some(&lock), &wrong),
+            Err(LdfError::Lock("the body lock does not lock the parent"))
+        );
+    }
+    assert_eq!(
+        check_header_lock(
+            Some(&locked),
+            Some(&lock),
+            &HeaderLockContext {
+                chain_id: CHAIN + 1,
+                ..ctx_
+            }
+        ),
+        Err(LdfError::Lock("the parent lock is for another chain"))
+    );
+    let mut wrong_tip = locked;
+    wrong_tip.parent.ladder_index += 1;
+    assert_eq!(
+        check_header_lock(Some(&wrong_tip), Some(&lock), &ctx_),
+        Err(LdfError::Lock("ladder fields do not carry the lock's tip"))
+    );
+    // R6: a provisional child only from the provisional round on.
+    let provisional = HeaderLdfFields {
+        proposal_commit: [9; 32],
+        parent: ParentLockFields {
+            parent_lock_hash: [0; 32],
+            ladder_index: 0,
+            ladder_value: [0; 32],
+            lane_flags: LaneFlags(LaneFlags::PROVISIONAL),
+        },
+        next_sets: None,
+    };
+    assert!(check_header_lock(Some(&provisional), None, &ctx_).is_err());
+    let late = HeaderLockContext { round: 2, ..ctx_ };
+    assert_eq!(check_header_lock(Some(&provisional), None, &late), Ok(()));
+    // S8: the next lane sets ride only on a checkpoint block.
+    let mut epoch_end = locked;
+    epoch_end.next_sets = Some(NextLaneSets {
+        next_validator_set_hash: [7; 32],
+        next_lane_set_root: [8; 32],
+    });
+    assert_eq!(
+        check_header_lock(Some(&epoch_end), Some(&lock), &ctx_),
+        Err(LdfError::Lock(
+            "the next lane sets ride only on a checkpoint block"
+        ))
+    );
+    let checkpoint = HeaderLockContext {
+        checkpoint: true,
+        ..ctx_
+    };
+    assert_eq!(
+        check_header_lock(Some(&epoch_end), Some(&lock), &checkpoint),
+        Ok(())
+    );
+    // The canonical encoding moves with every field.
+    let mut encodings = std::collections::BTreeSet::new();
+    for fields in [locked, wrong_tip, provisional, epoch_end] {
+        assert!(encodings.insert(fields.encode()));
+    }
 }
 
 #[test]

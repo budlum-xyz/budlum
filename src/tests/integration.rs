@@ -586,7 +586,7 @@ mod integration_tests {
         validator.active = true;
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
         // Block production needs a fully consensus-ready validator. Without the
-        // VRF key PoS rejects the producer outright, and without a real BLS key
+        // leader chain PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
@@ -655,7 +655,7 @@ mod integration_tests {
         validator.active = true;
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
         // Block production needs a fully consensus-ready validator. Without the
-        // VRF key PoS rejects the producer outright, and without a real BLS key
+        // leader chain PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors

@@ -201,7 +201,7 @@ pub struct GenesisConfig {
 
     /// Address-only `PoA` authorities.
     ///
-    /// A `PoA` authority signs with an ordinary Ed25519 key and has no VRF, BLS
+    /// A `PoA` authority signs with an ordinary Ed25519 key and has no leader chain, BLS
     /// or PQ registration, so a plain entry in `validators` lands inactive and
     /// `validate_candidate_chain` replays against an empty authority set and
     /// fails with "No active `PoA` authorities". Listing the addresses here
@@ -866,8 +866,8 @@ impl GenesisConfig {
             tx_root: "0".repeat(64),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            eligibility_output: Vec::new(),
+            eligibility_proof: Vec::new(),
             validator_set_hash,
             storage_root: None,
             shards_root: None,
@@ -878,6 +878,8 @@ impl GenesisConfig {
                 self.chain_id,
             ),
             claim_frame: None,
+            ldf: None,
+            parent_lock: None,
         };
 
         block.tx_root = block.calculate_tx_root();

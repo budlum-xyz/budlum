@@ -30,7 +30,7 @@ fn window<'a>(src: &'a str, anchor: &str, len: usize) -> &'a str {
 }
 
 /// A slot whose round-0 election is empty must be able to re-roll.
-/// The round is part of the VRF seed (a fresh draw per round), and the round
+/// The round is part of the leader seed (a fresh draw per round), and the round
 /// ladder is priced by the parent's timestamp and capped.
 #[test]
 fn leader_round_rerolls_seed_and_ladder_is_capped() {

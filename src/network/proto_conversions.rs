@@ -15,6 +15,31 @@ fn decode_optional_hash32(bytes: Vec<u8>, field: &str) -> Result<Option<[u8; 32]
         .map(Some)
         .map_err(|_| format!("Invalid {field} length: expected 32 bytes, got {actual_len}"))
 }
+/// The most bytes the header's LDF fields take on the wire.
+const MAX_LDF_FIELDS_BYTES: usize = 512;
+/// The most bytes a block lock takes on the wire: the LMS signature, the
+/// ladder's intermediate values and the fixed fields, with room to spare.
+const MAX_BLOCK_LOCK_BYTES: usize = 64 * 1024;
+
+/// Decode an optional bincode field: empty bytes are `None`.
+fn decode_optional_bincode<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+    field: &str,
+) -> Result<Option<T>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    decode_bounded_bincode(bytes, max_bytes)
+        .map(Some)
+        .map_err(|e| format!("Invalid {field}: {e}"))
+}
+
+/// Encode an optional bincode field: `None` is empty bytes.
+fn encode_optional_bincode<T: serde::Serialize>(what: &str, value: Option<&T>) -> Vec<u8> {
+    value.map_or_else(Vec::new, |v| bincode_payload_or_log(what, v))
+}
+
 const MAX_TRANSACTION_TYPE_PAYLOAD_BYTES: usize = crate::network::protocol::MAX_TX_SIZE;
 const MAX_SLASHING_REPORT_BYTES: usize = crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
 
@@ -2175,14 +2200,15 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             nonce: header.nonce,
             epoch: header.epoch,
             slot: header.slot,
-            vrf_output: header.vrf_output.clone(),
-            vrf_proof: header.vrf_proof.clone(),
+            eligibility_output: header.eligibility_output.clone(),
+            eligibility_proof: header.eligibility_proof.clone(),
             validator_set_hash: header.validator_set_hash.clone(),
             storage_root: header.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
+            ldf_fields: encode_optional_bincode("block header ldf fields", header.ldf.as_deref()),
             producer_public_key: header.producer_public_key.clone(),
             slashing_reports: header
                 .slashing_reports
@@ -2256,8 +2282,8 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             nonce: proto.nonce,
             epoch: proto.epoch,
             slot: proto.slot,
-            vrf_output: proto.vrf_output,
-            vrf_proof: proto.vrf_proof,
+            eligibility_output: proto.eligibility_output,
+            eligibility_proof: proto.eligibility_proof,
             validator_set_hash: proto.validator_set_hash,
             storage_root: decode_optional_hash32(proto.storage_root, "block header storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block header shards_root")?,
@@ -2267,6 +2293,12 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
                 "block header seat_participation",
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block header frame_hash")?,
+            ldf: decode_optional_bincode(
+                &proto.ldf_fields,
+                MAX_LDF_FIELDS_BYTES,
+                "block header ldf fields",
+            )?
+            .map(Box::new),
         })
     }
 }
@@ -2298,8 +2330,8 @@ impl From<&Block> for pb::ProtoBlock {
             tx_root: block.tx_root.clone(),
             epoch: block.epoch,
             slot: block.slot,
-            vrf_output: block.vrf_output.clone(),
-            vrf_proof: block.vrf_proof.clone(),
+            eligibility_output: block.eligibility_output.clone(),
+            eligibility_proof: block.eligibility_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
             storage_root: block.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
@@ -2311,6 +2343,8 @@ impl From<&Block> for pb::ProtoBlock {
                 .as_ref()
                 .map(crate::aggregation::frame::ClaimFrame::encode)
                 .unwrap_or_default(),
+            ldf_fields: encode_optional_bincode("block ldf fields", block.ldf.as_deref()),
+            parent_lock: encode_optional_bincode("block parent lock", block.parent_lock.as_deref()),
             producer_public_key: block.producer_public_key.clone(),
             slashing_reports: block
                 .slashing_reports
@@ -2401,8 +2435,8 @@ impl TryFrom<pb::ProtoBlock> for Block {
             tx_root: proto.tx_root,
             epoch: proto.epoch,
             slot: proto.slot,
-            vrf_output: proto.vrf_output,
-            vrf_proof: proto.vrf_proof,
+            eligibility_output: proto.eligibility_output,
+            eligibility_proof: proto.eligibility_proof,
             validator_set_hash: proto.validator_set_hash,
             storage_root: decode_optional_hash32(proto.storage_root, "block storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block shards_root")?,
@@ -2413,6 +2447,18 @@ impl TryFrom<pb::ProtoBlock> for Block {
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block frame_hash")?,
             claim_frame: crate::aggregation::chain::decode_wire_frame(&proto.claim_frame)?,
+            ldf: decode_optional_bincode(
+                &proto.ldf_fields,
+                MAX_LDF_FIELDS_BYTES,
+                "block ldf fields",
+            )?
+            .map(Box::new),
+            parent_lock: decode_optional_bincode(
+                &proto.parent_lock,
+                MAX_BLOCK_LOCK_BYTES,
+                "block parent lock",
+            )?
+            .map(Box::new),
         })
     }
 }
@@ -3650,8 +3696,8 @@ mod tests {
         block.storage_root = Some([0x11; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
-        block.vrf_output = vec![0x44; 32];
-        block.vrf_proof = vec![0x55; 96];
+        block.eligibility_output = vec![0x44; 32];
+        block.eligibility_proof = vec![0x55; 96];
         block.validator_set_hash = "abc123".to_string();
         block.producer = Some(from);
         block.producer_public_key = keypair.public_key_bytes().to_vec();
@@ -3698,6 +3744,53 @@ mod tests {
 
         assert_eq!(block, decoded_block);
         assert_eq!(header, decoded_header);
+    }
+
+    #[test]
+    fn a_block_keeps_its_ldf_fields_and_parent_lock_on_the_wire() {
+        use crate::ldf::lock::{HeaderLdfFields, LaneFlags, NextLaneSets, ParentLockFields};
+        let mut member = crate::ldf::tests::work_member(1);
+        let lock = crate::ldf::tests::lock_for(
+            &mut member,
+            1,
+            0,
+            b"parent header",
+            crate::consensus::poh::ladder_seed(7, &[0; 32]),
+        );
+        let mut block = Block::new(6, "PREV".to_string(), vec![]);
+        let unlocked_hash = block.calculate_hash();
+        block.ldf = Some(Box::new(HeaderLdfFields {
+            proposal_commit: [4; 32],
+            parent: ParentLockFields {
+                parent_lock_hash: lock.digest(),
+                ladder_index: lock.tip().index,
+                ladder_value: lock.tip().value,
+                lane_flags: LaneFlags(0),
+            },
+            next_sets: Some(NextLaneSets {
+                next_validator_set_hash: [1; 32],
+                next_lane_set_root: [2; 32],
+            }),
+        }));
+        block.parent_lock = Some(Box::new(lock));
+        block.hash = block.calculate_hash();
+        assert_ne!(
+            block.hash, unlocked_hash,
+            "the block hash seals the LDF fields"
+        );
+
+        let decoded = Block::try_from(pb::ProtoBlock::from(&block)).expect("decode block");
+        assert_eq!(decoded, block);
+        assert_eq!(decoded.calculate_hash(), block.hash);
+        let header = BlockHeader::from_block(&block);
+        let decoded_header =
+            BlockHeader::try_from(pb::ProtoBlockHeader::from(&header)).expect("decode header");
+        assert_eq!(decoded_header, header);
+        assert_eq!(decoded_header.calculate_hash(), block.hash);
+
+        let mut oversized = pb::ProtoBlock::from(&block);
+        oversized.parent_lock = vec![0; MAX_BLOCK_LOCK_BYTES + 1];
+        assert!(Block::try_from(oversized).is_err());
     }
 
     #[test]

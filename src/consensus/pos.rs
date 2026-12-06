@@ -171,7 +171,7 @@ impl PoSEngine {
     }
 
     /// The Filiz reveal this node opens for `validator` at `epoch`: `None`
-    /// when the validator has no active registration (the VRF path applies).
+    /// when the validator has no active registration.
     ///
     /// # Errors
     ///
@@ -361,10 +361,10 @@ impl PoSEngine {
             .is_some_and(|block| block.index == height && block.hash == hash)
     }
 
-    /// Derive epoch randomness from a canonical, already-established VRF
-    /// Transcript. Epoch `E` consumes epoch `E - 2`, giving the source transcript
+    /// Derive epoch randomness from a canonical, already-established leader
+    /// chain (HCLE) transcript. Epoch `E` consumes epoch `E - 2`, giving the source transcript
     /// A full epoch to settle before it controls leader selection. Only verified
-    /// VRF outputs and producer identities enter the transcript: block hashes,
+    /// eligibility outputs and producer identities enter the transcript: block hashes,
     /// Timestamps and transaction ordering are deliberately excluded so a
     /// Proposer cannot grind future leadership by changing header fields.
     /// # Errors
@@ -426,7 +426,7 @@ impl PoSEngine {
                         "PoS randomness source block {height} is not canonical"
                     )));
                 }
-                // Genesis has no VRF output. Its hash is already committed above.
+                // Genesis has no eligibility output. Its hash is already committed above.
                 if height == 0 {
                     continue;
                 }
@@ -435,15 +435,15 @@ impl PoSEngine {
                         "PoS randomness source block {height} has no producer"
                     ))
                 })?;
-                if source.vrf_output.len() != 32 || source.vrf_proof.is_empty() {
+                if source.eligibility_output.len() != 32 || source.eligibility_proof.is_empty() {
                     return Err(ConsensusError(format!(
-                        "PoS randomness source block {height} has no verified VRF transcript"
+                        "PoS randomness source block {height} has no verified eligibility transcript"
                     )));
                 }
                 hasher.update(b"vrf_contribution");
                 hasher.update(height.to_le_bytes());
                 hasher.update(producer.as_bytes());
-                hasher.update(&source.vrf_output);
+                hasher.update(&source.eligibility_output);
             }
         } else {
             // Epochs 0 and 1 use a deterministic genesis-anchored bootstrap.
@@ -457,7 +457,7 @@ impl PoSEngine {
     /// Canonical slot seed used by both local production and remote validation.
     ///
     /// `round` is the leader-election retry term: slot `s` runs
-    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different VRF
+    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different
     /// seed, so a slot with no eligible leader in round 0 re-rolls instead of
     /// stalling forever. Validation recovers the round from `block.nonce`.
     /// # Errors
@@ -538,16 +538,16 @@ impl PoSEngine {
     /// factor removed, a retry buys a fresh draw at the base rate, which is
     /// the liveness property the round term exists for, and nothing more.
     fn calculate_leadership_threshold(&self, stake: u64, total_stake: u64) -> u64 {
-        use crate::core::chain_config::{FIXED_POINT_SCALE, VRF_BASE_PROB};
+        use crate::core::chain_config::{FIXED_POINT_SCALE, LEADER_BASE_PROB};
         if total_stake == 0 || stake == 0 {
             return 0;
         }
 
-        // Threshold = (stake * VRF_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
+        // Threshold = (stake * LEADER_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
         let base_threshold =
             u128::from(stake).saturating_mul(u128::from(u64::MAX)) / u128::from(total_stake);
 
-        let threshold = (base_threshold.saturating_mul(u128::from(VRF_BASE_PROB)))
+        let threshold = (base_threshold.saturating_mul(u128::from(LEADER_BASE_PROB)))
             / u128::from(FIXED_POINT_SCALE);
 
         u64::try_from(threshold).unwrap_or(u64::MAX)
@@ -557,14 +557,14 @@ impl PoSEngine {
     ///
     /// Kept as a distinct name so a call site that still has a `round` in hand
     /// reads correctly: the round selects the seed, not the bar.
-    fn calculate_vrf_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
+    fn calculate_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
         let _ = round;
         self.calculate_leadership_threshold(stake, total_stake)
     }
 
-    pub fn check_vrf_threshold(&self, vrf_output: &[u8], threshold: u64) -> bool {
+    fn check_eligibility_threshold(&self, eligibility_output: &[u8], threshold: u64) -> bool {
         let mut hasher = Sha3_256::new();
-        hasher.update(vrf_output);
+        hasher.update(eligibility_output);
         let hash = hasher.finalize();
         let y = u64::from_le_bytes(hash[0..8].try_into().unwrap_or([0; 8]));
         y < threshold
@@ -630,7 +630,7 @@ impl PoSEngine {
 
         // The producer identity is the signing backend's when there is one
         // (an HSM), else the local key set's. With an active Filiz Chain the
-        // election needs no VRF key, so an HSM-only validator produces too
+        // election needs no key of its own, so an HSM-only validator produces too
         //.
         let identity = self
             .signer
@@ -650,7 +650,7 @@ impl PoSEngine {
                 if validator.is_eligible(state.epoch_index)
                     && validator.stake >= self.config.min_stake
                 {
-                    if block.vrf_output.is_empty() || block.vrf_proof.is_empty() {
+                    if block.eligibility_output.is_empty() || block.eligibility_proof.is_empty() {
                         // Leader rounds. A stalled slot widens the
                         // threshold and re-rolls the seed as wall time
                         // advances, instead of retrying the same losing draw
@@ -690,7 +690,7 @@ impl PoSEngine {
                             let reveal = filiz_reveal.ok_or_else(|| {
                                 ConsensusError("No active leader chain for this validator".into())
                             })?;
-                            let vrf_output = crate::consensus::filiz::eligibility_output(
+                            let eligibility_output = crate::consensus::filiz::eligibility_output(
                                 &pubkey.0,
                                 &reveal,
                                 &seed,
@@ -699,14 +699,14 @@ impl PoSEngine {
                             );
                             let proof_bytes = reveal.to_vec();
 
-                            let threshold = self.calculate_vrf_threshold_for_round(
+                            let threshold = self.calculate_threshold_for_round(
                                 validator.voting_weight(),
                                 total_stake,
                                 round,
                             );
-                            if self.check_vrf_threshold(&vrf_output, threshold) {
-                                block.vrf_output = vrf_output.to_vec();
-                                block.vrf_proof = proof_bytes;
+                            if self.check_eligibility_threshold(&eligibility_output, threshold) {
+                                block.eligibility_output = eligibility_output.to_vec();
+                                block.eligibility_proof = proof_bytes;
                                 // The block nonce carries the round: it is
                                 // the retry term both sides read back.
                                 block.nonce = round;
@@ -729,7 +729,7 @@ impl PoSEngine {
                         }
                         if !elected {
                             return Err(ConsensusError(
-                                "Not selected as VRF leader for this slot".into(),
+                                "Not selected as leader for this slot".into(),
                             ));
                         }
                     }
@@ -780,7 +780,7 @@ impl PoSEngine {
         }
 
         Err(ConsensusError(
-            "Not selected as VRF leader for this slot".into(),
+            "Not selected as leader for this slot".into(),
         ))
     }
 }
@@ -1082,8 +1082,8 @@ impl ConsensusEngine for PoSEngine {
                 round,
                 chain,
             )?;
-            if block.vrf_output.len() != 32 {
-                return Err(ConsensusError("Invalid VRF output length".into()));
+            if block.eligibility_output.len() != 32 {
+                return Err(ConsensusError("Invalid eligibility output length".into()));
             }
 
             if let Some(commitment) = validator
@@ -1094,9 +1094,10 @@ impl ConsensusEngine for PoSEngine {
                 // Filiz: the proof is the reveal opening the commitment, and the
                 // output is the eligibility value of that reveal for this
                 // round's seed. Nobody but the owner knew the reveal before.
-                let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
-                    ConsensusError("A Filiz block must carry a 32-byte reveal".into())
-                })?;
+                let reveal =
+                    <[u8; 32]>::try_from(block.eligibility_proof.as_slice()).map_err(|_| {
+                        ConsensusError("A Filiz block must carry a 32-byte reveal".into())
+                    })?;
                 if !commitment.accepts(&reveal) {
                     return Err(ConsensusError(
                         "Filiz reveal does not open the producer's registered commitment".into(),
@@ -1109,7 +1110,7 @@ impl ConsensusEngine for PoSEngine {
                     block.chain_id,
                     block.slot,
                 );
-                if block.vrf_output.as_slice() != expected.as_slice() {
+                if block.eligibility_output.as_slice() != expected.as_slice() {
                     return Err(ConsensusError(
                         "Filiz eligibility output does not match the reveal".into(),
                     ));
@@ -1120,14 +1121,14 @@ impl ConsensusEngine for PoSEngine {
                 ));
             }
 
-            let threshold = self.calculate_vrf_threshold_for_round(
+            let threshold = self.calculate_threshold_for_round(
                 validator.voting_weight(),
                 state.get_total_voting_weight(),
                 block.nonce,
             );
-            if !self.check_vrf_threshold(&block.vrf_output, threshold) {
+            if !self.check_eligibility_threshold(&block.eligibility_output, threshold) {
                 return Err(ConsensusError(
-                    "VRF output does not meet leadership threshold".into(),
+                    "Eligibility output does not meet leadership threshold".into(),
                 ));
             }
 
@@ -1739,7 +1740,7 @@ mod tests {
         Executor::apply_transaction(&mut state, &tx).unwrap();
 
         let engine = PoSEngine::new(PoSConfig::default(), None);
-        let threshold = engine.calculate_vrf_threshold_for_round(1000, 1000, 0);
+        let threshold = engine.calculate_threshold_for_round(1000, 1000, 0);
         assert_eq!(threshold, u64::MAX);
     }
 
@@ -1978,8 +1979,8 @@ mod tests {
             let previous_hash = chain.last().unwrap().hash.clone();
             let mut block = Block::new_with_chain_id(height, previous_hash, vec![], chain_id);
             block.producer = Some(Address::from([height as u8; 32]));
-            block.vrf_output = vec![height as u8; 32];
-            block.vrf_proof = vec![height as u8; 64];
+            block.eligibility_output = vec![height as u8; 32];
+            block.eligibility_proof = vec![height as u8; 64];
             block.hash = block.calculate_hash();
             chain.push(block);
         }
@@ -2036,10 +2037,10 @@ mod tests {
         );
 
         // The two transcripts below have the same byte-wise XOR (1^2 == 0^3),
-        // But their ordered VRF commitments must produce different randomness.
+        // But their ordered eligibility commitments must produce different randomness.
         let mut same_xor_variant = chain.clone();
-        same_xor_variant[1].vrf_output = vec![0; 32];
-        same_xor_variant[2].vrf_output = vec![3; 32];
+        same_xor_variant[1].eligibility_output = vec![0; 32];
+        same_xor_variant[2].eligibility_output = vec![3; 32];
         assert_ne!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &same_xor_variant)
@@ -2066,7 +2067,7 @@ mod tests {
 
         let mut recent_epoch_variant = chain.clone();
         for block in &mut recent_epoch_variant[4..8] {
-            block.vrf_output.fill(0xEE);
+            block.eligibility_output.fill(0xEE);
             block.hash = format!("alternate-recent-epoch-{}", block.index);
         }
         assert_eq!(
@@ -2102,7 +2103,7 @@ mod tests {
         let base = engine.calculate_leadership_threshold(1_000, 4_000);
         for round in [0, 1, 2, MAX_LEADER_ROUNDS] {
             assert_eq!(
-                engine.calculate_vrf_threshold_for_round(1_000, 4_000, round),
+                engine.calculate_threshold_for_round(1_000, 4_000, round),
                 base,
                 "round {round} must not widen the election threshold"
             );

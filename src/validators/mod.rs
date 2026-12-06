@@ -206,7 +206,7 @@ impl ValidatorRegistration {
                 let seat = self.seat.as_ref().ok_or_else(|| {
                     ValidatorError::new(
                         "validator_full_needs_seat_fields",
-                        "a Full validator needs the VRF key, the PQ vote key and the leader commitment",
+                        "a Full validator needs the PQ vote key and the leader commitment",
                     )
                 })?;
                 seat.check()?;
@@ -215,7 +215,7 @@ impl ValidatorRegistration {
                 if self.seat.is_some() {
                     return Err(ValidatorError::new(
                         "validator_mobile_refuses_seat_fields",
-                        "a mobile validator holds no seat: the VRF key, PQ vote key and leader commitment are refused",
+                        "a mobile validator holds no seat: the PQ vote key and leader commitment are refused",
                     ));
                 }
                 if self.relay_offer.is_some() {

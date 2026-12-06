@@ -452,7 +452,6 @@ src/consensus/poa.rs	fn	with_authorities
 src/consensus/pos.rs	fn	add_checkpoint
 src/consensus/pos.rs	fn	calculate_seed_with_chain
 src/consensus/pos.rs	fn	chain_honours_checkpoint
-src/consensus/pos.rs	fn	check_vrf_threshold
 src/consensus/pos.rs	fn	epoch_randomness_from_chain
 src/consensus/pos.rs	fn	last_checkpoint
 src/consensus/pos.rs	fn	verify_evidence

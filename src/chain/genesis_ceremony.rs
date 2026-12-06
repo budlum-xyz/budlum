@@ -2,7 +2,7 @@
 //!
 //! Each operator generates its validator keys on its own machine
 //! (`bud validator init`) and publishes an [`OperatorRecord`]: the validator
-//! address and the public consensus-key registration (VRF key, BLS key with
+//! address and the public consensus-key registration (leader chain head, BLS key with
 //! its proof of possession bound to the chain and the address, PQ key). The
 //! coordinator assembles the genesis from the network template, the records
 //! and the destination accounts, checks it with

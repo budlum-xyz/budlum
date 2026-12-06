@@ -1422,7 +1422,7 @@ impl Blockchain {
         if let Some(last) = bc.chain.last() {
             bc.state.current_block_unix_secs = Self::block_timestamp_secs(last.timestamp);
             bc.state.current_block_entropy =
-                Self::block_context_entropy(&last.previous_hash, &last.vrf_output);
+                Self::block_context_entropy(&last.previous_hash, &last.eligibility_output);
             bc.seed_round_price_window();
         }
 
@@ -1505,13 +1505,13 @@ impl Blockchain {
         u64::try_from(timestamp_ms / 1_000).unwrap_or(u64::MAX)
     }
 
-    /// Entropy a signer cannot know at signing time. The VRF output is empty
+    /// Entropy a signer cannot know at signing time. The eligibility output is empty
     /// for `PoA` and BFT blocks, and while a block is still being assembled.
-    fn block_context_entropy(previous_hash: &str, vrf_output: &[u8]) -> [u8; 32] {
+    fn block_context_entropy(previous_hash: &str, eligibility_output: &[u8]) -> [u8; 32] {
         crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
             previous_hash.as_bytes(),
-            vrf_output,
+            eligibility_output,
         ])
     }
 
@@ -2029,6 +2029,47 @@ impl Blockchain {
             }
         }
         Ok(())
+    }
+
+    /// The lock rule on a received block: the header's LDF fields against
+    /// the parent lock in its body ([`crate::ldf::lock::check_header_lock`]).
+    /// The round is the number of slots that passed since the parent without
+    /// a block. The fields are required from the first recorded LDF
+    /// certificate on.
+    fn check_block_lock_fields(&self, block: &Block) -> Result<(), String> {
+        let Some(parent) = self.chain.last() else {
+            return Ok(());
+        };
+        let parent_hash = parent.calculate_hash_bytes();
+        let round = block
+            .slot
+            .saturating_sub(parent.slot)
+            .saturating_sub(1)
+            .min(u64::from(u32::MAX));
+        let provisional_min_round = self
+            .state
+            .governance
+            .ldf
+            .lane_params
+            .get(crate::ldf::params::LaneParam::ProvisionalMinRound);
+        let ctx = crate::ldf::lock::HeaderLockContext {
+            chain_id: self.chain_id,
+            parent_height: parent.index,
+            parent_hash,
+            round: u32::try_from(round).unwrap_or(u32::MAX),
+            provisional_min_round: u32::try_from(provisional_min_round).unwrap_or(u32::MAX),
+            checkpoint: crate::chain::finality::is_checkpoint_height_for_chain(
+                block.index,
+                self.chain_id,
+            ),
+            required: !self.state.settlement.ldf.is_empty(),
+        };
+        crate::ldf::lock::check_header_lock(
+            block.ldf.as_deref(),
+            block.parent_lock.as_deref(),
+            &ctx,
+        )
+        .map_err(|e| format!("block lock rule: {e}"))
     }
 
     fn validated_global_header_prefix(
@@ -3375,7 +3416,7 @@ impl Blockchain {
         let entries: Vec<ValidatorEntry> = active_validators
             .into_iter()
             .filter_map(|v| {
-                // Consensus-ready is one fail-closed predicate: VRF + BLS +
+                // Consensus-ready is one fail-closed predicate: BLS +
                 // RFC 9380 PoP + PQ are all mandatory for the same stake set.
                 let entry = ValidatorEntry {
                     address: v.address,
@@ -3387,7 +3428,7 @@ impl Blockchain {
                 };
                 if !v.is_consensus_ready() {
                     warn!(
-                        "Excluding validator {} from snapshot: incomplete VRF/BLS/PQ key set",
+                        "Excluding validator {} from snapshot: incomplete BLS/PQ key set",
                         v.address
                     );
                     None
@@ -5486,7 +5527,7 @@ impl Blockchain {
         let Some(producer) = block
             .producer
             .as_ref()
-            .filter(|_| !block.vrf_proof.is_empty())
+            .filter(|_| !block.eligibility_proof.is_empty())
         else {
             return Ok(());
         };
@@ -5499,7 +5540,7 @@ impl Blockchain {
         if registration.at_epoch(block.epoch).is_none() {
             return Ok(());
         }
-        let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice())
+        let reveal = <[u8; 32]>::try_from(block.eligibility_proof.as_slice())
             .map_err(|_| "Filiz producer block carries no 32-byte reveal".to_string())?;
         match registration.apply(block.epoch, &reveal) {
             Ok(true) => Ok(()),
@@ -5541,7 +5582,7 @@ impl Blockchain {
         next_state.current_block_height = block.index;
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         next_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.eligibility_output);
         Executor::apply_block_candidate_with_claims(
             &mut next_state,
             &block.transactions,
@@ -5712,7 +5753,7 @@ impl Blockchain {
             // The seed decides which manifest, which deal and which parity
             // symbol is audited, so it must not contain anything the block
             // producer picks at signing time. `state.current_block_entropy`
-            // folds `vrf_output`, and only the PoS engine verifies that field:
+            // folds `eligibility_output`, and only the PoS engine verifies that field:
             // the PoA engine never looks at it and the PoW engine's only
             // admission control is the difficulty target. A producer that is
             // also a storage operator could therefore grind it offline - two
@@ -6635,6 +6676,7 @@ impl Blockchain {
                 expected_hash, block.hash
             ));
         }
+        self.check_block_lock_fields(&block)?;
 
         // The claims of the block (aggregation layer): the ten block rules
         // while the layer is on, and no use of the layer at all while it is
@@ -6670,7 +6712,7 @@ impl Blockchain {
         temp_state.current_block_height = block.index;
         temp_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         temp_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.eligibility_output);
         for (i, tx) in block.transactions.iter().enumerate() {
             if tx.chain_id != block.chain_id {
                 return Err(format!(
@@ -7039,7 +7081,7 @@ impl Blockchain {
             projected.current_block_height = block.index;
             projected.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
             projected.current_block_entropy =
-                Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+                Self::block_context_entropy(&block.previous_hash, &block.eligibility_output);
             for (tx_index, transaction) in block.transactions.iter().enumerate() {
                 if transaction.chain_id != self.chain_id {
                     return Err(format!(
@@ -7916,7 +7958,7 @@ impl Blockchain {
         snapshot_state.mark_all_accounts_dirty();
         snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         snapshot_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.eligibility_output);
         self.state = snapshot_state;
         self.finalized_height = snapshot.finalized_height;
         self.finalized_hash = snapshot.finalized_hash;
@@ -8010,7 +8052,7 @@ impl Blockchain {
         v2_state.mark_all_accounts_dirty();
         v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         v2_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.eligibility_output);
         self.state = v2_state;
         self.finalized_height = v2.finalized_height;
         self.finalized_hash = v2.finalized_hash.clone();
@@ -10244,26 +10286,28 @@ impl Blockchain {
     }
 
     /// Test harness only: the challenge step of the block-end storage
-    /// maintenance, with the tip's VRF output as the block entropy.
+    /// maintenance, with the tip's eligibility output as the block entropy.
     ///
     /// # Errors
     ///
-    /// No tip, or a tip without VRF entropy.
+    /// No tip, or a tip without eligibility entropy.
     #[cfg(test)]
     pub fn issue_storage_challenges(&mut self, current_epoch: u64) -> Result<u32, String> {
-        let vrf_output = self
+        let eligibility_output = self
             .chain
             .last()
-            .map(|tip| tip.vrf_output.clone())
+            .map(|tip| tip.eligibility_output.clone())
             .ok_or_else(|| "cannot issue storage challenges without a chain tip".to_string())?;
-        if vrf_output.is_empty() {
-            return Err("cannot issue storage challenges without accepted VRF entropy".into());
+        if eligibility_output.is_empty() {
+            return Err(
+                "cannot issue storage challenges without accepted eligibility entropy".into(),
+            );
         }
         Ok(crate::chain::storage_maintenance::issue_challenges(
             &mut self.state,
             self.chain_id,
             current_epoch,
-            &vrf_output,
+            &eligibility_output,
         ))
     }
 
@@ -10687,6 +10731,93 @@ mod tests {
         assert!(chain
             .check_pruned_segment_witness_policy(&[complete], finalized_tip)
             .is_ok());
+    }
+
+    /// The lock rule runs on every received block: a body lock the header
+    /// does not bind, or a lock of another block, is refused; once the chain
+    /// recorded an LDF certificate every block must carry the fields.
+    #[test]
+    fn a_received_block_obeys_the_lock_rule() {
+        use crate::ldf::lock::{HeaderLdfFields, LaneFlags, ParentLockFields};
+        let mut chain = Blockchain::new(
+            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+            None,
+            45262,
+            None,
+        );
+        let parent = chain.chain.last().expect("genesis").clone();
+        let mut member = crate::ldf::tests::work_member(1);
+        let mut lock = crate::ldf::tests::lock_for(
+            &mut member,
+            1,
+            0,
+            b"genesis header",
+            crate::consensus::poh::ladder_seed(45262, &[0; 32]),
+        );
+        lock.chain_id = 45262;
+        lock.height = parent.index;
+        lock.block_hash = parent.calculate_hash_bytes();
+        let mut block = Block::new(parent.index + 1, parent.hash.clone(), vec![]);
+        block.slot = parent.slot + 1;
+        assert_eq!(chain.check_block_lock_fields(&block), Ok(()));
+
+        block.parent_lock = Some(Box::new(lock.clone()));
+        assert!(chain
+            .check_block_lock_fields(&block)
+            .expect_err("unbound body lock")
+            .contains("needs the header's LDF fields"));
+        block.ldf = Some(Box::new(HeaderLdfFields {
+            proposal_commit: [4; 32],
+            parent: ParentLockFields {
+                parent_lock_hash: lock.digest(),
+                ladder_index: lock.tip().index,
+                ladder_value: lock.tip().value,
+                lane_flags: LaneFlags(0),
+            },
+            next_sets: None,
+        }));
+        assert_eq!(chain.check_block_lock_fields(&block), Ok(()));
+        let mut other = lock;
+        other.block_hash = [0xee; 32];
+        let mut wrong = block.clone();
+        wrong.parent_lock = Some(Box::new(other));
+        assert!(chain
+            .check_block_lock_fields(&wrong)
+            .expect_err("a lock of another block")
+            .contains("does not lock the parent"));
+
+        // From the first recorded certificate on, the fields are required.
+        let certificate = crate::ldf::cert::LdfCertificate {
+            chain_id: 45262,
+            epoch: 0,
+            checkpoint_height: 2,
+            checkpoint_hash: [2; 32],
+            checkpoint_header_shake: [0; 32],
+            checkpoint_header_sha: [0; 32],
+            lock_tip: [0; 32],
+            signing_set_hash: [0; 32],
+            work_set_hash: [0; 32],
+            next_lane_set_roots: None,
+            vote_commit_root: [0; 32],
+            ldf_bitmap: vec![1],
+            verified_kinds: std::collections::BTreeMap::new(),
+            bls_bitmap: None,
+            attestations: Vec::new(),
+            evidence: crate::ldf::cert::EvidenceField::None,
+            deep_lock: false,
+        };
+        chain
+            .state
+            .settlement
+            .ldf
+            .record(45262, &certificate, None)
+            .expect("record");
+        let bare = Block::new(parent.index + 1, parent.hash.clone(), vec![]);
+        assert!(chain
+            .check_block_lock_fields(&bare)
+            .expect_err("fields required")
+            .contains("carries no LDF fields"));
+        assert_eq!(chain.check_block_lock_fields(&block), Ok(()));
     }
 
     /// testnet item 8: the reward pool is paid only when the genesis flag
@@ -11181,7 +11312,7 @@ mod tests {
         out
     }
 
-    /// Block entropy is block context: set from the previous hash and the VRF
+    /// Block entropy is block context: set from the previous hash and the eligibility output
     /// The live path prunes the AI registry after every committed
     /// block; the state-rebuild loops (startup replay, reorg rebuild,
     /// `rebuild_state`) must run the same per-height maintenance, or the
@@ -11238,9 +11369,9 @@ mod tests {
     fn block_entropy_follows_previous_hash_and_vrf() {
         let base = AccountState::new();
         let mut block_a = Block::new_with_chain_id(1, "ab".repeat(32), Vec::new(), 1337);
-        block_a.vrf_output = vec![1u8; 32];
+        block_a.eligibility_output = vec![1u8; 32];
         let mut block_b = block_a.clone();
-        block_b.vrf_output = vec![2u8; 32];
+        block_b.eligibility_output = vec![2u8; 32];
 
         let mut state_a =
             Blockchain::apply_block_effects(&base, &block_a, &[], &Default::default())
@@ -11252,7 +11383,7 @@ mod tests {
         let expected = crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
             block_a.previous_hash.as_bytes(),
-            &block_a.vrf_output,
+            &block_a.eligibility_output,
         ]);
         assert_eq!(state_a.current_block_entropy, expected);
         assert_ne!(state_a.current_block_entropy, state_b.current_block_entropy);
@@ -11329,7 +11460,7 @@ mod tests {
             .map(|n| {
                 let mut block =
                     Block::new_with_chain_id(n * epoch_len, "ab".repeat(32), Vec::new(), CHAIN_ID);
-                block.vrf_output = vec![n as u8; 32];
+                block.eligibility_output = vec![n as u8; 32];
                 block
             })
             .collect();

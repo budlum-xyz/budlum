@@ -1063,7 +1063,7 @@ async fn async_main() {
         ConsensusType::PoS => {
             println!("PoS mode - min stake: {}", config.min_stake);
             // mainnet elects leaders with the Filiz Chain, which needs
-            // no VRF key in the HSM. A mainnet validator must hold its chain.
+            // no election key in the HSM. A mainnet validator must hold its chain.
             if mainnet_signs_consensus
                 && !std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
                     .is_ok_and(|path| !path.is_empty())
@@ -2182,7 +2182,7 @@ async fn async_main() {
     // under both PoS and PoW when a producer address is configured.
     //
     // Producer eligibility stays in the engine layer as the single authority:
-    // `preview_common` under PoS (active validator plus VRF leadership, which
+    // `preview_common` under PoS (active validator plus leader-chain leadership, which
     // needs the daemon's `validator_keys` injected into `PoSEngine`; an
     // address-only 0x02 CANNOT produce under PoS, see the STATUS_ONLINE
     // backlog), and `mine` under PoW (difficulty from the CLI flag; smoke runs

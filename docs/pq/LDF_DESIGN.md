@@ -287,8 +287,18 @@ earlier version remains. The LDF fields are read from the LDF ledger of the sett
 roots and the latest deep lock. `echo_root` stays absent until the echo attestations land with the
 architecture work.
 
-Not yet done, in this order of dependence: the block-header fields of the lock; the node running
-both lanes, which is also the writer of the LDF ledger; the reduction of the separate
+The block header carries the lock fields (`HeaderLdfFields` in `src/ldf/lock.rs`, `Block::ldf`):
+`proposal_commit`, `parent_lock_hash`, `ladder_index`, `ladder_value`, `lane_flags`, and on a
+checkpoint block the next epoch's `next_validator_set_hash` and `next_lane_set_root`; the parent
+lock rides in the body (`Block::parent_lock`). The block hash seals the fields, the wire carries
+both, and every received block passes the header rule (R1, R5, R6, S8): a body lock the header does
+not bind or that locks another block is refused, a provisional block needs the provisional round,
+and from the first recorded LDF certificate on every block must carry the fields. The former VRF
+fields carry the leader chain's eligibility output and reveal and are named for it
+(`eligibility_output`, `eligibility_proof`).
+
+Not yet done, in this order of dependence: the node running both lanes, which also produces the
+locks, verifies their signatures against the work-lane committee and writes the LDF ledger; the reduction of the separate
 post-quantum handoff committee to the epoch-end certificate; the removal of the ML-DSA-65
 validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
 (replaced by `AuthPolicy`); address version 4 with a separate root; the segment attestation of

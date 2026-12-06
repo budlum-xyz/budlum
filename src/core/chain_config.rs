@@ -427,7 +427,7 @@ pub fn finality_checkpoint_interval_for_chain_id(chain_id: u64) -> u64 {
 pub const FINALITY_QUORUM_NUMERATOR: u64 = 2;
 pub const FINALITY_QUORUM_DENOMINATOR: u64 = 3;
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-pub const VRF_BASE_PROB: u64 = FIXED_POINT_SCALE;
+pub const LEADER_BASE_PROB: u64 = FIXED_POINT_SCALE;
 
 /// The penalty a slash of `slash_ratio_fixed` takes from `stake`, capped at
 /// the bond.

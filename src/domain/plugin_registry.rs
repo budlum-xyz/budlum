@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(commitment.domain_height, 1);
 
         let mut tampered = block;
-        tampered.vrf_proof[90] ^= 0xff;
+        tampered.eligibility_proof[90] ^= 0xff;
         tampered.hash = tampered.calculate_hash();
         assert!(bc
             .validate_and_extract_domain_block(domain_id, &tampered, &[], 2)

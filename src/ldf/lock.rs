@@ -19,9 +19,12 @@
 //!   rank, sealed digest and the SHA-256 of the ladder's start and end
 //!   counters and values. Signed with LMS under `BDLM/LDF_LOCK/V1`.
 //!
-//! WIRING: part of the LDF library; the node does not run the two lanes yet
-//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
-//! tests and the recovery source until that lands.
+//! WIRING: the header rule ([`check_header_lock`]) runs on every received
+//! block in `Blockchain::validate_and_add_block_with`; the block types carry
+//! [`HeaderLdfFields`] and the body lock in `src/core/block.rs`. The node
+//! does not run the two lanes yet (docs/pq/LDF_DESIGN.md section 18), so the
+//! lock producer side is reached by the LDF tests and the recovery source
+//! until that lands.
 
 use serde::{Deserialize, Serialize};
 
@@ -106,7 +109,7 @@ impl ProposalHeader<'_> {
 /// The proposal commitment: what the block header carries in place of the
 /// proposer's hash-based signature.
 ///
-/// WIRING: the header carries it once GlobalBlockHeader V12 lands (docs/pq/LDF_DESIGN.md section 18).
+/// WIRING: the proposer fills `HeaderLdfFields::proposal_commit` with it once the node runs the signing lane (docs/pq/LDF_DESIGN.md section 18).
 #[must_use]
 pub fn proposal_commitment(
     pk_root: &[u8; 32],
@@ -316,7 +319,7 @@ pub const fn earliest_publish_ms(rank: u8, rank_timeout_ms: u64) -> u64 {
 }
 
 /// The fields a child header carries about its parent's lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentLockFields {
     /// `parent_lock_hash`.
     pub parent_lock_hash: [u8; 32],
@@ -384,6 +387,126 @@ pub fn check_parent_lock_fields(
             Ok(())
         }
     }
+}
+
+/// The next epoch's lane sets, carried only by the last checkpoint block of
+/// an epoch (S8): the signing lane's next seat table hash and the work lane's
+/// next committee root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextLaneSets {
+    /// `next_validator_set_hash`.
+    pub next_validator_set_hash: [u8; 32],
+    /// `next_lane_set_root`.
+    pub next_lane_set_root: [u8; 32],
+}
+
+/// The LDF fields of a block header: the proposal commitment (R1), the
+/// parent-lock fields (R5, R6) and, at an epoch's last checkpoint, the next
+/// lane sets (S8). The block hash seals them; the parent lock itself rides in
+/// the body and is bound by `parent.parent_lock_hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderLdfFields {
+    /// `proposal_commit`.
+    pub proposal_commit: [u8; 32],
+    /// `parent_lock_hash`, `ladder_index`, `ladder_value`, `lane_flags`.
+    pub parent: ParentLockFields,
+    /// The next lane sets, only at an epoch's last checkpoint block.
+    pub next_sets: Option<NextLaneSets>,
+}
+
+impl HeaderLdfFields {
+    /// The canonical bytes the block hash folds: fixed widths, the next
+    /// sets behind a presence byte.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 32 + 8 + 32 + 1 + 65);
+        out.extend_from_slice(&self.proposal_commit);
+        out.extend_from_slice(&self.parent.parent_lock_hash);
+        out.extend_from_slice(&self.parent.ladder_index.to_be_bytes());
+        out.extend_from_slice(&self.parent.ladder_value);
+        out.push(self.parent.lane_flags.0);
+        match &self.next_sets {
+            None => out.push(0),
+            Some(next) => {
+                out.push(1);
+                out.extend_from_slice(&next.next_validator_set_hash);
+                out.extend_from_slice(&next.next_lane_set_root);
+            }
+        }
+        out
+    }
+}
+
+/// What the chain knows about the block whose header is checked.
+#[derive(Clone, Copy, Debug)]
+pub struct HeaderLockContext {
+    /// Chain id.
+    pub chain_id: u64,
+    /// The parent block's height.
+    pub parent_height: u64,
+    /// The parent block's hash.
+    pub parent_hash: [u8; 32],
+    /// The signing-lane round of the block: the slots that passed since the
+    /// parent without a block.
+    pub round: u32,
+    /// `PROVISIONAL_MIN_ROUND`.
+    pub provisional_min_round: u32,
+    /// Whether the block is a finality checkpoint.
+    pub checkpoint: bool,
+    /// Whether the chain requires the LDF fields: from the first recorded
+    /// LDF certificate on, every block carries them.
+    pub required: bool,
+}
+
+/// R1, R5, R6 and S8 on a block as the chain receives it: the header's LDF
+/// fields against the parent lock in the body. A body lock without the
+/// header fields is refused, the lock must lock the parent (chain, height,
+/// hash), the parent-lock fields must follow R5 or R6, and the next lane sets
+/// ride only on a checkpoint block.
+///
+/// The lock's own signature and ladder are verified by [`verify_lock`]
+/// against the work lane's committee; this check is what every node runs on
+/// every block whatever it knows about that committee.
+///
+/// # Errors
+///
+/// [`LdfError::Lock`] naming the broken rule.
+pub fn check_header_lock(
+    fields: Option<&HeaderLdfFields>,
+    parent_lock: Option<&BlockLock>,
+    ctx_: &HeaderLockContext,
+) -> Result<(), LdfError> {
+    let Some(fields) = fields else {
+        if parent_lock.is_some() {
+            return Err(LdfError::Lock(
+                "a parent lock in the body needs the header's LDF fields",
+            ));
+        }
+        if ctx_.required {
+            return Err(LdfError::Lock("the block carries no LDF fields"));
+        }
+        return Ok(());
+    };
+    if let Some(lock) = parent_lock {
+        if lock.chain_id != ctx_.chain_id {
+            return Err(LdfError::Lock("the parent lock is for another chain"));
+        }
+        if lock.height != ctx_.parent_height || lock.block_hash != ctx_.parent_hash {
+            return Err(LdfError::Lock("the body lock does not lock the parent"));
+        }
+    }
+    check_parent_lock_fields(
+        &fields.parent,
+        parent_lock,
+        ctx_.round,
+        ctx_.provisional_min_round,
+    )?;
+    if fields.next_sets.is_some() && !ctx_.checkpoint {
+        return Err(LdfError::Lock(
+            "the next lane sets ride only on a checkpoint block",
+        ));
+    }
+    Ok(())
 }
 
 /// The lock state of one block on a branch, for R8.

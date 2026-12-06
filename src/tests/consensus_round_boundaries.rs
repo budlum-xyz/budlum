@@ -20,7 +20,7 @@ mod consensus_round_boundary_tests {
     use crate::core::block::Block;
     use crate::crypto::primitives::ValidatorKeys;
 
-    /// A state holding exactly one fully consensus-ready validator (real VRF,
+    /// A state holding exactly one fully consensus-ready validator (real leader chain,
     /// BLS + `PoP` and PQ keys), so validation reaches the round logic instead of
     /// failing at the key checks.
     fn ready_validator_state(keys: &ValidatorKeys) -> (AccountState, Address) {
@@ -389,7 +389,7 @@ mod consensus_round_boundary_tests {
                 .expect("development chain")
                 .next_reveal()
                 .expect("a fresh chain has a reveal");
-        block.vrf_output = crate::consensus::hcle::eligibility_output(
+        block.eligibility_output = crate::consensus::hcle::eligibility_output(
             &keys.address().0,
             &reveal,
             &seed,
@@ -397,7 +397,7 @@ mod consensus_round_boundary_tests {
             block.slot,
         )
         .to_vec();
-        block.vrf_proof = reveal.to_vec();
+        block.eligibility_proof = reveal.to_vec();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -637,8 +637,8 @@ mod poa_round_pricing_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        block.vrf_output = vec![0u8; 32];
-        block.vrf_proof = vec![0u8; 64];
+        block.eligibility_output = vec![0u8; 32];
+        block.eligibility_proof = vec![0u8; 64];
         block.sign(&keys.sig_key);
 
         let mut verdicts = Vec::new();
