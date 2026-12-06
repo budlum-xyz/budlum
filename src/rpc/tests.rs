@@ -174,6 +174,62 @@ mod rpc_tests {
     }
 
     #[tokio::test]
+    async fn bud_get_deep_lock_serves_the_archived_open_object() {
+        use crate::ldf::cert::{EvidenceField, LdfCertificate};
+        use crate::ldf::deep_lock::DeepLockRecord;
+        use std::collections::BTreeMap;
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let record = DeepLockRecord {
+            certificate: LdfCertificate {
+                chain_id: 45262,
+                epoch: 4,
+                checkpoint_height: 100,
+                checkpoint_hash: [1; 32],
+                checkpoint_header_shake: [2; 32],
+                checkpoint_header_sha: [3; 32],
+                lock_tip: [4; 32],
+                signing_set_hash: [5; 32],
+                work_set_hash: [6; 32],
+                next_lane_set_roots: None,
+                vote_commit_root: [7; 32],
+                ldf_bitmap: vec![1],
+                verified_kinds: BTreeMap::new(),
+                bls_bitmap: None,
+                attestations: Vec::new(),
+                evidence: EvidenceField::None,
+                deep_lock: true,
+            },
+            openings: BTreeMap::new(),
+            signing: Vec::new(),
+            work: Vec::new(),
+            bridge: Vec::new(),
+            handovers: Vec::new(),
+            previous: [0; 32],
+        };
+        blockchain
+            .state
+            .settlement
+            .ldf
+            .record(45262, &record.certificate, Some(record.digest()))
+            .unwrap();
+        let sidecar = crate::ldf::sidecar::Sidecar::deep_lock(45262, record)
+            .encode()
+            .unwrap();
+        assert_eq!(blockchain.receive_ldf_sidecar(&sidecar), Ok(true));
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let served = server.get_deep_lock(100).await.unwrap();
+        assert_eq!(served["height"], 100);
+        assert_eq!(served["contentLen"], sidecar.len());
+        let object =
+            hex::decode(served["object"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        let mut meter = crate::storage::bud3::meter::Meter::for_object(object.len() as u64 + 1024);
+        let decoded = crate::storage::bud3::bof1::Object::decode(&object, &mut meter).unwrap();
+        assert_eq!(decoded.raw_public_content().unwrap(), sidecar.as_slice());
+        assert!(server.get_deep_lock(200).await.unwrap().is_null());
+    }
+
+    #[tokio::test]
     async fn object_layer_reads_answer_absent_and_refuse_malformed_ids() {
         let (server, _chain) = setup().await;
 

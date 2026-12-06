@@ -297,13 +297,28 @@ and from the first recorded LDF certificate on every block must carry the fields
 fields carry the leader chain's eligibility output and reveal and are named for it
 (`eligibility_output`, `eligibility_proof`).
 
+Off-ledger data travels in one format, the sidecar (`src/ldf/sidecar.rs`): magic `BLSC`, a
+version, the kind (vote opening, epoch-end open blob or deep lock), the chain id, the checkpoint
+height and the canonical body, decoded with a bound and refused unless it re-encodes to the same
+bytes. The witness channel is the sidecar's gossip topic, `ldf/witness`, which every node joins.
+A node keeps an epoch blob only when its commitment is the `sidecar_hash` the LDF ledger recorded
+for that checkpoint, for `EpochBlobTtlEpochs`, and a deep lock only when its digest is the one the
+ledger recorded; anything the ledger does not bind is ignored and not forwarded, and a sidecar
+that does not decode is rejected. Vote openings are carried but not yet kept: first-wins storage
+of an unverified opening would let a peer shut out the real one, so they wait for the signing
+lane's key registry. The deep-lock archive (`src/settlement/deep_lock_archive.rs`) keeps each
+deep lock as an open B.U.D. object (BOF-1, raw codec, public content id) whose content is its
+sidecar, refuses a record that does not chain with its archived neighbours, honours the
+`native_archive` switch of the evidence mode, survives a restart in the node store, and serves
+the object through `bud_getDeepLock`.
+
 Not yet done, in this order of dependence: the node running both lanes, which also produces the
 locks, verifies their signatures against the work-lane committee and writes the LDF ledger; the reduction of the separate
 post-quantum handoff committee to the epoch-end certificate; the removal of the ML-DSA-65
 validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
 (replaced by `AuthPolicy`); address version 4 with a separate root; the segment attestation of
-the aggregation layer on LMS instead of ML-DSA-87; the witness gossip channel and the deep-lock
-archive writer. Until they land, the chain's finality remains the BLS12-381 certificate with the
+the aggregation layer on LMS instead of ML-DSA-87; the producers of the sidecars, which come with
+the lanes. Until they land, the chain's finality remains the BLS12-381 certificate with the
 ML-DSA-65 quorum certificate blob that `CLAIMS.md` describes, and no document may claim LDF
 finality on a running network.
 

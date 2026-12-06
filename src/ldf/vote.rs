@@ -47,7 +47,7 @@ impl crate::core::map_keys::MapKey for (u32, VotePhase) {
 }
 
 impl VotePhase {
-    const fn byte(self) -> u8 {
+    pub(crate) const fn byte(self) -> u8 {
         match self {
             Self::Prevote => 1,
             Self::Precommit => 2,

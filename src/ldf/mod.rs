@@ -30,6 +30,7 @@ pub mod keys;
 pub mod lock;
 pub mod params;
 pub mod policy;
+pub mod sidecar;
 pub mod slashing;
 pub mod vote;
 pub mod witness;

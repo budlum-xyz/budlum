@@ -2718,6 +2718,11 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     frame: frame.clone(),
                 })
             }
+            NetworkMessage::LdfSidecar(sidecar) => {
+                pb::proto_network_message::Payload::LdfSidecar(pb::ProtoLdfSidecar {
+                    sidecar: sidecar.clone(),
+                })
+            }
             NetworkMessage::GlobalHeader(header) => {
                 pb::proto_network_message::Payload::GlobalHeader(pb::ProtoGlobalHeader {
                     data: serialize_payload_or_log("GlobalHeader", header),
@@ -2958,6 +2963,14 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     return Err("AggFrame is empty".into());
                 }
                 Ok(Self::AggFrame(frame.frame))
+            }
+            pb::proto_network_message::Payload::LdfSidecar(sidecar) => {
+                if sidecar.sidecar.is_empty()
+                    || sidecar.sidecar.len() > crate::ldf::sidecar::MAX_SIDECAR_BYTES
+                {
+                    return Err("LdfSidecar is empty or over the sidecar limit".into());
+                }
+                Ok(Self::LdfSidecar(sidecar.sidecar))
             }
             pb::proto_network_message::Payload::GlobalHeader(h) => {
                 let header = decode_bounded_json(&h.data, "global header payload")?;

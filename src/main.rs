@@ -2305,6 +2305,9 @@ async fn async_main() {
                let mut line = String::new();
                client.subscribe("blocks".to_string()).await;
                client.subscribe("transactions".to_string()).await;
+               client
+                   .subscribe(budlum_core::network::protocol::TOPIC_LDF_WITNESS.to_string())
+                   .await;
                loop {
                    line.clear();
                    use tokio::io::AsyncBufReadExt;

@@ -1406,6 +1406,43 @@ impl Storage {
         Ok(out)
     }
 
+    /// Keep the archived deep lock at `height`: its open B.U.D. object, as
+    /// `crate::settlement::deep_lock_archive` built it.
+    ///
+    /// # Errors
+    ///
+    /// The store's write error.
+    pub fn save_deep_lock_object(&self, height: u64, object: &[u8]) -> std::io::Result<()> {
+        let key = format!("LDF_DEEP_LOCK:{height}");
+        self.db.insert(key.as_bytes(), object)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Every archived deep-lock object, by height. The archive rechecks each
+    /// one when it takes it back.
+    ///
+    /// # Errors
+    ///
+    /// The store's read error.
+    pub fn load_deep_lock_objects(
+        &self,
+    ) -> std::io::Result<std::collections::BTreeMap<u64, Vec<u8>>> {
+        let mut out = std::collections::BTreeMap::new();
+        for item in self.db.scan_prefix(b"LDF_DEEP_LOCK:") {
+            let (key, val) = item?;
+            let Some(height) = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|k| k.strip_prefix("LDF_DEEP_LOCK:"))
+                .and_then(|h| h.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            out.insert(height, val.to_vec());
+        }
+        Ok(out)
+    }
+
     /// Loads the stored global block header at `height`, if present.
     ///
     /// # Errors

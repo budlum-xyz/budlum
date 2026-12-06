@@ -883,6 +883,12 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .unwrap_err();
     assert!(is_invalid_params(&gh_err), "{gh_err}");
 
+    let deep_lock_err = module
+        .call::<_, Value>("bud_getDeepLock", ["not-a-height"])
+        .await
+        .unwrap_err();
+    assert!(is_invalid_params(&deep_lock_err), "{deep_lock_err}");
+
     let tx_hash_err = module
         .call::<_, Value>("bud_getTransactionByHash", [123u64])
         .await

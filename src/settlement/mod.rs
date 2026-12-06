@@ -1,5 +1,6 @@
 pub mod app_binding;
 pub mod commitment_tree;
+pub mod deep_lock_archive;
 pub mod domains;
 pub mod finality_gate;
 pub mod global_block;

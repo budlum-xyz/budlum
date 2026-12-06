@@ -756,7 +756,13 @@ message ProtoNetworkMessage {
         ProtoFinalityCertResponse finality_cert_response = 27;
         ProtoAggObject agg_object = 28;
         ProtoAggFrame agg_frame = 29;
+        ProtoLdfSidecar ldf_sidecar = 30;
     }
+}
+
+// ldf/witness: an LDF sidecar in its canonical encoding.
+message ProtoLdfSidecar {
+    bytes sidecar = 1;
 }
 
 // agg/object: a heavy object on its way to the aggregators with the

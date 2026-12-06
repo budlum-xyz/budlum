@@ -3067,6 +3067,18 @@ impl BudlumApiServer for RpcServer {
         }
     }
 
+    async fn get_deep_lock(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let Some((id, object)) = self.chain.deep_lock_object(height).await else {
+            return Ok(serde_json::Value::Null);
+        };
+        Ok(serde_json::json!({
+            "height": height,
+            "contentDigest": format!("0x{}", hex::encode(id.digest)),
+            "contentLen": id.len,
+            "object": format!("0x{}", hex::encode(object)),
+        }))
+    }
+
     async fn get_global_header_proof(
         &self,
         root: String,

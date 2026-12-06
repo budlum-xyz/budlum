@@ -275,6 +275,12 @@ pub struct Blockchain {
     /// Epoch index at which persisted `sled` `BUD3_SYM:` keys were last swept
     /// for expired unconfirmed objects lacking tombstones.
     last_bud3_disk_prune_epoch: u64,
+    /// Epoch-end open blobs received on the witness channel whose commitment
+    /// the LDF ledger bound, kept for `EpochBlobTtlEpochs`. Node-local.
+    ldf_blobs: crate::ldf::witness::BlobStore,
+    /// The permanent record of the deep locks, as open B.U.D. objects,
+    /// mirrored to `storage` when persistent. Node-local.
+    deep_lock_archive: crate::settlement::deep_lock_archive::DeepLockArchive,
 }
 
 /// Heights one finality event looks at for witness pruning: finality
@@ -1395,6 +1401,8 @@ impl Blockchain {
             reorg_anchors: init_reorg_anchors,
             bud3_symbols: crate::storage::bud3::symbol_protocol::Bud3SymbolStore::default(),
             last_bud3_disk_prune_epoch: 0,
+            ldf_blobs: crate::ldf::witness::BlobStore::default(),
+            deep_lock_archive: crate::settlement::deep_lock_archive::DeepLockArchive::default(),
         };
 
         if let Some(first) = bc.chain.first() {
@@ -1414,6 +1422,16 @@ impl Blockchain {
                 for (hash, seen_ms) in sightings {
                     bc.consensus.note_block_seen(&hash, seen_ms);
                 }
+            }
+            match store.load_deep_lock_objects() {
+                Ok(objects) => {
+                    for (height, object) in objects {
+                        if let Err(e) = bc.deep_lock_archive.restore(chain_id, &object) {
+                            warn!(height, "Archived deep lock skipped at start: {e}");
+                        }
+                    }
+                }
+                Err(e) => warn!("Deep-lock archive not loaded: {e}"),
             }
         }
 
@@ -4806,6 +4824,92 @@ impl Blockchain {
         let frame = crate::aggregation::chain::decode_gossip_frame(frame)?;
         node.on_frame(frame, &self.state.scheme_registry)
             .map_err(|e| e.to_string())
+    }
+
+    /// Take a sidecar from the witness channel (`ldf/witness`). Returns
+    /// `true` when it was kept, `false` when it is not for this node yet or
+    /// already held: an epoch blob whose commitment the LDF ledger does not
+    /// bind (or not yet), a deep lock whose digest it does not bind, and
+    /// vote openings, which wait for the signing lane's key registry.
+    ///
+    /// # Errors
+    ///
+    /// A sidecar that does not decode, names another chain, or breaks the
+    /// deep-lock chain: it was never valid for anyone.
+    pub fn receive_ldf_sidecar(&mut self, bytes: &[u8]) -> Result<bool, String> {
+        use crate::ldf::params::LaneParam;
+        use crate::ldf::sidecar::{Sidecar, SidecarBody};
+        let sidecar = Sidecar::decode(bytes).map_err(|e| e.to_string())?;
+        if sidecar.chain_id != self.chain_id {
+            return Err(format!("sidecar names chain {}", sidecar.chain_id));
+        }
+        let ledger = &self.state.settlement.ldf;
+        match sidecar.body {
+            // An opening is kept only once verified against the voter's
+            // BPQS-2 key, and first-wins storage of an unverified one would
+            // let a peer shut out the real opening.
+            SidecarBody::VoteOpening(_) => Ok(false),
+            SidecarBody::EpochBlob(blob) => {
+                let Some(commitment) = ledger.sidecar_hash(sidecar.height) else {
+                    return Ok(false);
+                };
+                if self
+                    .ldf_blobs
+                    .get(blob.epoch)
+                    .is_some_and(|held| held.commitment() == commitment)
+                {
+                    return Ok(false);
+                }
+                let epoch = blob.epoch;
+                if !self.ldf_blobs.insert(blob, &commitment) {
+                    return Ok(false);
+                }
+                let ttl = self
+                    .state
+                    .governance
+                    .ldf
+                    .lane_params
+                    .get(LaneParam::EpochBlobTtlEpochs);
+                self.ldf_blobs.prune(epoch.max(self.state.epoch_index), ttl);
+                Ok(true)
+            }
+            SidecarBody::DeepLock(record) => {
+                if ledger.deep_lock_at(sidecar.height) != Some(record.digest())
+                    && ledger.deep_lock_digest() != Some(record.digest())
+                {
+                    return Ok(false);
+                }
+                if !self.state.governance.ldf.evidence.native_archive {
+                    return Ok(false);
+                }
+                let height = sidecar.height;
+                let fresh = self
+                    .deep_lock_archive
+                    .write(self.chain_id, *record)
+                    .map_err(|e| e.to_string())?;
+                if fresh {
+                    if let (Some(store), Some(object)) =
+                        (self.storage.as_ref(), self.deep_lock_archive.object(height))
+                    {
+                        if let Err(e) = store.save_deep_lock_object(height, object) {
+                            warn!(height, "Deep lock archived in memory only: {e}");
+                        }
+                    }
+                }
+                Ok(fresh)
+            }
+        }
+    }
+
+    /// The archived deep lock at `height`: the content id and the bytes of
+    /// its open B.U.D. object.
+    #[must_use]
+    pub fn deep_lock_object(
+        &self,
+        height: u64,
+    ) -> Option<(crate::storage::bud3::content_id::ContentId, Vec<u8>)> {
+        let id = self.deep_lock_archive.content_id(height)?;
+        Some((id, self.deep_lock_archive.object(height)?.to_vec()))
     }
 
     /// One tick of the aggregator of this node: the encoded frames to
@@ -10687,6 +10791,8 @@ impl Clone for Blockchain {
             reorg_anchors: Vec::new(),
             bud3_symbols: self.bud3_symbols.clone(),
             last_bud3_disk_prune_epoch: self.last_bud3_disk_prune_epoch,
+            ldf_blobs: crate::ldf::witness::BlobStore::default(),
+            deep_lock_archive: crate::settlement::deep_lock_archive::DeepLockArchive::default(),
         }
     }
 }
@@ -10818,6 +10924,106 @@ mod tests {
             .expect_err("fields required")
             .contains("carries no LDF fields"));
         assert_eq!(chain.check_block_lock_fields(&block), Ok(()));
+    }
+    #[test]
+    fn the_witness_channel_keeps_only_what_the_ldf_ledger_binds() {
+        use crate::ldf::cert::{EvidenceField, LdfCertificate};
+        use crate::ldf::deep_lock::DeepLockRecord;
+        use crate::ldf::sidecar::Sidecar;
+        use crate::ldf::vote::{VoteOpening, VotePhase};
+        use crate::ldf::witness::EpochBlob;
+        use std::collections::BTreeMap;
+        let mut chain = Blockchain::new(
+            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+            None,
+            45262,
+            None,
+        );
+        let opening = VoteOpening {
+            epoch: 2,
+            checkpoint_height: 40,
+            voter: 1,
+            phase: VotePhase::Precommit,
+            signature: vec![5; 32],
+        };
+        let mut openings = BTreeMap::new();
+        openings.insert((40, 1), opening.clone());
+        let blob = EpochBlob { epoch: 2, openings };
+        let blob_sidecar = Sidecar::epoch_blob(45262, 50, blob.clone())
+            .encode()
+            .expect("blob sidecar");
+        let certificate = |height: u64, deep_lock: bool, evidence| LdfCertificate {
+            chain_id: 45262,
+            epoch: height / 25,
+            checkpoint_height: height,
+            checkpoint_hash: [1; 32],
+            checkpoint_header_shake: [2; 32],
+            checkpoint_header_sha: [3; 32],
+            lock_tip: [4; 32],
+            signing_set_hash: [5; 32],
+            work_set_hash: [6; 32],
+            next_lane_set_roots: None,
+            vote_commit_root: [7; 32],
+            ldf_bitmap: vec![1],
+            verified_kinds: BTreeMap::new(),
+            bls_bitmap: None,
+            attestations: Vec::new(),
+            evidence,
+            deep_lock,
+        };
+        let record = DeepLockRecord {
+            certificate: certificate(100, true, EvidenceField::None),
+            openings: BTreeMap::new(),
+            signing: Vec::new(),
+            work: Vec::new(),
+            bridge: Vec::new(),
+            handovers: Vec::new(),
+            previous: [0; 32],
+        };
+        let deep_sidecar = Sidecar::deep_lock(45262, record.clone())
+            .encode()
+            .expect("deep-lock sidecar");
+
+        // Nothing is bound yet: kept by no one, blamed on no one.
+        assert_eq!(chain.receive_ldf_sidecar(&blob_sidecar), Ok(false));
+        assert_eq!(chain.receive_ldf_sidecar(&deep_sidecar), Ok(false));
+        let opening_sidecar = Sidecar::opening(45262, opening).encode().expect("opening");
+        assert_eq!(chain.receive_ldf_sidecar(&opening_sidecar), Ok(false));
+        assert!(chain.receive_ldf_sidecar(&blob_sidecar[..20]).is_err());
+        let other_chain = Sidecar::epoch_blob(7, 50, blob.clone())
+            .encode()
+            .expect("other chain");
+        assert!(chain.receive_ldf_sidecar(&other_chain).is_err());
+
+        chain
+            .state
+            .settlement
+            .ldf
+            .record(
+                45262,
+                &certificate(50, false, EvidenceField::OpenBlob(blob.commitment())),
+                None,
+            )
+            .expect("epoch end");
+        chain
+            .state
+            .settlement
+            .ldf
+            .record(
+                45262,
+                &certificate(100, true, EvidenceField::None),
+                Some(record.digest()),
+            )
+            .expect("deep lock");
+
+        assert_eq!(chain.receive_ldf_sidecar(&blob_sidecar), Ok(true));
+        assert_eq!(chain.receive_ldf_sidecar(&blob_sidecar), Ok(false));
+        assert_eq!(chain.ldf_blobs.get(2), Some(&blob));
+
+        assert_eq!(chain.receive_ldf_sidecar(&deep_sidecar), Ok(true));
+        assert_eq!(chain.receive_ldf_sidecar(&deep_sidecar), Ok(false));
+        assert_eq!(chain.deep_lock_archive.read(100), Some(record));
+        assert!(chain.deep_lock_object(100).is_some());
     }
 
     /// testnet item 8: the reward pool is paid only when the genesis flag

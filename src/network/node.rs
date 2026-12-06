@@ -3196,6 +3196,12 @@ impl Node {
                 budlum_topic_score_params(),
             );
         }
+        // The witness channel (LDF sidecars), which every node joins, scored
+        // like the others.
+        score_params.topics.insert(
+            gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LDF_WITNESS).hash(),
+            budlum_topic_score_params(),
+        );
         // The two topics of the aggregation layer, scored like the others.
         for topic in AGGREGATION_TOPICS {
             score_params.topics.insert(
@@ -6158,6 +6164,31 @@ impl Node {
                                                 {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_invalid_block(&peer_id);
+                                                }
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    NetworkMessage::LdfSidecar(sidecar) => {
+                                        // A sidecar is checked against the LDF ledger: one the
+                                        // ledger does not bind (yet) is ignored, never forwarded;
+                                        // one that does not decode or breaks the deep-lock chain
+                                        // was never valid for anyone.
+                                        match self.chain.submit_ldf_sidecar(sidecar).await {
+                                            Ok(true) => {
+                                                let mut pm = self.peer_manager_lock();
+                                                pm.report_good_behavior(&peer_id);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                warn!(peer = %peer_id, "Sidecar refused: {e}");
+                                                if gossip_authored {
+                                                    let mut pm = self.peer_manager_lock();
+                                                    pm.report_bad_behavior(&peer_id);
                                                 }
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;

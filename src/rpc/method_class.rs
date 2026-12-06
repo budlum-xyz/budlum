@@ -94,6 +94,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_netPeerCount", Public, Read),
     row("bud_getSettlementInfo", Public, Read),
     row("bud_getGlobalHeader", Public, Read),
+    row("bud_getDeepLock", Public, Read),
     row("bud_getGlobalHeaderProof", Public, Read),
     row("bud_getFinalityCertificate", Public, Read),
     row("bud_getDomainFinality", Public, Read),

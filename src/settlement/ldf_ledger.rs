@@ -177,6 +177,13 @@ impl LdfLedger {
         self.deep_lock_digest
     }
 
+    /// The deep-lock digest recorded for the checkpoint at `height`, while
+    /// it is in the window.
+    #[must_use]
+    pub fn deep_lock_at(&self, height: u64) -> Option<Hash32> {
+        self.entries.get(&height)?.deep_lock_digest
+    }
+
     /// The sidecar commitment of the checkpoint at `height`: the open blob of
     /// an epoch-end checkpoint in `Open` or `Shadow` mode.
     #[must_use]
@@ -288,6 +295,8 @@ mod tests {
         ledger.record(7, &deep, Some([1; 32])).expect("deep lock");
         other.record(7, &deep, Some([2; 32])).expect("deep lock");
         assert_eq!(ledger.deep_lock_digest(), Some([1; 32]));
+        assert_eq!(ledger.deep_lock_at(100), Some([1; 32]));
+        assert_eq!(ledger.deep_lock_at(90), None);
         assert_ne!(ledger.root(), other.root());
         assert_ne!(ledger.commitment(), other.commitment());
     }
