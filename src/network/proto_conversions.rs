@@ -3891,6 +3891,7 @@ mod tests {
             leader: [0x5d; 32],
             hcle_reveal: [0x5e; 32],
             signature: vec![0x5f; 64],
+            pruned: None,
         });
         block.producer = Some(from);
         block.sign(&keypair);

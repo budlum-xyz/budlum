@@ -517,3 +517,62 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         assert_eq!(check_echo(&attestation, domain, ctx), expected, "{name}");
     }
 }
+
+#[test]
+fn b1_a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields() {
+    use crate::consensus::budget::{BlockBudget, Section, WITNESS_BUDGET_BYTES};
+    use crate::consensus::ldf::lock::BlockLock;
+    use crate::consensus::ldf::sig::LaneSigner;
+    use crate::core::block::Block;
+    use budlum_bpqs::lms::LmsHeight;
+
+    let mut signer = LaneSigner::lms(LmsHeight::H5, [0x41; 32], [0x42; 16]);
+    let mut lock = BlockLock {
+        chain_id: 45_262,
+        height: 9,
+        round: 0,
+        proposal_commit: [0x43; 32],
+        parent_lock_hash: [0x44; 32],
+        ladder_index: 9,
+        ladder_value: [0x45; 32],
+        rank: 0,
+        leader: [0x46; 32],
+        hcle_reveal: [0x47; 32],
+        signature: Vec::new(),
+        pruned: None,
+    };
+    lock.signature = signer.sign(lock.height, &lock.message()).unwrap();
+    // About 2.4 KB, nearly all of it the LMS signature.
+    let record = lock.record_bytes();
+    assert!(
+        (2_000..=3_072).contains(&record),
+        "a lock record of {record} bytes"
+    );
+    assert!(lock.signature.len() * 10 > record * 9);
+
+    let mut block = Block::new(10, "00".repeat(32), vec![]);
+    block.parent_lock_hash = lock.hash();
+    block.ladder_index = lock.ladder_index;
+    block.ladder_value = lock.ladder_value;
+    block.parent_lock = Some(lock.clone());
+    block.hash = block.calculate_hash();
+    assert_eq!(block.witness_section_bytes(), record);
+    let mut budget = BlockBudget::new();
+    budget.charge(Section::Witness, record).unwrap();
+    assert!(WITNESS_BUDGET_BYTES / record > 700);
+
+    // After the retention window the witnesses go: the header fields and
+    // the block hash stay, the lock keeps its leaf and hash.
+    let pruned = block.without_witnesses();
+    assert_eq!(pruned.calculate_hash(), block.hash);
+    assert_eq!(pruned.parent_lock_hash, block.parent_lock_hash);
+    assert_eq!(
+        (pruned.ladder_index, pruned.ladder_value, pruned.lane_flags),
+        (block.ladder_index, block.ladder_value, block.lane_flags)
+    );
+    let kept = pruned.parent_lock.as_ref().unwrap();
+    assert!(kept.signature.is_empty());
+    assert_eq!(kept.record_hash(), lock.hash());
+    assert!(pruned.witness_section_bytes() < 256);
+    assert_eq!(pruned.without_witnesses(), pruned);
+}

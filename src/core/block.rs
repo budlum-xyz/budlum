@@ -606,20 +606,49 @@ impl Block {
         crate::network::witness_protocol::witness_root(&ids, &witnesses)
     }
 
-    /// Whether every transaction's witness was pruned: the body is
-    /// complete, the signatures are gone. Such a block is admitted only
-    /// inside a segment that a finality certificate and its QC end.
+    /// Whether the block's witnesses were pruned: every transaction's
+    /// witness, or the signature of the lock it carries, is gone and the
+    /// body is complete. Such a block is admitted only where this node
+    /// pruned it, or inside a segment that a finality certificate and its QC
+    /// end.
     #[must_use]
     pub fn witness_is_stripped(&self) -> bool {
-        !self.transactions.is_empty()
+        let transactions = !self.transactions.is_empty()
             && self
                 .transactions
                 .iter()
-                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default())
+                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
+        transactions || self.carries_pruned_lock()
     }
 
-    /// This block with every transaction witness removed. The block hash
-    /// and the witness root stay: neither covers the witnesses themselves.
+    /// Whether the lock this block carries was pruned to its kept leaf and
+    /// hash.
+    #[must_use]
+    pub fn carries_pruned_lock(&self) -> bool {
+        self.parent_lock
+            .as_ref()
+            .is_some_and(crate::consensus::ldf::lock::BlockLock::is_pruned)
+    }
+
+    /// The bytes of the block's witness section: every transaction witness
+    /// and the lock record the block carries. The witness budget
+    /// ([`crate::consensus::budget::WITNESS_BUDGET_BYTES`]) bounds it.
+    #[must_use]
+    pub fn witness_section_bytes(&self) -> usize {
+        let witnesses = self.transactions.iter().fold(0usize, |acc, tx| {
+            acc.saturating_add(tx.witness_bytes().len())
+        });
+        witnesses.saturating_add(
+            self.parent_lock
+                .as_ref()
+                .map_or(0, crate::consensus::ldf::lock::BlockLock::record_bytes),
+        )
+    }
+
+    /// This block with every witness removed: the transaction witnesses and
+    /// the signature of the lock it carries (the lock keeps its LMS leaf and
+    /// its hash). The block hash, the witness root and the header's lock and
+    /// ladder fields stay: none of them covers the witnesses themselves.
     #[must_use]
     pub fn without_witnesses(&self) -> Self {
         let mut block = self.clone();
@@ -628,6 +657,10 @@ impl Block {
             .into_iter()
             .map(|tx| tx.split_witness().0)
             .collect();
+        block.parent_lock = block
+            .parent_lock
+            .as_ref()
+            .map(crate::consensus::ldf::lock::BlockLock::without_signature);
         block
     }
 

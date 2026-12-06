@@ -16,9 +16,9 @@ pub const WITNESS_BUDGET_BYTES: usize = 2_000_000;
 /// The largest single transaction, in binary bytes.
 pub const MAX_TX_BYTES: usize = 160 * 1024;
 
-/// Which budget an item is charged to.
+/// Which budget an item is charged to. The block door charges a block's
+/// witness section (its transaction witnesses and its lock record) here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub enum Section {
     /// The block body.
     Body,
@@ -38,7 +38,6 @@ pub enum BudgetError {
 
 /// Running binary size of a block under construction or validation.
 #[derive(Debug, Default, Clone, Copy)]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub struct BlockBudget {
     body: usize,
     witness: usize,

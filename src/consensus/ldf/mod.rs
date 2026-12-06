@@ -565,7 +565,7 @@ impl LdfState {
 
     /// Record a verified block lock and move the ladder head.
     pub fn record_lock(&mut self, lock: &BlockLock) {
-        self.locks.insert(lock.height, lock.hash());
+        self.locks.insert(lock.height, lock.record_hash());
         self.ladder = (lock.ladder_index, lock.ladder_value);
         while self.locks.len() > LDF_WINDOW {
             self.locks.pop_first();
@@ -893,8 +893,16 @@ impl LdfState {
         if parent.height != lock.height || parent.proposal_commit != lock.proposal_commit {
             return Err(E::WrongSubject);
         }
-        let leaf = self.check_lock(work_lane, lock)?;
-        if block.parent_lock_hash != lock.hash() {
+        // A pruned lock reaches here only from a block whose witnesses were
+        // pruned: the block door refuses one anywhere else. It is checked on
+        // every rule but the signature that was pruned.
+        let (leaf, lock_hash) = if lock.is_pruned() {
+            let kept = self.check_lock_with(work_lane, lock, lock::verify_pruned_lock)?;
+            (kept.leaf, kept.hash)
+        } else {
+            (self.check_lock(work_lane, lock)?, lock.hash())
+        };
+        if block.parent_lock_hash != lock_hash {
             return Err(E::HeaderMismatch("parent_lock_hash"));
         }
         if block.ladder != (lock.ladder_index, lock.ladder_value) {
@@ -934,6 +942,16 @@ impl LdfState {
         work_lane: &WorkLaneState,
         lock: &BlockLock,
     ) -> Result<u32, lock::BlockLockRuleError> {
+        self.check_lock_with(work_lane, lock, lock::verify_lock)
+    }
+
+    /// [`Self::check_lock`] with the lock verified by `verify`.
+    fn check_lock_with<T>(
+        &self,
+        work_lane: &WorkLaneState,
+        lock: &BlockLock,
+        verify: impl FnOnce(&BlockLock, &lock::LockContext<'_>, &[u8; 32]) -> Result<T, lock::LockError>,
+    ) -> Result<T, lock::BlockLockRuleError> {
         use lock::BlockLockRuleError as E;
         if !self.locks_active() {
             return Err(E::LocksInactive);
@@ -953,7 +971,7 @@ impl LdfState {
             parent_ladder: (self.ladder.0, &self.ladder.1),
             params: &params,
         };
-        lock::verify_lock(lock, &ctx, &hcle_commitment).map_err(E::Lock)
+        verify(lock, &ctx, &hcle_commitment).map_err(E::Lock)
     }
 
     /// The unsigned lock `leader` (of `rank`) would sign over the block at
@@ -988,6 +1006,7 @@ impl LdfState {
             leader,
             hcle_reveal,
             signature: Vec::new(),
+            pruned: None,
         }
     }
 
@@ -1038,7 +1057,7 @@ impl LdfState {
                 {
                     flags |= F::CATCH_UP;
                 }
-                (lock.hash(), (lock.ladder_index, lock.ladder_value))
+                (lock.record_hash(), (lock.ladder_index, lock.ladder_value))
             }
             None => {
                 if height > 1 && self.locks_active() {
@@ -1270,6 +1289,73 @@ mod tests {
                 Err(E::Lock(LockError::BadSignature))
             );
             // Nothing was written by the refusals.
+            assert_eq!(l.ldf.last_lock_hash(), [0; 32]);
+        }
+
+        #[test]
+        fn a_pruned_lock_replays_to_the_state_its_signed_lock_gave() {
+            let mut signed = lanes_with_seats();
+            let mut replay = lanes_with_seats();
+            let lock = sign_lock(&mut signed, 2, [0x22; 32]);
+            let pruned = lock.without_signature();
+            assert!(pruned.is_pruned() && pruned.signature.is_empty());
+            assert_eq!(pruned.record_hash(), lock.hash());
+            assert!(pruned.record_bytes() < 256);
+
+            let v = view(&signed, 3, 3, Some(&lock));
+            apply(&mut signed, &v, Some(&parent(2, 2, [0x22; 32]))).unwrap();
+            let vp = view(&replay, 3, 3, Some(&pruned));
+            assert_eq!(vp.parent_lock_hash, v.parent_lock_hash);
+            assert_eq!(vp.ladder, v.ladder);
+            assert_eq!(vp.lane_flags, v.lane_flags);
+            assert_eq!(
+                apply(&mut replay, &vp, Some(&parent(2, 2, [0x22; 32]))),
+                Ok(Some(LockStatus::Locked))
+            );
+            assert_eq!(replay.ldf.last_lock_hash(), signed.ldf.last_lock_hash());
+            assert_eq!(replay.ldf.ladder, signed.ldf.ladder);
+            assert_eq!(replay.work, signed.work);
+        }
+
+        #[test]
+        fn a_pruned_lock_is_held_to_every_rule_but_its_signature() {
+            let mut l = lanes_with_seats();
+            let lock = sign_lock(&mut l, 2, [0x22; 32]);
+            let pruned = lock.without_signature();
+            // A lock gossiped or carried by a fresh block is checked with its
+            // signature: the pruned form, or a signed lock with a kept stub,
+            // does not verify.
+            assert_eq!(
+                l.ldf.check_lock(&l.work, &pruned),
+                Err(E::Lock(LockError::BadSignature))
+            );
+            let mut both = lock.clone();
+            both.pruned = pruned.pruned;
+            assert_eq!(
+                l.ldf.check_lock(&l.work, &both),
+                Err(E::Lock(LockError::BadSignature))
+            );
+            // A kept hash other than the header's is refused.
+            let header = view(&l, 3, 3, Some(&pruned));
+            let mut forged = pruned.clone();
+            forged.pruned = pruned
+                .pruned
+                .map(|kept| super::super::lock::PrunedSignature {
+                    hash: [9; 32],
+                    ..kept
+                });
+            let mut v = header;
+            v.parent_lock = Some(&forged);
+            assert_eq!(
+                apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))),
+                Err(E::HeaderMismatch("parent_lock_hash"))
+            );
+            // A leader the lock order does not rank is refused.
+            let mut stranger = pruned.clone();
+            stranger.leader = [0xee; 32];
+            let mut v = header;
+            v.parent_lock = Some(&stranger);
+            assert!(apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))).is_err());
             assert_eq!(l.ldf.last_lock_hash(), [0; 32]);
         }
 

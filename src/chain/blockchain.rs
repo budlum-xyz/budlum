@@ -6417,6 +6417,27 @@ impl Blockchain {
     /// Apply the block lock rule (T0): flags, next set commitments and the
     /// lane B lock over the parent, if the block carries one. The parent is
     /// the last block of `preceding_chain` when it links to `block`.
+    /// The witness section rules of a block: it fits the witness budget,
+    /// and the lock it carries keeps its signature unless the block's
+    /// witnesses were pruned where pruning is trusted (`witness_pruned`). A
+    /// pruned lock is replayed on its kept leaf and hash, so a block door
+    /// that let one through from anywhere else would skip the lock's
+    /// signature.
+    fn check_block_witness_section(block: &Block, witness_pruned: bool) -> Result<(), String> {
+        use crate::consensus::budget::{BlockBudget, Section};
+        if !witness_pruned && block.carries_pruned_lock() {
+            return Err("the block lock carries no signature".into());
+        }
+        BlockBudget::new()
+            .charge(Section::Witness, block.witness_section_bytes())
+            .map_err(|_| {
+                format!(
+                    "the witness section ({} bytes) is over the witness budget",
+                    block.witness_section_bytes()
+                )
+            })
+    }
+
     fn apply_block_lock(
         state: &mut AccountState,
         block: &Block,
@@ -7607,6 +7628,7 @@ impl Blockchain {
         if !witness_pruned && !block.witness_root_is_valid() {
             return Err("witness_root mismatch or missing".into());
         }
+        Self::check_block_witness_section(&block, witness_pruned)?;
 
         let expected_hash = block.calculate_hash();
         if block.hash != expected_hash {
@@ -7995,6 +8017,8 @@ impl Blockchain {
                     block.index
                 ));
             }
+            Self::check_block_witness_section(block, witness_pruned)
+                .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
             self.consensus
                 .full_validate(block, &chain[..index], &state)
                 .map_err(|error| {
@@ -11225,6 +11249,45 @@ mod tests {
         assert!(chain
             .check_pruned_segment_witness_policy(&[complete], finalized_tip)
             .is_ok());
+    }
+
+    #[test]
+    fn a_lock_without_its_signature_passes_only_a_pruned_block_door() {
+        use crate::consensus::ldf::lock::BlockLock;
+        let lock = BlockLock {
+            chain_id: 45_262,
+            height: 1,
+            round: 0,
+            proposal_commit: [1; 32],
+            parent_lock_hash: [0; 32],
+            ladder_index: 1,
+            ladder_value: [2; 32],
+            rank: 0,
+            leader: [3; 32],
+            hcle_reveal: [4; 32],
+            signature: vec![0, 0, 0, 5, 9, 9, 9, 9],
+            pruned: None,
+        };
+        let mut block = Block::new(2, "00".repeat(32), vec![]);
+        block.parent_lock = Some(lock.clone());
+        assert!(!block.witness_is_stripped());
+        assert_eq!(block.witness_section_bytes(), lock.record_bytes());
+        assert!(Blockchain::check_block_witness_section(&block, false).is_ok());
+
+        let pruned = block.without_witnesses();
+        assert!(pruned.carries_pruned_lock() && pruned.witness_is_stripped());
+        let kept = pruned.parent_lock.as_ref().and_then(|l| l.pruned).unwrap();
+        assert_eq!((kept.leaf, kept.hash), (5, lock.hash()));
+        assert!(Blockchain::check_block_witness_section(&pruned, false).is_err());
+        assert!(Blockchain::check_block_witness_section(&pruned, true).is_ok());
+
+        // The witness section is bounded by the witness budget.
+        let mut tx = Transaction::new(Address::from([1; 32]), Address::from([2; 32]), 1, vec![]);
+        tx.signature = Some(vec![7; crate::consensus::budget::WITNESS_BUDGET_BYTES]);
+        let heavy = Block::new(3, "00".repeat(32), vec![tx]);
+        assert!(heavy.witness_section_bytes() > crate::consensus::budget::WITNESS_BUDGET_BYTES);
+        assert!(Blockchain::check_block_witness_section(&heavy, false).is_err());
+        assert!(Blockchain::check_block_witness_section(&heavy, true).is_err());
     }
 
     /// testnet item 8: the reward pool is paid only when the genesis flag

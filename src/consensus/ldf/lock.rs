@@ -29,6 +29,14 @@
 //! * **Penalties.** Two locks by one leader for one `(height, round)` with
 //!   different commitments are lock equivocation ([`LockEquivocation`]):
 //!   [`LOCK_EQUIVOCATION_SLASH_BPS`] of the bond is burned.
+//! * **Size and pruning.** A lock record is about 2.4 KB, nearly all of it
+//!   the LMS signature. The block that carries it charges it to the witness
+//!   budget ([`crate::consensus::budget::WITNESS_BUDGET_BYTES`]). Once the
+//!   block is final and past the retention window its witnesses are pruned:
+//!   the lock keeps its LMS leaf and its hash ([`PrunedSignature`]) and the
+//!   header's lock and ladder fields stay for good. A pruned lock is
+//!   replayed on every rule but its signature, and only where the block's
+//!   witnesses were pruned.
 //! * **Reward share.** The work lane takes
 //!   [`super::params::LdfParams::work_share_of_consensus_bps`] of the
 //!   consensus reward and `work_fee_share_bps` of the fees ([`split_reward`]).
@@ -38,7 +46,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::lanes::{work_hcle_opens, CommitteeSeat, LaneSet};
+use super::lanes::{work_hcle_opens, CommitteeSeat, LaneMember, LaneSet};
 use super::params::LdfParams;
 use super::sig::Lane;
 
@@ -195,8 +203,24 @@ pub struct BlockLock {
     pub leader: [u8; 32],
     /// The opened link of the leader's HCLE chain.
     pub hcle_reveal: [u8; 32],
-    /// The leader's LMS signature over [`BlockLock::message`].
+    /// The leader's LMS signature over [`BlockLock::message`]. Empty once the
+    /// lock is pruned.
     pub signature: Vec<u8>,
+    /// What a pruned lock keeps of its signature; `None` on a signed lock.
+    #[serde(default)]
+    pub pruned: Option<PrunedSignature>,
+}
+
+/// What a lock keeps of its signature once the witnesses of its block are
+/// pruned: the LMS leaf the signature used and the lock hash it gave. The
+/// header's ladder fields stay for good; the signature, nearly all of the
+/// record, goes with the witnesses after the retention window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedSignature {
+    /// The LMS leaf (`q`) the signature used.
+    pub leaf: u32,
+    /// [`BlockLock::hash`] of the signed lock.
+    pub hash: [u8; 32],
 }
 
 /// Why a lock was refused.
@@ -238,6 +262,57 @@ impl BlockLock {
         m.extend_from_slice(&self.leader);
         m.extend_from_slice(&self.hcle_reveal);
         m
+    }
+
+    /// The bytes this lock record takes in the witness section of the block
+    /// that carries it: its binary encoding.
+    #[must_use]
+    pub fn record_bytes(&self) -> usize {
+        bincode::serialized_size(self)
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Whether this is a pruned lock: no signature, the kept leaf and hash
+    /// instead.
+    #[must_use]
+    pub fn is_pruned(&self) -> bool {
+        self.signature.is_empty() && self.pruned.is_some()
+    }
+
+    /// This lock with its signature pruned: the LMS leaf (the first four
+    /// bytes of the signature, RFC 8554 `q`) and the lock hash are kept. A
+    /// lock already pruned, or one without a signature to read, comes back
+    /// unchanged.
+    #[must_use]
+    pub fn without_signature(&self) -> Self {
+        let leaf = self
+            .signature
+            .get(..4)
+            .and_then(|q| <[u8; 4]>::try_from(q).ok())
+            .map(u32::from_be_bytes);
+        match leaf {
+            Some(leaf) if self.pruned.is_none() => Self {
+                signature: Vec::new(),
+                pruned: Some(PrunedSignature {
+                    leaf,
+                    hash: self.hash(),
+                }),
+                ..self.clone()
+            },
+            _ => self.clone(),
+        }
+    }
+
+    /// The lock hash this record stands for: [`Self::hash`] of a signed lock,
+    /// the kept hash of a pruned one.
+    #[must_use]
+    pub fn record_hash(&self) -> [u8; 32] {
+        match self.pruned {
+            Some(kept) if self.signature.is_empty() => kept.hash,
+            _ => self.hash(),
+        }
     }
 
     /// The lock hash: the next block's `parent_lock_hash`.
@@ -331,6 +406,48 @@ pub fn verify_lock(
     ctx: &LockContext<'_>,
     hcle_commitment: &[u8; 32],
 ) -> Result<u32, LockError> {
+    if lock.pruned.is_some() {
+        return Err(LockError::BadSignature);
+    }
+    let member = verify_lock_fields(lock, ctx, hcle_commitment)?;
+    match member
+        .key
+        .verify(lock.height, &lock.message(), &lock.signature)
+    {
+        Ok(Some(leaf)) => Ok(leaf),
+        _ => Err(LockError::BadSignature),
+    }
+}
+
+/// Verify a pruned `lock` on every rule but its signature, and return what
+/// it kept. The signature was checked when its block was first accepted;
+/// only a block whose witnesses were pruned (by this node, or inside a
+/// segment a finality certificate ends, whose state roots still bind every
+/// field kept here) is replayed this way.
+///
+/// # Errors
+///
+/// [`LockError::BadSignature`] for a lock that is not a pruned one, and the
+/// errors of [`verify_lock`] for its other rules.
+pub fn verify_pruned_lock(
+    lock: &BlockLock,
+    ctx: &LockContext<'_>,
+    hcle_commitment: &[u8; 32],
+) -> Result<PrunedSignature, LockError> {
+    let kept = lock
+        .pruned
+        .filter(|_| lock.signature.is_empty())
+        .ok_or(LockError::BadSignature)?;
+    verify_lock_fields(lock, ctx, hcle_commitment)?;
+    Ok(kept)
+}
+
+/// Every lock rule but the signature; returns the leader's committee entry.
+fn verify_lock_fields<'c>(
+    lock: &BlockLock,
+    ctx: &LockContext<'c>,
+    hcle_commitment: &[u8; 32],
+) -> Result<&'c LaneMember, LockError> {
     let order = lock_order(
         ctx.committee,
         ctx.randomness,
@@ -356,17 +473,9 @@ pub fn verify_lock(
     if !work_hcle_opens(&lock.leader, hcle_commitment, &lock.hcle_reveal) {
         return Err(LockError::HcleMismatch);
     }
-    let member = ctx
-        .committee_set
+    ctx.committee_set
         .get(&lock.leader)
-        .ok_or(LockError::UnknownLeader)?;
-    match member
-        .key
-        .verify(lock.height, &lock.message(), &lock.signature)
-    {
-        Ok(Some(leaf)) => Ok(leaf),
-        _ => Err(LockError::BadSignature),
-    }
+        .ok_or(LockError::UnknownLeader)
 }
 
 /// The lock state a block is accepted in.
@@ -591,6 +700,7 @@ mod tests {
             leader,
             hcle_reveal: [leader[0]; 32],
             signature: Vec::new(),
+            pruned: None,
         };
         lock.signature = f
             .signers
