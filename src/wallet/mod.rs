@@ -7,10 +7,10 @@
 //! key file and its own hash key; the root key that adds and removes devices
 //! is derived from the entropy only when a policy change is signed.
 //!
-//! A device spends one leaf of its hash key per signature. The key file has a
-//! sign-once store beside it (`<key file>.leaf`): the next leaf is written
-//! there before a signature is made, so a crash or a second process never
-//! signs the same leaf twice.
+//! A device spends one leaf of its hash key per signature. The key file is
+//! its own sign-once store: the next leaf is written into the file, durably
+//! and by an atomic replace, before a signature is made, so a crash or a
+//! second process never signs the same leaf twice.
 //!
 //! A version 1 file (the V5, ML-DSA-87 only address) is still opened for
 //! devnet and cannot sign on a public network. A version 2 file named an
@@ -251,48 +251,29 @@ pub fn policy_account_from_entropy(
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
 }
 
-/// The sign-once store of a key file: `<key file>.leaf`.
-#[must_use]
-pub fn leaf_store_path(key_file: &std::path::Path) -> std::path::PathBuf {
-    let mut name = key_file.as_os_str().to_owned();
-    name.push(".leaf");
-    std::path::PathBuf::from(name)
-}
-
-/// The next leaf a sign-once store holds; zero when there is no store yet.
+/// Reserve the next leaf in the key file at `path`: the larger of
+/// `at_least` and the counter the file holds, refused at `limit` (the
+/// device's leaf count). The leaf after it is written into the file before
+/// the leaf is returned, so it is never handed out again.
 ///
 /// # Errors
 ///
-/// An unreadable store or one that does not hold a number.
-pub fn read_leaf_store(path: &std::path::Path) -> Result<u32, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("{} does not hold a leaf number", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+/// An unreadable file, a spent tree, or a write that did not complete: the
+/// caller must not sign then.
+pub fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32, String> {
+    let mut file = KeyFile::read(path)?;
+    let leaf = file.next_leaf.max(at_least);
+    if leaf >= limit {
+        return Err(
+            "this device's hash key is spent: add a fresh device with `bud wallet device add`"
+                .into(),
+        );
     }
-}
-
-/// Write `next_leaf` to a sign-once store: a temporary file, synced, then
-/// renamed over the store, so the store holds either the old or the new
-/// number and never a torn one.
-///
-/// # Errors
-///
-/// Any write, sync or rename failure: the caller must not sign then.
-pub fn write_leaf_store(path: &std::path::Path, next_leaf: u32) -> Result<(), String> {
-    use std::io::Write as _;
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
-    let mut file =
-        std::fs::File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    file.write_all(format!("{next_leaf}\n").as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    file.next_leaf = leaf
+        .checked_add(1)
+        .ok_or_else(|| String::from("leaf counter overflow"))?;
+    file.replace(path)?;
+    Ok(leaf)
 }
 
 /// One device of a policy account, ready to sign: its signer and the next
@@ -302,7 +283,7 @@ pub struct PolicyKey {
     address: Address,
     device: crate::crypto::auth_policy::DeviceKey,
     state: std::sync::Mutex<PolicyKeyState>,
-    leaf_store: Option<std::path::PathBuf>,
+    key_file: Option<std::path::PathBuf>,
 }
 
 struct PolicyKeyState {
@@ -311,13 +292,13 @@ struct PolicyKeyState {
 }
 
 impl PolicyKey {
-    /// A key over `account`, continuing at `next_leaf`. With a store, every
-    /// signature first writes the leaf after it there.
+    /// A key over `account`, continuing at `next_leaf`. With a key file,
+    /// every signature first writes the leaf after it into the file.
     #[must_use]
     pub fn new(
         account: crate::crypto::key_derivation::PolicyAccount,
         next_leaf: u32,
-        leaf_store: Option<std::path::PathBuf>,
+        key_file: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             address: Address::from(account.address),
@@ -326,7 +307,7 @@ impl PolicyKey {
                 signer: account.signer,
                 next_leaf,
             }),
-            leaf_store,
+            key_file,
         }
     }
 
@@ -342,31 +323,30 @@ impl PolicyKey {
         self.device
     }
 
-    /// Sign `tx` with the next leaf, after the store has recorded it spent.
+    /// Sign `tx` with the next leaf, after the key file has recorded it
+    /// spent.
     ///
     /// # Errors
     ///
-    /// A store that cannot be written, a spent tree, or a component that
+    /// A key file that cannot be written, a spent tree, or a component that
     /// cannot sign.
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| String::from("the signing key lock is poisoned"))?;
-        let leaf = state.next_leaf;
-        if leaf >= self.device.row.leaves() {
-            return Err(
+        let limit = self.device.row.leaves();
+        let leaf = match &self.key_file {
+            Some(path) => reserve_leaf(path, state.next_leaf, limit)?,
+            None if state.next_leaf < limit => state.next_leaf,
+            None => return Err(
                 "this device's hash key is spent: add a fresh device with `bud wallet device add`"
                     .into(),
-            );
-        }
-        let next = leaf
+            ),
+        };
+        state.next_leaf = leaf
             .checked_add(1)
             .ok_or_else(|| String::from("leaf counter overflow"))?;
-        if let Some(store) = &self.leaf_store {
-            write_leaf_store(store, next)?;
-        }
-        state.next_leaf = next;
         let mut rnd = [0u8; 32];
         {
             use rand::Rng;
@@ -469,11 +449,12 @@ impl SigningKey {
     }
 
     /// The key of an opened key file: the device it names, resumed at the
-    /// leaf its sign-once store holds.
+    /// leaf the file holds. Every signature records its leaf in the file at
+    /// `key_file` first.
     ///
     /// # Errors
     ///
-    /// An unreadable store or a key component that cannot be derived.
+    /// A key component that cannot be derived.
     pub fn from_key_file(
         file: &KeyFile,
         entropy: &[u8; 32],
@@ -482,14 +463,12 @@ impl SigningKey {
         if file.is_legacy() {
             return Ok(Self::V5(keypair_from_entropy(entropy)));
         }
-        let store = leaf_store_path(key_file);
-        let next_leaf = read_leaf_store(&store)?;
-        let account = policy_account_from_entropy(entropy, file.device, next_leaf)
+        let account = policy_account_from_entropy(entropy, file.device, file.next_leaf)
             .map_err(|e| e.to_string())?;
         Ok(Self::Policy(Box::new(PolicyKey::new(
             account,
-            next_leaf,
-            Some(store),
+            file.next_leaf,
+            Some(key_file.to_path_buf()),
         ))))
     }
 
@@ -537,6 +516,10 @@ pub struct KeyFile {
     /// its own hash key, so two devices never spend one leaf.
     #[serde(default)]
     pub device: u32,
+    /// The next unused leaf of the device's hash key. The stateful counter
+    /// lives in the key file itself and is written before every signature.
+    #[serde(default)]
+    pub next_leaf: u32,
 }
 
 impl KeyFile {
@@ -589,7 +572,61 @@ impl KeyFile {
             ciphertext: hex::encode(ciphertext),
             address: Address::from(policy_account_from_entropy(entropy, 0, 0)?.address).to_hex(),
             device,
+            next_leaf: 0,
         })
+    }
+
+    /// Read the key file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable file or one that is not a key file.
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not a wallet key file: {e}", path.display()))
+    }
+
+    /// Replace the key file at `path` with this one, crash-safe: a sibling
+    /// file (owner-only) is written and synced, then renamed over `path`,
+    /// so the file on disk is always either the old or the new one whole.
+    ///
+    /// # Errors
+    ///
+    /// Any write, sync or rename failure.
+    pub fn replace(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write as _;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        handle
+            .write_all(json.as_bytes())
+            .and_then(|()| handle.write_all(b"\n"))
+            .and_then(|()| handle.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(dir) {
+                // A directory sync makes the rename durable where the
+                // platform supports it; where it does not, the rename alone
+                // still never leaves a torn file.
+                drop(dir.sync_all());
+            }
+        }
+        Ok(())
     }
 
     /// Whether this file holds a legacy V5 wallet (address of the ML-DSA-87
@@ -854,6 +891,7 @@ mod tests {
         let path = dir.path().join("wallet.json");
         let entropy = [0x33u8; 32];
         let file = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
+        file.replace(&path).expect("writes");
         let key = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
         let mut tx = Transaction::new_with_chain_id(
             Address::zero(),
@@ -869,20 +907,25 @@ mod tests {
         assert!(tx.verify());
         assert_eq!(tx.from, key.address());
         assert_eq!(tx.policy_witness().map(|(_, leaf)| leaf), Some(0));
-        assert_eq!(read_leaf_store(&leaf_store_path(&path)), Ok(1));
+        let stored = KeyFile::read(&path).expect("reads");
+        assert_eq!(stored.next_leaf, 1);
+        assert_eq!(stored.open("password1234").expect("still opens"), entropy);
 
-        // A second process opening the same file continues past the store.
+        // A second process that opened the file before the first signed
+        // continues past the counter the file holds now.
         let again = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
         let mut next = tx.clone();
         next.nonce = 1;
         again.sign(&mut next).expect("signs");
         assert_eq!(next.policy_witness().map(|(_, leaf)| leaf), Some(1));
-        assert_eq!(read_leaf_store(&leaf_store_path(&path)), Ok(2));
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 2);
+        assert!(!dir.path().join("wallet.json.tmp").exists());
 
         // Another device of the same account has its own key and address.
         let second = KeyFile::seal_device(&entropy, "password1234", 2, 1).expect("seals");
         assert_eq!(second.address, file.address);
         let other_path = dir.path().join("phone.json");
+        second.replace(&other_path).expect("writes");
         let phone = SigningKey::from_key_file(&second, &entropy, &other_path).expect("opens");
         let mut from_phone = tx.clone();
         phone.sign(&mut from_phone).expect("signs");

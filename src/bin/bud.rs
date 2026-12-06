@@ -2920,10 +2920,7 @@ fn write_new_key_file(
 }
 
 fn read_key_file(path: &std::path::Path) -> Result<budlum_core::wallet::KeyFile, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("{} is not a wallet key file: {e}", path.display()))
+    budlum_core::wallet::KeyFile::read(path)
 }
 
 fn run_wallet_create(

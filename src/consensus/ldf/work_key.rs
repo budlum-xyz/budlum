@@ -4,9 +4,9 @@
 //! The key file names the member and its seed; the environment names the
 //! file ([`WORK_LANE_KEY_FILE_ENV`]), never the config or a log. The LMS
 //! identifier and the HCLE seed are derived from the seed under their own
-//! tags. The next unused leaf lives beside the key file (`<file>.leaf`) and
-//! is written before every signature, so a restart never signs with a leaf
-//! it already spent.
+//! tags. The next unused leaf lives in the key file itself (its `next_leaf`
+//! line) and is written, by a crash-safe replace of the whole file, before
+//! every signature, so a restart never signs with a leaf it already spent.
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,8 @@ pub struct WorkLaneKey {
     pub signer: LaneSigner,
     /// The member's HCLE chain.
     pub hcle: WorkHcleChain,
-    /// The sign-once store.
+    /// The sign-once store: the key file, whose `next_leaf` line holds the
+    /// counter.
     pub counter_path: PathBuf,
 }
 
@@ -59,46 +60,48 @@ pub fn hcle_seed(seed: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_WORK_HCLE_SEED_V1", seed])
 }
 
-/// The sign-once store of `key_file`.
-#[must_use]
-pub fn counter_path(key_file: &Path) -> PathBuf {
-    let mut name = key_file.as_os_str().to_owned();
-    name.push(".leaf");
-    PathBuf::from(name)
+fn field_name(line: &str) -> Option<&str> {
+    line.split_once('=').map(|(k, _)| k.trim())
 }
 
-/// Read the next unused leaf from the store; zero when there is none yet.
-///
-/// # Errors
-///
-/// A store that exists but does not hold a number.
-pub fn read_next_leaf(path: &Path) -> Result<u32, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("the leaf store {} does not hold a number", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(format!(
-            "cannot read the leaf store {}: {e}",
-            path.display()
-        )),
-    }
-}
-
-/// Write `next` to the store durably (write, sync, rename).
+/// Write `next` into the key file at `path` durably: the file is rewritten
+/// whole to an owner-only sibling, synced, and renamed over itself, so it is
+/// always either the old or the new file. The counter never moves back: a
+/// lower `next` than the file holds keeps the file's.
 ///
 /// # Errors
 ///
 /// Any I/O error: the caller must not sign then.
 pub fn write_next_leaf(path: &Path, next: u32) -> std::io::Result<()> {
     use std::io::Write;
+    let text = std::fs::read_to_string(path)?;
+    let mut stored = 0u32;
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if field_name(line) == Some("next_leaf") {
+            stored = line
+                .split_once('=')
+                .and_then(|(_, v)| v.trim().parse().ok())
+                .unwrap_or(0);
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!("next_leaf={}\n", next.max(stored)));
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(next.to_string().as_bytes())?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        f.write_all(out.as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)
@@ -107,15 +110,17 @@ pub fn write_next_leaf(path: &Path, next: u32) -> std::io::Result<()> {
 /// Load the key file at `path`.
 ///
 /// The file holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
-/// `height=<5|10|15>` (15 by default), one per line.
+/// `height=<5|10|15>` (15 by default) and `next_leaf=<n>` (0 by default),
+/// one per line.
 ///
 /// # Errors
 ///
-/// An unreadable or malformed file, or an unreadable leaf store.
+/// An unreadable or malformed file.
 pub fn load(path: &Path) -> Result<WorkLaneKey, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the work-lane key file {}: {e}", path.display()))?;
     let (mut member, mut seed, mut height) = (None, None, LmsHeight::H15);
+    let mut next_leaf = 0u32;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (k, v) = line
             .split_once('=')
@@ -131,13 +136,18 @@ pub fn load(path: &Path) -> Result<WorkLaneKey, String> {
                     other => return Err(format!("unknown LMS height {other}")),
                 }
             }
+            "next_leaf" => {
+                next_leaf = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| String::from("the work-lane key next_leaf is not a number"))?;
+            }
             other => return Err(format!("unknown work-lane key field {other}")),
         }
     }
     let member = member.ok_or("the work-lane key file names no member")?;
     let seed = seed.ok_or("the work-lane key file holds no seed")?;
-    let counter_path = counter_path(path);
-    let next_leaf = read_next_leaf(&counter_path)?;
+    let counter_path = path.to_path_buf();
     Ok(WorkLaneKey {
         member,
         signer: LaneSigner::lms_resume(height, seed, lms_identifier(&seed), next_leaf),
@@ -169,6 +179,14 @@ mod tests {
         write_next_leaf(&key.counter_path, 7).unwrap();
         let again = load(&path).unwrap();
         assert_eq!(again.signer.next_leaf(), Some(7));
+        // The counter lives in the key file and never moves back.
+        assert_eq!(key.counter_path, path);
+        write_next_leaf(&path, 3).unwrap();
+        assert_eq!(load(&path).unwrap().signer.next_leaf(), Some(7));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("next_leaf=7"));
+        assert!(!dir.path().join("work.key.tmp").exists());
         assert_eq!(again.signer.key(), key.signer.key());
         assert_eq!(again.hcle.commitment(), key.hcle.commitment());
     }
