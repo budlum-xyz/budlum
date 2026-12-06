@@ -5,6 +5,10 @@
 //! keeps them for the retention window, which must stay longer than the
 //! proof deadline so that an epoch whose proof is missed can fall back to
 //! an open blob.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,14 +22,25 @@ pub const TAG_EPOCH_BLOB: &[u8] = b"BDLM_LDF_COMMIT_ROOT_V1";
 /// Openings by height, then by `(voter, phase)`. Ordered: consensus data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpeningStore {
-    by_height: BTreeMap<u64, BTreeMap<(u32, VotePhase), VoteOpening>>,
+    by_height: BTreeMap<u64, HeightOpenings>,
+}
+
+/// The openings of one height, by `(voter, phase)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct HeightOpenings {
+    #[serde(with = "crate::core::map_keys")]
+    slots: BTreeMap<(u32, VotePhase), VoteOpening>,
 }
 
 impl OpeningStore {
     /// Keep a verified opening. A second opening for the same slot is not
     /// stored: it is evidence, handled by the caller.
     pub fn insert(&mut self, opening: VoteOpening) -> bool {
-        let slot = self.by_height.entry(opening.checkpoint_height).or_default();
+        let slot = &mut self
+            .by_height
+            .entry(opening.checkpoint_height)
+            .or_default()
+            .slots;
         let key = (opening.voter, opening.phase);
         if slot.contains_key(&key) {
             return false;
@@ -37,7 +52,7 @@ impl OpeningStore {
     /// An opening.
     #[must_use]
     pub fn get(&self, height: u64, voter: u32, phase: VotePhase) -> Option<&VoteOpening> {
-        self.by_height.get(&height)?.get(&(voter, phase))
+        self.by_height.get(&height)?.slots.get(&(voter, phase))
     }
 
     /// The precommit openings at `height`, by voter.
@@ -46,7 +61,8 @@ impl OpeningStore {
         self.by_height
             .get(&height)
             .map(|m| {
-                m.iter()
+                m.slots
+                    .iter()
                     .filter(|((_, p), _)| *p == VotePhase::Precommit)
                     .map(|((v, _), o)| (*v, o.clone()))
                     .collect()
@@ -75,6 +91,7 @@ pub struct EpochBlob {
     /// The epoch.
     pub epoch: u64,
     /// Openings by `(checkpoint height, voter)`.
+    #[serde(with = "crate::core::map_keys")]
     pub openings: BTreeMap<(u64, u32), VoteOpening>,
 }
 

@@ -7,6 +7,10 @@
 //! the bond. Work credit only arises from protocol-assigned tasks (a lock
 //! that entered the ledger, an attestation that entered the ledger, an
 //! accepted proof task); user-originated tasks never produce credit.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,8 +106,10 @@ impl CreditTask {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneRegistry {
     signing: BTreeSet<[u8; 32]>,
+    #[serde(with = "crate::core::map_keys")]
     work: BTreeMap<[u8; 32], WorkValidator>,
     /// Lane changes waiting for the next epoch boundary.
+    #[serde(with = "crate::core::map_keys")]
     pending_changes: BTreeMap<[u8; 32], (Lane, u64)>,
 }
 
@@ -274,12 +280,6 @@ impl LaneRegistry {
             })
             .collect()
     }
-
-    /// The number of work-lane validators.
-    #[must_use]
-    pub fn work_len(&self) -> usize {
-        self.work.len()
-    }
 }
 
 /// The next link of a work-lane hash chain (SHA-256).
@@ -367,7 +367,9 @@ pub fn draw_committee(
         );
         draw = draw.saturating_add(1);
         let mut wide = [0u8; 16];
-        wide.copy_from_slice(&r[..16]);
+        for (slot, byte) in wide.iter_mut().zip(r.iter()) {
+            *slot = *byte;
+        }
         let mut point = u128::from_be_bytes(wide) % total;
         let mut chosen = 0usize;
         for (i, (_, b)) in pool.iter().enumerate() {
@@ -377,7 +379,10 @@ pub fn draw_committee(
             }
             point -= *b;
         }
-        let who = *pool[chosen].0;
+        let Some(&(who, _)) = pool.get(chosen) else {
+            break;
+        };
+        let who = *who;
         out.push(who);
         let h = held.entry(who).or_insert(0);
         *h += 1;

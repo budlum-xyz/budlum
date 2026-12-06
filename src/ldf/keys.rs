@@ -15,6 +15,10 @@
 //!
 //! The root key's signature is checked by the account path
 //! (`src/crypto/auth_policy.rs`); this registry receives its verdict.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -153,6 +157,7 @@ pub struct KeyRecord {
 /// The signing lane's key registry. Ordered: consensus data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRegistry {
+    #[serde(with = "crate::core::map_keys")]
     records: BTreeMap<[u8; 32], KeyRecord>,
 }
 

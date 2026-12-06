@@ -273,9 +273,9 @@ steps a proof, so proof compression of lattice signatures stopped being a target
 of the aggregation proof tree is named by a label and its objects are verified natively.
 
 The sr25519 VRF is gone from the consensus key registration, the validator record, the seat
-fields and the key file. A proposer elects itself only with its Filiz Chain (the hash-chain
-leader election): a genesis validator's chain head is part of its genesis record and active
-from the first block, and a later validator registers one with its seat or `RegisterFiliz`.
+fields and the key file. A proposer elects itself only with its leader chain (the hash chain
+leader election, HCLE): a genesis validator's chain head is part of its genesis record and active
+from the first block, and a later validator registers one with its seat or the leader chain registration transaction.
 
 Not yet done, in this order of dependence: the block-header fields of the lock and
 `GlobalBlockHeader` version 12; the node running both lanes; the reduction of the separate

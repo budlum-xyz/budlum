@@ -134,15 +134,18 @@ pub enum SchemeFamily {
 
 /// Identifiers taken out of the table for good. A burned identifier is never
 /// registered again, so an old object can never be read under a new scheme.
+/// exposed for: auditors and the registry tests that read the burned ids.
 pub const BURNED_SCHEME_IDS: &[u16] = &[0x0003, 0x0101, 0x0201, 0x0301, 0x0302, 0x0401];
 
 /// Identifiers on their way to the burned list. ML-DSA-65 (`0x0102`) stays
 /// only as the post-quantum half of the validator composite block signature
 /// until the BPQS-2 proposal signature replaces it; it is then burned like
 /// the rest and never registered again.
+/// exposed for: auditors and the registry tests that read the retiring ids.
 pub const RETIRING_SCHEME_IDS: &[u16] = &[0x0102];
 
 /// Whether `id` is burned.
+/// exposed for: governance tooling that refuses a burned id before a proposal is filed.
 #[must_use]
 pub fn is_burned(id: SchemeId) -> bool {
     BURNED_SCHEME_IDS.contains(&id.0)

@@ -13,6 +13,9 @@
 //!
 //! Eras form a second chain over the era master seeds, so the master of a
 //! finished era is erased with the era.
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use zeroize::Zeroize;
 

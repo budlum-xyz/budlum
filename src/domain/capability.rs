@@ -75,6 +75,7 @@ pub fn kind_key(kind: &ConsensusKind) -> KindKey {
 /// custom kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySet {
+    #[serde(with = "crate::core::map_keys")]
     adapters: BTreeMap<[u8; 32], [u8; 32]>,
 }
 
@@ -111,6 +112,7 @@ pub struct CapableValidator {
 /// The capability registry: consensus data, ordered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRegistry {
+    #[serde(with = "crate::core::map_keys")]
     validators: BTreeMap<[u8; 32], CapableValidator>,
 }
 
@@ -259,25 +261,23 @@ impl PendingCommitment {
     /// weight; lapsed after the deadline otherwise.
     #[must_use]
     pub fn status(&self, registry: &CapabilityRegistry, epoch: u64) -> AcceptanceStatus {
-        let mut capable = [0u64; 2];
-        let mut attested = [0u64; 2];
-        let mut totals = [0u64; 2];
-        for (slot, lane) in [Lane::Signing, Lane::Work].into_iter().enumerate() {
-            totals[slot] = registry.lane_total(lane);
-            capable[slot] = registry.lane_weight(lane, |_, v| {
+        let [signing, work] = [Lane::Signing, Lane::Work].map(|lane| {
+            let total = registry.lane_total(lane);
+            let capable = registry.lane_weight(lane, |_, v| {
                 v.capabilities.runs(self.kind, &self.adapter_digest)
             });
-            attested[slot] = registry.lane_weight(lane, |id, v| {
+            let attested = registry.lane_weight(lane, |id, v| {
                 self.attesters.contains(id) && v.capabilities.runs(self.kind, &self.adapter_digest)
             });
-        }
-        let both = (0..2).all(|slot| {
-            totals[slot] > 0 && u128::from(attested[slot]) * 3 >= u128::from(totals[slot]) * 2
+            (total, capable, attested)
+        });
+        let both = [signing, work].iter().all(|&(total, _, attested)| {
+            total > 0 && u128::from(attested) * 3 >= u128::from(total) * 2
         });
         if both {
             AcceptanceStatus::Accepted {
-                signing_capable_bps: share_bps(capable[0], totals[0]),
-                work_capable_bps: share_bps(capable[1], totals[1]),
+                signing_capable_bps: share_bps(signing.1, signing.0),
+                work_capable_bps: share_bps(work.1, work.0),
             }
         } else if epoch > self.deadline_epoch {
             AcceptanceStatus::Lapsed

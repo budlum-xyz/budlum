@@ -9,7 +9,7 @@ D-Web Passport|9|78
 DeEd|12|31
 Developer OS|0|0
 Filiz (faucet)|1|14
-Filiz (leader election)|11|221
+Filiz (leader election)|11|213
 Fotosentez|6|14
 GT-1|0|0
 Gonca|0|0
@@ -20,9 +20,9 @@ Liquid storage|0|0
 Living Threshold|6|16
 Mikoriza|19|65
 Mobile Self|10|69
-PUL|12|98
-Pollen|62|725
-Regeneration|26|106
+PUL|12|97
+Pollen|62|722
+Regeneration|24|103
 Sera|0|0
 Tarif|51|1408
 Universal Gateway|4|7

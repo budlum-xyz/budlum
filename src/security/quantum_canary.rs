@@ -139,12 +139,14 @@ impl AlarmKind {
     /// Whether this is a break of a hash-based signature: double-signature
     /// slashes are then suspended, because a forged second opening would
     /// look exactly like one.
+    /// WIRING: the hash-family alarm path reads it once the canary drives the lanes.
     #[must_use]
     pub const fn is_hash_signature_break(self) -> bool {
         matches!(self, Self::SlhDsaBreak | Self::Bpqs2Break | Self::LmsBreak)
     }
 
     /// Whether this is a hash-function break of either family.
+    /// WIRING: the hash-family alarm path reads it once the canary drives the lanes.
     #[must_use]
     pub const fn is_hash_break(self) -> bool {
         matches!(self, Self::ShakeKeccakBreak | Self::Sha2Break)
@@ -782,7 +784,7 @@ impl QuantumAlarmState {
 
     /// The breaks that are not a curve falling.
     #[must_use]
-    pub fn kinds(&self) -> &BTreeSet<AlarmKind> {
+    fn kinds(&self) -> &BTreeSet<AlarmKind> {
         &self.kinds
     }
 

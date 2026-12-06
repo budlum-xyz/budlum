@@ -5,6 +5,10 @@
 //! commitment root and knowing the checkpoint and its ancestors are valid
 //! and locked. The attestation names the signing lane's commitment root, so
 //! the work lane signs the signing lane's state (mutual lock, S2).
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 

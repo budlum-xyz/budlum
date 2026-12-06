@@ -196,7 +196,7 @@ impl PoSEngine {
                 )
             })?;
             derived = keys
-                .filiz_chain(chain_id)
+                .leader_chain(chain_id)
                 .map_err(|e| ConsensusError(e.to_string()))?;
             &derived
         };
@@ -688,7 +688,7 @@ impl PoSEngine {
                             // output is bound to the seed of this round. A
                             // validator with no active chain is not elected.
                             let reveal = filiz_reveal.ok_or_else(|| {
-                                ConsensusError("No active Filiz Chain for this validator".into())
+                                ConsensusError("No active leader chain for this validator".into())
                             })?;
                             let vrf_output = crate::consensus::filiz::eligibility_output(
                                 &pubkey.0,
@@ -1116,7 +1116,7 @@ impl ConsensusEngine for PoSEngine {
                 }
             } else {
                 return Err(ConsensusError(
-                    "A producer must elect itself with a registered Filiz Chain".into(),
+                    "A producer must elect itself with a registered leader chain".into(),
                 ));
             }
 

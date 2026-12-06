@@ -6,12 +6,11 @@
 //!
 //! Under locked dual finality a signing-lane validator announces a BLS key and
 //! a BPQS-2 key, and a work-lane validator an LMS key
-//! ([`check_mainnet_lane_keys`]). Whether mainnet requires those keys to be
+//! ([`crate::crypto::lane_key_policy`]). Whether mainnet requires those keys to be
 //! held in hardware is decided at the external audit; until then the custody
 //! rules below stay as they are and the README makes no hardware claim.
 
 use crate::crypto::{pq, scheme::SchemeId};
-use crate::ldf::work_lane::Lane;
 
 /// Known software PKCS#11 tokens, including the PKCS#11 3.2 CI token.
 fn is_software_token(value: &str) -> bool {
@@ -21,6 +20,7 @@ fn is_software_token(value: &str) -> bool {
 
 /// Whether a PKCS#11 module path names a software token (`SoftHSM` or
 /// kryoptic). Case insensitive, and the symlink target counts too.
+/// WIRING: the PKCS#11 loader consults it once the mainnet hardware decision is made.
 #[must_use]
 pub fn is_software_token_path(path: &str) -> bool {
     if is_software_token(path) {
@@ -81,6 +81,7 @@ pub fn module_digest(path: &str) -> Option<[u8; 32]> {
 /// This is the custody gate on the mainnet validator key path. It
 /// answers `false` for anything the release has not pinned, including every
 /// module while [`SANCTIONED_MODULE_DIGESTS`] is empty.
+/// WIRING: the PKCS#11 loader consults it once the mainnet hardware decision is made.
 #[must_use]
 pub fn is_sanctioned_module_path(path: &str) -> bool {
     module_digest(path)
@@ -88,6 +89,7 @@ pub fn is_sanctioned_module_path(path: &str) -> bool {
 }
 
 /// Why a mainnet validator configuration is rejected.
+/// WIRING: the mainnet startup check returns it once the node announces its lane keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainnetKeyPolicyViolation {
     /// `signer.backend` is not `pkcs11` (includes missing, `local`, `hsm_mock`).
@@ -279,34 +281,6 @@ pub fn check_mainnet_validator_pq_hsm_policy(
         .map_err(|_| MainnetKeyPolicyViolation::InvalidValidatorPqKey)?;
     if !hsm_binding_verified {
         return Err(MainnetKeyPolicyViolation::ValidatorPqNotInHsm);
-    }
-    Ok(())
-}
-
-/// The key types a mainnet validator of `lane` announces: a BLS key and a
-/// BPQS-2 key of the validator profile on the signing lane, an LMS key on the
-/// work lane, and nothing else. No lattice key is part of finality.
-///
-/// exposed for: the lane registration door of the node, which lands when the
-/// two lanes become the live finality path; the rule is fixed here first.
-///
-/// # Errors
-///
-/// [`MainnetKeyPolicyViolation::LaneKeyMissing`] or
-/// [`MainnetKeyPolicyViolation::LaneKeyForeign`].
-pub fn check_mainnet_lane_keys(
-    lane: Lane,
-    announced: &[SchemeId],
-) -> Result<(), MainnetKeyPolicyViolation> {
-    let required: &[SchemeId] = match lane {
-        Lane::Signing => &[SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24],
-        Lane::Work => &[SchemeId::LMS_SHA256_M32_H20_W8],
-    };
-    if announced.iter().any(|scheme| !required.contains(scheme)) {
-        return Err(MainnetKeyPolicyViolation::LaneKeyForeign);
-    }
-    if required.iter().any(|scheme| !announced.contains(scheme)) {
-        return Err(MainnetKeyPolicyViolation::LaneKeyMissing);
     }
     Ok(())
 }
@@ -562,36 +536,6 @@ mod tests {
             Err(MainnetKeyPolicyViolation::ValidatorPqNotInHsm)
         );
         assert!(check_mainnet_validator_pq_hsm_policy(Some(&key), true).is_ok());
-    }
-
-    #[test]
-    fn each_lane_announces_its_own_key_types_and_no_lattice_key() {
-        let signing = [SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24];
-        assert!(check_mainnet_lane_keys(Lane::Signing, &signing).is_ok());
-        assert!(check_mainnet_lane_keys(Lane::Work, &[SchemeId::LMS_SHA256_M32_H20_W8]).is_ok());
-        assert_eq!(
-            check_mainnet_lane_keys(Lane::Signing, &[SchemeId::BLS12381_MINSIG]),
-            Err(MainnetKeyPolicyViolation::LaneKeyMissing)
-        );
-        assert_eq!(
-            check_mainnet_lane_keys(
-                Lane::Signing,
-                &[
-                    SchemeId::BLS12381_MINSIG,
-                    SchemeId::BPQS2_L5_H24,
-                    SchemeId::ML_DSA_65
-                ]
-            ),
-            Err(MainnetKeyPolicyViolation::LaneKeyForeign)
-        );
-        assert_eq!(
-            check_mainnet_lane_keys(Lane::Work, &signing),
-            Err(MainnetKeyPolicyViolation::LaneKeyForeign)
-        );
-        assert_eq!(
-            check_mainnet_lane_keys(Lane::Work, &[]),
-            Err(MainnetKeyPolicyViolation::LaneKeyMissing)
-        );
     }
 
     #[cfg(unix)]

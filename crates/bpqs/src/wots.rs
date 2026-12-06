@@ -7,6 +7,9 @@
 //! forward-secure chain (`seed.rs`). With the leaf seed set to `SK.seed` the
 //! functions here are SLH-DSA's, and the cross test in `tests.rs` holds the
 //! crate to that.
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use crate::adrs::{Adrs, WOTS_HASH, WOTS_PK, WOTS_PRF};
 use crate::params::{LEN, LEN1, LEN2, LG_W, N, W};

@@ -5,6 +5,10 @@
 //! change, and only inside the `[min, max]` written here (constitutional
 //! guardrail: no parameter leaves its coded bounds). The quorum itself,
 //! `floor(2N/3) + 1` in each lane, is not a parameter.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,6 +70,18 @@ pub enum LaneParam {
     WorkCreditMin,
     /// Epochs at the start during which only the bond decides seats.
     WorkBootstrapEpochs,
+}
+
+impl crate::core::map_keys::MapKey for LaneParam {
+    fn to_key_string(&self) -> String {
+        format!("{self:?}")
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|param| format!("{param:?}") == s)
+            .ok_or_else(|| format!("unknown lane parameter in map key `{s}`"))
+    }
 }
 
 /// A parameter's default and coded bounds.
@@ -195,6 +211,7 @@ impl std::error::Error for ParamError {}
 /// The lane parameters of a chain. Ordered map: consensus data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneParams {
+    #[serde(with = "crate::core::map_keys")]
     values: BTreeMap<LaneParam, u64>,
 }
 
@@ -321,6 +338,8 @@ impl LaneParams {
     /// Committee seats at opening: `min(WorkCommitteeSeats, seats per
     /// validator x work-lane validators)`, never below the floor of 16
     /// unless there are too few validators to fill it.
+    ///
+    /// WIRING: the committee draw reads it once the node runs the work lane (docs/pq/LDF_DESIGN.md section 18).
     #[must_use]
     pub fn opening_committee_seats(&self, work_validators: u64) -> u64 {
         self.get(LaneParam::WorkCommitteeSeats).min(

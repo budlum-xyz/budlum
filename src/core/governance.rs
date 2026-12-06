@@ -19,6 +19,7 @@ pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 /// Activation delay for version-upgrade proposals: a new lane kind, a
 /// classical cut-off or a protocol version needs a client release to reach
 /// the operators before it takes effect.
+/// WIRING: the dual-lane decision rule reads it when version upgrades activate on the live chain.
 pub const GOVERNANCE_UPGRADE_ACTIVATION_DELAY_EPOCHS: u64 = 40;
 
 /// Activation delay for proposals that take stake or verifier standing away
@@ -464,6 +465,7 @@ pub struct Proposal {
 
 /// Whether `yes` is at least two thirds of the lane's whole eligible weight
 /// `total`. Abstaining counts as no: the denominator is never the turnout.
+/// WIRING: the dual-lane approval threshold; the governance door calls it once both lanes vote on chain.
 #[must_use]
 pub fn two_thirds_of(yes: u64, total: u64) -> bool {
     u128::from(yes) * 3 >= u128::from(total) * 2
@@ -471,6 +473,7 @@ pub fn two_thirds_of(yes: u64, total: u64) -> bool {
 
 /// Whether `no` exceeds one third of the lane's whole eligible weight: the
 /// proposal can no longer pass.
+/// WIRING: the dual-lane veto threshold; the governance door calls it once both lanes vote on chain.
 #[must_use]
 pub fn more_than_a_third_of(no: u64, total: u64) -> bool {
     u128::from(no) * 3 > u128::from(total)

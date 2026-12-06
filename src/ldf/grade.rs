@@ -6,6 +6,10 @@
 //! `CoFinality` record keeps the legs apart and writes the absolute break
 //! condition. Independence is derived, never declared: a leg's family comes
 //! from its engine kind.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 

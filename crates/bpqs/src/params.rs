@@ -3,6 +3,9 @@
 //! The Winternitz layer is the one of SLH-DSA-SHAKE-256s: `n = 32`,
 //! `lg_w = 4`, `len1 = 64`, `len2 = 3`, `len = 67`. Only the height of the
 //! single Merkle tree changes between profiles.
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use crate::error::Error;
 

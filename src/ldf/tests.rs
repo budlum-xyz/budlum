@@ -1,6 +1,9 @@
 //! End-to-end tests of locked dual finality. Whole checkpoints are built
 //! with real BPQS-2 and LMS keys on small test parameters (a BPQS-2 tree of
 //! height 7, an LMS tree of height 5).
+//!
+//! WIRING: the fixtures are `pub(crate)` for the recovery tests of
+//! `src/domain/pq_canonical.rs`; the rest is reached by the tests below.
 
 use std::collections::BTreeMap;
 
@@ -209,33 +212,7 @@ fn a_checkpoint_is_final_with_both_lanes_at_quorum() {
         .expect("D1 openings");
 
     // D2: a sample of openings with their tree paths.
-    let commits: Vec<(u32, [u8; 32])> = indices(&cert.ldf_bitmap)
-        .into_iter()
-        .map(|i| {
-            let key = set[i as usize].key.voter_key().expect("key");
-            let leaf = key.vote_leaf(VotePhase::Precommit, 10).expect("leaf");
-            let digest = cert.vote_message(i).digest();
-            (
-                i,
-                vote_commitment(
-                    &key.pk.pk_root,
-                    key.era,
-                    leaf,
-                    &digest,
-                    &openings[&i].signature,
-                ),
-            )
-        })
-        .collect();
-    let sample: Vec<SampledOpening> = sample_indices(&cert.ldf_bitmap, &[5; 32], 2)
-        .into_iter()
-        .map(|i| SampledOpening {
-            index: i,
-            commit: commits.iter().find(|(j, _)| *j == i).expect("commit").1,
-            opening: openings[&i].clone(),
-            path: commit_tree::path(4, &commits, i),
-        })
-        .collect();
+    let sample = d2_sample(&set, &cert, &openings, &[5; 32], 2);
     assert_eq!(sample.len(), 2);
     cert.verify_sample(&members(&set), &sample)
         .expect("D2 sample");
@@ -376,6 +353,43 @@ pub(crate) fn small_ladder() -> LadderParams {
         ticks: 1 << 16,
         checkpoints: 16,
     }
+}
+
+/// A D2 sample of `count` openings of `cert`, drawn with `seed`, each with
+/// its vote commitment and tree path.
+pub(crate) fn d2_sample(
+    set: &[SigningValidator],
+    cert: &LdfCertificate,
+    openings: &BTreeMap<u32, VoteOpening>,
+    seed: &[u8; 32],
+    count: usize,
+) -> Vec<SampledOpening> {
+    let commits: Vec<(u32, [u8; 32])> = indices(&cert.ldf_bitmap)
+        .into_iter()
+        .map(|i| {
+            let member = set.get(i as usize).expect("signer in the set");
+            let key = member.key.voter_key().expect("key");
+            let leaf = key
+                .vote_leaf(VotePhase::Precommit, cert.checkpoint_height)
+                .expect("leaf");
+            let digest = cert.vote_message(i).digest();
+            let opening = openings.get(&i).expect("opening");
+            (
+                i,
+                vote_commitment(&key.pk.pk_root, key.era, leaf, &digest, &opening.signature),
+            )
+        })
+        .collect();
+    let set_size = u32::try_from(set.len()).expect("small set");
+    sample_indices(&cert.ldf_bitmap, seed, count)
+        .into_iter()
+        .map(|i| SampledOpening {
+            index: i,
+            commit: commits.iter().find(|(j, _)| *j == i).expect("commit").1,
+            opening: openings.get(&i).expect("opening").clone(),
+            path: commit_tree::path(set_size, &commits, i),
+        })
+        .collect()
 }
 
 pub(crate) fn lock_for(
@@ -804,6 +818,31 @@ fn openings_and_epoch_blobs_are_kept_for_their_windows() {
 
     let blob = EpochBlob::collect(&store, cert.epoch, &[10]);
     assert_eq!(blob.openings.len(), 3);
+
+    // The ledger state of both lanes writes as JSON and reads back.
+    let json = serde_json::to_string(&store).expect("opening store as JSON");
+    assert_eq!(
+        serde_json::from_str::<OpeningStore>(&json).expect("read back"),
+        store
+    );
+    let json = serde_json::to_string(&blob).expect("epoch blob as JSON");
+    assert_eq!(
+        serde_json::from_str::<EpochBlob>(&json).expect("read back"),
+        blob
+    );
+    let mut queue = SlashQueue::default();
+    assert!(queue.record([7; 32], OffenceKind::DoubleLock, 5, 1, 2));
+    let json = serde_json::to_string(&queue).expect("slash queue as JSON");
+    assert_eq!(
+        serde_json::from_str::<SlashQueue>(&json).expect("read back"),
+        queue
+    );
+    let params = LaneParams::default();
+    let json = serde_json::to_string(&params).expect("lane params as JSON");
+    assert_eq!(
+        serde_json::from_str::<LaneParams>(&json).expect("read back"),
+        params
+    );
     let mut blobs = BlobStore::default();
     assert!(!blobs.insert(blob.clone(), &[0; 32]));
     assert!(blobs.insert(blob.clone(), &blob.commitment()));
@@ -989,4 +1028,32 @@ fn the_scheme_table_matches_the_lane_implementations() {
             .and_then(|i| i.signature_len),
         Some(WORK_LANE_LMS.signature_len(WORK_LANE_OTS))
     );
+}
+
+#[test]
+fn the_leak_ranks_and_proposal_commitment_follow_the_rules() {
+    use super::cert::leaked_weight;
+    use super::lock::{earliest_publish_ms, proposal_commitment};
+
+    // No leak before the start, then one step of `leak_bps` per checkpoint.
+    assert_eq!(leaked_weight(10_000, 3, 4, 100), 10_000);
+    assert_eq!(leaked_weight(10_000, 5, 4, 100), 9_900);
+    assert_eq!(leaked_weight(10_000, 6, 4, 100), 9_801);
+    assert_eq!(leaked_weight(10_000, 40, 4, 10_000), 0);
+
+    // Rank k waits k timeouts after the proposal was seen.
+    assert_eq!(earliest_publish_ms(0, 400), 0);
+    assert_eq!(earliest_publish_ms(2, 400), 800);
+
+    // The proposal commitment binds every input and is the vote
+    // commitment's construction under the same tag family.
+    let base = proposal_commitment(&[1; 32], 2, 3, &[4; 32], b"sig");
+    assert_eq!(
+        base,
+        vote_commitment(&[1; 32], 2, 3, &[4; 32], b"sig"),
+        "one tag family for proposal and vote commitments"
+    );
+    assert_ne!(base, proposal_commitment(&[1; 32], 2, 4, &[4; 32], b"sig"));
+    assert_ne!(base, proposal_commitment(&[1; 32], 3, 3, &[4; 32], b"sig"));
+    assert_ne!(base, proposal_commitment(&[1; 32], 2, 3, &[4; 32], b"sig2"));
 }

@@ -68,7 +68,7 @@ async fn main() {
         let mut validator = budlum_core::core::account::Validator::new(producer_addr, 2_000);
         let chain = budlum_core::consensus::filiz::FilizChain::new_dev(
             validator_keys.address().0,
-            *validator_keys.filiz_seed,
+            *validator_keys.leader_seed,
         )
         .expect("development chain");
         validator.filiz = Some(

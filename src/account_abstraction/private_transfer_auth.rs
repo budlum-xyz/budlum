@@ -210,6 +210,8 @@ impl PrivateTransferGates {
     /// # Errors
     ///
     /// Every error the three verifiers of [`PrivateTransferAuth`] return.
+    ///
+    /// WIRING: the `PrivateTransferSubmit` transaction does not run these checks yet; this module's tests drive the entry point until it does.
     pub fn kq_private(
         auth: &PrivateTransferAuth,
         spent: &BTreeSet<[u8; 32]>,

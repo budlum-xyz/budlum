@@ -30,7 +30,7 @@ mod consensus_round_boundary_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.filiz = Some(keys.dev_filiz());
+            keys.install_dev_leader_chain(validator);
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys
@@ -374,7 +374,7 @@ mod consensus_round_boundary_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        // A real Filiz reveal so validation reaches the evidence checks behind it.
+        // A real leader-chain reveal so validation reaches the evidence checks behind it.
         let seed = engine
             .calculate_seed_with_chain(
                 block.chain_id,
@@ -385,11 +385,11 @@ mod consensus_round_boundary_tests {
             )
             .expect("seed derivation succeeds");
         let reveal =
-            crate::consensus::filiz::FilizChain::new_dev(keys.address().0, *keys.filiz_seed)
+            crate::consensus::hcle::LeaderChain::new_dev(keys.address().0, *keys.leader_seed)
                 .expect("development chain")
                 .next_reveal()
                 .expect("a fresh chain has a reveal");
-        block.vrf_output = crate::consensus::filiz::eligibility_output(
+        block.vrf_output = crate::consensus::hcle::eligibility_output(
             &keys.address().0,
             &reveal,
             &seed,
@@ -607,7 +607,7 @@ mod poa_round_pricing_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.filiz = Some(keys.dev_filiz());
+            keys.install_dev_leader_chain(validator);
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys

@@ -1144,10 +1144,10 @@ async fn async_main() {
                 // chain: a proposer elects itself only with its Filiz Chain.
                 .or_else(|| {
                     let keys = keys.as_ref()?;
-                    match keys.filiz_chain(config.network.chain_id().0) {
+                    match keys.leader_chain(config.network.chain_id().0) {
                         Ok(chain) => Some(chain),
                         Err(e) => {
-                            eprintln!("Filiz Chain not built from the key file: {e}");
+                            eprintln!("leader chain not built from the key file: {e}");
                             None
                         }
                     }

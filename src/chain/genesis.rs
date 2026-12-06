@@ -123,7 +123,7 @@ impl BootstrapDomainConfig {
 pub struct GenesisConsensusKeys {
     pub validator: Address,
     pub registration: crate::core::transaction::ConsensusKeyRegistration,
-    /// The head of the validator's Filiz Chain, active from the first block.
+    /// The head of the validator's leader chain (HCLE), active from the first block.
     /// A validator without one is bonded but never elected.
     #[serde(default)]
     pub leader_commitment: Option<crate::validators::LeaderCommitment>,
@@ -929,14 +929,14 @@ impl GenesisConfig {
                         .validate(*validator, self.chain_id)
                         .is_ok()
                     {
-                        entry.filiz = keys.leader_commitment.and_then(|leader| {
-                            crate::consensus::filiz::FilizRegistration::at_genesis(
+                        entry.set_leader_chain(keys.leader_commitment.and_then(|leader| {
+                            crate::consensus::hcle::LeaderRegistration::at_genesis(
                                 validator.0,
                                 leader.commitment,
                                 leader.length,
                             )
                             .ok()
-                        });
+                        }));
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
                         entry.pq_public_key = keys.registration.pq_public_key.clone();

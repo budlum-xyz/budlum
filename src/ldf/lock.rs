@@ -18,6 +18,10 @@
 //! * Lock message: SHA-256 of the lock tag, chain id, height, round, lock
 //!   rank, sealed digest and the SHA-256 of the ladder's start and end
 //!   counters and values. Signed with LMS under `BDLM/LDF_LOCK/V1`.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +105,8 @@ impl ProposalHeader<'_> {
 
 /// The proposal commitment: what the block header carries in place of the
 /// proposer's hash-based signature.
+///
+/// WIRING: the header carries it once GlobalBlockHeader V12 lands (docs/pq/LDF_DESIGN.md section 18).
 #[must_use]
 pub fn proposal_commitment(
     pk_root: &[u8; 32],
@@ -302,6 +308,8 @@ pub fn verify_lock(lock: &BlockLock, ctx_: &LockContext<'_>) -> Result<(), LdfEr
 
 /// R4: the earliest moment, in milliseconds after the proposal was seen, at
 /// which the candidate of `rank` may publish a lock.
+///
+/// WIRING: the lock publisher waits on it once the node runs the work lane (docs/pq/LDF_DESIGN.md section 18).
 #[must_use]
 pub const fn earliest_publish_ms(rank: u8, rank_timeout_ms: u64) -> u64 {
     rank as u64 * rank_timeout_ms
@@ -416,10 +424,10 @@ pub fn apply_catch_up(
     }
     let start = usize::try_from(from - base_height).map_err(|_| LdfError::Lock("span"))?;
     let end = usize::try_from(to - base_height).map_err(|_| LdfError::Lock("span"))?;
-    if end >= states.len() {
-        return Err(LdfError::Lock("catch-up span outside the branch"));
-    }
-    for (i, state) in states[start..=end].iter_mut().enumerate() {
+    let span = states
+        .get_mut(start..=end)
+        .ok_or(LdfError::Lock("catch-up span outside the branch"))?;
+    for (i, state) in span.iter_mut().enumerate() {
         match state {
             LockState::Provisional => *state = LockState::Covered,
             LockState::Covered => {}

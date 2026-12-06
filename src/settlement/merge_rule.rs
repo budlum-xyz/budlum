@@ -11,9 +11,9 @@
 //! | Bound | The value leaving reversible-class domains per epoch is capped. |
 //! | Conflict | An asset seen in two domains counts as its registered home domain shows it. |
 //!
-//! WIRING: the settlement path applies commitments when they are admitted until
-//! the two lanes are the live finality path; this module is the rule it is
-//! moved onto, pinned by its tests.
+//! WIRING: unwired - the settlement path applies commitments when they are
+//! admitted until the two lanes are the live finality path; this module is the
+//! rule it is moved onto, pinned by its tests.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +40,8 @@ pub struct MergedCommitment {
 
 /// Effect: a commitment changes shared state only when it entered by the
 /// entry rule and the hub block holding it is LDF-final.
+///
+/// WIRING: waits with its module for the settlement path to apply commitments; see the module note.
 #[must_use]
 pub const fn takes_effect(commitment: &MergedCommitment, hub_block_ldf_final: bool) -> bool {
     commitment.adapter_admitted && hub_block_ldf_final
@@ -70,6 +72,8 @@ pub fn hub_guarantee(record: &CoFinality) -> FinalityGuarantee {
 }
 
 /// Assurance: the route's guarantee is the meet of source, hub and target.
+///
+/// WIRING: waits with its module for the settlement path to apply commitments; see the module note.
 #[must_use]
 pub fn route_guarantee(
     source: &FinalityGuarantee,
@@ -80,6 +84,8 @@ pub fn route_guarantee(
 }
 
 /// Atomic pair: both commitments in one global block, both admitted.
+///
+/// WIRING: waits with its module for the settlement path to apply commitments; see the module note.
 #[must_use]
 pub const fn atomic_pair_runs(a: &MergedCommitment, b: &MergedCommitment) -> bool {
     a.adapter_admitted && b.adapter_admitted && a.global_height == b.global_height
@@ -100,6 +106,7 @@ pub struct Rollback {
     /// The domain, now frozen until a decision unfreezes it.
     pub frozen: DomainId,
     /// The fate of each message of the contradicted range, by message id.
+    #[serde(with = "crate::core::map_keys")]
     pub messages: BTreeMap<[u8; 32], RolledBackMessage>,
 }
 
@@ -108,6 +115,8 @@ pub struct Rollback {
 /// The domain freezes; the hub keeps every block it has. `messages` are the
 /// messages of the domain with their source height and whether they were
 /// consumed.
+///
+/// WIRING: waits with its module for the settlement path to apply commitments; see the module note.
 #[must_use]
 pub fn roll_back(
     domain: DomainId,
@@ -139,6 +148,7 @@ pub fn roll_back(
 pub struct OutflowBound {
     /// The cap per epoch, in base units.
     pub cap_per_epoch: u128,
+    #[serde(with = "crate::core::map_keys")]
     spent: BTreeMap<(DomainId, u64), u128>,
 }
 
@@ -182,6 +192,8 @@ impl OutflowBound {
 }
 
 /// Conflict: an asset seen in two domains counts as its home domain shows it.
+///
+/// WIRING: waits with its module for the settlement path to apply commitments; see the module note.
 #[must_use]
 pub fn resolve_conflict<T: Copy>(home: DomainId, views: &[(DomainId, T)]) -> Option<T> {
     views

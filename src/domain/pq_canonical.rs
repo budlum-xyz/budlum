@@ -36,9 +36,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::state_recovery::stage::Stage;
 use crate::crypto::scheme::{SchemeFamily, SchemeId};
-use crate::ldf::cert::{LdfCertificate, SigningMember, WorkSeat};
+use crate::ldf::cert::{LdfCertificate, SampledOpening, SigningMember, WorkSeat};
 use crate::ldf::deep_lock::{DeepLockRecord, LightClient};
-use crate::ldf::lock::{verify_lock, BlockLock, LockContext};
+use crate::ldf::lock::{
+    check_parent_lock_fields, verify_lock, BlockLock, LockContext, ParentLockFields,
+};
 use crate::ldf::vote::VoteOpening;
 use crate::ldf::LdfError;
 
@@ -159,6 +161,9 @@ pub enum SourceError {
     NotNewer { height: u64, held: u64 },
     /// The seal belongs to another chain.
     WrongChain { expected: u64, got: u64 },
+    /// The lock a child header names is not the Medusa commitment held at
+    /// its height.
+    NotHeld { height: u64 },
 }
 
 impl std::fmt::Display for SourceError {
@@ -175,6 +180,10 @@ impl std::fmt::Display for SourceError {
             Self::WrongChain { expected, got } => {
                 write!(f, "seal is for chain {got}, this is chain {expected}")
             }
+            Self::NotHeld { height } => write!(
+                f,
+                "the parent lock at height {height} is not the block lock this source holds"
+            ),
         }
     }
 }
@@ -223,6 +232,8 @@ impl PqCanonicalSource {
     ///
     /// [`SourceError::NotChained`], [`SourceError::WrongChain`],
     /// [`SourceError::NotNewer`] or the LDF refusal (no bridge included).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
     pub fn accept_deep_lock(&mut self, record: DeepLockRecord) -> Result<(), SourceError> {
         if record.certificate.chain_id != self.chain_id {
             return Err(SourceError::WrongChain {
@@ -265,6 +276,8 @@ impl PqCanonicalSource {
     ///
     /// [`SourceError::WrongChain`] or the LDF refusal (a single-lane
     /// certificate included).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
     pub fn accept_ldf_certificate(
         &mut self,
         certificate: &LdfCertificate,
@@ -281,6 +294,50 @@ impl PqCanonicalSource {
         }
         certificate.verify_structure(self.chain_id, signing, committee, bls_enabled)?;
         certificate.verify_openings(signing, openings)?;
+        self.insert_certificate(certificate);
+        Ok(())
+    }
+
+    /// Take the LDF certificate of a checkpoint the way a D2 node does: the
+    /// structure against the lane sets, then a random sample of openings
+    /// with their commitment paths instead of every opening. The sample is
+    /// drawn by the caller from its own seed
+    /// ([`crate::ldf::cert::sample_indices`]), so the aggregator cannot know
+    /// which openings are checked.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`] or the LDF refusal (a single-lane
+    /// certificate, a sampled index outside the bitmap, an invalid opening or
+    /// a path that misses the root).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn accept_sampled_ldf_certificate(
+        &mut self,
+        certificate: &LdfCertificate,
+        signing: &[SigningMember],
+        committee: &[WorkSeat],
+        sample: &[SampledOpening],
+        bls_enabled: bool,
+    ) -> Result<(), SourceError> {
+        if certificate.chain_id != self.chain_id {
+            return Err(SourceError::WrongChain {
+                expected: self.chain_id,
+                got: certificate.chain_id,
+            });
+        }
+        if sample.is_empty() {
+            return Err(SourceError::Ldf(LdfError::Cert(
+                "an empty sample checks nothing",
+            )));
+        }
+        certificate.verify_structure(self.chain_id, signing, committee, bls_enabled)?;
+        certificate.verify_sample(signing, sample)?;
+        self.insert_certificate(certificate);
+        Ok(())
+    }
+
+    fn insert_certificate(&mut self, certificate: &LdfCertificate) {
         let mut schemes = SealKind::LdfCertificate.schemes().to_vec();
         if certificate.bls_bitmap.is_some() {
             schemes.push(SchemeId::BLS12381_MINSIG);
@@ -296,7 +353,6 @@ impl PqCanonicalSource {
         while self.certificates.len() > MAX_CERTIFICATE_ENTRIES {
             self.certificates.pop_first();
         }
-        Ok(())
     }
 
     /// Take a block lock after verifying it against its context. The locked
@@ -305,6 +361,8 @@ impl PqCanonicalSource {
     /// # Errors
     ///
     /// [`SourceError::WrongChain`] or the LDF refusal.
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
     pub fn accept_block_lock(
         &mut self,
         lock: &BlockLock,
@@ -334,8 +392,45 @@ impl PqCanonicalSource {
         Ok(())
     }
 
+    /// Whether a child header's parent-lock fields follow the lock this
+    /// source holds (R5 and R6). With `parent_lock`, the lock must be the
+    /// Medusa commitment held at its height and the header must bind it;
+    /// without one, the child is provisional and must say so.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`], [`SourceError::NotHeld`] or the LDF
+    /// refusal naming the broken rule.
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn child_header_follows(
+        &self,
+        fields: &ParentLockFields,
+        parent_lock: Option<&BlockLock>,
+        round: u32,
+        provisional_min_round: u32,
+    ) -> Result<(), SourceError> {
+        if let Some(lock) = parent_lock {
+            if lock.chain_id != self.chain_id {
+                return Err(SourceError::WrongChain {
+                    expected: self.chain_id,
+                    got: lock.chain_id,
+                });
+            }
+            if self.canonical(Stage::Medusa, lock.height) != Some(lock.block_hash) {
+                return Err(SourceError::NotHeld {
+                    height: lock.height,
+                });
+            }
+        }
+        check_parent_lock_fields(fields, parent_lock, round, provisional_min_round)?;
+        Ok(())
+    }
+
     /// Forget the certificates and locks above `height` (a reorg dropped
     /// them). A deep lock is never forgotten: nothing reorganises below it.
+    ///
+    /// WIRING: the reorg path calls it once locks enter the source; see the module note.
     pub fn forget_above(&mut self, height: u64) {
         let above = height.saturating_add(1);
         self.certificates.split_off(&above);
@@ -417,9 +512,10 @@ pub(crate) fn sealed(
 mod tests {
     use super::*;
     use crate::consensus::poh::ladder_seed;
+    use crate::ldf::lock::LaneFlags;
     use crate::ldf::tests::{
-        certify, four_and_four, lock_for, members, record, seats, signing_validator, small_ladder,
-        work_member, SigningValidator, WorkMember, CHAIN,
+        certify, d2_sample, four_and_four, lock_for, members, record, seats, signing_validator,
+        small_ladder, work_member, SigningValidator, WorkMember, CHAIN,
     };
 
     #[test]
@@ -581,5 +677,91 @@ mod tests {
         assert_eq!(source.canonical(Stage::Medusa, 5), Some([5; 32]));
         assert_eq!(source.latest_at_or_below(Stage::Medusa, 4), None);
         assert_eq!(source.latest_at_or_below(Stage::Medusa, 9), Some(5));
+    }
+
+    #[test]
+    fn a_sampled_certificate_is_the_ephyra_source_and_an_empty_sample_is_not() {
+        let (mut set, mut committee) = four_and_four();
+        let signing = members(&set);
+        let seats = seats(&committee);
+        let (cert, openings) = certify(&mut set, &mut committee, &[0, 1, 2], &[0, 1, 2], 8, false);
+        let sample = d2_sample(&set, &cert, &openings, &[9; 32], 2);
+        let mut source = PqCanonicalSource::new(CHAIN);
+        assert!(source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &[], false)
+            .is_err());
+        let mut broken = sample.clone();
+        if let Some(first) = broken.first_mut() {
+            first.commit[0] ^= 1;
+        }
+        assert!(source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &broken, false)
+            .is_err());
+        assert_eq!(source.canonical(Stage::Ephyra, 8), None);
+        source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &sample, false)
+            .expect("both lanes at quorum and a sound sample");
+        assert_eq!(
+            source.canonical(Stage::Ephyra, 8),
+            Some(cert.checkpoint_hash)
+        );
+    }
+
+    #[test]
+    fn a_child_header_follows_only_the_held_lock() {
+        let mut leader = work_member(2);
+        let parent = ladder_seed(CHAIN, &[0; 32]);
+        let header = b"header bytes of block 5".to_vec();
+        let lock = lock_for(&mut leader, 2, 0, &header, parent);
+        let ranked = [2u32, 0, 1];
+        let context = LockContext {
+            chain_id: CHAIN,
+            ladder: small_ladder(),
+            parent_tip: parent,
+            header_bytes: &header,
+            proposal_commit: [3; 32],
+            block_hash: [5; 32],
+            signer_key: &leader.pk,
+            ranked_candidates: &ranked,
+            max_ranks: 3,
+        };
+        let child = ParentLockFields {
+            parent_lock_hash: lock.digest(),
+            ladder_index: lock.tip().index,
+            ladder_value: lock.tip().value,
+            lane_flags: LaneFlags(0),
+        };
+        let mut source = PqCanonicalSource::new(CHAIN);
+        assert_eq!(
+            source.child_header_follows(&child, Some(&lock), 0, 2),
+            Err(SourceError::NotHeld { height: 5 })
+        );
+        source
+            .accept_block_lock(&lock, &context)
+            .expect("valid lock");
+        assert_eq!(
+            source.child_header_follows(&child, Some(&lock), 0, 2),
+            Ok(())
+        );
+
+        let mut unbound = child;
+        unbound.parent_lock_hash = [0; 32];
+        assert!(source
+            .child_header_follows(&unbound, Some(&lock), 0, 2)
+            .is_err());
+
+        let provisional = ParentLockFields {
+            parent_lock_hash: [0; 32],
+            ladder_index: 0,
+            ladder_value: [0; 32],
+            lane_flags: LaneFlags(LaneFlags::PROVISIONAL),
+        };
+        assert!(source
+            .child_header_follows(&provisional, None, 1, 2)
+            .is_err());
+        assert_eq!(
+            source.child_header_follows(&provisional, None, 2, 2),
+            Ok(())
+        );
     }
 }

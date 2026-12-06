@@ -121,6 +121,7 @@ pub mod roles {
     /// Work-lane validator of locked dual finality: bonded through the
     /// ordinary role bond, signs block locks and checkpoint attestations
     /// with LMS. An address is never in both lanes (`src/ldf/work_lane.rs`).
+    /// WIRING: the work-lane membership door bonds under this role once the node runs the work lane.
     pub const WORK_VALIDATOR: RoleId = RoleId(10);
 }
 

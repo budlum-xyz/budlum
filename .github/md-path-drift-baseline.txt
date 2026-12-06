@@ -12,7 +12,6 @@
 README.md: relay_report.json
 README.tr.md: relay_report.json
 budzero/docs/development.md: scripts/check_docs_links.py
-crates/bpqs/SECURITY-ARGUMENT.md: tools/bpqs_checksum_domination_exact.py
 crates/budlum-explorer/browser/README.md: check-patchfail.sh
 docs/ARCHITECTURE.md: budlum.toml
 docs/ARCHITECTURE.md: xtask/gates/src/gates/regeneration.rs

@@ -4,13 +4,13 @@ Budlum is the consensus of consensuses. Every network keeps its own rules.
 Budlum unifies their finality into a single proof.
 
 This guide covers the Budlum settlement chain's own validators: proof of
-stake with Filiz hash-chain leader election and BLS finality votes. It follows the
+stake with hash chain leader election (HCLE) and BLS finality votes. It follows the
 . Every value marked TESTNET-DEFAULT is a testnet
 parameter; mainnet values are decided separately.
 
 ## 1. What a validator does
 
-- Proposes blocks when the eligibility value of its next Filiz reveal wins
+- Proposes blocks when the eligibility value of its next leader chain reveal wins
   the slot (leader rounds widen
   when a slot stalls, so a missing leader does not stop the chain).
 - Signs finality votes (prevote and precommit, BLS) at every finality
@@ -27,7 +27,7 @@ parameter; mainnet values are decided separately.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, Filiz Chain seed, BLS key with proof of possession, PQ key | `bud validator init` |
+| Keys | signing key, leader chain seed, BLS key with proof of possession, PQ key | `bud validator init` |
 
 Hardware figures are not published yet: they have not been measured (see
 section 9). Nothing in this guide is an estimate presented as a measurement.
@@ -46,7 +46,7 @@ bud validator init \
   validator host and back it up offline. Mainnet refuses this file; mainnet
   validators use an HSM.
 - The record holds public values only: the validator address, the head of
-  its Filiz Chain, the BLS key, the BLS proof of possession bound to chain 45261 and to the
+  its leader chain, the BLS key, the BLS proof of possession bound to chain 45261 and to the
   address, and the PQ key. It is safe to publish.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
@@ -150,8 +150,8 @@ measurement has been taken yet, so no figure is given. The method:
 
 ## 11. Leader election without a VRF
 
-A proposer elects itself with its Filiz Chain: a hash chain whose head the
-chain holds, opened one link per proposal. There is no VRF key and nothing in
-the election needs an HSM to compute a curve operation; the Filiz seed is a
-file the environment names (`BUDLUM_FILIZ_SEED_FILE`) or, on a development
-network, the seed in the validator key file.
+A proposer elects itself with its leader chain (HCLE): a hash chain whose head
+the chain holds, opened one link per proposal. There is no VRF key and nothing
+in the election needs an HSM to compute a curve operation; the leader chain
+seed is a file the node's environment names or, without one, the seed in the
+validator key file.

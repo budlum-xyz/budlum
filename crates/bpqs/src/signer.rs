@@ -13,6 +13,9 @@
 //! The store is opened against the chain: if the chain has seen a leaf used
 //! that the store does not know, the store is a restored backup or a second
 //! signer, and starting is refused ([`Error::StoreBehindChain`]).
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};

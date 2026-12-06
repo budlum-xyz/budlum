@@ -276,12 +276,14 @@ pub fn verify_ladder_run(params: &LadderParams, run: &LadderRun) -> Result<(), L
     let first = ladder_absorb(&run.start.value, &run.absorbed);
     let segment = params.segment();
     let bad = (0..run.checkpoints.len()).into_par_iter().find_first(|&k| {
-        let from = if k == 0 {
-            first
-        } else {
-            run.checkpoints[k - 1]
+        let from = match k.checked_sub(1) {
+            None => Some(first),
+            Some(prev) => run.checkpoints.get(prev).copied(),
         };
-        ticks(from, segment) != run.checkpoints[k]
+        match (from, run.checkpoints.get(k)) {
+            (Some(from), Some(end)) => ticks(from, segment) != *end,
+            _ => true,
+        }
     });
     match bad {
         Some(k) => Err(LadderError::Segment(k)),

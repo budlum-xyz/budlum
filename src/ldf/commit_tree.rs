@@ -4,6 +4,10 @@
 //! vote commitment. Indices not in the bitmap take a fixed empty leaf. The
 //! tree is binary over the next power of two, padded with empty leaves, and
 //! the root is wrapped with the root tag and the set size.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use super::hash::shake_tagged;
 
@@ -62,7 +66,10 @@ pub fn path(set_size: u32, commits: &[(u32, [u8; 32])], index: u32) -> Vec<[u8; 
     let mut at = index as usize;
     let mut out = Vec::new();
     while level.len() > 1 {
-        out.push(level[at ^ 1]);
+        let Some(sibling) = level.get(at ^ 1) else {
+            break;
+        };
+        out.push(*sibling);
         level = level.chunks_exact(2).map(|p| node(&p[0], &p[1])).collect();
         at /= 2;
     }

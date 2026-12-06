@@ -2,6 +2,14 @@ pub mod block_signature;
 pub mod budget;
 pub mod dag;
 pub mod filiz;
+/// The hash chain leader election (HCLE) under its concept name; new code
+/// names it through this path.
+pub mod hcle {
+    pub use super::filiz::{
+        chain_for_network, eligibility_output, FilizChain as LeaderChain,
+        FilizRegistration as LeaderRegistration,
+    };
+}
 pub mod handoff;
 pub mod merkle_tree;
 pub mod poa;

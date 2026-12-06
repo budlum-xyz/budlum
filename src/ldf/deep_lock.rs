@@ -7,6 +7,10 @@
 //! signatures and key handovers in the interval, and the previous deep
 //! lock's digest. No fixed key is ever given authority over finality or
 //! history.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -4,6 +4,10 @@
 //! A certificate forms when the signing-lane weight in the bitmap and the
 //! work-lane committee seats that attested each reach their own quorum,
 //! `floor(2N/3) + 1`. Neither half is valid alone, in any mode (S9).
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -337,7 +341,10 @@ pub fn sample_indices(bitmap: &[u8], seed: &[u8; 32], count: usize) -> Vec<u32> 
     while picked.len() < count {
         let h = sha(&[seed.as_slice(), &counter.to_be_bytes()].concat());
         let r = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
-        picked.insert(members[(r % members.len() as u64) as usize]);
+        let at = usize::try_from(r % members.len() as u64).unwrap_or(0);
+        if let Some(member) = members.get(at) {
+            picked.insert(*member);
+        }
         counter += 1;
     }
     picked.into_iter().collect()
@@ -345,6 +352,8 @@ pub fn sample_indices(bitmap: &[u8], seed: &[u8; 32], count: usize) -> Vec<u32> 
 
 /// Inactivity leak (8.6): the weight of an absent seat after
 /// `checkpoints_without_quorum` checkpoints without a quorum.
+///
+/// WIRING: the checkpoint path applies it once the node runs the two lanes (docs/pq/LDF_DESIGN.md section 18).
 #[must_use]
 pub fn leaked_weight(
     weight: u64,

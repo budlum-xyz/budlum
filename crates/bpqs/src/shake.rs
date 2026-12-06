@@ -8,6 +8,9 @@
 //! Every call counts the permutations it ran. The count is what the
 //! verification cost measurement reports, so the number in the design record
 //! is read from the code rather than estimated beside it.
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use keccak::Keccak;
 

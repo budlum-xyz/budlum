@@ -5,6 +5,10 @@
 //! carries a BLS vote and the 32-byte commitment; the BPQS-2 signature (the
 //! opening) travels on the witness channel. A vote whose opening is missing
 //! or invalid is not counted (S4).
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +29,21 @@ pub enum VotePhase {
     Prevote,
     /// Precommit (F2).
     Precommit,
+}
+
+impl crate::core::map_keys::MapKey for (u32, VotePhase) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{}", self.0, self.1.byte())
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [voter, phase] = crate::core::map_keys::parts::<2>(s)?;
+        let phase = match phase {
+            "1" => VotePhase::Prevote,
+            "2" => VotePhase::Precommit,
+            _ => return Err(format!("invalid vote phase in map key `{s}`")),
+        };
+        Ok((crate::core::map_keys::parse_uint(voter, "voter")?, phase))
+    }
 }
 
 impl VotePhase {
@@ -151,7 +170,7 @@ pub fn vote_commitment(
 
 /// A gossiped vote: the post-quantum part is only the commitment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Vote {
+pub struct SigningVote {
     /// The message.
     pub message: VoteMessage,
     /// The voter's index in the signing-lane set.

@@ -64,6 +64,7 @@ pub enum ConstitutionParameterKey {
 }
 
 /// Every hard guardrail, in tag order.
+/// exposed for: auditors and the guardrail tests that read the list as a whole.
 pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 15] = [
     ConstitutionParameterKey::AiReadRequiresPollenGrant,
     ConstitutionParameterKey::NoGovernanceReadOverride,

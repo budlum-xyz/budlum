@@ -310,13 +310,6 @@ pub enum CommitmentOutcome {
     Frozen(String),
 }
 
-/// The shape rules every domain registration passes, genesis bootstrap
-/// included: a reserved id, a chain id, the finality adapter that matches the
-/// consensus kind, and a plugin code hash for a custom domain.
-///
-/// # Errors
-///
-/// The rule that failed.
 /// The quantum class of one domain by its consensus kind: the composite
 /// classical plus post-quantum blocks of `PoS`, BFT and `PoA` are lattice based,
 /// proof of work and zk proofs are hash based, and a kind the node cannot
@@ -334,17 +327,13 @@ pub const fn domain_quantum_class(
     }
 }
 
-/// The weakest class among the given consensus kinds. With no domain at all
-/// the chain's own composite signatures are the only evidence: lattice.
-pub fn weakest_domain_class<'a>(
-    kinds: impl Iterator<Item = &'a crate::domain::ConsensusKind>,
-) -> crate::crypto::facts::QuantumClass {
-    kinds
-        .map(domain_quantum_class)
-        .min()
-        .unwrap_or(crate::crypto::facts::QuantumClass::Lattice)
-}
-
+/// The shape rules every domain registration passes, genesis bootstrap
+/// included: a reserved id, a chain id, the finality adapter that matches the
+/// consensus kind, and a plugin code hash for a custom domain.
+///
+/// # Errors
+///
+/// The rule that failed.
 pub fn validate_domain_registration(domain: &ConsensusDomain) -> Result<(), String> {
     if domain.id == 0 {
         return Err("Consensus domain id 0 is reserved".into());

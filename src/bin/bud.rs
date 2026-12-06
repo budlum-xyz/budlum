@@ -1829,7 +1829,7 @@ fn run_validator_init(
             .map_err(|e| format!("consensus keys: {e}"))?,
         leader_commitment: Some(
             keys.leader_commitment(chain_id)
-                .map_err(|e| format!("Filiz Chain: {e}"))?,
+                .map_err(|e| format!("leader chain: {e}"))?,
         ),
         moniker: moniker.to_string(),
     };

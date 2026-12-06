@@ -84,7 +84,7 @@ fn update_with_length_sha2(hasher: &mut impl sha2::Digest, bytes: &[u8]) {
 
 /// Hash a validator's consensus key fields (BLS, `PoP`, PQ), length-prefixed.
 /// The slot VRF key these preimages once carried is gone: a proposer elects
-/// itself with its Filiz Chain, which the state root hashes on its own.
+/// itself with its leader chain (HCLE), which the state root hashes on its own.
 pub fn update_consensus_keys_sha3(
     hasher: &mut impl sha3::Digest,
     bls: &[u8],

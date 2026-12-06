@@ -133,7 +133,6 @@ crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RestRequest
 crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RetryPolicy
 crates/ai-inference/crates/ai-integrations/src/ws.rs	enum	ConnState
 crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	is_killed
-crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	trigger
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	KillSignal
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	SessionTracker
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	WsConfig
@@ -196,7 +195,6 @@ crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_hash_failure
 crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_rejected_closed_loop
 crates/ai-inference/crates/ai-serve/src/health.rs	struct	HealthSnapshot
 crates/ai-inference/crates/ai-tune/src/lock.rs	fn	lock_output
-crates/ai-inference/crates/ai-tune/src/lock.rs	fn	verify_lock
 crates/ai-inference/crates/ai-tune/src/lock.rs	struct	OutputLock
 crates/ai-inference/crates/ai-tune/src/plan.rs	enum	TuneMethod
 crates/ai-inference/crates/ai-tune/src/plan.rs	fn	assert_example_range
@@ -926,7 +924,6 @@ src/storage/generated.rs	fn	generator_commitment_tag
 src/storage/lifecycle.rs	enum	StorageLifecycleError
 src/storage/lifecycle.rs	fn	can_transition_to
 src/storage/lifecycle.rs	fn	is_terminal
-src/storage/lifecycle.rs	fn	transition
 src/storage/living_threshold.rs	const	ACCESS_HALF_LIFE_EPOCHS
 src/storage/living_threshold.rs	const	HYSTERESIS_SIXTEENTHS
 src/storage/living_threshold.rs	const	MAX_CPU_NANOS_PER_BYTE

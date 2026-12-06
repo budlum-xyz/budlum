@@ -403,6 +403,7 @@ impl Asm {
     }
 
     /// `memory[cell] = value`.
+    /// exposed for: program generators that write an absolute cell.
     pub fn store_abs(&mut self, cell: u64, value: Reg) {
         self.store(ZERO, cell, value);
     }
@@ -424,6 +425,7 @@ impl Asm {
     }
 
     /// A label bound to the next instruction.
+    /// exposed for: program generators that bind a label at the current position.
     pub fn here(&mut self) -> Label {
         let label = self.label();
         self.bind(label);

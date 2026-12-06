@@ -21,9 +21,9 @@
 //!   transaction keys, and a root change waits 1,024 epochs and may be
 //!   vetoed by the root.
 //!
-//! WIRING: the account path of the transaction context `BDLM/TX/V9`; the
-//! signing lane's key registry (`src/ldf/keys.rs`) receives the root-key
-//! verdicts this module computes.
+//! WIRING: unwired - the account path of the transaction context
+//! `BDLM/TX/V9` is not on the executor yet; until it is, the tests and the
+//! signing lane's key registry (`src/ldf/keys.rs`) are its only readers.
 
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -374,6 +374,8 @@ fn verify_one(
 /// # Errors
 ///
 /// [`AuthError`] naming the first failure.
+///
+/// WIRING: reached once the account path admits transactions through the policy; see the module note.
 pub fn verify_transaction(
     registry: &SchemeStatusRegistry,
     policy: &AuthPolicy,
@@ -492,6 +494,7 @@ pub struct AccountPolicyState {
     /// The policy counter: changes applied so far.
     pub policy_counter: u64,
     /// The next device counter by BPQS-2 key digest. Ordered: consensus data.
+    #[serde(with = "crate::core::map_keys")]
     pub device_next: BTreeMap<[u8; 32], u64>,
     /// A delayed operation.
     pub pending: Option<PendingOperation>,
@@ -516,6 +519,8 @@ impl AccountPolicyState {
     /// # Errors
     ///
     /// [`AuthError::DeviceCounter`] for a reused or older counter.
+    ///
+    /// WIRING: reached once the account path admits transactions through the policy; see the module note.
     pub fn accept_device_counter(&mut self, key: [u8; 32], counter: u64) -> Result<(), AuthError> {
         let next = self.device_next.get(&key).copied().unwrap_or(0);
         if counter < next {

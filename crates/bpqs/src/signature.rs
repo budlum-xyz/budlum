@@ -9,6 +9,9 @@
 //!
 //! Wire form of a signature: era (4) | leaf (4) | `R` (32) | 67 chain values
 //! (2 144) | authentication path (32 per level).
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use crate::adrs::Adrs;
 use crate::error::Error;

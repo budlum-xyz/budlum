@@ -7,7 +7,8 @@
 //! counter is refused. A file restored from a backup is detected at open
 //! time, when the chain has seen a higher counter than the file records.
 //!
-//! WIRING: opened by the work-lane node role in `src/ldf/` in this package.
+//! WIRING: unwired - nothing in the node reaches it before the work lane runs;
+//! the LDF tests drive it until then.
 
 use std::path::{Path, PathBuf};
 

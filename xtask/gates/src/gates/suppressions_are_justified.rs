@@ -249,6 +249,18 @@ const BUDGETS: &[Budget] = &[
         reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
     },
     Budget {
+        file: "crates/bpqs/src/signer.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "the era handover verifier takes every field of the signed handover message; each argument is part of what is signed, and a struct would hide which one a caller left out",
+    },
+    Budget {
+        file: "src/ldf/keys.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "the ordinary key-era handover applies every field of the signed handover record, each checked against the registry; grouping them would hide which field a caller must supply",
+    },
+    Budget {
         file: "crates/wallet-core/src/transfer.rs",
         lint: "clippy::too_many_arguments",
         count: 1,

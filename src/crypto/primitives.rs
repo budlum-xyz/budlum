@@ -272,9 +272,9 @@ impl BlsKeypair {
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    /// The seed of the validator's Filiz Chain, the hash chain it elects
-    /// itself with.
-    pub filiz_seed: Zeroizing<[u8; 32]>,
+    /// The seed of the validator's leader chain, the hash chain it elects
+    /// itself with (HCLE).
+    pub leader_seed: Zeroizing<[u8; 32]>,
     pub pq_key: Option<PqKeyPair>,
     pub bls_key: Option<BlsKeypair>,
 }
@@ -459,13 +459,13 @@ impl ValidatorKeys {
     /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
-        let mut filiz_seed = Zeroizing::new([0u8; 32]);
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, filiz_seed.as_mut());
+        let mut leader_seed = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, leader_seed.as_mut());
         let pq_key = Some(PqKeyPair::generate());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
-            filiz_seed,
+            leader_seed,
             pq_key,
             bls_key,
         })
@@ -476,18 +476,18 @@ impl ValidatorKeys {
         crate::core::address::Address::from(self.sig_key.public_key_bytes())
     }
 
-    /// The Filiz Chain of these keys on `chain_id`: the full chain on mainnet
+    /// The leader chain of these keys on `chain_id`: the full chain on mainnet
     /// and testnet, the short development chain elsewhere.
     ///
     /// # Errors
     ///
     /// Never for the fixed chain parameters.
-    pub fn filiz_chain(
+    pub fn leader_chain(
         &self,
         chain_id: u64,
-    ) -> Result<crate::consensus::filiz::FilizChain, CryptoError> {
-        crate::consensus::filiz::chain_for_network(self.address().0, *self.filiz_seed, chain_id)
-            .map_err(|e| CryptoError::InvalidKey(format!("Filiz Chain: {e:?}")))
+    ) -> Result<crate::consensus::hcle::LeaderChain, CryptoError> {
+        crate::consensus::hcle::chain_for_network(self.address().0, *self.leader_seed, chain_id)
+            .map_err(|e| CryptoError::InvalidKey(format!("leader chain: {e:?}")))
     }
 
     /// The validator suite (`0x0002`) composite key of this key set: its
@@ -512,14 +512,21 @@ impl ValidatorKeys {
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))
     }
 
-    /// A Filiz registration of these keys' development chain, active from the
-    /// first block, for the tests that install a producer by hand.
+    /// Install these keys' development leader chain on `validator`, active
+    /// from the first block, for the tests that install a producer by hand.
     #[cfg(test)]
-    pub(crate) fn dev_filiz(&self) -> crate::consensus::filiz::FilizRegistration {
+    pub(crate) fn install_dev_leader_chain(&self, validator: &mut crate::core::account::Validator) {
+        validator.set_leader_chain(Some(self.dev_leader_registration()));
+    }
+
+    /// These keys' development leader chain registration, active from the
+    /// first block.
+    #[cfg(test)]
+    pub(crate) fn dev_leader_registration(&self) -> crate::consensus::hcle::LeaderRegistration {
         let chain =
-            crate::consensus::filiz::FilizChain::new_dev(self.address().0, *self.filiz_seed)
+            crate::consensus::hcle::LeaderChain::new_dev(self.address().0, *self.leader_seed)
                 .expect("the development chain parameters are fixed");
-        crate::consensus::filiz::FilizRegistration::at_genesis(
+        crate::consensus::hcle::LeaderRegistration::at_genesis(
             self.address().0,
             chain.commitment(),
             chain.length(),
@@ -527,7 +534,7 @@ impl ValidatorKeys {
         .expect("the development chain length is valid")
     }
 
-    /// The head of these keys' Filiz Chain on `chain_id`, as a genesis
+    /// The head of these keys' leader chain on `chain_id`, as a genesis
     /// record or a seat registration carries it.
     ///
     /// # Errors
@@ -537,7 +544,7 @@ impl ValidatorKeys {
         &self,
         chain_id: u64,
     ) -> Result<crate::validators::LeaderCommitment, CryptoError> {
-        let chain = self.filiz_chain(chain_id)?;
+        let chain = self.leader_chain(chain_id)?;
         Ok(crate::validators::LeaderCommitment {
             commitment: chain.commitment(),
             length: chain.length(),
@@ -577,7 +584,7 @@ impl ValidatorKeys {
     /// Persist validator key material to disk.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + Filiz seed + optional PQ + BLS).
+    /// Contents are **plaintext** (sig + leader seed + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
@@ -590,7 +597,7 @@ impl ValidatorKeys {
             path.as_ref().display()
         );
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        bytes.extend_from_slice(self.filiz_seed.as_ref());
+        bytes.extend_from_slice(self.leader_seed.as_ref());
         if let Some(pq_key) = &self.pq_key {
             bytes.extend_from_slice(pq_key.public_key_bytes());
             bytes.extend_from_slice(&pq_key.secret_key);
@@ -621,8 +628,8 @@ impl ValidatorKeys {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
         let sig_key = KeyPair::from_bytes(&bytes[0..32])?;
-        let mut filiz_seed = Zeroizing::new([0u8; 32]);
-        filiz_seed.copy_from_slice(&bytes[32..64]);
+        let mut leader_seed = Zeroizing::new([0u8; 32]);
+        leader_seed.copy_from_slice(&bytes[32..64]);
 
         // `cursor` is only advanced by the PQ branch below; with the PQ
         // feature off nothing writes to it, so the `mut` is conditional too.
@@ -657,7 +664,7 @@ impl ValidatorKeys {
 
         Ok(Self {
             sig_key,
-            filiz_seed,
+            leader_seed,
             pq_key,
             bls_key,
         })

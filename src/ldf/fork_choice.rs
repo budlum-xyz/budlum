@@ -3,6 +3,10 @@
 //! and then the lower lock rank, then the larger ladder counter, then the
 //! smaller hash. A provisional block always loses to a locked block at the
 //! same height.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use std::cmp::Ordering;
 

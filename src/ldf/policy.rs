@@ -107,7 +107,7 @@ impl ProvenEvidence {
             return Err(PolicyError::Evidence("an evidence digest is missing"));
         }
         for (i, a) in digests.iter().enumerate() {
-            if digests[i + 1..].contains(a) {
+            if digests.iter().skip(i + 1).any(|b| b == a) {
                 return Err(PolicyError::Evidence(
                     "one digest stands for two conditions",
                 ));
@@ -465,6 +465,8 @@ impl LdfPolicyState {
 
     /// The decided status of a classical scheme at `epoch`, if a cut-off
     /// was decided.
+    ///
+    /// WIRING: the BLS gate reads it once the node runs the signing lane (docs/pq/LDF_DESIGN.md section 18).
     #[must_use]
     pub fn classical_status(
         &self,
@@ -542,12 +544,12 @@ pub const fn check_protocol_upgrade(upgrade: &ProtocolUpgrade) -> Result<(), Pol
     if upgrade.version == 0 {
         return Err(PolicyError::Invalid("zero protocol version"));
     }
-    let mut i = 0;
-    while i < 32 {
-        if upgrade.artifact_digest[i] != 0 {
+    let mut rest: &[u8] = &upgrade.artifact_digest;
+    while let [first, tail @ ..] = rest {
+        if *first != 0 {
             return Ok(());
         }
-        i += 1;
+        rest = tail;
     }
     Err(PolicyError::Invalid("zero artefact digest"))
 }

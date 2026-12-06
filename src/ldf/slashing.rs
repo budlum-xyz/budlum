@@ -5,6 +5,10 @@
 //! ledger but `SlashExecutionDelayEpochs` later, and while a hash-signature
 //! alarm is active it is recorded and not executed. Evidence never expires:
 //! the proof of conflicting finality must stay slashable when found late.
+//!
+//! WIRING: part of the LDF library; the node does not run the two lanes yet
+//! (docs/pq/LDF_DESIGN.md section 18), so these items are reached by the LDF
+//! tests and the recovery source until that lands.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,6 +48,33 @@ impl OffenceKind {
     }
 }
 
+impl OffenceKind {
+    const ALL: [Self; 7] = [
+        Self::DoubleProposal,
+        Self::DoubleVote,
+        Self::DoubleLock,
+        Self::DoubleAttestation,
+        Self::LmsCounterReuse,
+        Self::UnbackedAttestation,
+        Self::WrongKindAttestation,
+    ];
+}
+
+impl crate::core::map_keys::MapKey for ([u8; 32], OffenceKind, u64) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{:?}:{}", hex::encode(self.0), self.1, self.2)
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        use crate::core::map_keys::{parse_hex32, parse_uint, parts};
+        let [offender, kind, height] = parts::<3>(s)?;
+        let kind = OffenceKind::ALL
+            .into_iter()
+            .find(|k| format!("{k:?}") == kind)
+            .ok_or_else(|| format!("unknown offence in map key `{s}`"))?;
+        Ok((parse_hex32(offender)?, kind, parse_uint(height, "height")?))
+    }
+}
+
 /// A recorded slash waiting for execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSlash {
@@ -60,6 +91,7 @@ pub struct PendingSlash {
 /// The queue of recorded slashes. Ordered: consensus data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashQueue {
+    #[serde(with = "crate::core::map_keys")]
     pending: BTreeMap<([u8; 32], OffenceKind, u64), PendingSlash>,
 }
 

@@ -20,6 +20,9 @@
 //! An account key belongs to one device. With the device counter `s` and the
 //! era's first counter `s0`, attempt 0 uses `4 + 2(s - s0)` and attempt 1 the
 //! next leaf.
+//!
+//! WIRING: the signing lane of the node (`src/ldf`) drives this crate; items
+//! only a test vector or an independent verifier reaches are public for them.
 
 use crate::error::Error;
 use crate::params::{Profile, MANAGEMENT_LEAVES};

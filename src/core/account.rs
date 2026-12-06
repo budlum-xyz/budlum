@@ -574,6 +574,14 @@ pub struct Validator {
 }
 
 impl Validator {
+    /// Install the validator's leader chain registration (HCLE), or clear it.
+    pub fn set_leader_chain(
+        &mut self,
+        registration: Option<crate::consensus::hcle::LeaderRegistration>,
+    ) {
+        self.filiz = registration;
+    }
+
     #[must_use]
     pub fn new(address: Address, stake: u64) -> Self {
         let mut roles = BTreeSet::new();

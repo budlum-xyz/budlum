@@ -105,6 +105,7 @@ impl KeyPairSigner {
         }
     }
 
+    /// WIRING: the node builds its signer with a BLS key once the signing lane runs.
     #[must_use]
     pub fn with_bls(mut self, bls: BlsKeypair) -> Self {
         self.bls_key = Some(bls);

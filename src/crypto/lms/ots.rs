@@ -6,8 +6,10 @@ use super::params::{OtsType, I_LEN, N};
 use super::LmsError;
 
 /// Domain separator of the public-key compression.
+/// exposed for: RFC 8554 test vectors and independent verifiers.
 pub(crate) const D_PBLC: u16 = 0x8080;
 /// Domain separator of the message hash.
+/// exposed for: RFC 8554 test vectors and independent verifiers.
 pub(crate) const D_MESG: u16 = 0x8181;
 
 /// `H(parts...)`.

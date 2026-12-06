@@ -36,6 +36,9 @@
 //! | `IpAddr` | canonical IPv4/IPv6 string |
 //! | `([u8; 32], u64)` | `"<hash hex>:<index>"` |
 //! | `bud3::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
+//! | `LaneParam` | the variant name (impl in `ldf/params.rs`) |
+//! | `(u32, VotePhase)` | `"<voter>:<1|2>"` (impl in `ldf/vote.rs`) |
+//! | `([u8; 32], OffenceKind, u64)` | `"<offender hex>:<offence>:<height>"` (impl in `ldf/slashing.rs`) |
 //!
 //! The parser is strict: wrong length, non-hex characters, a missing tuple
 //! part or a duplicate key is a deserialisation error, never a silent skip.

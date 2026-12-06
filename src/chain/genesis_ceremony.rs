@@ -24,7 +24,7 @@ pub struct OperatorRecord {
     pub validator: Address,
     /// The public consensus keys and the proof of possession.
     pub registration: ConsensusKeyRegistration,
-    /// The head of the validator's Filiz Chain.
+    /// The head of the validator's leader chain (HCLE).
     #[serde(default)]
     pub leader_commitment: Option<crate::validators::LeaderCommitment>,
     /// A display name. Not part of the genesis.
