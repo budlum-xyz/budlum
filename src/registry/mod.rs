@@ -18,6 +18,7 @@
 //! Domains and vice-versa. The isolation is exercised by
 //! `tests::permissionless`.
 
+pub mod account_binding;
 pub mod d4_merge_tests;
 pub mod evidence;
 pub mod handover;

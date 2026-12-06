@@ -3206,6 +3206,35 @@ fn encode_identity_tx(tx: &crate::registry::IdentityTx, out: &mut Vec<u8>) {
                 put_bytes(out, &approval.signature);
             }
         }
+        crate::registry::IdentityTx::BindAccount {
+            account,
+            remote_account,
+            proof,
+        } => {
+            put_u8(out, 4);
+            put_bytes(out, account.as_bytes());
+            match remote_account {
+                Some(remote) => {
+                    put_u8(out, 1);
+                    put_bytes(out, remote.as_bytes());
+                }
+                None => put_u8(out, 0),
+            }
+            match proof {
+                crate::registry::account_binding::ControlProof::Eip191 { signature } => {
+                    put_u8(out, 1);
+                    put_bytes(out, signature);
+                }
+                crate::registry::account_binding::ControlProof::Ed25519 { signature } => {
+                    put_u8(out, 2);
+                    put_bytes(out, signature);
+                }
+            }
+        }
+        crate::registry::IdentityTx::UnbindAccount { account } => {
+            put_u8(out, 5);
+            put_bytes(out, account.as_bytes());
+        }
     }
 }
 fn encode_identity_record(record: &crate::registry::IdentityRecord, out: &mut Vec<u8>) {

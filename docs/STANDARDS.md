@@ -18,6 +18,21 @@ implements it and the test that pins it.
 `bud_interopAddress` gives one account in all three address forms; it reads
 any of them.
 
+## Account binding
+
+One hub identity can answer for its accounts on other chains
+(`src/registry/account_binding.rs`, held in the identity registry). The
+account key signs the binding statement: the hub account and the account in
+CAIP-10 form and a one-time number the hub keeps per hub address (an EIP-191
+personal signature for `eip155`, an Ed25519 signature for `solana`); the
+hub transaction (`IdentityTx::BindAccount`) speaks for the hub side. An
+account binds to one hub address at a time, at most eight per hub address,
+and the owner revokes with `IdentityTx::UnbindAccount`. A binding may name
+the remote account (`BudlumRemoteAccountFactory`) the hub identity drives on
+that chain. `bud_bnsResolveFull` answers a name with its hub address and
+every bound account, in CAIP-10 and ERC-7930 forms. Pinned by
+`an_evm_account_binds_answers_and_is_revoked_through_the_door`.
+
 ## No custody
 
 Value crosses chains without a vault (`src/settlement/swap.rs`,

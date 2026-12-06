@@ -261,6 +261,11 @@ pub enum ChainCommand {
     GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One atomic bundle.
     GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
+    /// The accounts a hub address answers for: itself and every bound one.
+    GetBoundAccounts(
+        crate::core::address::Address,
+        oneshot::Sender<serde_json::Value>,
+    ),
     /// One open swap.
     GetSwap(
         crate::settlement::swap::SwapId,
@@ -1595,6 +1600,15 @@ impl ChainHandle {
             .tx
             .send(ChainCommand::GetContentMirrors(object, tx))
             .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The accounts a hub address answers for: itself and every account
+    /// bound to it, in CAIP-10 and ERC-7930 forms.
+    pub async fn bound_accounts(&self, hub: crate::core::address::Address) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetBoundAccounts(hub, tx)).await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
@@ -3411,6 +3425,13 @@ impl ChainActor {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
                         &self.blockchain.state,
                         &id,
+                    ));
+                }
+                ChainCommand::GetBoundAccounts(hub, tx) => {
+                    let _ = tx.send(crate::registry::account_binding::accounts_json(
+                        self.blockchain.state.identity.account_bindings(),
+                        self.blockchain.chain_id,
+                        &hub,
                     ));
                 }
                 ChainCommand::GetBundle(id, tx) => {

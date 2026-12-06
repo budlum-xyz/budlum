@@ -4927,7 +4927,14 @@ impl BudlumApiServer for RpcServer {
 
     async fn bns_resolve_full(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(resolved) = self.chain.bns_resolve_full(name.clone()).await {
+            // The name answers for its hub address and every account bound
+            // to it on other chains.
+            let accounts = self
+                .chain
+                .bound_accounts(resolved.address.unwrap_or(resolved.owner))
+                .await;
             Ok(serde_json::json!({
+                "accounts": accounts,
                 "name": resolved.name,
                 "owner": Self::to_0x_hash(resolved.owner.to_hex()),
                 "address": resolved.address.map(|a| Self::to_0x_hash(a.to_hex())),

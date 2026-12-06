@@ -206,6 +206,10 @@ pub mod content_facts;
 #[cfg(test)]
 pub mod atomic_bundle;
 
+// Accounts on other chains bound through the identity door.
+#[cfg(test)]
+pub mod account_binding_door;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;
