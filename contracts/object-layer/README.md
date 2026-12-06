@@ -29,3 +29,17 @@ Common rules, every family:
 
 The event layouts are pinned by the Rust translators' fixtures
 (`src/object_layer/family/*.rs`, `mod fixture`).
+
+## What every pull request checks
+
+`.github/workflows/solidity.yml` runs on every pull request:
+
+- the endpoint and verifier sources of every family against
+  `canonical-sources.sha256`, the digests `FamilyProfile::canonical_build`
+  records (a core test holds the two together, so a source change updates
+  the record in the same change);
+- the unit tests of every family (Foundry, `cargo test` for CosmWasm and SVM,
+  `aptos move test`);
+- the deployable code of every family: the EVM bytecode, the CosmWasm wasm,
+  the SVM SBF program (`cargo build-sbf`, Agave and platform tools pinned by
+  checksum) and the Move bytecode, each with its digest in the run summary.

@@ -529,6 +529,37 @@ mod tests {
         }
     }
 
+    /// The digests `canonical_build` records are the ones written in
+    /// `contracts/object-layer/canonical-sources.sha256`, which CI checks the
+    /// tree against before it builds the deployable code of every family.
+    #[test]
+    fn canonical_digests_match_the_recorded_source_digests() {
+        const RECORD: &str =
+            include_str!("../../../contracts/object-layer/canonical-sources.sha256");
+        let recorded: std::collections::BTreeMap<&str, &str> = RECORD
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .map(|line| {
+                let (digest, path) = line.split_once("  ").expect("sha256sum line");
+                (path, digest)
+            })
+            .collect();
+        assert_eq!(recorded.len(), 2 * HomeVmFamily::ALL.len());
+        for family in HomeVmFamily::ALL {
+            let build = profile_for(family).canonical_build();
+            for (path, digest) in [
+                (build.endpoint_path, build.endpoint_source_digest),
+                (build.verifier_path, build.verifier_source_digest),
+            ] {
+                assert_eq!(
+                    recorded.get(path),
+                    Some(&hex::encode(digest).as_str()),
+                    "{path}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn class_ref_round_trips() {
         let bytes = class_ref_bytes(AssetKind::Unique, &[9; 20]);

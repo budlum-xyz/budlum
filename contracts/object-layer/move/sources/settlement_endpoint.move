@@ -168,4 +168,55 @@ module budlum::settlement_endpoint {
     public entry fun escape(_proof: vector<u8>) {
         abort E_NOT_OPEN
     }
+
+    #[test]
+    #[expected_failure(abort_code = 5, location = Self)]
+    fun release_stays_closed_until_the_root_opening_lands() {
+        release(vector[]);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 5, location = Self)]
+    fun escape_stays_closed_until_the_root_opening_lands() {
+        escape(vector[]);
+    }
+
+    #[test(sender = @0xb0d1)]
+    #[expected_failure(abort_code = 5, location = Self)]
+    fun a_home_call_is_refused_while_identity_proofs_are_missing(sender: &signer) {
+        home_call(sender, vector[1, 2, 3]);
+    }
+
+    #[test]
+    fun a_recipient_is_empty_or_thirty_two_bytes() {
+        assert!(option::is_none(&recipient_of(vector[])), 0);
+        let key = vector[];
+        let i = 0;
+        while (i < 32) {
+            vector::push_back(&mut key, 7);
+            i = i + 1;
+        };
+        assert!(option::some(key) == recipient_of(key), 1);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 2, location = Self)]
+    fun a_recipient_of_another_length_is_refused() {
+        recipient_of(vector[1, 2, 3]);
+    }
+
+    #[test]
+    fun a_header_hash_is_thirty_two_bytes_and_not_all_zero() {
+        let zero = vector[];
+        let i = 0;
+        while (i < HEADER_HASH_LEN) {
+            vector::push_back(&mut zero, 0);
+            i = i + 1;
+        };
+        assert!(!is_nonzero_header_hash(&zero), 0);
+        let set = zero;
+        *vector::borrow_mut(&mut set, 31) = 1;
+        assert!(is_nonzero_header_hash(&set), 1);
+        assert!(!is_nonzero_header_hash(&vector[1]), 2);
+    }
 }

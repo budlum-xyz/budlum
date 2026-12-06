@@ -124,10 +124,12 @@ jobs:
 
   non-evm-contracts:
     # The CosmWasm, SVM and Move settlement endpoints and verifiers, on every
-    # pull request: unit tests, the deployable CosmWasm binary and its digest,
-    # and the Move package compile. The standalone crates carry no lockfile
-    # (`contract-lockfiles.yml` resolves one on demand), so these builds are
-    # not `--locked`.
+    # pull request: the sources are checked against the digests
+    # `FamilyProfile::canonical_build` records, the unit tests of every family
+    # run, and the deployable code of every family is built (the CosmWasm wasm,
+    # the SVM SBF program, the Move bytecode) with its digest in the run
+    # summary. The standalone crates carry no lockfile (`contract-lockfiles.yml`
+    # resolves one on demand), so these builds are not `--locked`.
     name: Non-EVM contracts (CosmWasm, SVM, Move)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -137,6 +139,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The deployable code below is built from these exact sources: the same
+      # digests the core records in `FamilyProfile::canonical_build`.
+      - name: Sources match the recorded canonical digests
+        run: |
+          set -euo pipefail
+          grep -v '^#' contracts/object-layer/canonical-sources.sha256 | sha256sum -c -
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
@@ -174,6 +182,39 @@ jobs:
         run: cargo test --manifest-path contracts/object-layer/svm/Cargo.toml
       - name: SVM program builds
         run: cargo build --release --manifest-path contracts/object-layer/svm/Cargo.toml
+      # The deployable SVM program is an SBF binary built by `cargo build-sbf`
+      # from the Agave release, with the platform tools it pins installed from
+      # a pinned archive instead of the tool's own unverified download.
+      - name: Install Agave 2.2.20 and platform tools v1.48 (sha256 pinned)
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/solana-release.tar.bz2 \
+            https://github.com/anza-xyz/agave/releases/download/v2.2.20/solana-release-x86_64-unknown-linux-gnu.tar.bz2
+          echo "c9b57cc8a36b54c21b5de9f9065217499082446efffe22cb636c58b2858aceaa  /tmp/solana-release.tar.bz2" \
+            | sha256sum -c -
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/platform-tools.tar.bz2 \
+            https://github.com/anza-xyz/platform-tools/releases/download/v1.48/platform-tools-linux-x86_64.tar.bz2
+          echo "a9d3157f937d5f6faf4321a35a8035e0f827114a663b0150db492e893ec27597  /tmp/platform-tools.tar.bz2" \
+            | sha256sum -c -
+          mkdir -p /tmp/agave "$HOME/.cache/solana/v1.48/platform-tools"
+          tar -xjf /tmp/solana-release.tar.bz2 -C /tmp/agave
+          tar -xjf /tmp/platform-tools.tar.bz2 -C "$HOME/.cache/solana/v1.48/platform-tools"
+          rm -f /tmp/solana-release.tar.bz2 /tmp/platform-tools.tar.bz2
+          echo "/tmp/agave/solana-release/bin" >> "$GITHUB_PATH"
+      - name: SVM deployable program (SBF) and digest
+        env:
+          # The platform tools ship their own rustc; resolve dependencies that
+          # compiler can build rather than the newest ones the host test used.
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          set -euo pipefail
+          rm -f contracts/object-layer/svm/Cargo.lock
+          cargo-build-sbf --tools-version v1.48 \
+            --manifest-path contracts/object-layer/svm/Cargo.toml \
+            --sbf-out-dir /tmp/sbf-out
+          program=/tmp/sbf-out/budlum_settlement_endpoint.so
+          test -s "$program"
+          echo "SVM endpoint: $(sha256sum "$program" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Install Aptos CLI 9.6.0 (sha256 pinned)
         run: |
           set -euo pipefail
@@ -184,9 +225,20 @@ jobs:
           unzip -q /tmp/aptos.zip -d /tmp/aptos
           sudo install -m 0755 /tmp/aptos/aptos /usr/local/bin/aptos
           aptos --version
-      - name: Move package compiles
+      - name: Move unit tests
+        run: |
+          set -euo pipefail
+          aptos move test \
+            --package-dir contracts/object-layer/move \
+            --named-addresses budlum=0xb0d1
+      - name: Move package compiles and bytecode digest
         run: |
           set -euo pipefail
           aptos move compile \
             --package-dir contracts/object-layer/move \
             --named-addresses budlum=0xb0d1
+          modules=contracts/object-layer/move/build/BudlumObjectLayer/bytecode_modules
+          for module in settlement_endpoint budlum_verifier; do
+            test -s "$modules/$module.mv"
+            echo "Move $module: $(sha256sum "$modules/$module.mv" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

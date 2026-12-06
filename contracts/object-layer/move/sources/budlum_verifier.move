@@ -364,4 +364,24 @@ module budlum::budlum_verifier {
 
     #[test_only]
     public fun conflict_code(): u64 { E_CONFLICT }
+
+    #[test]
+    fun the_accepted_proof_format_is_the_signature_format() {
+        assert!(accepted_proof_format() == PROOF_FORMAT_SIGNATURE, 0);
+    }
+
+    #[test]
+    fun a_committee_field_is_thirty_two_bytes_and_not_all_zero() {
+        let zero = vector[];
+        let i = 0;
+        while (i < 32) {
+            vector::push_back(&mut zero, 0);
+            i = i + 1;
+        };
+        assert!(!is_valid_32_nonzero(&zero), 0);
+        let set = zero;
+        *vector::borrow_mut(&mut set, 0) = 9;
+        assert!(is_valid_32_nonzero(&set), 1);
+        assert!(!is_valid_32_nonzero(&vector[9]), 2);
+    }
 }

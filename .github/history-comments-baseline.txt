@@ -14,7 +14,6 @@
 .github/workflows/binary-size-nightly.yml	1
 .github/workflows/ci.yml	10
 .github/workflows/code-scanning-sarif.yml	2
-.github/workflows/conformance-weekly.yml	1
 .github/workflows/determinism.yml	1
 .github/workflows/extra-tooling.yml	9
 .github/workflows/kani-slow.yml	2
