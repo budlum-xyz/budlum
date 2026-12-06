@@ -283,7 +283,8 @@ pub enum FinalityProof {
     /// commitment.
     Poh {
         /// `chain[0]` is the domain's declared seed tick and
-        /// `chain[i + 1] == H(BDLM_POH_TICK_V1 || chain[i])`.
+        /// `chain[i + 1]` is the delay-ladder tick of `chain[i]`
+        /// ([`crate::consensus::poh::ladder_tick`]).
         chain: Vec<Hash32>,
         authorities: Vec<crate::core::address::Address>,
         signatures: Vec<PoAAuthoritySignature>,
@@ -2585,10 +2586,11 @@ pub fn poh_ladder_root(
 }
 
 /// One `PoH` tick: the hash a verifier must reproduce to accept the ladder.
+/// A `PoH` domain ticks with the hub's delay-ladder tick.
 /// Convenience: exposed for external `PoH` domain producers constructing proofs.
 #[must_use]
 pub fn poh_next_tick(previous: &Hash32) -> Hash32 {
-    crate::core::hash::hash_fields_bytes(&[b"BDLM_POH_TICK_V1", previous])
+    crate::consensus::poh::ladder_tick(previous)
 }
 
 /// The digest a `PoH` authority signs: the ladder root plus the commitment.
