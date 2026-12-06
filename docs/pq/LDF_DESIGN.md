@@ -264,6 +264,14 @@ levels instead: Polyp is the deep lock, taken only from the start of the chain o
 and through the bridge rule; Ephyra is the LDF certificate; Medusa is the block lock. A level
 the chain does not produce yet has no entry, so the recovery tick alarms instead of reverting.
 
+Also removed: the hidden multisig draft of the aggregation layer (64-bit Goldilocks secrets
+under Poseidon, below the 256-bit floor and on an algebraic hash), and the machine programs
+that verified ML-DSA-87 inside `BudZKVM` together with their chip drafts (the NTT butterfly
+chip and its offload driver). The reason is measured: one signature took about twelve million
+machine steps, nine tenths of them in `Keccak-f[1600]`, against a prover of about forty thousand
+steps a proof, so proof compression of lattice signatures stopped being a target. The tick step
+of the aggregation proof tree is named by a label and its objects are verified natively.
+
 Not yet on the chain's live path: the block-header fields of the lock, `GlobalBlockHeader`
 version 12, the node running both lanes, the witness gossip channel and the deep-lock archive
 writer. Until they land, the chain's finality remains the BLS12-381 certificate with the

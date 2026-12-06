@@ -300,14 +300,6 @@ name = "agg_baseline"
 path = "benches/agg_baseline.rs"
 harness = false
 
-# Aggregation Phase 2 measurement: the steps the reference programs of the
-# aggregation layer take on the virtual machine, per stage and per tick size.
-# A plain `main` like `agg_baseline`; it proves nothing, it counts.
-[[bench]]
-name = "agg_tick_steps"
-path = "benches/agg_tick_steps.rs"
-harness = false
-
 # Aggregation Phase 3 measurement: AggMerge BudAir + BoundKeccakAir proof,
 # StarkBackend recursive MasterProofs (16 / 64 / 256 / 1024 claims), and
 # 10,000-block ShadowAuditor native/aggregation parity audit.
@@ -316,8 +308,8 @@ name = "agg_phase3_stark"
 path = "benches/agg_phase3_stark.rs"
 harness = false
 
-# Phase 4 benchmark: hidden m-of-n multisig Claim::Prog, domain state-transition
-# Claim::Prog, and ClaimedDomainFinalityAdapter MasterProof finality.
+# Phase 4 benchmark: domain state-transition Claim::Prog and
+# ClaimedDomainFinalityAdapter MasterProof finality.
 [[bench]]
 name = "agg_phase4_prog"
 path = "benches/agg_phase4_prog.rs"

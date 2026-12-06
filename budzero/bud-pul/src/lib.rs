@@ -5,6 +5,5 @@
 #![forbid(unsafe_code)]
 
 pub mod keccak_chip;
-pub mod mldsa_ntt;
 pub mod pul_air;
 pub mod threshold;

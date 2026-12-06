@@ -112,8 +112,8 @@ impl std::error::Error for AsmError {}
 
 /// A named stretch of code, for the step profile of a run.
 ///
-/// The type is exposed for whoever profiles a run: the tests and
-/// `benches/agg_tick_steps` read it through [`Program::regions`].
+/// The type is exposed for whoever profiles a run: the tests read it
+/// through [`Program::regions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Region {
     /// What the code does.

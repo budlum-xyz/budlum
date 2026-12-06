@@ -1,6 +1,6 @@
-//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, hidden m-of-n
-//! multisig program accounts (`Account.auth_program_hash`), and domain
-//! state-transition finality through `ClaimedDomainFinalityAdapter`.
+//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, program
+//! accounts (`Account.auth_program_hash`), and domain state-transition
+//! finality through `ClaimedDomainFinalityAdapter`.
 
 use zeroize::Zeroizing;
 
@@ -22,10 +22,6 @@ use crate::aggregation::hash::{
 use crate::aggregation::object::{derive_claim, ObjectError};
 use crate::aggregation::params::{AggMode, AggParams};
 use crate::aggregation::pool::PoolItem;
-use crate::aggregation::programs::hidden_multisig::{
-    prove_hidden_multisig_auth, prove_hidden_multisig_with_witnesses, HiddenMultisigPolicy,
-    MemberSignatureWitness,
-};
 use crate::aggregation::programs::prog_claim::{verify_vm_proof, ProgClaimError, StarkProofObject};
 use crate::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
 use crate::core::account::{Account, AccountState};
@@ -87,7 +83,7 @@ fn test_commitment(height: u64, state_root: Hash32) -> DomainCommitment {
 }
 
 #[test]
-fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_policy() {
+fn phase4_program_account_authorizes_tx_through_master_proof() {
     let registry = SchemeStatusRegistry::genesis();
     let params = AggParams {
         mode: AggMode::On,
@@ -99,10 +95,7 @@ fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_pol
         STARK_PARAMETER_SET,
     );
 
-    // Hidden 2-of-3 multisig policy (never published on chain).
-    let policy = HiddenMultisigPolicy::new(2, vec![11_111, 22_222, 33_333], 99_991)
-        .expect("valid 2-of-3 policy");
-    let compiled = policy.compile().expect("compile hidden multisig");
+    let compiled = super::support::GateProgram::compile(99_991);
 
     let prog_addr = Address::from([0x77; 32]);
     let recipient = Address::from([0x88; 32]);
@@ -127,64 +120,22 @@ fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_pol
         Some(compiled.program_hash)
     );
 
-    // Construct a transfer from the hidden-multisig program account.
+    // Construct a transfer from the program account.
     let mut raw_tx = Transaction::new(prog_addr, recipient, 1_000, Vec::new());
     raw_tx.fee = 100_000;
     raw_tx.nonce = 0;
     raw_tx.chain_id = CHAIN_ID;
     let msg_hash = raw_tx.signing_hash();
 
-    // Negative guest checks before generating the valid proof.
-    // 1. Duplicate signer index (0, 0) must abort guest Assert.
-    let s0 = policy.sign_as(0, &msg_hash).expect("sign 0");
+    // A wrong private word aborts the guest Assert.
     assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 2. Unordered indices (2, 0) must abort guest Assert.
-    let s2 = policy.sign_as(2, &msg_hash).expect("sign 2");
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s2, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 3. Forged signature scalar must abort guest Assert.
-    let forged = MemberSignatureWitness {
-        signature: s2.signature ^ 1,
-        ..s2
-    };
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, forged],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
+        compiled.prove(99_990, msg_hash, DOMAIN).unwrap_err(),
         ProgClaimError::AssertionFailed
     );
 
-    // Valid hidden 2-of-3 STARK proof using signers {0, 2}.
-    let (prog_again, stark_obj) = prove_hidden_multisig_auth(&policy, &[0, 2], msg_hash, DOMAIN)
-        .expect("hidden 2-of-3 proves");
-    assert_eq!(prog_again.program_hash, compiled.program_hash);
+    let stark_obj = compiled
+        .prove(99_991, msg_hash, DOMAIN)
+        .expect("program account proves");
 
     // Tamper checks on verify_vm_proof:
     // Cross-domain replay must be refused.
@@ -276,7 +227,7 @@ fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_pol
     block.claim_frame = Some(master);
 
     check_block_with_backend(&params, &registry, Some(&state), &block, &backend)
-        .expect("block with hidden-multisig program account passes all 10 rules");
+        .expect("block with a program account passes all 10 rules");
     let settlement =
         settlement_of_with_accounts(&params, Some(&state), &block).expect("settlement succeeds");
     assert_eq!(settlement.failed, vec![false, false]);
