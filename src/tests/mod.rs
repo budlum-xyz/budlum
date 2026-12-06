@@ -218,6 +218,11 @@ pub mod grind_resistant_selection;
 #[cfg(test)]
 pub mod quarantine;
 
+// Sealed content and its sharing: what the chain sees, a new device, publish
+// and reseal.
+#[cfg(test)]
+pub mod sealed_sharing_acceptance;
+
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
 pub mod alert_rules_reference_existing_metrics;
