@@ -135,6 +135,17 @@ pub enum BudTx {
         /// The public content.
         content: ContentId,
     },
+    /// Move a bound NFT to another live object: the chain step of a
+    /// publish, a reseal or a rebind. Signed by the NFT's owner. The NFT's
+    /// lineage gains the link in the same transaction.
+    MoveNft {
+        /// The NFT.
+        nft: NftId,
+        /// The object it names from now on.
+        object: ObjectKey,
+        /// For a reseal: the commitment of the sealed metadata block.
+        sealed_meta: Option<[u8; 32]>,
+    },
     /// Point the signer's wallet catalog at its latest catalog object.
     /// Signed by the owner of the object; the first setter of a tag owns it.
     SetCatalog {
@@ -189,6 +200,8 @@ pub enum Applied {
     PaidFallbackView,
     /// The wallet catalog pointer moved.
     CatalogSet,
+    /// The NFT moved; the object it named before.
+    NftMoved(ObjectKey),
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -354,6 +367,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => registry
             .record_paid_view(signer, object, receipt_id, amount_atoms, epoch)
             .map(|()| Applied::PaidFallbackView),
+        BudTx::MoveNft { nft, object, .. } => registry
+            .move_nft(nft, signer, verified_nft_owner, &object)
+            .map(Applied::NftMoved),
         BudTx::SetCatalog { tag, object } => registry
             .set_catalog(tag, signer, &object, epoch)
             .map(|()| Applied::CatalogSet),

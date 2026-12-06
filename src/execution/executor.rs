@@ -4571,10 +4571,21 @@ impl Executor {
                     *proposer_stake = state.get_validator(&tx.from).map_or(0, |v| v.stake);
                 }
                 let verified_nft_owner = match &verified_storage_tx {
-                    BudTx::BindNft { nft, .. } => state
+                    BudTx::BindNft { nft, .. } | BudTx::MoveNft { nft, .. } => state
                         .nft_registry
                         .signer_owns_bud_nft_id(&tx.from, nft)
                         .then_some(*tx.from.as_bytes()),
+                    _ => None,
+                };
+                // A move changes the NFT's lineage in the same step: the link
+                // is checked before the storage registry changes and written
+                // only after it did, so either both move or neither does.
+                let nft_move = match &verified_storage_tx {
+                    BudTx::MoveNft {
+                        nft,
+                        object,
+                        sealed_meta,
+                    } => Some(plan_nft_move(state, &tx.from, nft, object, *sealed_meta, epoch)?),
                     _ => None,
                 };
                 let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
@@ -4586,6 +4597,9 @@ impl Executor {
                     verified_nft_owner,
                 )
                 .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
+                if let Some(plan) = nft_move {
+                    state.nft_registry.commit_rebind(plan);
+                }
 
                 let charged_storage_fee = match applied {
                     Applied::Registered(Registered::Deduplicated(_)) => 0,
@@ -5608,6 +5622,47 @@ impl Executor {
 
         Ok(())
     }
+}
+
+/// Check the lineage link of a `MoveNft`: the `SocialFi` NFT the signer owns
+/// under the B.U.D. id, and the transition the two objects make. Sealed to
+/// public is a publish, public to sealed a reseal, and two copies of the
+/// same content a rebind; anything else is refused.
+fn plan_nft_move(
+    state: &AccountState,
+    signer: &Address,
+    nft: &crate::bud::registry::NftId,
+    object: &crate::bud::registry::ObjectKey,
+    sealed_meta: Option<[u8; 32]>,
+    epoch: u64,
+) -> BudlumResult<crate::socialfi::RebindPlan> {
+    use crate::bud::content_id::ContentIdKind;
+    use crate::bud::lineage::TransitionKind;
+    let refuse = |why: &str| BudlumError::validation("nft_move_refused", why.to_string());
+    let id = state
+        .nft_registry
+        .owned_id_for_bud_nft(signer, nft)
+        .ok_or_else(|| refuse("the signer owns no NFT under this id"))?;
+    let old_cid = state
+        .nft_registry
+        .get_nft(id)
+        .map(|n| n.content_id)
+        .ok_or_else(|| refuse("unknown NFT"))?;
+    let (_, entry) = state
+        .bud
+        .resolve_live_object(object)
+        .ok_or_else(|| refuse("the object is not live"))?;
+    let new_cid = entry.record.content_id;
+    let kind = match (old_cid.kind, new_cid.kind) {
+        (ContentIdKind::Sealed, ContentIdKind::Public) => TransitionKind::Publish,
+        (ContentIdKind::Public, ContentIdKind::Sealed) => TransitionKind::Reseal,
+        _ if old_cid == new_cid => TransitionKind::Rebind,
+        _ => return Err(refuse("the objects hold different content")),
+    };
+    state
+        .nft_registry
+        .plan_rebind(id, kind, *object, new_cid, epoch, sealed_meta)
+        .map_err(|e| refuse(&e.to_string()))
 }
 
 #[cfg(test)]

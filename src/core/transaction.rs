@@ -4889,6 +4889,22 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_fixed(out, tag);
             put_fixed(out, object);
         }
+        BudTx::MoveNft {
+            nft,
+            object,
+            sealed_meta,
+        } => {
+            put_u8(out, 18);
+            put_fixed(out, nft);
+            put_fixed(out, object);
+            match sealed_meta {
+                Some(meta) => {
+                    put_u8(out, 1);
+                    put_fixed(out, meta);
+                }
+                None => put_u8(out, 0),
+            }
+        }
     }
 }
 

@@ -1632,6 +1632,67 @@ impl BudRegistry {
         Ok(())
     }
 
+    /// `MoveNft`: move a bound NFT to another live object, the step under a
+    /// publish (sealed to public), a reseal (public to sealed) or a rebind
+    /// to another copy of the same content. The old object keeps standing
+    /// until its owner deletes it or it expires.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::NotAuthorized`] unless `nft_owner == Some(holder)`
+    /// and the NFT is bound by `holder`, [`RegistryError::UnknownObject`] for
+    /// an unbound NFT or an object that is not live, and the checks of
+    /// [`Self::can_bind_nft`] on the new object.
+    pub fn move_nft(
+        &mut self,
+        nft: NftId,
+        holder: Address,
+        nft_owner: Option<Address>,
+        key: &ObjectKey,
+    ) -> Result<ObjectKey, RegistryError> {
+        if nft_owner != Some(holder) {
+            return Err(RegistryError::NotAuthorized);
+        }
+        let (old, bound_by) = *self.nfts.get(&nft).ok_or(RegistryError::UnknownObject)?;
+        if bound_by != holder {
+            return Err(RegistryError::NotAuthorized);
+        }
+        if old == *key {
+            return Err(RegistryError::BadRecord(
+                "the NFT already names this object",
+            ));
+        }
+        let (live, _) = self
+            .resolve_live_object(key)
+            .ok_or(RegistryError::UnknownObject)?;
+        if live != *key {
+            return Err(RegistryError::BadRecord(
+                "object was replaced; move to its successor",
+            ));
+        }
+        self.nfts.remove(&nft);
+        if let Err(e) = self.can_bind_nft(nft, holder, nft_owner, key) {
+            self.nfts.insert(nft, (old, bound_by));
+            return Err(e);
+        }
+        if let Some(obj) = self.objects.get_mut(&old) {
+            obj.references.remove(&nft);
+        }
+        let obj = self
+            .objects
+            .get_mut(key)
+            .ok_or(RegistryError::UnknownObject)?;
+        obj.references.insert(nft);
+        self.nfts.insert(nft, (*key, holder));
+        Ok(old)
+    }
+
+    /// The object an NFT is bound to.
+    #[must_use]
+    pub fn nft_object(&self, nft: &NftId) -> Option<ObjectKey> {
+        self.nfts.get(nft).map(|(key, _)| *key)
+    }
+
     /// The reference count of an object (bound NFTs plus same-owner dependent objects).
     #[must_use]
     pub fn refcount(&self, key: &ObjectKey) -> u64 {
@@ -4623,6 +4684,88 @@ mod tests {
         );
         assert_eq!(r.object(&key).map(|o| o.owner), Some(addr(4)));
         assert_eq!(r.tombstone(&key), None);
+    }
+
+    #[test]
+    fn an_nft_moves_between_objects_and_only_its_binder_moves_it() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let first = upload(b"the first copy").record;
+        let second = upload(b"the second copy").record;
+        let (a, b) = (first.commitment, second.commitment);
+        placed(&mut r, addr(1), first, 0, 100).unwrap();
+        placed(&mut r, addr(1), second, 0, 100).unwrap();
+        r.bind_nft([4; 32], addr(1), Some(addr(1)), &a).unwrap();
+        assert_eq!(
+            r.move_nft([4; 32], addr(2), Some(addr(2)), &b),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            r.move_nft([4; 32], addr(1), None, &b),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            r.move_nft([5; 32], addr(1), Some(addr(1)), &b),
+            Err(RegistryError::UnknownObject)
+        );
+        assert!(matches!(
+            r.move_nft([4; 32], addr(1), Some(addr(1)), &a),
+            Err(RegistryError::BadRecord(_))
+        ));
+        let root = r.state_root();
+        assert_eq!(r.move_nft([4; 32], addr(1), Some(addr(1)), &b), Ok(a));
+        assert_ne!(r.state_root(), root);
+        assert_eq!(r.nft_object(&[4; 32]), Some(b));
+        assert_eq!(r.refcount(&a), 0);
+        assert_eq!(r.refcount(&b), 1);
+        // A refused move leaves the binding where it was.
+        assert_eq!(
+            r.move_nft([4; 32], addr(1), Some(addr(1)), &[0xEE; 32]),
+            Err(RegistryError::UnknownObject)
+        );
+        assert_eq!(r.nft_object(&[4; 32]), Some(b));
+    }
+
+    #[test]
+    fn a_catalog_pointer_belongs_to_its_first_setter() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let public = upload(b"not a catalog").record;
+        placed(&mut r, addr(1), public.clone(), 0, 100).unwrap();
+        assert!(matches!(
+            r.set_catalog([3; 32], addr(1), &public.commitment, 1),
+            Err(RegistryError::BadRecord(_))
+        ));
+        let sealed = crate::bud::pipeline::prepare_sealed_upload(
+            b"catalog bytes",
+            &crate::bud::content_id::ContentKey([2; 32]),
+            [6; 32],
+            &P,
+            &BudLimits::default(),
+            space(),
+        )
+        .unwrap()
+        .record;
+        let key = sealed.commitment;
+        placed(&mut r, addr(1), sealed, 0, 100).unwrap();
+        assert_eq!(
+            r.set_catalog([3; 32], addr(2), &key, 1),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert!(matches!(
+            r.set_catalog([0; 32], addr(1), &key, 1),
+            Err(RegistryError::BadRecord(_))
+        ));
+        let root = r.state_root();
+        r.set_catalog([3; 32], addr(1), &key, 2).unwrap();
+        assert_ne!(r.state_root(), root);
+        assert_eq!(
+            r.catalog(&[3; 32]).map(|p| (p.owner, p.object, p.epoch)),
+            Some((addr(1), key, 2))
+        );
+        assert_eq!(
+            r.query_json(&BudQuery::Catalog([3; 32]))["object"],
+            hex::encode(key)
+        );
+        assert!(r.query_json(&BudQuery::Catalog([4; 32])).is_null());
     }
 
     #[test]

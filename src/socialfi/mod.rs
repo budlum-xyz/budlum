@@ -70,6 +70,20 @@ fn check_tag(tag: &str) -> Result<(), NftError> {
     Ok(())
 }
 
+/// A move of an NFT, checked and not yet written ([`NftRegistry::plan_rebind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebindPlan {
+    id: u64,
+    object: [u8; 32],
+    content_id: ContentId,
+    head: [u8; 32],
+    generation: u32,
+    visibility: NftVisibility,
+    meta_commitment: [u8; 32],
+    public_meta: Option<PublicMeta>,
+    links: Vec<crate::bud::lineage::Transition>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NftRegistry {
     /// Id -> nft
@@ -323,9 +337,6 @@ impl NftRegistry {
     /// [`NftError::NotFound`], [`NftError::LineageRefused`] for a link the
     /// chain rules refuse or a chain at its bound, and
     /// [`NftError::MetaMismatch`] for a reseal without a commitment.
-    ///
-    /// WIRING: the publish, reseal and succession transactions call this;
-    /// until they land no transaction moves an NFT.
     pub fn rebind(
         &mut self,
         id: u64,
@@ -335,6 +346,26 @@ impl NftRegistry {
         epoch: u64,
         sealed_meta: Option<[u8; 32]>,
     ) -> Result<[u8; 32], NftError> {
+        let plan = self.plan_rebind(id, kind, new_object, new_content_id, epoch, sealed_meta)?;
+        Ok(self.commit_rebind(plan))
+    }
+
+    /// Check a move without making it: what [`Self::rebind`] would write.
+    /// A caller that must change other state in the same step plans first,
+    /// changes that state, then commits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rebind`].
+    pub fn plan_rebind(
+        &self,
+        id: u64,
+        kind: crate::bud::lineage::TransitionKind,
+        new_object: [u8; 32],
+        new_content_id: ContentId,
+        epoch: u64,
+        sealed_meta: Option<[u8; 32]>,
+    ) -> Result<RebindPlan, NftError> {
         use crate::bud::lineage::{next_head, verify_chain, Transition, TransitionKind};
         let nft = self.nfts.get(&id).ok_or(NftError::NotFound)?;
         let links = self.lineages.get(&id).cloned().unwrap_or_default();
@@ -374,16 +405,48 @@ impl NftRegistry {
             }
             _ => (nft.visibility, nft.meta_commitment, nft.public_meta.clone()),
         };
-        let nft = self.nfts.get_mut(&id).ok_or(NftError::NotFound)?;
-        nft.object = new_object;
-        nft.content_id = new_content_id;
-        nft.lineage_head = head;
-        nft.generation = generation;
-        nft.visibility = visibility;
-        nft.meta_commitment = meta_commitment;
-        nft.public_meta = public_meta;
-        self.lineages.insert(id, extended);
-        Ok(head)
+        Ok(RebindPlan {
+            id,
+            object: new_object,
+            content_id: new_content_id,
+            head,
+            generation,
+            visibility,
+            meta_commitment,
+            public_meta,
+            links: extended,
+        })
+    }
+
+    /// Write a move [`Self::plan_rebind`] checked. Returns the new head.
+    pub fn commit_rebind(&mut self, plan: RebindPlan) -> [u8; 32] {
+        if let Some(nft) = self.nfts.get_mut(&plan.id) {
+            nft.object = plan.object;
+            nft.content_id = plan.content_id;
+            nft.lineage_head = plan.head;
+            nft.generation = plan.generation;
+            nft.visibility = plan.visibility;
+            nft.meta_commitment = plan.meta_commitment;
+            nft.public_meta = plan.public_meta;
+            self.lineages.insert(plan.id, plan.links);
+        }
+        plan.head
+    }
+
+    /// The `SocialFi` id `signer` owns whose derived B.U.D. id is
+    /// `bud_nft_id`, bounded like [`Self::signer_owns_bud_nft_id`].
+    #[must_use]
+    pub fn owned_id_for_bud_nft(
+        &self,
+        signer: &Address,
+        bud_nft_id: &crate::bud::registry::NftId,
+    ) -> Option<u64> {
+        self.ownership.get(signer)?.iter().copied().find(|id| {
+            self.nfts.get(id).is_some_and(|nft| {
+                nft.owner == *signer
+                    && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+            })
+        })
     }
 
     /// Return whether `signer` currently owns a live `SocialFi` NFT whose
