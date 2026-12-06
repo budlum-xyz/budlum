@@ -12,6 +12,12 @@
 //! the tests are the ones `the_key_hierarchy_is_pinned` asserts in the node,
 //! so a change on either side fails both.
 //!
+//! A lost seed is guarded by **guardian shares**: the Data Root split
+//! `t`-of-`n` ([`DataRoot::guardian_shares`]), the same shares, byte for
+//! byte, the node's client writes. `t` guardians rebuild the Data Root
+//! ([`DataRoot::recover`]) and every data key under it, never the spending
+//! seed.
+//!
 //! Coding, sealing and viewing large objects run on the client too, one
 //! segment in memory (`budlum_core::bud::client::seal_stream`,
 //! `prepare_upload_stream`, `open_view_stream`); a native wallet links that
@@ -43,6 +49,106 @@ pub const GRANT_REVOKE_SECRET_TAG: &[u8] = b"BDLM_BUD_GRANT_REVOKE_SECRET_V1";
 pub const GRANT_TAG_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_V1";
 /// Domain of a grant's revocation lock.
 pub const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
+
+/// Domain of a guardian share's root check.
+pub const GUARDIAN_CHECK_TAG: &[u8] = b"bud/guardian-check/v1";
+/// The guardian share format.
+pub const GUARDIAN_SHARE_VERSION: u8 = 1;
+/// A guardian share's encoded length: version, threshold, point, value and
+/// the root check.
+pub const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
+
+/// One guardian's share of a Data Root, as the node encodes it. Zeroed on
+/// drop.
+#[derive(Clone, PartialEq, Eq, zeroize::ZeroizeOnDrop)]
+pub struct GuardianShare {
+    /// Shares needed to rebuild the root.
+    pub threshold: u8,
+    /// The share's evaluation point.
+    pub x: u8,
+    /// The share's value.
+    pub y: [u8; 32],
+    /// The first 16 bytes of `H(tag, root)`.
+    pub check: [u8; 16],
+}
+
+impl core::fmt::Debug for GuardianShare {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "GuardianShare {{ threshold: {}, x: {}, .. }}",
+            self.threshold, self.x
+        )
+    }
+}
+
+impl GuardianShare {
+    /// The share's bytes: version, threshold, point, value, check.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; GUARDIAN_SHARE_LEN] {
+        let mut out = [0u8; GUARDIAN_SHARE_LEN];
+        out[0] = GUARDIAN_SHARE_VERSION;
+        out[1] = self.threshold;
+        out[2] = self.x;
+        out[3..35].copy_from_slice(&self.y);
+        out[35..].copy_from_slice(&self.check);
+        out
+    }
+
+    /// Parse a share.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardianError::Malformed`] for another length or version, or a
+    /// zero point or threshold.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GuardianError> {
+        let bytes: &[u8; GUARDIAN_SHARE_LEN] =
+            bytes.try_into().map_err(|_| GuardianError::Malformed)?;
+        if bytes[0] != GUARDIAN_SHARE_VERSION || bytes[1] == 0 || bytes[2] == 0 {
+            return Err(GuardianError::Malformed);
+        }
+        let mut y = [0u8; 32];
+        y.copy_from_slice(&bytes[3..35]);
+        let mut check = [0u8; 16];
+        check.copy_from_slice(&bytes[35..]);
+        Ok(Self {
+            threshold: bytes[1],
+            x: bytes[2],
+            y,
+            check,
+        })
+    }
+}
+
+/// Why guardian sharing or recovery failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardianError {
+    /// Not `2 <= threshold <= count < 255`, or too little coefficient
+    /// entropy.
+    BadThreshold,
+    /// A share's bytes do not parse.
+    Malformed,
+    /// The shares are of different roots or thresholds.
+    Mixed,
+    /// Fewer shares than the threshold.
+    TooFew,
+    /// The rebuilt root fails its check.
+    WrongShares,
+}
+
+impl core::fmt::Display for GuardianError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::BadThreshold => "guardian shares need 2 <= threshold <= count < 255",
+            Self::Malformed => "a guardian share does not parse",
+            Self::Mixed => "the shares are of different roots",
+            Self::TooFew => "fewer shares than the threshold",
+            Self::WrongShares => "the shares do not rebuild their root",
+        })
+    }
+}
+
+impl std::error::Error for GuardianError {}
 
 /// Why a Data Root could not be derived.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +321,80 @@ impl DataRoot {
         hash_fields(&[NFT_META_TAG, &self.0, object, name.as_bytes()])
     }
 
+    fn guardian_check(&self) -> [u8; 16] {
+        let digest = hash_fields(&[GUARDIAN_CHECK_TAG, &self.0]);
+        let mut check = [0u8; 16];
+        check.copy_from_slice(&digest[..16]);
+        check
+    }
+
+    /// Split the Data Root into `count` guardian shares, any `threshold` of
+    /// which rebuild it. `coeff_entropy` holds the polynomial's
+    /// `(threshold - 1) * 32` random bytes, the degree-1 coefficient first.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardianError::BadThreshold`] unless `2 <= threshold <= count < 255`
+    /// and the entropy covers the coefficients.
+    pub fn guardian_shares(
+        &self,
+        threshold: u8,
+        count: u8,
+        coeff_entropy: &[u8],
+    ) -> Result<Vec<GuardianShare>, GuardianError> {
+        let check = self.guardian_check();
+        let shares =
+            crate::consent_screen::shamir_split_32(&self.0, threshold, count, coeff_entropy)
+                .map_err(|_| GuardianError::BadThreshold)?;
+        Ok(shares
+            .into_iter()
+            .map(|mut s| {
+                let share = GuardianShare {
+                    threshold,
+                    x: s.index,
+                    y: s.value,
+                    check,
+                };
+                s.value.zeroize();
+                share
+            })
+            .collect())
+    }
+
+    /// Rebuild a Data Root from its guardian shares.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardianError`] for shares of different roots, fewer than the
+    /// threshold, or a set that does not rebuild the root its check names.
+    pub fn recover(shares: &[GuardianShare]) -> Result<Self, GuardianError> {
+        let first = shares.first().ok_or(GuardianError::TooFew)?;
+        if shares
+            .iter()
+            .any(|s| s.check != first.check || s.threshold != first.threshold)
+        {
+            return Err(GuardianError::Mixed);
+        }
+        if shares.len() < usize::from(first.threshold) {
+            return Err(GuardianError::TooFew);
+        }
+        let points: Vec<crate::consent_screen::ShamirShare32> = shares
+            .iter()
+            .map(|s| crate::consent_screen::ShamirShare32 {
+                index: s.x,
+                value: s.y,
+            })
+            .collect();
+        let root = Self(
+            crate::consent_screen::shamir_reconstruct_32(&points, first.threshold)
+                .map_err(|_| GuardianError::WrongShares)?,
+        );
+        if root.guardian_check() != first.check {
+            return Err(GuardianError::WrongShares);
+        }
+        Ok(root)
+    }
+
     /// The secret whose reveal revokes the grant `(nft_id, grant_nonce)`.
     /// The row stores only its lock ([`revoke_lock`]).
     #[must_use]
@@ -309,6 +489,47 @@ mod tests {
         );
         assert_ne!(*secret, *root.revoke_secret(&[9u8; 32], &[7u8; 32]));
         assert_eq!(format!("{root:?}"), "DataRoot(..)");
+    }
+
+    #[test]
+    fn guardian_shares_match_the_node_and_rebuild_the_root() {
+        let root = DataRoot::from_entropy(&SEED);
+        let entropy: Vec<u8> = (1..=64u8).collect();
+        let shares = root.guardian_shares(3, 5, &entropy).unwrap();
+        // The node's `GUARDIAN_SHARE_VECTOR`: its fill counts up from 1.
+        assert_eq!(
+            hex::encode(shares[0].to_bytes()),
+            "010301220435157b56cea42c59f13b338768987a53538e87ae9446e87dc37b7b3b77e2acb61e176a948c18bde11d661826c262"
+        );
+        assert_eq!(DataRoot::recover(&shares[2..]).unwrap(), root);
+        let parsed: Vec<GuardianShare> = [&shares[4], &shares[0], &shares[3]]
+            .iter()
+            .map(|s| GuardianShare::from_bytes(&s.to_bytes()).unwrap())
+            .collect();
+        assert_eq!(DataRoot::recover(&parsed).unwrap(), root);
+        assert_eq!(DataRoot::recover(&shares[..2]), Err(GuardianError::TooFew));
+        let mut bad = shares[1].clone();
+        bad.y[3] ^= 0x40;
+        assert_eq!(
+            DataRoot::recover(&[shares[0].clone(), bad, shares[2].clone()]),
+            Err(GuardianError::WrongShares)
+        );
+        let other = DataRoot::from_entropy(&[8u8; 32])
+            .guardian_shares(3, 5, &entropy)
+            .unwrap();
+        assert_eq!(
+            DataRoot::recover(&[shares[0].clone(), shares[1].clone(), other[2].clone()]),
+            Err(GuardianError::Mixed)
+        );
+        assert_eq!(
+            root.guardian_shares(3, 5, &entropy[..40]),
+            Err(GuardianError::BadThreshold)
+        );
+        assert!(GuardianShare::from_bytes(&[1u8; 5]).is_err());
+        assert_eq!(
+            format!("{:?}", shares[0]),
+            "GuardianShare { threshold: 3, x: 1, .. }"
+        );
     }
 
     #[test]

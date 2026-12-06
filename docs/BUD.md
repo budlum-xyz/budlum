@@ -642,3 +642,23 @@ catalog and reaches every object. The node never assembles frames
 of an object for a viewer and never holds a sealed object's plaintext: coding
 and sealing happen on the client. `every_storage_method_is_answered_by_the_storage_service`
 (`src/rpc/method_class.rs`) holds the declared set equal to the service's.
+
+**Guardian shares.** A lost seed loses the data unless the Data Root was
+shared out beforehand. `DataRoot::guardian_shares(t, n, fill)` splits the
+32-byte root `t`-of-`n` with Shamir over GF(2^8) (the AES field, the same
+code as the Key Release Board's mask), and `DataRoot::recover` rebuilds it
+from any `t`. A share is 51 bytes: version, threshold, point, value, and the
+first 16 bytes of `H("bud/guardian-check/v1", root)`; that check refuses
+shares of two roots mixed together and a tampered or short set, which would
+otherwise rebuild a wrong root silently. Guardians rebuild the Data Root and
+every data key below it; they never rebuild the seed, which the root is a
+one-way derivation of, so no guardian set can spend.
+`guardians_rebuild_the_data_root_and_never_the_seed` states this, and
+`crates/wallet-core/src/data_root.rs` writes the same shares byte for byte
+(`guardian_shares_match_the_node_and_rebuild_the_root` pins the node's
+vector).
+
+**Device keys.** Each device writes under its own `(device, index)` content
+keys and appends only to its own catalog log, so a lost device is dropped by
+ceasing to read its log; per-device signing policy belongs to the account
+layer, not to the data keys.
