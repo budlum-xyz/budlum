@@ -96,7 +96,6 @@ pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 /// available even when the `wallet-ml-dsa` verifier backend is disabled.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
 
-#[cfg(feature = "wallet-ml-dsa")]
 const _: [(); MAX_V6_THRESHOLD_OWNERS] =
     [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
 
@@ -1513,7 +1512,6 @@ impl Transaction {
     /// post-quantum transaction. The 2592-byte public key is attached so the
     /// verifier can check both the ML-DSA-87 signature and that `from` is the
     /// V2 address derived from the key.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
         let pubkey = keypair.public_key_bytes();
         let expected_from = keypair.address();
@@ -1547,7 +1545,6 @@ impl Transaction {
     ///
     /// If the caller supplies fewer signatures than the threshold the transaction is produced but
     /// does not verify; silently filling the gap would make the threshold meaningless.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v6(
         &mut self,
         owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
@@ -2267,25 +2264,6 @@ impl Transaction {
         }
     }
 
-    /// V6 verification: the owner set must hold the address and the threshold must be met.
-    ///
-    /// There are two separate gates and both are required. The first is **binding**:
-    /// `from` must be the address derived from the supplied set and threshold. Without it
-    /// an attacker who collects valid signatures could associate their own set
-    /// with somebody else's address. The second is **authority**:
-    /// the signatures are verified one by one through `MultisigPolicy`, a repeated owner
-    /// does not count twice, and a transaction below the threshold is refused.
-    /// Without `wallet-ml-dsa` the ML-DSA-87 verifier is not compiled.
-    ///
-    /// In that configuration V6 **fails closed**: a signature that cannot be verified cannot be
-    /// accepted. Letting a version pass silently would mean spending without a signature.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    fn verify_v6(&self, _registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        debug!("V6 requires the wallet-ml-dsa backend; refusing fail-closed");
-        false
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
     fn verify_v6(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
         use crate::account_abstraction::threshold_mldsa::{
             MultisigPolicy, OwnerSignature, MAX_THRESHOLD_OWNERS,
@@ -3072,7 +3050,6 @@ mod tests {
     /// signature spends it.
     // `WalletKeyPair` only exists with the (default-on) `wallet-ml-dsa`
     // feature; without it this test does not compile.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_v4_signature_cannot_spend_a_v5_account() {
         let wallet = crate::crypto::primitives::WalletKeyPair::generate();
@@ -7774,7 +7751,6 @@ mod v29_signing_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     mod v6 {
         use super::*;
         use crate::crypto::primitives::{WalletKeyPair, ML_DSA_87_PUBLIC_KEY_LEN};

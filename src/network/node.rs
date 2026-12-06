@@ -2891,7 +2891,10 @@ impl Node {
         let supported_schemes = vec![
             "ED25519".to_string(),
             crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            "DILITHIUM".to_string(),
+            crate::crypto::scheme::SchemeId::ML_DSA_65
+                .short_name()
+                .unwrap_or("ml-dsa-65")
+                .to_string(),
         ];
         if ack {
             NetworkMessage::HandshakeAck {

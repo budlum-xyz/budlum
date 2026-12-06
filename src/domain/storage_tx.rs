@@ -2243,7 +2243,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn accept_reallocation_tx_refuses_operator_already_serving_shard() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -2361,7 +2360,6 @@ mod tests {
         assert_eq!(state.calculate_state_root(), before_root);
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_repair_acceptance_must_name_the_size_the_manifest_lists() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -2473,7 +2471,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn the_repair_consent_digest_commits_the_shard_size() {
         use crate::crypto::primitives::WalletKeyPair;

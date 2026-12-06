@@ -26,13 +26,13 @@ pub struct PqSignatureEntry {
     pub pq_signature: Vec<u8>,
 }
 
-/// The disputed attestation an `InvalidDilithiumV1` proof carries.
+/// The disputed attestation an `InvalidPqSignatureV1` proof carries.
 ///
 /// Named rather than passed as three loose constructor fields, so
-/// `QcFaultProof::new_invalid_dilithium` stays under the argument limit
+/// `QcFaultProof::new_invalid_pq_signature` stays under the argument limit
 /// without a lint waiver.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct InvalidDilithiumEvidence {
+struct InvalidPqSignatureEvidence {
     pub pq_signature: Vec<u8>,
     pub merkle_proof: Vec<Vec<u8>>,
     pub leaf_index: u32,
@@ -51,7 +51,7 @@ pub struct QcFaultProof {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum QcProofKind {
-    InvalidDilithiumV1 {
+    InvalidPqSignatureV1 {
         pq_signature: Vec<u8>,
         merkle_proof: Vec<Vec<u8>>,
         leaf_index: u32,
@@ -507,7 +507,7 @@ impl QcBlob {
 
             if validator.pq_public_key.is_empty() {
                 return Err(format!(
-                    "Validator {} has no Dilithium public key",
+                    "Validator {} has no post-quantum public key",
                     validator.address
                 ));
             }
@@ -534,7 +534,7 @@ impl QcBlob {
             )
             .map_err(|e| {
                 format!(
-                    "Invalid Dilithium signature for validator {}: {}",
+                    "Invalid post-quantum signature for validator {}: {}",
                     validator.address, e
                 )
             })?;
@@ -605,13 +605,13 @@ impl QcBlob {
             .is_err()
             {
                 if let Ok(merkle_proof) = self.merkle_proof(leaf_index) {
-                    proofs.push(QcFaultProof::new_invalid_dilithium(
+                    proofs.push(QcFaultProof::new_invalid_pq_signature(
                         self.epoch,
                         self.checkpoint_height,
                         self.checkpoint_hash.clone(),
                         entry.validator_index,
                         entry.validator_address.clone(),
-                        InvalidDilithiumEvidence {
+                        InvalidPqSignatureEvidence {
                             pq_signature: entry.pq_signature.clone(),
                             merkle_proof,
                             leaf_index: leaf_index as u32,
@@ -635,16 +635,16 @@ impl QcFaultProof {
     /// by version instead of failing with a confusing root mismatch.
     pub const CURRENT_VERSION: u8 = 2;
 
-    /// Build an `InvalidDilithiumV1` fault proof around a disputed
+    /// Build an `InvalidPqSignatureV1` fault proof around a disputed
     /// attestation (the payload is one named value, not three
     /// loose arguments).
-    fn new_invalid_dilithium(
+    fn new_invalid_pq_signature(
         epoch: u64,
         checkpoint_height: u64,
         checkpoint_hash: String,
         validator_index: u32,
         validator_address: String,
-        evidence: InvalidDilithiumEvidence,
+        evidence: InvalidPqSignatureEvidence,
     ) -> Self {
         Self {
             version: Self::CURRENT_VERSION,
@@ -653,7 +653,7 @@ impl QcFaultProof {
             checkpoint_hash,
             validator_index,
             validator_address,
-            kind: QcProofKind::InvalidDilithiumV1 {
+            kind: QcProofKind::InvalidPqSignatureV1 {
                 pq_signature: evidence.pq_signature,
                 merkle_proof: evidence.merkle_proof,
                 leaf_index: evidence.leaf_index,
@@ -695,7 +695,7 @@ impl QcFaultProof {
     /// also carries the domain-tagged node combine, matching the
     /// tree the root was built with.
     pub fn verify_inclusion(&self, merkle_root: &str) -> Result<(), String> {
-        let QcProofKind::InvalidDilithiumV1 {
+        let QcProofKind::InvalidPqSignatureV1 {
             pq_signature,
             merkle_proof,
             leaf_index,
@@ -775,16 +775,16 @@ impl QcFaultProof {
             return Err("Empty checkpoint hash".into());
         }
         match &self.kind {
-            QcProofKind::InvalidDilithiumV1 {
+            QcProofKind::InvalidPqSignatureV1 {
                 pq_signature,
                 merkle_proof,
                 leaf_index,
             } => {
                 if pq_signature.is_empty() {
-                    return Err("Empty Dilithium signature".into());
+                    return Err("Empty post-quantum signature".into());
                 }
                 if pq_signature.len() > QC_WIRE_MAX_SIGNATURE {
-                    return Err("Dilithium signature exceeds maximum wire size".into());
+                    return Err("Post-quantum signature exceeds maximum wire size".into());
                 }
                 if merkle_proof.is_empty() && *leaf_index != 0 {
                     return Err("Empty merkle proof".into());
@@ -856,7 +856,7 @@ impl QcFaultProof {
         }
 
         match &self.kind {
-            QcProofKind::InvalidDilithiumV1 {
+            QcProofKind::InvalidPqSignatureV1 {
                 pq_signature,
                 leaf_index,
                 ..
@@ -882,7 +882,7 @@ impl QcFaultProof {
                     return Err("Fault proof validator address mismatch".into());
                 }
                 if validator.pq_public_key.is_empty() {
-                    return Err("Validator has no Dilithium public key".into());
+                    return Err("Validator has no post-quantum public key".into());
                 }
 
                 let message = pq_signing_message(
@@ -900,7 +900,7 @@ impl QcFaultProof {
                 )
                 .is_ok()
                 {
-                    return Err("Fault proof targets a valid Dilithium signature".into());
+                    return Err("Fault proof targets a valid post-quantum signature".into());
                 }
                 // A signature that does NOT verify is not evidence
                 // against the named validator. It is equally consistent with a
@@ -1517,13 +1517,13 @@ mod tests {
         let (snapshot, keys) = make_snapshot_with_pq_keys(1);
         let entries = make_signed_entries(&snapshot, &keys, "cp");
         let blob = QcBlob::new(snapshot.epoch, 100, "cp".into(), entries);
-        let proof = QcFaultProof::new_invalid_dilithium(
+        let proof = QcFaultProof::new_invalid_pq_signature(
             snapshot.epoch,
             100,
             "cp".into(),
             0,
             snapshot.validators[0].address.to_string(),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: blob.pq_signatures[0].pq_signature.clone(),
                 merkle_proof: blob.merkle_proof(0).unwrap(),
                 leaf_index: 0,
@@ -1643,7 +1643,7 @@ mod tests {
     fn qc_fault_proof_construction_and_verification_e2e() {
         let (snapshot, keys) = make_snapshot_with_pq_keys(2);
         let mut entries = make_signed_entries(&snapshot, &keys, "cp");
-        // Corrupt validator 1's dilithium signature so the blob
+        // Corrupt validator 1's post-quantum signature so the blob
         // Has a detectable broken entry.
         entries[1].pq_signature[0] ^= 0xAA;
         let blob = QcBlob::new(snapshot.epoch, 100, "cp".into(), entries);
@@ -1665,13 +1665,13 @@ mod tests {
 
     #[test]
     fn an_overlong_merkle_proof_is_refused_before_hashing() {
-        let proof = QcFaultProof::new_invalid_dilithium(
+        let proof = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "cp".into(),
             0,
             "addr".into(),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![1],
                 merkle_proof: vec![vec![0u8; 32]; MAX_MERKLE_PROOF_ELEMENTS + 1],
                 leaf_index: 0,
@@ -1964,13 +1964,13 @@ mod tests {
 
     #[test]
     fn qc_fault_proof_rejects_short_siblings_zero_root_and_high_index() {
-        let short_sibling = QcFaultProof::new_invalid_dilithium(
+        let short_sibling = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![vec![0xAA]],
                 leaf_index: 0,
@@ -1981,13 +1981,13 @@ mod tests {
             "1-byte Merkle sibling must be refused at validate()"
         );
 
-        let high_index = QcFaultProof::new_invalid_dilithium(
+        let high_index = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![vec![0x22; 32]],
                 leaf_index: 2,
@@ -1998,13 +1998,13 @@ mod tests {
             "leaf_index=2 with 1-step proof must be refused at validate()"
         );
 
-        let valid_shape = QcFaultProof::new_invalid_dilithium(
+        let valid_shape = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![],
                 leaf_index: 0,

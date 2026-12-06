@@ -2,7 +2,7 @@
 
 BIP39 mnemonic + FIPS 204 ML-DSA-87 key derivation and transaction signing for Budlum. <!-- claim:L-WALLET-01 -->
 
-ML-DSA-87 (NIST Category 5, formerly CRYSTALS-Dilithium5) replaces the retired
+ML-DSA-87 (NIST Category 5) replaces the retired
 Ed25519 scheme: ML-DSA rests on module lattices, not on factoring or discrete
 logarithms, so Shor's algorithm does not apply to the wallet key. <!-- claim:L-WALLET-01 --> Public keys are 2592 bytes; signatures are 4627 bytes (FIPS 204
 final). The 32-byte seed is expanded through FIPS 204 `KeyGen_internal` after a

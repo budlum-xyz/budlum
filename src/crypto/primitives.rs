@@ -1,8 +1,6 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-#[cfg(feature = "pq-ml-dsa")]
 use super::ctx;
-#[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
 use super::{pq, scheme::SchemeId};
 use bls12_381::{G1Affine, G2Affine, G2Projective, Scalar};
 use ed25519_dalek::{
@@ -319,7 +317,6 @@ pub const fn pq_public_key_len() -> usize {
     }
 }
 
-#[cfg(feature = "pq-ml-dsa")]
 impl PqKeyPair {
     #[must_use]
     pub fn generate() -> Self {
@@ -454,71 +451,6 @@ impl PqKeyPair {
     }
 }
 
-/// Stub implementation for when the `pq-ml-dsa` feature is off.
-/// `cargo-hack` tests all feature combinations including `--no-default-features`.
-/// These stubs prevent compilation errors; real validator PQ operations
-/// require the `pq-ml-dsa` feature.
-#[cfg(not(feature = "pq-ml-dsa"))]
-impl PqKeyPair {
-    pub fn generate() -> Self {
-        panic!("PQ backend not available: enable the `pq-ml-dsa` feature")
-    }
-
-    pub fn from_bytes(_public_key: &[u8], _secret_key: &[u8]) -> Result<Self, CryptoError> {
-        // Fail closed, like every other method on this stub. Returning `Ok`
-        // here used to hand back a `PqKeyPair` whose bytes had never been
-        // checked against any scheme, so a caller compiled without a PQ
-        // backend could hold what looks like a validated PQ key and only
-        // discover otherwise when it tried to sign or verify.
-        Err(CryptoError::InvalidKey(
-            "PQ key loading not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn public_key_bytes(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    pub fn sign(&self, _ctx: &[u8], _message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::Signing(
-            "PQ signing not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn validate_public_key(_public_key: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::InvalidKey(
-            "PQ validation not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn verify(
-        _public_key: &[u8],
-        _ctx: &[u8],
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::Verification(
-            "PQ verification not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    /// The registry-aware verifier the consensus paths call. Present here for
-    /// the same reason the others are: `cargo-hack` builds every feature
-    /// combination, and a chain path that compiles with the feature on must
-    /// still compile - and fail closed - with it off.
-    pub fn verify_in(
-        _registry: &super::scheme::SchemeStatusRegistry,
-        _public_key: &[u8],
-        _ctx: &[u8],
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::Verification(
-            "PQ verification not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-}
-
 impl ValidatorKeys {
     /// Performs the requested operation.
     ///
@@ -649,11 +581,7 @@ impl ValidatorKeys {
 
         // `cursor` is only advanced by the PQ branch below; with the PQ
         // feature off nothing writes to it, so the `mut` is conditional too.
-        #[cfg(feature = "pq-ml-dsa")]
         let mut cursor = 128;
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let cursor = 128;
-        #[cfg(feature = "pq-ml-dsa")]
         let pq_key = {
             let pq_pk_len = pq_public_key_len();
             let pq_sk_len = pq::ML_DSA_SEED_LEN;
@@ -668,9 +596,6 @@ impl ValidatorKeys {
                 None
             }
         };
-
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let pq_key: Option<PqKeyPair> = None;
 
         // The tail after the optional PQ block is either absent or
         // exactly one BLS keypair. A 1..127-byte tail used to be dropped
@@ -844,9 +769,6 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length (wallet/user signatures).
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set,
-/// the validator PQ backend behind the `pq-dilithium` feature).
-pub const PQ_DILITHIUM5_SIGNATURE_LEN: usize = 4595;
 /// FIPS 204 ML-DSA-65 signature length in bytes (validator PQ backend behind
 /// the `pq-ml-dsa` feature).
 pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
@@ -856,7 +778,6 @@ pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 /// This type is for user-visible transaction signing. It is intentionally
 /// separate from validator [`KeyPair`]: validators use ML-DSA-65, while user
 /// wallets are pinned to ML-DSA-87 (NIST Category 5).
-#[cfg(feature = "wallet-ml-dsa")]
 #[derive(Clone)]
 pub struct WalletKeyPair {
     signing_key: ml_dsa::SigningKey<ml_dsa::MlDsa87>,
@@ -864,18 +785,15 @@ pub struct WalletKeyPair {
 
 // The drop below replaces the key, and the inner `ml_dsa::SigningKey` wipes
 // itself on drop (the `zeroize` feature of `ml-dsa`).
-#[cfg(feature = "wallet-ml-dsa")]
 impl zeroize::ZeroizeOnDrop for WalletKeyPair {}
 
 /// Overwrite the wallet signing key when the pair is dropped.
-#[cfg(feature = "wallet-ml-dsa")]
 impl Drop for WalletKeyPair {
     fn drop(&mut self) {
         self.signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed((&[0u8; 32]).into());
     }
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 impl WalletKeyPair {
     pub fn generate() -> Self {
         use ml_dsa::signature::Keypair;
@@ -987,7 +905,6 @@ impl WalletKeyPair {
 /// share the single canonical constant with `account_abstraction::quantum_account`.
 pub const ADDRESS_DOMAIN_V2: &[u8] = b"BUDLUM_ADDRESS_V2";
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// Compute the 32-byte user address from an ML-DSA-87 public key.
 ///
 /// This must match `budlum_wallet_core::Wallet::address_from_public_key`:
@@ -1008,7 +925,6 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
     Ok(crate::core::address::Address::from(digest))
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// Verify an ML-DSA-87 signature under the FIPS 204 context `ctx`.
 ///
 /// The signature must be exactly 4627 bytes and the public key exactly 2592
@@ -1035,7 +951,6 @@ pub fn verify_ml_dsa_87_signature(
     )
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// [`verify_ml_dsa_87_signature`] under the scheme statuses of a chain.
 /// A family the registry marks
 /// `Disabled` or not yet `Active` is refused before any key is decoded.
@@ -1064,28 +979,6 @@ pub fn hash_message(message: &[u8]) -> [u8; 32] {
     let mut digest = Sha3_256::new();
     digest.update(message);
     digest.finalize().into()
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn wallet_address_from_ml_dsa_87_public_key(
-    _public_key: &[u8],
-) -> Result<crate::core::address::Address, CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn verify_ml_dsa_87_signature_in(
-    _registry: &super::scheme::SchemeStatusRegistry,
-    _ctx: &[u8],
-    _message: &[u8],
-    _signature: &[u8],
-    _public_key: &[u8],
-) -> Result<(), CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -1210,7 +1103,6 @@ mod tests {
         assert!(ValidatorKeys::load(&path).is_err());
     }
 
-    #[cfg(feature = "pq-ml-dsa")]
     #[test]
     fn pq_from_bytes_refuses_mismatched_halves() {
         let a = PqKeyPair::generate();
@@ -1676,7 +1568,7 @@ fn bls_rejects_zero_scalar_and_identity_points() {
 ///
 /// Canary: pass `ctx::BLOCK_V6` where `ctx::TX_V7` is expected, or accept an
 /// empty context, and the corresponding assertion below fails.
-#[cfg(all(test, feature = "pq-ml-dsa"))]
+#[cfg(test)]
 mod pq_identity_tests {
     use crate::crypto::{ctx, pq, primitives::PqKeyPair, scheme::SchemeId};
 

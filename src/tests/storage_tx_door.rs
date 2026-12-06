@@ -483,7 +483,6 @@ fn a_generated_registration_is_refused_and_charges_nothing() {
 
 /// Opening a deal in block: the payer is the sender and the operator's bond
 /// is locked only with the operator's own signed consent.
-#[cfg(feature = "wallet-ml-dsa")]
 mod open_deal {
     use super::*;
     use crate::crypto::primitives::WalletKeyPair;

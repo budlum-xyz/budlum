@@ -32,7 +32,6 @@ pub use cold_wallet::{
 };
 pub use commitment_tree::merkle_root;
 pub use global_block::GlobalBlockHeader;
-#[cfg(feature = "wallet-ml-dsa")]
 pub use pq_anchor::SoftwareMlDsa87Signer;
 // F2 research line: the crate is an OPTIONAL path dep and the feature is
 // non-default, so this re-export is the only code reference in the default

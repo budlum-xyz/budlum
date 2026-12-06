@@ -136,3 +136,34 @@ At the shortest accepted block interval (1000 ms) a day has 86400 blocks, so the
 Signature bytes only: the digests, indices and headers of each record are not counted.
 
 <!-- pq-measure:end -->
+
+## Locked dual finality: estimates, not measured
+
+Reference machine: not yet fixed. It is pinned here in one line before the first measurement is
+recorded, and every figure below stays **not measured** until then.
+
+| What | Expected or threshold | Status |
+|---|---|---|
+| BPQS-2 wire sizes | Exactly 2568, 2696, 2824, 2952 bytes (tree heights 12, 16, 20, 24) | checked by test (`verification_cost_matches_the_design_record`), not a timing |
+| BPQS-2 key generation | Height 12 within 10 s on a mid-range phone; height 24 in the background below 5 % of one core over the era | not measured |
+| BPQS-2 verification cost | About 546 permutations on average; the one-in-a-thousand tail recorded | not measured |
+| LMS sign, verify and key generation times | Recorded | not measured |
+| Delay-ladder tick rate, reference and fastest available hardware | Ratio below 16; ladder ticks set from it | not measured |
+| Lock latency | 95th percentile at most the lock rank timeout (testnet 1000 ms) | not measured |
+| Block witness propagation with a 7.2 kB transaction witness | 95th percentile below 1000 ms at 2 MB | not measured |
+| Vote-opening gossip, 128 validators | About 378 kB per phase; latency recorded | not measured |
+| Epoch proof size per segment | About 2 MB, compared with proof condition 1 | not measured |
+| Proving time and peak memory | Compared with proof conditions 2 and 3 | not measured |
+| Keccak circuit columns and opening size per query | Confirms the estimate in `LDF_DESIGN.md` | not measured |
+| Soundness recomputation of the epoch circuit | At least 128 bits proven regime; quantum reading written | not measured |
+| Witness store size, 100000 blocks | Recorded | not measured |
+| One year of history synced through the deep-lock chain only | Recorded | not measured |
+| Leak simulation, more than one third offline in one lane and in both | Time until finality returns | not measured |
+| Deep-lock size and bridge signature count | At the real set churn | not measured |
+| Root signature (SLH-DSA-SHAKE-256s) time on a phone | Recorded | not measured |
+| Differential coverage of two independent verifier implementations | Per scheme | not measured |
+| Worst device as one node of a multi-node testnet | Signing- and work-lane task times, memory, disk | not measured |
+| Gas of a Budlum verifier on an external chain | Measured and documented | not measured |
+
+The former ML-DSA-65 quorum-certificate figures in the generated section above describe the live
+path until the LDF lanes replace it; they leave this file with it.

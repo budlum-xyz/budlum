@@ -582,7 +582,6 @@ src/crypto/pkcs11.rs	fn	validate_mechanism_id
 src/crypto/pkcs11.rs	fn	validate_vendor_mechanism
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapabilities
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapability
-src/crypto/primitives.rs	const	PQ_DILITHIUM5_SIGNATURE_LEN
 src/crypto/primitives.rs	const	PQ_ML_DSA_65_SIGNATURE_LEN
 src/crypto/primitives.rs	enum	KeyBackend
 src/crypto/primitives.rs	fn	devnet_default

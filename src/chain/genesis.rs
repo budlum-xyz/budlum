@@ -212,7 +212,7 @@ pub struct GenesisConfig {
     ///
     /// The PQ backend is a compile-time feature, but the public key it emits is
     /// consensus data - its length is enforced on the validation path, and
-    /// Dilithium5 (2592 bytes) and ML-DSA-65 (1952) disagree. Two nodes built
+    /// two backends with different key lengths disagree. Two nodes built
     /// with different features would reject each other's validator
     /// registrations as malformed keys and split the network with no error
     /// naming the cause.

@@ -1362,7 +1362,6 @@ mod rpc_tests {
     ///  lock, grant rows. The three grant writes change state-root
     /// bearing rows, so every call is refused and the refusal names the
     /// transaction door. Nothing is written, and the read side still answers.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[tokio::test]
     async fn view_grant_writes_refuse_and_name_their_transaction_door() {
         let (server, _chain) = setup().await;

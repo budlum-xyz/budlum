@@ -254,10 +254,9 @@ jobs:
     # What it inspects is not cheap either. `--each-feature` verifies a feature
     # compiles ON ITS OWN. If features are only ever tried together, code behind a
     # `#[cfg]` disappears and the tree still builds: the defect only shows up when
-    # that feature is enabled alone. `pq-ml-dsa` is exactly such a feature, the
-    # alternative PQ signature backend, and `p2p-mdns` is a non-production
-    # capability. Neither is enabled in the everyday build, so only this job tries
-    # them alone.
+    # that feature is enabled alone. `p2p-mdns` and `agg-native-backend` are such
+    # features, non-production capabilities that are not enabled in the everyday
+    # build, so only this job tries them alone.
     #
     # If it goes red the meaning is clear: a feature combination does not compile,
     # which is the one thing that must not reach main.
@@ -333,15 +332,9 @@ jobs:
           fi
           echo "canary OK: the matrix caught the feature that breaks when enabled alone."
       - name: Feature matrix check
-        # `pq-ml-dsa` stays in the matrix: it is the feature the comment above
-        # says only this job compiles alone. `--each-feature` never combines
-        # two features, so the two PQ backends (mutually exclusive by the
-        # duplicate-definition refusal in crypto/primitives.rs) each go
-        # through singly. Without an `--exclude-features` list cargo-hack
-        # appends one extra `--all-features` run, and that run enables both
-        # backends at once; measured on 233c9b6, it failed with the duplicate
-        # definitions the refusal exists to produce. `--exclude-all-features`
-        # drops that one run and keeps every single-feature run.
+        # `--each-feature` never combines two features. `--exclude-all-features`
+        # drops the extra `--all-features` run cargo-hack would append; the
+        # `budlum-quality` job already builds `--all-features`.
         run: cargo hack check --each-feature --exclude-no-default-features --exclude-all-features --locked
 
   hadolint:

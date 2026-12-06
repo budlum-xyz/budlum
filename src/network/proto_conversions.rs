@@ -3138,7 +3138,6 @@ mod tests {
         assert_eq!(tx.tx_type, decoded.tx_type);
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn v6_authorization_proto_roundtrip_preserves_scheme_id() {
         use crate::core::transaction::{multisig_address, ML_DSA_87_SCHEME_ID};

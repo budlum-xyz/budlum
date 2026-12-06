@@ -795,7 +795,7 @@ impl Pkcs11Signer {
 
 /// Vendor-native BLS/PQ capability snapshot (audit / mainnet advertisement).
 ///
-/// PKCS#11 standard has no portable BLS/Dilithium mechanism. Vendors expose
+/// PKCS#11 standard has no portable BLS or post-quantum mechanism. Vendors expose
 /// `CKM_VENDOR_DEFINED + offset` IDs. This struct records whether the operator
 /// Configured those IDs and whether software fallback material is present -
 /// It does **not** claim non-extractable hardware keys without vendor audit.
@@ -803,7 +803,7 @@ impl Pkcs11Signer {
 pub struct Pkcs11VendorCapabilities {
     /// Vendor BLS mechanism id configured (`with_vendor_mechanisms`).
     pub bls_vendor_mechanism: Option<u64>,
-    /// Vendor PQ/Dilithium mechanism id configured.
+    /// Vendor post-quantum mechanism id configured.
     pub pq_vendor_mechanism: Option<u64>,
     /// Software BLS key material loaded from HSM data object (fallback path).
     pub bls_software_fallback_present: bool,
@@ -1155,7 +1155,7 @@ pub const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
 
 /// Known `YubiHSM` 2 vendor mechanism IDs for BLS signing.
 pub const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
-/// Known `YubiHSM` 2 vendor mechanism IDs for PQ (Dilithium) signing.
+/// Known `YubiHSM` 2 vendor mechanism IDs for post-quantum signing.
 pub const YUBIHSM2_CKM_PQ_SIGN: u64 = 0x8000_0002;
 
 impl Pkcs11VendorCapability {

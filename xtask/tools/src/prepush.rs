@@ -25,13 +25,9 @@ struct Outcome {
 
 /// The checks a push has to survive, as the same invocations CI runs.
 ///
-/// The clippy line deliberately does not take `--all-features`: the two PQ
-/// backend features are mutually exclusive and a `compile_error!` enforces it,
-/// so `--all-features` cannot build. The helper used to pass it anyway, which
-/// made the documented local gate fail on every tree, including a clean one,
-/// and that is a gate nobody can run. `ci.yml` builds with
-/// `--no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets`,
-/// and this list copies that.
+/// The clippy line copies the feature-matrix job of `ci.yml`:
+/// `--no-default-features --all-targets`. There is no signature-backend
+/// feature, so no feature has to be named.
 #[must_use]
 pub fn checks() -> [(&'static str, Vec<&'static str>); 2] {
     [
@@ -40,13 +36,10 @@ pub fn checks() -> [(&'static str, Vec<&'static str>); 2] {
             vec!["fmt", "--all", "--", "--check"],
         ),
         (
-            "cargo clippy --no-default-features --features pq-ml-dsa,wallet-ml-dsa \
-             --all-targets -- -D warnings",
+            "cargo clippy --no-default-features --all-targets -- -D warnings",
             vec![
                 "clippy",
                 "--no-default-features",
-                "--features",
-                "pq-ml-dsa,wallet-ml-dsa",
                 "--all-targets",
                 "--",
                 "-D",

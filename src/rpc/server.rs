@@ -4932,7 +4932,7 @@ impl BudlumApiServer for RpcServer {
         // (security audit) permissionless entry-point.
         // The proof's correctness is enforced by
         // `handle_qc_fault_proof` (merkle inclusion +
-        // Cryptographic dilithium verification), which is the
+        // Cryptographic post-quantum signature verification), which is the
         // Only acceptable gate - it costs ~millions of dollars
         // Of compute to forge a valid proof, so a fee gate is
         // Not required. On a successful proof the underlying
@@ -8055,16 +8055,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -8127,16 +8117,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -11971,7 +11951,6 @@ mod view_claim_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     fn signed_claim(
         kp: &crate::crypto::primitives::WalletKeyPair,
         content: &ContentId,
@@ -11996,7 +11975,6 @@ mod view_claim_tests {
     }
 
     /// The viewer is the address the signing key derives to, and nothing else.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn the_viewer_is_whoever_signed() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12009,7 +11987,6 @@ mod view_claim_tests {
     }
 
     /// A claim signed for one object, key, owner or payload opens no other.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_is_bound_to_the_request_it_was_signed_for() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12033,7 +12010,6 @@ mod view_claim_tests {
 
     /// A stranger's key cannot speak for a grantee: the address is derived,
     /// so the only way to be the grantee is to hold the grantee's key.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_stranger_cannot_name_the_grantee() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12061,7 +12037,6 @@ mod view_claim_tests {
     }
 
     /// A captured claim dies with the session window, and future claims are invalid.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_outside_the_window_is_refused() {
         use crate::crypto::primitives::WalletKeyPair;

@@ -740,7 +740,7 @@ pub struct Pkcs11Section {
     /// through (). Absent means the compiled-in `BUD_BLS_KEY`, which is
     /// what every existing deployment uses.
     pub bls_key_label: Option<String>,
-    /// Vendor-native PQ/Dilithium mechanism ID.
+    /// Vendor-native post-quantum mechanism ID.
     pub pq_mechanism: Option<String>,
 }
 

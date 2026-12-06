@@ -510,7 +510,7 @@ impl From<LedgerError> for AnchorError {
 /// Deterministic fixtures: three software ML-DSA-87 anchor keys across two
 /// vendors and one software SLH-DSA seal key. Seeds are visible in this file,
 /// so these keys are public knowledge and exist for tests only.
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
     use crate::settlement::pq_anchor::{AnchorSigner, SoftwareMlDsa87Signer};

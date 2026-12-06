@@ -574,13 +574,11 @@ pub trait AnchorSigner {
 }
 
 /// Software ML-DSA-87 signer over the hedged wallet-pillar keying path.
-#[cfg(feature = "wallet-ml-dsa")]
 pub struct SoftwareMlDsa87Signer {
     key_index: u8,
     keypair: crate::crypto::primitives::WalletKeyPair,
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 impl SoftwareMlDsa87Signer {
     /// Generates a fresh keypair behind a software signer for ledger slot
     /// `key_index`.
@@ -603,7 +601,6 @@ impl SoftwareMlDsa87Signer {
     }
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 impl AnchorSigner for SoftwareMlDsa87Signer {
     fn key_index(&self) -> u8 {
         self.key_index
@@ -1209,7 +1206,6 @@ mod tests {
         assert_eq!(err.kind(), "anchor-production-blocked");
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     mod signing {
         use super::*;
         use crate::settlement::anchor_ledger::{test_support, AnchorKeyLedger, ANCHOR_THRESHOLD};
@@ -1470,7 +1466,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn anchor_rejects_zero_roots_and_verifies_inclusion_proofs_across_all_shapes() {
         use crate::consensus::merkle_tree::odd_promotion_sentinel;

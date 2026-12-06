@@ -40,7 +40,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-#[cfg(feature = "wallet-ml-dsa")]
 use super::anchor_ledger::ANCHOR_KEY_COUNT;
 use super::anchor_ledger::{AnchorKeyLedger, LedgerKey};
 use super::cold_quorum::{verify_quorum, DeviceSignature};
@@ -535,7 +534,6 @@ pub fn seal_log_path(anchor_log: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// The seed of the public development anchor key `index` of `chain_id`.
-#[cfg(feature = "wallet-ml-dsa")]
 fn devnet_seed(chain_id: u64, index: u8) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(b"BDLM_DEVNET_ANCHOR_KEY_V1");
@@ -545,7 +543,6 @@ fn devnet_seed(chain_id: u64, index: u8) -> [u8; 32] {
 }
 
 /// The seed of the public development seal key of `chain_id`, 96 bytes.
-#[cfg(feature = "wallet-ml-dsa")]
 fn devnet_seal_seed(chain_id: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     for block in 0u8..3 {
@@ -566,7 +563,6 @@ impl AnchorEmission {
     /// # Errors
     ///
     /// [`AnchorError::ProductionBlocked`] on a chain id that is not devnet's.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn devnet(chain_id: u64, log_path: std::path::PathBuf) -> Result<Self, AnchorError> {
         if crate::core::chain_config::Network::from_chain_id(chain_id)
             != Some(crate::core::chain_config::Network::Devnet)
@@ -614,22 +610,6 @@ impl AnchorEmission {
             seals: RootSealLog::new(),
             pending: Vec::new(),
             last_anchor: None,
-        })
-    }
-
-    /// The same constructor in a build without [`wallet-ml-dsa`](crate): the
-    /// devnet pipeline is ML-DSA keys, so the method still exists and still
-    /// refuses - fail closed instead of leaving the caller with a name that
-    /// only sometimes resolves (cargo-hack builds every feature combo).
-    ///
-    /// # Errors
-    ///
-    /// [`AnchorError::ProductionBlocked`]: the feature that provides the
-    /// devnet anchor keys is not enabled in this build.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    pub fn devnet(_chain_id: u64, _log_path: std::path::PathBuf) -> Result<Self, AnchorError> {
-        Err(AnchorError::ProductionBlocked {
-            blocker: "wallet-ml-dsa-feature-required-for-devnet-anchors",
         })
     }
 
@@ -871,7 +851,7 @@ pub fn append_seal_log(log_path: &std::path::Path, seal: &RootSeal) -> Result<()
     writeln!(file, "{line}").map_err(|_| AnchorError::EmissionIo("append"))
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::facts::QuantumClass;

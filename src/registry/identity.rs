@@ -2817,7 +2817,6 @@ mod tests {
     ///   a consented third-party Issue and a guardian-quorum Recover. They
     ///   live behind `wallet-ml-dsa`: the build that carries the wallet is the
     ///   build that can sign. The refusal paths run unguarded everywhere.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_real_consent_and_a_real_quorum_pass_the_door() {
         use crate::crypto::primitives::WalletKeyPair;

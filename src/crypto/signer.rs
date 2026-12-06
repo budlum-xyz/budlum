@@ -76,7 +76,7 @@ pub trait ConsensusSigner: Send + Sync {
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    /// Public Dilithium/PQ key advertised by this signer, if the backend owns one.
+    /// Public post-quantum key advertised by this signer, if the backend owns one.
     fn pq_public_key(&self) -> Option<Vec<u8>> {
         None
     }

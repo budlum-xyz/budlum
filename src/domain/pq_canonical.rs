@@ -421,7 +421,7 @@ pub(crate) fn sealed(
     snapshot
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::settlement::anchor_ledger::test_support::{seal_signer, signer, software_ledger};
