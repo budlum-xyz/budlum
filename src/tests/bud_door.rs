@@ -387,7 +387,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
     let up = prepare_sealed_upload(
         plaintext,
         &content_key,
-        [0x77; 24],
+        [0x77; 32],
         &P,
         &BudLimits::default(),
         space(),
@@ -548,7 +548,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
     let up = prepare_sealed_upload(
         b"social post with cryptographic erasure on delete",
         &content_key,
-        [0x55; 24],
+        [0x55; 32],
         &P,
         &BudLimits::default(),
         space(),
@@ -796,7 +796,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     let alice_sealed = prepare_sealed_upload(
         b"identical secret bytes",
         &derive_object_content_key(&[0xAA; 32], 1),
-        [0x11; 24],
+        [0x11; 32],
         &P,
         &BudLimits::default(),
         space(),
@@ -805,7 +805,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     let bob_sealed = prepare_sealed_upload(
         b"identical secret bytes",
         &derive_object_content_key(&[0xBB; 32], 1),
-        [0x22; 24],
+        [0x22; 32],
         &P,
         &BudLimits::default(),
         space(),
@@ -869,7 +869,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     let alice_delta = prepare_sealed_upload(
         b"alice delta edit",
         &derive_object_content_key(&[0xAA; 32], 2),
-        [0x33; 24],
+        [0x33; 32],
         &P,
         &BudLimits::default(),
         space(),
@@ -1483,30 +1483,27 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         AiInferenceRequest, AiInferenceResult, AiModelId, AiModelSpec, AiRequestId, BoundedBytes,
     };
     use crate::bud::{
-        open_sealed_object_with_profile, seal_object_with_profile, sealed_key_commitment,
-        sealed_plaintext_root, BudRpcService, CipherProfile, ConsentProof, ContentKey, DeletionSet,
-        Meter, ObjectVisibility, SealBudError, SEAL_SALT_LEN,
+        open_sealed_object_with_profile, seal_proof_witness, sealed_key_commitment,
+        sealed_plaintext_root, BudRpcService, ConsentProof, ContentKey, DeletionSet, Meter,
+        ObjectVisibility, SealBudError, SEAL_SALT_LEN,
     };
     use crate::light_client::{RemoteMerkleStep, RemoteStateView, VerifiedCheckpoint};
     use crate::privacy::{EscrowCommittee, ThresholdEscrow, THRESHOLD_ESCROW_N};
     use crate::settlement::GlobalBlockHeader;
-    use bud_proof::predicates::{prove_predicate, PredicateKind, PredicateStatement};
 
     // 1. Sealed object manifest + FieldNative cipher round-trip + archival candidates wiring.
     let key = ContentKey([0x61u8; 32]);
     let owner_secret = [0x62u8; 32];
     let raw = b"end-to-end testnet sealed record for blind AI and archival tracking";
-    let (obj, manifest) = seal_object_with_profile(
-        raw,
-        &key,
-        &owner_secret,
-        ObjectVisibility::Consented,
-        CipherProfile::FieldNative,
-        [0x63u8; SEAL_SALT_LEN],
-    )
-    .expect("field-native seal succeeds");
-    assert_eq!(manifest.key_commitment, sealed_key_commitment(&key));
-    assert_eq!(manifest.plaintext_root, sealed_plaintext_root(raw));
+    let salt = [0x63u8; SEAL_SALT_LEN];
+    let (obj, manifest) =
+        seal_proof_witness(raw, &key, &owner_secret, ObjectVisibility::Consented, salt)
+            .expect("field-native witness seal succeeds");
+    assert_eq!(manifest.key_commitment, sealed_key_commitment(&key, &salt));
+    assert_eq!(
+        manifest.plaintext_root,
+        sealed_plaintext_root(&key, &salt, raw)
+    );
     let mut meter = Meter::for_object(1 << 20);
     assert_eq!(
         open_sealed_object_with_profile(&obj, &manifest, &key, &mut meter).unwrap(),
@@ -1681,6 +1678,7 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
     assert_eq!(
         ConsentProof::issue(
             &manifest,
+            &[0x64u8; 32],
             grant_tag,
             *requester.as_bytes(),
             scope,
@@ -1690,25 +1688,20 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         .unwrap_err(),
         SealBudError::ConsentDenied
     );
-    let unrelated = prove_predicate(&PredicateStatement {
-        kind: PredicateKind::Yk6ThresholdQuorum,
-        lhs: 4,
-        rhs: 4,
-        aux: 1,
-        chain_id: testnet_chain,
-    })
-    .expect("independent quorum STARK");
-    let consent = ConsentProof {
+    let consent = ConsentProof::issue(
+        &manifest,
+        &owner_secret,
         grant_tag,
-        object_commitment: manifest.object_commitment,
-        plaintext_root: manifest.plaintext_root,
-        key_commitment: manifest.key_commitment,
-        grantee_commitment: *requester.as_bytes(),
-        scope_tag: scope,
-        chain_id: testnet_chain,
-        expires_at_epoch: 500,
-        predicate_proof: unrelated,
-    };
+        *requester.as_bytes(),
+        scope,
+        testnet_chain,
+        500,
+    )
+    .expect("the owner signs its consent");
+    assert_eq!(
+        consent.verify(&DeletionSet::default(), &manifest, 100),
+        Ok(())
+    );
     let bundle = ComputeWithoutSeeingBundle {
         manifest: manifest.clone(),
         permit: ComputeWithoutSeeingPermit {
@@ -1729,7 +1722,7 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
     assert_eq!(bundle.result.output_commitment, proof.output_commitment);
     let err =
         verify_compute_without_seeing(&bundle, &deletion_set, &model, Some((&program, &pi)), 100)
-            .expect_err("unsigned consent and unbound AI proof must remain closed");
+            .expect_err("an unbound AI proof keeps blind compute closed even with consent");
     assert!(err.contains("closed"), "{err}");
     deletion_set.tombstone_object(manifest.object_commitment);
     assert!(deletion_set.is_revoked(&grant_tag, &manifest.object_commitment));

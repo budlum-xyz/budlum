@@ -4702,7 +4702,7 @@ mod tests {
         let sealed_up = prepare_sealed_upload(
             b"sealed private object",
             &content_key,
-            [0x11; 24],
+            [0x11; 32],
             &P,
             &BudLimits::default(),
             space(),
@@ -5347,7 +5347,7 @@ mod tests {
         let up = prepare_sealed_upload(
             b"sealed object replaced and finalized",
             &ck,
-            [0x19; 24],
+            [0x19; 32],
             &P,
             &BudLimits::default(),
             space(),
@@ -5557,7 +5557,7 @@ mod tests {
         let up = prepare_sealed_upload(
             b"sealed base object with pending replacement",
             &ck,
-            [0x21; 24],
+            [0x21; 32],
             &P,
             &BudLimits::default(),
             space(),

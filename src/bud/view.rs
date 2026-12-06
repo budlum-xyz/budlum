@@ -786,7 +786,7 @@ mod tests {
         let sealed_up = prepare_sealed_upload(
             b"private",
             &ck,
-            [0x22; 24],
+            [0x22; 32],
             &SMALL,
             &BudLimits::default(),
             space(),

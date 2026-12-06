@@ -375,7 +375,7 @@ pub struct AppBundle {
 /// the cipher profile and padding bookkeeping, which no verifier needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedObjectManifestBytes {
-    /// Manifest format version (`1`).
+    /// Manifest format version (`crate::bud::seal::SEAL_MANIFEST_VERSION`).
     pub version: u16,
     /// Hash suite identifier (see the manifest).
     pub hash_suite: u8,

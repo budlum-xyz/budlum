@@ -152,10 +152,12 @@ pub use replace::{
 };
 pub use rpc::{BudRpcService, BUD_RPC_METHODS};
 pub use seal::{
-    open_sealed_object, open_sealed_object_with_profile, padme_padded_len, seal_object,
-    seal_object_with_profile, sealed_key_commitment, sealed_plaintext_root, CipherProfile,
-    ConsentProof, ObjectVisibility, SealBudError, SealedObjectManifest, MIN_SEALED_BUCKET_BYTES,
-    SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN,
+    open_sealed_chunk, open_sealed_object, open_sealed_object_with_profile,
+    owner_consent_public_key, padme_padded_len, seal_object, seal_object_with_profile,
+    seal_proof_witness, sealed_chunk, sealed_chunk_count, sealed_content_id, sealed_key_commitment,
+    sealed_owner_commitment, sealed_plaintext_root, CipherProfile, ConsentProof, ObjectVisibility,
+    SealBudError, SealedObjectManifest, MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_CHUNK_LEN,
+    SEAL_MANIFEST_VERSION, SEAL_NONCE_PREFIX_LEN, SEAL_SALT_LEN,
 };
 pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 pub use symbol_protocol::{

@@ -827,54 +827,7 @@ pub fn view_public_optical(
     Ok(content)
 }
 
-/// Maximum number of `(ContentKey, salt)` pairs retained by the in-process
-/// nonce-reuse guard for [`prepare_sealed_upload`].
-const MAX_SEEN_SEALED_SALTS: usize = 4_096;
-
-type SeenSaltEntry = ([u8; 32], [u8; super::seal::SEAL_SALT_LEN]);
-type SeenSaltLedger = (
-    std::collections::VecDeque<SeenSaltEntry>,
-    std::collections::BTreeSet<SeenSaltEntry>,
-);
-
-fn seen_sealed_salts() -> &'static std::sync::Mutex<SeenSaltLedger> {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<SeenSaltLedger>> = std::sync::OnceLock::new();
-    SEEN.get_or_init(|| {
-        std::sync::Mutex::new((
-            std::collections::VecDeque::with_capacity(MAX_SEEN_SEALED_SALTS),
-            std::collections::BTreeSet::new(),
-        ))
-    })
-}
-
-fn admit_sealed_salt_for_key(
-    content_key: &super::content_id::ContentKey,
-    salt: &[u8; super::seal::SEAL_SALT_LEN],
-) -> Result<(), PipelineError> {
-    if *salt == [0u8; super::seal::SEAL_SALT_LEN] {
-        return Err(PipelineError::Seal(
-            super::seal::SealBudError::EncryptFailed,
-        ));
-    }
-    let entry: SeenSaltEntry = (content_key.0, *salt);
-    let mut guard = seen_sealed_salts()
-        .lock()
-        .map_err(|_| PipelineError::Seal(super::seal::SealBudError::EncryptFailed))?;
-    if !guard.1.insert(entry) {
-        return Err(PipelineError::Seal(
-            super::seal::SealBudError::EncryptFailed,
-        ));
-    }
-    if guard.0.len() >= MAX_SEEN_SEALED_SALTS {
-        if let Some(evicted) = guard.0.pop_front() {
-            guard.1.remove(&evicted);
-        }
-    }
-    guard.0.push_back(entry);
-    Ok(())
-}
-
-/// Convenience: generate a fresh 24-byte sealing salt from the OS CSPRNG.
+/// Convenience: generate a fresh 32-byte sealing salt from the OS CSPRNG.
 #[must_use]
 pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
     let mut salt = [0u8; super::seal::SEAL_SALT_LEN];
@@ -883,8 +836,8 @@ pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
 }
 
 /// Convenience: prepare sealed content (`Flags::SEALED`, Padme-padded
-/// `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) using a fresh
-/// 24-byte salt drawn from the OS CSPRNG.
+/// chunked `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) using
+/// a fresh 32-byte salt drawn from the OS CSPRNG.
 ///
 /// # Errors
 ///
@@ -906,19 +859,19 @@ pub fn prepare_sealed_upload_csprng(
     )
 }
 
-/// Prepare sealed content (`Flags::SEALED`, Padme-padded `XChaCha20Poly1305`,
-/// `content_len = 0`, `codec = CODEC_RAW`) for upload.
+/// Prepare sealed content (`Flags::SEALED`, Padme-padded chunked
+/// `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) for upload.
 ///
-/// The 24-byte `salt` MUST be unique per `content_key`: `seal_object` derives
-/// both the `XChaCha20-Poly1305` key and 24-byte `XNonce` deterministically from
-/// `(content_key, salt)`. All-zero salts and any `(content_key, salt)` pair this
-/// node has already sealed are refused with [`PipelineError::Seal`]. Prefer
-/// [`prepare_sealed_upload_csprng`] or [`fresh_sealed_salt`] in production.
+/// The 32-byte `salt` must be fresh random bytes: every key, nonce prefix and
+/// sealed content id of the object derives from `(content_key, salt)`, and
+/// 256 random bits make a repeat negligible without any ledger of past salts.
+/// An all-zero salt is refused as not random. Prefer
+/// [`prepare_sealed_upload_csprng`] or [`fresh_sealed_salt`].
 ///
 /// # Errors
 ///
-/// [`PipelineError`] for a refused length, duplicate/zero salt, sealing failure,
-/// or coding error.
+/// [`PipelineError`] for a refused length, a zero salt, sealing failure, or
+/// coding error.
 pub fn prepare_sealed_upload(
     content: &[u8],
     content_key: &super::content_id::ContentKey,
@@ -930,7 +883,11 @@ pub fn prepare_sealed_upload(
     limits
         .admit_content(content.len() as u64)
         .map_err(PipelineError::Limit)?;
-    admit_sealed_salt_for_key(content_key, &salt)?;
+    if salt == [0u8; super::seal::SEAL_SALT_LEN] {
+        return Err(PipelineError::Seal(
+            super::seal::SealBudError::EncryptFailed,
+        ));
+    }
     let object = super::seal::seal_object(content, content_key, salt)?;
     let content_id = ContentId {
         kind: super::content_id::ContentIdKind::Sealed,
@@ -1403,8 +1360,9 @@ mod tests {
             secret
         );
 
-        // Zero-entropy and duplicate caller-supplied salts under the same
-        // ContentKey are refused before AEAD encryption.
+        // A zero salt is refused as not random. Nothing remembers past salts:
+        // uniqueness comes from 256 random bits, so the same salt under the
+        // same key is the caller's mistake, not a ledger lookup.
         assert!(matches!(
             prepare_sealed_upload(
                 secret,
@@ -1418,39 +1376,15 @@ mod tests {
                 super::super::seal::SealBudError::EncryptFailed
             ))
         ));
-        let caller_salt = [0x9Bu8; super::super::seal::SEAL_SALT_LEN];
-        let _first_explicit = prepare_sealed_upload(
-            b"first sealed payload under explicit salt",
-            &owner_key,
-            caller_salt,
-            &SMALL,
-            &BudLimits::default(),
-            10,
-        )
-        .unwrap();
-        assert!(matches!(
-            prepare_sealed_upload(
-                b"second sealed payload reusing explicit salt",
-                &owner_key,
-                caller_salt,
-                &SMALL,
-                &BudLimits::default(),
-                10,
-            ),
-            Err(PipelineError::Seal(
-                super::super::seal::SealBudError::EncryptFailed
-            ))
-        ));
-        // The same salt under a distinct ContentKey remains valid.
-        assert!(prepare_sealed_upload(
-            b"second sealed payload under distinct key",
-            &wrong_key,
-            caller_salt,
-            &SMALL,
-            &BudLimits::default(),
-            10,
-        )
-        .is_ok());
+        assert_ne!(fresh_sealed_salt(), fresh_sealed_salt());
+        // The same file sealed twice from fresh salts shares no record field
+        // that names it.
+        let again =
+            prepare_sealed_upload_csprng(secret, &owner_key, &SMALL, &BudLimits::default(), 10)
+                .unwrap();
+        assert_ne!(up.record.content_id.digest, again.record.content_id.digest);
+        assert_ne!(up.record.commitment, again.record.commitment);
+        assert_ne!(up.record.segments_root, again.record.segments_root);
     }
 
     #[test]

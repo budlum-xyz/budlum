@@ -168,23 +168,43 @@ unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
 
 1. Plaintext is compressed with the A0 lossless pipeline **before** encryption so
    compression ratios do not leak after sealing and remain effective.
-2. Compressed bytes are prefixed with the exact 8-byte little-endian uncompressed/A0
-   length and padded to the deterministic Padme bucket length (`padme_padded_len`),
-   capping length side-channel leakage to `O(log log L)` bits.
+2. The inner frame is `varint(len) || varint(codec) || varint(compressed_len) ||
+   compressed`, zero-padded to the deterministic Padme bucket length
+   (`padme_padded_len`), capping length side-channel leakage to `O(log log L)` bits.
 3. The BOF-1 header sets `flags |= FLAG_SEALED` (`bit0`) and writes `content_len = 0`
    on chain and on wire so the true plaintext size never appears in public metadata.
 
-### Keyed Content Identifier and AEAD Binding
+### Salt, keys and chunked AEAD
 
-- Public content identifier:
-  `ContentId = SHA-256("BDLM_BUD_OBJECT_V1" || u64_le(len) || plaintext)`.
-- Sealed content identifier:
-  `ContentId = SHA-256("BDLM_BUD_CID_SEALED_V1" || object_key || u64_le(len) || plaintext)`.
-- Per-object key derivation:
-  `object_key = HKDF-SHA256(owner_master_key, object_nonce, "BDLM_BUD_OBJ_KEY_V1")`.
-- Payload encryption uses `XChaCha20-Poly1305` with AEAD additional authenticated
-  data bound to `("BDLM_BUD_SEAL_AAD_V1" || sealed_content_id || bof1_flags)`.
-  Flipping the sealed flag or substituting another `ContentId` fails authentication.
+- Every sealed object draws a 32-byte random salt, stored at the head of its
+  payload. From `(content_key, salt)` the object derives its AEAD key
+  (`BDLM_BUD_SEAL_KEY_V1`), a 19-byte nonce prefix (`BDLM_BUD_SEAL_NONCE_V1`)
+  and the key of its sealed content id (`BDLM_BUD_SEAL_ID_V1`). Uniqueness
+  comes from the 256 random bits; no process keeps a ledger of past salts or
+  keys, and an all-zero salt is refused.
+- The padded inner frame is sealed in 64 KiB chunks with `XChaCha20-Poly1305`.
+  Chunk `i` uses the nonce `prefix || u32_be(i) || last` and the associated
+  data `BDLM_BUD_SEAL_AAD_V1 || content_digest`. A chunk authenticates and
+  decrypts without the others (`open_sealed_chunk`), a stream opens chunk by
+  chunk, and a dropped or reordered chunk fails its nonce.
+- Sealed content id: the keyed digest of the plaintext under the salted id key,
+  so the same file sealed twice gets two unrelated ids, two object commitments
+  and two segment roots.
+- The manifest (`SealedObjectManifest`, version 2) carries the salt and salted
+  commitments only: `plaintext_root` is keyed by the content key and salted,
+  `key_commitment` and `owner_commitment` are salted. Each field has a
+  verifier; `chunk_size` is checked against the 64 KiB chunk length.
+- Owner consent (`ConsentProof`) is a full 256-bit binding over the grant,
+  the manifest's commitments, its salt, the grantee, the scope, the chain and
+  the deadline, signed with the owner's ML-DSA-65 consent key whose salted
+  commitment the manifest holds. Holding the manifest is not enough to issue
+  one.
+- `CipherProfile::FieldNative` is a profile restriction: user content and
+  archives are always sealed AEAD (`seal_object_with_profile` refuses the
+  field-native profile); only a witness that stays inside a proof is sealed
+  field-native (`seal_proof_witness`).
+- Known-answer vectors for the key schedule and the chunked body are pinned in
+  `src/bud/seal.rs` against an independent implementation.
 
 ### X-Wing (`0x647a`) Hybrid Key Packages and Unlinkable Grants
 
