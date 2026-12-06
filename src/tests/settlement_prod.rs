@@ -120,7 +120,7 @@ mod settlement_prod_tests {
                 stake: 100,
                 bls_public_key: pk,
                 pop_signature: vec![],
-                pq_public_key: vec![],
+                lane_key: vec![],
             });
             sks.push(sk);
         }

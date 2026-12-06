@@ -111,7 +111,7 @@ impl StateSnapshot {
                 None,
                 &v.bls_public_key,
                 &v.pop_signature,
-                &v.pq_public_key,
+                &v.lane_key,
             );
         }
         hasher.update(self.finalized_height.to_le_bytes());
@@ -1136,7 +1136,7 @@ impl StateSnapshotV2 {
                 None,
                 &v.bls_public_key,
                 &v.pop_signature,
-                &v.pq_public_key,
+                &v.lane_key,
             );
         }
 

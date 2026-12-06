@@ -122,7 +122,7 @@ pub fn raw_quotient(stake: u64, slash_ratio_fixed: u64) -> u128 {
 // (`consensus::merkle_tree::combine_sha3`); here the shape is checked with an
 // abstract 32-byte combine so the solver never sees a hash permutation.
 //
-// `budlum-core`'s `qc_merkle_matches_the_kani_mirror` keeps the two trees in
+// `budlum-core`'s `non_commutative_binding_matches_the_kani_bounded_model_shape` keeps the two trees in
 // step: it runs the production tree and this literal copy over the same leaves
 // and fails on any divergence.
 
@@ -130,7 +130,7 @@ pub fn raw_quotient(stake: u64, slash_ratio_fixed: u64) -> u128 {
 // `consensus::merkle_tree`. Production trees are unbounded and hash with
 // SHA3-256; a bit-precise model checker cannot close either property
 // symbolically, so the harnesses verify the bounded shape on fixed-size
-// arrays, and `budlum-core`'s `qc_merkle_matches_the_kani_mirror` pins the
+// arrays, and `budlum-core`'s `non_commutative_binding_matches_the_kani_bounded_model_shape` pins the
 // bounded model to the production tree over concrete vectors. The shape -
 // sibling selection, layer growth, root extraction, the proof walk - does not
 // depend on the hash, which is what makes the substitution sound.

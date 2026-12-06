@@ -50,7 +50,9 @@ fn make_fixture(owner_byte: u8, chain_id: u64) -> ValFixture {
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
             vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
-            pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
+            lane_key: keys
+                .lane_key_bytes(chain_id)
+                .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [9u8; 32],
                 length: 512,

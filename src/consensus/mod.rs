@@ -1,7 +1,6 @@
 pub mod block_signature;
 pub mod budget;
 pub mod dag;
-pub mod handoff;
 pub mod hash_chain_election;
 pub mod ldf;
 pub mod merkle_tree;
@@ -10,8 +9,6 @@ pub mod poh;
 pub mod pos;
 pub mod pospace;
 pub mod pow;
-pub mod qc;
-pub mod registration;
 pub mod split_resolver;
 pub mod zk_verifier;
 use crate::core::block::Block;
@@ -432,14 +429,20 @@ pub trait ConsensusEngine: Send + Sync {
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    /// An ML-DSA attestation from this node's validator key, or an error when
-    /// it holds none.
+    /// This node's lane signature over `msg` at checkpoint `height`, with
+    /// its lane member id, or an error when it holds no key for `lane`.
     ///
-    /// A finality precommit carries one so its checkpoint has a QC blob to be
-    /// finalized against; without it a certificate has the BLS half only, and
-    /// the checkpoint is not final.
-    fn pq_sign(&self, _ctx: &[u8], _msg: &[u8]) -> Result<Vec<u8>, String> {
-        Err("no PQ signing key on this node".into())
+    /// Lane A (the stake lane) signs with BPQS over SHAKE-256 inside the
+    /// precommit; lane B (the work lane committee) signs with LMS over
+    /// SHA-256 in its own attestation. Both halves make the LDF certificate.
+    fn lane_sign(
+        &self,
+        _lane: crate::consensus::ldf::sig::Lane,
+        _chain_id: u64,
+        _height: u64,
+        _msg: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        Err("no lane key on this node".into())
     }
     fn validate_timestamp(
         &self,

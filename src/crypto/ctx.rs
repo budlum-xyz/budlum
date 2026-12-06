@@ -28,9 +28,10 @@ pub const TX_V7: &[u8] = b"BDLM/TX/V7";
 pub const TX_V8: &[u8] = b"BDLM/TX/V8";
 /// Block.
 pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
-/// Quorum certificate blob.
+/// Retired with the quorum certificate blob. Kept for the frozen table
+/// indices.
 pub const QC_V2: &[u8] = b"BDLM/QC/V2";
-/// Handoff Certificate.
+/// Retired with the handoff certificate. Kept for the frozen table indices.
 pub const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
 /// Retired with the PQ anchor. The slot stays in the frozen table so the
 /// table indices of the golden vectors do not move.

@@ -431,7 +431,7 @@ impl GenesisConfig {
                             stake: 1,
                             bls_public_key: Vec::new(),
                             pop_signature: Vec::new(),
-                            pq_public_key: Vec::new(),
+                            lane_key: Vec::new(),
                         });
                     }
                     domain.validator_set_hash = crate::domain::validator_set_commitment(
@@ -928,7 +928,7 @@ impl GenesisConfig {
                         entry.vrf_public_key = keys.registration.vrf_public_key.clone();
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
-                        entry.pq_public_key = keys.registration.pq_public_key.clone();
+                        entry.lane_key = keys.registration.lane_key.clone();
                         entry.active = entry.stake >= validator_stake
                             && entry.is_consensus_ready()
                             && entry.verify_pop_is_valid(self.chain_id);

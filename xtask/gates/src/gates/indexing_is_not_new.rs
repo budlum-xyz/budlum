@@ -111,7 +111,6 @@ const BASELINE: &[&str] = &[
     "src/bin/budlum-domain-producer.rs", // "one BLS seed per member is required" above the loop: index < members.len() <= bls_seeds.len()
     "src/bin/budlum-indexer.rs", // serde_json string-key indexing on Value never panics: objects insert, anything else reads null
     "src/consensus/hash_chain_election.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
-    "src/consensus/handoff.rs",             // binary_search Ok(at) is an index the Vec contains
     "src/cross_domain/evm/outbound.rs", // w is [u8; 32] from word(); [..24] and [24..] split a fixed word
     "src/cross_domain/external/evm_hybrid.rs", // word is a local [u8; 32]; [24..] writes into that fixed word
     "src/crypto/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN

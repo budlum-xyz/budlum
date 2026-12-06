@@ -877,20 +877,17 @@ async fn async_main() {
                 );
                 std::process::exit(1);
             };
-            // the PKCS#11 3.2 standard mechanism is the first path; a
-            // vendor PQ mechanism is accepted only for a token without 3.2.
+            // A PQ mechanism is optional: the validator's post-quantum
+            // signature is its lane A (BPQS) attestation, which no token
+            // mechanism serves. A configured one is still floor-checked. The
+            // PKCS#11 3.2 standard mechanism takes precedence over a vendor
+            // one.
             let pq_raw = match (
                 config.pkcs11_pq_key_label.as_deref(),
                 config.pkcs11_pq_mechanism.as_deref(),
             ) {
-                (Some(_), _) => None,
                 (None, Some(raw)) => Some(raw),
-                (None, None) => {
-                    eprintln!(
-                        "CRITICAL: mainnet validators require a PKCS#11 3.2 PQ key label or an explicit vendor-native PQ mechanism id"
-                    );
-                    std::process::exit(1);
-                }
+                _ => None,
             };
             // Parse and floor-check, then ask the vendor policy.
             //
@@ -1009,14 +1006,6 @@ async fn async_main() {
                 eprintln!("CRITICAL: HSM consensus key binding test failed: {e}");
                 std::process::exit(1);
             }
-            if strict_vendor_native {
-                use budlum_core::crypto::mainnet_policy::check_mainnet_validator_pq_hsm_policy;
-                let pq_key = signer.pq_public_key();
-                if let Err(e) = check_mainnet_validator_pq_hsm_policy(pq_key.as_deref(), true) {
-                    eprintln!("CRITICAL: mainnet validator key policy: {e}");
-                    std::process::exit(1);
-                }
-            }
             signer
         }) {
             Ok(signer) => {
@@ -1025,7 +1014,7 @@ async fn async_main() {
                     let caps = signer.vendor_capabilities();
                     if !caps.vendor_native_signing_configured() {
                         eprintln!(
-                            "CRITICAL: mainnet validators require vendor-native PKCS#11 BLS and PQ signing; software fallback is forbidden"
+                            "CRITICAL: mainnet validators require vendor-native PKCS#11 BLS signing; software fallback is forbidden"
                         );
                         std::process::exit(1);
                     }
@@ -1168,25 +1157,13 @@ async fn async_main() {
                     signer,
                 ))
             } else {
-                let engine = PoAEngine::new(
+                Arc::new(PoAEngine::new(
                     PoAConfig {
                         validators_file: Some(config.validators_file.clone()),
                         ..Default::default()
                     },
                     poa_keypair,
-                );
-                // A validator key set with its ML-DSA-65 key signs composite
-                // blocks; a bare key pair keeps the Ed25519 form.
-                let composite = config
-                    .validator_key_file
-                    .as_ref()
-                    .and_then(|path| ValidatorKeys::load(path).ok())
-                    .filter(|keys| keys.pq_key.is_some())
-                    .and_then(|keys| keys.composite_keypair().ok());
-                Arc::new(match composite {
-                    Some(keypair) => engine.with_composite_key(keypair),
-                    None => engine,
-                })
+                ))
             }
         }
     };

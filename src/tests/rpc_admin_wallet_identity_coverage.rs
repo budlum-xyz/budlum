@@ -7,7 +7,6 @@ use crate::bud::ContentId;
 use crate::chain::blockchain::Blockchain;
 use crate::chain::chain_actor::{ChainActor, ChainHandle};
 use crate::consensus::pow::PoWEngine;
-use crate::consensus::qc::{QcFaultProof, QcProofKind};
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::core::tx_bundle::TxBundle;
@@ -774,22 +773,6 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .await
         .unwrap_err();
     assert_eq!(pres_err.code(), -32602);
-
-    let qc_proof = QcFaultProof {
-        version: 99,
-        epoch: 0,
-        checkpoint_height: 0,
-        checkpoint_hash: "00".repeat(32),
-        validator_index: 0,
-        validator_address: Address::from([0x44; 32]).to_hex(),
-        kind: QcProofKind::InvalidDilithiumV1 {
-            pq_signature: vec![0u8; 8],
-            merkle_proof: Vec::new(),
-            leaf_index: 0,
-        },
-    };
-    let qc_err = server.submit_qc_fault_proof(qc_proof).await.unwrap_err();
-    assert_eq!(qc_err.code(), -32602);
 
     let slash_report = SlashingReport::new(
         Address::from([0x66; 32]),

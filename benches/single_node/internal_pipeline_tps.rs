@@ -69,12 +69,9 @@ async fn main() {
         validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
         validator.bls_public_key = bls.public_key.clone();
         validator.pop_signature = bls.generate_pop(chain_id, &producer_addr);
-        validator.pq_public_key = validator_keys
-            .pq_key
-            .as_ref()
-            .expect("validator keys carry PQ")
-            .public_key_bytes()
-            .to_vec();
+        validator.lane_key = validator_keys
+            .lane_key_bytes(chain_id)
+            .expect("validator keys carry a lane seed");
         validator.active = true;
         blockchain.state.validators.insert(producer_addr, validator);
     }

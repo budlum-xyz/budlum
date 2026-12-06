@@ -37,6 +37,7 @@
 //! ([`LdfState::header_view`]). The work-lane membership, LMS counters and
 //! work credit are the separate `work_lane_v1` leaf ([`lanes::WorkLaneState`]).
 
+pub mod aggregate;
 pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
@@ -45,6 +46,7 @@ pub mod leak;
 pub mod lock;
 pub mod params;
 pub mod sig;
+pub mod wire;
 
 use std::collections::BTreeMap;
 

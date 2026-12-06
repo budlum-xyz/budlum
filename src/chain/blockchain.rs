@@ -4,8 +4,8 @@ use crate::chain::finality::{
 };
 use crate::chain::genesis::GenesisConfig;
 use crate::chain::snapshot::PruningManager;
+use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::SlashingEvidence;
-use crate::consensus::qc::{QcBlob, QcFaultProof, QcProofAction, QcProofVerdict};
 use crate::consensus::ConsensusEngine;
 use crate::core::account::{AccountState, GENESIS_BALANCE};
 use crate::core::address::Address;
@@ -164,10 +164,19 @@ pub struct Blockchain {
     /// from activation onward and validates it on ingest.
     pub sharding: crate::sharding::ShardingConfig,
     pub genesis_time: u128,
-    pub verified_qc_blobs: BTreeMap<u64, QcBlob>,
-    /// Maximum verified QC blobs retained in the in-memory cache.
-    /// Disk-backed nodes can still load an older blob through `get_qc_blob`.
-    pub max_qc_blobs: usize,
+    pub verified_ldf_certificates: BTreeMap<u64, LdfCertificate>,
+    /// Maximum verified LDF certificates retained in memory. Disk-backed
+    /// nodes can still load an older one through `get_ldf_certificate`.
+    pub max_ldf_certificates: usize,
+    /// The checkpoint subject of every recent checkpoint block, derived from
+    /// the state at the end of that block: every node that applied the block
+    /// derives the same subject.
+    pub ldf_subjects: BTreeMap<u64, crate::consensus::ldf::certificate::CheckpointSubject>,
+    /// The LDF rounds in progress, by checkpoint height.
+    pub ldf_rounds: BTreeMap<u64, crate::consensus::ldf::aggregate::LdfRound>,
+    /// Heights this node signed a lane attestation for, with the subject it
+    /// signed: a one-time key never signs a second subject at one height.
+    pub ldf_signed: BTreeMap<u64, [u8; 32]>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
     /// Cached current-epoch validator snapshot keyed by exact active-validator
     /// state tuple, so off-round votes do not repeat O(N) BLS `PoP` pairings when
@@ -1332,8 +1341,11 @@ impl Blockchain {
             finalized_hash: restored_finalized_hash,
             sharding: crate::sharding::ShardingConfig::default(),
             genesis_time: 0,
-            verified_qc_blobs: BTreeMap::new(),
-            max_qc_blobs: 1000, // Keep last 1000 QC blobs
+            verified_ldf_certificates: BTreeMap::new(),
+            max_ldf_certificates: 1000,
+            ldf_subjects: BTreeMap::new(),
+            ldf_rounds: BTreeMap::new(),
+            ldf_signed: BTreeMap::new(),
             validator_snapshots,
             current_epoch_snapshot_cache: None,
             max_validator_snapshots: MAX_VALIDATOR_SNAPSHOTS,
@@ -2349,6 +2361,7 @@ impl Blockchain {
     /// headers it committed, count them, and hand the LDF certificates and
     /// deep lock of the state to the canonical source of state recovery.
     fn observe_committed_global_headers(&mut self, block: &Block) {
+        self.record_ldf_subject(block);
         let added = Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         for header in &added {
             // The opening of the block that built the header: the committed
@@ -2431,8 +2444,8 @@ impl Blockchain {
     /// What the state recovery tick needs about one stage and height: the
     /// commitment this node holds, and the canonical commitment with the seal
     /// behind it. A finalized checkpoint that is not in the source yet is
-    /// taken from storage when its certificate and verified QC blob are both
-    /// there (a restart empties the memory source).
+    /// taken from storage when its BLS certificate and verified LDF
+    /// certificate are both there (a restart empties the memory source).
     pub fn pq_stage_observation(
         &mut self,
         stage: crate::chain::state_recovery::stage::Stage,
@@ -2519,17 +2532,17 @@ impl Blockchain {
         else {
             return;
         };
-        let Some(blob) = self.get_qc_blob(height) else {
+        let Some(ldf) = self.get_ldf_certificate(height) else {
             return;
         };
-        if Self::ensure_blob_matches_checkpoint(&blob, &cert.checkpoint_hash).is_err() {
+        if Self::ensure_certificate_matches_checkpoint(&ldf, &cert.checkpoint_hash).is_err() {
             return;
         }
         self.feed_finality(height, &cert.checkpoint_hash, true);
     }
 
-    /// Record a finality checkpoint whose BLS certificate and ML-DSA-65 QC
-    /// were both verified.
+    /// Record a finality checkpoint whose LDF certificate (and, before the
+    /// quantum alarm, BLS certificate) was verified.
     fn feed_finality(&mut self, height: u64, checkpoint_hash: &str, with_bls: bool) {
         let (head_height, head_epoch) = self.chain.last().map_or((0, 0), |b| (b.index, b.epoch));
         let stalled = self.recovery_tracker.observe_finality_at_interval(
@@ -2557,7 +2570,9 @@ impl Blockchain {
         let _ = with_bls;
         // Only a checkpoint both lanes certified is canonical: the schemes
         // behind it are the lanes' hash signatures.
-        if !self.state.settlement.ldf.certificates.contains_key(&height) {
+        if !self.state.settlement.ldf.certificates.contains_key(&height)
+            && !self.verified_ldf_certificates.contains_key(&height)
+        {
             return;
         }
         let schemes: &[SchemeId] = &crate::domain::pq_canonical::LDF_SCHEMES;
@@ -3407,7 +3422,7 @@ impl Blockchain {
                     stake: v.voting_weight(),
                     bls_public_key: v.bls_public_key.clone(),
                     pop_signature: v.pop_signature.clone(),
-                    pq_public_key: v.pq_public_key.clone(),
+                    lane_key: v.lane_key.clone(),
                 };
                 if !v.is_consensus_ready() {
                     warn!(
@@ -3490,9 +3505,6 @@ impl Blockchain {
     ///   left the set
     /// - a forged old certificate is accepted, if today's members happen to
     ///   satisfy the quorum
-    /// - `handle_qc_fault_proof` judges an old fault against the wrong set, so
-    ///   a validator can be slashed for an epoch it was not part of, or escape
-    ///   one it was
     ///
     /// Returning `None` makes the caller say "I cannot check this" instead of
     /// answering with the wrong set. The current epoch still builds from state,
@@ -3509,7 +3521,7 @@ impl Blockchain {
                     v.voting_weight(),
                     v.bls_public_key.clone(),
                     v.pop_signature.clone(),
-                    v.pq_public_key.clone(),
+                    v.lane_key.clone(),
                 )
             })
             .collect();
@@ -3586,18 +3598,21 @@ impl Blockchain {
         Ok(())
     }
 
-    pub fn get_qc_blob(&self, height: u64) -> Option<QcBlob> {
-        self.verified_qc_blobs.get(&height).cloned().or_else(|| {
-            self.storage
-                .as_ref()
-                .and_then(|store| store.get_qc_blob(height).unwrap_or(None))
-        })
+    pub fn get_ldf_certificate(&self, height: u64) -> Option<LdfCertificate> {
+        self.verified_ldf_certificates
+            .get(&height)
+            .cloned()
+            .or_else(|| {
+                self.storage
+                    .as_ref()
+                    .and_then(|store| store.get_ldf_certificate(height).unwrap_or(None))
+            })
     }
 
-    fn prune_verified_qc_blobs(&mut self) {
-        let retention = self.max_qc_blobs.max(1);
-        while self.verified_qc_blobs.len() > retention {
-            self.verified_qc_blobs.pop_first();
+    fn prune_verified_ldf_certificates(&mut self) {
+        let retention = self.max_ldf_certificates.max(1);
+        while self.verified_ldf_certificates.len() > retention {
+            self.verified_ldf_certificates.pop_first();
         }
     }
 
@@ -3632,36 +3647,6 @@ impl Blockchain {
                 self.pending_finality_certs.remove(&oldest_height);
             }
         }
-    }
-
-    /// Post-import QC fault scan.
-    ///
-    /// Note: `detect_fault_proofs` only flags signatures that fail
-    /// Verification. Blobs that pass `import_qc_blob` have already had every
-    /// Signature verified, so this loop is empty by construction after a
-    /// Successful import. Real finality invalidation must come from an
-    /// **external** challenge via `handle_qc_fault_proof` (or a future
-    /// Challenge RPC), not from re-scanning an already-accepted blob.
-    fn maybe_apply_detected_qc_faults(
-        &mut self,
-        snapshot: &ValidatorSetSnapshot,
-        blob: &QcBlob,
-    ) -> Result<(), String> {
-        let proofs = blob.detect_fault_proofs_in(&self.state.scheme_registry, snapshot);
-        if !proofs.is_empty() {
-            // Unexpected for post-import path - still apply if present.
-            tracing::warn!(
-                "QC post-import fault scan found {} proof(s) at height {}",
-                proofs.len(),
-                blob.checkpoint_height
-            );
-        }
-        for proof in proofs {
-            let verdict =
-                proof.verify_against_blob_in(&self.state.scheme_registry, blob, snapshot)?;
-            self.apply_qc_fault_verdict(&proof, verdict)?;
-        }
-        Ok(())
     }
 
     /// The highest stored finality certificate whose checkpoint hash is the
@@ -3713,6 +3698,7 @@ impl Blockchain {
         None
     }
 
+    #[cfg(test)]
     fn invalidate_finality_from_height(&mut self, from_height: u64) {
         let upper_bound = self.chain.len().saturating_sub(1) as u64;
         self.invalidate_finality_range(from_height, upper_bound);
@@ -3721,13 +3707,13 @@ impl Blockchain {
     fn invalidate_finality_range(&mut self, from_height: u64, upper_bound: u64) {
         let checkpoint_interval =
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id);
-        let qc_heights: Vec<u64> = self
-            .verified_qc_blobs
+        let ldf_heights: Vec<u64> = self
+            .verified_ldf_certificates
             .range(from_height..)
             .map(|(height, _)| *height)
             .collect();
-        for height in qc_heights {
-            self.verified_qc_blobs.remove(&height);
+        for height in ldf_heights {
+            self.verified_ldf_certificates.remove(&height);
         }
 
         if let Some(store) = &self.storage {
@@ -3742,8 +3728,8 @@ impl Blockchain {
                 if let Err(e) = store.delete_finality_cert(height) {
                     tracing::error!(error = %e, height, "Failed to delete finality cert");
                 }
-                if let Err(e) = store.delete_qc_blob(height) {
-                    tracing::error!(error = %e, height, "Failed to delete QC blob");
+                if let Err(e) = store.delete_ldf_certificate(height) {
+                    tracing::error!(error = %e, height, "Failed to delete LDF certificate");
                 }
                 if checkpoint_interval == 0 {
                     break;
@@ -3762,7 +3748,7 @@ impl Blockchain {
             .map(|block| block.hash.clone())
             .unwrap_or_default();
         // Walk back from the highest checkpoint at or below the tip. Dropping
-        // finality to zero after a QC fault is the wrong direction to fail:
+        // finality to zero after an invalidation is the wrong direction to fail:
         // the chain keeps the blocks but forgets they were finalised, so a
         // reorg that `reorg_rejects_fork_at_finalized_height` would have
         // refused becomes allowed again.
@@ -3804,177 +3790,287 @@ impl Blockchain {
         );
     }
 
-    fn apply_qc_fault_verdict(
-        &mut self,
-        _proof: &QcFaultProof,
-        verdict: QcProofVerdict,
-    ) -> Result<(), String> {
-        if verdict.slash_validator || verdict.action == QcProofAction::SlashValidator {
-            // A stake slash applied directly to
-            // `self.state` from the gossip/RPC import path mutates state that
-            // lives in the state root OUTSIDE block execution - every node
-            // that saw the proof would compute a different root from every
-            // node that did not. The old path also dropped the result
-            // (`let _ =`), so even the caller could not tell what moved.
-            // The slash is refused here; it applies only when a block carries
-            // it as an effect. Until that carrier exists (with the
-            // proof path), the verdict records nothing and moves nothing.
-            return Err(
-                "QC fault verdict slash refused: stake moves only inside block \
-                 execution - slashing outside a block splits the state root"
-                    .to_string(),
-            );
-        }
+    /// LDF rounds and subjects kept behind the tip.
+    const LDF_ROUND_WINDOW: u64 = 256;
 
-        if let Some(height) = verdict.invalidate_from_height {
-            self.invalidate_finality_from_height(height);
+    /// Record the checkpoint subject of `block` when it is a checkpoint
+    /// block: chain, height, block hash, the latest lock hash, the state root
+    /// the block committed, the previous certificate and the lane set roots,
+    /// all as of the end of the block.
+    fn record_ldf_subject(&mut self, block: &Block) {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
+            return;
         }
-        Ok(())
+        let decode = |hex_str: &str| {
+            hex::decode(hex_str)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        };
+        let (Some(block_hash), Some(state_root)) = (decode(&block.hash), decode(&block.state_root))
+        else {
+            return;
+        };
+        let ldf = &self.state.settlement.ldf;
+        let subject = crate::consensus::ldf::certificate::CheckpointSubject {
+            chain_id: self.chain_id,
+            height: block.index,
+            block_hash,
+            lock_hash: ldf.last_lock_hash(),
+            state_root,
+            prev_certificate: ldf.last_certificate,
+            lane_set_roots: ldf.lane_set_roots(),
+            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                .finality_policy_id,
+        };
+        self.ldf_subjects.insert(block.index, subject);
+        let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
+        self.ldf_subjects = self.ldf_subjects.split_off(&floor);
+        self.ldf_rounds = self.ldf_rounds.split_off(&floor);
+        self.ldf_signed = self.ldf_signed.split_off(&floor);
     }
 
-    pub fn import_qc_blob(&mut self, blob: QcBlob) -> Result<(), String> {
-        if !crate::chain::finality::is_checkpoint_height_for_chain(
-            blob.checkpoint_height,
-            self.chain_id,
-        ) {
+    /// The checkpoint subject this node derived for `height`, if it applied
+    /// that checkpoint block.
+    #[must_use]
+    pub fn ldf_subject(
+        &self,
+        height: u64,
+    ) -> Option<&crate::consensus::ldf::certificate::CheckpointSubject> {
+        self.ldf_subjects.get(&height)
+    }
+
+    /// Take one lane attestation into the round of its checkpoint, and import
+    /// the certificate the moment both lanes reach two thirds.
+    ///
+    /// # Errors
+    ///
+    /// No subject for the height yet, an attestation of another subject, a
+    /// signer outside its lane, or a signature that does not verify.
+    pub fn handle_ldf_attestation(
+        &mut self,
+        att: crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Result<Option<LdfCertificate>, String> {
+        let height = att.checkpoint_height;
+        if self.verified_ldf_certificates.contains_key(&height) {
+            return Ok(None);
+        }
+        let subject = self
+            .ldf_subjects
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| format!("No checkpoint subject for height {height} yet"))?;
+        let ldf = &self.state.settlement.ldf;
+        let round = self
+            .ldf_rounds
+            .entry(height)
+            .or_insert_with(|| crate::consensus::ldf::aggregate::LdfRound::new(subject));
+        round
+            .add(&att, &ldf.lane_a, &ldf.committee)
+            .map_err(|e| format!("LDF attestation refused: {e:?}"))?;
+        let Some(cert) = round.certificate(&ldf.lane_a, &ldf.committee) else {
+            return Ok(None);
+        };
+        self.import_ldf_certificate(cert.clone())?;
+        self.ldf_rounds.remove(&height);
+        info!(height, "LDF certificate gathered");
+        Ok(Some(cert))
+    }
+
+    /// Check the lane A half of a precommit and take it into the round.
+    ///
+    /// A voter who is a lane A member must attach its BPQS signature when the
+    /// checkpoint needs an LDF certificate; a member's attached signature
+    /// must verify over the subject this node derived. A vote for a checkpoint this node
+    /// has not applied yet is let through: its BLS half is still checked and
+    /// the round takes the lane signature once the subject exists.
+    fn take_lane_a_precommit(&mut self, vote: &Precommit) -> Result<(), String> {
+        let member = vote.voter_id.0;
+        let is_member = self.state.settlement.ldf.lane_a.get(&member).is_some();
+        if vote.lane_sig.is_empty() {
+            if is_member && self.ldf_required() {
+                return Err("Missing lane A attestation in precommit".into());
+            }
+            return Ok(());
+        }
+        // A voter outside lane A has no seat to attest with; its lane
+        // signature counts for nothing and is not checked here.
+        if !is_member {
+            return Ok(());
+        }
+        let Some(subject) = self.ldf_subjects.get(&vote.checkpoint_height) else {
+            return Ok(());
+        };
+        if hex::encode(subject.block_hash) != vote.checkpoint_hash {
+            return Err("Precommit names another checkpoint block than its subject".into());
+        }
+        let att = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: crate::consensus::ldf::sig::Lane::A,
+            checkpoint_height: vote.checkpoint_height,
+            subject_digest: subject.digest(),
+            member,
+            signature: vote.lane_sig.clone(),
+        };
+        match self.handle_ldf_attestation(att) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("Invalid lane A attestation in precommit: {e}")),
+        }
+    }
+
+    /// This node's lane signature over the subject of `height` in `lane`,
+    /// or `None` when it holds no subject or no key for the lane, or already
+    /// signed another subject at that height.
+    fn sign_lane_attestation(
+        &mut self,
+        lane: crate::consensus::ldf::sig::Lane,
+        height: u64,
+    ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        let subject = self.ldf_subjects.get(&height)?.clone();
+        let digest = subject.digest();
+        if self.ldf_signed.get(&height).is_some_and(|d| *d != digest) {
+            warn!(
+                height,
+                "refusing to sign a second LDF subject at one height"
+            );
+            return None;
+        }
+        let (member, signature) =
+            match self
+                .consensus
+                .lane_sign(lane, self.chain_id, height, &subject.message(lane))
+            {
+                Ok(signed) => signed,
+                Err(e) => {
+                    tracing::debug!(height, ?lane, "no lane attestation from this node: {e}");
+                    return None;
+                }
+            };
+        self.ldf_signed.insert(height, digest);
+        Some(crate::consensus::ldf::aggregate::LdfAttestation {
+            lane,
+            checkpoint_height: height,
+            subject_digest: digest,
+            member,
+            signature,
+        })
+    }
+
+    /// This node's lane B (work lane committee) attestation of the
+    /// checkpoint at `height`, taken into its own round as well. `None` when
+    /// the node is not on the committee or holds no subject yet.
+    pub fn produce_lane_b_attestation(
+        &mut self,
+        height: u64,
+    ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
+        if self
+            .state
+            .settlement
+            .ldf
+            .committee
+            .get(&att.member)
+            .is_none()
+        {
+            return None;
+        }
+        if let Err(e) = self.handle_ldf_attestation(att.clone()) {
+            warn!(height, "own lane B attestation was not taken: {e}");
+        }
+        Some(att)
+    }
+
+    /// Whether a checkpoint needs its LDF certificate to finalize: always on
+    /// testnet and mainnet, and on any chain whose state holds both lane sets.
+    /// A devnet without lane sets finalizes on the BLS certificate alone.
+    #[must_use]
+    pub fn ldf_required(&self) -> bool {
+        use crate::core::chain_config::Network;
+        let ldf = &self.state.settlement.ldf;
+        self.chain_id == Network::Mainnet.chain_id().value()
+            || self.chain_id == Network::Testnet.chain_id().value()
+            || (!ldf.lane_a.is_empty() && !ldf.committee.is_empty())
+    }
+
+    /// Import an LDF certificate a peer delivered.
+    ///
+    /// The certificate is verified against the lane sets of the current
+    /// state (two thirds of lane A weight and two thirds of the lane B
+    /// committee, each lane in its own hash family) and must name the
+    /// checkpoint block this node holds. A verified certificate is kept and
+    /// persisted; the proposer carries it on chain
+    /// ([`crate::settlement::SettlementTx::LdfCertificate`]).
+    ///
+    /// # Errors
+    ///
+    /// A height off the checkpoint grid, another chain, a block this node
+    /// lacks or holds differently, or a certificate that does not verify.
+    pub fn import_ldf_certificate(&mut self, cert: LdfCertificate) -> Result<(), String> {
+        let height = cert.subject.height;
+        if !crate::chain::finality::is_checkpoint_height_for_chain(height, self.chain_id) {
+            return Err(format!("Height {height} is not a valid checkpoint height"));
+        }
+        if cert.subject.chain_id != self.chain_id {
             return Err(format!(
-                "Height {} is not a valid checkpoint height",
-                blob.checkpoint_height
+                "LDF certificate is for chain {} (this chain is {})",
+                cert.subject.chain_id, self.chain_id
             ));
         }
-
         let block = self
             .chain
-            .get(blob.checkpoint_height as usize)
-            .ok_or_else(|| {
-                format!(
-                    "Missing checkpoint block at height {}",
-                    blob.checkpoint_height
-                )
-            })?;
-
-        if block.hash != blob.checkpoint_hash {
+            .get(height as usize)
+            .ok_or_else(|| format!("Missing checkpoint block at height {height}"))?;
+        let block_hash = cert.block_hash_hex();
+        if block.hash != block_hash {
             return Err(format!(
-                "QcBlob checkpoint hash mismatch: expected {}, got {}",
-                block.hash, blob.checkpoint_hash
+                "LDF certificate checkpoint hash mismatch: expected {}, got {block_hash}",
+                block.hash
             ));
         }
-
-        self.require_checkpoint_epoch(blob.epoch, blob.checkpoint_height, "QcBlob")?;
-        let snapshot = self.require_validator_snapshot(blob.epoch)?;
-        // (security audit) enforce the BLS
-        // Finality quorum (2/3 of `snapshot.validators`) against the
-        // POST-deduplication unique-signer count, not the raw
-        // `pq_signatures.len`.
-        //
-        // The design used `pq_signatures.len < min_signers`
-        // Which counted duplicate validator entries. An attacker
-        // Could spam the same validator's signature N times in a
-        // Single blob to push the raw count past the quorum
-        // Threshold even though only one unique validator had
-        // Signed. The structural checks in `verify_against_snapshot`
-        // Catch the duplicate (it errors on `insert` returning
-        // False), but the quorum check fired *before* that and
-        // Could be bypassed by inflating the raw entry count.
-        //
-        // The fix: do the structural verification FIRST, then
-        // Enforce the quorum against the unique-verified signer
-        // Set returned by `verify_against_snapshot`. The unique
-        // Count is what actually counts as "this many validators
-        // Have attested", which is the definition of quorum.
-        let verified_signers = blob.verify_against_snapshot_in(
-            &self.state.scheme_registry,
-            &snapshot,
-            None,
-            Some(self.state.epoch_index),
-        )?;
-        let verified_stake: u128 = verified_signers
-            .iter()
-            .filter_map(|idx| snapshot.validators.get(*idx))
-            .map(|validator| u128::from(validator.stake))
-            .sum();
-        if verified_signers.len() < snapshot.quorum_count()
-            || verified_stake < snapshot.quorum_stake()
+        let policy =
+            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
+        let ldf = &self.state.settlement.ldf;
+        let verified = cert
+            .verify(&ldf.lane_a, &ldf.committee, policy)
+            .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
+        if self
+            .get_ldf_certificate(height)
+            .is_some_and(|existing| existing.digest() == verified.digest)
         {
-            return Err(format!(
-                "QcBlob quorum not met: {} signers (need {}), stake {} (need {})",
-                verified_signers.len(),
-                snapshot.quorum_count(),
-                verified_stake,
-                snapshot.quorum_stake()
-            ));
+            return Ok(());
         }
-
-        if let Some(existing) = self.get_qc_blob(blob.checkpoint_height) {
-            if existing.checkpoint_hash == block.hash {
-                if let Ok(existing_signers) = existing.verify_against_snapshot_in(
-                    &self.state.scheme_registry,
-                    &snapshot,
-                    None,
-                    Some(self.state.epoch_index),
-                ) {
-                    let existing_stake: u128 = existing_signers
-                        .iter()
-                        .filter_map(|idx| snapshot.validators.get(*idx))
-                        .map(|validator| u128::from(validator.stake))
-                        .sum();
-                    if existing_signers.len() >= snapshot.quorum_count()
-                        && existing_stake >= snapshot.quorum_stake()
-                        && (!existing_signers.is_subset(&verified_signers)
-                            || verified_signers.len() <= existing_signers.len())
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
-        self.verified_qc_blobs
-            .insert(blob.checkpoint_height, blob.clone());
-        self.prune_verified_qc_blobs();
-
+        self.verified_ldf_certificates.insert(height, cert.clone());
+        self.prune_verified_ldf_certificates();
         if let Some(store) = &self.storage {
-            if let Err(e) = store.save_qc_blob(blob.checkpoint_height, &blob) {
-                tracing::error!("Failed to persist QC blob: {e}");
+            if let Err(e) = store.save_ldf_certificate(height, &cert) {
+                tracing::error!("Failed to persist LDF certificate: {e}");
             }
         }
-
-        // The blob is imported - stored in memory and on
-        // disk - before this point. A pending cert at this height failing is
-        // a separate bookkeeping problem, not a reason to report the peer
-        // that delivered a good blob as bad. The import reports success; the
-        // pending-cert outcome is logged.
-        if let Err(e) = self.process_pending_finality_certs(blob.checkpoint_height) {
+        // The certificate is imported before this point. A pending BLS
+        // certificate at this height failing is separate bookkeeping, not a
+        // reason to report the peer that delivered a good certificate.
+        if let Err(e) = self.process_pending_finality_certs(height) {
             tracing::warn!(
-                height = blob.checkpoint_height,
-                "QC blob imported, but the pending finality cert at this height did not apply: {e}"
+                height,
+                "LDF certificate imported, but the pending finality cert at this height did not apply: {e}"
             );
         }
         Ok(())
     }
 
-    /// A stored QC blob must sign the same checkpoint block as the certificate.
-    /// After a reorg `get_qc_blob` can still return the blob of the old fork
-    /// from disk, and a certificate of the new fork must not be finalized with
-    /// it.
-    fn ensure_blob_matches_checkpoint(blob: &QcBlob, checkpoint_hash: &str) -> Result<(), String> {
-        if blob.checkpoint_hash != checkpoint_hash {
+    /// A stored LDF certificate must name the same checkpoint block as the
+    /// BLS certificate. After a reorg `get_ldf_certificate` can still return
+    /// the certificate of the old fork from disk.
+    fn ensure_certificate_matches_checkpoint(
+        cert: &LdfCertificate,
+        checkpoint_hash: &str,
+    ) -> Result<(), String> {
+        let hash = cert.block_hash_hex();
+        if hash != checkpoint_hash {
             return Err(format!(
-                "QC blob checkpoint hash {} does not match certificate hash {} at height {}",
-                blob.checkpoint_hash, checkpoint_hash, blob.checkpoint_height
+                "LDF certificate checkpoint hash {hash} does not match certificate hash {checkpoint_hash} at height {}",
+                cert.subject.height
             ));
         }
         Ok(())
-    }
-
-    pub fn handle_qc_fault_proof(&mut self, proof: QcFaultProof) -> Result<(), String> {
-        let blob = self
-            .get_qc_blob(proof.checkpoint_height)
-            .ok_or_else(|| format!("Missing QC blob at height {}", proof.checkpoint_height))?;
-        let snapshot = self.require_validator_snapshot(proof.epoch)?;
-        let verdict =
-            proof.verify_against_blob_in(&self.state.scheme_registry, &blob, &snapshot)?;
-        self.apply_qc_fault_verdict(&proof, verdict)
     }
 
     fn projected_sender_state(&self, tx: &Transaction) -> (u64, u64) {
@@ -6229,8 +6325,8 @@ impl Blockchain {
     }
 
     /// Sync over a pruned window. `blocks` continue the tip; the last
-    /// one is the checkpoint `cert` finalizes, and `qc` is the ML-DSA-65 QC of
-    /// the same signers. The certificate and the QC are verified first, then
+    /// one is the checkpoint `cert` finalizes, and `ldf` is the LDF
+    /// certificate of the same checkpoint. Both certificates are verified first, then
     /// the hash chain from the tip to the checkpoint hash, so every block of
     /// the segment is bound before any of them is applied. A block that still
     /// carries its witnesses is validated in full; a block whose witnesses
@@ -6247,7 +6343,7 @@ impl Blockchain {
         &mut self,
         blocks: Vec<Block>,
         cert: &FinalityCert,
-        qc: &crate::consensus::qc::QcBlob,
+        ldf: &LdfCertificate,
     ) -> Result<usize, String> {
         let last = blocks.last().ok_or("an empty pruned segment")?;
         if cert.chain_id != self.chain_id {
@@ -6267,13 +6363,18 @@ impl Blockchain {
             Some(blocks.as_slice()),
         )?;
         cert.verify_with_committee(&snapshot, &committee)?;
-        Self::ensure_blob_matches_checkpoint(qc, &cert.checkpoint_hash)?;
-        crate::domain::finality_adapter::verify_pq_quorum(
-            &self.state.scheme_registry,
-            cert,
-            &snapshot,
-            qc,
-        )?;
+        if ldf.subject.height != cert.checkpoint_height || ldf.subject.chain_id != self.chain_id {
+            return Err("the segment's LDF certificate names another checkpoint".into());
+        }
+        Self::ensure_certificate_matches_checkpoint(ldf, &cert.checkpoint_hash)?;
+        let policy =
+            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
+        ldf.verify(
+            &self.state.settlement.ldf.lane_a,
+            &self.state.settlement.ldf.committee,
+            policy,
+        )
+        .map_err(|e| format!("the segment's LDF certificate is refused: {e:?}"))?;
         let mut parent_hash = self
             .chain
             .last()
@@ -7135,7 +7236,7 @@ impl Blockchain {
         let previous_finalized_hash = self.finalized_hash.clone();
 
         for block in &old_chain[fork_point..] {
-            self.verified_qc_blobs.remove(&block.index);
+            self.verified_ldf_certificates.remove(&block.index);
         }
         if let Some(pruning_manager) = &self.pruning_manager {
             let max_snapshot_height = fork_point.saturating_sub(1) as u64;
@@ -7160,7 +7261,7 @@ impl Blockchain {
         self.seed_round_price_window_from(fork_point);
 
         // The DISK still holds FINALITY_CERT and
-        // QC_BLOB at the reorged heights. Left behind, a later
+        // LDF_CERT at the reorged heights. Left behind, a later
         // `invalidate_finality_from_height` rescan adopts the orphaned
         // fork's cert wholesale (before its adoption fix) or the next reorg
         // reads fork data as canonical. The invalidation deletes the certs
@@ -7901,21 +8002,19 @@ impl Blockchain {
         self.require_checkpoint_epoch(cert.epoch, cert.checkpoint_height, "Finality certificate")?;
         let snapshot = self.require_validator_snapshot(cert.epoch)?;
 
-        // /: finality is the BLS certificate AND the ML-DSA QC of the
-        // same signers. At Isolate (Zemheri) the BLS half drops out: its curve
-        // fell, so a certificate it signed proves nothing. The QC alone
-        // decides, against the same seat table and seat quorum.
+        // Finality is the LDF certificate of the checkpoint (two thirds of
+        // lane A in BPQS over SHAKE-256 and two thirds of the lane B
+        // committee in LMS over SHA-256) and, until the quantum alarm takes
+        // its curve away, the BLS certificate of lane A. Under the alarm the
+        // LDF certificate alone decides.
         //
         // Authentication deliberately precedes the local block lookup. The
         // network treats a missing block or sibling hash as a free sync hint;
         // checking availability first let any handshaked peer buy that work
-        // with an invalid aggregate signature. In quantum-alarm mode the BLS
-        // half is disabled, so the QC itself has to be verified before it can
-        // buy the same hint.
+        // with an invalid aggregate signature.
         let bls_required = crate::security::alarm_effects::bls_required_for_finality(
             self.state.settlement.quantum.alarm(),
         );
-        let mut alarm_verified_blob = None;
         if bls_required {
             let committee = self.derive_seat_table_for_checkpoint(
                 cert.epoch,
@@ -7931,62 +8030,17 @@ impl Blockchain {
             if cert.epoch != snapshot.epoch {
                 return Err("Epoch mismatch".into());
             }
-            let blob = if let Some(blob) = self.get_qc_blob(cert.checkpoint_height) {
-                blob
-            } else {
+        }
+        let ldf_required = self.ldf_required();
+        if ldf_required || !bls_required {
+            let Some(ldf) = self.get_ldf_certificate(cert.checkpoint_height) else {
                 let checkpoint_height = cert.checkpoint_height;
                 self.queue_pending_finality_cert(cert);
                 return Err(format!(
-                    "Missing verified QC blob for checkpoint {checkpoint_height}"
+                    "Missing verified LDF certificate for checkpoint {checkpoint_height}"
                 ));
             };
-            Self::ensure_blob_matches_checkpoint(&blob, &cert.checkpoint_hash)?;
-            let verified_signers = blob.verify_against_snapshot_in(
-                &self.state.scheme_registry,
-                &snapshot,
-                Some(&[]),
-                Some(self.state.epoch_index),
-            )?;
-            // Under the quantum alarm the BLS half drops out and the ML-DSA QC
-            // alone decides, against the same seat quorum (section 7.4.3).
-            let committee = self.derive_seat_table_for_checkpoint(
-                cert.epoch,
-                cert.checkpoint_height,
-                &snapshot,
-                None,
-            )?;
-            if cert.seat_table_version != committee.version {
-                return Err(format!(
-                    "Certificate names seat table version {}, the verifier holds {}",
-                    cert.seat_table_version, committee.version
-                ));
-            }
-            let signer_addresses: Vec<crate::core::address::Address> = verified_signers
-                .iter()
-                .filter_map(|idx| snapshot.validators.get(*idx))
-                .map(|validator| validator.address)
-                .collect();
-            let covered = committee.covered_seats(signer_addresses.iter());
-            if covered < committee.quorum_seats() {
-                return Err(format!(
-                    "ML-DSA QC seat quorum not met under the quantum alarm: {covered} < {} seats",
-                    committee.quorum_seats()
-                ));
-            }
-            let voted_stake: u128 = verified_signers
-                .iter()
-                .filter_map(|idx| snapshot.validators.get(*idx))
-                .fold(0u128, |acc, validator| {
-                    acc.saturating_add(u128::from(validator.stake))
-                });
-            let required_stake = snapshot.quorum_stake();
-            if voted_stake < required_stake {
-                return Err(format!(
-                    "ML-DSA QC stake quorum not met under the quantum alarm: \
-                     {voted_stake} < {required_stake} stake"
-                ));
-            }
-            alarm_verified_blob = Some(blob);
+            Self::ensure_certificate_matches_checkpoint(&ldf, &cert.checkpoint_hash)?;
         }
 
         // A stale certificate changes nothing, but it is not accepted until
@@ -8010,34 +8064,10 @@ impl Blockchain {
             ));
         }
 
-        let blob = if let Some(blob) = alarm_verified_blob {
-            blob
-        } else {
-            let blob = if let Some(blob) = self.get_qc_blob(cert.checkpoint_height) {
-                blob
-            } else {
-                let checkpoint_height = cert.checkpoint_height;
-                self.queue_pending_finality_cert(cert);
-                return Err(format!(
-                    "Missing verified QC blob for checkpoint {checkpoint_height}"
-                ));
-            };
-            Self::ensure_blob_matches_checkpoint(&blob, &cert.checkpoint_hash)?;
-            let signer_indices = cert.signer_indices(snapshot.validators.len());
-            blob.verify_against_snapshot_in(
-                &self.state.scheme_registry,
-                &snapshot,
-                Some(&signer_indices),
-                Some(self.state.epoch_index),
-            )?;
-            blob
-        };
-        self.maybe_apply_detected_qc_faults(&snapshot, &blob)?;
-
         self.finalized_height = cert.checkpoint_height;
         self.finalized_hash = cert.checkpoint_hash.clone();
-        // Both halves of finality were verified above: the BLS certificate
-        // and the ML-DSA QC of the same signers.
+        // Finality was verified above: the LDF certificate and, before the
+        // alarm, the BLS certificate.
         self.feed_finality(cert.checkpoint_height, &cert.checkpoint_hash, bls_required);
 
         info!(
@@ -8676,13 +8706,6 @@ impl Blockchain {
                 }
             }
         }
-        // Enforce the registered signer's PQ obligation before either the
-        // early-vote queue or the aggregator can deduplicate by voter. The BLS
-        // vote authentication does not cover pq_sig, so accepting an empty
-        // replacement lets a peer race the authentic vote (PR110-C4510256171).
-        // Prefer the active round's immutable membership/index snapshot. The
-        // chain's epoch snapshot may not yet be retained when an early round
-        // already exists, and silently skipping PQ verification is unsafe.
         let off_round = match self.finality_aggregator.as_ref() {
             None => true,
             Some(agg) => agg.checkpoint_height != vote.checkpoint_height,
@@ -8700,115 +8723,22 @@ impl Blockchain {
                 return Err("Rejecting early precommit beyond finality horizon".into());
             }
         }
-        let active_round_snapshot = self
+        // The lane A half of the vote: a lane A member's precommit carries a
+        // BPQS signature over the checkpoint subject. It is checked before
+        // the aggregator can deduplicate by voter, so an empty or forged
+        // replacement cannot race the authentic vote.
+        self.take_lane_a_precommit(&vote)?;
+        let snapshot = self
             .finality_aggregator
             .as_ref()
             .filter(|round| {
                 round.epoch == vote.epoch && round.checkpoint_height == vote.checkpoint_height
             })
-            .map(|round| round.validator_snapshot.clone());
-        // Authenticate the voter's consensus readiness and PQ attestation
-        // BEFORE building a full validator snapshot (which runs one BLS PoP
-        // pairing per validator when the current-epoch cache is cold).
-        if active_round_snapshot.is_none() {
-            let Some(voter) = self
-                .state
-                .validators
-                .get(&vote.voter_id)
-                .filter(|v| !v.bls_public_key.is_empty())
-            else {
-                return Err(
-                    "Rejecting precommit: voter is not a registered validator with a BLS key"
-                        .into(),
-                );
-            };
-            if !voter.pq_public_key.is_empty() && vote.pq_sig.is_empty() {
-                return Err("Missing PQ attestation in precommit".into());
-            }
-            if !vote.pq_sig.is_empty() {
-                if vote.epoch == self.state.epoch_index {
-                    let ready = self
-                        .state
-                        .get_active_validators()
-                        .into_iter()
-                        .filter(|v| v.is_consensus_ready())
-                        .collect::<Vec<_>>();
-                    let Some(max_pos) = ready.iter().position(|v| v.address == vote.voter_id)
-                    else {
-                        return Err("PQ attestation signer is not in the validator snapshot".into());
-                    };
-                    let mut verified_any = false;
-                    for candidate in (0..=max_pos).rev() {
-                        let Ok(idx) = u32::try_from(candidate) else {
-                            continue;
-                        };
-                        let candidate_msg = crate::consensus::qc::pq_signing_message(
-                            vote.epoch,
-                            vote.checkpoint_height,
-                            &vote.checkpoint_hash,
-                            idx,
-                        );
-                        if crate::crypto::primitives::PqKeyPair::verify_in(
-                            &self.state.scheme_registry,
-                            &voter.pq_public_key,
-                            crate::crypto::ctx::QC_V2,
-                            &candidate_msg,
-                            &vote.pq_sig,
-                        )
-                        .is_ok()
-                        {
-                            verified_any = true;
-                            break;
-                        }
-                    }
-                    if !verified_any {
-                        return Err(
-                            "Invalid PQ attestation in precommit: signature verification failed"
-                                .into(),
-                        );
-                    }
-                } else if let Some(retained) = self.validator_snapshots.get(&vote.epoch) {
-                    let entry = retained
-                        .find_validator(&vote.voter_id)
-                        .ok_or("PQ attestation signer is not in the validator snapshot")?;
-                    let index = retained
-                        .validator_index(&vote.voter_id)
-                        .ok_or("PQ attestation signer has no snapshot index")?;
-                    let index: u32 = index.try_into().map_err(|_| {
-                        "Precommit attests a validator index that does not fit its wire field"
-                            .to_string()
-                    })?;
-                    let msg = crate::consensus::qc::pq_signing_message(
-                        vote.epoch,
-                        vote.checkpoint_height,
-                        &vote.checkpoint_hash,
-                        index,
-                    );
-                    crate::crypto::primitives::PqKeyPair::verify_in(
-                        &self.state.scheme_registry,
-                        &entry.pq_public_key,
-                        crate::crypto::ctx::QC_V2,
-                        &msg,
-                        &vote.pq_sig,
-                    )
-                    .map_err(|e| format!("Invalid PQ attestation in precommit: {e}"))?;
-                }
-            }
-        }
-        let snapshot =
-            active_round_snapshot.or_else(|| self.cached_validator_snapshot_for_epoch(vote.epoch));
+            .map(|round| round.validator_snapshot.clone())
+            .or_else(|| self.cached_validator_snapshot_for_epoch(vote.epoch));
         if snapshot.is_none() && vote.epoch > self.state.epoch_index {
             // The sender crossed into the next epoch before our node imported
-            // the boundary block. BLS + auth_sig and non-empty PQ obligation
-            // already cleared above; keep the vote until this epoch starts and
-            // replay_early_precommits runs full ML-DSA verification against the
-            // real epoch snapshot.
-            let max_early_height = (self.chain.len() as u64).saturating_add(
-                crate::core::chain_config::FINALITY_CHECKPOINT_INTERVAL.saturating_mul(16),
-            );
-            if vote.checkpoint_height > max_early_height {
-                return Err("Rejecting early precommit beyond finality horizon".into());
-            }
+            // the boundary block. Keep the vote until this epoch starts.
             let no_round_yet = self.finality_aggregator.is_none();
             self.keep_early_precommit(vote);
             return Err(if no_round_yet {
@@ -8816,38 +8746,6 @@ impl Blockchain {
             } else {
                 "Cannot precommit before prevote quorum".into()
             });
-        }
-        let entry = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.find_validator(&vote.voter_id));
-        if entry.is_some_and(|entry| !entry.pq_public_key.is_empty()) && vote.pq_sig.is_empty() {
-            return Err("Missing PQ attestation in precommit".into());
-        }
-        if !vote.pq_sig.is_empty() {
-            let snapshot = snapshot
-                .as_ref()
-                .ok_or("No validator snapshot for PQ attestation")?;
-            let entry = entry.ok_or("PQ attestation signer is not in the validator snapshot")?;
-            let index = snapshot
-                .validator_index(&vote.voter_id)
-                .ok_or("PQ attestation signer has no snapshot index")?;
-            let index: u32 = index.try_into().map_err(|_| {
-                "Precommit attests a validator index that does not fit its wire field".to_string()
-            })?;
-            let message = crate::consensus::qc::pq_signing_message(
-                vote.epoch,
-                vote.checkpoint_height,
-                &vote.checkpoint_hash,
-                index,
-            );
-            crate::crypto::primitives::PqKeyPair::verify_in(
-                &self.state.scheme_registry,
-                &entry.pq_public_key,
-                crate::crypto::ctx::QC_V2,
-                &message,
-                &vote.pq_sig,
-            )
-            .map_err(|e| format!("Invalid PQ attestation in precommit: {e}"))?;
         }
         let no_round_yet = self.finality_aggregator.is_none();
         if off_round
@@ -8908,22 +8806,16 @@ impl Blockchain {
         if !quorum_reached {
             return Ok(None);
         }
-        // Both halves of the round, taken while the aggregator is still the
-        // one that produced them.
-        let produced = self.finality_aggregator.as_ref().and_then(|agg| {
-            let cert = agg.try_produce_cert()?;
-            let blob = agg.try_produce_qc_blob()?;
-            Some((cert, blob))
-        });
-        let Some((cert, blob)) = produced else {
-            // Retain the round until both signature quorums exist. Emitting a
-            // BLS-only certificate would consume the round without finalizing.
+        // The BLS half of the round, taken while the aggregator is still the
+        // one that produced it. The LDF half is gathered by its own round
+        // (`handle_ldf_attestation`); finality waits for both.
+        let Some(cert) = self
+            .finality_aggregator
+            .as_ref()
+            .and_then(crate::chain::finality::FinalityAggregator::try_produce_cert)
+        else {
             return Ok(None);
         };
-        // Verify the assembled PQ half through the normal import path before
-        // consuming the round or returning a certificate for gossip. Missing
-        // context or an invalid blob must leave the round available for retry.
-        self.import_qc_blob(blob)?;
         info!(
             "FinalityCert produced: epoch={}, height={}",
             cert.epoch, cert.checkpoint_height
@@ -9049,7 +8941,7 @@ impl Blockchain {
     }
 
     pub fn sign_precommit(
-        &self,
+        &mut self,
         epoch: u64,
         checkpoint_height: u64,
         checkpoint_hash: &str,
@@ -9086,36 +8978,23 @@ impl Blockchain {
             return Err("No BLS signing capability available".to_string());
         };
 
-        // The post-quantum half of the vote. The index is this validator's
-        // own in the epoch's snapshot, because that is what the blob entry
-        // the aggregator will assemble is keyed by; a node outside the
-        // snapshot has no index to attest under and sends the BLS vote only
-        // (the aggregator refuses it anyway).
-        let pq_sig = match self
-            .validator_snapshot_for_epoch(epoch)
-            .as_ref()
-            .and_then(|snapshot| snapshot.validator_index(voter_id))
-            .and_then(|index| u32::try_from(index).ok())
+        // The lane A half of the vote: the BPQS signature over the
+        // checkpoint subject, when this node is a lane A member and holds the
+        // subject. Taken into this node's own LDF round as well.
+        let lane_sig = match self
+            .sign_lane_attestation(crate::consensus::ldf::sig::Lane::A, checkpoint_height)
         {
-            Some(index) => {
-                let pq_msg = crate::consensus::qc::pq_signing_message(
-                    epoch,
-                    checkpoint_height,
-                    checkpoint_hash,
-                    index,
-                );
-                match self.consensus.pq_sign(crate::crypto::ctx::QC_V2, &pq_msg) {
-                    Ok(sig) => sig,
-                    Err(e) => {
-                        warn!(
-                            height = checkpoint_height,
-                            "Precommit carries no PQ attestation, so this checkpoint will have no QC blob from this signer: {e}"
-                        );
-                        Vec::new()
-                    }
+            Some(att) if self.state.settlement.ldf.lane_a.get(&att.member).is_some() => {
+                let signature = att.signature.clone();
+                if let Err(e) = self.handle_ldf_attestation(att) {
+                    warn!(
+                        height = checkpoint_height,
+                        "own lane A attestation was not taken: {e}"
+                    );
                 }
+                signature
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
 
         Ok(Precommit {
@@ -9126,7 +9005,7 @@ impl Blockchain {
             voter_id: *voter_id,
             sig_bls: sig,
             auth_sig,
-            pq_sig,
+            lane_sig,
         })
     }
 
@@ -9489,7 +9368,7 @@ impl Blockchain {
         let snapshot_has_keys = snapshot
             .validators
             .iter()
-            .any(|v| !v.bls_public_key.is_empty() || !v.pq_public_key.is_empty());
+            .any(|v| !v.bls_public_key.is_empty() || !v.lane_key.is_empty());
         let record_at = |height: u64,
                          active_table: &CommitteeTable|
          -> Option<crate::validators::committee::SeatParticipation> {
@@ -9499,30 +9378,24 @@ impl Blockchain {
             if record.checkpoint != expected_cp {
                 return None;
             }
-            if let Some(blob) = self.get_qc_blob(expected_cp) {
+            if let Some(ldf) = self.get_ldf_certificate(expected_cp) {
                 let cp_block = block_at(expected_cp)?;
-                if blob.checkpoint_hash != cp_block.hash {
+                if ldf.block_hash_hex() != cp_block.hash {
                     return None;
                 }
-                // Same discipline: a blob that fails verification is not a
-                // missing blob. `.ok()?` folded the refusal into "no proof
-                // here", so a tampered or foreign QC blob read exactly like an
-                // absent one.
-                let signers = match blob.verify_against_snapshot_in(
-                    &self.state.scheme_registry,
-                    snapshot,
-                    None,
-                    Some(epoch),
-                ) {
-                    Ok(signers) => signers,
-                    Err(err) => {
-                        tracing::error!(
-                            checkpoint = %cp_block.hash,
-                            "qc blob did not verify against the snapshot: {err}"
-                        );
-                        return None;
-                    }
-                };
+                // Only certificates that verified at import are kept, so the
+                // lane A signers are authenticated; the ones outside this
+                // snapshot hold no seat here.
+                let signers: Vec<usize> = ldf
+                    .lane_a
+                    .iter()
+                    .filter_map(|att| {
+                        snapshot
+                            .validators
+                            .iter()
+                            .position(|v| v.address.0 == att.member)
+                    })
+                    .collect();
                 let signer_addrs: Vec<crate::core::address::Address> = signers
                     .iter()
                     .filter_map(|idx| snapshot.validators.get(*idx))
@@ -10089,8 +9962,11 @@ impl Clone for Blockchain {
             finalized_hash: self.finalized_hash.clone(),
             sharding: self.sharding,
             genesis_time: self.genesis_time,
-            verified_qc_blobs: self.verified_qc_blobs.clone(),
-            max_qc_blobs: self.max_qc_blobs,
+            verified_ldf_certificates: self.verified_ldf_certificates.clone(),
+            max_ldf_certificates: self.max_ldf_certificates,
+            ldf_subjects: self.ldf_subjects.clone(),
+            ldf_rounds: self.ldf_rounds.clone(),
+            ldf_signed: self.ldf_signed.clone(),
             validator_snapshots: self.validator_snapshots.clone(),
             current_epoch_snapshot_cache: self.current_epoch_snapshot_cache.clone(),
             max_validator_snapshots: self.max_validator_snapshots,
@@ -10187,20 +10063,30 @@ mod tests {
         assert!(Blockchain::payable_reward_pool(devnet, true).is_none());
     }
 
-    /// A QC blob of another fork must not back a certificate.
+    fn bare_ldf_certificate(height: u64, block_hash: [u8; 32]) -> LdfCertificate {
+        LdfCertificate {
+            subject: crate::consensus::ldf::certificate::CheckpointSubject {
+                chain_id: 45262,
+                height,
+                block_hash,
+                lock_hash: [0; 32],
+                state_root: [0; 32],
+                prev_certificate: [0; 32],
+                lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+                policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+            },
+            lane_a: Vec::new(),
+            lane_b: Vec::new(),
+        }
+    }
+
+    /// An LDF certificate of another fork must not back a certificate.
     #[test]
-    fn qc_blob_of_another_checkpoint_hash_is_refused() {
-        let blob = QcBlob {
-            epoch: 1,
-            checkpoint_height: 10,
-            checkpoint_hash: "aa".repeat(32),
-            pq_signatures: vec![],
-            merkle_root: String::new(),
-            created_epoch: 1,
-        };
-        assert!(Blockchain::ensure_blob_matches_checkpoint(&blob, &"aa".repeat(32)).is_ok());
+    fn ldf_certificate_of_another_checkpoint_hash_is_refused() {
+        let cert = bare_ldf_certificate(10, [0xaa; 32]);
+        assert!(Blockchain::ensure_certificate_matches_checkpoint(&cert, &"aa".repeat(32)).is_ok());
         let error =
-            Blockchain::ensure_blob_matches_checkpoint(&blob, &"bb".repeat(32)).unwrap_err();
+            Blockchain::ensure_certificate_matches_checkpoint(&cert, &"bb".repeat(32)).unwrap_err();
         assert!(error.contains("does not match certificate hash"));
     }
 
@@ -10991,28 +10877,20 @@ mod tests {
     }
 
     #[test]
-    fn qc_blob_retention_enforces_exact_entry_cap() {
+    fn ldf_certificate_retention_enforces_exact_entry_cap() {
         let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-        blockchain.max_qc_blobs = 3;
+        blockchain.max_ldf_certificates = 3;
         for height in 1..=5 {
-            blockchain.verified_qc_blobs.insert(
-                height,
-                QcBlob {
-                    epoch: height,
-                    checkpoint_height: height,
-                    checkpoint_hash: format!("hash-{height}"),
-                    pq_signatures: Vec::new(),
-                    merkle_root: String::new(),
-                    created_epoch: height,
-                },
-            );
-            blockchain.prune_verified_qc_blobs();
+            blockchain
+                .verified_ldf_certificates
+                .insert(height, bare_ldf_certificate(height, [height as u8; 32]));
+            blockchain.prune_verified_ldf_certificates();
         }
 
-        assert_eq!(blockchain.verified_qc_blobs.len(), 3);
+        assert_eq!(blockchain.verified_ldf_certificates.len(), 3);
         assert_eq!(
             blockchain
-                .verified_qc_blobs
+                .verified_ldf_certificates
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
@@ -11236,11 +11114,8 @@ mod tests {
         let alice_bls_pop =
             alice_bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &alice_pub);
         let alice_pq_pub = alice_keys
-            .pq_key
-            .as_ref()
-            .unwrap()
-            .public_key_bytes()
-            .to_vec();
+            .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+            .unwrap();
 
         let config = PoSConfig::default();
 
@@ -11254,7 +11129,7 @@ mod tests {
             v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub.clone();
             v.pop_signature = alice_bls_pop.clone();
-            v.pq_public_key = alice_pq_pub.clone();
+            v.lane_key = alice_pq_pub.clone();
             v.active = true;
         }
         blockchain.state.add_balance(&alice_pub, 100);
@@ -11298,7 +11173,7 @@ mod tests {
             v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub;
             v.pop_signature = alice_bls_pop;
-            v.pq_public_key = alice_pq_pub;
+            v.lane_key = alice_pq_pub;
             v.active = true;
         }
         blockchain2.state.add_balance(&alice_pub, 100);
@@ -12002,7 +11877,7 @@ mod tests {
                 stake: 1000,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             })
             .collect();
         let snapshot = ValidatorSetSnapshot::new(0, validators);
@@ -12346,7 +12221,7 @@ mod tests {
             voter_id: Address::from([9u8; 32]),
             sig_bls: vec![0u8; 48],
             auth_sig: vec![0u8; 48],
-            pq_sig: vec![1u8; 32],
+            lane_sig: vec![1u8; 32],
         };
         let err = bc
             .handle_precommit(unknown)
@@ -12371,7 +12246,7 @@ mod tests {
             voter_id: Address::from([1u8; 32]),
             sig_bls: vec![],
             auth_sig: Vec::new(),
-            pq_sig: Vec::new(),
+            lane_sig: Vec::new(),
         };
         let result = bc.handle_precommit(sign_early_precommit(&bls, vote));
         assert!(result.is_err());
@@ -12546,7 +12421,7 @@ mod tests {
                 voter_id,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
-                pq_sig: Vec::new(),
+                lane_sig: Vec::new(),
             },
         );
         let err = bc
@@ -13512,105 +13387,6 @@ mod bond_and_reorg_tests {
     }
 
     #[test]
-    fn import_qc_blob_enforces_stake_quorum_and_never_replaces_canonical_blob() {
-        use crate::chain::finality::{pop_signing_message, sign_bls_pop};
-        use crate::core::chain_config::FINALITY_CHECKPOINT_INTERVAL;
-
-        let make_val = |seed: u8| {
-            let mut sk_bytes = [0u8; 64];
-            sk_bytes[0] = seed;
-            let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
-            let bls_pk = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk)
-                .to_compressed()
-                .to_vec();
-            let support = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-            let vrf_pk = support.vrf_key.public.to_bytes().to_vec();
-            let pq_kp = support.pq_key.unwrap();
-            let addr = Address::from([seed; 32]);
-            (addr, bls_sk, bls_pk, vrf_pk, pq_kp)
-        };
-        let (v1, sk1, pk1, vrf1, pq1) = make_val(11);
-        let (v2, sk2, pk2, vrf2, pq2) = make_val(12);
-        let (v3, sk3, pk3, vrf3, pq3) = make_val(13);
-
-        let mut state = AccountState::new();
-        // v1 holds 80% of stake; v2 + v3 hold 20% combined (count quorum 2/3, stake < 2/3).
-        for (v, stake, sk, pk, vrf_pk, pq) in [
-            (v1, 8_000u64, &sk1, pk1, vrf1, &pq1),
-            (v2, 1_000u64, &sk2, pk2, vrf2, &pq2),
-            (v3, 1_000u64, &sk3, pk3, vrf3, &pq3),
-        ] {
-            state.add_balance(&v, 20_000);
-            state.add_validator(v, stake);
-            let pop_msg = pop_signing_message(45262, &v, &pk);
-            let val_entry = state.validators.get_mut(&v).unwrap();
-            val_entry.vrf_public_key = vrf_pk;
-            val_entry.bls_public_key = pk;
-            val_entry.pop_signature = sign_bls_pop(sk, &pop_msg);
-            val_entry.pq_public_key = pq.public_key_bytes().to_vec();
-            val_entry.active = true;
-        }
-
-        let consensus = std::sync::Arc::new(crate::consensus::PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        bc.state = state;
-        bc.record_validator_snapshot(0);
-
-        let cp_height = FINALITY_CHECKPOINT_INTERVAL;
-        for _ in 1..=cp_height {
-            bc.produce_block(v1).unwrap();
-        }
-        let cp_hash = bc.chain.get(cp_height as usize).unwrap().hash.clone();
-        let epoch = bc.state.epoch_index;
-        let snapshot = bc.validator_snapshot_for_epoch(epoch).unwrap();
-
-        let build_blob = |signers: &[(&Address, &crate::crypto::primitives::PqKeyPair)]| {
-            let mut pq_signatures = Vec::new();
-            for (addr, pq_kp) in signers {
-                let pos = snapshot
-                    .validators
-                    .iter()
-                    .position(|val| &val.address == *addr)
-                    .unwrap();
-                let pq_msg = crate::consensus::qc::pq_signing_message(
-                    epoch, cp_height, &cp_hash, pos as u32,
-                );
-                pq_signatures.push(crate::consensus::qc::PqSignatureEntry {
-                    validator_index: pos as u32,
-                    validator_address: addr.to_hex(),
-                    pq_signature: pq_kp.sign(crate::crypto::ctx::QC_V2, &pq_msg).unwrap(),
-                });
-            }
-            crate::consensus::qc::QcBlob::new(epoch, cp_height, cp_hash.clone(), pq_signatures)
-        };
-
-        // Count-only quorum (v2 + v3 = 2/3 count, 20% stake) must be rejected.
-        let low_stake_blob = build_blob(&[(&v2, &pq2), (&v3, &pq3)]);
-        let err = bc.import_qc_blob(low_stake_blob).unwrap_err();
-        assert!(err.contains("quorum not met"), "got: {err}");
-
-        // Valid stake + count quorum (v1 + v2 = 90% stake, 2/3 count) imports cleanly.
-        let valid_two_signer = build_blob(&[(&v1, &pq1), (&v2, &pq2)]);
-        bc.import_qc_blob(valid_two_signer.clone()).unwrap();
-
-        // Competing non-superset 2-signer blob (v1 + v3) must NOT overwrite existing canonical blob.
-        let competing_blob = build_blob(&[(&v1, &pq1), (&v3, &pq3)]);
-        bc.import_qc_blob(competing_blob).unwrap();
-        assert_eq!(
-            bc.get_qc_blob(cp_height).unwrap().merkle_root,
-            valid_two_signer.merkle_root
-        );
-
-        // Strict superset (v1 + v2 + v3) upgrades cleanly.
-        let superset_blob = build_blob(&[(&v1, &pq1), (&v2, &pq2), (&v3, &pq3)]);
-        bc.import_qc_blob(superset_blob.clone()).unwrap();
-        assert_eq!(
-            bc.get_qc_blob(cp_height).unwrap().merkle_root,
-            superset_blob.merkle_root
-        );
-    }
-
-    #[test]
     fn bridge_burn_and_relayed_message_obey_live_scheme_disable() {
         let kp = crate::crypto::primitives::KeyPair::generate().unwrap();
         let holder = Address::from(kp.public_key_bytes());
@@ -13941,7 +13717,7 @@ mod bond_and_reorg_tests {
                     .secret_key,
                 b"auth",
             ),
-            pq_sig: vec![0x11; 64],
+            lane_sig: vec![0x11; 64],
         };
         let err = bc.handle_precommit(forged).expect_err(
             "bonded validator without BLS key must be rejected before snapshot rebuild",
@@ -13953,12 +13729,11 @@ mod bond_and_reorg_tests {
     }
 
     #[test]
-    fn off_round_precommit_rejects_horizon_and_tampered_pq_before_snapshot_rebuild() {
+    fn off_round_precommit_rejects_horizon_before_snapshot_rebuild() {
         let consensus = Arc::new(crate::consensus::pow::PoWEngine::new(0));
         let mut bc = Blockchain::new(consensus, None, 45262, None);
 
         let bls_kp = crate::crypto::primitives::BlsKeypair::generate().unwrap();
-        let pq_kp = crate::crypto::primitives::PqKeyPair::generate();
         let voter = Address::from([0x66; 32]);
         let pop_msg =
             crate::chain::finality::pop_signing_message(45262, &voter, &bls_kp.public_key);
@@ -13968,11 +13743,14 @@ mod bond_and_reorg_tests {
         v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
-        v.pq_public_key = pq_kp.public_key_bytes().to_vec();
+        v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x66; 32], 5)
+            .unwrap()
+            .key()
+            .to_bytes();
         assert!(v.is_consensus_ready());
         bc.current_epoch_snapshot_cache = None;
 
-        let build_bls_valid_precommit = |checkpoint_height: u64, pq_sig: Vec<u8>| {
+        let build_bls_valid_precommit = |checkpoint_height: u64, lane_sig: Vec<u8>| {
             let checkpoint_hash = "bb".repeat(32);
             let msg = crate::chain::finality::checkpoint_signing_message(
                 45262,
@@ -13989,7 +13767,7 @@ mod bond_and_reorg_tests {
                 voter_id: voter,
                 sig_bls,
                 auth_sig: Vec::new(),
-                pq_sig,
+                lane_sig,
             };
             let auth_msg = vote.auth_signing_message();
             vote.auth_sig = crate::chain::finality::sign_bls(&bls_kp.secret_key, &auth_msg);
@@ -14009,29 +13787,14 @@ mod bond_and_reorg_tests {
             bc.current_epoch_snapshot_cache.is_none(),
             "horizon check must fire before building validator snapshot"
         );
-
-        // 2) Valid BLS signatures + tampered PQ signature: rejected before building snapshot.
-        let tampered_pq = build_bls_valid_precommit(10, vec![0x33; 64]);
-        let pq_err = bc
-            .handle_precommit(tampered_pq)
-            .expect_err("tampered pq_sig must be rejected before snapshot rebuild");
-        assert!(
-            pq_err.contains("Invalid PQ attestation in precommit"),
-            "got: {pq_err}"
-        );
-        assert!(
-            bc.current_epoch_snapshot_cache.is_none(),
-            "tampered pq_sig must not trigger O(N) validator snapshot rebuild"
-        );
     }
 
     #[test]
-    fn epoch_ahead_precommit_defers_and_verifies_pq_on_epoch_rollover() {
+    fn epoch_ahead_precommit_defers_and_replays_on_epoch_rollover() {
         let consensus = Arc::new(crate::consensus::pow::PoWEngine::new(0));
         // Testnet chain_id 45261 uses epoch_len=50 and checkpoint_interval=5.
         let mut bc = Blockchain::new(consensus, None, 45261, None);
         let bls_kp = crate::crypto::primitives::BlsKeypair::generate().unwrap();
-        let pq_kp = crate::crypto::primitives::PqKeyPair::generate();
         let voter = Address::from([0x71; 32]);
         let pop_msg =
             crate::chain::finality::pop_signing_message(45261, &voter, &bls_kp.public_key);
@@ -14041,15 +13804,13 @@ mod bond_and_reorg_tests {
         v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
-        v.pq_public_key = pq_kp.public_key_bytes().to_vec();
         bc.current_epoch_snapshot_cache = None;
 
         // Node is still at epoch 0 (chain len 1); checkpoint 50 is epoch 1.
         let cp_hash = "cc".repeat(32);
         let msg = crate::chain::finality::checkpoint_signing_message(45261, 1, 50, &cp_hash);
         let sig_bls = crate::chain::finality::sign_bls(&bls_kp.secret_key, &msg);
-        let pq_msg = crate::consensus::qc::pq_signing_message(1, 50, &cp_hash, 0);
-        let pq_sig = pq_kp.sign(crate::crypto::ctx::QC_V2, &pq_msg).unwrap();
+        let lane_sig = Vec::new();
         let mut early = crate::chain::finality::Precommit {
             chain_id: 45261,
             epoch: 1,
@@ -14058,7 +13819,7 @@ mod bond_and_reorg_tests {
             voter_id: voter,
             sig_bls,
             auth_sig: Vec::new(),
-            pq_sig,
+            lane_sig,
         };
         let auth_msg = early.auth_signing_message();
         early.auth_sig = crate::chain::finality::sign_bls(&bls_kp.secret_key, &auth_msg);
@@ -14069,7 +13830,7 @@ mod bond_and_reorg_tests {
         assert_eq!(err, "No active finality aggregator");
         assert_eq!(bc.early_finality_votes.precommits.len(), 1);
 
-        // Once the node rolls to epoch 1 and prevote quorum opens, replay verifies PQ.
+        // Once the node rolls to epoch 1 and prevote quorum opens, replay applies it.
         bc.state.epoch_index = 1;
         let snap = bc.build_validator_snapshot(1);
         let mut agg =
@@ -14088,22 +13849,6 @@ mod bond_and_reorg_tests {
             crate::chain::finality::sign_bls(&bls_kp.secret_key, &pv.auth_signing_message());
         agg.add_prevote(pv).unwrap();
         bc.finality_aggregator = Some(agg);
-
-        // Also queue an epoch-1 precommit with tampered pq_sig: epoch-0 deferral
-        // could not check it without epoch 1 snapshot, so replay must reject it.
-        let mut bad_early = crate::chain::finality::Precommit {
-            chain_id: 45261,
-            epoch: 1,
-            checkpoint_height: 50,
-            checkpoint_hash: cp_hash,
-            voter_id: voter,
-            sig_bls: crate::chain::finality::sign_bls(&bls_kp.secret_key, &msg),
-            auth_sig: Vec::new(),
-            pq_sig: vec![0x99; 64],
-        };
-        bad_early.auth_sig =
-            crate::chain::finality::sign_bls(&bls_kp.secret_key, &bad_early.auth_signing_message());
-        bc.early_finality_votes.precommits.insert(0, bad_early);
 
         bc.replay_early_precommits();
         assert!(
@@ -14249,124 +13994,7 @@ mod bond_and_reorg_tests {
     }
 
     #[test]
-    fn quantum_alarm_finality_requires_stake_quorum_as_well_as_seat_quorum() {
-        use crate::chain::finality::{pop_signing_message, sign_bls_pop};
-        use crate::core::chain_config::FINALITY_CHECKPOINT_INTERVAL;
-
-        let make_val = |seed: u8| {
-            let mut sk_bytes = [0u8; 64];
-            sk_bytes[0] = seed;
-            let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
-            let bls_pk = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk)
-                .to_compressed()
-                .to_vec();
-            let support = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-            let vrf_pk = support.vrf_key.public.to_bytes().to_vec();
-            let pq_kp = support.pq_key.unwrap();
-            let addr = Address::from([seed; 32]);
-            (addr, bls_sk, bls_pk, vrf_pk, pq_kp)
-        };
-        let (whale, w_sk, w_pk, w_vrf, _w_pq) = make_val(21);
-        let (s1, sk1, pk1, vrf1, pq1) = make_val(22);
-        let (s2, sk2, pk2, vrf2, pq2) = make_val(23);
-        let (s3, sk3, pk3, vrf3, pq3) = make_val(24);
-        let (s4, sk4, pk4, vrf4, pq4) = make_val(25);
-        let (s5, sk5, pk5, vrf5, pq5) = make_val(26);
-        let (s6, sk6, pk6, vrf6, pq6) = make_val(27);
-        let (s7, sk7, pk7, vrf7, pq7) = make_val(28);
-
-        let mut state = AccountState::new();
-        // Whale holds >50% of stake (capped at 8/32 seats); 7 small validators hold
-        // 24/32 seats (>22 seat quorum) yet only 7/1007 stake (< 2/3 stake quorum).
-        for (v, stake, sk, pk, vrf_pk, pq) in [
-            (whale, 100_000u64, &w_sk, w_pk, w_vrf, &_w_pq),
-            (s1, 100u64, &sk1, pk1, vrf1, &pq1),
-            (s2, 100u64, &sk2, pk2, vrf2, &pq2),
-            (s3, 100u64, &sk3, pk3, vrf3, &pq3),
-            (s4, 100u64, &sk4, pk4, vrf4, &pq4),
-            (s5, 100u64, &sk5, pk5, vrf5, &pq5),
-            (s6, 100u64, &sk6, pk6, vrf6, &pq6),
-            (s7, 100u64, &sk7, pk7, vrf7, &pq7),
-        ] {
-            state.add_balance(&v, 200_000);
-            state.add_validator(v, stake);
-            let pop_msg = pop_signing_message(45262, &v, &pk);
-            let entry = state.validators.get_mut(&v).unwrap();
-            entry.vrf_public_key = vrf_pk;
-            entry.bls_public_key = pk;
-            entry.pop_signature = sign_bls_pop(sk, &pop_msg);
-            entry.pq_public_key = pq.public_key_bytes().to_vec();
-            entry.active = true;
-        }
-        state.settlement.quantum.force_solved(
-            crate::security::quantum_canary::CanaryId::BlsG1,
-            crate::security::quantum_canary::CanaryClaim {
-                commit_height: 0,
-                claimer: Address::zero(),
-                accepted_height: 1,
-            },
-        );
-
-        let consensus = std::sync::Arc::new(crate::consensus::PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        bc.state = state;
-        bc.record_validator_snapshot(0);
-
-        let cp_height = FINALITY_CHECKPOINT_INTERVAL;
-        for _ in 1..=cp_height {
-            bc.produce_block(whale).unwrap();
-        }
-        let cp_hash = bc.chain.get(cp_height as usize).unwrap().hash.clone();
-        let epoch = bc.state.epoch_index;
-        let snapshot = bc.validator_snapshot_for_epoch(epoch).unwrap();
-
-        let small_signers = [
-            (&s1, &pq1),
-            (&s2, &pq2),
-            (&s3, &pq3),
-            (&s4, &pq4),
-            (&s5, &pq5),
-            (&s6, &pq6),
-            (&s7, &pq7),
-        ];
-        let mut pq_signatures = Vec::new();
-        for (addr, pq_kp) in small_signers {
-            let pos = snapshot
-                .validators
-                .iter()
-                .position(|val| &val.address == addr)
-                .unwrap();
-            let pq_msg =
-                crate::consensus::qc::pq_signing_message(epoch, cp_height, &cp_hash, pos as u32);
-            pq_signatures.push(crate::consensus::qc::PqSignatureEntry {
-                validator_index: pos as u32,
-                validator_address: addr.to_hex(),
-                pq_signature: pq_kp.sign(crate::crypto::ctx::QC_V2, &pq_msg).unwrap(),
-            });
-        }
-        let blob =
-            crate::consensus::qc::QcBlob::new(epoch, cp_height, cp_hash.clone(), pq_signatures);
-        // Seed verified_qc_blobs directly to exercise handle_finality_cert's alarm guard.
-        bc.verified_qc_blobs.insert(cp_height, blob);
-        let committee = bc
-            .derive_seat_table_for_checkpoint(epoch, cp_height, &snapshot, None)
-            .unwrap();
-        let cert = crate::chain::finality::FinalityCert {
-            chain_id: 45262,
-            epoch,
-            checkpoint_height: cp_height,
-            checkpoint_hash: cp_hash,
-            agg_sig_bls: vec![],
-            bitmap: vec![0xfe],
-            set_hash: snapshot.set_hash.clone(),
-            seat_table_version: committee.version,
-        };
-        let err = bc.handle_finality_cert(cert).unwrap_err();
-        assert!(err.contains("stake quorum"), "got: {err}");
-    }
-
-    #[test]
-    fn derive_seat_table_ignores_forged_participation_without_verified_qc() {
+    fn derive_seat_table_ignores_forged_participation_without_verified_ldf_certificate() {
         let interval = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(45262);
         let mut bc = Blockchain::new(
             std::sync::Arc::new(crate::consensus::PoWEngine::new(0)),
@@ -14380,7 +14008,7 @@ mod bond_and_reorg_tests {
                 stake: 1_000,
                 bls_public_key: vec![byte; 96],
                 pop_signature: Vec::new(),
-                pq_public_key: vec![byte; 32],
+                lane_key: vec![byte; 32],
             })
             .collect();
         let snapshot = ValidatorSetSnapshot::new(0, validators);
@@ -14406,7 +14034,7 @@ mod bond_and_reorg_tests {
             .unwrap();
         assert_eq!(
             table.version, 0,
-            "producer bitmap without a verified QC blob must never hand over seats"
+            "producer bitmap without a verified LDF certificate must never hand over seats"
         );
     }
 

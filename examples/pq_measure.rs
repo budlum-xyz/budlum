@@ -1,7 +1,7 @@
 //! The post-quantum measurement tables.
 //!
 //! `cargo run --release --example pq_measure -- tables` prints the deterministic tables
-//! (sizes, QC blobs, signature capacity, daily LDF signature traffic) as Markdown. `-- timings`
+//! (sizes, signature capacity, LDF certificates, daily LDF signature traffic) as Markdown. `-- timings`
 //! prints the timing table, which depends on the machine and is therefore uploaded as a
 //! CI artifact and never compared by `pq-measure --check`. The `pq-measure` tool in
 //! `xtask/tools` splices the first output into `docs/pq/MEASUREMENTS.md`.
@@ -13,7 +13,7 @@ use budlum_bpqs::lms::LmsHeight;
 use budlum_bpqs::sign::BpqsSignature;
 use budlum_bpqs::ParamsL5;
 use budlum_core::consensus::ldf::params::LdfParams;
-use budlum_core::consensus::qc::{qc_blob_max_bytes, QC_CHUNK_BYTES};
+use budlum_core::consensus::ldf::wire::{ldf_certificate_max_bytes, LDF_CHUNK_BYTES};
 use budlum_core::crypto::composite::{
     self, CompositeKeypair, CompositePublicKey, CompositeSignature,
 };
@@ -24,7 +24,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 /// The body budget of, in bytes.
 const BODY_BUDGET: usize = 1_000_000;
-/// Hot validator counts the QC table covers.
+/// Lane A member counts the LDF certificate table covers.
 const VALIDATOR_COUNTS: [usize; 6] = [50, 100, 200, 512, 750, 1000];
 
 fn opt(value: Option<usize>) -> String {
@@ -123,19 +123,25 @@ fn signature_capacity_table(out: &mut String) {
     out.push('\n');
 }
 
-fn qc_table(out: &mut String) {
-    out.push_str("### QC blob size bound (read from `qc_blob_max_bytes`)\n\n");
+fn ldf_table(out: &mut String) {
+    out.push_str("### LDF certificate size (read from `ldf_certificate_max_bytes`)\n\n");
+    let seats = LdfParams::testnet().work_committee_seats as usize;
+    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_b = LmsHeight::H10.signature_len();
     let _ = writeln!(
         out,
-        "Each entry is bounded at the longest registered signature (ML-DSA-87). The chunk size is {QC_CHUNK_BYTES} bytes.\n"
+        "A certificate carries one attestation per lane A signer (BPQS L5, {lane_a} signature bytes) and per lane B committee seat (LMS H10, {lane_b} signature bytes, {seats} seats). The bound charges every attestation the longest lane signature the wire admits. The chunk size is {LDF_CHUNK_BYTES} bytes.\n"
     );
-    out.push_str("| Validators | Blob bytes (bound) | Chunks |\n|---|---|---|\n");
+    out.push_str(
+        "| Lane A signers | Signature bytes | Certificate bytes (bound) | Chunks |\n|---|---|---|---|\n",
+    );
     for n in VALIDATOR_COUNTS {
-        let bytes = qc_blob_max_bytes(n);
+        let signatures = n * lane_a + seats * lane_b;
+        let bound = ldf_certificate_max_bytes(n + seats);
         let _ = writeln!(
             out,
-            "| {n} | {bytes} | {} |",
-            bytes.div_ceil(QC_CHUNK_BYTES)
+            "| {n} | {signatures} | {bound} | {} |",
+            bound.div_ceil(LDF_CHUNK_BYTES)
         );
     }
     out.push('\n');
@@ -280,7 +286,7 @@ fn main() {
         "tables" => {
             sizes_table(&mut out);
             signature_capacity_table(&mut out);
-            qc_table(&mut out);
+            ldf_table(&mut out);
             daily_table(&mut out);
         }
         "timings" => {

@@ -173,7 +173,7 @@ mod tests {
             h.update(v.jail_until.to_le_bytes());
             h.update(&v.bls_public_key);
             h.update(&v.pop_signature);
-            h.update(&v.pq_public_key);
+            h.update(&v.lane_key);
         }
         for entry in &s.unbonding_queue {
             h.update(entry.address.0);

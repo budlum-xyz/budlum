@@ -290,11 +290,11 @@ pub struct QuorumBlockSpec {
 }
 
 /// One BFT validator a producer signs for: its snapshot entry, its BLS key
-/// and, for the post-quantum half, its ML-DSA-65 key.
+/// and, for the hash-signature half, its lane key (BPQS).
 pub struct BftMember {
     pub entry: crate::chain::finality::ValidatorEntry,
     pub bls: crate::crypto::primitives::BlsKeypair,
-    pub pq: Option<crate::crypto::primitives::PqKeyPair>,
+    pub lane: Option<crate::consensus::ldf::sig::LaneSigner>,
 }
 
 fn commitment_for(
@@ -322,7 +322,7 @@ fn commitment_for(
 
 /// Build a BFT commitment: the BLS certificate of `signers` (indices into
 /// `members`) over the checkpoint `(chain_id, epoch, height, hash)`, and,
-/// when every signer holds an ML-DSA-65 key, their QC over the same
+/// when every signer holds a lane key, their lane signatures over the same
 /// checkpoint (`FinalityProof::BftPq`, the form mainnet requires).
 ///
 /// # Errors
@@ -334,7 +334,7 @@ pub fn build_bft_commitment(
     chain_id: u64,
     epoch: u64,
     round: u64,
-    members: &[BftMember],
+    members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
     use bls12_381::{G1Affine, G1Projective};
@@ -354,7 +354,6 @@ pub fn build_bft_commitment(
     );
     let mut aggregate = G1Projective::identity();
     let mut bitmap = vec![0u8; members.len().div_ceil(8)];
-    let mut entries = Vec::new();
     for &index in signers {
         let member = members
             .get(index)
@@ -368,31 +367,11 @@ pub fn build_bft_commitment(
             .ok_or_else(|| "a BLS signature does not decode".to_string())?;
         aggregate += G1Projective::from(point);
         bitmap[index / 8] |= 1 << (index % 8);
-        if let Some(pq) = &member.pq {
-            // The domain validator's own PQ signing path: its key, the QC
-            // message of this checkpoint, the QC context.
-            let validator_index =
-                u32::try_from(index).map_err(|_| "signer index too large".to_string())?;
-            let message = crate::consensus::qc::pq_signing_message(
-                epoch,
-                spec.height,
-                &checkpoint_hash,
-                validator_index,
-            );
-            let pq_signature = pq
-                .sign(crate::crypto::ctx::QC_V2, &message)
-                .map_err(|e| format!("PQ sign failed: {e}"))?;
-            entries.push(crate::consensus::qc::PqSignatureEntry {
-                validator_index,
-                validator_address: member.entry.address.to_string(),
-                pq_signature,
-            });
-        }
     }
     let cert = crate::chain::finality::FinalityCert {
         epoch,
         checkpoint_height: spec.height,
-        checkpoint_hash: checkpoint_hash.clone(),
+        checkpoint_hash,
         chain_id,
         agg_sig_bls: G1Affine::from(aggregate).to_compressed().to_vec(),
         bitmap,
@@ -403,13 +382,30 @@ pub fn build_bft_commitment(
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| "the snapshot set hash is not 32 bytes".to_string())?;
-    let proof = if entries.len() == signers.len() {
+    // The hash-signature half: every signer's lane key over the same
+    // checkpoint, when every signer holds one.
+    let lane_message = crate::domain::finality_adapter::domain_lane_message(&cert);
+    let mut lanes = Vec::new();
+    for &index in signers {
+        let member = &mut members[index];
+        let address = member.entry.address.0;
+        if let Some(lane) = member.lane.as_mut() {
+            let signature = lane
+                .sign(spec.height, &lane_message)
+                .map_err(|e| format!("lane sign failed: {e}"))?;
+            lanes.push(crate::consensus::ldf::certificate::LaneAttestation {
+                member: address,
+                signature,
+            });
+        }
+    }
+    let proof = if lanes.len() == signers.len() {
         FinalityProof::BftPq {
             round,
             commit_hash: spec.block_hash,
             cert,
             validator_snapshot: snapshot,
-            qc: crate::consensus::qc::QcBlob::new(epoch, spec.height, checkpoint_hash, entries),
+            lanes,
         }
     } else {
         FinalityProof::Bft {
@@ -464,7 +460,7 @@ pub fn build_poh_certificate_commitment(
     chain_id: u64,
     epoch: u64,
     round: u64,
-    members: &[BftMember],
+    members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
     let mut sealed = spec.clone();
@@ -490,7 +486,7 @@ pub fn build_pospace_certificate_commitment(
     chain_id: u64,
     epoch: u64,
     round: u64,
-    members: &[BftMember],
+    members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
     let mut sealed = spec.clone();
@@ -1005,7 +1001,8 @@ mod tests {
                 seed[0] = i + 1;
                 let bls = crate::crypto::primitives::BlsKeypair::from_seed(&seed)
                     .expect("a non-zero test seed");
-                let pq = crate::crypto::primitives::PqKeyPair::generate();
+                let lane = crate::consensus::ldf::sig::LaneSigner::bpqs_test([i + 1; 32], 1)
+                    .expect("a test lane key");
                 let address = Address::from([i + 1; 32]);
                 let pop = crate::chain::finality::sign_bls_pop(
                     &bls.secret_key,
@@ -1017,10 +1014,10 @@ mod tests {
                         stake: 100,
                         bls_public_key: bls.public_key.clone(),
                         pop_signature: pop,
-                        pq_public_key: pq.public_key_bytes().to_vec(),
+                        lane_key: lane.key().to_bytes(),
                     },
                     bls,
-                    pq: Some(pq),
+                    lane: Some(lane),
                 }
             })
             .collect()
@@ -1029,7 +1026,7 @@ mod tests {
     #[test]
     fn a_built_bft_commitment_carries_both_halves_and_finalizes() {
         let mut spec = quorum_spec(crate::domain::ConsensusKind::Bft, "bft-quorum-commit");
-        let members = bft_members(4);
+        let mut members = bft_members(4);
         let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(
             1,
             members.iter().map(|m| m.entry.clone()).collect(),
@@ -1039,7 +1036,7 @@ mod tests {
             .try_into()
             .expect("32 bytes");
         let built =
-            build_bft_commitment(&spec, 45_262, 1, 0, &members, &[0, 1, 2]).expect("builds");
+            build_bft_commitment(&spec, 45_262, 1, 0, &mut members, &[0, 1, 2]).expect("builds");
         assert!(matches!(built.proof, FinalityProof::BftPq { .. }));
         let status = crate::domain::finality_adapter::BftFinalityAdapter::default()
             .verify_finality(&spec.domain, &built.commitment, &built.proof)

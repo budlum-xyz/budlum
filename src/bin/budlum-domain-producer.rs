@@ -241,7 +241,8 @@ struct PospaceJob {
 }
 
 /// The signing seeds, hex. For BFT, `bls_seeds` (64 bytes) and optional
-/// `pq_seeds` (32 bytes) align with the job's members. For `PoA`, `composite`
+/// `lane_seeds` (32 bytes, the BPQS lane key seed) align with the job's
+/// members. For `PoA`, `composite`
 /// holds one `[ml_dsa_65_seed, ed25519_seed]` pair (32 bytes each) per
 /// signing authority.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -249,7 +250,7 @@ struct QuorumKeys {
     #[serde(default)]
     bls_seeds: Vec<String>,
     #[serde(default)]
-    pq_seeds: Vec<String>,
+    lane_seeds: Vec<String>,
     #[serde(default)]
     composite: Vec<[String; 2]>,
 }
@@ -321,22 +322,28 @@ fn bft_members(
             "a BLS seed",
         )?)
         .map_err(|e| format!("a BLS seed: {e}"))?;
-        let pq = match keys.pq_seeds.get(index) {
+        let lane = match keys.lane_seeds.get(index) {
             Some(text) => {
-                let pq_seed = seed::<32>(text, "an ML-DSA-65 seed")?;
-                let public = budlum_core::crypto::pq::ml_dsa_public_key(
-                    budlum_core::crypto::scheme::SchemeId::ML_DSA_65,
-                    &pq_seed,
-                )
-                .map_err(|e| e.to_string())?;
-                Some(
-                    budlum_core::crypto::primitives::PqKeyPair::from_bytes(&public, &pq_seed)
-                        .map_err(|e| e.to_string())?,
-                )
+                // The row and window come from the lane key the member
+                // registers; the seed must re-derive exactly that key.
+                use budlum_core::consensus::ldf::sig::{LaneKey, LaneSigner};
+                let lane_seed = seed::<32>(text, "a lane key seed")?;
+                let LaneKey::Bpqs { row, window, .. } = LaneKey::from_bytes(&entry.lane_key)
+                    .map_err(|e| format!("member {index} lane key: {e:?}"))?
+                else {
+                    return Err(format!("member {index} registers no lane A key"));
+                };
+                let signer = LaneSigner::lane_a(row, lane_seed, window)?;
+                if signer.key().to_bytes() != entry.lane_key {
+                    return Err(format!(
+                        "lane seed {index} does not derive the member's lane key"
+                    ));
+                }
+                Some(signer)
             }
             None => None,
         };
-        members.push(budlum_core::domain::producer::BftMember { entry, bls, pq });
+        members.push(budlum_core::domain::producer::BftMember { entry, bls, lane });
     }
     Ok(members)
 }
@@ -346,13 +353,13 @@ fn build_bft(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: BftJob = read_json(path, "BftJob")?;
-    let members = bft_members(cli, job.members)?;
+    let mut members = bft_members(cli, job.members)?;
     budlum_core::domain::producer::build_bft_commitment(
         &job.block,
         job.chain_id,
         job.epoch,
         job.round,
-        &members,
+        &mut members,
         &job.signers,
     )
 }
@@ -826,7 +833,7 @@ mod tests {
         }
         let keys = QuorumKeys {
             bls_seeds: Vec::new(),
-            pq_seeds: Vec::new(),
+            lane_seeds: Vec::new(),
             composite: composite_seeds,
         };
         std::fs::write(&keys_path, serde_json::to_vec(&keys).unwrap()).unwrap();

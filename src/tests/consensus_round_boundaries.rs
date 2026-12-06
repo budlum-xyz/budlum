@@ -33,12 +33,9 @@ mod consensus_round_boundary_tests {
             validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
-            validator.pq_public_key = keys
-                .pq_key
-                .as_ref()
-                .expect("fixture has PQ keys")
-                .public_key_bytes()
-                .to_vec();
+            validator.lane_key = keys
+                .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+                .expect("the fixture has a lane key");
             validator.active = true;
         }
         (state, address)
@@ -601,12 +598,9 @@ mod poa_round_pricing_tests {
             validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
-            validator.pq_public_key = keys
-                .pq_key
-                .as_ref()
-                .expect("fixture has PQ keys")
-                .public_key_bytes()
-                .to_vec();
+            validator.lane_key = keys
+                .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+                .expect("the fixture has a lane key");
             validator.active = true;
         }
 

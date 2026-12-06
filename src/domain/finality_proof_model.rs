@@ -632,7 +632,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }],
             set_hash: hex::encode([2u8; 32]),
             total_stake: 1,

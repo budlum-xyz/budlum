@@ -113,6 +113,12 @@ pub struct PoSEngine {
     /// This node's HCLE Chain, when it produces with one.
     hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
     round_prices: RoundPriceBook,
+    /// The lane A signer (BPQS), built from the validator keys' lane seed on
+    /// first use: the key generation is the expensive step.
+    lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// The lane B signer (LMS) of a node that is also a work-lane member,
+    /// with its member id.
+    lane_b: Arc<std::sync::Mutex<Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>>>,
 }
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -139,6 +145,8 @@ impl PoSEngine {
             epoch_seed: RwLock::new([0u8; 32]),
             hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -159,7 +167,23 @@ impl PoSEngine {
             epoch_seed: RwLock::new([0u8; 32]),
             hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Attest for the work lane (lane B) as member `member` with `signer`,
+    /// an LMS key whose leaf counter the operator restored.
+    #[must_use]
+    pub fn with_lane_b_signer(
+        self,
+        member: [u8; 32],
+        signer: crate::consensus::ldf::sig::LaneSigner,
+    ) -> Self {
+        if let Ok(mut slot) = self.lane_b.lock() {
+            *slot = Some((member, signer));
+        }
+        self
     }
 
     /// Produce with `chain` once its commitment is registered and active.
@@ -913,21 +937,7 @@ impl ConsensusEngine for PoSEngine {
 
         if let Some(keys) = &self.validator_keys {
             if block.producer == Some(Address::from(keys.sig_key.public_key_bytes())) {
-                // A key set with its ML-DSA-65 key signs the composite block
-                // form, the only one mainnet admits.
-                if keys.pq_key.is_some() {
-                    use rand::Rng;
-                    let keypair = keys
-                        .composite_keypair()
-                        .map_err(|e| ConsensusError(format!("composite key: {e}")))?;
-                    let mut rnd = [0u8; 32];
-                    rand::rng().fill_bytes(&mut rnd);
-                    block
-                        .sign_composite(&keypair, &rnd)
-                        .map_err(ConsensusError)?;
-                } else {
-                    block.sign(&keys.sig_key);
-                }
+                block.sign(&keys.sig_key);
                 if let Ok(mut signed) = self.signed_rounds.write() {
                     signed.insert(round_key, block.hash.clone());
                 }
@@ -1013,20 +1023,6 @@ impl ConsensusEngine for PoSEngine {
             {
                 return Err(ConsensusError("Producer is not an active validator".into()));
             }
-            // The ML-DSA-65 half of a composite block signature must be the
-            // key the producer registered: the stateless check only
-            // knows that the Ed25519 half is the producer.
-            // A producer with no registered ML-DSA-65 key (a devnet genesis
-            // validator) has nothing to bind; mainnet readiness requires one.
-            if let Some(pq) = block.composite_pq_key() {
-                if !validator.pq_public_key.is_empty() && validator.pq_public_key != pq {
-                    return Err(ConsensusError(
-                        "Block signature's ML-DSA-65 key is not the producer's registered key"
-                            .into(),
-                    ));
-                }
-            }
-
             // The block nonce carries the leader round. Read it before the
             // VRF key is parsed: a round the verifier refuses must not depend
             // on a later check passing.
@@ -1235,17 +1231,40 @@ impl ConsensusEngine for PoSEngine {
             .map(|b| b.public_key.clone())
             .or_else(|| self.signer.as_ref().and_then(|s| s.bls_public_key()))
     }
-    fn pq_sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-        if let Some(key) = self.validator_keys.as_ref().and_then(|k| k.pq_key.as_ref()) {
-            return key
-                .sign(ctx, msg)
-                .map_err(|e| format!("PQ signer failed: {e}"));
-        }
-        match self.signer() {
-            Some(signer) => signer
-                .pq_sign(ctx, msg)
-                .map_err(|e| format!("PQ signer backend failed: {e}")),
-            None => Err("no PQ signing key on this node".into()),
+    fn lane_sign(
+        &self,
+        lane: crate::consensus::ldf::sig::Lane,
+        chain_id: u64,
+        height: u64,
+        msg: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        use crate::consensus::ldf::sig::Lane;
+        match lane {
+            Lane::A => {
+                let keys = self
+                    .validator_keys
+                    .as_ref()
+                    .ok_or("no validator keys on this node")?;
+                let mut slot = self
+                    .lane_a
+                    .lock()
+                    .map_err(|_| "lane A signer lock is poisoned")?;
+                if slot.is_none() {
+                    *slot = Some(keys.lane_signer(chain_id).map_err(|e| e.to_string())?);
+                }
+                let signer = slot.as_mut().ok_or("no lane A signer")?;
+                let signature = signer.sign(height, msg)?;
+                Ok((keys.address().0, signature))
+            }
+            Lane::B => {
+                let mut slot = self
+                    .lane_b
+                    .lock()
+                    .map_err(|_| "lane B signer lock is poisoned")?;
+                let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
+                let signature = signer.sign(height, msg)?;
+                Ok((*member, signature))
+            }
         }
     }
     fn info(&self) -> String {
@@ -1999,7 +2018,7 @@ mod tests {
         validator.vrf_public_key = vec![1, 2, 3];
         validator.bls_public_key = vec![4, 5, 6];
         validator.pop_signature = vec![7, 8, 9];
-        validator.pq_public_key = vec![10, 11, 12];
+        validator.lane_key = vec![10, 11, 12];
         validator.active = validator.is_consensus_ready();
 
         assert!(engine.is_validator(&alice_addr, &state));

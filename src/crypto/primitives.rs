@@ -261,7 +261,7 @@ impl BlsKeypair {
             stake: 0,
             bls_public_key: public_key.to_vec(),
             pop_signature: pop.to_vec(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         };
         if crate::chain::finality::verify_pop(&entry, chain_id) {
             Ok(())
@@ -277,9 +277,14 @@ impl BlsKeypair {
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
     pub vrf_key: SchnorrkelKeypair,
-    pub pq_key: Option<PqKeyPair>,
+    /// The root seed of the lane A key (a BPQS SHAKE-256 epoch tree). The
+    /// tree is derived from it on start; the seed is wiped on drop.
+    pub lane_seed: Option<Zeroizing<[u8; 32]>>,
     pub bls_key: Option<BlsKeypair>,
 }
+
+/// Bytes of the lane seed block in a validator key file.
+const LANE_SEED_LEN: usize = 32;
 
 /// The validator ML-DSA-65 key pair (suite 0x0002 post-quantum half).
 ///
@@ -529,12 +534,13 @@ impl ValidatorKeys {
         let sig_key = KeyPair::generate()?;
         let mut csprng = rand_core::OsRng;
         let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
-        let pq_key = Some(PqKeyPair::generate());
+        let mut seed = Zeroizing::new([0u8; LANE_SEED_LEN]);
+        rand::rng().fill_bytes(seed.as_mut_slice());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
             vrf_key,
-            pq_key,
+            lane_seed: Some(seed),
             bls_key,
         })
     }
@@ -544,37 +550,48 @@ impl ValidatorKeys {
         crate::core::address::Address::from(self.sig_key.public_key_bytes())
     }
 
-    /// The validator suite (`0x0002`) composite key of this key set: its
-    /// ML-DSA-65 seed and its Ed25519 signing seed. It signs V7
-    /// validator transactions, whose sender stays the Ed25519 address.
+    /// The lane A signer of this key set on the network with `chain_id`
+    /// (BPQS L5 on testnet and mainnet, the test row elsewhere), one epoch
+    /// per checkpoint.
     ///
     /// # Errors
     ///
-    /// [`CryptoError::InvalidKey`] when the key set holds no PQ key.
-    pub fn composite_keypair(
+    /// [`CryptoError::InvalidKey`] when the key set holds no lane seed or the
+    /// key generation fails.
+    pub fn lane_signer(
         &self,
-    ) -> Result<crate::crypto::composite::CompositeKeypair, CryptoError> {
-        let pq = self
-            .pq_key
+        chain_id: u64,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        use crate::consensus::ldf::params::LdfParams;
+        let seed = self
+            .lane_seed
             .as_ref()
-            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no PQ key".into()))?;
-        crate::crypto::composite::CompositeKeypair::from_seeds(
-            super::scheme::SuiteId::VALIDATOR,
-            &pq.secret_key,
-            self.sig_key.signing_key.as_bytes(),
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        crate::consensus::ldf::sig::LaneSigner::lane_a(
+            LdfParams::lane_a_row(chain_id),
+            **seed,
+            LdfParams::for_chain(chain_id).lane_a_window(),
         )
-        .map_err(|e| CryptoError::InvalidKey(e.to_string()))
+        .map_err(CryptoError::InvalidKey)
+    }
+
+    /// The canonical lane A key of these keys on `chain_id`, or `None` for
+    /// a key set without a lane seed.
+    #[must_use]
+    pub fn lane_key_bytes(&self, chain_id: u64) -> Option<Vec<u8>> {
+        self.lane_signer(chain_id).ok().map(|s| s.key().to_bytes())
     }
 
     /// The public consensus-key registration of these keys on `chain_id`:
     /// the VRF key, the BLS key with its proof of possession bound to the
-    /// chain and the validator's address, and the PQ key. It is what an
+    /// chain and the validator's address, and the lane A key. It is what an
     /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
     /// carries; it holds no secret.
     ///
     /// # Errors
     ///
-    /// [`CryptoError::InvalidKey`] when the key set has no BLS or no PQ key.
+    /// [`CryptoError::InvalidKey`] when the key set has no BLS key or no
+    /// lane seed.
     pub fn consensus_key_registration(
         &self,
         chain_id: u64,
@@ -583,24 +600,21 @@ impl ValidatorKeys {
             .bls_key
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no BLS key".into()))?;
-        let pq = self
-            .pq_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no PQ key".into()))?;
+        let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
         let address = self.address();
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
             vrf_public_key: self.vrf_key.public.to_bytes().to_vec(),
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
-            pq_public_key: pq.public_key_bytes().to_vec(),
+            lane_key,
         })
     }
 
     /// Persist validator key material to disk.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional PQ + BLS).
+    /// Contents are **plaintext** (sig + VRF + optional lane seed + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
@@ -614,9 +628,8 @@ impl ValidatorKeys {
         );
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
         bytes.extend_from_slice(&self.vrf_key.to_bytes());
-        if let Some(pq_key) = &self.pq_key {
-            bytes.extend_from_slice(pq_key.public_key_bytes());
-            bytes.extend_from_slice(&pq_key.secret_key);
+        if let Some(seed) = &self.lane_seed {
+            bytes.extend_from_slice(seed.as_slice());
         }
         if let Some(bls_key) = &self.bls_key {
             bytes.extend_from_slice(&bls_key.to_bytes());
@@ -647,40 +660,29 @@ impl ValidatorKeys {
         let vrf_key = SchnorrkelKeypair::from_bytes(&bytes[32..128])
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        // `cursor` is only advanced by the PQ branch below; with the PQ
-        // feature off nothing writes to it, so the `mut` is conditional too.
-        #[cfg(feature = "pq-ml-dsa")]
-        let mut cursor = 128;
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let cursor = 128;
-        #[cfg(feature = "pq-ml-dsa")]
-        let pq_key = {
-            let pq_pk_len = pq_public_key_len();
-            let pq_sk_len = pq::ML_DSA_SEED_LEN;
-            if bytes.len() > cursor && bytes.len() >= cursor + pq_pk_len + pq_sk_len {
-                let pq_pk_end = cursor + pq_pk_len;
-                let pq_sk_end = pq_pk_end + pq_sk_len;
-                let pk =
-                    PqKeyPair::from_bytes(&bytes[cursor..pq_pk_end], &bytes[pq_pk_end..pq_sk_end])?;
-                cursor = pq_sk_end;
-                Some(pk)
-            } else {
-                None
+        // The tail after the VRF key is empty, a lane seed (32), a BLS
+        // keypair (128), or both (160). Any other length is refused: a
+        // partial tail used to lose a key silently.
+        let tail = &bytes[128..];
+        let (lane_seed, bls_key) = match tail.len() {
+            0 => (None, None),
+            LANE_SEED_LEN => {
+                let mut seed = Zeroizing::new([0u8; LANE_SEED_LEN]);
+                seed.copy_from_slice(tail);
+                (Some(seed), None)
             }
-        };
-
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let pq_key: Option<PqKeyPair> = None;
-
-        // The tail after the optional PQ block is either absent or
-        // exactly one BLS keypair. A 1..127-byte tail used to be dropped
-        // silently, losing the BLS key; extra bytes were ignored.
-        let bls_key = match bytes.len().saturating_sub(cursor) {
-            0 => None,
-            128 => Some(BlsKeypair::from_bytes(&bytes[cursor..cursor + 128])?),
+            128 => (None, Some(BlsKeypair::from_bytes(tail)?)),
+            160 => {
+                let mut seed = Zeroizing::new([0u8; LANE_SEED_LEN]);
+                seed.copy_from_slice(&tail[..LANE_SEED_LEN]);
+                (
+                    Some(seed),
+                    Some(BlsKeypair::from_bytes(&tail[LANE_SEED_LEN..])?),
+                )
+            }
             _ => {
                 return Err(CryptoError::InvalidKey(
-                    "Key file has a partial or trailing BLS tail".into(),
+                    "Key file has a partial or trailing lane seed or BLS tail".into(),
                 ))
             }
         };
@@ -688,13 +690,13 @@ impl ValidatorKeys {
         Ok(Self {
             sig_key,
             vrf_key,
-            pq_key,
+            lane_seed,
             bls_key,
         })
     }
 
     /// (`tur15-pr-6`) Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk
-    /// MUST NOT contain plaintext `bls_key` or `pq_key` secret key material unless an external HSM
+    /// MUST NOT contain plaintext `bls_key` or lane seed secret key material unless an external HSM
     /// Backend is explicitly bound or `allow_plaintext_bls_pq_for_testing` is set.
     ///
     /// # Errors
@@ -706,7 +708,7 @@ impl ValidatorKeys {
     /// this hook exists for the test suite that proves the rule.
     #[cfg(test)]
     pub fn validate_mainnet_disk_policy(&self, is_mainnet: bool) -> Result<(), CryptoError> {
-        if is_mainnet && (self.pq_key.is_some() || self.bls_key.is_some()) {
+        if is_mainnet && (self.lane_seed.is_some() || self.bls_key.is_some()) {
             return Err(CryptoError::PlaintextDiskKeysForbiddenOnMainnet);
         }
         Ok(())
@@ -1571,7 +1573,7 @@ fn test_bls_proof_of_possession() {
         stake: 0,
         bls_public_key: kp.public_key.clone(),
         pop_signature: pop,
-        pq_public_key: Vec::new(),
+        lane_key: Vec::new(),
     };
     assert!(crate::chain::finality::verify_pop(&entry, DEFAULT_CHAIN_ID));
 

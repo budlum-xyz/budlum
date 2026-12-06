@@ -860,12 +860,9 @@ fn consensus_key_registration(
         vrf_public_key: keys.vrf_key.public.to_bytes().to_vec(),
         bls_public_key: bls.public_key.clone(),
         pop_signature: bls.generate_pop(chain_id, address),
-        pq_public_key: keys
-            .pq_key
-            .as_ref()
-            .expect("PQ key")
-            .public_key_bytes()
-            .to_vec(),
+        lane_key: keys
+            .lane_key_bytes(chain_id)
+            .expect("the fixture has a lane key"),
     }
 }
 

@@ -19,10 +19,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
-/// First byte of `producer_public_key` for a composite (validator suite)
-/// block signature. `0x05` is the ML-DSA-87 producer form.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const PRODUCER_KEY_COMPOSITE: u8 = 0x06;
 use crate::consensus::pos::SlashingEvidence;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -32,10 +28,9 @@ pub struct BlockHeader {
     pub previous_hash: String,
     pub hash: String,
     pub producer: Option<Address>,
-    /// The producer key of a composite or ML-DSA-87 block signature, as the
-    /// block carries it: evidence over two headers needs it to
-    /// verify a composite signature. Empty for an Ed25519 block. Not part of
-    /// the hash preimage, like the signature.
+    /// The producer key of an ML-DSA-87 block signature, as the block
+    /// carries it. Empty for an Ed25519 block. Not part of the hash
+    /// preimage, like the signature.
     #[serde(default)]
     pub producer_public_key: Vec<u8>,
     pub chain_id: u64,
@@ -285,18 +280,6 @@ impl BlockHeader {
         let calculated_hash = hex::encode(binary_hash);
         if calculated_hash != self.hash {
             return false;
-        }
-        // A composite block signature verifies with the key the
-        // header carries; its Ed25519 half must be the producer.
-        if self.producer_public_key.first() == Some(&PRODUCER_KEY_COMPOSITE) {
-            return crate::consensus::block_signature::verify_block(
-                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                producer_addr.as_bytes(),
-                &self.producer_public_key[1..],
-                &binary_hash,
-                signature,
-            )
-            .is_ok();
         }
         verify_signature(&binary_hash, signature, producer_addr.as_bytes()).is_ok()
     }
@@ -629,103 +612,15 @@ impl Block {
         );
     }
 
-    /// Sign with the validator suite (`0x0002`, ML-DSA-65 and Ed25519) under
-    /// the `BDLM/BLOCK/V6` context. The producer stays the
-    /// Ed25519 half; `producer_public_key` carries
-    /// [`PRODUCER_KEY_COMPOSITE`] then the composite public key.
-    ///
-    /// # Errors
-    ///
-    /// A key that is not of the validator suite or cannot sign.
-    pub fn sign_composite(
-        &mut self,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        if keypair.suite() != crate::crypto::scheme::SuiteId::VALIDATOR {
-            return Err("a block is signed with the validator suite".into());
-        }
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        self.producer = Some(Address::from(public.ed));
-        let mut key = vec![PRODUCER_KEY_COMPOSITE];
-        key.extend_from_slice(&public.encode());
-        self.producer_public_key = key;
-        let binary_hash = self.calculate_hash_bytes();
-        self.hash = hex::encode(binary_hash);
-        let signature = crate::consensus::block_signature::sign_block(keypair, &binary_hash, rnd)
-            .map_err(|e| e.to_string())?;
-        self.signature = Some(signature);
-        Ok(())
-    }
-
-    /// [`Self::sign_composite`] through a signer backend (an HSM): the
-    /// secrets stay in the backend.
-    ///
-    /// # Errors
-    ///
-    /// The backend has no PQ key or cannot sign a component.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub fn sign_composite_with_signer(
-        &mut self,
-        signer: &dyn ConsensusSigner,
-    ) -> Result<(), String> {
-        let public = crate::crypto::signer::composite_public_key(signer)
-            .ok_or("the signer holds no ML-DSA-65 key")?;
-        self.producer = Some(Address::from(public.ed));
-        let mut key = vec![PRODUCER_KEY_COMPOSITE];
-        key.extend_from_slice(&public.encode());
-        self.producer_public_key = key;
-        let binary_hash = self.calculate_hash_bytes();
-        self.hash = hex::encode(binary_hash);
-        let signature = crate::crypto::signer::sign_composite_with(
-            signer,
-            crate::crypto::ctx::BLOCK_V6,
-            &binary_hash,
-        )
-        .map_err(|e| format!("composite block signing failed: {e}"))?;
-        self.signature = Some(signature.encode());
-        Ok(())
-    }
-
-    /// The ML-DSA-65 half of a composite block signature's key, for the
-    /// consensus check against the producer's registered key.
-    #[must_use]
-    pub fn composite_pq_key(&self) -> Option<Vec<u8>> {
-        let (version, key) = self.producer_public_key.split_first()?;
-        if *version != PRODUCER_KEY_COMPOSITE {
-            return None;
-        }
-        crate::crypto::composite::CompositePublicKey::decode(key)
-            .ok()
-            .map(|public| public.pq)
-    }
-
     /// Performs the requested operation.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn sign_with_signer(&mut self, signer: &dyn ConsensusSigner) -> Result<(), String> {
-        // A backend that holds the validator's ML-DSA-65 key signs the
-        // composite form, the only one mainnet admits. Off mainnet a
-        // backend that cannot assemble it keeps the Ed25519 form.
-        if signer.has_pq_key() {
-            match self.sign_composite_with_signer(signer) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if self.chain_id
-                        == crate::core::chain_config::Network::Mainnet
-                            .chain_id()
-                            .value() =>
-                {
-                    return Err(e);
-                }
-                Err(e) => {
-                    tracing::warn!("composite block signing unavailable, signing Ed25519: {e}");
-                    self.producer_public_key = Vec::new();
-                }
-            }
-        }
+        // The block carries the classical producer signature; its
+        // post-quantum finality is the checkpoint's LDF certificate.
+        self.producer_public_key = Vec::new();
         self.producer = Some(signer.address());
         let binary_hash = self.calculate_hash_bytes();
         self.hash = hex::encode(binary_hash);
@@ -778,31 +673,6 @@ impl Block {
         // where it will carry the 2592-byte ML-DSA-87 key and producer will
         // become a hash. For an unsigned/legacy block the producer bytes are
         // the public key, matching the prior consensus behavior.
-        // Mainnet admits only the composite block signature.
-        if self.chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
-            && self.producer_public_key.first() != Some(&PRODUCER_KEY_COMPOSITE)
-        {
-            warn!("Mainnet refuses a block without the composite signature");
-            return false;
-        }
-        if self.producer_public_key.first() == Some(&PRODUCER_KEY_COMPOSITE) {
-            return match crate::consensus::block_signature::verify_block(
-                registry,
-                producer_addr.as_bytes(),
-                &self.producer_public_key[1..],
-                &binary_hash,
-                signature,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!("Composite block signature refused: {e:?}");
-                    false
-                }
-            };
-        }
         if self.producer_public_key.is_empty() {
             match crate::crypto::primitives::verify_signature(
                 &binary_hash,
@@ -1297,44 +1167,21 @@ mod merkle_duplicate_leaf_locks {
         assert!(devnet.witness_root_is_valid());
     }
 
-    fn composite_key(tag: u8) -> crate::crypto::composite::CompositeKeypair {
-        crate::crypto::composite::CompositeKeypair::from_seeds(
-            crate::crypto::scheme::SuiteId::VALIDATOR,
-            &[tag; crate::crypto::pq::ML_DSA_SEED_LEN],
-            &[tag.wrapping_add(1); 32],
-        )
-        .expect("validator suite seeds")
-    }
-
     #[test]
-    fn a_composite_block_signature_verifies_on_the_block_and_its_header() {
-        let mut block = Block::new(4, "ab".repeat(32), vec![]);
-        block
-            .sign_composite(&composite_key(3), &[0u8; 32])
-            .expect("signs");
+    fn an_ed25519_block_signature_verifies_on_the_block_and_its_header() {
+        let mainnet = crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value();
+        let key = KeyPair::generate().expect("key");
+        let mut block = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
+        block.sign(&key);
         assert!(block.verify_signature());
-        assert!(block.composite_pq_key().is_some());
+        assert!(block.producer_public_key.is_empty());
         let header = BlockHeader::from_block(&block);
         let signature = block.signature.clone().expect("signed");
         assert!(header.verify_signature(&signature));
         let mut other = block.clone();
         other.nonce += 1;
         assert!(!other.verify_signature(), "the hash no longer matches");
-    }
-
-    #[test]
-    fn mainnet_refuses_an_ed25519_only_block() {
-        let mainnet = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let key = KeyPair::generate().expect("key");
-        let mut classical = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
-        classical.sign(&key);
-        assert!(!classical.verify_signature());
-        let mut composite = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
-        composite
-            .sign_composite(&composite_key(3), &[0u8; 32])
-            .expect("signs");
-        assert!(composite.verify_signature());
     }
 }

@@ -231,8 +231,7 @@ jobs:
             --skip nft_burn_prunes_matching_storage_manifest_on_produce \
             --skip a_storage_registry_row_from_before_the_tag_still_loads \
             --skip pruning_witnesses_keeps_the_block_hash_and_happens_once \
-            --skip qc_blob_binary_storage_and_legacy_bincode_are_readable \
-            --skip qc_blob_storage_rejects_corruption_and_cross_height_rows \
+            --skip ldf_certificate_storage_round_trips_and_refuses_another_height \
             --skip corrupted_local_bytes_are_refused \
             --skip honest_local_bytes_are_returned \
             2>&1 | tee /tmp/miri-storage.txt

@@ -115,6 +115,13 @@ pub enum SettlementTx {
         /// How many entries the batch holds.
         entry_count: u64,
     },
+    /// Record an LDF certificate (built-in carriage: the proposer carries
+    /// every certificate it holds). The state verifies it against its own
+    /// lane sets, checks the certificate chain and takes the lane B leaves.
+    LdfCertificate(Box<crate::consensus::ldf::certificate::LdfCertificate>),
+    /// Record a deep lock. Its checkpoint must already hold a recorded
+    /// certificate and the bridge rule must hold against the previous lock.
+    DeepLock(Box<crate::consensus::ldf::deep_lock::DeepLock>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -2096,6 +2103,31 @@ pub fn execute_settlement_tx(
                 .notary
                 .anchor(*root, *entry_count, height)
                 .map_err(|e| SettlementTxError::Refused(e.to_string()))
+        }
+        SettlementTx::LdfCertificate(cert) => {
+            if cert.subject.chain_id != ctx.chain_id {
+                return Err(SettlementTxError::Refused(format!(
+                    "LDF certificate is for chain {} (this chain is {})",
+                    cert.subject.chain_id, ctx.chain_id
+                )));
+            }
+            let policy = crate::consensus::ldf::params::LdfParams::for_chain(ctx.chain_id)
+                .finality_policy_id;
+            let settlement = &mut state.settlement;
+            settlement
+                .ldf
+                .apply_certificate(cert, &mut settlement.work_lane, policy)
+                .map(|_| ())
+                .map_err(|e| SettlementTxError::Refused(format!("{e:?}")))
+        }
+        SettlementTx::DeepLock(lock) => {
+            let params = crate::consensus::ldf::params::LdfParams::for_chain(ctx.chain_id);
+            state
+                .settlement
+                .ldf
+                .apply_deep_lock(lock, params.deep_lock_interval, params.finality_policy_id)
+                .map(|_| ())
+                .map_err(|e| SettlementTxError::Refused(format!("{e:?}")))
         }
     }
 }

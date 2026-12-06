@@ -129,7 +129,6 @@ pub mod protocol_guardrails;
 #[cfg(test)]
 pub mod prover;
 #[cfg(test)]
-pub mod qcblob_quorum;
 #[cfg(test)]
 pub mod real_chain_fixtures;
 #[cfg(test)]

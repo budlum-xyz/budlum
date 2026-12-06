@@ -95,7 +95,7 @@ pub struct SeatFields {
     /// mobile classes.
     pub vrf_key: Vec<u8>,
     /// The ML-DSA-65 half of the finality vote.
-    pub pq_vote_key: Vec<u8>,
+    pub lane_key: Vec<u8>,
     pub leader_commitment: LeaderCommitment,
 }
 
@@ -164,14 +164,12 @@ impl SeatFields {
                 "the VRF key must be 32 bytes",
             ));
         }
-        crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &self.pq_vote_key).map_err(
-            |e| {
-                ValidatorError::new(
-                    "validator_seat_pq_vote_key",
-                    format!("the PQ vote key must be an ML-DSA-65 public key: {e}"),
-                )
-            },
-        )?;
+        if !crate::consensus::ldf::sig::LaneKey::is_lane_a(&self.lane_key) {
+            return Err(ValidatorError::new(
+                "validator_seat_lane_key",
+                "the lane key must be a lane A (BPQS) key",
+            ));
+        }
         if self.leader_commitment.length == 0
             || self.leader_commitment.length
                 > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH

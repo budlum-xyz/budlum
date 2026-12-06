@@ -96,7 +96,7 @@ mod tests {
         for func in [
             "pub fn save_checkpoint",
             "pub fn save_finality_cert",
-            "pub fn save_qc_blob",
+            "pub fn save_ldf_certificate",
         ] {
             let start = db_rs
                 .find(func)

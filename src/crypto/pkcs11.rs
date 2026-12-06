@@ -814,14 +814,15 @@ pub struct Pkcs11VendorCapabilities {
 }
 
 impl Pkcs11VendorCapabilities {
-    /// True only when the BLS vendor mechanism is configured and the PQ key
-    /// signs in the token, through the PKCS#11 3.2 standard mechanism or a
-    /// vendor mechanism. Still requires external audit before mainnet
+    /// True only when the BLS vendor mechanism is configured: the BLS key
+    /// is the consensus secret a validator keeps in its token. The
+    /// post-quantum half of finality is the lane A (BPQS) signature, a
+    /// stateful hash-based key no token mechanism serves, so a PQ mechanism
+    /// is optional here. Still requires external audit before mainnet
     /// "non-extractable" claims.
     #[must_use]
     pub const fn vendor_native_signing_configured(&self) -> bool {
         self.bls_vendor_mechanism.is_some()
-            && (self.pq_vendor_mechanism.is_some() || self.pq_standard_mechanism)
     }
 
     /// True when BLS can be signed (vendor path OR software fallback material).
@@ -1092,6 +1093,14 @@ mod tests {
             pq_standard_mechanism: false,
         };
         assert!(!fallback_only.vendor_native_signing_configured());
+        let bls_only = Pkcs11VendorCapabilities {
+            bls_vendor_mechanism: Some(0x8000_0001),
+            ..fallback_only
+        };
+        assert!(
+            bls_only.vendor_native_signing_configured(),
+            "a token without a PQ mechanism serves a validator"
+        );
         assert!(fallback_only.bls_signing_available());
         assert!(fallback_only.pq_signing_available());
 

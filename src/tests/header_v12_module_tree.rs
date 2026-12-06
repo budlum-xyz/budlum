@@ -82,7 +82,7 @@ fn the_header_bud_root_is_the_module_leaf_and_every_module_is_provable() {
         "settlement_v1",
         "ldf_v1",
         "bns_v1",
-        "pollen_v1",
+        "hub_v1",
         "governance_v1",
         "registry_v1",
     ] {

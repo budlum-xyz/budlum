@@ -100,6 +100,44 @@ impl LdfParams {
         }
     }
 
+    /// The parameters of the network with `chain_id`: mainnet's for the
+    /// mainnet chain id, testnet's for every other.
+    #[must_use]
+    pub fn for_chain(chain_id: u64) -> Self {
+        if chain_id
+            == crate::core::chain_config::Network::Mainnet
+                .chain_id()
+                .value()
+        {
+            Self::mainnet()
+        } else {
+            Self::testnet()
+        }
+    }
+
+    /// The BPQS row lane A keys use on the network with `chain_id`: the
+    /// production row on testnet and mainnet, the test row on every other
+    /// (devnet and test chains, where a key must be generated in
+    /// milliseconds).
+    #[must_use]
+    pub fn lane_a_row(chain_id: u64) -> crate::consensus::ldf::sig::BpqsRow {
+        use crate::core::chain_config::Network;
+        if chain_id == Network::Mainnet.chain_id().value()
+            || chain_id == Network::Testnet.chain_id().value()
+        {
+            crate::consensus::ldf::sig::BpqsRow::L5
+        } else {
+            crate::consensus::ldf::sig::BpqsRow::TestFast
+        }
+    }
+
+    /// Blocks per lane A BPQS epoch: one checkpoint, so each checkpoint
+    /// height has its own one-time key.
+    #[must_use]
+    pub const fn lane_a_window(&self) -> u64 {
+        self.checkpoint_blocks
+    }
+
     /// Committee seats for a work lane of `members` members:
     /// `min(work_committee_seats, 2 × members)`, and at least
     /// `min(work_committee_min_seats, 2 × members)`.

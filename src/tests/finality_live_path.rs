@@ -68,7 +68,7 @@ fn make_snapshot(n: usize, epoch: u64, stake_each: u64) -> (ValidatorSetSnapshot
                 stake: stake_each,
                 bls_public_key: pk_bytes,
                 pop_signature: pop_sig,
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }
         })
         .collect();

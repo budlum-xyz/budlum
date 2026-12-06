@@ -119,7 +119,7 @@ Budlum uses a trait-based storage abstraction (`BlockchainStorage`) currently im
   - `BLOCK:<hash>`: Full block data.
   - `DOMAIN:<id>`: Domain configuration and state.
   - `DOMAIN_COMMITMENT:<id>:<height>:<seq>`: Archived commitments.
-  - `QC_BLOB:<height>`: Quorum Certificate blobs.
+  - `LDF_CERT:<height>`: LDF certificates (both lanes) of checkpoints.
   - `FINALITY_CERT:<height>`: Finality certificates.
   - `GLOBAL_HEADER:<height>`: Global settlement headers.
 

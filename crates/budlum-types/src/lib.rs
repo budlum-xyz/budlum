@@ -24,7 +24,7 @@
 //! core needs to sign its first message: the validator class with its per-class
 //! windows ([`class`]) and the presence preimage, message, signal and network
 //! hint ([`presence`], section 7.8).
-//! The transaction, signature, handoff-certificate, checkpoint-certificate and
+//! The transaction, signature, checkpoint-certificate and
 //! B.U.D. symbol/share/proof types follow in later slices of the same
 //! package; each move has to keep the wire shape byte-identical, so they move
 //! one at a time rather than together.
@@ -37,7 +37,6 @@
 
 pub mod checkpoint;
 pub mod class;
-pub mod handoff;
 pub mod presence;
 
 pub use class::{

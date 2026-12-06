@@ -2,7 +2,8 @@
 
 use crate::chain::blockchain::Blockchain;
 use crate::chain::finality::{FinalityCert, Precommit, Prevote};
-use crate::consensus::qc::{QcBlob, QcFaultProof};
+use crate::consensus::ldf::aggregate::LdfAttestation;
+use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::transaction::Transaction;
@@ -100,11 +101,11 @@ pub enum ChainCommand {
     MempoolContains(String, oneshot::Sender<bool>),
     HandleFinalityCert(FinalityCert, oneshot::Sender<Result<(), String>>),
     /// Sync over a pruned window: blocks, the certificate that ends
-    /// them and its ML-DSA-65 QC.
+    /// them and its LDF certificate.
     ImportPrunedSegment(
         Vec<Block>,
         Box<FinalityCert>,
-        Box<crate::consensus::qc::QcBlob>,
+        Box<LdfCertificate>,
         oneshot::Sender<Result<usize, String>>,
     ),
     HandlePrevote(Prevote, oneshot::Sender<Result<(), String>>),
@@ -120,8 +121,15 @@ pub enum ChainCommand {
         sig_bls: Vec<u8>,
         response: oneshot::Sender<bool>,
     },
-    ImportQcBlob(QcBlob, oneshot::Sender<Result<(), String>>),
-    HandleQcFaultProof(QcFaultProof, oneshot::Sender<Result<(), String>>),
+    ImportLdfCertificate(Box<LdfCertificate>, oneshot::Sender<Result<(), String>>),
+    /// One lane attestation from the wire; answers the certificate it
+    /// completed, if any.
+    HandleLdfAttestation(
+        Box<LdfAttestation>,
+        oneshot::Sender<Result<Option<LdfCertificate>, String>>,
+    ),
+    /// This node's lane B attestation of the checkpoint at the height.
+    ProduceLaneBAttestation(u64, oneshot::Sender<Option<LdfAttestation>>),
     SubmitSlashingEvidence(
         crate::consensus::pos::SlashingEvidence,
         oneshot::Sender<Result<(), String>>,
@@ -159,7 +167,7 @@ pub enum ChainCommand {
     GetChainInfo(oneshot::Sender<String>),
     GetLocator(oneshot::Sender<Vec<String>>),
     FindCommonHeight(Vec<String>, oneshot::Sender<Option<u64>>),
-    GetQcBlob(u64, oneshot::Sender<Option<crate::consensus::qc::QcBlob>>),
+    GetLdfCertificate(u64, oneshot::Sender<Option<LdfCertificate>>),
     GetFinalityCert(
         u64,
         oneshot::Sender<Option<crate::chain::finality::FinalityCert>>,
@@ -857,7 +865,7 @@ impl ChainHandle {
         &self,
         blocks: Vec<Block>,
         cert: FinalityCert,
-        qc: crate::consensus::qc::QcBlob,
+        ldf: LdfCertificate,
     ) -> Result<usize, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -865,7 +873,7 @@ impl ChainHandle {
             .send(ChainCommand::ImportPrunedSegment(
                 blocks,
                 Box::new(cert),
-                Box::new(qc),
+                Box::new(ldf),
                 res_tx,
             ))
             .await;
@@ -971,23 +979,42 @@ impl ChainHandle {
         rx.await.unwrap_or(0)
     }
 
-    pub async fn import_qc_blob(&self, blob: QcBlob) -> Result<(), String> {
+    pub async fn import_ldf_certificate(&self, cert: LdfCertificate) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::ImportQcBlob(blob, res_tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::ImportLdfCertificate(Box::new(cert), res_tx))
+            .await;
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
-    pub async fn handle_qc_fault_proof(&self, proof: QcFaultProof) -> Result<(), String> {
+    /// Feed one lane attestation from the wire; the certificate it completed,
+    /// if any.
+    pub async fn handle_ldf_attestation(
+        &self,
+        att: LdfAttestation,
+    ) -> Result<Option<LdfCertificate>, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::HandleQcFaultProof(proof, res_tx))
+            .send(ChainCommand::HandleLdfAttestation(Box::new(att), res_tx))
             .await;
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// This node's lane B attestation of the checkpoint at `height`, when it
+    /// sits on the work-lane committee.
+    pub async fn produce_lane_b_attestation(&self, height: u64) -> Option<LdfAttestation> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::ProduceLaneBAttestation(height, res_tx))
+            .await;
+        res_rx.await.unwrap_or(None)
     }
 
     pub async fn submit_slashing_evidence(
@@ -1126,9 +1153,12 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub async fn get_qc_blob(&self, height: u64) -> Option<crate::consensus::qc::QcBlob> {
+    pub async fn get_ldf_certificate(&self, height: u64) -> Option<LdfCertificate> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetQcBlob(height, tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfCertificate(height, tx))
+            .await;
         rx.await.unwrap_or(None)
     }
 
@@ -2736,8 +2766,8 @@ impl ChainActor {
                     let state = self.blockchain.get_aggregator_state();
                     let _ = tx.send(state);
                 }
-                ChainCommand::ImportPrunedSegment(blocks, cert, qc, res_tx) => {
-                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &qc);
+                ChainCommand::ImportPrunedSegment(blocks, cert, ldf, res_tx) => {
+                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &ldf);
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::HandleFinalityCert(cert, res_tx) => {
@@ -2805,19 +2835,22 @@ impl ChainActor {
                     );
                     let _ = response.send(result);
                 }
-                ChainCommand::ImportQcBlob(blob, res_tx) => {
-                    let res = self.blockchain.import_qc_blob(blob).map_err(|e| e.clone());
+                ChainCommand::ImportLdfCertificate(cert, res_tx) => {
+                    let res = self.blockchain.import_ldf_certificate(*cert);
                     if res.is_ok() {
                         self.blockchain.start_pending_finality_round();
                     }
                     let _ = res_tx.send(res);
                 }
-                ChainCommand::HandleQcFaultProof(proof, res_tx) => {
-                    let _ = res_tx.send(
-                        self.blockchain
-                            .handle_qc_fault_proof(proof)
-                            .map_err(|e| e.clone()),
-                    );
+                ChainCommand::HandleLdfAttestation(att, res_tx) => {
+                    let res = self.blockchain.handle_ldf_attestation(*att);
+                    if matches!(res, Ok(Some(_))) {
+                        self.blockchain.start_pending_finality_round();
+                    }
+                    let _ = res_tx.send(res);
+                }
+                ChainCommand::ProduceLaneBAttestation(height, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_lane_b_attestation(height));
                 }
                 ChainCommand::SubmitSlashingEvidence(evidence, res_tx) => {
                     let _ = res_tx.send(self.blockchain.submit_slashing_evidence(evidence));
@@ -2907,9 +2940,8 @@ impl ChainActor {
                 ChainCommand::FindCommonHeight(locator, tx) => {
                     let _ = tx.send(self.blockchain.find_common_height(&locator));
                 }
-                ChainCommand::GetQcBlob(height, tx) => {
-                    let res = self.blockchain.get_qc_blob(height);
-                    let _ = tx.send(res);
+                ChainCommand::GetLdfCertificate(height, tx) => {
+                    let _ = tx.send(self.blockchain.get_ldf_certificate(height));
                 }
                 ChainCommand::GetFinalityCert(height, tx) => {
                     let res = self

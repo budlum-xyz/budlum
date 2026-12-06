@@ -191,7 +191,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         vrf_public_key: registration.vrf_public_key.clone(),
                         bls_public_key: registration.bls_public_key.clone(),
                         pop_signature: registration.pop_signature.clone(),
-                        pq_public_key: registration.pq_public_key.clone(),
+                        lane_key: registration.lane_key.clone(),
                     },
                 )),
             ),
@@ -1262,7 +1262,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         vrf_public_key: payload.vrf_public_key,
                         bls_public_key: payload.bls_public_key,
                         pop_signature: payload.pop_signature,
-                        pq_public_key: payload.pq_public_key,
+                        lane_key: payload.lane_key,
                     },
                 )
             }
@@ -2534,7 +2534,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 voter_id,
                 sig_bls,
                 auth_sig,
-                pq_sig,
+                lane_sig,
             } => pb::proto_network_message::Payload::Precommit(pb::ProtoPrecommit {
                 epoch: *epoch,
                 checkpoint_height: *checkpoint_height,
@@ -2542,7 +2542,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 voter_id: voter_id.clone(),
                 sig_bls: sig_bls.clone(),
                 auth_sig: auth_sig.clone(),
-                pq_sig: pq_sig.clone(),
+                lane_sig: lane_sig.clone(),
             }),
             NetworkMessage::FinalityCert {
                 epoch,
@@ -2597,35 +2597,43 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     },
                 },
             ),
-            NetworkMessage::GetQcBlob {
+            NetworkMessage::GetLdfCertificate {
                 epoch,
                 checkpoint_height,
                 chunk_index,
-            } => pb::proto_network_message::Payload::GetQcBlob(pb::ProtoGetQcBlob {
-                epoch: *epoch,
-                checkpoint_height: *checkpoint_height,
-                chunk_index: *chunk_index,
-            }),
-            NetworkMessage::QcBlobResponse {
+            } => {
+                pb::proto_network_message::Payload::GetLdfCertificate(pb::ProtoGetLdfCertificate {
+                    epoch: *epoch,
+                    checkpoint_height: *checkpoint_height,
+                    chunk_index: *chunk_index,
+                })
+            }
+            NetworkMessage::LdfCertificateResponse {
                 epoch,
                 checkpoint_height,
                 checkpoint_hash,
-                blob_data,
+                certificate_data,
                 found,
                 chunk_index,
                 chunk_count,
-            } => pb::proto_network_message::Payload::QcBlobResponse(pb::ProtoQcBlobResponse {
-                epoch: *epoch,
-                checkpoint_height: *checkpoint_height,
-                checkpoint_hash: checkpoint_hash.clone(),
-                blob_data: blob_data.clone(),
-                found: *found,
-                chunk_index: *chunk_index,
-                chunk_count: *chunk_count,
-            }),
-            NetworkMessage::QcFaultProof { proof_data } => {
-                pb::proto_network_message::Payload::QcFaultProof(pb::ProtoQcFaultProof {
-                    proof_data: proof_data.clone(),
+            } => pb::proto_network_message::Payload::LdfCertificateResponse(
+                pb::ProtoLdfCertificateResponse {
+                    epoch: *epoch,
+                    checkpoint_height: *checkpoint_height,
+                    checkpoint_hash: checkpoint_hash.clone(),
+                    certificate_data: certificate_data.clone(),
+                    found: *found,
+                    chunk_index: *chunk_index,
+                    chunk_count: *chunk_count,
+                },
+            ),
+            NetworkMessage::LdfAttestation(att) => {
+                pb::proto_network_message::Payload::LdfAttestation(pb::ProtoLdfAttestation {
+                    lane: u32::from(att.lane.tag()),
+                    checkpoint_height: att.checkpoint_height,
+                    subject_digest: att.subject_digest.to_vec(),
+                    member: att.member.to_vec(),
+                    signature: att.signature.clone(),
                 })
             }
             NetworkMessage::DomainCommitment(commitment) => {
@@ -2801,7 +2809,7 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 voter_id: v.voter_id,
                 sig_bls: v.sig_bls,
                 auth_sig: v.auth_sig,
-                pq_sig: v.pq_sig,
+                lane_sig: v.lane_sig,
             }),
             pb::proto_network_message::Payload::FinalityCert(f) => Ok(Self::FinalityCert {
                 epoch: f.epoch,
@@ -2850,23 +2858,57 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     seat_table_version: f.seat_table_version,
                 })
             }
-            pb::proto_network_message::Payload::GetQcBlob(q) => Ok(Self::GetQcBlob {
-                epoch: q.epoch,
-                checkpoint_height: q.checkpoint_height,
-                chunk_index: q.chunk_index,
-            }),
-            pb::proto_network_message::Payload::QcBlobResponse(q) => Ok(Self::QcBlobResponse {
-                epoch: q.epoch,
-                checkpoint_height: q.checkpoint_height,
-                checkpoint_hash: q.checkpoint_hash,
-                blob_data: q.blob_data,
-                found: q.found,
-                chunk_index: q.chunk_index,
-                chunk_count: q.chunk_count,
-            }),
-            pb::proto_network_message::Payload::QcFaultProof(p) => Ok(Self::QcFaultProof {
-                proof_data: p.proof_data,
-            }),
+            pb::proto_network_message::Payload::GetLdfCertificate(q) => {
+                Ok(Self::GetLdfCertificate {
+                    epoch: q.epoch,
+                    checkpoint_height: q.checkpoint_height,
+                    chunk_index: q.chunk_index,
+                })
+            }
+            pb::proto_network_message::Payload::LdfCertificateResponse(q) => {
+                if q.certificate_data.len() > crate::consensus::ldf::wire::LDF_CHUNK_BYTES {
+                    return Err("LDF certificate chunk exceeds the chunk size".into());
+                }
+                Ok(Self::LdfCertificateResponse {
+                    epoch: q.epoch,
+                    checkpoint_height: q.checkpoint_height,
+                    checkpoint_hash: q.checkpoint_hash,
+                    certificate_data: q.certificate_data,
+                    found: q.found,
+                    chunk_index: q.chunk_index,
+                    chunk_count: q.chunk_count,
+                })
+            }
+            pb::proto_network_message::Payload::LdfAttestation(a) => {
+                use crate::consensus::ldf::sig::Lane;
+                let lane = if a.lane == u32::from(Lane::A.tag()) {
+                    Lane::A
+                } else if a.lane == u32::from(Lane::B.tag()) {
+                    Lane::B
+                } else {
+                    return Err(format!("unknown lane tag {}", a.lane));
+                };
+                if a.signature.len() > crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES {
+                    return Err("lane signature exceeds the largest lane signature".into());
+                }
+                let subject_digest: [u8; 32] = a
+                    .subject_digest
+                    .try_into()
+                    .map_err(|_| "subject digest must be 32 bytes".to_string())?;
+                let member: [u8; 32] = a
+                    .member
+                    .try_into()
+                    .map_err(|_| "lane member id must be 32 bytes".to_string())?;
+                Ok(Self::LdfAttestation(
+                    crate::consensus::ldf::aggregate::LdfAttestation {
+                        lane,
+                        checkpoint_height: a.checkpoint_height,
+                        subject_digest,
+                        member,
+                        signature: a.signature,
+                    },
+                ))
+            }
             pb::proto_network_message::Payload::DomainCommitment(c) => {
                 let commitment = decode_bounded_json(&c.data, "domain commitment payload")?;
                 Ok(Self::DomainCommitment(commitment))
@@ -3203,7 +3245,7 @@ mod tests {
                     vrf_public_key: vec![1; 32],
                     bls_public_key: vec![2; 96],
                     pop_signature: vec![3; 48],
-                    pq_public_key: vec![4; 64],
+                    lane_key: vec![4; 64],
                 },
             ),
             TransactionType::AiOperatorBond,
@@ -3640,24 +3682,31 @@ mod tests {
     }
 
     #[test]
-    fn test_qc_fault_proof_message_conversion() {
-        let proof_data = br#"{"version":1}"#.to_vec();
-        let msg = NetworkMessage::QcFaultProof {
-            proof_data: proof_data.clone(),
+    fn ldf_attestation_message_round_trips_and_refuses_bad_fields() {
+        let att = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: crate::consensus::ldf::sig::Lane::B,
+            checkpoint_height: 50,
+            subject_digest: [3; 32],
+            member: [4; 32],
+            signature: vec![5; 64],
         };
-
+        let msg = NetworkMessage::LdfAttestation(att.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
-        let decoded_msg =
-            NetworkMessage::try_from(proto_msg).expect("Failed to decode QcFaultProof message");
-
-        match decoded_msg {
-            NetworkMessage::QcFaultProof {
-                proof_data: decoded,
-            } => {
-                assert_eq!(decoded, proof_data);
-            }
-            _ => panic!("Expected QcFaultProof message"),
+        match NetworkMessage::try_from(proto_msg).expect("decodes") {
+            NetworkMessage::LdfAttestation(decoded) => assert_eq!(decoded, att),
+            _ => panic!("Expected LdfAttestation message"),
         }
+        let mut bad = pb::ProtoNetworkMessage::from(&msg);
+        if let Some(pb::proto_network_message::Payload::LdfAttestation(a)) = bad.payload.as_mut() {
+            a.lane = 7;
+        }
+        assert!(NetworkMessage::try_from(bad).is_err());
+        let mut short = pb::ProtoNetworkMessage::from(&msg);
+        if let Some(pb::proto_network_message::Payload::LdfAttestation(a)) = short.payload.as_mut()
+        {
+            a.member = vec![1; 31];
+        }
+        assert!(NetworkMessage::try_from(short).is_err());
     }
 
     #[test]
@@ -3942,11 +3991,10 @@ mod tests {
     }
 
     #[test]
-    fn qc_fault_proof_decode_rejects_oversized_payload_before_json_parse() {
+    fn nested_json_decode_rejects_oversized_payload_before_json_parse() {
         let oversized = vec![b' '; MAX_WIRE_NESTED_PAYLOAD_BYTES + 1];
-        let err =
-            decode_bounded_json::<crate::consensus::qc::QcFaultProof>(&oversized, "qc fault proof")
-                .unwrap_err();
+        let err = decode_bounded_json::<crate::domain::DomainCommitment>(&oversized, "payload")
+            .unwrap_err();
         assert!(
             err.contains("exceeds size limit"),
             "expected size limit refusal, got: {err}"

@@ -2490,7 +2490,7 @@ jobs:
       # reached this step. It failed with `Could not find protoc` from build.rs.
       - name: Install protoc
         run: python3 .github/scripts/install_protoc.py
-      # the size, QC blob and daily traffic tables of docs/pq/MEASUREMENTS.md come
+      # the size, LDF certificate and daily traffic tables of docs/pq/MEASUREMENTS.md come
       # from the node library (examples/pq_measure.rs) and must be current. The timings
       # depend on the machine: they are produced here and uploaded, never compared.
       - name: are the post-quantum measurement tables current + timings artifact
@@ -2790,7 +2790,7 @@ jobs:
       # A test name is the claim a reader trusts when counting coverage.
       # `pow_empty_block_rejected_by_validation` asserted is_some();
       # `pos_double_producer_address_rejected` asserted both blocks succeed;
-      # the four qcblob_quorum tests never called import_qc_blob at all.
+      # four quorum tests once never called the import function they named.
       - name: do tests claiming refusal assert the refusal + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- rejection-tests-assert-rejection --self-test

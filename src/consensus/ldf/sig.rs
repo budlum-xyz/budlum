@@ -74,7 +74,44 @@ pub enum LaneSigError {
     Rejected,
 }
 
+/// The largest encoded lane key: an LMS public key with its prefixes.
+pub const MAX_LANE_KEY_BYTES: usize = 128;
+
 impl LaneKey {
+    /// The canonical encoding a validator registration and the state carry.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        use bincode::Options;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(self)
+            .unwrap_or_default()
+    }
+
+    /// Decode a lane key.
+    ///
+    /// # Errors
+    ///
+    /// [`LaneSigError::Malformed`] when the bytes are not one lane key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LaneSigError> {
+        use bincode::Options;
+        if bytes.is_empty() || bytes.len() > MAX_LANE_KEY_BYTES {
+            return Err(LaneSigError::Malformed("lane key length"));
+        }
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_LANE_KEY_BYTES as u64)
+            .deserialize(bytes)
+            .map_err(|_| LaneSigError::Malformed("lane key"))
+    }
+
+    /// Whether `bytes` decode to one lane A (BPQS) key, the key a
+    /// validator registers.
+    #[must_use]
+    pub fn is_lane_a(bytes: &[u8]) -> bool {
+        Self::from_bytes(bytes).is_ok_and(|key| key.lane() == Lane::A)
+    }
+
     /// The lane this key signs for.
     #[must_use]
     pub const fn lane(&self) -> Lane {
@@ -213,6 +250,19 @@ impl LaneSigner {
             .map_err(|e| format!("{e:?}"))
     }
 
+    /// The lane A signer of `row` derived from `seed`. Production keys come
+    /// from [`BpqsRow::L5`]; the test row exists for tests only.
+    ///
+    /// # Errors
+    ///
+    /// The BPQS key generation error, as text.
+    pub fn lane_a(row: BpqsRow, seed: [u8; 32], window: u64) -> Result<Self, String> {
+        match row {
+            BpqsRow::L5 => Self::bpqs_l5(seed, window),
+            BpqsRow::TestFast => Self::bpqs_test(seed, window),
+        }
+    }
+
     /// A lane B signer that has never signed.
     #[must_use]
     pub fn lms(height: LmsHeight, seed: [u8; 32], identifier: [u8; 16]) -> Self {
@@ -281,5 +331,9 @@ mod tests {
         assert!(ka.verify(10, b"subject", &sb).is_err());
         assert!(kb.verify(10, b"subject", &sa).is_err());
         assert_ne!(ka.digest(), kb.digest());
+        assert_eq!(LaneKey::from_bytes(&ka.to_bytes()), Ok(ka.clone()));
+        assert_eq!(LaneKey::from_bytes(&kb.to_bytes()), Ok(kb));
+        assert!(LaneKey::from_bytes(&[]).is_err());
+        assert!(LaneKey::from_bytes(&[9; 40]).is_err());
     }
 }

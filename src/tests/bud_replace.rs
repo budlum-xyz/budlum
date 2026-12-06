@@ -651,7 +651,7 @@ fn bud_object_replacement_is_the_signed_door_path() {
     for v in [FULL_A, FULL_B, FULL_C] {
         let v_addr = Address::from([v; 32]);
         state.add_validator(v_addr, 100_000);
-        state.get_validator_mut(&v_addr).unwrap().pq_public_key =
+        state.get_validator_mut(&v_addr).unwrap().lane_key =
             ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap();
     }
     let (record, shares) = upload(b"the door carries the replacement");
@@ -736,7 +736,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
         let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[v; 32]).unwrap();
         state.add_validator(v_addr, 100_000);
         let info = state.get_validator_mut(&v_addr).unwrap();
-        info.pq_public_key = pk.clone();
+        info.lane_key = pk.clone();
         let reg = crate::validators::ValidatorRegistration {
             owner: v_addr,
             class: crate::validators::ValidatorClass::Full,
@@ -745,7 +745,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
             bls_pop: vec![v; crate::validators::BLS_POP_LEN],
             seat: Some(crate::validators::SeatFields {
                 vrf_key: vec![v; 32],
-                pq_vote_key: pk,
+                lane_key: pk,
                 leader_commitment: crate::validators::LeaderCommitment {
                     commitment: [v; 32],
                     length: 16,

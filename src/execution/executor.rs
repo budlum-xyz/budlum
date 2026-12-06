@@ -845,7 +845,7 @@ impl Executor {
                 validator.vrf_public_key = registration.vrf_public_key.clone();
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
-                validator.pq_public_key = registration.pq_public_key.clone();
+                validator.lane_key = registration.lane_key.clone();
                 let self_bond = validator.stake.saturating_sub(delegated_stake);
                 // Same jail, suspension, and self-bond rule as the stake paths:
                 // registering consensus keys cannot lift a penalty or shield a
@@ -4535,14 +4535,14 @@ impl Executor {
                             let key_opt = match state.get_validator(&v_addr) {
                                 Some(v) => {
                                     if v.active && !v.slashed && !v.jailed && v.stake > 0 {
-                                        if v.pq_public_key.is_empty() {
+                                        if v.lane_key.is_empty() {
                                             state
                                                 .validator_directory
                                                 .get(&v_addr)
                                                 .filter(|r| !r.operator_key.is_empty())
                                                 .map(|r| r.operator_key.clone())
                                         } else {
-                                            Some(v.pq_public_key.clone())
+                                            Some(v.lane_key.clone())
                                         }
                                     } else {
                                         None
@@ -4580,8 +4580,8 @@ impl Executor {
                             {
                                 continue;
                             }
-                            let key = if !v.pq_public_key.is_empty() {
-                                v.pq_public_key.clone()
+                            let key = if !v.lane_key.is_empty() {
+                                v.lane_key.clone()
                             } else if let Some(rec) = state.validator_directory.get(v_addr) {
                                 rec.operator_key.clone()
                             } else {
@@ -7017,7 +7017,7 @@ mod tests {
         if let Some(v) = state.get_validator_mut(&validator) {
             v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
-            v.pq_public_key = vec![0xCC; 64];
+            v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
             assert!(v.is_consensus_ready());
         }
@@ -7072,7 +7072,7 @@ mod tests {
         if let Some(v) = state.get_validator_mut(&validator) {
             v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
-            v.pq_public_key = vec![0xCC; 64];
+            v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
         }
         state.sync_validator_registration_with_floor(&validator, base_stake);
@@ -7614,7 +7614,7 @@ mod tests {
                     bls_pop: vec![0x33; 48],
                     seat: Some(SeatFields {
                         vrf_key: vec![0x44; 32],
-                        pq_vote_key: vec![0x55; 32],
+                        lane_key: vec![0x55; 32],
                         leader_commitment: LeaderCommitment {
                             commitment: [0x66; 32],
                             length: 10,

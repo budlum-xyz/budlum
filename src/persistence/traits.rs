@@ -1,6 +1,6 @@
 use crate::chain::finality::FinalityCert;
+use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::Checkpoint;
-use crate::consensus::qc::QcBlob;
 use crate::core::account::Account;
 use crate::core::address::Address;
 use crate::core::block::{Block, BlockHeader};
@@ -78,17 +78,17 @@ pub trait BlockchainStorage: Send + Sync {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn save_qc_blob(&self, height: u64, blob: &QcBlob) -> std::io::Result<()>;
+    fn save_ldf_certificate(&self, height: u64, cert: &LdfCertificate) -> std::io::Result<()>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn get_qc_blob(&self, height: u64) -> std::io::Result<Option<QcBlob>>;
+    fn get_ldf_certificate(&self, height: u64) -> std::io::Result<Option<LdfCertificate>>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn delete_qc_blob(&self, height: u64) -> std::io::Result<()>;
+    fn delete_ldf_certificate(&self, height: u64) -> std::io::Result<()>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused

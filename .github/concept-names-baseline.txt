@@ -15,16 +15,16 @@ GT-1|0|0
 Gonca|0|0
 Graft|2|5
 Gövde|0|0
-Kiragi|6|16
+Kiragi|5|15
 Liquid storage|0|0
 Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
 PUL|12|98
 Pollen|60|702
-Regeneration|23|100
+Regeneration|22|98
 Sera|0|0
 Tarif|11|21
 Universal Gateway|0|0
 Vault (SocialFi)|7|152
-budlumxyz|25|204
+budlumxyz|25|203

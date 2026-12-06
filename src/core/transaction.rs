@@ -495,7 +495,9 @@ pub struct ConsensusKeyRegistration {
     pub vrf_public_key: Vec<u8>,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
-    pub pq_public_key: Vec<u8>,
+    /// The validator's lane A key ([`crate::consensus::ldf::sig::LaneKey`],
+    /// a BPQS SHAKE-256 epoch-tree root), in its canonical encoding.
+    pub lane_key: Vec<u8>,
 }
 
 impl ConsensusKeyRegistration {
@@ -517,13 +519,27 @@ impl ConsensusKeyRegistration {
             stake: 0,
             bls_public_key: self.bls_public_key.clone(),
             pop_signature: self.pop_signature.clone(),
-            pq_public_key: self.pq_public_key.clone(),
+            lane_key: self.lane_key.clone(),
         };
         if !crate::chain::finality::verify_pop(&entry, chain_id) {
             return Err("BLS public key or RFC 9380 proof of possession is invalid".into());
         }
-        crate::crypto::primitives::PqKeyPair::validate_public_key(&self.pq_public_key)
-            .map_err(|error| error.to_string())?;
+        let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&self.lane_key)
+            .map_err(|e| format!("lane key does not decode: {e:?}"))?;
+        if key.lane() != crate::consensus::ldf::sig::Lane::A {
+            return Err("a validator registers a lane A (BPQS) key".into());
+        }
+        let production_network = chain_id
+            == crate::core::chain_config::Network::Mainnet
+                .chain_id()
+                .value()
+            || chain_id
+                == crate::core::chain_config::Network::Testnet
+                    .chain_id()
+                    .value();
+        if production_network && !key.is_production() {
+            return Err("testnet and mainnet accept only the production BPQS row".into());
+        }
         Ok(())
     }
 }
@@ -2422,7 +2438,7 @@ impl Transaction {
                     || registration.vrf_public_key.len() != 32
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
-                    || registration.pq_public_key.is_empty()
+                    || registration.lane_key.is_empty()
                 {
                     debug!("Consensus key registration payload shape is invalid");
                     return false;
@@ -3474,7 +3490,7 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
         Some(seat) => {
             put_u8(out, 1);
             put_bytes(out, &seat.vrf_key);
-            put_bytes(out, &seat.pq_vote_key);
+            put_bytes(out, &seat.lane_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
         }
@@ -3760,7 +3776,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_bytes(out, &registration.vrf_public_key);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
-            put_bytes(out, &registration.pq_public_key);
+            put_bytes(out, &registration.lane_key);
         }
         TransactionType::NftBoost { nft_id, amount } => {
             put_u64(out, *nft_id);
@@ -4325,6 +4341,19 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u8(out, 11);
             put_fixed(out, root);
             put_u64(out, *entry_count);
+        }
+        SettlementTx::LdfCertificate(cert) => {
+            put_u8(out, 12);
+            let bytes = cert
+                .to_wire()
+                .unwrap_or_else(|_| b"budlum/ldf-certificate/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::DeepLock(lock) => {
+            put_u8(out, 13);
+            let bytes = bincode::serialize(lock.as_ref())
+                .unwrap_or_else(|_| b"budlum/deep-lock/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
         }
     }
 }
@@ -7261,7 +7290,7 @@ mod v29_signing_tests {
             vrf_public_key: vec![1; 32],
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
-            pq_public_key: vec![4; 64],
+            lane_key: vec![4; 64],
         };
         let mut tx = signed_variant(TransactionType::RegisterConsensusKeys(registration));
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {

@@ -521,7 +521,7 @@ pub struct Validator {
     #[serde(default)]
     pub pop_signature: Vec<u8>,
     #[serde(default)]
-    pub pq_public_key: Vec<u8>,
+    pub lane_key: Vec<u8>,
     /// Shared security restaked weight: written only by
     /// `settlement::shared_security::apply_restaked_weights` at the epoch
     /// boundary, already capped. Zero for a validator with no allocation.
@@ -564,7 +564,7 @@ impl Validator {
             vrf_public_key: Vec::new(),
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
             restaked_weight: 0,
             hcle: None,
             roles,
@@ -646,7 +646,7 @@ impl Validator {
     pub fn has_consensus_keys(&self) -> bool {
         !self.vrf_public_key.is_empty()
             && !self.bls_public_key.is_empty()
-            && !self.pq_public_key.is_empty()
+            && !self.lane_key.is_empty()
     }
 
     /// Full readiness gate for entering the active consensus set.
@@ -693,8 +693,8 @@ impl Validator {
         if self.pop_signature.is_empty() {
             missing.push("pop_signature");
         }
-        if self.pq_public_key.is_empty() {
-            missing.push("pq_public_key");
+        if self.lane_key.is_empty() {
+            missing.push("lane_key");
         }
         missing
     }
@@ -2334,10 +2334,7 @@ impl AccountState {
             if !validator.is_consensus_ready()
                 || !validator.verify_pop_is_valid(chain_id)
                 || schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_err()
-                || crate::crypto::primitives::PqKeyPair::validate_public_key(
-                    &validator.pq_public_key,
-                )
-                .is_err()
+                || !crate::consensus::ldf::sig::LaneKey::is_lane_a(&validator.lane_key)
             {
                 return Err(format!(
                     "Active validator {} has incomplete or invalid consensus keys",
@@ -2355,7 +2352,7 @@ impl AccountState {
                 Some(&validator.vrf_public_key),
                 &validator.bls_public_key,
                 &validator.pop_signature,
-                &validator.pq_public_key,
+                &validator.lane_key,
             );
         }
         Ok(hex::encode(hasher.finalize()))
@@ -2494,48 +2491,28 @@ impl AccountState {
         distributions
     }
 
-    /// Hold the ML-DSA-65 half of a V7 validator transaction to the key the
-    /// validator registered.
+    /// Refuse a validator transaction signed in the composite validator
+    /// suite.
     ///
-    /// The stateless verifier only knows that the Ed25519 half is the sender
-    /// and that both halves signed. Without this check an attacker who can
-    /// forge the Ed25519 half would pair it with an ML-DSA-65 key of its own.
-    /// Once `RegisterConsensusKeys` recorded a key, only that key signs.
-    /// Before it there is nothing to hold the halves to: an unregistered
-    /// pair is chosen by whoever presents it, so a self-signed stake
-    /// attestation binds the transaction to no identity the chain trusts,
-    /// and a registration of "the key it signs with" is a tautology, not a
-    /// claim. An unregistered sender therefore cannot present a V7
-    /// validator transaction at all: enrolment goes through the
-    /// Ed25519-authorised path `bud validator join` sends (testnet), or
-    /// through the genesis ceremony (mainnet).
+    /// A validator's registered post-quantum key is its lane A key, a
+    /// stateful BPQS key that signs checkpoint subjects and nothing else; no
+    /// ML-DSA-65 half of a transaction can be held to it. Validator
+    /// transactions are therefore Ed25519-authorised (`bud validator join`,
+    /// or the genesis ceremony on mainnet), and the post-quantum guarantee
+    /// of the chain comes from the LDF certificate over every checkpoint.
     ///
     /// # Errors
     ///
-    /// A message naming the mismatch, or the refusal of an unregistered
-    /// validator transaction.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// The refusal of a composite validator transaction.
     pub fn check_validator_v7_binding(&self, tx: &Transaction) -> Result<(), String> {
-        let Some(pq) = tx.v7_validator_pq_key() else {
-            return Ok(());
-        };
-        let registered = self
-            .validators
-            .get(&tx.from)
-            .map(|v| v.pq_public_key.as_slice())
-            .filter(|key| !key.is_empty());
-        match registered {
-            Some(key) if key == pq.as_slice() => Ok(()),
-            Some(_) => Err(
-                "the ML-DSA-65 key of this validator transaction is not the registered one".into(),
-            ),
-            None => Err(
-                "a validator with no registered ML-DSA-65 key cannot authorise a V7 \
-                 validator transaction; enrol through the Ed25519-authorised path or the \
-                 genesis ceremony"
+        if tx.v7_validator_pq_key().is_some() {
+            return Err(
+                "a validator transaction is Ed25519-authorised; the composite validator \
+                 suite carries no key the chain holds"
                     .into(),
-            ),
+            );
         }
+        Ok(())
     }
 
     /// Validate a claimed transaction of a block whose claim frame was
@@ -3818,7 +3795,7 @@ impl AccountState {
                     stake: 0,
                     bls_public_key: registration.bls_key.clone(),
                     pop_signature: registration.bls_pop.clone(),
-                    pq_public_key: Vec::new(),
+                    lane_key: Vec::new(),
                 };
                 if !crate::chain::finality::verify_pop(&entry, tx.chain_id) {
                     return Err(refuse(
@@ -3971,7 +3948,7 @@ impl AccountState {
             vrf_public_key: seat.vrf_key.clone(),
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
-            pq_public_key: seat.pq_vote_key.clone(),
+            lane_key: seat.lane_key.clone(),
         }
         .validate(*owner, chain_id)
         .map_err(|message| crate::validators::ValidatorError {
@@ -4027,7 +4004,7 @@ impl AccountState {
         validator.vrf_public_key = seat.vrf_key.clone();
         validator.bls_public_key = bls_key.to_vec();
         validator.pop_signature = bls_pop.to_vec();
-        validator.pq_public_key = seat.pq_vote_key.clone();
+        validator.lane_key = seat.lane_key.clone();
         validator.active = validator.stake >= floor
             && validator.is_consensus_ready()
             && validator.verify_pop_is_valid(chain_id)
@@ -6163,7 +6140,7 @@ impl AccountState {
                 Some(&val.vrf_public_key),
                 &val.bls_public_key,
                 &val.pop_signature,
-                &val.pq_public_key,
+                &val.lane_key,
             );
             if val.restaked_weight != 0 {
                 h.update(b"restaked_weight_v1");
@@ -8562,7 +8539,7 @@ mod c3_validator_readiness_tests {
         assert!(missing.contains(&"vrf_public_key"));
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
-        assert!(missing.contains(&"pq_public_key"));
+        assert!(missing.contains(&"lane_key"));
     }
 
     #[test]
@@ -8571,7 +8548,7 @@ mod c3_validator_readiness_tests {
         v.vrf_public_key = vec![1, 2, 3, 4];
         v.bls_public_key = vec![5, 6, 7, 8];
         assert!(!v.has_consensus_keys());
-        assert!(v.missing_consensus_keys().contains(&"pq_public_key"));
+        assert!(v.missing_consensus_keys().contains(&"lane_key"));
     }
 
     #[test]
@@ -8583,7 +8560,7 @@ mod c3_validator_readiness_tests {
         assert_eq!(missing.len(), 3);
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
-        assert!(missing.contains(&"pq_public_key"));
+        assert!(missing.contains(&"lane_key"));
     }
 
     #[test]
@@ -8592,7 +8569,7 @@ mod c3_validator_readiness_tests {
         v.vrf_public_key = vec![1; 32];
         v.bls_public_key = vec![2; 48];
         v.pop_signature = vec![3; 64];
-        v.pq_public_key = vec![4; 32];
+        v.lane_key = vec![4; 32];
         assert!(v.has_consensus_keys());
         assert!(v.missing_consensus_keys().is_empty());
     }
@@ -8609,7 +8586,7 @@ mod c3_validator_readiness_tests {
         // Has_consensus_keys also requires the PQ key (see c3_fully_ready_validator);
         // Without it the readiness assertion below fails for an unrelated reason and
         // Stops this test from actually exercising PoP verification.
-        v.pq_public_key = vec![4; 32];
+        v.lane_key = vec![4; 32];
 
         assert!(v.verify_pop_is_valid(DEFAULT_CHAIN_ID));
         assert_eq!(v.pop_signature, bls.generate_pop(DEFAULT_CHAIN_ID, &addr));
@@ -8860,87 +8837,41 @@ mod validator_v7_binding_tests {
     }
 
     #[test]
-    fn an_unregistered_validator_transaction_is_refused() {
-        let state = AccountState::new();
-        let key = validator_key(3);
-        // Nothing about an unregistered key pair is attested: the sender
-        // presents both halves and the chain has registered neither.
-        assert!(state
-            .check_validator_v7_binding(&signed(&key, TransactionType::Stake))
-            .is_err());
-        assert!(state
-            .check_validator_v7_binding(&signed(&key, TransactionType::Transfer))
-            .is_err());
-    }
-
-    /// Regression: a stake was admitted before registration because
-    /// `StakingAttributes` carries the public key the stake names. The pair
-    /// is self-signed end to end - the ed25519 half and the ML-DSA-65 half
-    /// are chosen together by whoever sends it - so the attestation binds to
-    /// no identity the chain trusts. Fail closed instead.
-    #[test]
-    fn a_stake_before_registration_is_refused_at_the_binding_gate() {
-        let state = AccountState::new();
-        let key = validator_key(5);
-        let err = state
-            .check_validator_v7_binding(&signed(&key, TransactionType::Stake))
-            .expect_err("a pre-registration V7 stake must be refused");
-        assert!(
-            err.contains("no registered ML-DSA-65 key"),
-            "the refusal must name the missing registration, got: {err}"
-        );
-    }
-
-    /// Regression: registering "the very key it is signed with" was admitted
-    /// when the registration's ML-DSA-65 key equalled the key signing the
-    /// transaction. That equality is decided by the same sender, so it
-    /// proves nothing: the attacker generates both halves and satisfies the
-    /// check by construction. Fail closed instead; enrolment signs the
-    /// registration with the Ed25519-authorized key set.
-    #[test]
-    fn a_self_signed_key_registration_before_registration_is_refused() {
-        let state = AccountState::new();
-        let key = validator_key(6);
-        let public = key.public_key().expect("public");
-        let registration = crate::core::transaction::ConsensusKeyRegistration {
-            scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: Vec::new(),
-            bls_public_key: Vec::new(),
-            pop_signature: Vec::new(),
-            pq_public_key: public.pq.clone(),
-        };
-        let err = state
-            .check_validator_v7_binding(&signed(
-                &key,
-                TransactionType::RegisterConsensusKeys(registration),
-            ))
-            .expect_err("a pre-registration V7 key registration must be refused");
-        assert!(
-            err.contains("no registered ML-DSA-65 key"),
-            "the refusal must name the missing registration, got: {err}"
-        );
-    }
-
-    #[test]
-    fn a_registered_validator_signs_only_with_its_registered_key() {
+    fn every_composite_validator_transaction_is_refused() {
         let mut state = AccountState::new();
         let key = validator_key(3);
+        for tx_type in [
+            TransactionType::Stake,
+            TransactionType::Transfer,
+            TransactionType::Unstake,
+        ] {
+            let tx = signed(&key, tx_type);
+            let err = state
+                .check_validator_v7_binding(&tx)
+                .expect_err("a composite validator transaction must be refused");
+            assert!(err.contains("Ed25519-authorised"), "{err}");
+        }
+        // Not even a validator whose registered key bytes equal the
+        // ML-DSA-65 half: the registered key is a lane key.
         let tx = signed(&key, TransactionType::Unstake);
         let mut validator = Validator::new(tx.from, 1_000);
-        validator.pq_public_key = key.public_key().expect("public").pq;
+        validator.lane_key = key.public_key().expect("public").pq;
         state.validators.insert(tx.from, validator);
-        assert!(state.check_validator_v7_binding(&tx).is_ok());
-
-        // Same Ed25519 half, another ML-DSA-65 key.
-        let forged = CompositeKeypair::from_seeds(
-            SuiteId::VALIDATOR,
-            &[7u8; crate::crypto::pq::ML_DSA_SEED_LEN],
-            &[4u8; 32],
-        )
-        .expect("seeds");
-        let forged_tx = signed(&forged, TransactionType::Unstake);
-        assert_eq!(forged_tx.from, tx.from);
-        assert!(state.check_validator_v7_binding(&forged_tx).is_err());
+        assert!(state.check_validator_v7_binding(&tx).is_err());
+        // An Ed25519 transaction passes the gate.
+        let classical = crate::crypto::primitives::KeyPair::generate().expect("key");
+        let mut plain = Transaction::new_with_chain_id(
+            Address::from(classical.public_key_bytes()),
+            Address::zero(),
+            0,
+            0,
+            0,
+            Vec::new(),
+            crate::core::transaction::DEFAULT_CHAIN_ID,
+            TransactionType::Stake,
+        );
+        plain.sign(&classical);
+        assert!(state.check_validator_v7_binding(&plain).is_ok());
     }
 
     #[test]

@@ -14,21 +14,23 @@
 //! reproduce, so the ambiguity is closed at the shape level and every
 //! binding inherits it.
 //!
-//! The production bindings are SHA3-256 for the QC blob trees
+//! The production bindings are SHA3-256 for the notary and witness trees
 //! ([`combine_sha3`] / [`promote_sha3`]); the settlement and event trees
 //! bring their own tagged `hash_fields_bytes` binding from
 //! `settlement::commitment_tree`. The Kani mirror in `kani/src/lib.rs`
 //! model-checks the shape on a bounded fixed-array model with abstract
-//! combine and promote functions, and `qc_merkle_matches_the_kani_mirror`
-//! pins the two to each other over concrete vectors.
+//! combine and promote functions, and
+//! `non_commutative_binding_matches_the_kani_bounded_model_shape` pins the
+//! two to each other over concrete vectors.
 
 use crate::core::hash::hash_fields_bytes;
 use sha3::{Digest, Sha3_256};
 
-/// SHA3-256 node combine, the production hash for QC blob Merkle trees.
+/// SHA3-256 node combine, the production hash for the notary and witness
+/// Merkle trees. The tag is frozen: the roots already committed depend on
+/// it.
 ///
-/// Mirrors the internal-node hash of `QcBlob::merkle_layers` exactly. The
-/// domain prefix keeps an inner node out of the leaf preimage set:
+/// The domain prefix keeps an inner node out of the leaf preimage set:
 /// without it, a leaf and a pair of children that concatenated to the same
 /// bytes produced one digest serving both roles.
 #[must_use]
@@ -44,7 +46,7 @@ pub fn combine_sha3(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// SHA3-256 promotion of an unpaired tail, the production unary hash for
-/// QC blob Merkle trees.
+/// the notary and witness Merkle trees.
 ///
 /// The tag prefix keeps a promoted digest from ever colliding with a paired
 /// one: `combine_sha3` hashes exactly 64 bytes, this hashes the tag plus 32
@@ -202,8 +204,7 @@ pub fn merkle_proof(
 /// checks.
 ///
 /// The two children are ordered by position: an even node is the left child,
-/// an odd node the right child. This matches `QcFaultProof::verify_inclusion`
-/// and is load-bearing for any non-commutative combine, which is why the Kani
+/// an odd node the right child. This is load-bearing for any non-commutative combine, which is why the Kani
 /// harness uses a deliberately non-commutative abstract combine.
 #[must_use]
 pub fn merkle_rebuild_root(
@@ -454,8 +455,7 @@ mod tests {
         // The Kani mirror model-checks the shape with the same non-commutative
         // rotate-xor combine (`combine_nodes_u64`); this pins that the
         // production tree and the bounded model agree on the same concrete
-        // leaves (the mirror test in `qc.rs` runs the sha3 binding against
-        // `QcBlob`'s output too).
+        // leaves.
         let leaves = [
             [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32], [6u8; 32], [7u8; 32], [8u8; 32],
         ];

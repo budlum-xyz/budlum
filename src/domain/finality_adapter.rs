@@ -235,13 +235,15 @@ pub enum FinalityProof {
     PoWHeaderChain {
         headers: Vec<PoWHeader>,
     },
-    /// `PoS` finality with the post-quantum half: the BLS
-    /// certificate and the ML-DSA-65 QC blob of the same signers over the
-    /// same checkpoint. Appended so earlier bincode indices stay stable.
+    /// `PoS` finality with the hash-signature half: the BLS certificate
+    /// and, from every BLS signer, a lane signature (BPQS over SHAKE-256)
+    /// under the lane key its snapshot entry registers, over the same
+    /// checkpoint ([`domain_lane_message`]). Appended so earlier bincode
+    /// indices stay stable.
     PoSPq {
         cert: FinalityCert,
         validator_snapshot: ValidatorSetSnapshot,
-        qc: crate::consensus::qc::QcBlob,
+        lanes: Vec<crate::consensus::ldf::certificate::LaneAttestation>,
     },
     /// `PoA` finality with composite authority signatures: each
     /// authority signs with the validator suite (`0x0002`, ML-DSA-65 and
@@ -257,7 +259,7 @@ pub enum FinalityProof {
         commit_hash: Hash32,
         cert: FinalityCert,
         validator_snapshot: ValidatorSetSnapshot,
-        qc: crate::consensus::qc::QcBlob,
+        lanes: Vec<crate::consensus::ldf::certificate::LaneAttestation>,
     },
     /// Bitcoin SPV finality: a window of Bitcoin headers, oldest first, whose
     /// first header binds the commitment and whose successors supply the
@@ -348,8 +350,8 @@ impl FinalityProof {
     /// A quorum proof that carries only classical signatures: the BLS-only
     /// `PoS` and BFT certificates, the Ed25519-only `PoA` signatures, and the
     /// classical Ed25519 `Dag` / `Poh` / `Pospace` proofs. Mainnet refuses
-    /// these and requires their composite ML-DSA-65 peers (`PoSPq`, `BftPq`,
-    /// `PoAPq`, `DagPq`, `PohPq`, `PospacePq`).
+    /// these and requires their peers with a post-quantum half (`PoSPq` and
+    /// `BftPq` with lane signatures, `PoAPq`, `DagPq`, `PohPq`, `PospacePq`).
     #[must_use]
     pub const fn is_classical_only_quorum(&self) -> bool {
         matches!(
@@ -522,7 +524,7 @@ pub fn poa_pq_authority_set_hash(
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: key.public_key.clone(),
+            lane_key: key.public_key.clone(),
         })
         .collect();
     Ok(crate::domain::types::validator_set_commitment(
@@ -533,43 +535,68 @@ pub fn poa_pq_authority_set_hash(
     ))
 }
 
-/// Check the post-quantum half of a quorum proof.
+/// The message a domain validator's lane key signs for a checkpoint: the
+/// lane A tag, then the BLS checkpoint message of the certificate.
+#[must_use]
+pub fn domain_lane_message(cert: &FinalityCert) -> Vec<u8> {
+    let mut message = vec![crate::consensus::ldf::sig::Lane::A.tag()];
+    message.extend_from_slice(&crate::chain::finality::checkpoint_signing_message(
+        cert.chain_id,
+        cert.epoch,
+        cert.checkpoint_height,
+        &cert.checkpoint_hash,
+    ));
+    message
+}
+
+/// Check the hash-signature half of a quorum proof.
 ///
-/// The QC blob must attest the checkpoint the BLS certificate attests (epoch,
-/// height and hash), and every BLS signer must have a verified ML-DSA-65
-/// signature in it, under the scheme statuses of `registry`.
+/// Every BLS signer of the certificate must have a verified lane signature
+/// over [`domain_lane_message`] under the lane key of its snapshot entry; an
+/// attestation from anyone else, or a second one from the same signer, is
+/// refused.
 ///
 /// # Errors
 ///
-/// A message naming the first mismatch or the first missing or invalid
-/// signature.
-pub fn verify_pq_quorum(
-    registry: &crate::crypto::scheme::SchemeStatusRegistry,
+/// A message naming the first missing, duplicate or invalid signature.
+pub fn verify_lane_quorum(
     cert: &FinalityCert,
     snapshot: &ValidatorSetSnapshot,
-    qc: &crate::consensus::qc::QcBlob,
+    lanes: &[crate::consensus::ldf::certificate::LaneAttestation],
 ) -> Result<(), String> {
-    if qc.epoch != cert.epoch {
-        return Err(format!(
-            "QC epoch {} does not match the certificate epoch {}",
-            qc.epoch, cert.epoch
-        ));
-    }
-    if qc.checkpoint_height != cert.checkpoint_height {
-        return Err(format!(
-            "QC height {} does not match the certificate height {}",
-            qc.checkpoint_height, cert.checkpoint_height
-        ));
-    }
-    if qc.checkpoint_hash != cert.checkpoint_hash {
-        return Err("QC checkpoint hash does not match the certificate".into());
-    }
+    use crate::consensus::ldf::sig::LaneKey;
     let signers = cert.signer_indices(snapshot.validators.len());
     if signers.is_empty() {
         return Err("the certificate names no signer".into());
     }
-    qc.verify_against_snapshot_in(registry, snapshot, Some(&signers), None)
-        .map(|_| ())
+    let mut by_member = std::collections::BTreeMap::new();
+    for att in lanes {
+        if by_member.insert(att.member, &att.signature).is_some() {
+            return Err("a signer attests twice".into());
+        }
+    }
+    if by_member.len() != signers.len() {
+        return Err(format!(
+            "{} lane signatures for {} BLS signers",
+            by_member.len(),
+            signers.len()
+        ));
+    }
+    let message = domain_lane_message(cert);
+    for index in signers {
+        let entry = snapshot
+            .validators
+            .get(index)
+            .ok_or("a signer index is outside the snapshot")?;
+        let signature = by_member
+            .get(&entry.address.0)
+            .ok_or_else(|| format!("signer {} has no lane signature", entry.address))?;
+        let key = LaneKey::from_bytes(&entry.lane_key)
+            .map_err(|_| format!("signer {} registers no lane key", entry.address))?;
+        key.verify(cert.checkpoint_height, &message, signature)
+            .map_err(|_| format!("signer {} lane signature does not verify", entry.address))?;
+    }
+    Ok(())
 }
 
 /// A single `PoA` authority's ed25519 signature over a commitment binding message.
@@ -762,8 +789,8 @@ pub trait DomainFinalityAdapter: Send + Sync {
 }
 
 /// The schemes a BLS finality certificate rests on: the BLS12-381 aggregate
-/// always, and ML-DSA-65 when every signer's validator entry binds a PQ key
-///. The QC blob that carries the ML-DSA signatures themselves is
+/// always, and BPQS L5 when every signer's validator entry binds a lane A
+/// key. The LDF certificate that carries the lane signatures themselves is
 /// checked on the chain's own import path, not here; what this adapter has
 /// verified is the set hash, which commits to both keys of each validator.
 fn certificate_schemes(
@@ -781,10 +808,10 @@ fn certificate_schemes(
                 .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
         })
         .peekable();
-    let all_bound = signers.peek().is_some()
-        && signers.all(|(_, validator)| !validator.pq_public_key.is_empty());
+    let all_bound =
+        signers.peek().is_some() && signers.all(|(_, validator)| !validator.lane_key.is_empty());
     if all_bound {
-        schemes.push(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        schemes.push(ObservedScheme::Scheme(SchemeId::BPQS_L5));
     }
     schemes
 }
@@ -1154,7 +1181,7 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
 
     fn verify_finality_in(
         &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1167,18 +1194,16 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
             FinalityProof::PoSPq {
                 cert,
                 validator_snapshot,
-                qc,
+                lanes,
             } => {
                 let status = verify_pos_cert(domain, commitment, cert, validator_snapshot)?;
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(
-                    match verify_pq_quorum(registry, cert, validator_snapshot, qc) {
-                        Ok(()) => FinalityStatus::Finalized,
-                        Err(e) => FinalityStatus::Rejected(format!("PoS PQ quorum: {e}")),
-                    },
-                )
+                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
+                    Ok(()) => FinalityStatus::Finalized,
+                    Err(e) => FinalityStatus::Rejected(format!("PoS lane quorum: {e}")),
+                })
             }
             _ => Err(FinalityError("Expected PoS finality proof".into())),
         }
@@ -1543,7 +1568,7 @@ pub fn poa_authority_set_hash(
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         })
         .collect();
 
@@ -1820,7 +1845,7 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
 
     fn verify_finality_in(
         &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1837,19 +1862,17 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
                 commit_hash,
                 cert,
                 validator_snapshot,
-                qc,
+                lanes,
             } => {
                 let status =
                     verify_bft_cert(domain, commitment, commit_hash, cert, validator_snapshot)?;
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(
-                    match verify_pq_quorum(registry, cert, validator_snapshot, qc) {
-                        Ok(()) => FinalityStatus::Finalized,
-                        Err(e) => FinalityStatus::Rejected(format!("BFT PQ quorum: {e}")),
-                    },
-                )
+                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
+                    Ok(()) => FinalityStatus::Finalized,
+                    Err(e) => FinalityStatus::Rejected(format!("BFT lane quorum: {e}")),
+                })
             }
             _ => Err(FinalityError("Expected BFT finality proof".into())),
         }
@@ -4640,7 +4663,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }];
             snapshot.set_hash = unparsable.to_string();
             let cert = FinalityCert {
@@ -4747,7 +4770,7 @@ mod tests {
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         }];
         let cert = FinalityCert {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -4860,7 +4883,7 @@ mod tests {
                 stake: 100,
                 bls_public_key: vec![i as u8 + 1; 96],
                 pop_signature: Vec::new(),
-                pq_public_key: if *has_pq { vec![9u8; 8] } else { Vec::new() },
+                lane_key: if *has_pq { vec![9u8; 8] } else { Vec::new() },
             })
             .collect();
         ValidatorSetSnapshot::new(0, validators)
@@ -4879,14 +4902,14 @@ mod tests {
         }
     }
 
-    /// the native `PoS` and BFT adapters name BLS12-381 and ML-DSA-65.
-    /// ML-DSA-65 is named only when every signer's entry binds a PQ key; a
+    /// the native `PoS` and BFT adapters name BLS12-381 and BPQS L5.
+    /// BPQS L5 is named only when every signer's entry binds a lane A key; a
     /// signer without one leaves BLS as the only fact.
     #[test]
-    fn native_certificates_report_bls_and_ml_dsa_65() {
+    fn native_certificates_report_bls_and_bpqs_l5() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
         let bls = ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG);
-        let ml_dsa = ObservedScheme::Scheme(SchemeId::ML_DSA_65);
+        let lane = ObservedScheme::Scheme(SchemeId::BPQS_L5);
 
         let bound = snapshot_with_pq_keys(&[true, true, true]);
         let cert = cert_with_bitmap(&bound, vec![0b0000_0111]);
@@ -4903,7 +4926,7 @@ mod tests {
         let mut facts = CryptoFacts::new();
         PoSFinalityAdapter.observe_finalized(&FinalityStatus::Finalized, &pos, &mut facts);
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
 
         let mut facts = CryptoFacts::new();
@@ -4913,7 +4936,7 @@ mod tests {
             &mut facts,
         );
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
 
         let mut facts = CryptoFacts::new();
         PoSFinalityAdapter.observe_finalized(&FinalityStatus::Finalized, &bft, &mut facts);
@@ -4932,7 +4955,7 @@ mod tests {
             &mut facts,
         );
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 0);
+        assert_eq!(facts.count(lane), 0);
 
         // A validator outside the bitmap does not count against the binding.
         let cert = cert_with_bitmap(&partial, vec![0b0000_0101]);
@@ -4945,7 +4968,7 @@ mod tests {
             },
             &mut facts,
         );
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
     }
 
     /// A refused or pending proof reports nothing: a fact is a check that
@@ -5045,7 +5068,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: vec![],
                 pop_signature: vec![],
-                pq_public_key: vec![],
+                lane_key: vec![],
             }],
         );
         // Not hex, so not 32 bytes of it: the old guard skipped every binding
@@ -5154,24 +5177,25 @@ mod tests {
         );
     }
 
-    /// Three validators with ML-DSA-65 keys, a certificate whose bitmap names
-    /// the first two, and a QC with their signatures over the same checkpoint.
+    /// Three validators with lane keys, a certificate whose bitmap names the
+    /// first two, and their signers.
     fn pq_quorum_fixture() -> (
         FinalityCert,
         ValidatorSetSnapshot,
-        Vec<crate::crypto::primitives::PqKeyPair>,
+        Vec<crate::consensus::ldf::sig::LaneSigner>,
     ) {
         use crate::chain::finality::ValidatorEntry;
         let mut validators = Vec::new();
         let mut keys = Vec::new();
         for i in 0..3u8 {
-            let key = crate::crypto::primitives::PqKeyPair::generate();
+            let key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([i + 1; 32], 10)
+                .expect("a test lane key");
             validators.push(ValidatorEntry {
                 address: crate::core::address::Address::from([i + 1; 32]),
                 stake: 1_000,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: key.public_key_bytes().to_vec(),
+                lane_key: key.key().to_bytes(),
             });
             keys.push(key);
         }
@@ -5189,58 +5213,51 @@ mod tests {
         (cert, snapshot, keys)
     }
 
-    fn qc_signed_by(
+    fn lanes_signed_by(
         cert: &FinalityCert,
         snapshot: &ValidatorSetSnapshot,
-        keys: &[crate::crypto::primitives::PqKeyPair],
+        keys: &mut [crate::consensus::ldf::sig::LaneSigner],
         signers: &[usize],
-    ) -> crate::consensus::qc::QcBlob {
-        let entries = signers
+    ) -> Vec<crate::consensus::ldf::certificate::LaneAttestation> {
+        let message = domain_lane_message(cert);
+        signers
             .iter()
-            .map(|&i| {
-                crate::consensus::qc::sign_attestation(
-                    &keys[i],
-                    cert.epoch,
-                    cert.checkpoint_height,
-                    &cert.checkpoint_hash,
-                    u32::try_from(i).expect("small index"),
-                    snapshot.validators[i].address.to_string(),
-                )
-                .expect("signs")
+            .map(|&i| crate::consensus::ldf::certificate::LaneAttestation {
+                member: snapshot.validators[i].address.0,
+                signature: keys[i]
+                    .sign(cert.checkpoint_height, &message)
+                    .expect("signs"),
             })
-            .collect();
-        crate::consensus::qc::QcBlob::new(
-            cert.epoch,
-            cert.checkpoint_height,
-            cert.checkpoint_hash.clone(),
-            entries,
-        )
+            .collect()
     }
 
     #[test]
-    fn a_qc_of_every_bls_signer_completes_the_pq_quorum() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0, 1]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert_eq!(verify_pq_quorum(&registry, &cert, &snapshot, &qc), Ok(()));
+    fn lane_signatures_of_every_bls_signer_complete_the_quorum() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
+        assert_eq!(verify_lane_quorum(&cert, &snapshot, &lanes), Ok(()));
+        let mut twice = lanes.clone();
+        twice.push(lanes[0].clone());
+        assert!(verify_lane_quorum(&cert, &snapshot, &twice).is_err());
     }
 
     #[test]
-    fn a_qc_missing_a_bls_signer_is_refused() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert!(verify_pq_quorum(&registry, &cert, &snapshot, &qc).is_err());
+    fn lane_signatures_missing_a_bls_signer_are_refused() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 2]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
     }
 
     #[test]
-    fn a_qc_over_another_checkpoint_is_refused() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
+    fn lane_signatures_over_another_checkpoint_are_refused() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
         let mut other = cert.clone();
-        other.checkpoint_height += 10;
-        let qc = qc_signed_by(&other, &snapshot, &keys, &[0, 1]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert!(verify_pq_quorum(&registry, &cert, &snapshot, &qc).is_err());
+        other.checkpoint_hash = hex::encode([8u8; 32]);
+        let lanes = lanes_signed_by(&other, &snapshot, &mut keys, &[0, 1]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
     }
 
     /// A zero quorum denominator is a configuration error, and it used to
@@ -5267,8 +5284,8 @@ mod tests {
 
     #[test]
     fn only_the_bls_only_quorum_variants_are_classical_only() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0, 1]);
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
         assert!(FinalityProof::PoS {
             cert: cert.clone(),
             validator_snapshot: snapshot.clone(),
@@ -5277,7 +5294,7 @@ mod tests {
         assert!(!FinalityProof::PoSPq {
             cert,
             validator_snapshot: snapshot,
-            qc,
+            lanes,
         }
         .is_classical_only_quorum());
     }
@@ -6037,7 +6054,7 @@ mod tests {
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         }];
         // The certificate was signed under a foreign chain id: the BFT
         // delegation must refuse it before any quorum math.

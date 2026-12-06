@@ -82,7 +82,7 @@ const CALLS: &[(&str, Class)] = &[
     ("get_aggregator_state", Read),
     ("global_header", Read),
     ("global_header_proof", Read),
-    ("get_qc_blob", Read),
+    ("get_ldf_certificate", Read),
     ("get_locator", Read),
     ("get_state_root", Read),
     ("get_state_snapshot", Read),
@@ -98,11 +98,12 @@ const CALLS: &[(&str, Class)] = &[
     ("handle_finality_cert", NodeLocal),
     ("handle_precommit", NodeLocal),
     ("handle_prevote", NodeLocal),
-    ("handle_qc_fault_proof", NodeLocal),
+    ("handle_ldf_attestation", NodeLocal),
     ("vote_is_from_registered_validator", Read),
-    ("import_qc_blob", NodeLocal),
+    ("import_ldf_certificate", NodeLocal),
     ("last_block", Read),
     ("produce_block", BlockPath),
+    ("produce_lane_b_attestation", NodeLocal),
     ("receive_frame", NodeLocal),
     ("receive_object", NodeLocal),
     ("sign_precommit", NodeLocal),
@@ -549,13 +550,13 @@ pub fn self_test() -> Result<String, String> {
         break_and_expect_refusal(&tmp, &root, rel, anchor, to, why)?;
     }
     // A node-local method that starts writing the state: the injected body
-    // is the first `fn import_qc_blob(` the gate finds.
+    // is the first `fn import_ldf_certificate(` the gate finds.
     break_and_expect_refusal(
         &tmp,
         &root,
         "src/chain/blockchain.rs",
-        "pub fn import_qc_blob(",
-        "pub fn import_qc_blob(&mut self) { self.state.add_balance(&Address::zero(), 1); }\n    pub fn import_qc_blob_original(",
+        "pub fn import_ldf_certificate(",
+        "pub fn import_ldf_certificate(&mut self) { self.state.add_balance(&Address::zero(), 1); }\n    pub fn import_ldf_certificate_original(",
         "a node-local method that credits a balance passed",
     )?;
     let _ = std::fs::remove_dir_all(&tmp);

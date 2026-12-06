@@ -172,10 +172,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     // The RPC marks every report `Unverified`, and unverified reports are
     // refused before any fee is charged.
     row("bud_submitSlashingReport", Public, Refused),
-    // Both proof kinds refuse in `QcFaultProof::verify_against_blob` (a
-    // signature that fails is not evidence, and the ZK verifier is not
-    // integrated), so the finality invalidation behind it is unreachable.
-    row("bud_submitQcFaultProof", Public, Refused),
     row("bud_health", Public, Read),
     row("bud_nodeInfo", Public, Read),
     row("bud_adminBanPeer", Operator, LocalAdmin),

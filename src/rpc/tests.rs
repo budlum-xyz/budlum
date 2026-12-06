@@ -4116,7 +4116,7 @@ mod rpc_tests {
                 let v_addr = Address::from(v);
                 let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
-                bc.state.get_validator_mut(&v_addr).unwrap().pq_public_key = pk.clone();
+                bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
                     remote_peer_bytes
                 } else {
@@ -4130,7 +4130,7 @@ mod rpc_tests {
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
                         vrf_key: v.to_vec(),
-                        pq_vote_key: pk,
+                        lane_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,
                             length: 16,
@@ -4379,7 +4379,7 @@ mod rpc_tests {
                 let v_addr = Address::from(v);
                 let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
-                bc.state.get_validator_mut(&v_addr).unwrap().pq_public_key = pk.clone();
+                bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
                     remote_peer_bytes
                 } else {
@@ -4393,7 +4393,7 @@ mod rpc_tests {
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
                         vrf_key: v.to_vec(),
-                        pq_vote_key: pk,
+                        lane_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,
                             length: 16,

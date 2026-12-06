@@ -312,7 +312,8 @@ message ProtoConsensusKeyRegistration {
     bytes vrf_public_key = 2;
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
-    bytes pq_public_key = 5;
+    // The validator's lane A key (BPQS epoch-tree root), canonical encoding.
+    bytes lane_key = 5;
 }
 
 message ProtoNftBoost {
@@ -728,9 +729,9 @@ message ProtoNetworkMessage {
         ProtoPrevote prevote = 15;
         ProtoPrecommit precommit = 16;
         ProtoFinalityCert finality_cert = 17;
-        ProtoGetQcBlob get_qc_blob = 18;
-        ProtoQcBlobResponse qc_blob_response = 19;
-        ProtoQcFaultProof qc_fault_proof = 20;
+        ProtoGetLdfCertificate get_ldf_certificate = 18;
+        ProtoLdfCertificateResponse ldf_certificate_response = 19;
+        ProtoLdfAttestation ldf_attestation = 20;
         ProtoDomainCommitment domain_commitment = 21;
         ProtoGlobalHeader global_header = 22;
         ProtoCrossDomainMessage cross_domain_message = 23;
@@ -840,10 +841,9 @@ message ProtoPrecommit {
     string voter_id = 4;
     bytes sig_bls = 5;
     bytes auth_sig = 6;
-    // The signer's ML-DSA attestation of the same checkpoint. A precommit
-    // without it still counts for the BLS half of finality, but the
-    // checkpoint's QC blob is then short its signer.
-    bytes pq_sig = 7;
+    // The signer's lane A attestation of the same checkpoint: a BPQS
+    // (SHAKE-256) signature over the checkpoint subject's lane A message.
+    bytes lane_sig = 7;
 }
 
 message ProtoFinalityCert {
@@ -868,25 +868,32 @@ message ProtoFinalityCertResponse {
     ProtoFinalityCert cert = 2;
 }
 
-message ProtoGetQcBlob {
+message ProtoGetLdfCertificate {
     uint64 epoch = 1;
     uint64 checkpoint_height = 2;
-    // Zero is the first chunk, preserving older two-field requests.
+    // Zero is the first chunk.
     uint32 chunk_index = 3;
 }
 
-message ProtoQcBlobResponse {
+message ProtoLdfCertificateResponse {
     uint64 epoch = 1;
     uint64 checkpoint_height = 2;
     string checkpoint_hash = 3;
-    bytes blob_data = 4;
+    bytes certificate_data = 4;
     bool found = 5;
     uint32 chunk_index = 6;
     uint32 chunk_count = 7;
 }
 
-message ProtoQcFaultProof {
-    bytes proof_data = 1;
+// One lane attestation of a checkpoint subject. Lane A attestations also
+// travel inside precommits; lane B (work lane committee) attestations travel
+// only here.
+message ProtoLdfAttestation {
+    uint32 lane = 1;
+    uint64 checkpoint_height = 2;
+    bytes subject_digest = 3;
+    bytes member = 4;
+    bytes signature = 5;
 }
 
 message ProtoDomainCommitment {

@@ -1863,27 +1863,12 @@ fn run_validator_init(
 }
 
 /// Sign `tx_type` from `keys` against the node at `rpc_url` and send it.
-/// How `send_signed` signs a validator transaction.
-///
-/// `Auto` picks V7 when the key set carries an ML-DSA-65 key - the form a
-/// mainnet node admits from a validator registered with that key. `Enrol`
-/// always signs the Ed25519-authorised legacy form: enrolment happens before
-/// any ML-DSA-65 key is registered, and a V7 validator transaction from an
-/// unregistered sender is refused at the binding gate (both halves of an
-/// unregistered pair are chosen by whoever presents them).
-#[derive(Clone, Copy)]
-enum ValidatorSigning {
-    Auto,
-    Enrol,
-}
-
 fn send_signed(
     rpc_url: &str,
     keys: &budlum_core::crypto::primitives::ValidatorKeys,
     amount: u64,
     fee: Option<u64>,
     tx_type: TransactionType,
-    signing: ValidatorSigning,
 ) -> Result<String, String> {
     let from = keys.address();
     let nonce_value = rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.to_hex()]))?;
@@ -1905,24 +1890,7 @@ fn send_signed(
     let resolved_fee = resolve_network_fee(rpc_url, fee, Some(&tx))?;
     tx.fee = resolved_fee;
     tx.max_fee = resolved_fee;
-    // A key set with an ML-DSA-65 key signs the V7 validator form,
-    // the only one a mainnet node admits; a legacy set signs V4. Enrolment
-    // always signs V4: the V7 binding gate refuses a validator transaction
-    // from a sender with no registered ML-DSA-65 key, which is exactly the
-    // state `bud validator join` starts from.
-    if keys.pq_key.is_some() && matches!(signing, ValidatorSigning::Auto) {
-        use rand::Rng;
-        let keypair = keys.composite_keypair().map_err(|e| e.to_string())?;
-        let mut rnd = [0u8; 32];
-        rand::rng().fill_bytes(&mut rnd);
-        tx.sign_v7_validator(
-            &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
-            &keypair,
-            &rnd,
-        )?;
-    } else {
-        tx.sign(&keys.sig_key);
-    }
+    tx.sign(&keys.sig_key);
     let r = rpc_call(rpc_url, "bud_sendRawTransaction", serde_json::json!([tx]))?;
     Ok(r.as_str().map_or_else(|| r.to_string(), str::to_string))
 }
@@ -1952,14 +1920,7 @@ fn run_validator_join(
         &rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.clone()]))?,
         "bud_getNonce",
     )?;
-    let staked = send_signed(
-        rpc_url,
-        &keys,
-        stake,
-        fee,
-        TransactionType::Stake,
-        ValidatorSigning::Enrol,
-    )?;
+    let staked = send_signed(rpc_url, &keys, stake, fee, TransactionType::Stake)?;
     println!("stake sent: {staked}");
     // The registration is a second transaction from the same account and the
     // node refuses it outright - "Validator must bond stake before
@@ -1975,7 +1936,6 @@ fn run_validator_join(
         0,
         fee,
         TransactionType::RegisterConsensusKeys(registration),
-        ValidatorSigning::Enrol,
     )?;
     println!("consensus keys sent: {registered}");
     println!(
@@ -2048,7 +2008,6 @@ fn run_validator_hcle(
             commitment: chain.commitment(),
             length: chain.length(),
         },
-        ValidatorSigning::Auto,
     )?;
     println!("HCLE registration sent: {sent}");
     println!(
@@ -2077,7 +2036,6 @@ fn run_validator_commission(
         TransactionType::SetValidatorCommission {
             commission_ppm: rate_ppm,
         },
-        ValidatorSigning::Auto,
     )?;
     println!("commission sent: {sent}");
     Ok(())

@@ -35,19 +35,19 @@ category = "a"
 [[entry]]
 path = "src/chain/finality.rs"
 function = "*"
-pq_companion = "ML-DSA-65 QC blob of the same signers (consensus/qc.rs); finality needs both"
+pq_companion = "LDF certificate of the same checkpoint: BPQS L5 lane A and LMS lane B signatures (consensus/ldf); finality needs both"
 category = "b"
 
 [[entry]]
 path = "src/consensus/mod.rs"
 function = "bls_secret_key"
-pq_companion = "ML-DSA-65 key of the same validator key set"
+pq_companion = "lane A (BPQS L5) key of the same validator key set"
 category = "b"
 
 [[entry]]
 path = "src/consensus/pos.rs"
 function = "bls_secret_key"
-pq_companion = "ML-DSA-65 key of the same validator key set"
+pq_companion = "lane A (BPQS L5) key of the same validator key set"
 category = "b"
 
 [[entry]]

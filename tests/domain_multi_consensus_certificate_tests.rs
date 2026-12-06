@@ -15,13 +15,14 @@ use budlum_core::aggregation::universal_light_proof::{
 use budlum_core::chain::finality::{
     pop_signing_message, sign_bls_pop, ValidatorEntry, ValidatorSetSnapshot,
 };
+use budlum_core::consensus::ldf::sig::LaneSigner;
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
 use budlum_core::crypto::composite::{CompositeError, CompositeKeypair};
 use budlum_core::crypto::facts::{ObservedScheme, QuantumClass};
-use budlum_core::crypto::pq::{ml_dsa_public_key, ML_DSA_SEED_LEN};
-use budlum_core::crypto::primitives::{BlsKeypair, PqKeyPair};
+use budlum_core::crypto::pq::ML_DSA_SEED_LEN;
+use budlum_core::crypto::primitives::BlsKeypair;
 use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry, SuiteId};
 use budlum_core::domain::finality_adapter::{poa_pq_authority_set_hash, PoAAuthorityKey};
 use budlum_core::domain::producer::{
@@ -154,12 +155,10 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
 
     // 2. Domain 102: Hybrid BLS12-381 + ML-DSA-65 BFT quorum (`bft-quorum-commit`)
     let bft_chain_id = 9_102u64;
-    let bft_members: Vec<BftMember> = (0..4u8)
+    let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
             let bls = BlsKeypair::from_seed(&[i + 0x10; 64]).unwrap();
-            let pq_seed = [i + 0x50; ML_DSA_SEED_LEN];
-            let pq_pub = ml_dsa_public_key(SchemeId::ML_DSA_65, &pq_seed).unwrap();
-            let pq = PqKeyPair::from_bytes(&pq_pub, &pq_seed).unwrap();
+            let lane = LaneSigner::bpqs_test([i + 0x50; 32], 1).unwrap();
             let address = Address::from([i + 0x80; 32]);
             let pop = sign_bls_pop(
                 &bls.secret_key,
@@ -170,12 +169,12 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
                 stake: 100,
                 bls_public_key: bls.public_key.clone(),
                 pop_signature: pop,
-                pq_public_key: pq_pub,
+                lane_key: lane.key().to_bytes(),
             };
             BftMember {
                 entry,
                 bls,
-                pq: Some(pq),
+                lane: Some(lane),
             }
         })
         .collect();
@@ -212,7 +211,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         bft_chain_id,
         1,
         0,
-        &bft_members,
+        &mut bft_members,
         &[0, 1, 2],
     )
     .unwrap();

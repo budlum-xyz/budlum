@@ -134,26 +134,27 @@ struct PendingBudCustodyRequest {
     request: crate::network::bud_protocol::BudCustodyRequest,
     sender: oneshot::Sender<Result<usize, String>>,
 }
-/// QC blobs assembled at once, across all peers.
-const MAX_QC_ASSEMBLIES: usize = 8;
+/// LDF certificates assembled at once, across all peers.
+const MAX_LDF_ASSEMBLIES: usize = 8;
 /// A slow or malicious peer cannot occupy every outbound fetch slot.
-const MAX_QC_FETCHES_PER_PEER: usize = 1;
+const MAX_LDF_FETCHES_PER_PEER: usize = 1;
 /// A single peer cannot occupy the entire global serve table.
-const MAX_QC_SERVES_PER_PEER: usize = 2;
+const MAX_LDF_SERVES_PER_PEER: usize = 2;
 /// Pending validated certificates retained for fetching when all slots are
 /// busy. The chain retains 100 pending certificates by default.
-const MAX_PENDING_QC_REQUESTS: usize = 128;
-const QC_RETRY_DELAY: Duration = Duration::from_secs(5);
-/// How long a partly received QC blob is kept.
-const QC_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
-/// Most validators a QC blob may name on the wire. The snapshot check at
-/// import is the exact bound; this one only limits what is buffered before it.
-const MAX_QC_WIRE_VALIDATORS: usize = 2048;
+const MAX_PENDING_LDF_REQUESTS: usize = 128;
+const LDF_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// How long a partly received LDF certificate is kept.
+const LDF_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
+/// Most attestations (both lanes) an LDF certificate may carry on the wire.
+/// The lane check at import is the exact bound; this one only limits what is
+/// buffered before it.
+const MAX_LDF_WIRE_MEMBERS: usize = 2048;
 
-/// A QC response is accepted only for a request we made to this peer. Each
+/// An LDF response is accepted only for a request we made to this peer. Each
 /// request asks for exactly one chunk; the next is requested after validation.
 #[derive(Clone)]
-struct QcFetch {
+struct LdfFetch {
     peer: PeerId,
     epoch: u64,
     height: u64,
@@ -163,7 +164,7 @@ struct QcFetch {
 }
 
 #[derive(Clone)]
-struct PendingQcFetch {
+struct PendingLdfFetch {
     epoch: u64,
     height: u64,
     checkpoint_hash: String,
@@ -172,7 +173,7 @@ struct PendingQcFetch {
     ready_at: std::time::Instant,
 }
 
-fn enqueue_qc_fetch(queue: &mut VecDeque<PendingQcFetch>, pending: PendingQcFetch) {
+fn enqueue_ldf_fetch(queue: &mut VecDeque<PendingLdfFetch>, pending: PendingLdfFetch) {
     if let Some(existing) = queue.iter_mut().find(|existing| {
         existing.epoch == pending.epoch
             && existing.height == pending.height
@@ -185,15 +186,15 @@ fn enqueue_qc_fetch(queue: &mut VecDeque<PendingQcFetch>, pending: PendingQcFetc
         }
         return;
     }
-    if queue.len() >= MAX_PENDING_QC_REQUESTS {
+    if queue.len() >= MAX_PENDING_LDF_REQUESTS {
         // The chain's own pending-cert book also evicts oldest entries.
         queue.pop_front();
-        warn!("QC retry queue full; dropped its oldest request");
+        warn!("LDF retry queue full; dropped its oldest request");
     }
     queue.push_back(pending);
 }
 
-fn select_qc_peer(
+fn select_ldf_peer(
     peers: &[PeerId],
     occupied: &HashMap<PeerId, usize>,
     preferred: Option<PeerId>,
@@ -202,7 +203,7 @@ fn select_qc_peer(
     let mut ordered: Vec<_> = peers
         .iter()
         .copied()
-        .filter(|peer| occupied.get(peer).copied().unwrap_or(0) < MAX_QC_FETCHES_PER_PEER)
+        .filter(|peer| occupied.get(peer).copied().unwrap_or(0) < MAX_LDF_FETCHES_PER_PEER)
         .collect();
     if let Some(peer) = preferred.filter(|p| Some(*p) != last_peer && ordered.contains(p)) {
         return Some(peer);
@@ -220,98 +221,96 @@ fn select_qc_peer(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QcServeAdmission {
+enum LdfServeAdmission {
     Start,
     Continue,
     Busy,
     Invalid,
 }
 
-type QcServeTable = HashMap<(PeerId, u64, u64), (std::time::Instant, u32)>;
+type LdfServeTable = HashMap<(PeerId, u64, u64), (std::time::Instant, u32)>;
 
-fn qc_serve_admission(
-    serves: &QcServeTable,
+fn ldf_serve_admission(
+    serves: &LdfServeTable,
     peer: PeerId,
     epoch: u64,
     height: u64,
     chunk_index: u32,
     max_chunks: usize,
-) -> QcServeAdmission {
+) -> LdfServeAdmission {
     if height == 0 || chunk_index as usize >= max_chunks {
-        return QcServeAdmission::Invalid;
+        return LdfServeAdmission::Invalid;
     }
     let key = (peer, epoch, height);
     if chunk_index == 0 {
         if serves.contains_key(&key)
-            || serves.len() >= MAX_QC_ASSEMBLIES
+            || serves.len() >= MAX_LDF_ASSEMBLIES
             || serves
                 .keys()
                 .filter(|(holder, _, _)| *holder == peer)
                 .count()
-                >= MAX_QC_SERVES_PER_PEER
+                >= MAX_LDF_SERVES_PER_PEER
         {
-            QcServeAdmission::Busy
+            LdfServeAdmission::Busy
         } else {
-            QcServeAdmission::Start
+            LdfServeAdmission::Start
         }
     } else {
         match serves.get(&key) {
-            Some((_, next)) if *next == chunk_index => QcServeAdmission::Continue,
-            Some(_) => QcServeAdmission::Invalid,
+            Some((_, next)) if *next == chunk_index => LdfServeAdmission::Continue,
+            Some(_) => LdfServeAdmission::Invalid,
             // A server may have released an old/expired transfer while the
             // client was in flight. Ask it to restart; do not blame the peer.
-            None => QcServeAdmission::Busy,
+            None => LdfServeAdmission::Busy,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QcResponseAction {
+enum LdfResponseAction {
     InProgress,
     Imported,
     Missing,
 }
 
 /// Build a single bounded peer-bound response, never a gossip broadcast.
-fn qc_chunk_response(
+fn ldf_chunk_response(
     epoch: u64,
     height: u64,
     index: u32,
-    blob: Option<crate::consensus::qc::QcBlob>,
+    cert: Option<crate::consensus::ldf::certificate::LdfCertificate>,
 ) -> Result<NetworkMessage, String> {
-    let missing = || NetworkMessage::QcBlobResponse {
+    let missing = || NetworkMessage::LdfCertificateResponse {
         epoch,
         checkpoint_height: height,
         checkpoint_hash: String::new(),
-        blob_data: Vec::new(),
+        certificate_data: Vec::new(),
         found: false,
         chunk_index: index,
         chunk_count: 0,
     };
-    let Some(blob) = blob else {
+    let Some(cert) = cert else {
         return Ok(missing());
     };
     if height == 0
-        || blob.epoch != epoch
-        || blob.checkpoint_height != height
-        || !blob.verify_merkle_root()
-        || blob.pq_signatures.len() > MAX_QC_WIRE_VALIDATORS
+        || cert.subject.height != height
+        || cert.lane_a.len() + cert.lane_b.len() > MAX_LDF_WIRE_MEMBERS
     {
         return Ok(missing());
     }
-    let payload = blob.to_bytes()?;
-    let chunk_bytes = crate::consensus::qc::QC_CHUNK_BYTES;
+    let payload = cert.to_wire()?;
+    let chunk_bytes = crate::consensus::ldf::wire::LDF_CHUNK_BYTES;
     let count =
-        u32::try_from(payload.len().div_ceil(chunk_bytes)).map_err(|_| "too many QC chunks")?;
+        u32::try_from(payload.len().div_ceil(chunk_bytes)).map_err(|_| "too many LDF chunks")?;
     if count == 0 || index >= count {
         return Ok(missing());
     }
     let start = index as usize * chunk_bytes;
-    Ok(NetworkMessage::QcBlobResponse {
+    Ok(NetworkMessage::LdfCertificateResponse {
         epoch,
         checkpoint_height: height,
-        checkpoint_hash: blob.checkpoint_hash,
-        blob_data: payload[start..payload.len().min(start + chunk_bytes)].to_vec(),
+        checkpoint_hash: cert.block_hash_hex(),
+        certificate_data: payload[start..payload.len().min(start + chunk_bytes)].to_vec(),
         found: true,
         chunk_index: index,
         chunk_count: count,
@@ -1180,12 +1179,12 @@ struct SyncRangeCursor {
 enum OutboundSyncKind {
     ActiveSync,
     CertFetch,
-    QcFetch,
+    LdfFetch,
     Handshake,
 }
 
 impl OutboundSyncKind {
-    /// Only an active chain-sync round or an explicit finality cert/QC fetch
+    /// Only an active chain-sync round or an explicit finality cert/LDF fetch
     /// that stalls on an open connection (`Timeout`), lacks `/sync` support
     /// (`UnsupportedProtocols`), or fails at transport I/O during an active
     /// sync round (`Io`) accrues unanswered-sync strikes. Handshakes share
@@ -1211,7 +1210,7 @@ impl OutboundSyncKind {
                     | request_response::OutboundFailure::UnsupportedProtocols
                     | request_response::OutboundFailure::Io(_)
             ),
-            Self::CertFetch | Self::QcFetch => matches!(
+            Self::CertFetch | Self::LdfFetch => matches!(
                 error,
                 request_response::OutboundFailure::Timeout
                     | request_response::OutboundFailure::UnsupportedProtocols
@@ -1290,17 +1289,22 @@ pub struct Node {
     pub chain: ChainHandle,
     pub peer_manager: Arc<Mutex<PeerManager>>,
     pub gossip_dedup: Arc<Mutex<GossipDedup>>,
-    /// QC blobs in flight, one assembly per `(peer, epoch, height)`. At most
-    /// [`MAX_QC_ASSEMBLIES`] at once, and each one expires after
-    /// [`QC_ASSEMBLY_TTL`].
-    qc_assemblies:
-        HashMap<(PeerId, u64, u64), (std::time::Instant, crate::consensus::qc::QcBlobAssembler)>,
-    qc_fetches: HashMap<request_response::OutboundRequestId, QcFetch>,
+    /// LDF certificates in flight, one assembly per `(peer, epoch, height)`. At most
+    /// [`MAX_LDF_ASSEMBLIES`] at once, and each one expires after
+    /// [`LDF_ASSEMBLY_TTL`].
+    ldf_assemblies: HashMap<
+        (PeerId, u64, u64),
+        (
+            std::time::Instant,
+            crate::consensus::ldf::wire::LdfCertificateAssembler,
+        ),
+    >,
+    ldf_fetches: HashMap<request_response::OutboundRequestId, LdfFetch>,
     /// Bounded work deferred by capacity, missing responses, or disconnects.
-    pending_qc_fetches: VecDeque<PendingQcFetch>,
+    pending_ldf_fetches: VecDeque<PendingLdfFetch>,
     /// Bounded in-progress deliveries: subsequent chunks spend the first
     /// chunk's blob rate token, never a new token per 256 KiB frame.
-    qc_serves: QcServeTable,
+    ldf_serves: LdfServeTable,
     /// Pending `/sync` finality certificate requests keyed by request id.
     cert_fetches: HashMap<request_response::OutboundRequestId, (PeerId, u64)>,
     sync_poll_cursor: usize,
@@ -1355,6 +1359,8 @@ pub struct Node {
     deferred_votes: crate::network::deferred_votes::DeferredVotes,
     pub max_peers: usize,
     pub validator_address: Option<crate::core::address::Address>,
+    /// The last checkpoint height this node attested on lane B.
+    pub last_lane_b_height: u64,
     pub last_precommit_height: u64,
     /// Highest checkpoint height this node has already prevoted for.
     ///
@@ -1616,19 +1622,19 @@ fn vote_would_equivocate(
 }
 
 impl Node {
-    /// Adds one chunk of a QC blob to its assembly. Returns the blob when the
+    /// Adds one chunk of an LDF certificate to its assembly. Returns the certificate when the
     /// last chunk arrives, `None` while chunks are missing.
     ///
     /// # Errors
     ///
     /// A message when the chunk is out of range, repeated, oversize, the
-    /// assembly table is full of other blobs, or the finished bytes do not
+    /// assembly table is full of other certificates, or the finished bytes do not
     /// decode.
     /// PARTIAL: allowed - a chunk that fails to push discards the whole
-    /// assembly on purpose: a half-assembled blob whose failed chunk
+    /// assembly on purpose: a half-assembled certificate whose failed chunk
     /// vanished could later complete from chunks the failure already
     /// rejected; the error tells the peer to restart the transfer.
-    fn assemble_qc_chunk(
+    fn assemble_ldf_chunk(
         &mut self,
         peer: PeerId,
         epoch: u64,
@@ -1636,37 +1642,38 @@ impl Node {
         chunk_index: u32,
         chunk_count: u32,
         chunk: Vec<u8>,
-    ) -> Result<Option<crate::consensus::qc::QcBlob>, String> {
-        use crate::consensus::qc::QcBlobAssembler;
+    ) -> Result<Option<crate::consensus::ldf::certificate::LdfCertificate>, String> {
+        use crate::consensus::ldf::wire::LdfCertificateAssembler;
         let now = std::time::Instant::now();
-        self.qc_assemblies
-            .retain(|_, (started, _)| now.duration_since(*started) < QC_ASSEMBLY_TTL);
+        self.ldf_assemblies
+            .retain(|_, (started, _)| now.duration_since(*started) < LDF_ASSEMBLY_TTL);
         let key = (peer, epoch, height);
-        if !self.qc_assemblies.contains_key(&key) {
-            if self.qc_assemblies.len() >= MAX_QC_ASSEMBLIES {
-                return Err("too many QC blobs are being assembled".into());
+        if !self.ldf_assemblies.contains_key(&key) {
+            if self.ldf_assemblies.len() >= MAX_LDF_ASSEMBLIES {
+                return Err("too many LDF certificates are being assembled".into());
             }
-            let assembler = QcBlobAssembler::new(MAX_QC_WIRE_VALIDATORS, chunk_count as usize)?;
-            self.qc_assemblies.insert(key, (now, assembler));
+            let assembler =
+                LdfCertificateAssembler::new(MAX_LDF_WIRE_MEMBERS, chunk_count as usize)?;
+            self.ldf_assemblies.insert(key, (now, assembler));
         }
-        let outcome = match self.qc_assemblies.get_mut(&key) {
+        let outcome = match self.ldf_assemblies.get_mut(&key) {
             Some((_, assembler)) => assembler.push(chunk_index as usize, chunk),
-            None => Err("QC assembly vanished".to_string()),
+            None => Err("LDF assembly vanished".to_string()),
         };
         if let Err(e) = outcome {
-            self.qc_assemblies.remove(&key);
+            self.ldf_assemblies.remove(&key);
             return Err(e);
         }
         let complete = self
-            .qc_assemblies
+            .ldf_assemblies
             .get(&key)
             .is_some_and(|(_, assembler)| assembler.is_complete());
         if !complete {
             return Ok(None);
         }
-        match self.qc_assemblies.remove(&key) {
+        match self.ldf_assemblies.remove(&key) {
             Some((_, assembler)) => assembler.finish().map(Some),
-            None => Err("QC assembly vanished".into()),
+            None => Err("LDF assembly vanished".into()),
         }
     }
 
@@ -1676,7 +1683,7 @@ impl Node {
     /// Two authenticated refusals belong here: the checkpoint block is not in
     /// this node's chain yet, and this node holds a different block at that
     /// height (a sibling fork). `Blockchain::handle_finality_cert` verifies the
-    /// active signature/QC before either string can be returned, so only a
+    /// active certificate before either string can be returned, so only a
     /// genuine certificate may buy sync work through this classification.
     fn finality_cert_names_a_block_we_lack(error: &str) -> bool {
         let block_missing = error.contains("We don't have block at height");
@@ -1863,7 +1870,7 @@ impl Node {
                     // stale, not useful work and not reputation credit.
                     return;
                 }
-                let qc_checkpoint_hash = checkpoint_hash.clone();
+                let ldf_checkpoint_hash = checkpoint_hash.clone();
                 let cert = crate::chain::finality::FinalityCert {
                     epoch,
                     checkpoint_height,
@@ -1889,8 +1896,13 @@ impl Node {
                             );
                         }
                     }
-                    Err(e) if e.contains("Missing verified QC blob") => {
-                        self.request_qc_blob(peer, epoch, checkpoint_height, qc_checkpoint_hash);
+                    Err(e) if e.contains("Missing verified LDF certificate") => {
+                        self.request_ldf_certificate(
+                            peer,
+                            epoch,
+                            checkpoint_height,
+                            ldf_checkpoint_hash,
+                        );
                     }
                     Err(e) if Self::finality_cert_names_a_block_we_lack(&e) => {
                         self.sync_if_behind(peer, checkpoint_height).await;
@@ -1998,20 +2010,20 @@ impl Node {
         }
     }
 
-    /// Queue a validated missing QC, even when all fetch slots are busy.
-    fn request_qc_blob(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
+    /// Queue a validated missing LDF certificate, even when all fetch slots are busy.
+    fn request_ldf_certificate(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
         if height == 0
             || hash.len() > 128
             || self
-                .qc_fetches
+                .ldf_fetches
                 .values()
                 .any(|f| f.epoch == epoch && f.height == height && f.checkpoint_hash == hash)
         {
             return;
         }
-        enqueue_qc_fetch(
-            &mut self.pending_qc_fetches,
-            PendingQcFetch {
+        enqueue_ldf_fetch(
+            &mut self.pending_ldf_fetches,
+            PendingLdfFetch {
                 epoch,
                 height,
                 checkpoint_hash: hash,
@@ -2020,19 +2032,19 @@ impl Node {
                 ready_at: std::time::Instant::now(),
             },
         );
-        self.drain_qc_fetches();
+        self.drain_ldf_fetches();
     }
 
-    fn retry_qc_fetch(&mut self, fetch: &QcFetch) {
-        enqueue_qc_fetch(
-            &mut self.pending_qc_fetches,
-            PendingQcFetch {
+    fn retry_ldf_fetch(&mut self, fetch: &LdfFetch) {
+        enqueue_ldf_fetch(
+            &mut self.pending_ldf_fetches,
+            PendingLdfFetch {
                 epoch: fetch.epoch,
                 height: fetch.height,
                 checkpoint_hash: fetch.checkpoint_hash.clone(),
                 preferred: None,
                 last_peer: Some(fetch.peer),
-                ready_at: std::time::Instant::now() + QC_RETRY_DELAY,
+                ready_at: std::time::Instant::now() + LDF_RETRY_DELAY,
             },
         );
     }
@@ -2040,21 +2052,21 @@ impl Node {
     /// Drain at most the queue's initial size: disconnected peers and retry
     /// delays cannot make the node loop spin. Each retry chooses a different
     /// eligible peer when available and starts again at chunk zero.
-    fn drain_qc_fetches(&mut self) {
-        let count = self.pending_qc_fetches.len();
+    fn drain_ldf_fetches(&mut self) {
+        let count = self.pending_ldf_fetches.len();
         for _ in 0..count {
-            if self.qc_fetches.len() >= MAX_QC_ASSEMBLIES {
+            if self.ldf_fetches.len() >= MAX_LDF_ASSEMBLIES {
                 break;
             }
-            let Some(pending) = self.pending_qc_fetches.pop_front() else {
+            let Some(pending) = self.pending_ldf_fetches.pop_front() else {
                 break;
             };
             if pending.ready_at > std::time::Instant::now() {
-                self.pending_qc_fetches.push_back(pending);
+                self.pending_ldf_fetches.push_back(pending);
                 continue;
             }
             let occupied: HashMap<PeerId, usize> =
-                self.qc_fetches
+                self.ldf_fetches
                     .values()
                     .fold(HashMap::new(), |mut counts, fetch| {
                         *counts.entry(fetch.peer).or_default() += 1;
@@ -2068,12 +2080,12 @@ impl Node {
                     .collect::<Vec<_>>()
             };
             let Some(peer) =
-                select_qc_peer(&peers, &occupied, pending.preferred, pending.last_peer)
+                select_ldf_peer(&peers, &occupied, pending.preferred, pending.last_peer)
             else {
-                self.pending_qc_fetches.push_back(pending);
+                self.pending_ldf_fetches.push_back(pending);
                 continue;
             };
-            let request = NetworkMessage::GetQcBlob {
+            let request = NetworkMessage::GetLdfCertificate {
                 epoch: pending.epoch,
                 checkpoint_height: pending.height,
                 chunk_index: 0,
@@ -2083,9 +2095,9 @@ impl Node {
                 .behaviour_mut()
                 .sync
                 .send_request(&peer, request.to_bytes());
-            self.qc_fetches.insert(
+            self.ldf_fetches.insert(
                 id,
-                QcFetch {
+                LdfFetch {
                     peer,
                     epoch: pending.epoch,
                     height: pending.height,
@@ -2097,46 +2109,48 @@ impl Node {
         }
     }
 
-    /// Continue a peer-bound fetch, importing only a complete, matching blob.
+    /// Continue a peer-bound fetch, importing only a complete, matching certificate.
     /// PARTIAL: allowed - the removes are branch-local: the missing-response
     /// path discards the assembly and returns before any later error, and
     /// the metadata errors below run only on the found path, where no remove
     /// has happened yet; text order after a remove is not control flow after
     /// it.
-    async fn accept_qc_response(
+    async fn accept_ldf_response(
         &mut self,
-        fetch: QcFetch,
+        fetch: LdfFetch,
         peer: PeerId,
         response: NetworkMessage,
-    ) -> Result<QcResponseAction, String> {
-        let NetworkMessage::QcBlobResponse {
+    ) -> Result<LdfResponseAction, String> {
+        let NetworkMessage::LdfCertificateResponse {
             epoch,
             checkpoint_height,
             checkpoint_hash,
-            blob_data,
+            certificate_data,
             found,
             chunk_index,
             chunk_count,
         } = response
         else {
-            return Err("unexpected QC response type".into());
+            return Err("unexpected LDF response type".into());
         };
         if peer != fetch.peer
             || epoch != fetch.epoch
             || checkpoint_height != fetch.height
             || chunk_index != fetch.chunk_index
         {
-            return Err("QC response does not match the outbound request".into());
+            return Err("LDF response does not match the outbound request".into());
         }
         if !found {
-            if chunk_count != 0 || !blob_data.is_empty() || !checkpoint_hash.is_empty() {
-                return Err("malformed missing QC response".into());
+            if chunk_count != 0 || !certificate_data.is_empty() || !checkpoint_hash.is_empty() {
+                return Err("malformed missing LDF response".into());
             }
-            self.qc_assemblies.remove(&(peer, epoch, checkpoint_height));
-            return Ok(QcResponseAction::Missing);
+            self.ldf_assemblies
+                .remove(&(peer, epoch, checkpoint_height));
+            return Ok(LdfResponseAction::Missing);
         }
-        let max_chunks = crate::consensus::qc::qc_blob_max_bytes(MAX_QC_WIRE_VALIDATORS)
-            .div_ceil(crate::consensus::qc::QC_CHUNK_BYTES);
+        let max_chunks =
+            crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_LDF_WIRE_MEMBERS)
+                .div_ceil(crate::consensus::ldf::wire::LDF_CHUNK_BYTES);
         if checkpoint_hash != fetch.checkpoint_hash
             || chunk_count == 0
             || chunk_count as usize > max_chunks
@@ -2144,35 +2158,34 @@ impl Node {
             || fetch
                 .chunk_count
                 .is_some_and(|previous| previous != chunk_count)
-            || blob_data.is_empty()
+            || certificate_data.is_empty()
         {
-            return Err("invalid QC response metadata".into());
+            return Err("invalid LDF response metadata".into());
         }
-        let blob = self.assemble_qc_chunk(
+        let cert = self.assemble_ldf_chunk(
             peer,
             epoch,
             checkpoint_height,
             chunk_index,
             chunk_count,
-            blob_data,
+            certificate_data,
         )?;
-        if let Some(blob) = blob {
+        if let Some(cert) = cert {
             if chunk_index + 1 != chunk_count
-                || blob.epoch != epoch
-                || blob.checkpoint_height != checkpoint_height
-                || blob.checkpoint_hash != fetch.checkpoint_hash
+                || cert.subject.height != checkpoint_height
+                || cert.block_hash_hex() != fetch.checkpoint_hash
             {
-                return Err("assembled QC blob does not match its request".into());
+                return Err("assembled LDF certificate does not match its request".into());
             }
-            self.chain.import_qc_blob(blob).await?;
+            self.chain.import_ldf_certificate(cert).await?;
             self.peer_manager_lock().report_good_behavior(&peer);
-            return Ok(QcResponseAction::Imported);
+            return Ok(LdfResponseAction::Imported);
         } else {
             let next = chunk_index + 1;
             if next >= chunk_count {
-                return Err("incomplete QC blob".into());
+                return Err("incomplete LDF certificate".into());
             }
-            let request = NetworkMessage::GetQcBlob {
+            let request = NetworkMessage::GetLdfCertificate {
                 epoch,
                 checkpoint_height,
                 chunk_index: next,
@@ -2182,16 +2195,16 @@ impl Node {
                 .behaviour_mut()
                 .sync
                 .send_request(&peer, request.to_bytes());
-            self.qc_fetches.insert(
+            self.ldf_fetches.insert(
                 id,
-                QcFetch {
+                LdfFetch {
                     chunk_index: next,
                     chunk_count: Some(chunk_count),
                     ..fetch
                 },
             );
         }
-        Ok(QcResponseAction::InProgress)
+        Ok(LdfResponseAction::InProgress)
     }
 
     /// Take the `PeerManager` lock, recovering if it was poisoned.
@@ -3347,10 +3360,10 @@ impl Node {
             chain,
             peer_manager,
             gossip_dedup,
-            qc_assemblies: HashMap::new(),
-            qc_fetches: HashMap::new(),
-            pending_qc_fetches: VecDeque::new(),
-            qc_serves: HashMap::new(),
+            ldf_assemblies: HashMap::new(),
+            ldf_fetches: HashMap::new(),
+            pending_ldf_fetches: VecDeque::new(),
+            ldf_serves: HashMap::new(),
             cert_fetches: HashMap::new(),
             sync_poll_cursor: 0,
             last_observed_tip: 0,
@@ -3378,6 +3391,7 @@ impl Node {
             // phone at 5% hold the same ten connections as one on mains.
             max_peers: MAX_PEERS,
             validator_address: None,
+            last_lane_b_height: 0,
             last_precommit_height: 0,
             last_prevote_height: 0,
             last_prevote_hash: None,
@@ -4210,7 +4224,7 @@ impl Node {
         // The health tick keeps its own, slower beat - it used to share the
         // finality beat, and at 250 ms it would fire four times a second.
         let mut finality_health_interval = tokio::time::interval(Duration::from_secs(30));
-        let mut qc_retry_interval = tokio::time::interval(QC_RETRY_DELAY);
+        let mut ldf_retry_interval = tokio::time::interval(LDF_RETRY_DELAY);
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
@@ -4306,12 +4320,12 @@ impl Node {
                         }
                     }
                 }
-                _ = qc_retry_interval.tick() => {
+                _ = ldf_retry_interval.tick() => {
                     self.expire_stuck_sync_round();
                     // Later finality makes older pending requests unnecessary.
                     let finalized = self.chain.get_finalized_height().await;
-                    self.pending_qc_fetches.retain(|pending| pending.height > finalized);
-                    self.drain_qc_fetches();
+                    self.pending_ldf_fetches.retain(|pending| pending.height > finalized);
+                    self.drain_ldf_fetches();
                 }
                 _ = sync_reconcile_interval.tick() => {
                     self.handle_sync_reconcile_tick().await;
@@ -4407,7 +4421,7 @@ impl Node {
                                 voter_id: vote.voter_id.to_hex(),
                                 sig_bls: vote.sig_bls.clone(),
                                 auth_sig: vote.auth_sig.clone(),
-                                pq_sig: vote.pq_sig.clone(),
+                                lane_sig: vote.lane_sig.clone(),
                             };
                             match self.chain.handle_precommit(vote.clone()).await {
                                 Ok(Some(cert)) => {
@@ -4601,7 +4615,7 @@ impl Node {
                                     voter_id: voter_addr.to_hex(),
                                     sig_bls: precommit.sig_bls,
                                     auth_sig: precommit.auth_sig,
-                                    pq_sig: precommit.pq_sig,
+                                    lane_sig: precommit.lane_sig,
                                 };
                                 let topic = gossipsub::IdentTopic::new("blocks");
                                 match self
@@ -4638,6 +4652,32 @@ impl Node {
                             }
                             Err(e) => {
                                 warn!("Failed to sign precommit: {e}");
+                            }
+                        }
+                    }
+                    // The work lane attests the same checkpoint subject in a
+                    // message of its own: once per checkpoint height, from a
+                    // node that sits on the work-lane committee.
+                    if agg_state.active && agg_state.checkpoint_height > self.last_lane_b_height {
+                        if let Some(att) = self
+                            .chain
+                            .produce_lane_b_attestation(agg_state.checkpoint_height)
+                            .await
+                        {
+                            self.last_lane_b_height = agg_state.checkpoint_height;
+                            let topic = gossipsub::IdentTopic::new("blocks");
+                            if let Err(e) = self
+                                .swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes())
+                            {
+                                if !publish_reached_the_mesh(&e) {
+                                    warn!(
+                                        "Failed to gossip the lane B attestation for height {}: {e}",
+                                        agg_state.checkpoint_height
+                                    );
+                                }
                             }
                         }
                     }
@@ -6290,7 +6330,7 @@ impl Node {
                                         }
                                     }
 
-                                    NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, pq_sig } => {
+                                    NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, lane_sig } => {
                                         let authored = handshake_origin_matches_peer(peer_id, message.source);
                                         let rate_limit_ok = {
                                             let mut pm = self.peer_manager_lock();
@@ -6327,7 +6367,7 @@ impl Node {
                                             voter_id: voter_addr,
                                             sig_bls,
                                             auth_sig,
-                                            pq_sig,
+                                            lane_sig,
                                         };
                                         match self.chain.handle_precommit(precommit.clone()).await {
                                             Ok(Some(cert)) => {
@@ -6549,7 +6589,7 @@ impl Node {
                                             continue;
                                         }
 
-                                        let qc_checkpoint_hash = cert.checkpoint_hash.clone();
+                                        let ldf_checkpoint_hash = cert.checkpoint_hash.clone();
                                         match self.chain.handle_finality_cert(cert).await {
                                             Ok(_) => {
                                                 {
@@ -6559,11 +6599,11 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Failed to apply FinalityCert from {peer_id}: {e}");
-                                                if e.contains("Missing verified QC blob") {
+                                                if e.contains("Missing verified LDF certificate") {
                                                     warn!(
-                                                        "Missing verified QC blob for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
+                                                        "Missing verified LDF certificate for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
                                                     );
-                                                    self.request_qc_blob(peer_id, epoch, checkpoint_height, qc_checkpoint_hash);
+                                                    self.request_ldf_certificate(peer_id, epoch, checkpoint_height, ldf_checkpoint_hash);
                                                     self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 } else if Self::finality_cert_missing_validator_set(&e) {
                                                     warn!(
@@ -6634,19 +6674,19 @@ impl Node {
                                         continue;
                                     }
 
-                                    NetworkMessage::GetQcBlob { epoch, checkpoint_height, .. } => {
-                                        warn!("Ignoring gossip GetQcBlob from {peer_id}: QC blob fetch is point-to-point; refusing epoch={epoch}, height={checkpoint_height}");
+                                    NetworkMessage::GetLdfCertificate { epoch, checkpoint_height, .. } => {
+                                        warn!("Ignoring gossip GetLdfCertificate from {peer_id}: LDF certificate fetch is point-to-point; refusing epoch={epoch}, height={checkpoint_height}");
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
                                     }
-                                    NetworkMessage::QcBlobResponse { .. } => {
-                                        // No unsolicited or gossip-sourced QC blobs. Only a
+                                    NetworkMessage::LdfCertificateResponse { .. } => {
+                                        // No unsolicited or gossip-sourced certificates. Only a
                                         // matching /sync request ID may open an assembly.
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                         continue;
                                     }
 
-                                    NetworkMessage::QcFaultProof { proof_data } => {
+                                    NetworkMessage::LdfAttestation(att) => {
                                         let authored = handshake_origin_matches_peer(peer_id, message.source);
                                         let rate_limit_ok = {
                                             let mut pm = self.peer_manager_lock();
@@ -6657,41 +6697,29 @@ impl Node {
                                             }
                                         };
                                         if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded blob rate limit or lock error. Ignoring QcFaultProof.");
+                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring LdfAttestation.");
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             continue;
                                         }
-
-                                        match crate::network::proto_conversions::decode_bounded_json::<
-                                            crate::consensus::qc::QcFaultProof,
-                                        >(
-                                            &proof_data, "qc fault proof"
-                                        ) {
-                                            Ok(proof) => {
-                                                match self.chain.handle_qc_fault_proof(proof).await {
-                                                    Ok(_) => {
-                                                        {
-                                                            let mut pm = self.peer_manager_lock();
-                                                            pm.report_good_behavior(&peer_id);
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        warn!("Failed to apply QcFaultProof from {peer_id}: {e}");
-                                                        {
-                                                            let mut pm = self.peer_manager_lock();
-                                                            pm.report_bad_behavior(&peer_id);
-                                                        }
-                                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        continue;
-                                                    }
-                                                }
+                                        if att.checkpoint_height <= self.chain.get_finalized_height().await {
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
+                                        }
+                                        match self.chain.handle_ldf_attestation(att).await {
+                                            Ok(Some(cert)) => {
+                                                info!(height = cert.subject.height, "LDF certificate gathered from gossip");
+                                                self.peer_manager_lock().report_good_behavior(&peer_id);
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) if e.contains("No checkpoint subject") => {
+                                                // This node has not applied the checkpoint
+                                                // yet: information, not misbehaviour.
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
                                             }
                                             Err(e) => {
-                                                warn!("Failed to parse QcFaultProof from {peer_id}: {e}");
-                                                {
-                                                    let mut pm = self.peer_manager_lock();
-                                                    pm.report_bad_behavior(&peer_id);
-                                                }
+                                                warn!("LdfAttestation from {peer_id} refused: {e}");
+                                                self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;
                                             }
@@ -6978,16 +7006,16 @@ impl Node {
                                                             &mut self.swarm.behaviour_mut().sync;
                                                         let _ = sync.send_response(channel, ans);
                                                     }
-                                                    NetworkMessage::GetQcBlob { epoch, checkpoint_height, chunk_index } => {
-                                                        let max_chunks = crate::consensus::qc::qc_blob_max_bytes(MAX_QC_WIRE_VALIDATORS)
-                                                            .div_ceil(crate::consensus::qc::QC_CHUNK_BYTES);
+                                                    NetworkMessage::GetLdfCertificate { epoch, checkpoint_height, chunk_index } => {
+                                                        let max_chunks = crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_LDF_WIRE_MEMBERS)
+                                                            .div_ceil(crate::consensus::ldf::wire::LDF_CHUNK_BYTES);
                                                         let now = std::time::Instant::now();
-                                                        self.qc_serves.retain(|_, (started, _)| now.duration_since(*started) < QC_ASSEMBLY_TTL);
+                                                        self.ldf_serves.retain(|_, (started, _)| now.duration_since(*started) < LDF_ASSEMBLY_TTL);
                                                         let key = (peer, epoch, checkpoint_height);
-                                                        let admission = qc_serve_admission(
-                                                            &self.qc_serves, peer, epoch, checkpoint_height, chunk_index, max_chunks,
+                                                        let admission = ldf_serve_admission(
+                                                            &self.ldf_serves, peer, epoch, checkpoint_height, chunk_index, max_chunks,
                                                         );
-                                                        if admission == QcServeAdmission::Invalid {
+                                                        if admission == LdfServeAdmission::Invalid {
                                                             self.peer_manager_lock().report_bad_behavior(&peer);
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             continue;
@@ -6995,31 +7023,31 @@ impl Node {
                                                         // A saturated table, duplicate start or exhausted rate
                                                         // budget is not an invalid request and must not ban an
                                                         // honest peer. Reply missing so the fetcher can retry.
-                                                        let busy = admission == QcServeAdmission::Busy
-                                                            || (admission == QcServeAdmission::Start
+                                                        let busy = admission == LdfServeAdmission::Busy
+                                                            || (admission == LdfServeAdmission::Start
                                                                 && !self.peer_manager_lock().check_blob_rate_limit_from(&peer, false));
                                                         if busy {
-                                                            let bytes = qc_chunk_response(epoch, checkpoint_height, chunk_index, None)
+                                                            let bytes = ldf_chunk_response(epoch, checkpoint_height, chunk_index, None)
                                                                 .map_or_else(|_| Vec::new(), |answer| answer.to_bytes());
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, bytes);
                                                             continue;
                                                         }
-                                                        let blob = self.chain.get_qc_blob(checkpoint_height).await;
-                                                        match qc_chunk_response(epoch, checkpoint_height, chunk_index, blob) {
-                                                            Ok(answer @ NetworkMessage::QcBlobResponse { found: true, chunk_count, .. }) => {
+                                                        let cert = self.chain.get_ldf_certificate(checkpoint_height).await;
+                                                        match ldf_chunk_response(epoch, checkpoint_height, chunk_index, cert) {
+                                                            Ok(answer @ NetworkMessage::LdfCertificateResponse { found: true, chunk_count, .. }) => {
                                                                 if chunk_index + 1 == chunk_count {
-                                                                    self.qc_serves.remove(&key);
+                                                                    self.ldf_serves.remove(&key);
                                                                 } else {
-                                                                    self.qc_serves.insert(key, (now, chunk_index + 1));
+                                                                    self.ldf_serves.insert(key, (now, chunk_index + 1));
                                                                 }
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, answer.to_bytes());
                                                             }
                                                             Ok(answer) => {
-                                                                self.qc_serves.remove(&key);
+                                                                self.ldf_serves.remove(&key);
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, answer.to_bytes());
                                                             }
                                                             Err(e) => {
-                                                                warn!("QC blob at height {checkpoint_height} cannot be served: {e}");
+                                                                warn!("LDF certificate at height {checkpoint_height} cannot be served: {e}");
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             }
                                                         }
@@ -7049,26 +7077,26 @@ impl Node {
                                                 }
                                                 continue;
                                             }
-                                            if let Some(fetch) = self.qc_fetches.remove(&request_id) {
+                                            if let Some(fetch) = self.ldf_fetches.remove(&request_id) {
                                                 let key = (fetch.peer, fetch.epoch, fetch.height);
                                                 let result = NetworkMessage::from_bytes_validated(&response)
                                                     .map_err(|e| format!("{e:?}"));
                                                 let retry = fetch.clone();
                                                 let result = match result {
-                                                    Ok(msg) => self.accept_qc_response(fetch, peer, msg).await,
+                                                    Ok(msg) => self.accept_ldf_response(fetch, peer, msg).await,
                                                     Err(e) => Err(e),
                                                 };
                                                 match result {
-                                                    Ok(QcResponseAction::Missing) => self.retry_qc_fetch(&retry),
-                                                    Ok(QcResponseAction::Imported | QcResponseAction::InProgress) => {},
+                                                    Ok(LdfResponseAction::Missing) => self.retry_ldf_fetch(&retry),
+                                                    Ok(LdfResponseAction::Imported | LdfResponseAction::InProgress) => {},
                                                     Err(e) => {
-                                                        self.qc_assemblies.remove(&key);
-                                                        warn!("QC response from {peer} rejected: {e}");
+                                                        self.ldf_assemblies.remove(&key);
+                                                        warn!("LDF response from {peer} rejected: {e}");
                                                         self.peer_manager_lock().report_bad_behavior(&peer);
-                                                        self.retry_qc_fetch(&retry);
+                                                        self.retry_ldf_fetch(&retry);
                                                     }
                                                 }
-                                                self.drain_qc_fetches();
+                                                self.drain_ldf_fetches();
                                                 continue;
                                             }
                                             if let Ok(msg) = NetworkMessage::from_bytes_validated(&response) {
@@ -7595,20 +7623,20 @@ impl Node {
                                 }
                                 request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
                                     let was_cert_fetch = self.cert_fetches.remove(&request_id).is_some();
-                                    let removed_qc = self.qc_fetches.remove(&request_id);
-                                    let was_qc_fetch = removed_qc.is_some();
-                                    if let Some(fetch) = removed_qc {
-                                        self.qc_assemblies.remove(&(fetch.peer, fetch.epoch, fetch.height));
-                                        self.retry_qc_fetch(&fetch);
-                                        self.drain_qc_fetches();
+                                    let removed_ldf = self.ldf_fetches.remove(&request_id);
+                                    let was_ldf_fetch = removed_ldf.is_some();
+                                    if let Some(fetch) = removed_ldf {
+                                        self.ldf_assemblies.remove(&(fetch.peer, fetch.epoch, fetch.height));
+                                        self.retry_ldf_fetch(&fetch);
+                                        self.drain_ldf_fetches();
                                     }
                                     let was_active_sync = self.active_sync_request == Some(request_id);
                                     let kind = if was_active_sync {
                                         OutboundSyncKind::ActiveSync
                                     } else if was_cert_fetch {
                                         OutboundSyncKind::CertFetch
-                                    } else if was_qc_fetch {
-                                        OutboundSyncKind::QcFetch
+                                    } else if was_ldf_fetch {
+                                        OutboundSyncKind::LdfFetch
                                     } else {
                                         OutboundSyncKind::Handshake
                                     };
@@ -8492,52 +8520,54 @@ mod mobile_profile_wiring_tests {
 #[cfg(test)]
 mod sync_handler_order_tests {
     #[test]
-    fn qc_serve_capacity_is_per_peer_and_full_is_not_invalid() {
-        use super::{qc_serve_admission, QcServeAdmission, QcServeTable, MAX_QC_ASSEMBLIES};
+    fn ldf_serve_capacity_is_per_peer_and_full_is_not_invalid() {
+        use super::{ldf_serve_admission, LdfServeAdmission, LdfServeTable, MAX_LDF_ASSEMBLIES};
         use libp2p::PeerId;
         let now = std::time::Instant::now();
         let attacker = PeerId::random();
         let honest = PeerId::random();
-        let mut table = QcServeTable::new();
+        let mut table = LdfServeTable::new();
         table.insert((attacker, 1, 10), (now, 1));
         table.insert((attacker, 1, 20), (now, 1));
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 30, 0, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, attacker, 1, 30, 0, 100),
+            LdfServeAdmission::Busy
         );
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 30, 0, 100),
-            QcServeAdmission::Start
+            ldf_serve_admission(&table, honest, 1, 30, 0, 100),
+            LdfServeAdmission::Start
         );
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 10, 1, 100),
-            QcServeAdmission::Continue
+            ldf_serve_admission(&table, attacker, 1, 10, 1, 100),
+            LdfServeAdmission::Continue
         );
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 10, 2, 100),
-            QcServeAdmission::Invalid
+            ldf_serve_admission(&table, attacker, 1, 10, 2, 100),
+            LdfServeAdmission::Invalid
         );
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 99, 1, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, honest, 1, 99, 1, 100),
+            LdfServeAdmission::Busy
         );
-        while table.len() < MAX_QC_ASSEMBLIES {
+        while table.len() < MAX_LDF_ASSEMBLIES {
             table.insert((PeerId::random(), 1, 30), (now, 1));
         }
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 30, 0, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, honest, 1, 30, 0, 100),
+            LdfServeAdmission::Busy
         );
     }
 
     #[test]
-    fn qc_fetch_queue_defers_capacity_and_retries_other_peers() {
-        use super::{enqueue_qc_fetch, select_qc_peer, PendingQcFetch, MAX_PENDING_QC_REQUESTS};
+    fn ldf_fetch_queue_defers_capacity_and_retries_other_peers() {
+        use super::{
+            enqueue_ldf_fetch, select_ldf_peer, PendingLdfFetch, MAX_PENDING_LDF_REQUESTS,
+        };
         use libp2p::PeerId;
         let peer_a = PeerId::random();
         let peer_b = PeerId::random();
         let now = std::time::Instant::now();
-        let request = |height, preferred, last_peer| PendingQcFetch {
+        let request = |height, preferred, last_peer| PendingLdfFetch {
             epoch: 1,
             height,
             checkpoint_hash: format!("{height:064x}"),
@@ -8546,35 +8576,35 @@ mod sync_handler_order_tests {
             ready_at: now,
         };
         let mut queue = std::collections::VecDeque::new();
-        for h in 1..=MAX_PENDING_QC_REQUESTS as u64 {
-            enqueue_qc_fetch(&mut queue, request(h, Some(peer_a), None));
+        for h in 1..=MAX_PENDING_LDF_REQUESTS as u64 {
+            enqueue_ldf_fetch(&mut queue, request(h, Some(peer_a), None));
         }
-        assert_eq!(queue.len(), MAX_PENDING_QC_REQUESTS);
-        enqueue_qc_fetch(&mut queue, request(1, Some(peer_b), Some(peer_a)));
+        assert_eq!(queue.len(), MAX_PENDING_LDF_REQUESTS);
+        enqueue_ldf_fetch(&mut queue, request(1, Some(peer_b), Some(peer_a)));
         assert_eq!(
             queue.len(),
-            MAX_PENDING_QC_REQUESTS,
+            MAX_PENDING_LDF_REQUESTS,
             "duplicate announcements do not consume slots"
         );
         let mut occupied = std::collections::HashMap::new();
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, None, Some(peer_a)),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, None, Some(peer_a)),
             Some(peer_b)
         );
         assert_eq!(
-            select_qc_peer(&[peer_a], &occupied, None, Some(peer_a)),
+            select_ldf_peer(&[peer_a], &occupied, None, Some(peer_a)),
             Some(peer_a)
         );
-        assert_eq!(select_qc_peer(&[], &occupied, Some(peer_a), None), None);
+        assert_eq!(select_ldf_peer(&[], &occupied, Some(peer_a), None), None);
         occupied.insert(peer_a, 1);
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, Some(peer_a), None),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, Some(peer_a), None),
             Some(peer_b),
             "one slow peer cannot consume every fetch slot"
         );
         occupied.insert(peer_b, 1);
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, None, None),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, None, None),
             None
         );
         occupied.clear();
@@ -8583,114 +8613,121 @@ mod sync_handler_order_tests {
         let mut visited = std::collections::HashSet::new();
         let mut last = None;
         for _ in 0..3 {
-            let next = select_qc_peer(&peers, &occupied, None, last).unwrap();
+            let next = select_ldf_peer(&peers, &occupied, None, last).unwrap();
             visited.insert(next);
             last = Some(next);
         }
         assert_eq!(visited.len(), 3, "every connected peer gets a retry");
-        enqueue_qc_fetch(
+        enqueue_ldf_fetch(
             &mut queue,
-            request(MAX_PENDING_QC_REQUESTS as u64 + 1, None, None),
+            request(MAX_PENDING_LDF_REQUESTS as u64 + 1, None, None),
         );
-        assert_eq!(queue.len(), MAX_PENDING_QC_REQUESTS);
+        assert_eq!(queue.len(), MAX_PENDING_LDF_REQUESTS);
         assert_eq!(queue.front().unwrap().height, 2);
     }
 
-    #[test]
-    fn thousand_validator_qc_is_served_in_binary_chunks_and_reassembled() {
-        use crate::consensus::qc::{PqSignatureEntry, QcBlob, QcBlobAssembler, QC_CHUNK_BYTES};
-        use crate::network::protocol::NetworkMessage;
-        let blob = QcBlob::new(
-            4,
-            100,
-            "checkpoint".into(),
-            (0..1000)
-                .map(|i| PqSignatureEntry {
-                    validator_index: i,
-                    validator_address: format!("validator-{i}"),
+    fn synthetic_ldf_certificate(
+        signers: usize,
+    ) -> crate::consensus::ldf::certificate::LdfCertificate {
+        use crate::consensus::ldf::certificate::{
+            CheckpointSubject, LaneAttestation, LdfCertificate,
+        };
+        LdfCertificate {
+            subject: CheckpointSubject {
+                chain_id: 45_262,
+                height: 100,
+                block_hash: [0xab; 32],
+                lock_hash: [0; 32],
+                state_root: [0; 32],
+                prev_certificate: [0; 32],
+                lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+                policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+            },
+            lane_a: (0..signers)
+                .map(|i| LaneAttestation {
+                    member: [(i % 251) as u8; 32],
                     // Synthetic bytes exercise the transport, not signature verification.
-                    pq_signature: vec![7; 3309],
+                    signature: vec![7; 2_676],
                 })
                 .collect(),
-        );
-        let first = super::qc_chunk_response(4, 100, 0, Some(blob.clone())).unwrap();
-        let NetworkMessage::QcBlobResponse {
+            lane_b: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn thousand_signer_ldf_certificate_is_served_in_chunks_and_reassembled() {
+        use crate::consensus::ldf::wire::{LdfCertificateAssembler, LDF_CHUNK_BYTES};
+        use crate::network::protocol::NetworkMessage;
+        let cert = synthetic_ldf_certificate(1000);
+        let first = super::ldf_chunk_response(4, 100, 0, Some(cert.clone())).unwrap();
+        let NetworkMessage::LdfCertificateResponse {
             found: true,
             chunk_count,
             ..
         } = first
         else {
-            panic!("QC blob should be found");
+            panic!("the certificate should be found");
         };
         assert!(chunk_count > 1);
-        let mut assembler = QcBlobAssembler::new(1000, chunk_count as usize).unwrap();
+        let mut assembler = LdfCertificateAssembler::new(1000, chunk_count as usize).unwrap();
         for index in 0..chunk_count {
-            let response = super::qc_chunk_response(4, 100, index, Some(blob.clone())).unwrap();
+            let response = super::ldf_chunk_response(4, 100, index, Some(cert.clone())).unwrap();
             let received = NetworkMessage::from_bytes_validated(&response.to_bytes()).unwrap();
-            let NetworkMessage::QcBlobResponse {
+            let NetworkMessage::LdfCertificateResponse {
                 found: true,
                 epoch,
                 checkpoint_height,
                 checkpoint_hash,
-                blob_data,
+                certificate_data,
                 chunk_index,
                 chunk_count: count,
             } = received
             else {
-                panic!("expected QC response");
+                panic!("expected an LDF response");
             };
             assert_eq!(
-                (epoch, checkpoint_height, checkpoint_hash.as_str()),
-                (4, 100, "checkpoint")
+                (epoch, checkpoint_height, checkpoint_hash),
+                (4, 100, cert.block_hash_hex())
             );
             assert_eq!((chunk_index, count), (index, chunk_count));
-            assert!(blob_data.len() <= QC_CHUNK_BYTES);
-            assembler.push(chunk_index as usize, blob_data).unwrap();
+            assert!(certificate_data.len() <= LDF_CHUNK_BYTES);
+            assembler
+                .push(chunk_index as usize, certificate_data)
+                .unwrap();
         }
-        let decoded = assembler.finish().unwrap();
-        assert_eq!(decoded.to_bytes().unwrap(), blob.to_bytes().unwrap());
+        assert_eq!(assembler.finish().unwrap(), cert);
     }
 
     #[test]
-    fn qc_serving_refuses_missing_epoch_and_invalid_chunk() {
-        use crate::consensus::qc::{PqSignatureEntry, QcBlob};
+    fn ldf_serving_refuses_another_height_and_invalid_chunk() {
         use crate::network::protocol::NetworkMessage;
-        let blob = QcBlob::new(
-            4,
-            100,
-            "checkpoint".into(),
-            vec![PqSignatureEntry {
-                validator_index: 0,
-                validator_address: "validator".into(),
-                pq_signature: vec![7; 3309],
-            }],
-        );
+        let cert = synthetic_ldf_certificate(1);
         for response in [
-            super::qc_chunk_response(5, 100, 0, Some(blob.clone())).unwrap(),
-            super::qc_chunk_response(4, 100, 1, Some(blob)).unwrap(),
-            super::qc_chunk_response(4, 100, 0, None).unwrap(),
+            super::ldf_chunk_response(4, 101, 0, Some(cert.clone())).unwrap(),
+            super::ldf_chunk_response(4, 100, 1, Some(cert)).unwrap(),
+            super::ldf_chunk_response(4, 100, 0, None).unwrap(),
         ] {
-            let NetworkMessage::QcBlobResponse {
+            let NetworkMessage::LdfCertificateResponse {
                 found,
-                blob_data,
+                certificate_data,
                 chunk_count,
                 ..
             } = response
             else {
-                panic!("expected QC response");
+                panic!("expected an LDF response");
             };
             assert!(!found);
-            assert!(blob_data.is_empty());
+            assert!(certificate_data.is_empty());
             assert_eq!(chunk_count, 0);
         }
-        let request = NetworkMessage::GetQcBlob {
+        let request = NetworkMessage::GetLdfCertificate {
             epoch: 4,
             checkpoint_height: 100,
             chunk_index: 1,
         };
         assert!(matches!(
             NetworkMessage::from_bytes_validated(&request.to_bytes()),
-            Ok(NetworkMessage::GetQcBlob { chunk_index: 1, .. })
+            Ok(NetworkMessage::GetLdfCertificate { chunk_index: 1, .. })
         ));
     }
 
@@ -8792,7 +8829,7 @@ mod sync_handler_order_tests {
         ));
         // Everything else keeps the old verdict, which does penalise the peer.
         assert!(!super::Node::finality_cert_names_a_block_we_lack(
-            "Missing verified QC blob for epoch 0, height 2"
+            "Missing verified LDF certificate for checkpoint 2"
         ));
         assert!(!super::Node::finality_cert_names_a_block_we_lack(
             "aggregate signature does not verify"
@@ -9496,7 +9533,7 @@ mod finality_publish_tests {
         assert!(!super::OutboundSyncKind::Handshake.counts_as_sync_strike());
         assert!(super::OutboundSyncKind::ActiveSync.counts_as_sync_strike());
         assert!(super::OutboundSyncKind::CertFetch.counts_as_sync_strike());
-        assert!(super::OutboundSyncKind::QcFetch.counts_as_sync_strike());
+        assert!(super::OutboundSyncKind::LdfFetch.counts_as_sync_strike());
 
         assert!(!super::OutboundSyncKind::Handshake
             .counts_as_sync_strike_for_error(&OutboundFailure::Timeout));
@@ -9512,7 +9549,7 @@ mod finality_publish_tests {
         );
         for kind in [
             super::OutboundSyncKind::CertFetch,
-            super::OutboundSyncKind::QcFetch,
+            super::OutboundSyncKind::LdfFetch,
         ] {
             assert!(!kind.counts_as_sync_strike_for_error(&OutboundFailure::Io(
                 std::io::Error::other("reset")
@@ -9521,7 +9558,7 @@ mod finality_publish_tests {
         for kind in [
             super::OutboundSyncKind::ActiveSync,
             super::OutboundSyncKind::CertFetch,
-            super::OutboundSyncKind::QcFetch,
+            super::OutboundSyncKind::LdfFetch,
         ] {
             assert!(kind.counts_as_sync_strike_for_error(&OutboundFailure::Timeout));
             assert!(kind.counts_as_sync_strike_for_error(&OutboundFailure::UnsupportedProtocols));

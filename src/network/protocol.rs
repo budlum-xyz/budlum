@@ -112,9 +112,9 @@ pub enum NetworkMessage {
         voter_id: String,
         sig_bls: Vec<u8>,
         auth_sig: Vec<u8>,
-        /// The signer's ML-DSA attestation of the same checkpoint; see
-        /// [`crate::chain::finality::Precommit::pq_sig`].
-        pq_sig: Vec<u8>,
+        /// The signer's lane A (BPQS) attestation of the same checkpoint;
+        /// see [`crate::chain::finality::Precommit::lane_sig`].
+        lane_sig: Vec<u8>,
     },
 
     FinalityCert {
@@ -146,28 +146,29 @@ pub enum NetworkMessage {
         seat_table_version: u64,
     },
 
-    GetQcBlob {
+    GetLdfCertificate {
         epoch: u64,
         checkpoint_height: u64,
-        /// Zero denotes the first chunk (and the legacy two-field request).
+        /// Zero denotes the first chunk.
         chunk_index: u32,
     },
 
-    QcBlobResponse {
+    LdfCertificateResponse {
         epoch: u64,
         checkpoint_height: u64,
         checkpoint_hash: String,
-        /// One chunk of the binary QC V2 blob. A blob of a thousand
-        /// validators is several megabytes and travels as numbered chunks.
-        blob_data: Vec<u8>,
+        /// One chunk of the encoded LDF certificate
+        /// ([`crate::consensus::ldf::wire`]). A certificate of a large lane A
+        /// set is several hundred kilobytes and travels as numbered chunks.
+        certificate_data: Vec<u8>,
         found: bool,
         chunk_index: u32,
         chunk_count: u32,
     },
 
-    QcFaultProof {
-        proof_data: Vec<u8>,
-    },
+    /// One lane attestation of a checkpoint subject (lane B committee
+    /// attestations travel only here).
+    LdfAttestation(crate::consensus::ldf::aggregate::LdfAttestation),
 
     DomainCommitment(crate::domain::DomainCommitment),
     VerifiedDomainCommitment(crate::domain::VerifiedDomainCommitment),
@@ -1104,7 +1105,7 @@ mod tests {
                         voter_id: voter_id.clone(),
                         sig_bls: vec![1; 48],
                         auth_sig: vec![2; 48],
-                        pq_sig: vec![3; 16],
+                        lane_sig: vec![3; 16],
                     }
                 } else {
                     NetworkMessage::Prevote {

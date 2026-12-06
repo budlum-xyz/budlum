@@ -67,15 +67,15 @@ alarm effect tests per level.
 ## A4 PUL-Lite, LDF, regeneration
 
 Scope: witness budgets and pruning (`src/consensus/budget.rs`,
-`src/chain/snapshot.rs` pruning), the Handoff Certificate
-(`src/consensus/handoff.rs`), the LDF dual-lane finality
+`src/chain/snapshot.rs` pruning), the LDF dual-lane finality
 (`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
 lock, echo, leak), the LMS signer (`crates/bpqs/src/lms.rs`), and
 regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
 `regen_mempool.rs`, `regeneration_stage.rs`).
 
 Threat: a witness deleted before finality, a one-lane certificate, a deep lock
-without its bridge, or a below-threshold handoff accepted, an LMS leaf reused,
+without its bridge, or a lane set change that `next_lane_set_root` does not
+commit accepted, an LMS leaf reused,
 a node regenerated onto a fork from a classical or unsigned source.
 
 Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).

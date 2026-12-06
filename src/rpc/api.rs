@@ -625,22 +625,6 @@ pub trait BudlumApi {
         report: crate::registry::SlashingReport,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// (security audit) submit a QC fault proof.
-    ///
-    /// Fail-closed: every reachable proof shape is refused with a
-    /// named reason. A proof naming a signature that verifies targets a
-    /// valid attestation; one naming a signature that does not verify is not
-    /// evidence against the named validator - garbage bytes naming anyone
-    /// are free to produce, and acting on them would make this permissionless
-    /// surface a frame-up rail. A sound evidence form (two attested
-    /// checkpoints at one height under one key) is the double-sign
-    /// `SlashingEvidence` path, not this RPC.
-    #[method(name = "bud_submitQcFaultProof")]
-    async fn submit_qc_fault_proof(
-        &self,
-        proof: crate::consensus::qc::QcFaultProof,
-    ) -> Result<serde_json::Value, ErrorObjectOwned>;
-
     #[method(name = "bud_health")]
     async fn health(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
