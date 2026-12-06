@@ -21,6 +21,32 @@
 //!
 //! A watch-only wallet derives no public key: it exports an address list.
 //!
+//! Derivation version 2 serves the account policy and the version-4 address
+//! (`crate::crypto::auth_policy`). It takes the transaction keys and the root
+//! key from two root secrets, so the root can come from a separate seed:
+//!
+//! ```text
+//! T              = SHAKE256("BDLM_KDF_ROOT_V2"     || entropy      || NFKD(password), 64)
+//! R              = SHAKE256("BDLM_KDF_ROOT_KEY_V2" || root_entropy || NFKD(root_password), 64)
+//! seed_ed(a)     = SHAKE256("BDLM_KDF_ED25519_V1"    || T || u32 a || u32 0, 32)
+//! xi_mldsa87(a)  = SHAKE256("BDLM_KDF_MLDSA87_V1"    || T || u32 a || u32 0, 32)
+//! era_bpqs2(a,d) = SHAKE256("BDLM_KDF_BPQS2_V1"      || T || u32 a || u32 d, 32)
+//! seed_tx_slh(a) = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || T || u32 a || u32 1, 96)
+//! seed_root(a)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || R || u32 a || u32 0, 96)
+//! ```
+//!
+//! `d` is the device: every device has its own BPQS-2 key, never a copy.
+//! With a separate root seed (another 24 words or another device) a thief of
+//! the transaction phrase cannot take the account over: the root alone
+//! recovers it. One seed may serve both (`root_entropy = entropy`); the tags
+//! still separate the two secrets, but the wallet must say that this gives
+//! no protection against theft ([`RootSource::warning`]).
+//!
+//! The version-4 address is SHA3-256 under `BDLM_ADDRESS_V4` of the digest
+//! of the account's first policy. The digest rule is mirrored here byte for
+//! byte, so a wallet needs no node code; the node test
+//! `the_wallet_mirror_derives_the_policy_address` keeps the two in step.
+//!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
 //! mounts the same source.
 
@@ -56,6 +82,22 @@ pub const ED25519_TAG: &[u8] = b"BDLM_KDF_ED25519_V1";
 /// Tag of the SLH-DSA-SHAKE-256s branch.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const SLHDSA256S_TAG: &[u8] = b"BDLM_KDF_SLHDSA256S_V1";
+/// Tag of the transaction root secret of derivation version 2.
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub const ROOT_V2_TAG: &[u8] = b"BDLM_KDF_ROOT_V2";
+/// Tag of the root-key secret of derivation version 2.
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub const ROOT_KEY_V2_TAG: &[u8] = b"BDLM_KDF_ROOT_KEY_V2";
+/// Tag of the BPQS-2 era master of a device.
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub const BPQS2_TAG: &[u8] = b"BDLM_KDF_BPQS2_V1";
+/// Tag of the policy digest (mirrors `auth_policy::TAG_POLICY`).
+const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V1";
+/// Tag of the version-4 address (mirrors `auth_policy::TAG_ADDRESS`).
+const ADDRESS_V4_TAG: &[u8] = b"BDLM_ADDRESS_V4";
+/// The policy format version a first policy carries.
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub const POLICY_VERSION: u32 = 1;
 /// Tag of the X-Wing branch.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
@@ -74,6 +116,10 @@ pub enum KdfError {
     Composite(CompositeError),
     /// The address derivation failed.
     Address(AddressV3Error),
+    /// A default-profile policy needs at least one BPQS-2 device key.
+    NoDeviceKey,
+    /// A device key names a scheme outside the BPQS-2 family.
+    DeviceScheme(u16),
 }
 
 impl core::fmt::Display for KdfError {
@@ -86,6 +132,8 @@ impl core::fmt::Display for KdfError {
             Self::Pq(e) => write!(f, "{e}"),
             Self::Composite(e) => write!(f, "{e}"),
             Self::Address(e) => write!(f, "{e}"),
+            Self::NoDeviceKey => write!(f, "the default profile needs a BPQS-2 device key"),
+            Self::DeviceScheme(s) => write!(f, "scheme {s:#06x} is not a BPQS-2 profile"),
         }
     }
 }
@@ -128,12 +176,16 @@ impl RootSecret {
     ///
     /// [`KdfError::EntropyLength`] unless the entropy is 32 bytes.
     pub fn derive(entropy: &[u8], password: &str) -> Result<Self, KdfError> {
+        Self::derive_tagged(ROOT_TAG, entropy, password)
+    }
+
+    fn derive_tagged(tag: &[u8], entropy: &[u8], password: &str) -> Result<Self, KdfError> {
         if entropy.len() != ENTROPY_LEN {
             return Err(KdfError::EntropyLength(entropy.len()));
         }
         let normalized: Zeroizing<String> = Zeroizing::new(password.nfkd().collect());
         Ok(Self(shake::<ROOT_LEN>(&[
-            ROOT_TAG,
+            tag,
             entropy,
             normalized.as_bytes(),
         ])))
@@ -210,6 +262,293 @@ impl RootSecret {
             address,
         })
     }
+}
+
+/// Where the root key of a version-2 wallet comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub enum RootSource {
+    /// The same 24 words as the transaction keys.
+    SameSeed,
+    /// A separate seed: other words or another device.
+    SeparateSeed,
+}
+
+impl RootSource {
+    /// Whether losing the transaction phrase leaves the account safe.
+    #[must_use]
+    /// exposed for: the wallet's signing doors - the account path of `BDLM/TX/V9` lands on the executor first (wiring pending).
+    pub const fn protects_against_theft(self) -> bool {
+        matches!(self, Self::SeparateSeed)
+    }
+
+    /// What the wallet must show before it creates a single-seed account.
+    #[must_use]
+    pub const fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::SameSeed => Some(
+                "the root key comes from the same words as the transaction keys: \
+                 whoever learns those words controls the account, including its \
+                 recovery. Derive the root from a separate seed to protect against theft.",
+            ),
+            Self::SeparateSeed => None,
+        }
+    }
+}
+
+/// The policy profile of a version-2 account (KUANTUM 9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub enum PolicyProfile {
+    /// Ed25519, ML-DSA-87 and one BPQS-2 key per device sign transactions;
+    /// SLH-DSA-SHAKE-256s is the root. Each device key is `(scheme, public
+    /// key)`, built from [`WalletV2::era_bpqs2`].
+    Default {
+        /// The device keys, in device order.
+        devices: Vec<(u16, Vec<u8>)>,
+    },
+    /// Ed25519, ML-DSA-87 and SLH-DSA-SHAKE-256s sign transactions, and a
+    /// separate SLH-DSA-SHAKE-256s key is the root: no signing state.
+    Stateless,
+}
+
+/// Whether two byte strings are equal, in time that depends only on their
+/// lengths: the inputs are seeds and passwords.
+fn constant_time_same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    diff == 0
+}
+
+/// The two root secrets of a version-2 wallet.
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub struct WalletV2 {
+    transaction: RootSecret,
+    root: RootSecret,
+    source: RootSource,
+}
+
+impl WalletV2 {
+    /// Derive the two secrets. `root_seed` is the separate root seed and its
+    /// password; `None`, or the same bytes and password as the transaction
+    /// seed, is a single-seed wallet.
+    ///
+    /// # Errors
+    ///
+    /// [`KdfError::EntropyLength`] unless every entropy is 32 bytes.
+    pub fn derive(
+        entropy: &[u8],
+        password: &str,
+        root_seed: Option<(&[u8], &str)>,
+    ) -> Result<Self, KdfError> {
+        let (root_entropy, root_password) = root_seed.unwrap_or((entropy, password));
+        let source = if constant_time_same(root_entropy, entropy)
+            && constant_time_same(root_password.as_bytes(), password.as_bytes())
+        {
+            RootSource::SameSeed
+        } else {
+            RootSource::SeparateSeed
+        };
+        Ok(Self {
+            transaction: RootSecret::derive_tagged(ROOT_V2_TAG, entropy, password)?,
+            root: RootSecret::derive_tagged(ROOT_KEY_V2_TAG, root_entropy, root_password)?,
+            source,
+        })
+    }
+
+    /// Where the root key comes from.
+    #[must_use]
+    pub const fn source(&self) -> RootSource {
+        self.source
+    }
+
+    /// The Ed25519 transaction seed of `account`.
+    #[must_use]
+    pub fn seed_ed25519(&self, account: u32) -> Zeroizing<[u8; ED25519_SEED_LEN]> {
+        self.transaction.seed_ed25519(account, 0)
+    }
+
+    /// The ML-DSA-87 transaction seed of `account`.
+    #[must_use]
+    pub fn xi_mldsa87(&self, account: u32) -> Zeroizing<[u8; 32]> {
+        self.transaction.xi_mldsa87(account, 0)
+    }
+
+    /// The BPQS-2 era master of `device` of `account`.
+    #[must_use]
+    pub fn era_bpqs2(&self, account: u32, device: u32) -> Zeroizing<[u8; 32]> {
+        self.transaction.branch::<32>(BPQS2_TAG, account, device)
+    }
+
+    /// The SLH-DSA-SHAKE-256s transaction seed of a stateless `account`.
+    #[must_use]
+    /// exposed for: the wallet's signing doors - the account path of `BDLM/TX/V9` lands on the executor first (wiring pending).
+    pub fn seed_transaction_slh(&self, account: u32) -> Zeroizing<[u8; SLH_SEED_LEN]> {
+        self.transaction.seed_slh_dsa_256s(account, 1)
+    }
+
+    /// The SLH-DSA-SHAKE-256s root seed of `account`. Kept cold: it signs
+    /// only policy changes and recoveries.
+    #[must_use]
+    /// exposed for: the wallet's signing doors - the account path of `BDLM/TX/V9` lands on the executor first (wiring pending).
+    pub fn seed_root(&self, account: u32) -> Zeroizing<[u8; SLH_SEED_LEN]> {
+        self.root.seed_slh_dsa_256s(account, 0)
+    }
+
+    /// The public keys, the first policy and the version-4 address of
+    /// `account` under `profile`.
+    ///
+    /// # Errors
+    ///
+    /// [`KdfError`] when a key cannot be derived or a device key is missing
+    /// or not a BPQS-2 profile.
+    pub fn policy_account(
+        &self,
+        account: u32,
+        profile: &PolicyProfile,
+    ) -> Result<PolicyAccount, KdfError> {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&self.seed_ed25519(account))
+            .verifying_key()
+            .to_bytes()
+            .to_vec();
+        let mldsa = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &self.xi_mldsa87(account))?;
+        let root = pq::slh_dsa_public_key(
+            SchemeId::SLH_DSA_SHAKE_256S,
+            self.seed_root(account).as_slice(),
+        )?;
+        let mut keys = vec![
+            (SchemeId::ED25519.0, ed, PolicyRole::Transaction),
+            (SchemeId::ML_DSA_87.0, mldsa, PolicyRole::Transaction),
+        ];
+        match profile {
+            PolicyProfile::Default { devices } => {
+                if devices.is_empty() {
+                    return Err(KdfError::NoDeviceKey);
+                }
+                for (scheme, public_key) in devices {
+                    if !(SchemeId::BPQS2_L5_H16.0..=SchemeId::BPQS2_L5_H12.0).contains(scheme) {
+                        return Err(KdfError::DeviceScheme(*scheme));
+                    }
+                    keys.push((*scheme, public_key.clone(), PolicyRole::Transaction));
+                }
+            }
+            PolicyProfile::Stateless => {
+                let slh = pq::slh_dsa_public_key(
+                    SchemeId::SLH_DSA_SHAKE_256S,
+                    self.seed_transaction_slh(account).as_slice(),
+                )?;
+                keys.push((SchemeId::SLH_DSA_SHAKE_256S.0, slh, PolicyRole::Transaction));
+            }
+        }
+        keys.push((SchemeId::SLH_DSA_SHAKE_256S.0, root, PolicyRole::Root));
+        let entries: Vec<(u16, [u8; 32], PolicyRole)> = keys
+            .iter()
+            .map(|(scheme, pk, role)| (*scheme, policy_key_digest(*scheme, pk), *role))
+            .collect();
+        let policy_digest = policy_digest(POLICY_VERSION, &entries);
+        Ok(PolicyAccount {
+            account,
+            public_keys: keys,
+            entries,
+            policy_digest,
+            address: address_v4(&policy_digest),
+            root_source: self.source,
+        })
+    }
+}
+
+/// The role of a key in a first policy (mirrors `auth_policy::KeyRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub enum PolicyRole {
+    /// Signs transactions.
+    Transaction,
+    /// Signs only policy changes and recoveries.
+    Root,
+}
+
+impl PolicyRole {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Transaction => 1,
+            Self::Root => 2,
+        }
+    }
+}
+
+fn sha3_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut h = Sha3_256::new();
+    Digest::update(&mut h, [u8::try_from(tag.len()).unwrap_or(u8::MAX)]);
+    Digest::update(&mut h, tag);
+    for part in parts {
+        Digest::update(&mut h, part);
+    }
+    h.finalize().into()
+}
+
+/// The digest of a public key under a scheme in a policy (mirrors
+/// `auth_policy::key_digest`).
+#[must_use]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub fn policy_key_digest(scheme: u16, public_key: &[u8]) -> [u8; 32] {
+    let len = u32::try_from(public_key.len()).unwrap_or(u32::MAX);
+    sha3_tagged(
+        POLICY_TAG,
+        &[
+            b"key",
+            &scheme.to_be_bytes(),
+            &len.to_be_bytes(),
+            public_key,
+        ],
+    )
+}
+
+/// The digest of a policy (mirrors `AuthPolicy::digest`).
+#[must_use]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub fn policy_digest(version: u32, entries: &[(u16, [u8; 32], PolicyRole)]) -> [u8; 32] {
+    let mut body = Vec::with_capacity(8 + entries.len() * 35);
+    body.extend_from_slice(&version.to_be_bytes());
+    body.extend_from_slice(
+        &u32::try_from(entries.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    for (scheme, digest, role) in entries {
+        body.extend_from_slice(&scheme.to_be_bytes());
+        body.extend_from_slice(digest);
+        body.push(role.byte());
+    }
+    sha3_tagged(POLICY_TAG, &[b"policy", &body])
+}
+
+/// The version-4 address of an account whose first policy has
+/// `policy_digest` (mirrors `AuthPolicy::address_v4`).
+#[must_use]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub fn address_v4(policy_digest: &[u8; 32]) -> [u8; 32] {
+    sha3_tagged(ADDRESS_V4_TAG, &[policy_digest])
+}
+
+/// The public side of a version-2 account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
+pub struct PolicyAccount {
+    /// The account number `a`.
+    pub account: u32,
+    /// `(scheme, public key, role)` of every policy key, in policy order.
+    pub public_keys: Vec<(u16, Vec<u8>, PolicyRole)>,
+    /// `(scheme, key digest, role)`: the entries of the first policy.
+    pub entries: Vec<(u16, [u8; 32], PolicyRole)>,
+    /// The first policy's digest.
+    pub policy_digest: [u8; 32],
+    /// The version-4 address. It never changes when keys rotate.
+    pub address: [u8; 32],
+    /// Where the root key came from.
+    pub root_source: RootSource,
 }
 
 /// The keys and the address of one `(account, index)`.
@@ -301,6 +640,73 @@ mod tests {
                 Some(KdfError::EntropyLength(n))
             );
         }
+    }
+
+    #[test]
+    fn a_separate_root_seed_changes_only_the_root_key() {
+        let single = WalletV2::derive(&[0x42; 32], "", None).unwrap();
+        let separate = WalletV2::derive(&[0x42; 32], "", Some((&[0x43; 32], ""))).unwrap();
+        assert_eq!(single.source(), RootSource::SameSeed);
+        assert!(single.source().warning().is_some());
+        assert!(!single.source().protects_against_theft());
+        assert_eq!(separate.source(), RootSource::SeparateSeed);
+        assert!(separate.source().warning().is_none());
+        assert_eq!(
+            WalletV2::derive(&[0x42; 32], "", Some((&[0x42; 32], "")))
+                .unwrap()
+                .source(),
+            RootSource::SameSeed
+        );
+        assert_eq!(*single.seed_ed25519(0), *separate.seed_ed25519(0));
+        assert_eq!(*single.xi_mldsa87(0), *separate.xi_mldsa87(0));
+        assert_eq!(*single.era_bpqs2(0, 1), *separate.era_bpqs2(0, 1));
+        assert_ne!(*single.seed_root(0), *separate.seed_root(0));
+        // Version 2 never reuses a version-1 secret, and the root secret of
+        // a single-seed wallet is still not the transaction secret.
+        let v1 = root("");
+        assert_ne!(*single.seed_ed25519(0), *v1.seed_ed25519(0, 0));
+        assert_ne!(*single.seed_root(0), *single.seed_transaction_slh(0));
+        assert_ne!(*single.era_bpqs2(0, 0), *single.era_bpqs2(0, 1));
+        assert!(matches!(
+            WalletV2::derive(&[0x42; 32], "", Some((&[1; 16], ""))),
+            Err(KdfError::EntropyLength(16))
+        ));
+    }
+
+    #[test]
+    fn the_policy_address_follows_the_first_policy() {
+        let wallet = WalletV2::derive(&[0x42; 32], "", Some((&[0x43; 32], ""))).unwrap();
+        let device = (SchemeId::BPQS2_L5_H12.0, vec![9u8; 64]);
+        let profile = PolicyProfile::Default {
+            devices: vec![device.clone()],
+        };
+        let a = wallet.policy_account(0, &profile).unwrap();
+        assert_eq!(a, wallet.policy_account(0, &profile).unwrap());
+        assert_eq!(a.entries.len(), 4);
+        assert_eq!(a.entries.last().map(|e| e.2), Some(PolicyRole::Root));
+        assert_eq!(
+            a.address,
+            address_v4(&policy_digest(POLICY_VERSION, &a.entries))
+        );
+        assert_ne!(
+            a.address,
+            wallet.policy_account(1, &profile).unwrap().address
+        );
+        let stateless = wallet.policy_account(0, &PolicyProfile::Stateless).unwrap();
+        assert_ne!(stateless.address, a.address);
+        assert_eq!(
+            wallet.policy_account(0, &PolicyProfile::Default { devices: vec![] }),
+            Err(KdfError::NoDeviceKey)
+        );
+        assert_eq!(
+            wallet.policy_account(
+                0,
+                &PolicyProfile::Default {
+                    devices: vec![(SchemeId::ED25519.0, vec![1; 32])]
+                }
+            ),
+            Err(KdfError::DeviceScheme(SchemeId::ED25519.0))
+        );
     }
 
     #[test]

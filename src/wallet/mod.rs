@@ -230,6 +230,38 @@ pub fn user_account_from_entropy(
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
 }
 
+/// The version-2 account `account` of `entropy`: the first policy of the
+/// default profile (Ed25519, ML-DSA-87 and the BPQS-2 h12 key of device 0;
+/// SLH-DSA-SHAKE-256s root) and its version-4 address. `root_entropy` is a
+/// separate root seed; without one the account carries
+/// [`crate::crypto::key_derivation::RootSource::warning`], which the wallet
+/// shows before it creates the account.
+///
+/// # Errors
+///
+/// [`WalletError::Format`] when a key component cannot be derived.
+/// exposed for: wallet surface - the account path of `BDLM/TX/V9` reads it when it lands on the executor.
+pub fn policy_account_from_entropy(
+    entropy: &[u8; 32],
+    root_entropy: Option<&[u8; 32]>,
+    account: u32,
+) -> Result<crate::crypto::key_derivation::PolicyAccount, WalletError> {
+    use crate::crypto::key_derivation::{PolicyProfile, WalletV2};
+    let wallet = WalletV2::derive(entropy, "", root_entropy.map(|r| (r.as_slice(), "")))
+        .map_err(|e| WalletError::Format(format!("key derivation: {e}")))?;
+    let device =
+        budlum_bpqs::EraKey::generate(budlum_bpqs::Profile::H12, &wallet.era_bpqs2(account, 0), 0)
+            .public_key()
+            .to_bytes()
+            .to_vec();
+    let profile = PolicyProfile::Default {
+        devices: vec![(crate::crypto::scheme::SchemeId::BPQS2_L5_H12.0, device)],
+    };
+    wallet
+        .policy_account(account, &profile)
+        .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
+}
+
 /// Fresh entropy from the operating system's generator.
 #[must_use]
 pub fn generate_entropy() -> [u8; 32] {

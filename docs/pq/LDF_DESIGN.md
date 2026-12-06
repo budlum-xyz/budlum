@@ -31,7 +31,7 @@ families (SHAKE-256 and SHA-256). That reduction has not been written or audited
 | LDF core: votes, commitment tree, certificate, lock, attestations, deep lock, evidence mode, fork choice, grade, keys, slashing, witness store, work lane | `src/ldf/` |
 | Decision-controlled LDF state (lane parameters, evidence mode, proof sets, lane kinds, classical cut-offs, protocol version) | `src/ldf/policy.rs`, held by `GovernanceState::ldf` |
 | Scheme registry (rows, burned ids, transition sources) | `src/crypto/scheme.rs` |
-| Account authorisation policy and address version 4 | `src/crypto/auth_policy.rs` |
+| Account authorisation policy and address version 4 | `src/crypto/auth_policy.rs`; wallet derivation version 2 with a separate root in `src/crypto/key_derivation.rs` |
 | Work-validator role | `src/registry/role.rs` |
 | Dual-lane decision rule | `src/core/governance.rs` (`Proposal::finalize`) |
 | Hard guardrails | `src/core/constitution.rs` (`HARD_GUARDRAILS`) |
@@ -312,11 +312,20 @@ sidecar, refuses a record that does not chain with its archived neighbours, hono
 `native_archive` switch of the evidence mode, survives a restart in the node store, and serves
 the object through `bud_getDeepLock`.
 
+Key derivation version 2 (`src/crypto/key_derivation.rs`, mounted in `crates/wallet-core`) serves
+the account policy: the transaction keys (Ed25519, ML-DSA-87, one BPQS-2 era master per device, or
+a stateless SLH-DSA transaction key) come from one root secret and the SLH-DSA-SHAKE-256s root key
+from another, which a wallet may take from a separate seed. A single-seed wallet is allowed and
+carries the warning the wallet must show. The wallet derives the first policy and its version-4
+address without node code; a node test pins that mirror to `AuthPolicy::digest` and
+`AuthPolicy::address_v4`, and both profiles meet the network minimum.
+
 Not yet done, in this order of dependence: the node running both lanes, which also produces the
 locks, verifies their signatures against the work-lane committee and writes the LDF ledger; the reduction of the separate
 post-quantum handoff committee to the epoch-end certificate; the removal of the ML-DSA-65
 validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
-(replaced by `AuthPolicy`); address version 4 with a separate root; the segment attestation of
+(replaced by `AuthPolicy`), and with it the version-3 address and the suites, which the account
+path of `BDLM/TX/V9` replaces on the executor; the segment attestation of
 the aggregation layer on LMS instead of ML-DSA-87; the producers of the sidecars, which come with
 the lanes. Until they land, the chain's finality remains the BLS12-381 certificate with the
 ML-DSA-65 quorum certificate blob that `CLAIMS.md` describes, and no document may claim LDF

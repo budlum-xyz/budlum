@@ -170,12 +170,18 @@ Evidence: `src/ldf/tests.rs` and the module tests under `src/ldf/`.
 
 Scope: `src/crypto/auth_policy.rs` (policy digest, address derivation,
 network minimum, restricted mode, account operations, delays and vetoes,
-device counters).
+device counters) and derivation version 2 in `src/crypto/key_derivation.rs`
+(two root secrets, the separate root seed, the per-device BPQS-2 era master,
+the wallet's mirror of the policy digest and the version-4 address).
 
 Threat: a domain signature removed or moved to another transaction; a policy
-below the minimum that still moves value; a recovery that skips its veto.
+below the minimum that still moves value; a recovery that skips its veto; a
+wallet whose address differs from the node's for the same policy; a root key
+that a thief of the transaction phrase can also derive without being warned.
 
-Evidence: the tests in `src/crypto/auth_policy.rs`.
+Evidence: the tests in `src/crypto/auth_policy.rs` (among them
+`the_wallet_mirror_derives_the_policy_address`) and in
+`src/crypto/key_derivation.rs`.
 
 ## A12 Decision engine and guardrails
 

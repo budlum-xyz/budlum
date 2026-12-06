@@ -2,7 +2,9 @@
 #
 # no object is accepted on a classical signature alone. The only
 # classical components allowed are
-#   a  the Ed25519 half of a composite signature,
+#   a  the Ed25519 half of a composite signature, or the Ed25519 domain of an
+#      account policy (AuthPolicy), never sufficient without its post-quantum
+#      domains,
 #   b  the BLS12-381 finality peer: today required together with the ML-DSA-65
 #      QC; under locked dual finality the signing lane's BLS aggregate, never
 #      valid without the BPQS-2 openings and LMS attestations of the same
@@ -34,6 +36,12 @@ unregistered_baseline = 5
 path = "src/crypto/composite.rs"
 function = "*"
 pq_companion = "ML-DSA-87 (suite 0x0001), ML-DSA-65 (suite 0x0002) or SLH-DSA-SHAKE-128s (suite 0x0004) over the same message representative"
+category = "a"
+
+[[entry]]
+path = "src/crypto/key_derivation.rs"
+function = "policy_account"
+pq_companion = "ML-DSA-87 and BPQS-2 (or SLH-DSA-SHAKE-256s) transaction keys and the SLH-DSA-SHAKE-256s root of the same AuthPolicy; every live domain signs (AND across domains)"
 category = "a"
 
 [[entry]]

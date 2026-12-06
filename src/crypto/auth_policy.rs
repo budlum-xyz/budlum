@@ -798,6 +798,45 @@ mod tests {
     }
 
     #[test]
+    fn the_wallet_mirror_derives_the_policy_address() {
+        use crate::crypto::key_derivation::{PolicyProfile, PolicyRole, WalletV2};
+        let to_policy = |account: &crate::crypto::key_derivation::PolicyAccount| AuthPolicy {
+            version: crate::crypto::key_derivation::POLICY_VERSION,
+            entries: account
+                .public_keys
+                .iter()
+                .map(|(scheme, pk, role)| {
+                    entry(
+                        SchemeId(*scheme),
+                        pk,
+                        match role {
+                            PolicyRole::Transaction => KeyRole::Transaction,
+                            PolicyRole::Root => KeyRole::Root,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let reg = SchemeStatusRegistry::genesis();
+        let account = crate::wallet::policy_account_from_entropy(&[0x42; 32], Some(&[0x43; 32]), 0)
+            .expect("default profile");
+        let policy = to_policy(&account);
+        assert_eq!(policy.digest(), account.policy_digest);
+        assert_eq!(policy.address_v4(), account.address);
+        assert!(policy.minimum_violations(&reg).is_empty());
+        assert!(account.root_source.protects_against_theft());
+
+        let wallet = WalletV2::derive(&[0x42; 32], "", None).expect("single seed");
+        let stateless = wallet
+            .policy_account(0, &PolicyProfile::Stateless)
+            .expect("stateless profile");
+        let policy = to_policy(&stateless);
+        assert_eq!(policy.address_v4(), stateless.address);
+        assert!(policy.minimum_violations(&reg).is_empty());
+        assert!(stateless.root_source.warning().is_some());
+    }
+
+    #[test]
     fn every_live_domain_signs_the_same_message() {
         use budlum_bpqs::{EraKey, MemoryStore, Profile, Signer};
         let reg = SchemeStatusRegistry::genesis();
