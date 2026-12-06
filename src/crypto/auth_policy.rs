@@ -96,6 +96,15 @@ impl DeviceRow {
         }
     }
 
+    /// The scheme identifier of the row in the scheme table.
+    #[must_use]
+    pub const fn scheme_id(self) -> SchemeId {
+        match self {
+            Self::L5 => SchemeId::BPQS2_L5_DEVICE,
+            Self::TestFast => SchemeId::BPQS2_TEST,
+        }
+    }
+
     /// The number of leaves one device key carries.
     #[must_use]
     pub const fn leaves(self) -> u32 {
@@ -210,6 +219,8 @@ pub enum PolicyError {
     Ed25519Rejected,
     /// The registry does not let Ed25519 verify.
     Ed25519NotVerifiable,
+    /// The registry does not let the device row's BPQS-2 scheme verify.
+    BpqsNotVerifiable,
     /// The ML-DSA-87 signature did not verify, or a length was wrong.
     MlDsa(PqError),
     /// The BPQS signature did not verify.
@@ -228,6 +239,9 @@ impl core::fmt::Display for PolicyError {
             Self::BadEd25519Key => write!(f, "bad Ed25519 key"),
             Self::Ed25519Rejected => write!(f, "Ed25519 signature rejected"),
             Self::Ed25519NotVerifiable => write!(f, "Ed25519 is not verifiable"),
+            Self::BpqsNotVerifiable => {
+                write!(f, "the device row's BPQS-2 scheme is not verifiable")
+            }
             Self::MlDsa(e) => write!(f, "ML-DSA-87: {e}"),
             Self::BpqsRejected => write!(f, "BPQS signature rejected"),
             Self::LeafOutOfRange => write!(f, "leaf out of range"),
@@ -454,7 +468,9 @@ pub fn verify_in(
         &signature.ml_dsa_87,
     )
     .map_err(PolicyError::MlDsa);
-    let hash = if signature.bpqs.len() == keys.device.row.signature_len() {
+    let hash = if !registry.scheme_verifies(keys.device.row.scheme_id()) {
+        Err(PolicyError::BpqsNotVerifiable)
+    } else if signature.bpqs.len() == keys.device.row.signature_len() {
         keys.device
             .verify(signature.leaf, &message, &signature.bpqs)
     } else {

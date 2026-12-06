@@ -3,8 +3,11 @@
 //! Budlum's consensus signs only with hash-based signatures, in two hash
 //! families, one per local lane:
 //!
-//! - **Lane A (stake lane): BPQS over SHAKE-256.** Epoch-chained Winternitz
-//!   few-time signatures under one Merkle root ([`sign`]). The canonical
+//! - **Lane A (stake lane): BPQS-2 over SHAKE-256.** Epoch-chained Winternitz
+//!   one-time signatures under one Merkle root ([`sign`]). Leaf `i` of a tree
+//!   signs chain epoch `era_start + i` (the leaf map, [`epoch::LeafMap`]), the
+//!   epoch seeds are links of a forward-secure hash chain ([`seed_chain`]),
+//!   and a spent tree hands over to the next era's tree. The canonical
 //!   backend is SHAKE-256 ([`CanonicalHash`]); the SHA3-256 and Poseidon2
 //!   backends are cross-check and research backends only.
 //! - **Lane B (work lane): LMS over SHA-256** ([`lms`]), the RFC 8554 layout
@@ -27,8 +30,12 @@ extern crate alloc;
 /// Bindings from message digest, epoch digest, leaf and node domains: domain
 /// separation constants shared by every construction step.
 pub mod domains {
-    /// PRF derivation of the per-epoch seed from the member root seed.
-    pub const PRF_EPOCH_SEED: &[u8] = b"BPQS-PRF-EPOCH-SEED-v0";
+    /// The first link of the forward-secure seed chain, from the root seed.
+    pub const SEED_CHAIN_START: &[u8] = b"BPQS2-SEED-CHAIN-START-v1";
+    /// One step of the seed chain: `link_{p+1} = H(tag, link_p || p_le)`.
+    pub const SEED_CHAIN_STEP: &[u8] = b"BPQS2-SEED-CHAIN-STEP-v1";
+    /// The secret seed of one chain epoch: `H(tag, link_p || p_le)`.
+    pub const EPOCH_SEED: &[u8] = b"BPQS2-EPOCH-SEED-v1";
     /// Expansion of the per-epoch seed into Winternitz secret chains.
     pub const WOTS_CHAIN_SEED: &[u8] = b"BPQS-WOTS-CHAIN-SEED-v0";
     /// Winternitz chain step hash.
@@ -46,11 +53,16 @@ pub mod domains {
     /// retired with the wire-format change; nothing accepts v0 digests.
     pub const MESSAGE_BIND_V1: &[u8] = b"BPQS-MESSAGE-BIND-v1";
     /// Per-call signature randomizer derivation:
-    /// `H(tag, root_seed || epoch_le || count_le || msg)`, first 16 bytes
-    /// carried in the signature. Deterministic per (signer, epoch, count,
-    /// message): adaptive amplification is closed because the attacker
-    /// cannot evaluate the PRF, while KAT/replay determinism is preserved.
-    pub const RANDOMIZER: &[u8] = b"BPQS-RANDOMIZER-v0";
+    /// `H(tag, epoch_seed || position_le || count_le || msg)`, first 16
+    /// bytes carried in the signature. Deterministic per (seed position,
+    /// count, message): adaptive amplification is closed because the
+    /// attacker cannot evaluate the PRF, while KAT/replay determinism is
+    /// preserved. It is keyed with the position's own seed, never the root
+    /// seed, so a device that wiped its earlier links can still sign; and it
+    /// names the absolute position rather than the leaf, so two keys whose
+    /// eras overlap sign one message at one position with one Winternitz
+    /// digest and never spend a one-time key over two.
+    pub const RANDOMIZER: &[u8] = b"BPQS2-RANDOMIZER-v1";
 }
 
 pub mod epoch;
@@ -60,14 +72,16 @@ pub mod lms;
 pub mod merkle;
 pub mod params;
 pub mod poseidon2;
+pub mod seed_chain;
 pub mod shake256;
 pub mod sign;
 pub mod wots;
 
-pub use epoch::{epoch_of, EpochWindow};
+pub use epoch::{epoch_of, EpochWindow, LeafMap};
 pub use hash::{BpqsHash, Sha3_256Hash};
 pub use params::{BpqsParams, ParamsL3, ParamsL5, ParamsL5Device};
 pub use poseidon2::Poseidon2GoldilocksHash;
+pub use seed_chain::SeedChain;
 pub use shake256::Shake256Hash;
 
 /// The canonical hash backend for any long-lived use of this construction

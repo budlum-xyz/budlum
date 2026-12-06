@@ -820,7 +820,7 @@ fn certificate_schemes(
     let all_bound =
         signers.peek().is_some() && signers.all(|(_, validator)| !validator.lane_key.is_empty());
     if all_bound {
-        schemes.push(ObservedScheme::Scheme(SchemeId::BPQS_L5));
+        schemes.push(ObservedScheme::Scheme(SchemeId::BPQS2_L5));
     }
     schemes
 }
@@ -4924,7 +4924,7 @@ mod tests {
     fn native_certificates_report_bls_and_bpqs_l5() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
         let bls = ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG);
-        let lane = ObservedScheme::Scheme(SchemeId::BPQS_L5);
+        let lane = ObservedScheme::Scheme(SchemeId::BPQS2_L5);
 
         let bound = snapshot_with_pq_keys(&[true, true, true]);
         let cert = cert_with_bitmap(&bound, vec![0b0000_0111]);

@@ -138,6 +138,26 @@ pub struct VerifiedCertificate {
     pub digest: [u8; 32],
     /// `(member, leaf)` for every lane B signer.
     pub lms_leaves: Vec<([u8; 32], u32)>,
+    /// `(member, chain epoch)` for every lane A signer: the leaf map entry
+    /// its BPQS-2 signature spends.
+    pub bpqs_epochs: Vec<([u8; 32], u64)>,
+}
+
+/// The chain epoch each lane A attestation spends, read from the signer's
+/// key in `set`.
+fn lane_a_epochs(
+    set: &LaneSet,
+    height: u64,
+    attestations: &[LaneAttestation],
+) -> Vec<([u8; 32], u64)> {
+    attestations
+        .iter()
+        .filter_map(|a| {
+            set.get(&a.member)
+                .and_then(|m| m.key.chain_epoch(height))
+                .map(|epoch| (a.member, epoch))
+        })
+        .collect()
 }
 
 fn signer_root(signers: &[LaneAttestation]) -> [u8; 32] {
@@ -261,6 +281,7 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
+            bpqs_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
         })
     }
 
@@ -318,6 +339,7 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
+            bpqs_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
         })
     }
 

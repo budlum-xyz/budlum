@@ -316,6 +316,11 @@ pub struct Blockchain {
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
 
+/// How many epochs before its lane A era ends a validator is told to hand
+/// over to the next era's key. The handover takes effect at an epoch boundary
+/// once that boundary is LDF-final, so the notice leaves room for both.
+const LANE_A_HANDOVER_NOTICE_EPOCHS: u64 = 4;
+
 impl Blockchain {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
@@ -3979,6 +3984,65 @@ impl Blockchain {
         }
     }
 
+    /// Point this node's lane A signer at the key the active lane A set
+    /// holds for it, resumed above the chain's leaf map, and say whether it
+    /// may sign at `height`: never at a chain epoch the leaf map already
+    /// holds for it. Near the end of the key's era, while no next-era key is
+    /// registered, the operator is told which key to hand over to.
+    fn prepare_lane_a(&self, height: u64) -> bool {
+        let Some(member) = self.consensus.lane_a_member() else {
+            return true;
+        };
+        let ldf = &self.state.settlement.ldf;
+        let Some(key) = ldf.lane_a.get(&member).map(|m| m.key.clone()) else {
+            return true;
+        };
+        let Some(map) = key.leaf_map() else {
+            return true;
+        };
+        let Ok(epoch) = map.chain_epoch(height) else {
+            return false;
+        };
+        if ldf
+            .lane_a_leaves
+            .get(&member)
+            .is_some_and(|last| epoch <= *last)
+        {
+            warn!(
+                height,
+                epoch, "the chain already holds this lane A epoch: not signing it again"
+            );
+            return false;
+        }
+        if let Err(e) = self
+            .consensus
+            .sync_lane_a(&key, ldf.spent_leaf(&member, &key))
+        {
+            warn!(height, "no lane A signer for the registered key: {e}");
+            return false;
+        }
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let epoch_checkpoints = (params.epoch_blocks() / map.window.0.max(1)).max(1);
+        let notice = epoch_checkpoints.saturating_mul(LANE_A_HANDOVER_NOTICE_EPOCHS);
+        if map.leaves_left(epoch) <= notice && !ldf.lane_a_next.contains_key(&member) {
+            let era_start = epoch.saturating_add(1);
+            match self.consensus.lane_a_handover_key(self.chain_id, era_start) {
+                Some(next) => warn!(
+                    height,
+                    era_end = map.era_end(),
+                    next_key = %hex::encode(next.to_bytes()),
+                    "the lane A era ends soon: run `bud validator handover --era-start {era_start}`"
+                ),
+                None => warn!(
+                    height,
+                    era_end = map.era_end(),
+                    "the lane A era ends soon and no next-era key is registered"
+                ),
+            }
+        }
+        true
+    }
+
     /// This node's lane signature over the subject of `height` in `lane`,
     /// or `None` when it holds no subject or no key for the lane, or already
     /// signed another subject at that height.
@@ -3994,6 +4058,9 @@ impl Blockchain {
                 height,
                 "refusing to sign a second LDF subject at one height"
             );
+            return None;
+        }
+        if lane == crate::consensus::ldf::sig::Lane::A && !self.prepare_lane_a(height) {
             return None;
         }
         let (member, signature) =
@@ -6517,6 +6584,7 @@ impl Blockchain {
                 state,
                 block.index / epoch_blocks,
             );
+            crate::consensus::ldf::lane_tx::promote_lane_handovers(state, block.index);
         }
         Ok(())
     }

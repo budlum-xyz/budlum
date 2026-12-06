@@ -26,10 +26,10 @@ parameter; mainnet values are decided separately.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, VRF key, BLS key with proof of possession, PQ key | `bud validator init` |
+| Keys | signing key, VRF key, BLS key with proof of possession, lane A key (BPQS) | `bud validator init` |
 
 Hardware figures are not published yet: they have not been measured (see
-section 9). Nothing in this guide is an estimate presented as a measurement.
+section 11). Nothing in this guide is an estimate presented as a measurement.
 
 ## 3. Generate keys and the public record
 
@@ -46,7 +46,7 @@ bud validator init \
   validators use an HSM.
 - The record holds public keys only: the validator address, the VRF key, the
   BLS key, the BLS proof of possession bound to chain 45261 and to the
-  address, and the PQ key. It is safe to publish.
+  address, and the lane A key. It is safe to publish.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
 
@@ -110,13 +110,47 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
 3. The validator is active from the next epoch and starts producing and
    voting once its node runs with the same key file.
 
-## 7. Leave
+## 7. Hand the lane A key over to its next era
+
+The lane A key signs one finality checkpoint per leaf of its BPQS tree. The
+testnet row has 65,536 leaves, so one era covers 65,536 checkpoints (327,680
+blocks, about 11 days at 3 s). Every era's tree is derived from the same root
+seed through a forward-secure seed chain: once a checkpoint is signed, the
+node overwrites the chain link that produced it, so a key file taken later
+yields nothing that forges an earlier checkpoint.
+
+Before the era ends, register the next era's key:
+
+```
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
+  validator handover --key-file ./secrets/testnet-validator.key \
+  --era-start <chain epoch>
+```
+
+A chain epoch here is `height / checkpoint interval`: the index of the
+checkpoint a leaf signs.
+
+- The next era may start at any chain epoch after the current one and no
+  later than the end of the current era. The node prints the exact command,
+  with the right `--era-start`, four consensus epochs before the era runs
+  out.
+- The chain checks that the new key is on the same row and window, was not
+  registered by anyone else, and that its scheme is active. It takes over at
+  the first epoch boundary at or after its start.
+- Eras may overlap: one position signs one message with one digest under
+  either key, because the randomizer is keyed by the absolute position. No
+  one-time key is used twice.
+- The chain records, per validator, the last checkpoint it accepted from the
+  lane A key. A restarted node resumes above it and never signs a checkpoint
+  the chain already holds.
+
+## 8. Leave
 
 Send an `Unstake` transaction. The stake enters the unbonding queue and is
 released after the unbonding period. Stake in the queue stays slashable: a
 fault proven during unbonding cuts the queue entry by the same ratio.
 
-## 8. Faults
+## 9. Faults
 
 | Fault | Evidence | Result |
 |---|---|---|
@@ -125,7 +159,7 @@ fault proven during unbonding cuts the queue entry by the same ratio.
 
 A jailed validator is paid nothing from the reward pool while jailed.
 
-## 9. Rewards
+## 10. Rewards
 
 Rewards come from a pre-funded pool, not from minting. The testnet genesis
 moves 10M BUD from the ecosystem share into a keyless pool account
@@ -135,7 +169,7 @@ the pool holds) to the active, unjailed, unslashed validators, in proportion
 to stake. There is no fixed yield: what a validator earns is what the
 transition paid, readable from its balance history.
 
-## 10. Resource measurement (open)
+## 11. Resource measurement (open)
 
  item 10 asks for measured CPU, memory, disk and bandwidth for one
 validator, and separately for a personal validator (phone, mini PC). No

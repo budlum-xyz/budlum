@@ -79,6 +79,7 @@ mod tests {
                     row: BpqsRow::TestFast,
                     root: [i; 32],
                     window: 5,
+                    era_start: 0,
                 },
                 export_key: Vec::new(),
             })

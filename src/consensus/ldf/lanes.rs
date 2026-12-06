@@ -73,6 +73,13 @@ pub enum LaneError {
         last: u32,
         got: u32,
     },
+    /// A lane A signature at a chain epoch the leaf map already holds for
+    /// the member: a BPQS-2 leaf is spent once.
+    EpochSpent {
+        member: [u8; 32],
+        last: u64,
+        got: u64,
+    },
     /// A network genesis may not carry a test key.
     TestKey([u8; 32]),
     /// Fewer members than the network floor.
@@ -702,6 +709,7 @@ mod tests {
             row: crate::consensus::ldf::sig::BpqsRow::TestFast,
             root: [i; 32],
             window: 5,
+            era_start: 0,
         }
     }
 

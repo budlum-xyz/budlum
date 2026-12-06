@@ -430,6 +430,23 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
+    /// Register the next era's lane A key (`HandoverLaneA`). A lane A key
+    /// covers one tree of chain epochs; before it runs out the validator
+    /// registers the key of an era starting at `--era-start`, after the
+    /// current chain epoch and no later than the current era's end. The node
+    /// names the epoch in its handover notice.
+    Handover {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The chain epoch (`height / checkpoint interval`) the next key's
+        /// leaf 0 signs.
+        #[arg(long, required = true)]
+        era_start: u64,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
     /// Set the commission this validator takes from its delegators'
     /// rewards (`SetValidatorCommission`), in parts per million. The chain
     /// caps it and limits how fast it may change per epoch.
@@ -2122,6 +2139,35 @@ fn run_validator_hcle(
         "the chain ({} links) is the leader-election proof three epochs after it lands",
         chain.length()
     );
+    Ok(())
+}
+
+/// `bud validator handover`: register the lane A key of the era starting at
+/// `era_start`, derived from the key set's lane seed, with the validator's
+/// own key set.
+fn run_validator_handover(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    era_start: u64,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    use budlum_core::consensus::ldf::lane_tx::LaneTx;
+    check_key_file_mode(key_file)?;
+    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
+        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
+    let chain_id = node_chain_id(rpc_url)?;
+    let next_key = keys
+        .lane_signer_in_era(chain_id, era_start, None)
+        .map_err(|e| format!("cannot derive the next era's lane A key: {e}"))?
+        .key();
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::Lane(LaneTx::HandoverLaneA { next_key }),
+    )?;
+    println!("lane A handover sent: {sent} (next era starts at chain epoch {era_start})");
     Ok(())
 }
 
@@ -4762,6 +4808,11 @@ fn main() {
                 seed_file,
                 fee,
             }) => run_validator_hcle(&cli.rpc_url, key_file, seed_file, *fee),
+            Some(ValidatorAction::Handover {
+                key_file,
+                era_start,
+                fee,
+            }) => run_validator_handover(&cli.rpc_url, key_file, *era_start, *fee),
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {

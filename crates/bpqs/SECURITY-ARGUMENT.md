@@ -41,11 +41,21 @@ step uses one `BpqsHash` backend. N is the row's digest width in bytes
 and zero tail (canonicity enforced at generation; the fuzz harness mutates
 tails to prove the tail is invisible by design).
 
-1. Window/epoch: `epoch(h) = floor(h / W)`, W = EpochWindow, nonzero
-   enforced (`epoch_of`; BadEpochWindow on W = 0). Epoch headroom
-   `epoch < 2^T_LOG2` refused at both sign and verify.
-2. Per-epoch seed: `seed_e = H(PRF_EPOCH_SEED, root_seed || u32le(e))`,
-   32 bytes at both rows.
+1. Window, chain epoch and leaf: `p(h) = floor(h / W)`, W = EpochWindow,
+   nonzero enforced (`epoch_of`; BadEpochWindow on W = 0). A key covers one
+   era: `era_start` is part of the public key, and the leaf of height h is
+   `e = p(h) - era_start`, refused at both sign and verify unless
+   `0 <= e < 2^T_LOG2` (`LeafMap::leaf_at`). The next era's key starts
+   where this one ends or earlier, so a key never runs out mid-chain.
+2. Forward-secure seed chain (`seed_chain.rs`): `link_0 =
+   H(SEED_CHAIN_START, root_seed)`, `link_{p+1} = H(SEED_CHAIN_STEP,
+   link_p || u64le(p))`, and the leaf seed is `seed_e = H(EPOCH_SEED,
+   link_p || u64le(p))` for the absolute position `p = era_start + e`,
+   32 bytes at both rows. The signer moves the chain to p before signing
+   and one further once the leaf is spent, overwriting every link below:
+   a device captured at position p holds no seed of a position below p, so
+   the signatures it already published cannot be forged from its state.
+   Every era of one root seed reads the same chain.
 3. Epoch secret chains: `c_i = H(WOTS_CHAIN_SEED, seed_e || u32le(i))[..N]`
    for i in 0..LEN-1 (L5: LEN=67, L3: LEN=51; LEN1 = 2N message nibbles,
    LEN2 = 3 checksum nibbles, w = 16).
@@ -54,8 +64,11 @@ tails to prove the tail is invisible by design).
 5. Message binding: `bound = H(MESSAGE_BIND_V1, r16 || msg)`, full 32
    bytes, where r16 is the 16-byte randomizer field carried in the
    signature (2026-09-22 posture, priced in section 6 and implemented
-   the same day): `r16 = H(RANDOMIZER, root_seed || epoch_le ||
-   count_le || msg)[..16]`.
+   the same day): `r16 = H(RANDOMIZER, seed_e || u64le(p) ||
+   count_le || msg)[..16]`. It is keyed by the absolute position, not by
+   the leaf, so two keys whose eras overlap sign one message at one
+   position with one digest: the shared one-time key is never used for
+   two different digests.
    Digits: the N-byte prefix of `bound` split into 2N nibbles (LEN1), plus
    LEN2 base-16 nibbles of `sum(w-1 - d_i)` (the Winternitz checksum).
 6. Signature: chain segments at digit positions per chain (walk-forward
@@ -69,8 +82,9 @@ tails to prove the tail is invisible by design).
    `sig.epoch == floor(h/W)`, headroom, rebuilt vk from walked segments,
    then path validation against the member root.
 
-Wire shape: epoch (4 B) + LEN significant chain lanes (LEN x 32 B) +
-T_LOG2 path nodes (T_LOG2 x 32 B); L5 wire 2660 B, L3 wire 2148 B
+Wire shape: leaf (4 B) + randomizer (16 B) + LEN significant chain lanes
+(LEN x 32 B) + T_LOG2 path nodes (T_LOG2 x 32 B); L5 wire 2676 B, L3 wire
+2164 B
 (pinned by `signature_wire_size_matches_the_cost_model`).
 
 ## 3. Threat model
@@ -108,12 +122,16 @@ seed (A1: H-dom-deKey behaves as PRF in the random-key-use pattern
 H(DOM, key || counter) - a standard hash-function usage at all relevant
 digest widths).
 
-Argument: seed_e values differ in exactly the u32le counter part under a
-fixed domain; A1 gives pairwise independence; chain expansion
-(WOTS_CHAIN_SEED) inherits it as a second independent application.
+Argument: seed_e is H(EPOCH_SEED, link_p || u64le(p)) and the links are
+successive applications of H under SEED_CHAIN_STEP with the position as a
+counter; under A1 each link is a fresh PRF key and the seeds of distinct
+positions are pairwise independent; chain expansion (WOTS_CHAIN_SEED)
+inherits it as a further independent application. Forward security adds
+one-wayness: a link below p is a preimage of link_p under SEED_CHAIN_STEP.
 
-Test pins: `prf_epoch_seed` domain distinctness (domains table), KAT row
-digests are backend-consistent across two independent seeds.
+Test pins: the seed chain domains in the domains table,
+`a_step_is_deterministic_and_one_way`, `a_spent_leaf_takes_its_link_with_it`,
+KAT row digests are backend-consistent across two independent seeds.
 
 ### Lemma 2 (Winternitz core)
 
@@ -323,7 +341,7 @@ Design responses the literature and this codebase can actually support:
   flow is out of scope, so R-1 is recorded as context, not as a fix.
 - R-2 (signer-side message randomization) - IMPLEMENTED 2026-09-22, one
   deliberate variant within the response's documented scope: r16 is
-  PRF-DERIVED (deterministic per (root_seed, epoch, count, msg)) rather
+  PRF-DERIVED (deterministic per (seed, position, count, msg)) rather
   than entropy-fresh. The anti-adaptive property is identical (the
   attacker cannot evaluate the PRF off-line, so feeding crafted payloads
   cannot steer future digests), the offline hunt on already-revealed
@@ -393,8 +411,8 @@ every mechanism except the few-time term; that term is decision item 7.
 
 SIGNED-PATH secret flow inventory (each item points at code):
 
-1. Secrets touched at sign time: root_seed (PRF inputs), epoch chains
-   (derived), per-call randomizer (PRF-derived, public in the sig).
+1. Secrets touched at sign time: the seed chain link (PRF input), epoch
+   chains (derived), per-call randomizer (PRF-derived, public in the sig).
    Signing branches ONLY on: per_epoch_count vs Q_MAX (public ceremony
    state; `sign_at_height`), epoch bounds (public height;
    `epoch_of` = one u64 divide on public values), quota refusals.

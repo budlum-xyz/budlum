@@ -563,6 +563,75 @@ impl ValidatorKeys {
         .map_err(CryptoError::InvalidKey)
     }
 
+    /// The lane A signer of this key set for the era starting at chain
+    /// epoch `era_start` on `chain_id`, resuming above leaf `spent_through`
+    /// of the chain's leaf map. The era handover registers the key of such a
+    /// signer before the current era runs out.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set holds no lane seed or the
+    /// key generation fails.
+    pub fn lane_signer_in_era(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        use crate::consensus::ldf::params::LdfParams;
+        let seed = self
+            .lane_seed
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        crate::consensus::ldf::sig::LaneSigner::lane_a_from_chain(
+            LdfParams::lane_a_row(chain_id),
+            **seed,
+            LdfParams::for_chain(chain_id).lane_a_window(),
+            era_start,
+            spent_through,
+        )
+        .map_err(CryptoError::InvalidKey)
+    }
+
+    /// The lane A signer of `key`, the key the active lane A set holds for
+    /// this validator, resuming above leaf `spent_through`. The key must be
+    /// one this key set derives: a node never signs for a key it does not
+    /// hold.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] for a lane B key, a key set without a lane
+    /// seed, or a key the lane seed does not derive.
+    pub fn lane_signer_for(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent_through: Option<u32>,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        use crate::consensus::ldf::sig::{LaneKey, LaneSigner};
+        let LaneKey::Bpqs {
+            row,
+            window,
+            era_start,
+            ..
+        } = key
+        else {
+            return Err(CryptoError::InvalidKey("not a lane A key".into()));
+        };
+        let seed = self
+            .lane_seed
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        let signer =
+            LaneSigner::lane_a_from_chain(*row, **seed, *window, *era_start, spent_through)
+                .map_err(CryptoError::InvalidKey)?;
+        if signer.key() != *key {
+            return Err(CryptoError::InvalidKey(
+                "the lane seed does not derive the registered lane A key".into(),
+            ));
+        }
+        Ok(signer)
+    }
+
     /// The canonical lane A key of these keys on `chain_id`, or `None` for
     /// a key set without a lane seed.
     #[must_use]

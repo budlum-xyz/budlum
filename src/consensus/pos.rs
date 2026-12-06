@@ -116,6 +116,9 @@ pub struct PoSEngine {
     /// The lane A signer (BPQS), built from the validator keys' lane seed on
     /// first use: the key generation is the expensive step.
     lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// The key of the era handover this node last computed, kept so the
+    /// handover notice does not rebuild a tree on every checkpoint.
+    lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
     /// The lane B signer (LMS) of a node that is also a work-lane member,
     /// with its member id.
     lane_b: Arc<std::sync::Mutex<Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>>>,
@@ -152,6 +155,7 @@ impl PoSEngine {
             hcle_chain: None,
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
             lane_b_hcle: None,
             lane_b_store: None,
@@ -176,6 +180,7 @@ impl PoSEngine {
             hcle_chain: None,
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
             lane_b_hcle: None,
             lane_b_store: None,
@@ -1303,6 +1308,51 @@ impl ConsensusEngine for PoSEngine {
             .lock()
             .ok()
             .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+    }
+    fn lane_a_member(&self) -> Option<[u8; 32]> {
+        self.validator_keys.as_ref().map(|keys| keys.address().0)
+    }
+    fn sync_lane_a(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent_through: Option<u32>,
+    ) -> Result<(), String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        let mut slot = self
+            .lane_a
+            .lock()
+            .map_err(|_| "lane A signer lock is poisoned")?;
+        if slot.as_ref().is_some_and(|signer| signer.key() == *key) {
+            return Ok(());
+        }
+        let signer = keys
+            .lane_signer_for(key, spent_through)
+            .map_err(|e| e.to_string())?;
+        *slot = Some(signer);
+        Ok(())
+    }
+    fn lane_a_handover_key(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        let keys = self.validator_keys.as_ref()?;
+        let mut cached = self.lane_a_handover.lock().ok()?;
+        let fresh = cached
+            .as_ref()
+            .and_then(crate::consensus::ldf::sig::LaneKey::leaf_map)
+            .is_some_and(|map| map.era_start == era_start);
+        if !fresh {
+            *cached = Some(
+                keys.lane_signer_in_era(chain_id, era_start, None)
+                    .ok()?
+                    .key(),
+            );
+        }
+        cached.clone()
     }
     fn sign_transaction(
         &self,

@@ -18,7 +18,7 @@ PUBLIC_KEY_LENGTHS = {
     "vrf_public_key": 32,
     "bls_public_key": 96,
     "pop_signature": 48,
-    "lane_key": 48,
+    "lane_key": 56,
 }
 TEMPLATE_FIELDS = (
     "chain_id",

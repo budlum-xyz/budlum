@@ -41,7 +41,7 @@ pub const MAX_CERTIFICATE_ENTRIES: usize = 512;
 pub const MAX_FINALITY_ENTRIES: usize = 1_024;
 
 /// The schemes behind every LDF seal: both lanes' hash signatures.
-pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BPQS_L5, SchemeId::LMS_SHA256];
+pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BPQS2_L5, SchemeId::LMS_SHA256];
 
 /// Which kind of seal stands behind a stage commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -374,7 +374,7 @@ mod tests {
             10,
             &[
                 SchemeId::LMS_SHA256,
-                SchemeId::BPQS_L5,
+                SchemeId::BPQS2_L5,
                 SchemeId::LMS_SHA256,
             ],
         );

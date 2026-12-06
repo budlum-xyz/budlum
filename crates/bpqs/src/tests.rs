@@ -9,10 +9,11 @@
 //! carried plainly so "regenerate & paste" is a deliberate, reviewable edit.
 
 use crate::domains;
-use crate::epoch::{epoch_of, prf_epoch_seed, EpochWindow};
+use crate::epoch::{epoch_of, EpochWindow};
 use crate::error::BpqsError;
 use crate::hash::{BpqsHash, Sha3_256Hash};
 use crate::params::{BpqsParams, ParamsL3, ParamsL5, ParamsTestFast};
+use crate::seed_chain::SeedChain;
 use crate::sign::{keygen_root, verify_at_height, BpqsSigner, BpqsVerifierLog};
 use crate::wots;
 use sha3::{Digest, Sha3_256};
@@ -92,7 +93,9 @@ fn epoch_chain_derivation_is_message_independent() {
     // Two signatures from the same epoch key have the same Merkle leaf;
     // only the message-bound Winternitz segments differ. This pins the
     // structural claim the few-time relaxation rests on.
-    let seed = prf_epoch_seed::<H>(&[3u8; 32], 5);
+    let mut link = SeedChain::start::<H>(&[3u8; 32]);
+    link.advance_to::<H>(5).unwrap_or_else(|e| panic!("{e}"));
+    let seed = link.epoch_seed::<H>();
     let chains = wots::epoch_secret_chains::<H, ParamsTestFast>(&seed);
     let vk = wots::vk_of_chains::<H, ParamsTestFast>(&chains);
     for msg in [&b"one"[..], &b"two"[..]] {

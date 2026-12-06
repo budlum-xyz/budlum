@@ -394,6 +394,7 @@ enum LaneKeyWire {
         test_row: bool,
         root: [u8; 32],
         window: u64,
+        era_start: u64,
     },
     Lms {
         public_key: Vec<u8>,
@@ -430,10 +431,12 @@ impl LaneKeyWire {
                 let root: [u8; 32] = bytes.get(at..at + 32)?.try_into().ok()?;
                 at += 32;
                 let window = read_u64(bytes, &mut at)?;
+                let era_start = read_u64(bytes, &mut at)?;
                 Self::Bpqs {
                     test_row,
                     root,
                     window,
+                    era_start,
                 }
             }
             1 => {
@@ -460,11 +463,13 @@ impl LaneKeyWire {
                 test_row,
                 root,
                 window,
+                era_start,
             } => hash_fields(&[
                 b"BDLM_LANE_KEY_V1",
                 &[LANE_A_TAG, u8::from(*test_row)],
                 root,
                 &window.to_le_bytes(),
+                &era_start.to_le_bytes(),
             ]),
             Self::Lms { public_key } => {
                 hash_fields(&[b"BDLM_LANE_KEY_V1", &[LANE_B_TAG], public_key])
@@ -482,13 +487,15 @@ impl LaneKeyWire {
                 test_row,
                 root,
                 window,
+                era_start,
             } => {
                 let window = EpochWindow(*window);
                 if *test_row {
-                    let pk = BpqsPublicKey::<ParamsTestFast>::from_parts(
+                    let pk = BpqsPublicKey::<ParamsTestFast>::from_parts_in_era(
                         *root,
                         window,
                         <ParamsTestFast as BpqsParams>::NAME,
+                        *era_start,
                     );
                     BpqsSignature::<ParamsTestFast>::from_bytes(signature).is_ok_and(|sig| {
                         verify_at_height::<CanonicalHash, ParamsTestFast>(
@@ -497,10 +504,11 @@ impl LaneKeyWire {
                         .is_ok()
                     })
                 } else {
-                    let pk = BpqsPublicKey::<ParamsL5>::from_parts(
+                    let pk = BpqsPublicKey::<ParamsL5>::from_parts_in_era(
                         *root,
                         window,
                         <ParamsL5 as BpqsParams>::NAME,
+                        *era_start,
                     );
                     BpqsSignature::<ParamsL5>::from_bytes(signature).is_ok_and(|sig| {
                         verify_at_height::<CanonicalHash, ParamsL5>(&pk, height, message, &sig)
@@ -825,11 +833,17 @@ mod tests {
         bpqs.extend_from_slice(&1u32.to_le_bytes());
         bpqs.extend_from_slice(&[5u8; 32]);
         bpqs.extend_from_slice(&40u64.to_le_bytes());
+        assert!(
+            LaneKeyWire::decode(&bpqs).is_none(),
+            "a lane A key names its era"
+        );
+        bpqs.extend_from_slice(&7u64.to_le_bytes());
         assert!(matches!(
             LaneKeyWire::decode(&bpqs),
             Some(LaneKeyWire::Bpqs {
                 test_row: true,
                 window: 40,
+                era_start: 7,
                 ..
             })
         ));

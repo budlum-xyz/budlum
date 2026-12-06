@@ -103,7 +103,7 @@ def public_record(index):
             "vrf_public_key": [byte] * 32,
             "bls_public_key": [byte] * 96,
             "pop_signature": [byte] * 48,
-            "lane_key": [byte] * 48,
+            "lane_key": [byte] * 56,
         },
         "moniker": f"operator-{index}",
     }
@@ -292,7 +292,7 @@ class GenesisRehearsalTests(unittest.TestCase):
             [(f"operator-{index}.json", record) for index, record in enumerate(records)]
         )
         self.assert_refused_before_assembly(result)
-        self.assertIn("48-byte", result.stderr)
+        self.assertIn("56-byte", result.stderr)
 
 
 class LocalTestnetConfigTests(unittest.TestCase):

@@ -123,6 +123,16 @@ pub struct LdfState {
     /// even after the lanes rotate.
     #[serde(default)]
     pub pending_deep_lock: Option<PendingDeepLock>,
+    /// The lane A leaf map the chain keeps: the highest chain epoch it
+    /// accepted a BPQS-2 signature at from each member. A certificate that
+    /// spends an epoch at or below it is refused, and a restarted validator
+    /// resumes its signer above it.
+    #[serde(default)]
+    pub lane_a_leaves: BTreeMap<[u8; 32], u64>,
+    /// The era handovers: the next-era lane A key each member registered.
+    /// The lane A set takes it at the first epoch boundary its era covers.
+    #[serde(default)]
+    pub lane_a_next: BTreeMap<[u8; 32], sig::LaneKey>,
 }
 
 /// A certified deep lock checkpoint waiting for its deep lock record.
@@ -224,6 +234,8 @@ impl Default for LdfState {
             checkpoints_without_quorum: 0,
             pending_sets: None,
             pending_deep_lock: None,
+            lane_a_leaves: BTreeMap::new(),
+            lane_a_next: BTreeMap::new(),
         }
     }
 }
@@ -380,7 +392,21 @@ impl LdfState {
         for (member, leaf) in &verified.lms_leaves {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
+        let mut leaf_map = self.lane_a_leaves.clone();
+        for (member, epoch) in &verified.bpqs_epochs {
+            if let Some(last) = leaf_map.get(member) {
+                if epoch <= last {
+                    return Err(LdfError::Lane(LaneError::EpochSpent {
+                        member: *member,
+                        last: *last,
+                        got: *epoch,
+                    }));
+                }
+            }
+            leaf_map.insert(*member, *epoch);
+        }
         self.record_certificate(cert.subject.height, verified.digest)?;
+        self.lane_a_leaves = leaf_map;
         let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
         if interval > 0 && cert.subject.height % interval == 0 {
             self.pending_deep_lock = Some(PendingDeepLock {
@@ -732,6 +758,38 @@ impl LdfState {
             committee,
             seats,
         })
+    }
+
+    /// The highest leaf of `key` the chain's leaf map holds for `member`:
+    /// what a restarted signer of that key resumes above. `None` when the
+    /// map holds no epoch of the key's era.
+    #[must_use]
+    pub fn spent_leaf(&self, member: &[u8; 32], key: &sig::LaneKey) -> Option<u32> {
+        let map = key.leaf_map()?;
+        let last = *self.lane_a_leaves.get(member)?;
+        let leaf = last.checked_sub(map.era_start)?;
+        if leaf >= map.leaves {
+            return u32::try_from(map.leaves.saturating_sub(1)).ok();
+        }
+        u32::try_from(leaf).ok()
+    }
+
+    /// The root of the lane A leaf map.
+    fn lane_a_leaf_map_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_LANE_A_LEAF_MAP_V1");
+        for (member, epoch) in &self.lane_a_leaves {
+            tree.insert(member.to_vec(), hash_fields_bytes(&[&epoch.to_le_bytes()]));
+        }
+        tree.root()
+    }
+
+    /// The root of the registered era handovers.
+    fn lane_a_handover_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_LANE_A_HANDOVER_V1");
+        for (member, key) in &self.lane_a_next {
+            tree.insert(member.to_vec(), key.digest());
+        }
+        tree.root()
     }
 
     /// Hand over to the pending sets at the first block of a later epoch,
@@ -1098,9 +1156,24 @@ impl LdfState {
         }
     }
 
-    /// The `ldf_v1` leaf of the Module Root Tree.
+    /// The `ldf_v1` leaf of the Module Root Tree. The lane A leaf map and
+    /// the era handovers are folded in once either holds an entry, so the
+    /// root of a chain that has certified nothing is unchanged by them.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
+        let base = self.base_root();
+        if self.lane_a_leaves.is_empty() && self.lane_a_next.is_empty() {
+            return base;
+        }
+        hash_fields_bytes(&[
+            b"BDLM_LDF_STATE_V1",
+            &base,
+            &self.lane_a_leaf_map_root(),
+            &self.lane_a_handover_root(),
+        ])
+    }
+
+    fn base_root(&self) -> [u8; 32] {
         let view = self.header_view();
         hash_fields_bytes(&[
             b"BDLM_LDF_STATE_V1",

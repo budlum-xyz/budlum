@@ -1,7 +1,10 @@
 //! The lane transactions.
 //!
 //! Joining and leaving the work lane (lane B, the `WORK_VALIDATOR` role),
-//! renewing a member's SHA-256 HCLE chain, and the lane evidence door: a lock
+//! renewing a member's SHA-256 HCLE chain, the era handover of a validator's
+//! lane A key (BPQS-2: the next era's key is registered before the current
+//! tree runs out, and the lane A set takes it at the first epoch boundary its
+//! era covers), and the lane evidence door: a lock
 //! equivocation (two locks by one leader for one height and round), an LMS
 //! leaf reuse (one leaf over two messages) and two conflicting LDF
 //! certificates for one checkpoint height are slashable. Conflicting
@@ -54,6 +57,13 @@ pub enum LaneTx {
     WithdrawWork,
     /// Lane evidence: a slashable offence of a work-lane member.
     SubmitEvidence(Box<LaneEvidence>),
+    /// The era handover of the sender's lane A key. The sender is a
+    /// validator; `next_key` is its BPQS-2 key for an era that starts after
+    /// the current chain epoch and no later than the current key's era end,
+    /// on the same row and window. The lane A set takes it at the first epoch
+    /// boundary its era covers ([`derived_lane_a_at`]), and the validator
+    /// record takes it once the era has begun ([`promote_lane_handovers`]).
+    HandoverLaneA { next_key: LaneKey },
 }
 
 /// A slashable offence of a work-lane member.
@@ -140,6 +150,8 @@ pub enum LaneTxError {
     Evidence(&'static str),
     /// The evidence was already used.
     EvidenceReplay,
+    /// The era handover was refused.
+    Handover(&'static str),
 }
 
 impl std::fmt::Display for LaneTxError {
@@ -440,6 +452,16 @@ pub fn apply(
             account.balance = account.balance.saturating_add(bond);
             Ok(())
         }
+        LaneTx::HandoverLaneA { next_key } => {
+            promote_lane_handovers(state, ctx.height);
+            check_handover(state, ctx, next_key)?;
+            state
+                .settlement
+                .ldf
+                .lane_a_next
+                .insert(member, next_key.clone());
+            Ok(())
+        }
         LaneTx::SubmitEvidence(evidence) => {
             let digest = evidence.digest();
             if state.settlement.work_lane.used_evidence.contains(&digest) {
@@ -502,20 +524,149 @@ pub fn apply(
     }
 }
 
+/// Refuse an era handover that would leave the sender without a key, on a
+/// key the network does not take, or on a key another member holds.
+fn check_handover(
+    state: &AccountState,
+    ctx: &LaneTxContext,
+    next: &LaneKey,
+) -> Result<(), LaneTxError> {
+    use LaneTxError::Handover as H;
+    let validator = state
+        .validators
+        .get(&ctx.sender)
+        .ok_or(H("only a validator hands over a lane A key"))?;
+    let current = LaneKey::from_bytes(&validator.lane_key)
+        .map_err(|_| H("the validator holds no lane A key"))?;
+    let (
+        LaneKey::Bpqs {
+            row,
+            root,
+            window,
+            era_start: _,
+        },
+        LaneKey::Bpqs {
+            row: next_row,
+            root: next_root,
+            window: next_window,
+            era_start: next_start,
+        },
+    ) = (&current, next)
+    else {
+        return Err(H("both keys must be lane A keys"));
+    };
+    if next_row != row || next_window != window {
+        return Err(H("the next key must keep the row and the window"));
+    }
+    if *next_row != super::params::LdfParams::lane_a_row(ctx.chain_id) {
+        return Err(H("the network does not take this row"));
+    }
+    if next_root == root {
+        return Err(H("the next key is the current key"));
+    }
+    if !state.scheme_registry.scheme_signs(next.scheme_id()) {
+        return Err(H("the next key's scheme does not sign"));
+    }
+    let map = current
+        .leaf_map()
+        .ok_or(H("the validator holds no lane A key"))?;
+    let now = map
+        .chain_epoch(ctx.height)
+        .map_err(|_| H("zero epoch window"))?;
+    if *next_start <= now {
+        return Err(H("the next era must start after the current chain epoch"));
+    }
+    if *next_start > map.era_end() {
+        return Err(H("the next era must start before the current one ends"));
+    }
+    let digest = next.digest();
+    let held_elsewhere = state.validators.iter().any(|(address, v)| {
+        *address != ctx.sender
+            && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.digest() == digest)
+    }) || state
+        .settlement
+        .ldf
+        .lane_a_next
+        .iter()
+        .any(|(member, k)| *member != ctx.sender.0 && k.digest() == digest)
+        || state
+            .settlement
+            .work_lane
+            .members
+            .values()
+            .any(|m| m.key.digest() == digest);
+    if held_elsewhere {
+        return Err(H("another member holds the next key"));
+    }
+    Ok(())
+}
+
+/// Install every registered next-era key whose era has begun at `height` as
+/// its validator's lane A key. Runs at each epoch boundary inside the block
+/// transition, and before a handover is registered, so a member never holds
+/// two pending eras.
+pub fn promote_lane_handovers(state: &mut AccountState, height: u64) {
+    let due: Vec<([u8; 32], LaneKey)> = state
+        .settlement
+        .ldf
+        .lane_a_next
+        .iter()
+        .filter(|(_, key)| {
+            key.leaf_map()
+                .is_some_and(|map| map.chain_epoch(height).is_ok_and(|e| e >= map.era_start))
+        })
+        .map(|(member, key)| (*member, key.clone()))
+        .collect();
+    for (member, key) in due {
+        state.settlement.ldf.lane_a_next.remove(&member);
+        if let Some(v) = state.validators.get_mut(&Address(member)) {
+            v.lane_key = key.to_bytes();
+        }
+    }
+}
+
 /// Lane A as the active validator set gives it: every active, unslashed,
 /// unjailed validator with stake and a lane A key, weighted by stake. A
 /// validator whose account or key sits in the work lane is left out, so the
 /// lanes stay disjoint.
 #[must_use]
 pub fn derived_lane_a(state: &AccountState) -> super::lanes::LaneSet {
+    derived_lane_a_at(state, None)
+}
+
+/// [`derived_lane_a`] for the set committed at the epoch boundary
+/// `boundary` (the last checkpoint height of an epoch): a member's
+/// registered next-era key replaces its current key once the era of the next
+/// key covers the first checkpoint the set signs, `boundary` plus one
+/// window.
+#[must_use]
+pub fn derived_lane_a_at(state: &AccountState, boundary: Option<u64>) -> super::lanes::LaneSet {
     let work = &state.settlement.work_lane;
     let mut set = super::lanes::LaneSet::new(Lane::A);
     for (address, v) in &state.validators {
         if !v.active || v.slashed || v.jailed || v.stake == 0 {
             continue;
         }
-        let Ok(key) = LaneKey::from_bytes(&v.lane_key) else {
-            continue;
+        let handover = boundary.and_then(|height| {
+            state
+                .settlement
+                .ldf
+                .lane_a_next
+                .get(&address.0)
+                .filter(|next| {
+                    next.leaf_map().is_some_and(|map| {
+                        map.chain_epoch(height)
+                            .is_ok_and(|e| e.saturating_add(1) >= map.era_start)
+                    })
+                })
+                .cloned()
+        });
+        let key = match handover {
+            Some(next) => next,
+            None => match LaneKey::from_bytes(&v.lane_key) {
+                Ok(key) => key,
+                Err(_) => continue,
+            },
         };
         if key.lane() != Lane::A || work.key_of(&address.0).is_some() {
             continue;
@@ -547,7 +698,7 @@ pub fn prospective_sets(
         return None;
     }
     state.settlement.ldf.prospective_sets(
-        derived_lane_a(state),
+        derived_lane_a_at(state, Some(height)),
         &state.settlement.work_lane,
         chain_id,
         height,

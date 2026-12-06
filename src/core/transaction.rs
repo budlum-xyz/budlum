@@ -4262,6 +4262,10 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
         }
         LaneTx::ExitWork => put_u8(out, 2),
         LaneTx::WithdrawWork => put_u8(out, 3),
+        LaneTx::HandoverLaneA { next_key } => {
+            put_u8(out, 5);
+            put_bytes(out, &next_key.to_bytes());
+        }
         LaneTx::SubmitEvidence(evidence) => {
             put_u8(out, 4);
             match evidence.as_ref() {

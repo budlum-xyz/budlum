@@ -453,6 +453,34 @@ pub trait ConsensusEngine: Send + Sync {
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         None
     }
+    /// The lane A member id of this node (its validator address), when it
+    /// holds validator keys.
+    fn lane_a_member(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Point this node's lane A signer at `key`, the key the active lane A
+    /// set holds for it, resuming above leaf `spent_through` of the chain's
+    /// leaf map. A signer already on that key is kept.
+    ///
+    /// # Errors
+    ///
+    /// The reason the node cannot sign for `key`.
+    fn sync_lane_a(
+        &self,
+        _key: &crate::consensus::ldf::sig::LaneKey,
+        _spent_through: Option<u32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// The lane A key this node would hand over to for the era starting at
+    /// chain epoch `era_start`, for the operator's handover notice.
+    fn lane_a_handover_key(
+        &self,
+        _chain_id: u64,
+        _era_start: u64,
+    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        None
+    }
     /// Sign `tx` with this node's validator account key. The node signs the
     /// lane evidence it records with it.
     fn sign_transaction(
