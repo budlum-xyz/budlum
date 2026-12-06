@@ -279,13 +279,13 @@ impl Executor {
         })
     }
 
-    /// Active bond floor for `validator` on `chain_id`, honoring both Filiz
+    /// Active bond floor for `validator` on `chain_id`, honoring both election
     /// seat registration and `ValidatorClass::Full` directory records alongside
     /// any governance-raised registry `min_stake`.
     fn validator_active_floor(state: &AccountState, validator: &Address, chain_id: u64) -> u64 {
         let is_full_seat = state
             .get_validator(validator)
-            .is_some_and(|v| v.filiz.is_some())
+            .is_some_and(|v| v.leader_election.is_some())
             || state
                 .validator_directory
                 .get(validator)
@@ -868,6 +868,7 @@ impl Executor {
                         .map_or(1, |network| network.min_stake())
                 };
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
+                let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
                         "validator_not_bonded",
@@ -880,7 +881,24 @@ impl Executor {
                         "Active validator keys cannot change mid-epoch; unbond before replacement",
                     ));
                 }
-                validator.vrf_public_key = registration.vrf_public_key.clone();
+                // The leader commitment is scheduled like any other hash-chain
+                // registration: usable after the activation delay, never at
+                // once, so a fresh key set cannot elect itself in its own epoch.
+                let mut leader = validator.leader_election.clone().unwrap_or_default();
+                leader
+                    .register(
+                        tx.from.0,
+                        registration.leader_commitment.commitment,
+                        registration.leader_commitment.length,
+                        epoch,
+                    )
+                    .map_err(|error| {
+                        BudlumError::validation(
+                            "invalid_leader_commitment",
+                            format!("leader commitment refused: {error:?}"),
+                        )
+                    })?;
+                validator.leader_election = Some(leader);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.pq_public_key = registration.pq_public_key.clone();
@@ -1029,7 +1047,7 @@ impl Executor {
                     validator.stake = new_stake;
                 }
 
-                // Enforce both aggregate and self-bond floors across Filiz and
+                // Enforce both aggregate and self-bond floors across election and
                 // ValidatorClass::Full directory seats, clamp snapshotted vote
                 // weight on open proposals, and sync the reduced bond into the
                 // permissionless registry.
@@ -5139,29 +5157,29 @@ impl Executor {
                 // boundaries later and never replaces a pending rotation.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
-                        "filiz_registration_shape",
-                        "a Filiz registration requires zero amount, zero recipient and empty data",
+                        "leader_chain_registration_shape",
+                        "a election registration requires zero amount, zero recipient and empty data",
                     ));
                 }
                 if state.spendable_balance(&tx.from) < tx.fee {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the Filiz registration fee",
+                        "insufficient balance for the election registration fee",
                     ));
                 }
                 let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
-                        "filiz_not_validator",
-                        "only a validator can register a Filiz Chain",
+                        "leader_chain_not_validator",
+                        "only a validator can register a election chain",
                     )
                 })?;
                 validator
-                    .filiz
+                    .leader_election
                     .get_or_insert_with(Default::default)
                     .register(tx.from.0, *commitment, *length, epoch)
                     .map_err(|e| {
-                        BudlumError::validation("filiz_registration_refused", format!("{e:?}"))
+                        BudlumError::validation("leader_chain_registration_refused", format!("{e:?}"))
                     })?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -7083,7 +7101,9 @@ mod tests {
         state.add_balance(&validator, min_stake.saturating_add(500_000));
         state.add_validator(validator, min_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
+            v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+                v.address.0,
+            ));
             v.bls_public_key = vec![0xBB; 48];
             v.pq_public_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7138,7 +7158,9 @@ mod tests {
         );
         state.add_validator(validator, base_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
+            v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+                v.address.0,
+            ));
             v.bls_public_key = vec![0xBB; 48];
             v.pq_public_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7394,7 +7416,8 @@ mod tests {
         state.add_balance(&val, 1_000);
         state.add_validator_with_floor(val, floor, floor);
         if let Some(entry) = state.get_validator_mut(&val) {
-            entry.filiz = Some(crate::consensus::filiz::FilizRegistration::default());
+            entry.leader_election =
+                Some(crate::consensus::hash_chain_election::ElectionRegistration::default());
             entry.active = true;
         }
         let unstake = Transaction::new_with_chain_id(
@@ -7687,7 +7710,6 @@ mod tests {
                     bls_key: vec![0x22; 96],
                     bls_pop: vec![0x33; 48],
                     seat: Some(SeatFields {
-                        vrf_key: vec![0x44; 32],
                         pq_vote_key: vec![0x55; 32],
                         leader_commitment: LeaderCommitment {
                             commitment: [0x66; 32],

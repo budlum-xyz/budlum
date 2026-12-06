@@ -209,13 +209,4 @@ ignore = [
     # Before adding an entry here: upgrade the dependency. An exception needs a
     # reachability proof locked by a test in src/tests/advisory_reachability.rs,
     # not a note.
-    # RUSTSEC-2026-0620 - curve25519-dalek 4.1.3, the lock schnorrkel 0.11.5
-    # keeps (`^4.1.3`, and 0.11.5 is the newest release). The 5.1.0 line this
-    # repository pins directly is patched and taken; this entry is only for the
-    # schnorrkel lock, and the reachability proof is the same test the root
-    # config cites: src/tests/advisory_reachability.rs::
-    # curve25519_avx512_backend_is_never_selected - no build may select the
-    # AVX-512 backend, which is the advisory's own workaround. See
-    # .quality/deny.toml for the full argument.
-    "RUSTSEC-2026-0620",
 ]

@@ -4,16 +4,16 @@ Budlum is the consensus of consensuses. Every network keeps its own rules.
 Budlum unifies their finality into a single proof.
 
 This guide covers the Budlum settlement chain's own validators: proof of
-stake with leader election and BLS finality votes. A validator that has
-registered a hash chain is elected through it (hash chain leader election); on testnet a
-validator without one is still elected through its VRF key, and on mainnet the
-hash chain is required (see "Mainnet gap" below). Every value marked
+stake with leader election and BLS finality votes. Every validator is elected
+through the hash chain it registered (hash chain leader election) on every
+network; a validator with no active chain is not eligible to propose. Every
+value marked
 TESTNET-DEFAULT is a testnet parameter; mainnet values are decided separately.
 
 ## 1. What a validator does
 
-- Proposes blocks when its eligibility output (the opened hash-chain link,
-  or the VRF output without one) wins the slot (leader rounds widen when a
+- Proposes blocks when its eligibility output (derived from the opened
+  hash-chain link) wins the slot (leader rounds widen when a
   slot stalls, so a missing leader does not stop the chain).
 - Signs finality votes (prevote and precommit, BLS) at every finality
   checkpoint. A checkpoint finalizes with a two-thirds stake quorum.
@@ -29,7 +29,7 @@ TESTNET-DEFAULT is a testnet parameter; mainnet values are decided separately.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, VRF key, BLS key with proof of possession, PQ key | `bud validator init` |
+| Keys | signing key, BLS key with proof of possession, PQ key, leader chain commitment | `bud validator init` |
 
 Hardware figures are not published yet: they have not been measured (see
 section 9). Nothing in this guide is an estimate presented as a measurement.
@@ -47,9 +47,11 @@ bud validator init \
 - The key file holds the secret keys in plaintext, mode 0600. Keep it on the
   validator host and back it up offline. Mainnet refuses this file; mainnet
   validators use an HSM.
-- The record holds public keys only: the validator address, the VRF key, the
-  BLS key, the BLS proof of possession bound to chain 45261 and to the
-  address, and the PQ key. It is safe to publish.
+- The record holds public values only: the validator address, the leader
+  chain commitment (the last link of the hash chain and its length), the BLS
+  key, the BLS proof of possession bound to chain 45261 and to the address,
+  and the PQ key. It is safe to publish. `bud validator leader-chain` prints
+  the commitment again for a key file.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
 
@@ -152,10 +154,10 @@ measurement has been taken yet, so no figure is given. The method:
 
 ## 11. Mainnet gap: storage of the finality keys
 
-Mainnet leader election does not use a VRF. A mainnet PoS validator elects
-itself with a hash chain, so no VRF key has to live in an HSM; the node
-refuses to start unless its environment names the chain's seed file (the
-variable is printed by `bud validator --help`).
+Leader election does not use a VRF on any network. A PoS validator elects
+itself with a hash chain, so no election key has to live in an HSM. On
+mainnet the node refuses to start unless `BUDLUM_ELECTION_SEED_FILE` names
+the chain's seed file; on testnet the chain is derived from the key file.
 
 The gap that remains is the finality keys (BLS, ML-DSA). On testnet they are
 read from a key file protected only by its file permissions: no passphrase,

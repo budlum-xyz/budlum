@@ -544,8 +544,6 @@ pub struct Validator {
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     pub votes_against: u64,
     #[serde(default)]
-    pub vrf_public_key: Vec<u8>,
-    #[serde(default)]
     pub bls_public_key: Vec<u8>,
     #[serde(default)]
     pub pop_signature: Vec<u8>,
@@ -557,12 +555,12 @@ pub struct Validator {
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
     pub restaked_weight: u64,
-    /// Filiz Chain leader-election commitment: written by the
+    /// election chain leader-election commitment: written by the
     /// `RegisterHashChainElection` door and advanced by each canonical block the
     /// validator produced. `None` until the validator registers a chain.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
-    pub filiz: Option<crate::consensus::filiz::FilizRegistration>,
+    pub leader_election: Option<crate::consensus::hash_chain_election::ElectionRegistration>,
     /// Multi-role architecture: tracks which roles this validator has bonded for.
     /// A single validator can simultaneously serve as:
     /// - VALIDATOR (`RoleId` 1): consensus block production + finality
@@ -590,12 +588,11 @@ impl Validator {
             last_proposed_block: None,
             votes_for: 0,
             votes_against: 0,
-            vrf_public_key: Vec::new(),
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             pq_public_key: Vec::new(),
             restaked_weight: 0,
-            filiz: None,
+            leader_election: None,
             roles,
         }
     }
@@ -669,19 +666,20 @@ impl Validator {
     }
 
     /// Check if this validator has the minimum
-    /// Consensus keys required for mainnet block production and hybrid finality.
-    /// VRF, BLS, and PQ keys must all belong to the same validator stake set.
+    /// Consensus keys required for mainnet block production and hybrid finality:
+    /// a leader election commitment, a BLS key and a PQ key.
     #[must_use]
     pub fn has_consensus_keys(&self) -> bool {
-        !self.vrf_public_key.is_empty()
+        self.leader_election.is_some()
             && !self.bls_public_key.is_empty()
             && !self.pq_public_key.is_empty()
     }
 
     /// Full readiness gate for entering the active consensus set.
     ///
-    /// This is stricter than `has_consensus_keys`: a validator must have
-    /// VRF + BLS + Proof-of-Possession before it can count toward quorum.
+    /// This is stricter than `has_consensus_keys`: a validator must have a
+    /// leader commitment, a BLS key and its proof of possession before it can
+    /// count toward quorum.
     #[must_use]
     pub fn is_consensus_ready(&self) -> bool {
         self.has_consensus_keys() && !self.pop_signature.is_empty()
@@ -707,14 +705,14 @@ impl Validator {
         .is_ok()
     }
 
-    /// Full readiness check - VRF + BLS + `PoP` signature.
+    /// Full readiness check - leader commitment, BLS key, `PoP` signature and PQ key.
     /// Mainnet validators MUST pass this check before participating in
     /// Consensus. Returns list of missing key types.
     #[must_use]
     pub fn missing_consensus_keys(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.vrf_public_key.is_empty() {
-            missing.push("vrf_public_key");
+        if self.leader_election.is_none() {
+            missing.push("leader_commitment");
         }
         if self.bls_public_key.is_empty() {
             missing.push("bls_public_key");
@@ -2262,7 +2260,7 @@ impl AccountState {
             .max(1);
         let mut signers = std::collections::BTreeSet::new();
         for (address, validator) in &self.validators {
-            let needed = if validator.filiz.is_some() {
+            let needed = if validator.leader_election.is_some() {
                 full_floor
             } else {
                 base_floor
@@ -2375,7 +2373,6 @@ impl AccountState {
         for validator in validators {
             if !validator.is_consensus_ready()
                 || !validator.verify_pop_is_valid(chain_id)
-                || schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_err()
                 || crate::crypto::primitives::PqKeyPair::validate_public_key(
                     &validator.pq_public_key,
                 )
@@ -2394,7 +2391,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                Some(&validator.vrf_public_key),
                 &validator.bls_public_key,
                 &validator.pop_signature,
                 &validator.pq_public_key,
@@ -3248,17 +3244,18 @@ impl AccountState {
             TransactionType::RegisterHashChainElection { commitment, length } => {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(
-                        "Filiz registration requires zero amount/recipient and empty data".into(),
+                        "Election registration requires zero amount/recipient and empty data"
+                            .into(),
                     );
                 }
                 let validator = self
                     .validators
                     .get(&tx.from)
-                    .ok_or_else(|| "Only a validator can register a Filiz Chain".to_string())?;
-                let mut probe = validator.filiz.clone().unwrap_or_default();
+                    .ok_or_else(|| "Only a validator can register a election chain".to_string())?;
+                let mut probe = validator.leader_election.clone().unwrap_or_default();
                 probe
                     .register(tx.from.0, commitment, length, self.epoch_index)
-                    .map_err(|e| format!("Filiz registration refused: {e:?}"))?;
+                    .map_err(|e| format!("Election registration refused: {e:?}"))?;
             }
             TransactionType::AiOperatorBond => {
                 let required = self.required_ai_bond(tx.chain_id);
@@ -3980,7 +3977,7 @@ impl AccountState {
     ) -> Result<(), crate::validators::ValidatorError> {
         crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: seat.vrf_key.clone(),
+            leader_commitment: seat.leader_commitment,
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
             pq_public_key: seat.pq_vote_key.clone(),
@@ -4020,7 +4017,7 @@ impl AccountState {
         {
             return Err("leader commitment epoch or chain length out of range".into());
         }
-        let mut leader_reg = crate::consensus::filiz::FilizRegistration::default();
+        let mut leader_reg = crate::consensus::hash_chain_election::ElectionRegistration::default();
         leader_reg
             .register(
                 owner.0,
@@ -4036,15 +4033,14 @@ impl AccountState {
             .validators
             .get_mut(&owner)
             .ok_or_else(|| "the validator was not created".to_string())?;
-        validator.vrf_public_key = seat.vrf_key.clone();
         validator.bls_public_key = bls_key.to_vec();
         validator.pop_signature = bls_pop.to_vec();
         validator.pq_public_key = seat.pq_vote_key.clone();
+        validator.leader_election = Some(leader_reg);
         validator.active = validator.stake >= floor
             && validator.is_consensus_ready()
             && validator.verify_pop_is_valid(chain_id)
             && !validator.jailed;
-        validator.filiz = Some(leader_reg);
         self.sync_validator_registration_with_floor(&owner, floor);
         self.keys_dirty = true;
         Ok(())
@@ -6177,7 +6173,6 @@ impl AccountState {
             // See `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha2(
                 &mut h,
-                Some(&val.vrf_public_key),
                 &val.bls_public_key,
                 &val.pop_signature,
                 &val.pq_public_key,
@@ -6188,11 +6183,11 @@ impl AccountState {
                 h.update(b"restaked_weight_v1");
                 h.update(val.restaked_weight.to_le_bytes());
             }
-            // Same rule: only a validator that registered a Filiz Chain adds
+            // Same rule: only a validator that registered a election chain adds
             // the field, length-prefixed.
-            if let Some(filiz) = &val.filiz {
-                let encoded = bincode::serialize(filiz).unwrap_or_default();
-                h.update(b"filiz_v1");
+            if let Some(leader_election) = &val.leader_election {
+                let encoded = bincode::serialize(leader_election).unwrap_or_default();
+                h.update(b"leader_election_v1");
                 h.update((encoded.len() as u64).to_le_bytes());
                 h.update(&encoded);
             }
@@ -8640,16 +8635,18 @@ mod c3_validator_readiness_tests {
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
         assert_eq!(missing.len(), 4);
-        assert!(missing.contains(&"vrf_public_key"));
+        assert!(missing.contains(&"leader_commitment"));
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
         assert!(missing.contains(&"pq_public_key"));
     }
 
     #[test]
-    fn c3_validator_with_vrf_and_bls_still_needs_pq() {
+    fn c3_validator_with_leader_commitment_and_bls_still_needs_pq() {
         let mut v = Validator::new(test_addr(2), 2000);
-        v.vrf_public_key = vec![1, 2, 3, 4];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = vec![5, 6, 7, 8];
         assert!(!v.has_consensus_keys());
         assert!(v.missing_consensus_keys().contains(&"pq_public_key"));
@@ -8658,7 +8655,9 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_validator_missing_only_bls() {
         let mut v = Validator::new(test_addr(3), 3000);
-        v.vrf_public_key = vec![1, 2, 3];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
         assert_eq!(missing.len(), 3);
@@ -8670,7 +8669,9 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_fully_ready_validator() {
         let mut v = Validator::new(test_addr(4), 4000);
-        v.vrf_public_key = vec![1; 32];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = vec![2; 48];
         v.pop_signature = vec![3; 64];
         v.pq_public_key = vec![4; 32];
@@ -8684,7 +8685,9 @@ mod c3_validator_readiness_tests {
         let bls = crate::crypto::primitives::BlsKeypair::generate().unwrap();
         let addr = test_addr(5);
         let mut v = Validator::new(addr, 5000);
-        v.vrf_public_key = vec![1; 32];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = bls.public_key.clone();
         v.pop_signature = bls.generate_pop(DEFAULT_CHAIN_ID, &addr);
         // Has_consensus_keys also requires the PQ key (see c3_fully_ready_validator);
@@ -8985,7 +8988,10 @@ mod validator_v7_binding_tests {
         let public = key.public_key().expect("public");
         let registration = crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: Vec::new(),
+            leader_commitment: crate::validators::LeaderCommitment {
+                commitment: [0u8; 32],
+                length: 0,
+            },
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             pq_public_key: public.pq.clone(),

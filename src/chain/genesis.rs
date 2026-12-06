@@ -982,7 +982,14 @@ impl GenesisConfig {
                         .validate(*validator, self.chain_id)
                         .is_ok()
                     {
-                        entry.vrf_public_key = keys.registration.vrf_public_key.clone();
+                        // A genesis seat elects from the first block: there
+                        // is no earlier epoch to wait out the activation delay.
+                        entry.leader_election = crate::consensus::hash_chain_election::ElectionRegistration::active_from_genesis(
+                            validator.0,
+                            keys.registration.leader_commitment.commitment,
+                            keys.registration.leader_commitment.length,
+                        )
+                        .ok();
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
                         entry.pq_public_key = keys.registration.pq_public_key.clone();
@@ -1801,7 +1808,7 @@ mod tests {
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "ba194aa08eb23a094c04cc1f005266e43f961aa2d8fd127f91cfec1c9f262484",
+            block.hash, "70e65d889812e4c5b9b301986084bd8437e71c8732cb7ba22b2b2f8d7151db46",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

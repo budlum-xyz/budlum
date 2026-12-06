@@ -35,6 +35,23 @@ UnifiedStorageFabric::register_owned_object | owner-locked writer removed; its o
 UnifiedStorageFabric::bind_owned_bns_name | owner-locked writer removed; its only caller was the removed ledger | pull request #247
 StorageFabricError::UnauthorizedOwner | variant removed with the owner locks | pull request #247
 
+# The sr25519 VRF leader path is removed: every validator is elected through
+# its hash chain, so the VRF key, its scheme id and the schnorrkel dependency
+# go. The election module takes its descriptive name; its types and constants
+# are renamed with it. Nothing has launched, so nothing is kept for
+# compatibility.
+ValidatorKeys::vrf_key | field removed: leader election has no key of its own; the hash chain is derived from the signing key | pull request #247
+ConsensusKeyRegistration::vrf_public_key | field replaced by `leader_commitment`, the hash-chain head and its length | pull request #247
+Validator::vrf_public_key | field removed with the VRF leader path | pull request #247
+Validator::filiz | field renamed to `leader_election` with the module rename | pull request #247
+SeatFields::vrf_key | field removed with the VRF leader path | pull request #247
+SchemeId::SR25519_VRF | registry entry removed; no scheme signs or proves with sr25519 | pull request #247
+consensus::filiz | module renamed to `consensus::hash_chain_election`; FilizChain, FilizCommitment, FilizRegistration, FilizError and the FILIZ_* constants become ElectionChain, ElectionCommitment, ElectionRegistration, ElectionError and ELECTION_* | pull request #247
+PoSEngine::with_filiz_chain | builder renamed to `with_election_chain` with the module rename | pull request #247
+ctx::FILIZ_V1 | context constant renamed to `HCLE_V1` with the module rename | pull request #247
+key_set_preimage::update_consensus_keys_sha3 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
+key_set_preimage::update_consensus_keys_sha2 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
+
 # PR12 intentional breakages: every entry is a security hardening fix
 # that changes a public API before mainnet, approved by the corresponding
 # BLG decision recorded on PR #9's decision comment (decision). The 0.x line

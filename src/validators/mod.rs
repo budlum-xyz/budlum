@@ -90,10 +90,6 @@ pub struct LeaderCommitment {
 /// The fields only a Full validator carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatFields {
-    /// The slot VRF key. The `PoS` engine still draws with it until the hash
-    /// chain election is the only election; it is refused for the
-    /// mobile classes.
-    pub vrf_key: Vec<u8>,
     /// The ML-DSA-65 half of the finality vote.
     pub pq_vote_key: Vec<u8>,
     pub leader_commitment: LeaderCommitment,
@@ -158,12 +154,6 @@ fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
 
 impl SeatFields {
     fn check(&self) -> Result<(), ValidatorError> {
-        if self.vrf_key.len() != 32 {
-            return Err(ValidatorError::new(
-                "validator_seat_vrf_key",
-                "the VRF key must be 32 bytes",
-            ));
-        }
         crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &self.pq_vote_key).map_err(
             |e| {
                 ValidatorError::new(
@@ -173,7 +163,8 @@ impl SeatFields {
             },
         )?;
         if self.leader_commitment.length == 0
-            || self.leader_commitment.length > crate::consensus::filiz::FILIZ_CHAIN_LENGTH
+            || self.leader_commitment.length
+                > crate::consensus::hash_chain_election::ELECTION_CHAIN_LENGTH
         {
             return Err(ValidatorError::new(
                 "validator_seat_leader_commitment",
@@ -216,7 +207,7 @@ impl ValidatorRegistration {
                 let seat = self.seat.as_ref().ok_or_else(|| {
                     ValidatorError::new(
                         "validator_full_needs_seat_fields",
-                        "a Full validator needs the VRF key, the PQ vote key and the leader commitment",
+                        "a Full validator needs the PQ vote key and the leader commitment",
                     )
                 })?;
                 seat.check()?;
@@ -225,7 +216,7 @@ impl ValidatorRegistration {
                 if self.seat.is_some() {
                     return Err(ValidatorError::new(
                         "validator_mobile_refuses_seat_fields",
-                        "a mobile validator holds no seat: the VRF key, PQ vote key and leader commitment are refused",
+                        "a mobile validator holds no seat: the PQ vote key and leader commitment are refused",
                     ));
                 }
                 if self.relay_offer.is_some() {

@@ -61,7 +61,6 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
             pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],

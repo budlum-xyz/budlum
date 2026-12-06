@@ -8,8 +8,8 @@ Budscan|0|0
 D-Web Passport|9|78
 DeEd|0|0
 Developer OS|0|0
-Filiz (faucet)|1|12
-Filiz (leader election)|11|221
+Filiz (faucet)|0|0
+Filiz (leader election)|0|0
 Fotosentez|3|11
 GT-1|0|0
 Gonca|0|0

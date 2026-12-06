@@ -9,7 +9,7 @@ when all six packages are closed.
 | Package | Status |
 |---|---|
 | A1 Signatures, composite, key derivation | OPEN (not yet sent) |
-| A2 Filiz Chain | OPEN (not yet sent) |
+| A2 election chain | OPEN (not yet sent) |
 | A3 Frost Alarm (canaries) | OPEN (not yet sent) |
 | A4 PUL-Lite, Seal Layer, regeneration | OPEN (not yet sent) |
 | A5 BudZero parameters, VerifyMerkle, Poseidon set | OPEN (not yet sent) |
@@ -41,15 +41,15 @@ vectors), composite rejection tests in `src/crypto/composite.rs`,
 `crates/wallet-core/kat/`, gates `scheme-is-never-inferred`, `pq-ctx-is-bound`,
 `wallet-node-address-agree`, `classical-crypto-is-paired`.
 
-## A2 Filiz Chain
+## A2 election chain
 
-Scope: `src/consensus/filiz.rs`, the registration binding in
+Scope: `src/consensus/hash_chain_election.rs`, the registration binding in
 `src/consensus/registration.rs`, and the epoch randomness derivation.
 
 Threat: leader prediction before the reveal, grinding, commitment copying,
 chain exhaustion.
 
-Evidence: unit tests in `src/consensus/filiz.rs` (valid reveal, wrong
+Evidence: unit tests in `src/consensus/hash_chain_election.rs` (valid reveal, wrong
 preimage, uniqueness, activation delay, exhaustion, threshold distribution).
 
 ## A3 Frost Alarm (canaries)

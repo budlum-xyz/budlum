@@ -9,7 +9,7 @@ parameters are in `docs/TESTNET.md`; validator duties in
 
 | Key | Created by | Lives in | Secret |
 |---|---|---|---|
-| Validator key set (signing, VRF, BLS, PQ) | `bud validator init` | `./secrets/testnet-validator.key` (0600) | yes |
+| Validator key set (signing, BLS, PQ; leader chain derived from it) | `bud validator init` | `./secrets/testnet-validator.key` (0600) | yes |
 | Validator ceremony record | `bud validator init` | anywhere | no |
 | P2P identity | `bud node identity` or the first node start | `./secrets/testnet-node-id.key` | yes (it is the peer id) |
 | Faucet key (ML-DSA-87 seed) | `budlum-faucet keygen` | `./secrets/faucet.seed` (0600) | yes |

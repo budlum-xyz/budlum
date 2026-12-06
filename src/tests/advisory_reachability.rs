@@ -121,19 +121,13 @@ mod tests {
         }
     }
 
-    /// RUSTSEC-2026-0620 is carried as an exception on the curve25519 AVX-512
-    /// backend, and the exception is only honest while the backend stays off.
+    /// RUSTSEC-2026-0620 (the curve25519 AVX-512 backend) is fixed, not
+    /// carried: every lockfile holds the patched 5.1.0 and nothing else. The
+    /// backend check stays as the advisory's own workaround, so a future
+    /// version that reopens the bug still finds the backend off.
     ///
-    /// The advisory is not fixed by a version this tree can reach: it affects
-    /// `curve25519-dalek` 4.1.3 and 5.0.0 - both are in the graph, 4.1.3 through
-    /// libp2p's identity tree and 5.0.0 pinned directly - and the crate's own
-    /// workaround table says the backend must not be selected. So the gate is
-    /// that nothing selects it: no `--cfg curve25519_dalek_backend="avx512"`,
-    /// no `unstable_avx512`, and no `-C target-cpu=native` (which is how a
-    /// build turns `+avx512ifma,+avx512vl` on without anybody asking).
-    ///
-    /// `cargo-deny` cannot see this: it reads the lockfile, and the lockfile
-    /// names no backend. This reads the build configuration instead.
+    /// `cargo-deny` cannot see the backend: it reads the lockfile, and the
+    /// lockfile names no backend. This reads the build configuration instead.
     #[test]
     fn curve25519_avx512_backend_is_never_selected() {
         let sources: [(&str, &str); 3] = [
@@ -168,16 +162,15 @@ mod tests {
                 );
             }
         }
-        // And the two versions the advisory names are the ones actually locked,
-        // so this test keeps reading the right advisory if a floor moves.
+        // And only the patched line is locked, so a version that moves is read
+        // against the advisory before it lands.
         for (name, lock) in LOCKFILES {
             for v in locked_versions_in(lock, "curve25519-dalek") {
                 assert!(
-                    v.starts_with("4.1.3") || v.starts_with("5.1"),
+                    v.starts_with("5.1"),
                     "{name}: curve25519-dalek {v} appeared; RUSTSEC-2026-0620 lists \
-                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched, so a new version \
-                     means re-reading the advisory before trusting the backend-only \
-                     argument for the schnorrkel line"
+                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched, so any other \
+                     version means re-reading the advisory before it is locked"
                 );
             }
         }

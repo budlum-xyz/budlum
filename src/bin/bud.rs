@@ -436,14 +436,14 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
-    /// Register this validator's Filiz Chain (`RegisterHashChainElection`). The node
-    /// must run with the same seed file in `BUDLUM_FILIZ_SEED_FILE`; the
+    /// Register this validator's election chain (`RegisterHashChainElection`). The node
+    /// must run with the same seed file in `BUDLUM_ELECTION_SEED_FILE`; the
     /// chain becomes its leader-election proof three epochs later.
-    Filiz {
+    LeaderChain {
         /// The key set `bud validator init` wrote.
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
-        /// The Filiz seed: 64 hex characters, mode 0600.
+        /// The election seed: 64 hex characters, mode 0600.
         #[arg(long, required = true)]
         seed_file: std::path::PathBuf,
         /// Fee (base units; defaults to the network base fee).
@@ -2055,9 +2055,9 @@ fn wait_for_inclusion(
     ))
 }
 
-/// `bud validator filiz`: build the chain the node will open and register
+/// `bud validator leader-chain`: build the chain the node will open and register
 /// its top link.
-fn run_validator_filiz(
+fn run_validator_leader_chain(
     rpc_url: &str,
     key_file: &std::path::Path,
     seed_file: &std::path::Path,
@@ -2067,10 +2067,14 @@ fn run_validator_filiz(
     check_key_file_mode(seed_file)?;
     let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
-    let seed = budlum_core::consensus::filiz::read_seed_file(seed_file)?;
+    let seed = budlum_core::consensus::hash_chain_election::read_seed_file(seed_file)?;
     let chain_id = node_chain_id(rpc_url)?;
-    let chain = budlum_core::consensus::filiz::chain_for_network(keys.address().0, seed, chain_id)
-        .map_err(|e| format!("Filiz chain: {e:?}"))?;
+    let chain = budlum_core::consensus::hash_chain_election::chain_for_network(
+        keys.address().0,
+        seed,
+        chain_id,
+    )
+    .map_err(|e| format!("election chain: {e:?}"))?;
     let sent = send_signed(
         rpc_url,
         &keys,
@@ -2082,7 +2086,7 @@ fn run_validator_filiz(
         },
         ValidatorSigning::Auto,
     )?;
-    println!("Filiz registration sent: {sent}");
+    println!("Election registration sent: {sent}");
     println!(
         "the chain ({} links) is the leader-election proof three epochs after it lands",
         chain.length()
@@ -4560,11 +4564,11 @@ fn main() {
                 rate_ppm,
                 fee,
             }) => run_validator_commission(&cli.rpc_url, key_file, *rate_ppm, *fee),
-            Some(ValidatorAction::Filiz {
+            Some(ValidatorAction::LeaderChain {
                 key_file,
                 seed_file,
                 fee,
-            }) => run_validator_filiz(&cli.rpc_url, key_file, seed_file, *fee),
+            }) => run_validator_leader_chain(&cli.rpc_url, key_file, seed_file, *fee),
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {

@@ -98,7 +98,6 @@ impl StateSnapshot {
             // re-splitting collision the raw concatenation allowed.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.pq_public_key,
@@ -1169,7 +1168,6 @@ impl StateSnapshotV2 {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.pq_public_key,

@@ -1,21 +1,21 @@
 //! The Handoff Certificate committee and node-side signature binding (K-4, K-G.6).
 //!
 //! The committee is a function of the validator addresses and the epoch
-//! randomness of the Filiz chain (`consensus::filiz::epoch_randomness`), so
+//! randomness of the election chain (`consensus::hash_chain_election::epoch_randomness`), so
 //! every node and phone derives the same one.
 //!
 //! The wire types ([`HandoffMember`], [`HandoffSignature`], [`HandoffCertificate`],
-//! [`HandoffError`]), the deterministic Filiz committee seating ([`handoff_committee`],
+//! [`HandoffError`]), the deterministic election committee seating ([`handoff_committee`],
 //! [`handoff_committee_weighted`]), the set digest ([`set_digest`]), and the
 //! pure quorum/chain walk ([`follow_handoffs_with`]) are defined once in
 //! `budlum_types::handoff` so the mobile core (`budlum-mobile-core`) and the
 //! full node run the exact same implementation without linking `budlum-core`.
 //!
-//! This module re-exports those shared types for Filiz handoff persistence and
+//! This module re-exports those shared types for election handoff persistence and
 //! binds them to the node's [`crate::crypto::scheme::SchemeStatusRegistry`]
-//! (`consensus::filiz::epoch_randomness`) and [`crate::crypto::pq::verify_in`]
+//! (`consensus::hash_chain_election::epoch_randomness`) and [`crate::crypto::pq::verify_in`]
 //! under `BDLM/HANDOFF/V1`.
-//! WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+//! WIRING: consensus surface kept public for the QC, election and handoff wiring; production callers land with it.
 
 pub use budlum_types::handoff::{
     follow_handoffs_with, handoff_committee, handoff_committee_weighted, member_set_is_valid,
@@ -25,7 +25,7 @@ pub use budlum_types::handoff::{
 /// Extract the [`HandoffMember`] list from a finality [`crate::chain::finality::ValidatorSetSnapshot`],
 /// preserving snapshot order.
 #[must_use]
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, election and handoff wiring; production callers land with it.
 pub fn from_snapshot(
     snapshot: &crate::chain::finality::ValidatorSetSnapshot,
 ) -> Vec<HandoffMember> {
@@ -49,7 +49,7 @@ pub fn from_snapshot(
 ///
 /// [`HandoffError`] for a set mismatch, randomness mismatch, non-committee
 /// signer, non-ascending order, quorum shortfall, or failed ML-DSA-65 signature.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, election and handoff wiring; production callers land with it.
 pub fn verify_in(
     cert: &HandoffCertificate,
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -76,7 +76,7 @@ pub fn verify_in(
 ///
 /// The first step that breaks contiguity, set binding, randomness, quorum, or
 /// ML-DSA-65 verification.
-/// WIRING: consensus surface kept public for the QC, Filiz and handoff wiring; production callers land with it.
+/// WIRING: consensus surface kept public for the QC, election and handoff wiring; production callers land with it.
 pub fn follow_handoffs<'a>(
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
     chain_id: u64,

@@ -34,14 +34,15 @@ mod integration_tests {
         bls_public: Vec<u8>,
         pq_public: Vec<u8>,
     ) {
-        let support_keys = ValidatorKeys::generate().unwrap();
         let pop_message = crate::chain::finality::pop_signing_message(
             crate::core::transaction::DEFAULT_CHAIN_ID,
             &address,
             &bls_public,
         );
         let validator = state.validators.get_mut(&address).unwrap();
-        validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
+        validator.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            address.0,
+        ));
         validator.bls_public_key = bls_public;
         validator.pop_signature = crate::chain::finality::sign_bls_pop(bls_secret, &pop_message);
         validator.pq_public_key = pq_public;
@@ -453,7 +454,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -471,7 +472,7 @@ mod integration_tests {
         let bls_pk_point = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk);
         let bls_pk = bls_pk_point.to_compressed().to_vec();
 
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         validator.bls_public_key = bls_pk.clone();
         // Produce a real BLS PoP. A fake zero vector used to be used here, which
         // was open to the rogue-key attack closed under item 3 of the security
@@ -575,7 +576,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -593,7 +594,7 @@ mod integration_tests {
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -644,7 +645,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -662,7 +663,7 @@ mod integration_tests {
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -709,7 +710,7 @@ mod integration_tests {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let sig_key = keys.sig_key.clone();
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
         let pubkey = Address::from(sig_key.public_key_bytes());
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
@@ -721,7 +722,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
 
         let mut sk_bytes = [0u8; 64];

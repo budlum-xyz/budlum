@@ -1063,15 +1063,18 @@ async fn async_main() {
         }
         ConsensusType::PoS => {
             println!("PoS mode - min stake: {}", config.min_stake);
-            // mainnet elects leaders with the Filiz Chain, which needs
-            // no VRF key in the HSM. A mainnet validator must hold its chain.
+            // Leaders are elected with the election chain, which needs no key in
+            // the HSM. A mainnet validator must hold its chain from a seed
+            // file; elsewhere the chain of the local key set is the default.
             if mainnet_signs_consensus
-                && !std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
-                    .is_ok_and(|path| !path.is_empty())
+                && !std::env::var(
+                    budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV,
+                )
+                .is_ok_and(|path| !path.is_empty())
             {
                 eprintln!(
-                    "CRITICAL: a mainnet PoS validator elects itself with a Filiz Chain; set {} to its seed file",
-                    budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV
+                    "CRITICAL: a mainnet PoS validator elects itself with a election chain; set {} to its seed file",
+                    budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV
                 );
                 std::process::exit(1);
             }
@@ -1112,42 +1115,44 @@ async fn async_main() {
             } else {
                 None
             };
-            // Filiz Chain: the seed comes from the file the
+            // election chain: the seed comes from the file the
             // environment names, never from the config or a log.
-            let filiz_chain = std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
-                .ok()
-                .filter(|path| !path.is_empty())
-                .and_then(|path| {
-                    let address = hsm_signer
-                        .as_ref()
-                        .map(|signer| signer.address())
-                        .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
-                        .0;
-                    let built =
-                        budlum_core::consensus::filiz::read_seed_file(std::path::Path::new(&path))
-                            .and_then(|seed| {
-                                budlum_core::consensus::filiz::chain_for_network(
-                                    address,
-                                    seed,
-                                    config.network.chain_id().0,
-                                )
-                                .map_err(|e| format!("{e:?}"))
-                            });
-                    match built {
-                        Ok(chain) => Some(chain),
-                        Err(e) => {
-                            eprintln!("Filiz Chain not loaded: {e}");
-                            None
+            let election_chain =
+                std::env::var(budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| {
+                        let address = hsm_signer
+                            .as_ref()
+                            .map(|signer| signer.address())
+                            .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
+                            .0;
+                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                            std::path::Path::new(&path),
+                        )
+                        .and_then(|seed| {
+                            budlum_core::consensus::hash_chain_election::chain_for_network(
+                                address,
+                                seed,
+                                config.network.chain_id().0,
+                            )
+                            .map_err(|e| format!("{e:?}"))
+                        });
+                        match built {
+                            Ok(chain) => Some(chain),
+                            Err(e) => {
+                                eprintln!("election chain not loaded: {e}");
+                                None
+                            }
                         }
-                    }
-                });
+                    });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            Arc::new(match filiz_chain {
-                Some(chain) => engine.with_filiz_chain(chain),
+            Arc::new(match election_chain {
+                Some(chain) => engine.with_election_chain(chain),
                 None => engine,
             })
         }
@@ -2275,8 +2280,9 @@ async fn async_main() {
     // under both PoS and PoW when a producer address is configured.
     //
     // Producer eligibility stays in the engine layer as the single authority:
-    // `preview_common` under PoS (active validator plus VRF leadership, which
-    // needs the daemon's `validator_keys` injected into `PoSEngine`; an
+    // `preview_common` under PoS (active validator plus hash-chain leadership,
+    // which needs a chain this node holds: the seed-file chain or the chain of
+    // the daemon's `validator_keys` injected into `PoSEngine`; an
     // address-only 0x02 CANNOT produce under PoS, see the STATUS_ONLINE
     // backlog), and `mine` under PoW (difficulty from the CLI flag; smoke runs
     // difficulty=0). Broadcast goes over the gossipsub "blocks" channel, and

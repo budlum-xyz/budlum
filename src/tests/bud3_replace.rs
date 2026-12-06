@@ -765,7 +765,6 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
             bls_key: vec![v; crate::validators::BLS_KEY_LEN],
             bls_pop: vec![v; crate::validators::BLS_POP_LEN],
             seat: Some(crate::validators::SeatFields {
-                vrf_key: vec![v; 32],
                 pq_vote_key: pk,
                 leader_commitment: crate::validators::LeaderCommitment {
                     commitment: [v; 32],

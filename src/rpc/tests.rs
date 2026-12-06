@@ -4254,7 +4254,6 @@ mod rpc_tests {
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
-                        vrf_key: v.to_vec(),
                         pq_vote_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,
@@ -4519,7 +4518,6 @@ mod rpc_tests {
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
-                        vrf_key: v.to_vec(),
                         pq_vote_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,

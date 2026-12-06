@@ -32,7 +32,7 @@ class RehearsalPublicationTests(unittest.TestCase):
             address = f"{index:064x}"
             self.records[address] = {
                 "scheme_id": self.ceremony.BLS_SCHEME,
-                "vrf_public_key": [index] * 32,
+                "leader_commitment": {"commitment": [index] * 32, "length": 64},
                 "bls_public_key": [index] * 96,
                 "pop_signature": [index] * 48,
                 "pq_public_key": [index] * 1952,

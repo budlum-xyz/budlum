@@ -88,8 +88,6 @@ pub struct KeyPair {
     signing_key: SigningKey,
 }
 
-use schnorrkel::Keypair as SchnorrkelKeypair;
-
 #[derive(Clone)]
 pub struct BlsKeypair {
     pub secret_key: Scalar,
@@ -273,10 +271,30 @@ impl BlsKeypair {
     }
 }
 
+#[cfg(test)]
+impl ValidatorKeys {
+    /// The election registration a genesis seat of this key set receives on
+    /// `chain_id`: its own chain, active from the first epoch.
+    pub(crate) fn genesis_leader_registration(
+        &self,
+        chain_id: u64,
+    ) -> crate::consensus::hash_chain_election::ElectionRegistration {
+        let chain = self.leader_chain(chain_id).expect("leader chain");
+        crate::consensus::hash_chain_election::ElectionRegistration::active_from_genesis(
+            self.address().0,
+            chain.commitment(),
+            chain.length(),
+        )
+        .expect("leader registration")
+    }
+}
+
+/// Domain tag of [`ValidatorKeys::leader_seed`].
+const LEADER_SEED_TAG: &[u8] = b"BDLM_HCLE_KEYSET_SEED_V1";
+
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    pub vrf_key: SchnorrkelKeypair,
     pub pq_key: Option<PqKeyPair>,
     pub bls_key: Option<BlsKeypair>,
 }
@@ -527,13 +545,10 @@ impl ValidatorKeys {
     /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
-        let mut csprng = rand_core::OsRng;
-        let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
         let pq_key = Some(PqKeyPair::generate());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
-            vrf_key,
             pq_key,
             bls_key,
         })
@@ -566,11 +581,40 @@ impl ValidatorKeys {
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))
     }
 
+    /// The seed of this key set's leader election chain, derived one way from
+    /// the signing seed under its own domain tag. A node given no separate
+    /// seed file opens the chain built from it; mainnet requires the file.
+    #[must_use]
+    pub fn leader_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(crate::core::hash::hash_fields_bytes(&[
+            LEADER_SEED_TAG,
+            self.sig_key.signing_key.as_bytes(),
+        ]))
+    }
+
+    /// The leader election chain of this key set on `chain_id`, built from
+    /// [`Self::leader_seed`] with the length `chain_id`'s network uses.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] if the chain cannot be built.
+    pub fn leader_chain(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::consensus::hash_chain_election::ElectionChain, CryptoError> {
+        crate::consensus::hash_chain_election::chain_for_network(
+            self.address().0,
+            *self.leader_seed(),
+            chain_id,
+        )
+        .map_err(|e| CryptoError::InvalidKey(format!("leader chain: {e:?}")))
+    }
+
     /// The public consensus-key registration of these keys on `chain_id`:
-    /// the VRF key, the BLS key with its proof of possession bound to the
-    /// chain and the validator's address, and the PQ key. It is what an
-    /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
-    /// carries; it holds no secret.
+    /// the leader election commitment of [`Self::leader_chain`], the BLS key
+    /// with its proof of possession bound to the chain and the validator's
+    /// address, and the PQ key. It is what an operator hands the genesis
+    /// ceremony and what `RegisterConsensusKeys` carries; it holds no secret.
     ///
     /// # Errors
     ///
@@ -578,6 +622,27 @@ impl ValidatorKeys {
     pub fn consensus_key_registration(
         &self,
         chain_id: u64,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        let chain = self.leader_chain(chain_id)?;
+        self.consensus_key_registration_with_leader(
+            chain_id,
+            crate::validators::LeaderCommitment {
+                commitment: chain.commitment(),
+                length: chain.length(),
+            },
+        )
+    }
+
+    /// The same registration with a leader commitment built elsewhere, from
+    /// the seed file a mainnet node opens.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set has no BLS or no PQ key.
+    pub fn consensus_key_registration_with_leader(
+        &self,
+        chain_id: u64,
+        leader_commitment: crate::validators::LeaderCommitment,
     ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
         let bls = self
             .bls_key
@@ -590,7 +655,7 @@ impl ValidatorKeys {
         let address = self.address();
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: self.vrf_key.public.to_bytes().to_vec(),
+            leader_commitment,
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             pq_public_key: pq.public_key_bytes().to_vec(),
@@ -600,7 +665,7 @@ impl ValidatorKeys {
     /// Persist validator key material to disk.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional PQ + BLS).
+    /// Contents are **plaintext** (sig + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
@@ -613,7 +678,6 @@ impl ValidatorKeys {
             path.as_ref().display()
         );
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        bytes.extend_from_slice(&self.vrf_key.to_bytes());
         if let Some(pq_key) = &self.pq_key {
             bytes.extend_from_slice(pq_key.public_key_bytes());
             bytes.extend_from_slice(&pq_key.secret_key);
@@ -640,19 +704,17 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
-        if bytes.len() < 128 {
+        if bytes.len() < 32 {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
         let sig_key = KeyPair::from_bytes(&bytes[0..32])?;
-        let vrf_key = SchnorrkelKeypair::from_bytes(&bytes[32..128])
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
         // `cursor` is only advanced by the PQ branch below; with the PQ
         // feature off nothing writes to it, so the `mut` is conditional too.
         #[cfg(feature = "pq-ml-dsa")]
-        let mut cursor = 128;
+        let mut cursor = 32;
         #[cfg(not(feature = "pq-ml-dsa"))]
-        let cursor = 128;
+        let cursor = 32;
         #[cfg(feature = "pq-ml-dsa")]
         let pq_key = {
             let pq_pk_len = pq_public_key_len();
@@ -687,7 +749,6 @@ impl ValidatorKeys {
 
         Ok(Self {
             sig_key,
-            vrf_key,
             pq_key,
             bls_key,
         })

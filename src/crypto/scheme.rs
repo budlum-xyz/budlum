@@ -25,9 +25,6 @@ impl SchemeId {
     pub const ED25519: Self = Self(0x0001);
     /// BLS12-381 min-signature, RFC 9380 with proof of possession.
     pub const BLS12381_MINSIG: Self = Self(0x0002);
-    /// sr25519 VRF.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const SR25519_VRF: Self = Self(0x0003);
     /// ML-DSA-44, FIPS 204.
     pub const ML_DSA_44: Self = Self(0x0101);
     /// ML-DSA-65, FIPS 204.
@@ -230,16 +227,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         genesis_status: SchemeStatus::Active,
         public_key_len: Some(96),
         signature_len: Some(48),
-    },
-    SchemeInfo {
-        id: SchemeId::SR25519_VRF,
-        canonical: "sr25519-vrf-v1",
-        short: "sr25519-vrf",
-        family: SchemeFamily::Classical,
-        nist_category: None,
-        genesis_status: SchemeStatus::Disabled,
-        public_key_len: Some(32),
-        signature_len: None,
     },
     SchemeInfo {
         id: SchemeId::ML_DSA_44,
@@ -770,10 +757,8 @@ mod tests {
             reg.scheme_status(SchemeId::ML_DSA_44),
             Some(SchemeStatus::Reserved)
         );
-        assert_eq!(
-            reg.scheme_status(SchemeId::SR25519_VRF),
-            Some(SchemeStatus::Disabled)
-        );
+        // 0x0003 named the sr25519 VRF; leader election no longer has a key.
+        assert_eq!(reg.scheme_status(SchemeId(0x0003)), None);
         assert_eq!(
             reg.scheme_status(SchemeId(0x0512)),
             Some(SchemeStatus::Reserved)
@@ -790,7 +775,7 @@ mod tests {
     fn unknown_and_disabled_schemes_do_not_verify() {
         let mut reg = SchemeStatusRegistry::genesis();
         assert!(!reg.scheme_verifies(SchemeId(0x7777)));
-        assert!(!reg.scheme_verifies(SchemeId::SR25519_VRF));
+        assert!(!reg.scheme_verifies(SchemeId(0x0003)));
         assert!(reg.scheme_verifies(SchemeId::ML_DSA_87));
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
             assert!(reg
