@@ -559,7 +559,6 @@ fn closure_has_digest_cmp(body: &Expr) -> bool {
     compact(body).contains("evidence_hash")
 }
 
-#[allow(clippy::struct_excessive_bools)]
 /// The function that applies a passed proposal. It takes the chain id since
 /// the governance timings became per-network; the old single-argument name is
 /// kept as a test wrapper that holds no `match`.
@@ -567,6 +566,7 @@ fn is_proposal_executor(ident: &syn::Ident) -> bool {
     ident == "execute_proposal" || ident == "execute_proposal_on_chain"
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct GovSlashVisitor {
     in_execute_proposal: bool,
     in_slash_validator: bool,
