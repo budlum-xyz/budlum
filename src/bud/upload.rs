@@ -542,7 +542,7 @@ impl UploadSessionManager {
 
         let payload_len = object.payload.len() as u64;
         let codec = object.header.codec;
-        let encoded_bytes = object.encode();
+        let encoded_bytes = object.encode()?;
         drop(object);
         let commitment = commit_object(&encoded_bytes, profile).ok_or(UploadError::TooLarge)?;
 
@@ -952,7 +952,9 @@ mod tests {
         ));
 
         // Public BOF-1 object uploaded into a `pre_sealed_object = true` session must be rejected.
-        let unsealed_bof1 = Object::raw_public(b"plaintext smuggled as sealed").encode();
+        let unsealed_bof1 = Object::raw_public(b"plaintext smuggled as sealed")
+            .encode()
+            .unwrap();
         let sid_bad = mgr
             .open_session(
                 client,
@@ -970,7 +972,7 @@ mod tests {
         ));
 
         // Truncated sealed BOF-1 payload below minimum salt + bucket + MAC size must fail.
-        let mut short_sealed = Object::raw_public(b"x").encode();
+        let mut short_sealed = Object::raw_public(b"x").encode().unwrap();
         short_sealed[3] |= Flags::SEALED;
         if let Ok(mut parsed) = Object::decode(
             &Object {
@@ -988,11 +990,12 @@ mod tests {
                 },
                 payload: vec![0xAA; 8],
             }
-            .encode(),
+            .encode()
+            .unwrap(),
             &mut super::super::meter::Meter::for_object(1024),
         ) {
             parsed.payload = vec![0xAA; 8];
-            let encoded_short = parsed.encode();
+            let encoded_short = parsed.encode().unwrap();
             let sid_short = mgr
                 .open_session(
                     client,
@@ -1014,7 +1017,7 @@ mod tests {
         let key = ContentKey([0x44; 32]);
         let plaintext = b"client-side sealed pre-encoded payload".to_vec();
         let sealed = seal_object(&plaintext, &key, [0x17; SEAL_SALT_LEN]).unwrap();
-        let sealed_bytes = sealed.encode();
+        let sealed_bytes = sealed.encode().unwrap();
         let sid_ok = mgr
             .open_session(
                 client,

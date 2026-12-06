@@ -45,6 +45,14 @@ pub enum BudQrError {
     OpticalDecode(OpticalError),
     /// Invalid P1 optical profile envelope.
     InvalidOpticalProfile,
+    /// The object's header disagrees with its fields.
+    Object(super::bof1::Bof1Error),
+}
+
+impl From<super::bof1::Bof1Error> for BudQrError {
+    fn from(e: super::bof1::Bof1Error) -> Self {
+        Self::Object(e)
+    }
 }
 
 impl From<FrameWireError> for BudQrError {
@@ -114,7 +122,7 @@ pub fn render_optical_seconds(
     profile: &Profile,
     repair_per_segment: u32,
 ) -> Result<Vec<OpticalSecond>, BudQrError> {
-    let frames = frames_for_object_bytes(&object.encode(), profile, repair_per_segment)?;
+    let frames = frames_for_object_bytes(&object.encode()?, profile, repair_per_segment)?;
     let fps = usize::from(profile.fps.max(1));
     let mut seconds = Vec::new();
     for (sec_idx, group) in frames.chunks(fps).enumerate() {

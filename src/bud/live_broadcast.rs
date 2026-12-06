@@ -197,6 +197,8 @@ pub enum BroadcastError {
     TooManySources,
     /// The emitted-symbol counter cannot advance without wrapping.
     EmissionOverflow,
+    /// A segment's header disagrees with its fields.
+    Object(super::bof1::Bof1Error),
 }
 
 impl From<FountainError> for BroadcastError {
@@ -242,7 +244,7 @@ impl BroadcastDriver {
         let mut ks = Vec::with_capacity(segments.len());
         let mut repair_limits = Vec::with_capacity(segments.len());
         for segment in segments {
-            let bytes = segment.object.encode();
+            let bytes = segment.object.encode().map_err(BroadcastError::Object)?;
             let encoder = SegmentEncoder::new(segment.index, &bytes, &Profile::P0)?;
             let source = encoder.source_symbols();
             ks.push(u32::try_from(source.len()).map_err(|_| BroadcastError::TooManySources)?);

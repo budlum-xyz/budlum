@@ -45,6 +45,8 @@ pub enum FrameWireError {
     Fountain(FountainError),
     /// Parser budget exceeded.
     Budget(MeterError),
+    /// The object's header disagrees with its fields; it was not framed.
+    InconsistentObject,
 }
 
 impl From<FountainError> for FrameWireError {
@@ -285,7 +287,7 @@ mod tests {
     #[test]
     fn p0_frame_fits_qr_v40_budget_and_round_trips() {
         let obj = Object::raw_public(&[0x5au8; 4096]);
-        let frames = frames_for_object_bytes(&obj.encode(), &Profile::P0, 2).unwrap();
+        let frames = frames_for_object_bytes(&obj.encode().unwrap(), &Profile::P0, 2).unwrap();
         assert!(!frames.is_empty());
         for f in &frames {
             let wire = f.encode_wire();
@@ -300,7 +302,7 @@ mod tests {
     #[test]
     fn malformed_frames_refuse_without_panicking() {
         let obj = Object::raw_public(b"frame check");
-        let f = frames_for_object_bytes(&obj.encode(), &Profile::P0, 0)
+        let f = frames_for_object_bytes(&obj.encode().unwrap(), &Profile::P0, 0)
             .unwrap()
             .into_iter()
             .next()
@@ -343,7 +345,11 @@ mod tests {
     fn frames_for_object_bytes_rejects_excessive_repair_count() {
         let obj = Object::raw_public(b"repair-bound-check");
         assert_eq!(
-            frames_for_object_bytes(&obj.encode(), &Profile::P0, MAX_REPAIR_PER_SEGMENT + 1),
+            frames_for_object_bytes(
+                &obj.encode().unwrap(),
+                &Profile::P0,
+                MAX_REPAIR_PER_SEGMENT + 1
+            ),
             Err(FrameWireError::BadGeometry)
         );
     }

@@ -135,6 +135,8 @@ pub enum Bof1Error {
     TextFormat(&'static str),
     /// Decoded BOF-1 text failed the trailing object commitment check.
     CommitmentMismatch,
+    /// A header flag and its field disagree; nothing was encoded.
+    Inconsistent(&'static str),
 }
 
 impl From<MeterError> for Bof1Error {
@@ -307,9 +309,46 @@ impl Object {
     }
 
     /// The canonical binary encoding. A field is written exactly when its
-    /// flag is set, so the encoding never disagrees with the flags.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    /// flag is set.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::Inconsistent`] when a flag and its field disagree: a flag
+    /// without its field or a field without its flag, a sealed object that
+    /// states a content length, or a payload length that is not the
+    /// payload's. Nothing is written for such a header; zero bytes are never
+    /// substituted for a missing field.
+    pub fn encode(&self) -> Result<Vec<u8>, Bof1Error> {
+        self.check_consistent()?;
+        Ok(self.encode_checked())
+    }
+
+    /// Check that every flag and its field agree.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::Inconsistent`] naming the first field that disagrees.
+    pub fn check_consistent(&self) -> Result<(), Bof1Error> {
+        let h = &self.header;
+        if h.flags.has(Flags::HAS_BASE) != h.base.is_some() {
+            return Err(Bof1Error::Inconsistent("base"));
+        }
+        if h.flags.has(Flags::LIVE) != h.prev_object.is_some() {
+            return Err(Bof1Error::Inconsistent("prev_object"));
+        }
+        if h.flags.has(Flags::HAS_CONTEXT) != h.context_manifest.is_some() {
+            return Err(Bof1Error::Inconsistent("context_manifest"));
+        }
+        if h.flags.has(Flags::SEALED) && h.content_len != 0 {
+            return Err(Bof1Error::Inconsistent("content_len"));
+        }
+        if h.payload_len != self.payload.len() as u64 {
+            return Err(Bof1Error::Inconsistent("payload_len"));
+        }
+        Ok(())
+    }
+
+    fn encode_checked(&self) -> Vec<u8> {
         let h = &self.header;
         let mut out = Vec::with_capacity(self.payload.len().saturating_add(128));
         out.extend_from_slice(&MAGIC);
@@ -318,17 +357,17 @@ impl Object {
         varint::write(&mut out, u64::from(h.profile));
         varint::write(&mut out, u64::from(h.codec));
         varint::write(&mut out, u64::from(h.dictionary));
-        if h.flags.has(Flags::HAS_BASE) {
-            out.extend_from_slice(&h.base.unwrap_or([0u8; 32]));
+        if let Some(base) = h.base {
+            out.extend_from_slice(&base);
         }
         varint::write(&mut out, h.content_len);
         out.extend_from_slice(&h.content_digest);
         varint::write(&mut out, self.payload.len() as u64);
-        if h.flags.has(Flags::LIVE) {
-            out.extend_from_slice(&h.prev_object.unwrap_or([0u8; 32]));
+        if let Some(prev) = h.prev_object {
+            out.extend_from_slice(&prev);
         }
-        if h.flags.has(Flags::HAS_CONTEXT) {
-            out.extend_from_slice(&h.context_manifest.unwrap_or([0u8; 32]));
+        if let Some(context) = h.context_manifest {
+            out.extend_from_slice(&context);
         }
         out.extend_from_slice(&self.payload);
         out
@@ -503,7 +542,7 @@ impl Object {
             .header
             .profile()
             .ok_or(Bof1Error::UnknownProfile(u64::from(self.header.profile)))?;
-        let bin = self.encode();
+        let bin = self.encode()?;
         let seg = super::segment::Segmentation::new(bin.len() as u64, &profile)
             .ok_or(Bof1Error::TextFormat("segmentation"))?;
         let digests: Vec<[u8; 32]> = (0..seg.count())
@@ -979,7 +1018,7 @@ mod tests {
         let selected = bud_codec::select(&content);
         assert_eq!(selected.codec, bud_codec::BLOCK_FRAME);
         let obj = Object::public_coded(selected.codec, selected.payload, &content).unwrap();
-        let bytes = obj.encode();
+        let bytes = obj.encode().unwrap();
         let back = Object::decode(&bytes, &mut Meter::new(4 * len as u64, 1 << 20)).unwrap();
         assert_eq!(back.public_content().unwrap(), content);
     }
@@ -988,7 +1027,7 @@ mod tests {
     fn raw_object_round_trips_and_is_at_most_header_larger() {
         let content = b"hello, budlum".repeat(10);
         let obj = Object::raw_public(&content);
-        let bytes = obj.encode();
+        let bytes = obj.encode().unwrap();
         let back = Object::decode(&bytes, &mut meter()).unwrap();
         assert_eq!(back, obj);
         assert_eq!(back.raw_public_content().unwrap(), &content[..]);
@@ -1002,7 +1041,7 @@ mod tests {
     #[test]
     fn bof1_golden_header() {
         let obj = Object::raw_public(b"abc");
-        let bytes = obj.encode();
+        let bytes = obj.encode().unwrap();
         let mut want = vec![b'B', b'D', 1, 0, 0, 0, 0, 3];
         want.extend_from_slice(
             &hex::decode("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
@@ -1015,7 +1054,7 @@ mod tests {
 
     #[test]
     fn non_canonical_objects_are_refused() {
-        let good = Object::raw_public(b"abc").encode();
+        let good = Object::raw_public(b"abc").encode().unwrap();
         let mut m = meter();
 
         let mut b = good.clone();
@@ -1043,7 +1082,7 @@ mod tests {
         let mut ctx_obj = Object::raw_public(b"abc");
         ctx_obj.header.flags = Flags::from_byte(Flags::HAS_CONTEXT).unwrap();
         ctx_obj.header.context_manifest = Some([0x55u8; 32]);
-        let decoded_ctx = Object::decode(&ctx_obj.encode(), &mut m).unwrap();
+        let decoded_ctx = Object::decode(&ctx_obj.encode().unwrap(), &mut m).unwrap();
         assert_eq!(decoded_ctx, ctx_obj);
         assert!(decoded_ctx.header.flags.has(Flags::HAS_CONTEXT));
         assert_eq!(
@@ -1091,13 +1130,13 @@ mod tests {
     fn sealed_object_must_hide_the_content_length() {
         let mut obj = Object::raw_public(b"abc");
         obj.header.flags = Flags::from_byte(Flags::SEALED).unwrap();
-        let b = obj.encode();
+        let b = obj.encode().unwrap();
         assert_eq!(
             Object::decode(&b, &mut meter()),
             Err(Bof1Error::SealedContentLen)
         );
         obj.header.content_len = 0;
-        let parsed = Object::decode(&obj.encode(), &mut meter()).unwrap();
+        let parsed = Object::decode(&obj.encode().unwrap(), &mut meter()).unwrap();
         assert!(parsed.header.is_sealed());
         assert_eq!(
             parsed.raw_public_content(),
@@ -1108,7 +1147,7 @@ mod tests {
 
     #[test]
     fn a_huge_declared_payload_allocates_nothing() {
-        let mut b = Object::raw_public(b"").encode();
+        let mut b = Object::raw_public(b"").encode().unwrap();
         // Rewrite payload_len (the last byte, 0) as 2^62 with nine bytes.
         b.pop();
         varint::write(&mut b, 1 << 62);
@@ -1120,7 +1159,7 @@ mod tests {
 
     #[test]
     fn the_meter_bounds_the_payload_copy() {
-        let b = Object::raw_public(&[7u8; 100]).encode();
+        let b = Object::raw_public(&[7u8; 100]).encode().unwrap();
         let mut small = Meter::new(99, 10);
         assert!(matches!(
             Object::decode(&b, &mut small),
@@ -1141,7 +1180,7 @@ mod tests {
         obj.header.flags = Flags::from_byte(Flags::HAS_BASE | Flags::LIVE).unwrap();
         obj.header.base = Some([1u8; 32]);
         obj.header.prev_object = Some([2u8; 32]);
-        let back = Object::decode(&obj.encode(), &mut meter()).unwrap();
+        let back = Object::decode(&obj.encode().unwrap(), &mut meter()).unwrap();
         assert_eq!(back, obj);
         assert_eq!(back.validate_testnet(), Err(Bof1Error::LiveNotOpen));
     }
@@ -1168,7 +1207,7 @@ mod tests {
         assert!(text.contains(" derived\nend commitment="));
 
         let parsed = Object::decode_text(&text, &mut meter()).unwrap();
-        assert_eq!(parsed.encode(), obj.encode());
+        assert_eq!(parsed.encode().unwrap(), obj.encode().unwrap());
 
         // Zero-byte content also enters a valid BOF-1 object and round-trips through text.
         let empty = Object::raw_public(b"");
@@ -1176,8 +1215,9 @@ mod tests {
         assert_eq!(
             Object::decode_text(&empty_text, &mut meter())
                 .unwrap()
-                .encode(),
-            empty.encode()
+                .encode()
+                .unwrap(),
+            empty.encode().unwrap()
         );
 
         // Mutating a commitment character or symbol payload character is refused.

@@ -234,7 +234,7 @@ pub fn verify_upload_two_path_and_round_trip(
     repair_per_segment: u32,
 ) -> Result<VerifiedOpticalObject, TwoPathError> {
     candidate.validate_testnet()?;
-    let candidate_bytes = candidate.encode();
+    let candidate_bytes = candidate.encode()?;
     let initial_frames = frames_for_object_bytes(&candidate_bytes, profile, repair_per_segment)?;
     let expected_video_commitment = video_commitment_from_frames(&initial_frames)?;
 
@@ -245,12 +245,12 @@ pub fn verify_upload_two_path_and_round_trip(
     let mut meter = Meter::for_object(budget);
     let extracted = extract_object_from_optical_seconds(&optical_seconds, &mut meter)?;
 
-    if extracted.encode() != candidate_bytes {
+    if extracted.encode()? != candidate_bytes {
         return Err(TwoPathError::PathDivergence);
     }
 
     let reemitted_frames =
-        frames_for_object_bytes(&extracted.encode(), profile, repair_per_segment)?;
+        frames_for_object_bytes(&extracted.encode()?, profile, repair_per_segment)?;
     let reemitted_commitment = video_commitment_from_frames(&reemitted_frames)?;
     if reemitted_commitment != expected_video_commitment {
         return Err(TwoPathError::VideoCommitmentMismatch);
@@ -327,7 +327,7 @@ mod tests {
             let raw_obj = Object::raw_public(sample);
             let verified =
                 verify_upload_two_path_and_round_trip(&raw_obj, &FAST_PROFILE, 2).unwrap();
-            assert_eq!(verified.object.encode(), raw_obj.encode());
+            assert_eq!(verified.object.encode().unwrap(), raw_obj.encode().unwrap());
             assert_eq!(verified.object.public_content().unwrap(), *sample);
         }
 
@@ -345,7 +345,8 @@ mod tests {
         let content = b"screen to camera lossy optical channel ".repeat(45);
         let obj = Object::raw_public(&content);
 
-        let logical_frames = frames_for_object_bytes(&obj.encode(), &FAST_PROFILE, 4).unwrap();
+        let logical_frames =
+            frames_for_object_bytes(&obj.encode().unwrap(), &FAST_PROFILE, 4).unwrap();
         let mut optical_seconds = render_optical_seconds(&obj, &FAST_PROFILE, 4).unwrap();
 
         // Drop two frames from the first optical second; the 4 repair symbols recover them.
@@ -372,7 +373,7 @@ mod tests {
     #[test]
     fn video_commitment_ignores_png_bytes() {
         let obj = Object::raw_public(b"commitment depends only on logical frames");
-        let frames = frames_for_object_bytes(&obj.encode(), &FAST_PROFILE, 1).unwrap();
+        let frames = frames_for_object_bytes(&obj.encode().unwrap(), &FAST_PROFILE, 1).unwrap();
         let commit_before = video_commitment_from_frames(&frames).unwrap();
 
         // Appending trailing PNG comments/metadata bytes changes the PNG buffer,
@@ -449,7 +450,8 @@ mod tests {
 
         let content = b"majority honest frames defeat one leading rogue frame".repeat(12);
         let obj = Object::raw_public(&content);
-        let honest_frames = frames_for_object_bytes(&obj.encode(), &FAST_PROFILE, 3).unwrap();
+        let honest_frames =
+            frames_for_object_bytes(&obj.encode().unwrap(), &FAST_PROFILE, 3).unwrap();
         let rogue = BudFrame {
             kind: SymbolKind::Source,
             segment: 0,
@@ -473,7 +475,8 @@ mod tests {
 
         let content = b"duplicate rogue frames must never outweigh honest frames".repeat(12);
         let obj = Object::raw_public(&content);
-        let honest_frames = frames_for_object_bytes(&obj.encode(), &FAST_PROFILE, 3).unwrap();
+        let honest_frames =
+            frames_for_object_bytes(&obj.encode().unwrap(), &FAST_PROFILE, 3).unwrap();
         let rogue = BudFrame {
             kind: SymbolKind::Source,
             segment: 0,

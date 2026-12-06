@@ -971,10 +971,10 @@ mod tests {
             pseudo_random.extend_from_slice(&state.to_le_bytes());
         }
         let pub_obj = Object::raw_public(&pseudo_random);
-        assert!(pub_obj.encode().len() >= pseudo_random.len());
+        assert!(pub_obj.encode().unwrap().len() >= pseudo_random.len());
         let sealed_obj =
             seal_object(&pseudo_random, &ContentKey([9u8; 32]), [5u8; SEAL_SALT_LEN]).unwrap();
-        assert!(sealed_obj.encode().len() >= pseudo_random.len());
+        assert!(sealed_obj.encode().unwrap().len() >= pseudo_random.len());
     }
 
     #[test]

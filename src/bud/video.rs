@@ -92,7 +92,10 @@ pub fn video_commitment(
     profile: &Profile,
     repair_per_segment: u32,
 ) -> Result<[u8; 32], FrameWireError> {
-    let frames = frames_for_object_bytes(&object.encode(), profile, repair_per_segment)?;
+    let bytes = object
+        .encode()
+        .map_err(|_| FrameWireError::InconsistentObject)?;
+    let frames = frames_for_object_bytes(&bytes, profile, repair_per_segment)?;
     video_commitment_from_frames(&frames)
 }
 

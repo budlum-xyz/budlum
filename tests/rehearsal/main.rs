@@ -162,7 +162,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         vol.push(
             &cid,
             [idx as u8 + 1; 32],
-            &obj.encode(),
+            &obj.encode().unwrap(),
             u32::from(P.symbol_size),
         )
         .unwrap();

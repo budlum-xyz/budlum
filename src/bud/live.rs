@@ -310,7 +310,7 @@ impl LiveStream {
             },
             payload: content.to_vec(),
         };
-        let bytes = object.encode();
+        let bytes = object.encode().map_err(LiveError::Object)?;
         let commitment = commit_object(&bytes, &Profile::P0).ok_or(LiveError::CommitFailed)?;
         let segment = LiveSegment {
             object,
@@ -445,7 +445,7 @@ pub fn verify_chain(
         if object.header.prev_object != Some(prev) {
             return Err(LiveError::ChainBroken { index });
         }
-        let bytes = object.encode();
+        let bytes = object.encode().map_err(LiveError::Object)?;
         let commitment = commit_object(&bytes, &Profile::P0).ok_or(LiveError::CommitFailed)?;
         commitments.push(commitment);
         prev = commitment;
@@ -788,7 +788,7 @@ mod tests {
         // forged chain verifies structurally, so the viewer must also check
         // the NFT binding against the chain head out of band.
         let first = objects[0].clone();
-        let first_bytes = first.encode();
+        let first_bytes = first.encode().unwrap();
         let first_commitment = commit_object(&first_bytes, &Profile::P0).unwrap();
         objects[1].header.prev_object = Some(first_commitment);
         assert!(verify_chain(stream.stream_id(), &objects).is_ok());
@@ -872,7 +872,7 @@ mod tests {
     fn live_segment_objects_parse_as_bof1() {
         let mut stream = open_stream();
         stream.push_segment(0, b"segment zero").unwrap();
-        let bytes = stream.segments()[0].object.encode();
+        let bytes = stream.segments()[0].object.encode().unwrap();
         let parsed = Object::decode(&bytes, &mut Meter::for_object(1 << 20)).unwrap();
         assert!(parsed.header.flags.has(Flags::LIVE));
         assert_eq!(parsed.header.prev_object, Some(stream.stream_id()));

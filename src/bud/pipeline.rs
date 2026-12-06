@@ -251,7 +251,7 @@ fn prepare_public_upload_selected(
 ) -> Result<PreparedUpload, PipelineError> {
     let codec = selected.codec;
     let object = Object::public_coded(codec, selected.payload, content)?;
-    let bytes = object.encode();
+    let bytes = object.encode()?;
     let seg = Segmentation::new(bytes.len() as u64, profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
@@ -646,7 +646,7 @@ pub fn prepare_public_upload_two_path(
     let candidate = Object::public_coded(selected.codec, selected.payload.clone(), content)?;
     let verified = super::two_path::verify_upload_two_path_and_round_trip(&candidate, profile, 2)?;
     let up = prepare_public_upload_selected(content, selected, profile, symbols_per_segment)?;
-    if commit_object(&verified.object.encode(), profile) != Some(up.record.commitment) {
+    if commit_object(&verified.object.encode()?, profile) != Some(up.record.commitment) {
         return Err(PipelineError::CommitmentMismatch);
     }
     Ok((up, verified.video_commitment))
@@ -665,7 +665,7 @@ pub fn view_public_optical(
 ) -> Result<Vec<u8>, PipelineError> {
     let mut meter = Meter::for_object(record.object_len.saturating_mul(8).saturating_add(1 << 20));
     let obj = super::two_path::extract_object_from_optical_seconds(seconds, &mut meter)?;
-    let obj_bytes = obj.encode();
+    let obj_bytes = obj.encode()?;
     if u64::try_from(obj_bytes.len()) != Ok(record.object_len)
         || commit_object(&obj_bytes, &record.profile) != Some(record.commitment)
     {
@@ -797,7 +797,7 @@ pub fn prepare_sealed_upload(
         len: 0,
     };
     let codec = object.header.codec;
-    let bytes = object.encode();
+    let bytes = object.encode()?;
     let seg = Segmentation::new(bytes.len() as u64, profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
@@ -1051,7 +1051,8 @@ mod tests {
         let pub_obj =
             Object::public_coded(pub_up.record.codec, bud_codec::select(&data).payload, &data)
                 .unwrap()
-                .encode();
+                .encode()
+                .unwrap();
         let enc1 = SegmentEncoder::new(
             1,
             &pub_obj[seg1_start..seg1_start + usize::try_from(seg1_len).unwrap()],

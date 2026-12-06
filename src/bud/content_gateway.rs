@@ -258,7 +258,7 @@ mod tests {
         let nft = [0x88; 32];
 
         let raw_obj = Object::raw_public(&payload);
-        let raw_bytes = raw_obj.encode();
+        let raw_bytes = raw_obj.encode().unwrap();
         let new_commit = commit_object(&raw_bytes, &PROFILE).unwrap();
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &PROFILE).unwrap();
         let k_raw = enc_raw.k();

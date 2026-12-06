@@ -994,7 +994,7 @@ mod tests {
         let up_old = public(&payload);
         let old_key = up_old.record.commitment;
         let raw_obj = Object::raw_public(&payload);
-        let raw_bytes = raw_obj.encode();
+        let raw_bytes = raw_obj.encode().unwrap();
         let new_commit = commit_object(&raw_bytes, &SMALL).unwrap();
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &SMALL).unwrap();
         let k_raw = enc_raw.k();
