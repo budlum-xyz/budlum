@@ -16,14 +16,15 @@
 
 use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{prove_segment_root, symbol_leaf, symbol_root, verify_segment_root, PathStep};
-use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
+use super::custody::{prove_segment_root, verify_segment_root, PathStep};
+use super::fountain::verify::{self, VerifiedSymbol};
+use super::fountain::{FountainError, Symbol};
 use super::frame::{frames_for_object_bytes, BudFrame};
 use super::meter::Meter;
-use super::pipeline::{view_public, view_sealed, ObjectRecord, PipelineError};
+use super::pipeline::{decode_object, view_public, view_sealed, ObjectRecord, PipelineError};
 use super::placement::{Class, Share};
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots};
-use super::segment::{commit_object, Segmentation};
+use super::segment::Segmentation;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum fee in BUD base units required for G8 validator fallback decoding
@@ -238,77 +239,16 @@ fn verify_segment_candidate(
     (record, root_ok): (&ObjectRecord, RootCheck<'_>),
     candidate_syms: &[Symbol],
     all_share_batches: &[Vec<Symbol>],
-) -> Option<Vec<Symbol>> {
-    let mut dec = SegmentDecoder::new(seg, seg_len, &record.profile).ok()?;
-    let mut meter = Meter::new(
-        seg_len.saturating_mul(4).saturating_add(1 << 20),
-        u64::from(record.symbols_per_segment)
-            .saturating_add(u64::try_from(candidate_syms.len()).unwrap_or(u64::MAX)),
-    );
-    let mut seen = BTreeSet::new();
-    for sym in candidate_syms {
-        if !seen.insert(sym.esi) {
-            continue;
-        }
-        if !dec.is_done() {
-            let _ = dec.push(sym.clone(), &mut meter);
-        }
-    }
-    let bytes = dec.into_bytes()?;
-    if u64::try_from(bytes.len()) != Ok(seg_len) {
-        return None;
-    }
-    // An unbounded record would materialize symbols_per_segment symbols
-    // right here, before any root check: refuse above the protocol ceiling.
-    if record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
-        return None;
-    }
-    let enc = SegmentEncoder::new(seg, &bytes, &record.profile).ok()?;
-    let k = enc.k();
-    let initial_count = record.symbols_per_segment.max(k);
-    let mut initial = enc.source_symbols();
-    initial.extend(
-        enc.repair_symbols(0, initial_count.saturating_sub(k))
-            .ok()?,
-    );
-    if record.symbols_per_segment < k {
-        return None;
-    }
-    let take_n = usize::try_from(record.symbols_per_segment).ok()?;
-    let leaves: Vec<(u32, [u8; 32])> = initial
-        .iter()
-        .take(take_n)
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    if !root_ok(&symbol_root(&leaves)) {
-        return None;
-    }
-    let mut verified = Vec::new();
-    let mut emitted = BTreeSet::new();
-    for batch in all_share_batches {
-        for sym in batch {
-            if !emitted.insert(sym.esi) {
-                continue;
-            }
-            let matches = if let Some(init_sym) = usize::try_from(sym.esi)
-                .ok()
-                .and_then(|idx| initial.get(idx))
-            {
-                init_sym.data == sym.data
-            } else if sym.esi >= k {
-                enc.repair_symbols(sym.esi - k, 1)
-                    .ok()
-                    .and_then(|mut r| r.pop())
-                    .is_some_and(|r| r.data == sym.data)
-            } else {
-                false
-            };
-            if matches {
-                verified.push(sym.clone());
-            }
-        }
-    }
-    Some(verified)
+) -> Option<Vec<VerifiedSymbol>> {
+    let segment = verify::verify_segment(
+        seg,
+        seg_len,
+        &record.profile,
+        record.symbols_per_segment,
+        root_ok,
+        candidate_syms,
+    )?;
+    Some(segment.confirm(all_share_batches.iter().flatten()))
 }
 
 fn isolate_verified_segment_symbols(
@@ -316,13 +256,13 @@ fn isolate_verified_segment_symbols(
     seg_len: u64,
     record: (&ObjectRecord, RootCheck<'_>),
     share_batches: &[Vec<Symbol>],
-) -> Vec<Symbol> {
+) -> Vec<VerifiedSymbol> {
     let mut all_flat = Vec::new();
     for b in share_batches {
         all_flat.extend(b.iter().cloned());
     }
     if all_flat.is_empty() {
-        return all_flat;
+        return Vec::new();
     }
     if let Some(verified) = verify_segment_candidate(seg, seg_len, record, &all_flat, share_batches)
     {
@@ -406,7 +346,7 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     resolved_key: &ObjectKey,
     network: &N,
-) -> Result<(ObjectRecord, Vec<Symbol>, bool), ViewBudError> {
+) -> Result<(ObjectRecord, Vec<VerifiedSymbol>, bool), ViewBudError> {
     let view = registry
         .object_view(resolved_key)
         .ok_or(ViewBudError::UnknownObject)?;
@@ -517,7 +457,7 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     object: &ObjectKey,
     network: &N,
-) -> Result<(ObjectRecord, Vec<Symbol>), ViewBudError> {
+) -> Result<(ObjectRecord, Vec<VerifiedSymbol>), ViewBudError> {
     let (resolved_key, _) = registry
         .resolve_live_object(object)
         .ok_or(ViewBudError::UnknownObject)?;
@@ -628,59 +568,10 @@ impl RevealSessionManager {
             return Err(ViewBudError::TooManyRevealSessions);
         }
         let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
-        let seg = Segmentation::new(record.object_len, &record.profile).ok_or(
-            ViewBudError::Pipeline(PipelineError::Fountain(FountainError::InvalidProfile)),
-        )?;
-        let seg_count = seg.count();
-        let _ = usize::try_from(seg_count)
-            .map_err(|_| ViewBudError::Pipeline(PipelineError::TooLarge))?;
-        let mut decoders: BTreeMap<u64, SegmentDecoder> = BTreeMap::new();
-        let mut seen_esis: BTreeSet<(u64, u32)> = BTreeSet::new();
-        let step_budget = u64::from(
-            record
-                .symbols_per_segment
-                .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
-        )
-        .saturating_mul(seg_count);
-        let byte_budget = step_budget
-            .saturating_mul(u64::from(record.profile.symbol_size))
-            .max(record.object_len.saturating_mul(4).saturating_add(1 << 20));
-        let mut meter = Meter::new(byte_budget, step_budget);
-        for sym in symbols {
-            if sym.segment >= seg_count || !seen_esis.insert((sym.segment, sym.esi)) {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(sym.segment) {
-                let len = seg
-                    .len(sym.segment)
-                    .ok_or(ViewBudError::Pipeline(PipelineError::TooLarge))?;
-                let dec = SegmentDecoder::new(sym.segment, len, &record.profile)
-                    .map_err(PipelineError::Fountain)?;
-                e.insert(dec);
-            }
-            if let Some(dec) = decoders.get_mut(&sym.segment) {
-                if !dec.is_done() {
-                    let _ = dec.push(sym, &mut meter);
-                }
-            }
-        }
-        let cap = usize::try_from(record.object_len)
-            .map_err(|_| ViewBudError::Pipeline(PipelineError::TooLarge))?;
-        let mut object_bytes = Vec::with_capacity(cap.min(1 << 20));
-        for idx in 0..seg_count {
-            let dec = decoders
-                .remove(&idx)
-                .ok_or(ViewBudError::InsufficientNetworkSymbols(idx))?;
-            let bytes = dec
-                .into_bytes()
-                .ok_or(ViewBudError::InsufficientNetworkSymbols(idx))?;
-            object_bytes.extend_from_slice(&bytes);
-        }
-        if u64::try_from(object_bytes.len()) != Ok(record.object_len)
-            || commit_object(&object_bytes, &record.profile) != Some(record.commitment)
-        {
-            return Err(ViewBudError::Pipeline(PipelineError::CommitmentMismatch));
-        }
+        let object_bytes = decode_object(&record, symbols).map_err(|e| match e {
+            PipelineError::SegmentMissing(idx) => ViewBudError::InsufficientNetworkSymbols(idx),
+            other => ViewBudError::Pipeline(other),
+        })?;
         let mut parse_meter = Meter::for_object(record.object_len);
         let _ = Object::decode(&object_bytes, &mut parse_meter).map_err(PipelineError::Object)?;
         let frames = frames_for_object_bytes(&object_bytes, &record.profile, repair_per_segment)
@@ -750,12 +641,14 @@ impl RevealSessionManager {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fountain::SegmentEncoder;
     use super::super::keys::derive_object_content_key;
     use super::super::limits::{BudLimits, Profile};
     use super::super::params::BudParams;
     use super::super::pipeline::{
         committed_symbols, prepare_public_upload, prepare_sealed_upload, PreparedUpload,
     };
+    use super::super::segment::commit_object;
     use super::*;
 
     const SMALL: Profile = Profile {
@@ -939,10 +832,15 @@ mod tests {
         let sid = reveal_mgr.open_reveal(&reg, &key, 2, &net).unwrap();
         let (_, frames, _) = reveal_mgr.reveal_frames(sid, 0, 64).unwrap();
         let mut meter = Meter::for_object(1 << 20);
-        let extracted = super::super::two_path::extract_object_from_frames(&frames, &mut meter)
-            .unwrap()
-            .public_content()
-            .unwrap();
+        let extracted = super::super::two_path::extract_object_from_frames(
+            &frames,
+            &up.record.commitment,
+            &up.record.profile,
+            &mut meter,
+        )
+        .unwrap()
+        .public_content()
+        .unwrap();
         assert_eq!(extracted, payload);
     }
 
@@ -1169,7 +1067,9 @@ mod tests {
 #[cfg(test)]
 mod view_entry_ceiling_tests {
     use super::super::limits::{BudLimits, Profile};
-    use super::super::pipeline::{prepare_public_upload, view_public, MAX_SYMBOLS_PER_SEGMENT};
+    use super::super::pipeline::{
+        prepare_public_upload, verify_object_symbols, view_public, MAX_SYMBOLS_PER_SEGMENT,
+    };
     use super::*;
 
     const SMALL: Profile = Profile {
@@ -1189,16 +1089,24 @@ mod view_entry_ceiling_tests {
     fn view_public_refuses_a_record_above_the_ceiling_at_the_entry() {
         let data = b"a viewer payload whose record overstates its placement";
         let up = prepare_public_upload(data, &SMALL, &BudLimits::default(), 20).unwrap();
+        let verified = verify_object_symbols(&up.record, up.segments.concat()).unwrap();
         let mut record = up.record.clone();
         record.symbols_per_segment = MAX_SYMBOLS_PER_SEGMENT + 1;
-        match view_public(&record, up.segments.concat()) {
-            Err(PipelineError::TooManySymbols { want, max }) => {
-                assert_eq!(
-                    (want, max),
-                    (MAX_SYMBOLS_PER_SEGMENT + 1, MAX_SYMBOLS_PER_SEGMENT)
-                );
+        for outcome in [
+            verify_object_symbols(&record, up.segments.concat()).map(|_| Vec::new()),
+            view_public(&record, verified),
+        ] {
+            match outcome {
+                Err(PipelineError::TooManySymbols { want, max }) => {
+                    assert_eq!(
+                        (want, max),
+                        (MAX_SYMBOLS_PER_SEGMENT + 1, MAX_SYMBOLS_PER_SEGMENT)
+                    );
+                }
+                other => {
+                    panic!("an overstated record must be refused at the entry, got {other:?}")
+                }
             }
-            other => panic!("an overstated record must be refused at the entry, got {other:?}"),
         }
     }
 }

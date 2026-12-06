@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use crate::bud::custody::{prove, symbol_leaf};
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::params::BudParams;
-use crate::bud::pipeline::{committed_symbols, prepare_public_upload, view_public, PreparedUpload};
+use crate::bud::pipeline::{
+    committed_symbols, prepare_public_upload, verify_object_symbols, view_public, PreparedUpload,
+};
 use crate::bud::placement::{Class, Directory, Holder};
 use crate::bud::registry::{Address, BudRegistry, ObjectKey, Registered, ShareHealth};
 
@@ -277,8 +279,9 @@ fn any_f_holders_can_disappear_and_the_object_still_decodes() {
                     );
                 }
             }
+            let verified = verify_object_symbols(&run.up.record, symbols).unwrap();
             assert_eq!(
-                view_public(&run.up.record, symbols).unwrap(),
+                view_public(&run.up.record, verified).unwrap(),
                 payload,
                 "without {a} and {b}"
             );

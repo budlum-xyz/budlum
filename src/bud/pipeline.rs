@@ -22,6 +22,7 @@
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
 use super::custody::{prove_segment_root, segments_root, symbol_leaf, symbol_root, PathStep};
+use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
@@ -170,6 +171,8 @@ pub enum PipelineError {
     TooManySymbols { want: u32, max: u32 },
     /// Some segment did not decode from the symbols given.
     SegmentMissing(u64),
+    /// The symbols given do not verify against the record's roots.
+    Unverified,
     /// The decoded object does not match the commitment.
     CommitmentMismatch,
     /// The decoded content does not match the content id.
@@ -377,16 +380,86 @@ pub fn prepare_volume_upload(
     })
 }
 
-/// Rebuild and check public content from symbols. Symbols may arrive in any
-/// order, from any holders, with duplicates; malformed ones are skipped.
+/// Check symbols collected for `record` before any decoder sees them: every
+/// segment is recovered from its candidates, its committed symbol space is
+/// coded again, and the segments pass only when their symbol roots fold to
+/// the record's segments root. Returns the candidates equal to what the
+/// recovered bytes code at their ESI, one per ESI; a forged candidate is
+/// never among them.
 ///
 /// # Errors
 ///
-/// [`PipelineError`] when a segment does not decode, or the object or the
-/// content does not match the record.
-pub fn view_public<I>(record: &ObjectRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
+/// [`PipelineError::TooManySymbols`] for an overstated record,
+/// [`PipelineError::SegmentMissing`] for a segment whose candidates do not
+/// recover it, and [`PipelineError::Unverified`] when the recovered segments
+/// do not fold to the record's segments root.
+pub fn verify_object_symbols<I>(
+    record: &ObjectRecord,
+    symbols: I,
+) -> Result<Vec<VerifiedSymbol>, PipelineError>
 where
     I: IntoIterator<Item = Symbol>,
+{
+    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: record.symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
+    let seg = Segmentation::new(record.object_len, &record.profile)
+        .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
+    let seg_count = seg.count();
+    let per_segment = usize::try_from(
+        record
+            .symbols_per_segment
+            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
+    )
+    .map_err(|_| PipelineError::TooLarge)?;
+    let mut by_segment: std::collections::BTreeMap<u64, Vec<Symbol>> =
+        std::collections::BTreeMap::new();
+    for s in symbols {
+        if s.segment >= seg_count {
+            continue;
+        }
+        let list = by_segment.entry(s.segment).or_default();
+        if list.len() < per_segment {
+            list.push(s);
+        }
+    }
+    let segments = verify::verify_object_segments(
+        &record.segments_root,
+        record.object_len,
+        &record.profile,
+        record.symbols_per_segment,
+        &by_segment,
+    )
+    .map_err(|e| match e {
+        verify::ObjectCheckError::Layout => PipelineError::Fountain(FountainError::InvalidProfile),
+        verify::ObjectCheckError::Unrecovered(index) => PipelineError::SegmentMissing(index),
+        verify::ObjectCheckError::RootMismatch => PipelineError::Unverified,
+    })?;
+    let mut out = Vec::new();
+    for segment in &segments {
+        if let Some(list) = by_segment.get(&segment.segment()) {
+            out.extend(segment.confirm(list));
+        }
+    }
+    Ok(out)
+}
+
+/// Rebuild the object bytes of `record` from verified symbols and check them
+/// against its commitment. Symbols may arrive in any order, from any holders,
+/// with duplicates; a symbol of a segment the record does not have is
+/// skipped, and a decoder that refuses a symbol stops the view.
+///
+/// # Errors
+///
+/// [`PipelineError`] when the record is overstated, a decoder refuses a
+/// symbol, a segment does not decode, or the bytes are not the committed
+/// object.
+pub fn decode_object<I>(record: &ObjectRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
+where
+    I: IntoIterator<Item = VerifiedSymbol>,
 {
     // The record is submitter-chosen data and both budgets below scale with
     // `symbols_per_segment`. Refuse an overstated record at the entry, before
@@ -416,21 +489,23 @@ where
         .max(record.object_len.saturating_mul(4).saturating_add(1 << 20));
     let mut meter = Meter::new(byte_budget, step_budget);
     for s in symbols {
-        if s.segment >= seg_count || !seen_esis.insert((s.segment, s.esi)) {
+        let (segment, esi) = (s.segment(), s.esi());
+        // Two verified symbols at one ESI carry the same bytes: the check
+        // above the decoder already ran, so dropping the second loses nothing.
+        if segment >= seg_count || !seen_esis.insert((segment, esi)) {
             continue;
         }
-        if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(s.segment) {
-            let len = seg.len(s.segment).ok_or(PipelineError::TooLarge)?;
-            e.insert(SegmentDecoder::new(s.segment, len, &record.profile)?);
+        if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(segment) {
+            let len = seg.len(segment).ok_or(PipelineError::TooLarge)?;
+            e.insert(SegmentDecoder::new(segment, len, &record.profile)?);
         }
-        let Some(dec) = decoders.get_mut(&s.segment) else {
+        let Some(dec) = decoders.get_mut(&segment) else {
             continue;
         };
         if dec.is_done() {
             continue;
         }
-        // A malformed symbol from one holder does not stop the view.
-        let _ = dec.push(s, &mut meter);
+        dec.push(s, &mut meter)?;
     }
     let cap = usize::try_from(record.object_len).map_err(|_| PipelineError::TooLarge)?;
     let mut object = Vec::with_capacity(cap.min(1 << 20));
@@ -446,6 +521,21 @@ where
     if commit_object(&object, &record.profile) != Some(record.commitment) {
         return Err(PipelineError::CommitmentMismatch);
     }
+    Ok(object)
+}
+
+/// Rebuild and check public content from verified symbols
+/// ([`verify_object_symbols`] checks collected ones).
+///
+/// # Errors
+///
+/// [`PipelineError`] when a segment does not decode, or the object or the
+/// content does not match the record.
+pub fn view_public<I>(record: &ObjectRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
+where
+    I: IntoIterator<Item = VerifiedSymbol>,
+{
+    let object = decode_object(record, symbols)?;
     let mut parse_meter = Meter::for_object(record.object_len);
     let parsed = Object::decode(&object, &mut parse_meter)?;
     if parsed.header.codec != record.codec
@@ -463,6 +553,53 @@ where
     Ok(content)
 }
 
+/// Check symbols collected for a placed volume: the volume is recovered from
+/// its candidates and passes only when its committed symbol space codes to
+/// the record's symbol root. Returns the candidates equal to what the
+/// recovered bytes code at their ESI.
+///
+/// # Errors
+///
+/// [`PipelineError::TooManySymbols`] for an overstated record, and
+/// [`PipelineError::Unverified`] when the candidates do not recover the
+/// volume the record commits to.
+pub fn verify_volume_symbols<I>(
+    record: &VolumeRecord,
+    symbols: I,
+) -> Result<Vec<VerifiedSymbol>, PipelineError>
+where
+    I: IntoIterator<Item = Symbol>,
+{
+    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: record.symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
+    let cap = usize::try_from(
+        record
+            .symbols_per_segment
+            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
+    )
+    .map_err(|_| PipelineError::TooLarge)?;
+    let candidates: Vec<Symbol> = symbols
+        .into_iter()
+        .filter(|s| s.segment == 0)
+        .take(cap)
+        .collect();
+    let expected = record.symbol_root;
+    let segment = verify::verify_segment(
+        0,
+        record.bytes_len,
+        &record.profile,
+        record.symbols_per_segment,
+        &|root| *root == expected,
+        &candidates,
+    )
+    .ok_or(PipelineError::Unverified)?;
+    Ok(segment.confirm(&candidates))
+}
+
 /// Rebuild the bytes of a placed volume from symbols and check them against
 /// the record: the length, the volume id, the member table layout and the
 /// member root.
@@ -476,7 +613,7 @@ where
 /// the symbols of a volume.
 pub fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
 where
-    I: IntoIterator<Item = Symbol>,
+    I: IntoIterator<Item = VerifiedSymbol>,
 {
     if record.members.is_empty() {
         return Err(PipelineError::Volume(VolumeError::EmptyVolume));
@@ -501,11 +638,10 @@ where
         u64::from(record.symbols_per_segment),
     );
     for symbol in symbols {
-        if symbol.segment != 0 || decoder.is_done() {
+        if symbol.segment() != 0 || decoder.is_done() {
             continue;
         }
-        // A malformed symbol from one holder does not stop the view.
-        let _ = decoder.push(symbol, &mut meter);
+        decoder.push(symbol, &mut meter)?;
     }
     let bytes = decoder
         .into_bytes()
@@ -566,7 +702,7 @@ pub fn view_volume_member<I>(
     content_id: &ContentId,
 ) -> Result<Vec<u8>, PipelineError>
 where
-    I: IntoIterator<Item = Symbol>,
+    I: IntoIterator<Item = VerifiedSymbol>,
 {
     let bytes = view_volume_bytes(record, symbols)?;
     let index = record
@@ -664,7 +800,12 @@ pub fn view_public_optical(
     seconds: &[super::qr::OpticalSecond],
 ) -> Result<Vec<u8>, PipelineError> {
     let mut meter = Meter::for_object(record.object_len.saturating_mul(8).saturating_add(1 << 20));
-    let obj = super::two_path::extract_object_from_optical_seconds(seconds, &mut meter)?;
+    let obj = super::two_path::extract_object_from_optical_seconds(
+        seconds,
+        &record.commitment,
+        &record.profile,
+        &mut meter,
+    )?;
     let obj_bytes = obj.encode()?;
     if u64::try_from(obj_bytes.len()) != Ok(record.object_len)
         || commit_object(&obj_bytes, &record.profile) != Some(record.commitment)
@@ -861,55 +1002,9 @@ pub fn view_sealed<I>(
     symbols: I,
 ) -> Result<Vec<u8>, PipelineError>
 where
-    I: IntoIterator<Item = Symbol>,
+    I: IntoIterator<Item = VerifiedSymbol>,
 {
-    let seg = Segmentation::new(record.object_len, &record.profile)
-        .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-    let seg_count = seg.count();
-    let _ = usize::try_from(seg_count).map_err(|_| PipelineError::TooLarge)?;
-    let mut decoders: std::collections::BTreeMap<u64, SegmentDecoder> =
-        std::collections::BTreeMap::new();
-    let mut seen_esis: std::collections::BTreeSet<(u64, u32)> = std::collections::BTreeSet::new();
-    let step_budget = u64::from(
-        record
-            .symbols_per_segment
-            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
-    )
-    .saturating_mul(seg_count);
-    let byte_budget = step_budget
-        .saturating_mul(u64::from(record.profile.symbol_size))
-        .max(record.object_len.saturating_mul(4).saturating_add(1 << 20));
-    let mut meter = Meter::new(byte_budget, step_budget);
-    for s in symbols {
-        if s.segment >= seg_count || !seen_esis.insert((s.segment, s.esi)) {
-            continue;
-        }
-        if let std::collections::btree_map::Entry::Vacant(e) = decoders.entry(s.segment) {
-            let len = seg.len(s.segment).ok_or(PipelineError::TooLarge)?;
-            e.insert(SegmentDecoder::new(s.segment, len, &record.profile)?);
-        }
-        let Some(dec) = decoders.get_mut(&s.segment) else {
-            continue;
-        };
-        if dec.is_done() {
-            continue;
-        }
-        let _ = dec.push(s, &mut meter);
-    }
-    let cap = usize::try_from(record.object_len).map_err(|_| PipelineError::TooLarge)?;
-    let mut object = Vec::with_capacity(cap.min(1 << 20));
-    for index in 0..seg_count {
-        let dec = decoders
-            .remove(&index)
-            .ok_or(PipelineError::SegmentMissing(index))?;
-        let bytes = dec
-            .into_bytes()
-            .ok_or(PipelineError::SegmentMissing(index))?;
-        object.extend_from_slice(&bytes);
-    }
-    if commit_object(&object, &record.profile) != Some(record.commitment) {
-        return Err(PipelineError::CommitmentMismatch);
-    }
+    let object = decode_object(record, symbols)?;
     let mut parse_meter = Meter::for_object(record.object_len);
     let parsed = Object::decode(&object, &mut parse_meter)?;
     if parsed.header.codec != record.codec
@@ -929,6 +1024,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Check collected symbols against the record before a viewer sees them.
+    fn checked<I: IntoIterator<Item = Symbol>>(
+        record: &ObjectRecord,
+        symbols: I,
+    ) -> Vec<VerifiedSymbol> {
+        verify_object_symbols(record, symbols).unwrap()
+    }
+
+    /// Check collected volume symbols against the volume record.
+    fn checked_volume<I: IntoIterator<Item = Symbol>>(
+        record: &VolumeRecord,
+        symbols: I,
+    ) -> Vec<VerifiedSymbol> {
+        verify_volume_symbols(record, symbols).unwrap()
+    }
 
     const SMALL: Profile = Profile {
         id: 0,
@@ -954,7 +1065,10 @@ mod tests {
             .iter()
             .flat_map(|s| s.iter().filter(|x| x.esi % 3 != 0).cloned())
             .collect::<Vec<_>>();
-        assert_eq!(view_public(&up.record, kept).unwrap(), data);
+        assert_eq!(
+            view_public(&up.record, checked(&up.record, kept)).unwrap(),
+            data
+        );
     }
 
     #[test]
@@ -972,25 +1086,32 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            view_public(&up.record, few),
+            verify_object_symbols(&up.record, few),
             Err(PipelineError::SegmentMissing(1))
         );
 
-        // A flipped bit in a source symbol decodes to bytes the commitment
-        // refuses.
+        // A flipped bit in a source symbol decodes to bytes whose symbol
+        // space does not fold to the record: nothing reaches a decoder.
         let mut bad = up.segments.concat();
         bad[0].data[0] ^= 1;
         assert_eq!(
-            view_public(&up.record, bad),
-            Err(PipelineError::CommitmentMismatch)
+            verify_object_symbols(&up.record, bad.clone()),
+            Err(PipelineError::Unverified)
         );
+        // Without the forged symbol in front, the true ones verify and the
+        // forged one is never among them.
+        let forged = bad.remove(0);
+        bad.push(forged.clone());
+        let verified = checked(&up.record, bad);
+        assert!(verified.iter().all(|v| *v.symbol() != forged));
+        assert_eq!(view_public(&up.record, verified).unwrap(), data);
 
         // A record with another content id refuses correct bytes.
         let mut wrong = up.record.clone();
         wrong.content_id = ContentId::public(b"other");
         wrong.commitment = up.record.commitment;
         assert_eq!(
-            view_public(&wrong, up.segments.concat()),
+            view_public(&wrong, checked(&wrong, up.segments.concat())),
             Err(PipelineError::ContentMismatch)
         );
     }
@@ -1026,7 +1147,10 @@ mod tests {
     #[test]
     fn empty_content_round_trips() {
         let up = prepare_public_upload(b"", &SMALL, &BudLimits::default(), 4).unwrap();
-        assert_eq!(view_public(&up.record, up.segments.concat()).unwrap(), b"");
+        assert_eq!(
+            view_public(&up.record, checked(&up.record, up.segments.concat())).unwrap(),
+            b""
+        );
     }
 
     #[test]
@@ -1067,7 +1191,10 @@ mod tests {
                 .cloned(),
         );
         syms.extend(repair1);
-        assert_eq!(view_public(&pub_up.record, syms).unwrap(), data);
+        assert_eq!(
+            view_public(&pub_up.record, checked(&pub_up.record, syms)).unwrap(),
+            data
+        );
 
         // Sealed multi-segment payload must likewise survive duplicates across segments.
         let key = ContentKey([0x92u8; 32]);
@@ -1087,7 +1214,12 @@ mod tests {
         }
         sealed_syms.extend(sealed_up.segments[1].iter().cloned());
         assert_eq!(
-            view_sealed(&sealed_up.record, &key, sealed_syms).unwrap(),
+            view_sealed(
+                &sealed_up.record,
+                &key,
+                checked(&sealed_up.record, sealed_syms)
+            )
+            .unwrap(),
             data
         );
     }
@@ -1127,16 +1259,31 @@ mod tests {
             .filter(|symbol| symbol.esi % 3 != 0)
             .cloned()
             .collect();
-        let found = view_volume_member(&prepared.record, kept.clone(), &objects[0].content_id);
+        let found = view_volume_member(
+            &prepared.record,
+            checked_volume(&prepared.record, kept.clone()),
+            &objects[0].content_id,
+        );
         assert_eq!(found.unwrap(), first);
-        let found = view_volume_member(&prepared.record, kept, &objects[1].content_id);
+        let found = view_volume_member(
+            &prepared.record,
+            checked_volume(&prepared.record, kept),
+            &objects[1].content_id,
+        );
         assert_eq!(found.unwrap(), second);
-        let rebuilt = view_volume_bytes(&prepared.record, prepared.symbols.clone());
+        let rebuilt = view_volume_bytes(
+            &prepared.record,
+            checked_volume(&prepared.record, prepared.symbols.clone()),
+        );
         assert_eq!(rebuilt.unwrap(), prepared.volume.bytes());
         // The member table is the only door: a content id outside it is
         // refused even when the volume itself verifies.
         let absent = ContentId::public(b"absent");
-        let refused = view_volume_member(&prepared.record, prepared.symbols.clone(), &absent);
+        let refused = view_volume_member(
+            &prepared.record,
+            checked_volume(&prepared.record, prepared.symbols.clone()),
+            &absent,
+        );
         assert_eq!(
             refused,
             Err(PipelineError::Volume(VolumeError::UnknownMember))
@@ -1177,13 +1324,13 @@ mod tests {
         // Bytes that are not the recorded bytes never pass the volume id.
         let mut record = prepared.record.clone();
         record.volume_id[0] ^= 1;
-        let seen = view_volume_bytes(&record, prepared.symbols.clone());
+        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
         assert_eq!(seen, Err(PipelineError::Volume(VolumeError::IdMismatch)));
 
         // The member table must tile the bytes.
         let mut record = prepared.record.clone();
         record.members[0].offset = 1;
-        let seen = view_volume_bytes(&record, prepared.symbols.clone());
+        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
         assert_eq!(
             seen,
             Err(PipelineError::Volume(VolumeError::LayoutMismatch))
@@ -1192,20 +1339,23 @@ mod tests {
         // The member root binds the table.
         let mut record = prepared.record.clone();
         record.root[0] ^= 1;
-        let seen = view_volume_bytes(&record, prepared.symbols.clone());
+        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
         assert_eq!(seen, Err(PipelineError::Volume(VolumeError::RootMismatch)));
 
         let mut record = prepared.record.clone();
         record.members.clear();
         assert_eq!(
-            view_volume_bytes(&record, prepared.symbols.clone()),
+            view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone())),
             Err(PipelineError::Volume(VolumeError::EmptyVolume))
         );
 
         let mut record = prepared.record.clone();
         record.bytes_len = SMALL.segment_bytes() + 1;
         assert!(matches!(
-            view_volume_bytes(&record, prepared.symbols.clone()),
+            view_volume_bytes(
+                &record,
+                checked_volume(&prepared.record, prepared.symbols.clone())
+            ),
             Err(PipelineError::Volume(VolumeError::Capacity { .. }))
         ));
     }
@@ -1219,11 +1369,21 @@ mod tests {
             prepare_sealed_upload_csprng(secret, &owner_key, &SMALL, &BudLimits::default(), 10)
                 .unwrap();
         // Public view refuses sealed content; wrong key fails AEAD / keyed ContentId.
-        assert!(view_public(&up.record, up.segments.concat()).is_err());
-        assert!(view_sealed(&up.record, &wrong_key, up.segments.concat()).is_err());
+        assert!(view_public(&up.record, checked(&up.record, up.segments.concat())).is_err());
+        assert!(view_sealed(
+            &up.record,
+            &wrong_key,
+            checked(&up.record, up.segments.concat())
+        )
+        .is_err());
         // Authorized grant / owner key recovers exact plaintext.
         assert_eq!(
-            view_sealed(&up.record, &owner_key, up.segments.concat()).unwrap(),
+            view_sealed(
+                &up.record,
+                &owner_key,
+                checked(&up.record, up.segments.concat())
+            )
+            .unwrap(),
             secret
         );
 
@@ -1234,7 +1394,12 @@ mod tests {
                 .unwrap();
         assert_ne!(up.record.commitment, up_second.record.commitment);
         assert_eq!(
-            view_sealed(&up_second.record, &owner_key, up_second.segments.concat()).unwrap(),
+            view_sealed(
+                &up_second.record,
+                &owner_key,
+                checked(&up_second.record, up_second.segments.concat())
+            )
+            .unwrap(),
             secret
         );
 
@@ -1335,7 +1500,7 @@ mod tests {
         let mut tampered = prepared.record;
         tampered.symbol_root[0] ^= 0xAA;
         assert_eq!(
-            view_volume_bytes(&tampered, prepared.symbols),
+            view_volume_bytes(&tampered, checked_volume(&tampered, prepared.symbols)),
             Err(PipelineError::CommitmentMismatch)
         );
     }

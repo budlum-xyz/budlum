@@ -14,6 +14,7 @@
 use super::custody::{
     prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
 };
+use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::Symbol;
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots, SymbolRoot, View};
 use std::collections::{BTreeMap, BTreeSet};
@@ -405,6 +406,30 @@ pub fn verify_item(
         &single,
     )?;
     Ok(sym_root)
+}
+
+/// [`verify_item`], and the item's symbol as a [`VerifiedSymbol`] a decoder
+/// takes: the symbol's leaf folds through the item's root path to the root
+/// the object's roots resolve.
+///
+/// # Errors
+///
+/// [`SymbolProtocolError::BadMerkleProof`] if any check fails.
+pub fn verify_item_symbol(
+    roots: &ObjectRoots,
+    symbol_size: u16,
+    segment: u64,
+    item: &VerifiedSymbolItem,
+) -> Result<VerifiedSymbol, SymbolProtocolError> {
+    let sym_root = verify_item(roots, symbol_size, segment, item)?;
+    verify::verify_proven(
+        item.symbol.clone(),
+        &sym_root.root,
+        u64::from(sym_root.count),
+        item.proof.position,
+        &item.proof.root_path,
+    )
+    .ok_or(SymbolProtocolError::BadMerkleProof)
 }
 
 /// Bounded node-local store of verified [`VerifiedSymbolItem`]s indexed by

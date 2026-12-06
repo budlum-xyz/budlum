@@ -41,10 +41,23 @@ whole of it.
  repair symbols have an ESI at or above `k` and are derived, never stored.
  Symbol identity is the 24-bit ESI; there is no degree counter to saturate.
 
+- A decoder takes only a `VerifiedSymbol` (`src/bud/fountain/verify.rs`). The
+ type has no constructor outside that module; its functions build one only
+ after a check against a commitment the chain holds: a symbol's Merkle path to
+ a proven symbol root, or a segment recovered from candidates whose committed
+ symbol space codes again to a segment root under the record's segments root.
+ A viewer calls `pipeline::verify_object_symbols` on what it collected, and
+ `view_public`, `view_sealed` and the volume viewers decode only what passed.
+ The optical path recovers candidate segments and keeps them only when the
+ joined object is the record's commitment. Encoding refuses an object whose
+ flags and optional fields disagree.
+
 ### Tests that state the above
 
 | Test | What it shows |
 |---|---|
+| `a_forged_symbol_first_in_line_never_becomes_verified` | A forged symbol decoded before the true one is never confirmed, whatever the trial decode gives |
+| `view_refuses_tampered_and_missing_symbols` | A flipped symbol makes the object fail verification before any decoder; the true symbols still verify and the forged one is not among them |
 | `bud_old_ceilings_are_gone` | 4096 source symbols and 2048 distinct repair ESIs; a repair symbol from ESI 20 000 is not a repeat and still builds the segment |
 | `bud_sixteen_gib_object` | A 16 GiB object is admitted by the genesis ceiling, refused one byte above it, and the layout has no `u32` truncation point |
 | `bud_fountain_acceptance` | `k + 2` distinct symbols recover the segment under independent and burst loss for `k` in `{100, 1000, 4096}`, at 99.99 % or better |

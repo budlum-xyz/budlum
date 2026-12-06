@@ -167,7 +167,8 @@ fn register_bind_and_view_through_the_executor() {
 
     // A viewer rebuilds the content from the holders' symbols.
     let symbols = up.segments.concat().into_iter().filter(|s| s.esi % 4 != 0);
-    assert_eq!(view_public(&up.record, symbols).unwrap(), content);
+    let verified = crate::bud::pipeline::verify_object_symbols(&up.record, symbols).unwrap();
+    assert_eq!(view_public(&up.record, verified).unwrap(), content);
 }
 
 #[test]
@@ -476,7 +477,9 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
     let (opened_obj, opened_key) =
         open_key_package(&grantee_hpke, &grant_tag, &served.sealed_key_package).unwrap();
     assert_eq!(opened_obj, obj_commitment);
-    let viewed = view_sealed(&up.record, &opened_key, up.segments.concat()).unwrap();
+    let verified =
+        crate::bud::pipeline::verify_object_symbols(&up.record, up.segments.concat()).unwrap();
+    let viewed = view_sealed(&up.record, &opened_key, verified).unwrap();
     assert_eq!(viewed, plaintext);
 
     let mut rpc = crate::bud::rpc::BudRpcService::default();

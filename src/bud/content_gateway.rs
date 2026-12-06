@@ -13,7 +13,7 @@
 
 use super::content_id::{ContentIdKind, ContentKey};
 use super::content_ref::ContentRef;
-use super::fountain::Symbol;
+use super::fountain::VerifiedSymbol;
 use super::pipeline::{view_public, view_sealed, ObjectRecord};
 use super::registry::BudRegistry;
 use super::symbol_protocol::{
@@ -38,8 +38,9 @@ pub type ContentGatewayError = ViewBudError;
 pub struct GatewaySymbolBundle {
     /// On-chain record binding `content_id`, `commitment`, and `symbol_roots`.
     pub record: ObjectRecord,
-    /// Collected symbols ordered Full-first, Mobile-second per segment.
-    pub symbols: Vec<Symbol>,
+    /// Collected symbols, verified against the record's segments root,
+    /// ordered Full-first, Mobile-second per segment.
+    pub symbols: Vec<VerifiedSymbol>,
 }
 
 /// Stateless B.U.D. content gateway facade over [`BudRegistry`] and [`NetworkSymbolSource`].

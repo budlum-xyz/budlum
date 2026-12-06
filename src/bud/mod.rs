@@ -95,8 +95,13 @@ pub use fees::{
     split_storage_fee, storage_fee_for_days, storage_fee_for_epochs, EpochCustodySettlement,
     FeeError, FeeParams, FeeRecord, FeeSplit, ObjectEndowment, ShareRewardInput,
 };
+pub use fountain::verify::{
+    verify_object_bytes, verify_object_segments, verify_proven, verify_segment, CandidateSegment,
+    ObjectCheckError, VerifiedSegment,
+};
 pub use fountain::{
     encode_stream, FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind,
+    VerifiedSymbol,
 };
 pub use frame::{
     frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN, BUD_FRAME_MAGIC,
@@ -122,10 +127,10 @@ pub use params::{
     AuditTimes, BudParams, PlacementParams, RepairParams, RetentionParams, BUD_GOVERNANCE_KEYS,
 };
 pub use pipeline::{
-    prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
-    prepare_volume_upload, view_public, view_public_optical, view_sealed, view_volume_bytes,
-    view_volume_member, ObjectRecord, PipelineError, PreparedUpload, PreparedVolume, SmallObject,
-    VolumeRecord,
+    decode_object, prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
+    prepare_volume_upload, verify_object_symbols, verify_volume_symbols, view_public,
+    view_public_optical, view_sealed, view_volume_bytes, view_volume_member, ObjectRecord,
+    PipelineError, PreparedUpload, PreparedVolume, SmallObject, VolumeRecord,
 };
 pub use placement::{
     base_bound, fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory,
@@ -155,11 +160,11 @@ pub use seal::{
 pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 pub use symbol_protocol::{
     build_symbol_range_response, build_symbol_range_response_with_path, verify_item,
-    verify_item_against_entry, verify_symbol_range_response, BudSymbolStore, CustodyPushMessage,
-    LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest,
-    SymbolRangeResponse, VerifiedSymbolItem, CUSTODY_PROTOCOL_ID, MAX_CUSTODY_STREAMS_PER_PEER,
-    MAX_STREAMS_PER_SHARE, MAX_SYMBOLS_PER_REQUEST, MAX_SYMBOL_REQUESTS_PER_SEC,
-    SYMBOLS_PROTOCOL_ID,
+    verify_item_against_entry, verify_item_symbol, verify_symbol_range_response, BudSymbolStore,
+    CustodyPushMessage, LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError,
+    SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem, CUSTODY_PROTOCOL_ID,
+    MAX_CUSTODY_STREAMS_PER_PEER, MAX_STREAMS_PER_SHARE, MAX_SYMBOLS_PER_REQUEST,
+    MAX_SYMBOL_REQUESTS_PER_SEC, SYMBOLS_PROTOCOL_ID,
 };
 pub use two_path::{
     decode_logical_path, decode_optical_path, extract_object_from_frames,

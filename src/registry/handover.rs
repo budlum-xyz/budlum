@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bud::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
+use crate::bud::fountain::{verify, SegmentEncoder, Symbol};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
 use crate::bud::placement::Share;
@@ -589,23 +589,21 @@ impl ChurnSimulator {
     fn count_reconstructible_objects(&self) -> usize {
         let mut intact = 0usize;
         for obj in &self.objects {
-            let Ok(mut dec) = SegmentDecoder::new(0, obj.original.len() as u64, &obj.profile)
-            else {
-                continue;
-            };
             let mut meter = Meter::new(1 << 20, 1 << 20);
-            for (holder, syms) in &obj.holder_symbols {
-                if !self.online.contains(holder) {
-                    continue;
-                }
-                for sym in syms {
-                    if dec.is_done() {
-                        break;
-                    }
-                    let _ = dec.push(sym.clone(), &mut meter);
-                }
-            }
-            if dec.into_bytes().as_deref() == Some(obj.original.as_slice()) {
+            let online: Vec<&Symbol> = obj
+                .holder_symbols
+                .iter()
+                .filter(|(holder, _)| self.online.contains(*holder))
+                .flat_map(|(_, syms)| syms.iter())
+                .collect();
+            let recovered = verify::recover_candidate(
+                0,
+                obj.original.len() as u64,
+                &obj.profile,
+                online,
+                &mut meter,
+            );
+            if matches!(recovered, Ok(Some(ref c)) if c.is(&obj.original)) {
                 intact = intact.saturating_add(1);
             }
         }

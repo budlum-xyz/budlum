@@ -39,6 +39,10 @@ use raptorq::{
 };
 use std::io::Read;
 
+pub mod verify;
+
+pub use verify::VerifiedSymbol;
+
 /// RFC 6330 carries the ESI in 24 bits.
 pub const MAX_ESI: u32 = (1 << 24) - 1;
 
@@ -278,8 +282,9 @@ impl SegmentDecoder {
         self.result.is_some()
     }
 
-    /// Offer one symbol. Returns the segment bytes once enough independent
-    /// symbols have arrived; later symbols are ignored.
+    /// Offer one verified symbol. Returns the segment bytes once enough
+    /// independent symbols have arrived; later symbols are ignored. Only a
+    /// [`VerifiedSymbol`] goes in: [`verify`] builds them.
     ///
     /// # Errors
     ///
@@ -287,6 +292,16 @@ impl SegmentDecoder {
     /// with an ESI outside the range, beyond the symbol cap, or beyond the
     /// meter.
     pub fn push(
+        &mut self,
+        symbol: VerifiedSymbol,
+        meter: &mut Meter,
+    ) -> Result<Option<&[u8]>, FountainError> {
+        self.push_unchecked(symbol.into_symbol(), meter)
+    }
+
+    /// Offer a symbol nobody checked yet: only the checks of [`verify`],
+    /// which test what comes out, and this module's tests call it.
+    fn push_unchecked(
         &mut self,
         symbol: Symbol,
         meter: &mut Meter,
@@ -553,7 +568,7 @@ mod tests {
         let mut dec = SegmentDecoder::new(5, data.len() as u64, &SMALL).unwrap();
         let mut meter = big_meter();
         for s in symbols {
-            dec.push(s, &mut meter).unwrap();
+            dec.push_unchecked(s, &mut meter).unwrap();
         }
         assert!(dec.is_done());
         assert_eq!(dec.into_bytes().unwrap(), data);
@@ -566,7 +581,7 @@ mod tests {
         let mut dec = SegmentDecoder::new(0, 700, &SMALL).unwrap();
         let mut meter = big_meter();
         for s in enc.repair_symbols(100, enc.k() + 4).unwrap() {
-            dec.push(s, &mut meter).unwrap();
+            dec.push_unchecked(s, &mut meter).unwrap();
         }
         assert_eq!(dec.into_bytes().unwrap(), data);
     }
@@ -586,7 +601,7 @@ mod tests {
             let drops = pattern(all.len(), 1000 + seed);
             for (s, d) in all.iter().zip(drops) {
                 if d % 20 != 0 {
-                    dec.push(s.clone(), &mut meter).unwrap();
+                    dec.push_unchecked(s.clone(), &mut meter).unwrap();
                 }
             }
             assert_eq!(dec.into_bytes().as_deref(), Some(&data[..]), "seed {seed}");
@@ -632,7 +647,7 @@ mod tests {
                         if independent_drop || burst_drop {
                             continue;
                         }
-                        dec.push(symbol.clone(), &mut meter).unwrap();
+                        dec.push_unchecked(symbol.clone(), &mut meter).unwrap();
                     }
                     if dec.into_bytes().as_deref() != Some(&data[..]) {
                         failures += 1;
@@ -668,7 +683,7 @@ mod tests {
             data: vec![0; 64],
         };
         assert_eq!(
-            dec.push(wrong_seg, &mut m).unwrap_err(),
+            dec.push_unchecked(wrong_seg, &mut m).unwrap_err(),
             FountainError::WrongSegment { want: 2, got: 1 }
         );
         let short = Symbol {
@@ -677,7 +692,7 @@ mod tests {
             data: vec![0; 63],
         };
         assert_eq!(
-            dec.push(short, &mut m).unwrap_err(),
+            dec.push_unchecked(short, &mut m).unwrap_err(),
             FountainError::WrongSymbolSize { want: 64, got: 63 }
         );
         let far = Symbol {
@@ -686,7 +701,7 @@ mod tests {
             data: vec![0; 64],
         };
         assert!(matches!(
-            dec.push(far, &mut m).unwrap_err(),
+            dec.push_unchecked(far, &mut m).unwrap_err(),
             FountainError::EsiOutOfRange(_)
         ));
         let mut tiny = Meter::new(10, 10);
@@ -696,7 +711,7 @@ mod tests {
             data: vec![0; 64],
         };
         assert!(matches!(
-            dec.push(ok, &mut tiny).unwrap_err(),
+            dec.push_unchecked(ok, &mut tiny).unwrap_err(),
             FountainError::Budget(_)
         ));
     }
@@ -712,7 +727,7 @@ mod tests {
         let mut m = big_meter();
         let mut refused = false;
         for _ in 0..(k + MAX_EXTRA_SYMBOLS + 1) {
-            if dec.push(one.clone(), &mut m) == Err(FountainError::TooManySymbols) {
+            if dec.push_unchecked(one.clone(), &mut m) == Err(FountainError::TooManySymbols) {
                 refused = true;
                 break;
             }
@@ -765,7 +780,7 @@ mod tests {
         let mut dec = SegmentDecoder::new(0, data.len() as u64, &p).unwrap();
         let mut meter = Meter::new(1 << 30, 1 << 20);
         for s in symbols {
-            dec.push(s, &mut meter).unwrap();
+            dec.push_unchecked(s, &mut meter).unwrap();
         }
         assert_eq!(dec.into_bytes().as_deref(), Some(&data[..]));
     }
@@ -861,7 +876,7 @@ mod tests {
             let mut dec = SegmentDecoder::new(index, len, &SMALL).unwrap();
             let mut m = big_meter();
             for s in symbols.into_iter().filter(|s| s.esi != 0) {
-                dec.push(s, &mut m).unwrap();
+                dec.push_unchecked(s, &mut m).unwrap();
             }
             rebuilt.extend(dec.into_bytes().unwrap());
         }
@@ -933,7 +948,7 @@ mod tests {
         let mut dec = SegmentDecoder::new(3, data.len() as u64, &medium).unwrap();
         let mut meter = big_meter();
         for sym in burst_stream {
-            dec.push(sym, &mut meter).unwrap();
+            dec.push_unchecked(sym, &mut meter).unwrap();
         }
         assert_eq!(dec.into_bytes().as_deref(), Some(&data[..]));
     }
@@ -982,7 +997,7 @@ mod tests {
                         if (burst_start..burst_start + burst_len).contains(&idx) {
                             continue;
                         }
-                        dec.push(sym.clone(), &mut meter).unwrap();
+                        dec.push_unchecked(sym.clone(), &mut meter).unwrap();
                         taken += 1;
                         if taken == need || dec.is_done() {
                             break;
@@ -995,7 +1010,7 @@ mod tests {
                         if m < 25 {
                             continue;
                         }
-                        dec.push(sym.clone(), &mut meter).unwrap();
+                        dec.push_unchecked(sym.clone(), &mut meter).unwrap();
                         taken += 1;
                         if taken == need || dec.is_done() {
                             break;

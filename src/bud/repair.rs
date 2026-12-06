@@ -15,12 +15,10 @@
 //! ([`should_audit_repair_batch`], [`verify_repaired_symbol`]); a mismatch
 //! proves a bad repair and slashes 1% of the repairer's stake.
 
-use super::custody::{
-    prove_symbol_root_path, symbol_leaf, symbol_root, verify_symbol_root_path, PathStep,
-};
-use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
+use super::custody::{prove_symbol_root_path, symbol_leaf, verify_symbol_root_path, PathStep};
+use super::fountain::verify::{self, VerifiedSymbol};
+use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::limits::Profile;
-use super::meter::Meter;
 use super::registry::{Address, ObjectKey};
 use crate::core::hash::hash_fields_bytes;
 
@@ -128,30 +126,34 @@ where
     if count == 0 || end > space || space > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RepairError::InvalidFreshEsi);
     }
-    let mut dec = SegmentDecoder::new(segment, segment_len, profile)?;
-    let max_live = usize::try_from(super::pipeline::MAX_SYMBOLS_PER_SEGMENT).unwrap_or(16_384);
-    let mut meter = Meter::new(
-        segment_len.saturating_mul(4).saturating_add(1 << 20),
-        1 << 20,
-    );
-    for sym in live_symbols.into_iter().take(max_live) {
-        if dec.is_done() {
-            break;
-        }
-        let _ = dec.push(sym, &mut meter);
+    if !profile.is_valid() {
+        return Err(RepairError::Fountain(FountainError::InvalidProfile));
     }
-    let bytes = dec.into_bytes().ok_or(RepairError::SegmentUnrecoverable)?;
-    let enc = SegmentEncoder::new(segment, &bytes, profile)?;
-    let k = enc.k();
-    if first_esi < k || space < k {
+    let k = segment_len.div_ceil(u64::from(profile.symbol_size)).max(1);
+    if u64::from(first_esi) < k || u64::from(space) < k {
         return Err(RepairError::InvalidFreshEsi);
     }
-    let mut all = enc.source_symbols();
-    all.extend(enc.repair_symbols(0, space - k)?);
-    let leaves: Vec<(u32, [u8; 32])> = all.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-    if symbol_root(&leaves) != *segment_root {
-        return Err(RepairError::RootMismatch);
-    }
+    let max_live = usize::try_from(super::pipeline::MAX_SYMBOLS_PER_SEGMENT).unwrap_or(16_384);
+    let live: Vec<Symbol> = live_symbols.into_iter().take(max_live).collect();
+    // The live symbols are checked by what they recover: the rebuilt space
+    // must code to the committed segment root.
+    let decoded = std::cell::Cell::new(false);
+    let root_ok = |root: &[u8; 32]| {
+        decoded.set(true);
+        root == segment_root
+    };
+    let rebuilt = verify::verify_segment(segment, segment_len, profile, space, &root_ok, &live)
+        .ok_or(if decoded.get() {
+            RepairError::RootMismatch
+        } else {
+            RepairError::SegmentUnrecoverable
+        })?;
+    let all: Vec<Symbol> = rebuilt
+        .committed()
+        .into_iter()
+        .map(VerifiedSymbol::into_symbol)
+        .collect();
+    let leaves = rebuilt.leaves();
     let mut symbols = Vec::with_capacity(count as usize);
     for esi in first_esi..end {
         let position = esi as usize;
@@ -293,6 +295,7 @@ pub use scheduler::{RepairScheduler, RepairTask};
 
 #[cfg(test)]
 mod tests {
+    use super::super::custody::symbol_root;
     use super::*;
 
     const SMALL: Profile = Profile {

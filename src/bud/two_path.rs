@@ -17,11 +17,12 @@
 
 use super::bof1::{Bof1Error, Object};
 use super::content_id::ContentId;
-use super::fountain::{FountainError, SegmentDecoder};
+use super::fountain::{verify, FountainError};
 use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
 use super::limits::Profile;
 use super::meter::Meter;
 use super::qr::{png_to_frame, render_optical_seconds, BudQrError, OpticalSecond};
+use super::segment::{commit_object, ObjectCommitment};
 use super::video::video_commitment_from_frames;
 use std::collections::BTreeMap;
 
@@ -40,6 +41,8 @@ pub enum TwoPathError {
     IncompleteSegment(u64),
     /// Segment indices in the stream are missing or non-contiguous.
     MissingSegment(u64),
+    /// The recovered object does not hash to the expected commitment.
+    CommitmentMismatch,
     /// Y11 failure: video-extracted object bytes differ from encoder candidate bytes.
     PathDivergence,
     /// Y12 failure: re-emitted video commitment does not match expected commitment.
@@ -90,10 +93,13 @@ pub struct VerifiedOpticalObject {
 ///
 /// # Errors
 ///
-/// Returns [`TwoPathError`] if any segment lacks enough independent symbols or
-/// the recovered bytes are not a valid canonical BOF-1 [`Object`].
+/// Returns [`TwoPathError`] if any segment lacks enough independent symbols,
+/// the recovered bytes are not the object `commitment` names under the
+/// record's `profile`, or they are not a valid canonical BOF-1 [`Object`].
 pub fn extract_object_from_frames(
     frames: &[BudFrame],
+    commitment: &ObjectCommitment,
+    profile: &Profile,
     meter: &mut Meter,
 ) -> Result<Object, TwoPathError> {
     if frames.is_empty() {
@@ -120,7 +126,7 @@ pub fn extract_object_from_frames(
 
     let seg_count = u64::try_from(by_segment.len())
         .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
-    let mut object_bytes = Vec::new();
+    let mut segments = Vec::new();
     for expected_seg in 0..seg_count {
         let geom_map = by_segment
             .remove(&expected_seg)
@@ -132,7 +138,7 @@ pub fn extract_object_from_frames(
         // rogue-frame floods cannot preempt an honest majority stream.
         candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
-        let mut recovered: Option<Vec<u8>> = None;
+        let mut recovered: Option<verify::CandidateSegment> = None;
         for ((seg_len, sym_len, source_symbols), group) in candidates.into_iter().take(4) {
             if source_symbols == 0 || source_symbols > Profile::P0.k_max {
                 if multi_geom {
@@ -159,52 +165,47 @@ pub fn extract_object_from_frames(
             meter
                 .charge_bytes(decoder_overhead)
                 .map_err(|e| TwoPathError::Frame(FrameWireError::Budget(e)))?;
-            let mut dec = match SegmentDecoder::new(expected_seg, u64::from(seg_len), &eph) {
-                Ok(d) => d,
-                Err(_) if multi_geom => continue,
-                Err(e) => return Err(TwoPathError::Fountain(e)),
-            };
-            let mut push_ok = true;
-            for frame in group.into_values() {
-                if !dec.is_done() {
-                    if let Err(e) = dec.push((*frame).clone().into_symbol(), meter) {
-                        if multi_geom {
-                            push_ok = false;
-                            break;
-                        }
-                        return Err(TwoPathError::Fountain(e));
-                    }
+            let symbols: Vec<_> = group
+                .into_values()
+                .map(|frame| frame.clone().into_symbol())
+                .collect();
+            match verify::recover_candidate(expected_seg, u64::from(seg_len), &eph, &symbols, meter)
+            {
+                Ok(Some(candidate)) => {
+                    recovered = Some(candidate);
+                    break;
                 }
-            }
-            if !push_ok {
-                continue;
-            }
-            if let Some(seg_bytes) = dec.into_bytes() {
-                recovered = Some(seg_bytes);
-                break;
+                Ok(None) => {}
+                Err(_) if multi_geom => {}
+                Err(e) => return Err(TwoPathError::Fountain(e)),
             }
         }
 
-        let seg_bytes = recovered.ok_or(if multi_geom {
+        let segment = recovered.ok_or(if multi_geom {
             TwoPathError::Frame(FrameWireError::BadGeometry)
         } else {
             TwoPathError::IncompleteSegment(expected_seg)
         })?;
-        object_bytes.extend_from_slice(&seg_bytes);
+        segments.push(segment);
     }
-
+    // The symbols on screen carry no proof of their own: the recovered
+    // segments count only once they hash to the object commitment.
+    let object_bytes = verify::verify_object_bytes(segments, commitment, profile)
+        .ok_or(TwoPathError::CommitmentMismatch)?;
     Ok(Object::decode(&object_bytes, meter)?)
 }
 
 /// Y10: Read ephemeral QR-PNG batches second-by-second from pixels and extract
-/// the canonical BOF-1 [`Object`].
+/// the canonical BOF-1 [`Object`] that hashes to `commitment`.
 ///
 /// # Errors
 ///
-/// Returns [`TwoPathError`] if pixel QR decoding, fountain recovery, or BOF-1
-/// parsing fails.
+/// Returns [`TwoPathError`] if pixel QR decoding, fountain recovery, the
+/// commitment check or BOF-1 parsing fails.
 pub fn extract_object_from_optical_seconds(
     seconds: &[OpticalSecond],
+    commitment: &ObjectCommitment,
+    profile: &Profile,
     meter: &mut Meter,
 ) -> Result<Object, TwoPathError> {
     let mut frames = Vec::new();
@@ -213,7 +214,7 @@ pub fn extract_object_from_optical_seconds(
             frames.push(png_to_frame(png, meter)?);
         }
     }
-    extract_object_from_frames(&frames, meter)
+    extract_object_from_frames(&frames, commitment, profile, meter)
 }
 
 /// Y11 + Y12: Run the full upload two-path and round-trip gates on `candidate`
@@ -243,7 +244,10 @@ pub fn verify_upload_two_path_and_round_trip(
         .saturating_mul(8)
         .saturating_add(1 << 20);
     let mut meter = Meter::for_object(budget);
-    let extracted = extract_object_from_optical_seconds(&optical_seconds, &mut meter)?;
+    let commitment =
+        commit_object(&candidate_bytes, profile).ok_or(TwoPathError::CommitmentMismatch)?;
+    let extracted =
+        extract_object_from_optical_seconds(&optical_seconds, &commitment, profile, &mut meter)?;
 
     if extracted.encode()? != candidate_bytes {
         return Err(TwoPathError::PathDivergence);
@@ -279,9 +283,11 @@ pub fn verify_upload_two_path_and_round_trip(
 /// Returns [`TwoPathError`] if segment recovery or content verification fails.
 pub fn decode_logical_path(
     frames: &[BudFrame],
+    commitment: &ObjectCommitment,
+    profile: &Profile,
     meter: &mut Meter,
 ) -> Result<Vec<u8>, TwoPathError> {
-    let obj = extract_object_from_frames(frames, meter)?;
+    let obj = extract_object_from_frames(frames, commitment, profile, meter)?;
     Ok(obj.public_content()?)
 }
 
@@ -294,9 +300,11 @@ pub fn decode_logical_path(
 /// verification fails.
 pub fn decode_optical_path(
     seconds: &[OpticalSecond],
+    commitment: &ObjectCommitment,
+    profile: &Profile,
     meter: &mut Meter,
 ) -> Result<Vec<u8>, TwoPathError> {
-    let obj = extract_object_from_optical_seconds(seconds, meter)?;
+    let obj = extract_object_from_optical_seconds(seconds, commitment, profile, meter)?;
     Ok(obj.public_content()?)
 }
 
@@ -357,17 +365,30 @@ mod tests {
             }
         }
 
+        let commitment = commit_object(&obj.encode().unwrap(), &FAST_PROFILE).unwrap();
         let mut m1 = Meter::for_object(1 << 20);
         let mut m2 = Meter::for_object(1 << 20);
-        let from_logical = decode_logical_path(&logical_frames, &mut m1).unwrap();
-        let from_optical = decode_optical_path(&optical_seconds, &mut m2).unwrap();
+        let from_logical =
+            decode_logical_path(&logical_frames, &commitment, &FAST_PROFILE, &mut m1).unwrap();
+        let from_optical =
+            decode_optical_path(&optical_seconds, &commitment, &FAST_PROFILE, &mut m2).unwrap();
         assert_eq!(from_logical, content);
         assert_eq!(from_optical, content);
 
         // Derived P1 optical profile also recovers identical content.
         let p1_seconds = render_p1_optical_seconds(&obj, &OpticalProfile::P1_DEFAULT, 2).unwrap();
         let mut m3 = Meter::for_object(1 << 20);
-        assert_eq!(decode_optical_path(&p1_seconds, &mut m3).unwrap(), content);
+        assert_eq!(
+            decode_optical_path(&p1_seconds, &commitment, &FAST_PROFILE, &mut m3).unwrap(),
+            content
+        );
+        // Frames of another object never pass for this one.
+        let other = commit_object(b"another object", &FAST_PROFILE).unwrap();
+        let mut m4 = Meter::for_object(1 << 20);
+        assert_eq!(
+            decode_logical_path(&logical_frames, &other, &FAST_PROFILE, &mut m4),
+            Err(TwoPathError::CommitmentMismatch)
+        );
     }
 
     #[test]
@@ -426,7 +447,8 @@ mod tests {
             bogus_frames.push(BudFrame::decode_wire(&f, &mut wire_meter).unwrap());
         }
         let mut meter = Meter::for_object(1 << 20);
-        let err = extract_object_from_frames(&bogus_frames, &mut meter).unwrap_err();
+        let err = extract_object_from_frames(&bogus_frames, &[0; 32], &Profile::P0, &mut meter)
+            .unwrap_err();
         assert!(
             matches!(err, TwoPathError::Frame(FrameWireError::Budget(_))),
             "expected meter budget error, got {err:?}"
@@ -438,7 +460,7 @@ mod tests {
         over.source_symbols = k + 1;
         let mut meter = Meter::for_object(1 << 30);
         assert!(matches!(
-            extract_object_from_frames(&[over], &mut meter),
+            extract_object_from_frames(&[over], &[0; 32], &Profile::P0, &mut meter),
             Err(TwoPathError::Frame(FrameWireError::BadGeometry))
         ));
     }
@@ -463,8 +485,10 @@ mod tests {
         let mut mixed = vec![rogue];
         mixed.extend(honest_frames);
 
+        let commitment = commit_object(&obj.encode().unwrap(), &FAST_PROFILE).unwrap();
         let mut meter = Meter::for_object(4 << 20);
-        let recovered = extract_object_from_frames(&mixed, &mut meter).unwrap();
+        let recovered =
+            extract_object_from_frames(&mixed, &commitment, &FAST_PROFILE, &mut meter).unwrap();
         assert_eq!(recovered.public_content().unwrap(), content);
     }
 
@@ -488,8 +512,10 @@ mod tests {
         let mut flood = vec![rogue; 64];
         flood.extend(honest_frames);
 
+        let commitment = commit_object(&obj.encode().unwrap(), &FAST_PROFILE).unwrap();
         let mut meter = Meter::for_object(4 << 20);
-        let recovered = extract_object_from_frames(&flood, &mut meter).unwrap();
+        let recovered =
+            extract_object_from_frames(&flood, &commitment, &FAST_PROFILE, &mut meter).unwrap();
         assert_eq!(recovered.public_content().unwrap(), content);
     }
 }

@@ -2609,7 +2609,16 @@ mod rpc_tests {
                 },
             )
             .unwrap();
-            all_syms.extend(page_items.into_iter().map(|i| i.symbol));
+            // Each item's own path is what makes its symbol a decoder input.
+            all_syms.extend(page_items.iter().map(|item| {
+                crate::bud::symbol_protocol::verify_item_symbol(
+                    &roots,
+                    profile.symbol_size,
+                    0,
+                    item,
+                )
+                .unwrap()
+            }));
         }
         assert_eq!(
             view_sealed(&sealed_up.record, &opened_key, all_syms).unwrap(),

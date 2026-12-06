@@ -1037,12 +1037,12 @@ mod tests {
             super::super::content_id::ContentIdKind::Sealed
         );
         assert_eq!(finished.record.content_id.len, 0);
-        let recovered = view_sealed(
+        let verified = crate::bud::pipeline::verify_object_symbols(
             &finished.record,
-            &key,
             finished.segments.into_iter().flatten(),
         )
         .unwrap();
+        let recovered = view_sealed(&finished.record, &key, verified).unwrap();
         assert_eq!(recovered, plaintext);
     }
 
