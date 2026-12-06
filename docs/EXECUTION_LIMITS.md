@@ -43,7 +43,7 @@ across Budlum's execution environments.
 | Maximum contract / module bytecode | `512 KiB` | Deploy / store | Applies to EVM initcode, CosmWasm `.wasm`, SVM ELF, and Move modules |
 | Base transfer gas | `21,000` | Native / EVM | Matches `config/testnet-genesis.json` `gas_schedule.transfer_gas` |
 | Per-byte calldata gas | `1` | All envelopes | Matches `gas_schedule.gas_per_byte` |
-| Post-quantum signature verification gas | `500` | `ML-DSA-65` | Matches `gas_schedule.gas_per_signature` | <!-- claim:L-FINALITY-01 -->
+| Post-quantum signature verification gas | `500` | Per verified signature | Matches `gas_schedule.gas_per_signature` | <!-- claim:L-FINALITY-01 -->
 
 ## 2. Cross-Architecture Determinism Rules (`x86_64` == `aarch64`)
 

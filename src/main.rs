@@ -1039,11 +1039,11 @@ async fn async_main() {
                 epoch_length: network_params.epoch_len,
             };
             // Mainnet forbids disk-backed ValidatorKeys
-            // (BLS + Dilithium secrets stay plaintext on disk today).
+            // (the BLS secret and the lane seed stay plaintext on disk today).
             let keys = if config.network == budlum_core::core::chain_config::Network::Mainnet {
                 if config.validator_key_file.is_some() {
                     eprintln!(
-                        "CRITICAL: refusing to load ValidatorKeys from disk on mainnet (BLS/PQ plaintext)"
+                        "CRITICAL: refusing to load ValidatorKeys from disk on mainnet (BLS and lane seed plaintext)"
                     );
                     std::process::exit(1);
                 }

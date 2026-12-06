@@ -54,7 +54,7 @@ value moves between domains without trusting an intermediary.
 | --- | --- |
 | **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A consensus of consensuses that verifies *any* domain's finality proof and records the result in one global header. |
 | **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | A `lock → mint → burn → unlock` lifecycle where every mint recomputes a bounded proof and re-derives the payload hash from `(asset_id, amount)` before crediting anything. |
-| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures alongside a post-quantum scheme (ML-DSA-65 by default - FIPS 204 NIST final; legacy Dilithium5 available only for migration). <!-- claim:L-FINALITY-01 --> |
+| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures together with an LDF certificate, in which two thirds of lane A weight sign with hash-based BPQS (SHAKE-256) and two thirds of the lane B committee sign with LMS (SHA-256). Accounts sign with Ed25519, ML-DSA-87 and a per-device BPQS key, all three required. <!-- claim:L-FINALITY-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
 | **Unverifiable off-chain compute.** AI output presented as fact with nothing behind it. | An in-tree zkVM (BudZero) that produces and verifies Plonky3 STARK proofs for registered proof-required models bound to chain, model architecture, weights digest, and sender context ([status details](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -178,7 +178,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | [`src/core/`](src/core) | Accounts, blocks, transactions, chain config, genesis |
 | [`src/mempool/`](src/mempool) | Admission control and cheap pre-signature rejection |
 | [`src/network/`](src/network) | libp2p stack, wire protocol, peer scoring and bans |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, Dilithium / ML-DSA, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA, SLH-DSA, BPQS, the account policy, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: split public/operator listeners, auth, per-IP quota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` supply, burn schedule, vesting, validator rewards |
 

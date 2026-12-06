@@ -51,14 +51,6 @@ regexTarget = "line"
 paths = ['''^budzero/bud-proof/src/plonky3_prover\.rs$''', '''^budzero/bud-vm/src/lib\.rs$''']
 regexes = ['''let key = 0x[0-9a-f_]+u64;''']
 
-# A PKCS#11 field copy: the right-hand side is another field, not a literal.
-[[allowlists]]
-description = "PKCS#11 label field assignment"
-condition = "AND"
-regexTarget = "line"
-paths = ['''^src/cli/commands\.rs$''']
-regexes = ['''self\.pkcs11_pq_key_label = pkcs11\.pq_key_label;''']
-
 # Key-derivation prose in the wallet module documentation.
 [[allowlists]]
 description = "Wallet docs describing the PBKDF2/XChaCha20 key derivation"

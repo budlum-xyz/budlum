@@ -8,36 +8,39 @@ when all six packages are closed.
 
 | Package | Status |
 |---|---|
-| A1 Signatures, composite, key derivation | OPEN (not yet sent) |
+| A1 Signatures, account policy, key derivation | OPEN (not yet sent) |
 | A2 HCLE chain | OPEN (not yet sent) |
 | A3 Frost Alarm (canaries) | OPEN (not yet sent) |
 | A4 PUL-Lite, Seal Layer, regeneration | OPEN (not yet sent) |
 | A5 BudZero parameters, VerifyMerkle, Poseidon set | OPEN (not yet sent) |
 | A6 Network PQ layer and HPKE | OPEN (not yet sent) |
 
-## A1 Signatures, composite, key derivation
+## A1 Signatures, account policy, key derivation
 
 Scope:
 
-- `src/crypto/scheme.rs`: scheme ids, suites, the status ladder and the
+- `src/crypto/scheme.rs`: scheme ids, the status ladder and the
   chain-state registry.
 - `src/crypto/pq.rs`: the verification facade and the dual ML-DSA verifier
   (RustCrypto `ml-dsa` and `libcrux-ml-dsa`, portable backend), the
   disagreement metric.
-- `src/crypto/composite.rs`: the composite message representative and the
-  two-component verification.
+- `src/crypto/auth_policy.rs`: the policy message representative, the
+  three-domain verification (Ed25519, ML-DSA-87, device BPQS), the root key
+  and Address V4.
+- `src/crypto/authority.rs`: the `PoA` authority pair (Ed25519 and ML-DSA-87).
 - `src/crypto/ctx.rs`: FIPS 204/205 context strings.
 - `src/crypto/key_derivation.rs`, `crates/wallet-core`: the SHAKE256 branch
   derivation, 24-word entropy, passphrase, account and index.
-- `src/crypto/address_v3.rs`: address V3.
-- `src/core/transaction.rs`, `src/core/tx_bundle.rs`: TxV7, TxV8, bundles,
-  recovery rotation.
+- `src/core/transaction.rs`: the policy transaction (version 9) and the
+  device leaf rule; `src/account_abstraction/auth_policy.rs`: the policy
+  state and the policy change door.
 
-Threat: a forged user or validator signature; a scheme confusion; a context or
-suite substitution; key branch correlation.
+Threat: a forged user or authority signature; a scheme confusion; a context
+substitution; a reused device leaf; key branch correlation.
 
 Evidence: `src/crypto/pq_vector_tests.rs` (ACVP, Wycheproof and known-bug
-vectors), composite rejection tests in `src/crypto/composite.rs`,
+vectors), the rejection tests in `src/crypto/auth_policy.rs` and
+`src/crypto/authority.rs`,
 `crates/wallet-core/kat/`, gates `scheme-is-never-inferred`, `pq-ctx-is-bound`,
 `wallet-node-address-agree`, `classical-crypto-is-paired`.
 

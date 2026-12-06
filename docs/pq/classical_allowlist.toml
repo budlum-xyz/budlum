@@ -61,7 +61,7 @@ category = "b"
 [[entry]]
 path = "src/core/account.rs"
 function = "consensus_validator_set_hash"
-pq_companion = "the key-set preimage binds the ML-DSA-65 key beside the BLS key (crypto/key_set_preimage.rs)"
+pq_companion = "the key-set preimage binds the hash-based lane key beside the BLS key (crypto/key_set_preimage.rs)"
 category = "b"
 
 [[entry]]

@@ -14,7 +14,7 @@ The attacker has five capabilities. The design is judged against all of them at 
 | A2 | Runs Grover's algorithm. | Symmetric key search and hash preimage search speed up by a square root. | Symmetric keys are 256 bits, no AES-128. Every hash output that binds security is at least 256 bits. Grover reductions of the proof system are written next to its parameters. |
 | A3 | Records today's traffic and decrypts it later. | Anything encrypted under a classical key exchange is already lost. | Transport key exchange is X25519MLKEM768 only. Data sharing is HPKE with the hybrid KEM 0x647a, and the X25519-only KEM 0x0020 is refused on mainnet. |
 | A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the Frost Alarm (the quantum canary of section 6.4) turns a proven break into an automatic state change in the same block. |
-| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | Value-bearing keys depend on a second assumption family: the composite user signature is ML-DSA-87 and Ed25519, and every address is bound to a hash-based SLH-DSA-SHAKE-256s recovery key. The recovery path opens only when the ML-DSA family is `Disabled`. |
+| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | Value-bearing keys depend on a second assumption family: the account policy signs with Ed25519, ML-DSA-87 and a hash-based device BPQS key, all three required, and every address commits to a hash-based SLH-DSA-SHAKE-256s root key that alone changes the policy. Finality carries no lattice signature. |
 
 ## 2. What "complete" means
 
@@ -45,8 +45,9 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| User signature | ML-DSA-87 and Ed25519 (composite), SLH-DSA-SHAKE-256s recovery | module lattices and a classical group; hash-based for recovery | Category 5 |
-| Validator signature | ML-DSA-65 and Ed25519 (composite), BLS12-381 finality peer | module lattices; classical pairing for the peer only | Category 3 |
+| User signature | Account policy: Ed25519, ML-DSA-87 and a device BPQS key (SHAKE-256), all three; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 |
+| Validator signature | Lane A BPQS (SHAKE-256) and BLS12-381 finality peer; Ed25519 block identity | hash family; classical pairing for the peer only | Category 5 |
+| `PoA` authority signature | Ed25519 and ML-DSA-87, both required | a classical group and module lattices | Category 5 |
 | LDF finality | BPQS L5 (SHAKE-256) lane A, LMS (SHA-256) lane B, both lanes at two thirds | two independent hash families, no lattice | Category 5 |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |

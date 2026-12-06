@@ -4,9 +4,9 @@
 //! Budlum Wallet Core - BIP39 mnemonic + FIPS 204 ML-DSA-87 post-quantum key derivation + signing.
 //!
 //! The signing scheme is ML-DSA-87 (NIST FIPS 204, Category 5, formerly
-//! CRYSTALS-Dilithium5). It is the same parameter set validators use for the
-//! post-quantum leg of hybrid finality, so user and validator signatures sit
-//! at one security level. The 32-byte seed is hashed through a domain-separated
+//! CRYSTALS-Dilithium5). The account policy (`wallet_v3`, mounted from the
+//! node's `crypto/auth_policy.rs`) carries the same parameter set beside an
+//! Ed25519 key and a per-device BPQS key, all three required. The 32-byte seed is hashed through a domain-separated
 //! SHA3-256 and then expanded by ML-DSA's `KeyGen_internal`; this is a
 //! hardened-only derivation (non-hardened public derivation is not defined for
 //! ML-DSA and is intentionally absent).
