@@ -249,6 +249,9 @@ message ProtoTransaction {
     // The digests of the other claims the transaction uses: 32 bytes each,
     // one after the other, in the order the transaction lists them.
     bytes claim_refs = 17;
+    // The proofs of a proof-carrying transaction (binding proofs and fact
+    // ids), bincode-encoded; empty when it carries none.
+    bytes proofs = 18;
 }
 
 // A t-of-n owner set and the signatures authorizing one transaction.

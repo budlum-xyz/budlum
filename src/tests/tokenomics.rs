@@ -641,6 +641,7 @@ fn boost_pays_the_creator_sixteen_percent_and_holds_nothing_back() {
         },
         auth_claim: None,
         claim_refs: Vec::new(),
+        proofs: Vec::new(),
     };
 
     Executor::apply_transaction_checked(&mut state, &tx).unwrap();

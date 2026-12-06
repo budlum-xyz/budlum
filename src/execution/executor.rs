@@ -505,6 +505,10 @@ impl Executor {
         // The shared feature boundary ran before any account or cost probe.
         // These cheap shape checks and the spendable-balance gate still run
         // before a transaction-specific arm can mutate state.
+        // A proof-carrying transaction: its proofs are checked, and the facts
+        // they establish recorded, before the action reads them.
+        crate::settlement::binding_proof::apply_attachments(state, tx)
+            .map_err(|e| BudlumError::validation("proof_attachment", e))?;
         let total_cost = tx.checked_liquid_cost().ok_or_else(|| {
             BudlumError::validation(
                 "amount_fee_overflow",
@@ -5064,6 +5068,7 @@ impl Executor {
                     ));
                 }
                 let ctx = crate::cross_domain::bridge_tx::BridgeTxContext {
+                    chain_id: tx.chain_id,
                     sender: tx.from,
                     fee: tx.fee,
                     height: state.current_block_height,

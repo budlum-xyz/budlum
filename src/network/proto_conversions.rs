@@ -847,6 +847,12 @@ impl From<&Transaction> for pb::ProtoTransaction {
             type_payload,
             auth_claim: tx.auth_claim.map(Vec::from).unwrap_or_default(),
             claim_refs: tx.claim_refs.concat(),
+            proofs: if tx.proofs.is_empty() {
+                Vec::new()
+            } else {
+                bincode::serialize(&tx.proofs)
+                    .unwrap_or_else(|_| b"budlum/serialize-failed/proofs".to_vec())
+            },
             signer_public_key: tx.signer_public_key.clone(),
             authorization: tx
                 .authorization
@@ -1268,6 +1274,24 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             ));
         }
         let claim_refs: Vec<[u8; 32]> = proto.claim_refs.as_chunks::<32>().0.to_vec();
+        let proofs: Vec<crate::settlement::binding_proof::ProofAttachment> =
+            if proto.proofs.is_empty() {
+                Vec::new()
+            } else {
+                use bincode::Options;
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
+                    .deserialize(&proto.proofs)
+                    .map_err(|e| format!("Invalid transaction proofs: {e}"))?
+            };
+        if proofs.len() > crate::settlement::binding_proof::MAX_PROOFS_PER_TX {
+            return Err(format!(
+                "Too many transaction proofs: {} > {}",
+                proofs.len(),
+                crate::settlement::binding_proof::MAX_PROOFS_PER_TX
+            ));
+        }
         let tx_type_proto = pb::ProtoTransactionType::try_from(proto.tx_type)
             .map_err(|_| "Invalid transaction type in proto payload")?;
 
@@ -2208,6 +2232,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             tx_type,
             auth_claim,
             claim_refs,
+            proofs,
         })
     }
 }
@@ -3695,6 +3720,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
 
         assert!(Transaction::try_from(proto.clone()).is_err());
@@ -3745,6 +3771,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         assert!(Transaction::try_from(proto.clone()).is_err());
 

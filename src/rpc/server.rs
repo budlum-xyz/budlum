@@ -3178,6 +3178,17 @@ impl BudlumApiServer for RpcServer {
         ))
     }
 
+    async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = fact_id.strip_prefix("0x").unwrap_or(&fact_id);
+        let id: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "fact_id must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_fact(id).await)
+    }
+
     async fn get_pending_deliveries(
         &self,
         domain_id: u32,
@@ -5652,6 +5663,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetAddress,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -5712,6 +5724,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetPrimary,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -5814,6 +5827,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetRecords,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -5950,6 +5964,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCreateOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6022,6 +6037,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsBuyName,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6093,6 +6109,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCancelOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6169,6 +6186,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRegisterSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6259,6 +6277,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRemoveSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6326,6 +6345,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetSubdomainContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6387,6 +6407,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6449,6 +6470,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetStorage,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6513,6 +6535,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRenew,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6580,6 +6603,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsTransfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6752,6 +6776,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftMint,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6798,6 +6823,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBurn,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6841,6 +6867,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBoost { nft_id, amount },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6913,6 +6940,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6959,6 +6987,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiPurchaseData { offer_id },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7288,6 +7317,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7344,6 +7374,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::UniversalRelay(ext_tx),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7666,6 +7697,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiModelRegister(spec),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7866,6 +7898,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceRequest(req.clone()),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7969,6 +8002,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceResult(res),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -8227,6 +8261,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 

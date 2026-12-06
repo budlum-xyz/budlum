@@ -1,4 +1,5 @@
 pub mod app_binding;
+pub mod binding_proof;
 pub mod commitment_tree;
 pub mod delivery;
 pub mod domains;

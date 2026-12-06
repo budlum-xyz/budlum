@@ -908,6 +908,29 @@ pub struct Transaction {
     /// signing hash: a relay cannot add or drop one.
     #[serde(default, deserialize_with = "deserialize_bounded_claim_refs")]
     pub claim_refs: Vec<[u8; 32]>,
+    /// The proofs this transaction carries (a proof-carrying transaction):
+    /// binding proofs it verifies and records, or ids of facts the Fact
+    /// Ledger holds. The executor checks them before the action. Inside the
+    /// signing hash: a relay cannot add or drop one.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bounded_proofs"
+    )]
+    pub proofs: Vec<crate::settlement::binding_proof::ProofAttachment>,
+}
+
+fn deserialize_bounded_proofs<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::settlement::binding_proof::ProofAttachment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<
+        D,
+        crate::settlement::binding_proof::ProofAttachment,
+        { crate::settlement::binding_proof::MAX_PROOFS_PER_TX },
+    >(deserializer)
 }
 
 /// Most claims one transaction refers to. A reference is 32 bytes and every
@@ -1027,6 +1050,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 /// The domain tag that binds the claim references of a transaction into its
 /// signing hash.
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
+const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
 
 /// The domain tag of a witness hash.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -1399,6 +1423,7 @@ impl Transaction {
             tx_type,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
         tx
@@ -1444,6 +1469,7 @@ impl Transaction {
             tx_type: TransactionType::Transfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
         tx
@@ -1499,7 +1525,24 @@ impl Transaction {
         };
         hasher.update(domain);
         hasher.update(preimage);
-        let base: [u8; 32] = hasher.finalize().into();
+        let mut base: [u8; 32] = hasher.finalize().into();
+        if !self.proofs.is_empty() {
+            // The attachments wrap the base hash under a tag of their own,
+            // one 32-byte digest each; a transaction without them hashes as
+            // it did before the field existed.
+            let mut wrapped = Sha3_256::new();
+            wrapped.update(TX_PROOFS_TAG);
+            wrapped.update(base);
+            wrapped.update(
+                u32::try_from(self.proofs.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
+            for proof in &self.proofs {
+                wrapped.update(proof.digest());
+            }
+            base = wrapped.finalize().into();
+        }
         if self.claim_refs.is_empty() {
             // A transaction that uses no claim hashes exactly as it did
             // before the field existed.

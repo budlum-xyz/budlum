@@ -558,6 +558,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             sender: op1,
             fee: 0,
             height: 10,
+            chain_id: 45_262,
         },
         &BridgeTx::RegisterAsset {
             asset_id: asset,
@@ -610,6 +611,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             sender: relayer,
             fee: 0,
             height: 25,
+            chain_id: 45_262,
         },
         &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
             domain: 1,
@@ -777,6 +779,7 @@ fn bridge_lock_and_burn_enforce_vesting_and_debit_burner() {
             sender: vested_owner,
             fee: 10,
             height: 5,
+            chain_id: 45_262,
         },
         &BridgeTx::Lock(LockRequest {
             source_domain: 1,

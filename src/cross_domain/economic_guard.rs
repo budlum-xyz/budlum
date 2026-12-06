@@ -3471,6 +3471,7 @@ mod tests {
             sender: carrier,
             fee: 0,
             height: 2,
+            chain_id: 45_262,
         };
         let err = execute_bridge_tx(&mut state, &ctx, &BridgeTx::Mint(Box::new(proven_lock)))
             .expect_err("anchored external domain without guard policy must fail closed");

@@ -243,6 +243,11 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), String>>,
     ),
     GetSettlementInfo(oneshot::Sender<serde_json::Value>),
+    /// One fact of the Fact Ledger.
+    GetFact(
+        crate::settlement::registries::FactId,
+        oneshot::Sender<serde_json::Value>,
+    ),
     /// The hub messages waiting for an in-tree domain.
     GetPendingDeliveries(
         crate::domain::types::DomainId,
@@ -1492,6 +1497,14 @@ impl ChainHandle {
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// One fact of the Fact Ledger, as JSON (`null` fact when unknown).
+    pub async fn get_fact(&self, id: crate::settlement::registries::FactId) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetFact(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
     /// The hub messages waiting for `domain`, with their due heights, and
@@ -3166,6 +3179,12 @@ impl ChainActor {
                 ChainCommand::ApplySnapshot(snapshot, res_tx) => {
                     let res = self.blockchain.apply_state_snapshot(snapshot);
                     let _ = res_tx.send(res.map_err(|e: String| e.clone()));
+                }
+                ChainCommand::GetFact(id, tx) => {
+                    let _ = tx.send(crate::settlement::binding_proof::fact_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
                 }
                 ChainCommand::GetPendingDeliveries(domain, tx) => {
                     let _ = tx.send(crate::settlement::delivery::pending_deliveries_json(

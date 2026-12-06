@@ -151,6 +151,13 @@ pub trait BudlumApi {
     /// each id with the hub height it becomes due at, and the list the
     /// domain's next block takes in. The domain producer reads it, as its
     /// hub light client would, before it seals a block.
+    /// One fact of the Fact Ledger by its 32-byte id (hex): the fact, its
+    /// first prover, when it was verified, whether it was consumed, whether
+    /// it is still live, and the proof archive. A transaction names a live
+    /// fact instead of sending its proof again.
+    #[method(name = "bud_getFact")]
+    async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     #[method(name = "bud_getPendingDeliveries")]
     async fn get_pending_deliveries(
         &self,

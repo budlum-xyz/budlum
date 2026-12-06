@@ -57,6 +57,49 @@ in-tree domain. The domain producer reads the queue through its hub light
 client or `bud_getPendingDeliveries`, which also returns the root its next
 echo commits. The queue is part of the settlement root.
 
+## Facts and binding proofs
+
+The binding layer speaks one language: the **fact**. A fact is one thing a
+domain's finality established, under `fact_id = H(tag ‖ domain ‖ kind ‖
+subject ‖ height)`: a state root, a storage slot, an event, a message, a hub
+checkpoint (kinds `StateRoot`, `StorageSlot`, `Transaction`, `Event`,
+`Message`, `ContentRecord`, `ContentCustody`, `Deletion`, `Identity`,
+`HubCheckpoint`).
+
+A **binding proof** (`settlement::binding_proof::BindingProof`) binds a fact
+to its domain's finality: the fact, the opening that descends from a
+committed root to the value (`CommitmentRoot`, `EventTree`, `Ics23`,
+`HubCheckpoint`), the pointer to the established commitment, and optionally
+the proof archive. The hub derives the finality reference (the commitment
+digest, or the LDF certificate digest of a hub checkpoint) and the guarantee
+itself.
+
+The **Fact Ledger** is part of the settlement registries (`facts`), not a
+ledger of its own: its root enters the settlement root and, through it, the
+Module Root Tree. Each record keeps the value hash, the finality reference
+and guarantee, the first prover, the height it was verified at, a consumed
+flag and the archive.
+
+- **Verify once, use everywhere.** Any transaction may carry up to four
+  proof attachments (`Transaction::proofs`, inside the signing hash): a
+  binding proof, which the executor verifies and records before the action,
+  with the sender as first prover; or the 32-byte id of a live fact.
+- **Fees.** The first prover pays the verification: one base fee per
+  binding proof plus one per started KiB of its opening. Each later use of
+  the fact by id pays one base fee; half goes to the first prover and half
+  is burned. There is no pool.
+- **Bounded.** A fact leaves the ledger `FACT_TTL_BLOCKS` (100,800) blocks
+  after it was verified. Its proof, kept in the archive, proves it again.
+- **Single use.** A value-creating fact (an `Event` or `Message`) is
+  consumed by its first use. A bridge mint consumes the fact of the lock
+  event it mints against, alongside the bridge's own replay protection; a
+  mint that names the lock event's live fact needs no Merkle path.
+- **The proof archive is B.U.D.** An opening travels inline (at most 64
+  KiB). The prover may archive it as public B.U.D. content and name the
+  object: the hub checks that the object is live and that its content id is
+  the opening's public content id.
+- **Reads.** `bud_getFact` returns one fact by id.
+
 ## External evidence
 
 A relayer intent, an AppBinding claim and an AppBinding fulfilment prove something that

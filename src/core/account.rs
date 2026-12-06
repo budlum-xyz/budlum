@@ -882,6 +882,9 @@ pub struct AccountState {
     /// The transactions of the block being applied whose carriage was
     /// useful, by hash. Block context: not hashed, not persisted.
     pub carriage_credits: std::collections::BTreeSet<String>,
+    /// The facts the transaction being applied proved or named (its proof
+    /// attachments). Transaction context: not hashed, not persisted.
+    pub tx_facts: std::collections::BTreeSet<crate::settlement::registries::FactId>,
     pub governance: GovernanceState,
     pub base_fee: u64,
     /// Legacy EIP-1559 preview records. Not part of live flat-fee settlement.
@@ -1030,6 +1033,7 @@ impl AccountState {
             current_block_lock_leader: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
+            tx_facts: std::collections::BTreeSet::new(),
             governance: GovernanceState::default(),
             bns_registry: crate::bns::BnsRegistry::new(),
             nft_registry: crate::socialfi::NftRegistry::new(),
@@ -1102,6 +1106,7 @@ impl AccountState {
             current_block_lock_leader: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
+            tx_facts: std::collections::BTreeSet::new(),
             governance: GovernanceState::default(),
             ai_registry: crate::ai::registry::AiRegistry::new(),
             note_registry: crate::privacy::L1NoteRegistry::new(),
@@ -1190,6 +1195,7 @@ impl AccountState {
             current_block_lock_leader: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
+            tx_facts: std::collections::BTreeSet::new(),
             governance: GovernanceState::default(),
             bns_registry: crate::bns::BnsRegistry::new(),
             nft_registry: crate::socialfi::NftRegistry::new(),
@@ -1318,6 +1324,7 @@ impl AccountState {
             current_block_lock_leader: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
+            tx_facts: std::collections::BTreeSet::new(),
             last_epoch_time: snapshot.last_epoch_time,
             bns_registry: {
                 // B13: the expiry index is derived state and serde skips it, so
@@ -2453,7 +2460,9 @@ impl AccountState {
     /// the estimate and the admission rule are one function.
     #[must_use]
     pub fn required_fee(&self, tx: &Transaction) -> u64 {
-        match tx.tx_type {
+        let attachments =
+            crate::settlement::binding_proof::attachment_fee(self.base_fee, &tx.proofs);
+        let base = match tx.tx_type {
             TransactionType::Transfer => self
                 .registry
                 .params()
@@ -2462,7 +2471,8 @@ impl AccountState {
                 .base_fee
                 .max(self.required_governance_proposal_fee(&tx.from)),
             _ => self.base_fee,
-        }
+        };
+        base.saturating_add(attachments)
     }
 
     pub fn required_governance_proposal_fee(&self, proposer: &Address) -> u64 {

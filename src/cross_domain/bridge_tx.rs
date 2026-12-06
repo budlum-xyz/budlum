@@ -130,6 +130,8 @@ pub struct BridgeTxContext {
     pub fee: u64,
     /// The height of the block being executed.
     pub height: u64,
+    /// The chain the block belongs to.
+    pub chain_id: u64,
 }
 
 /// Why a bridge transaction was refused. A refused transaction changes
@@ -444,16 +446,21 @@ pub fn mint_from_verified_event(
         proven,
     )?;
 
-    let verified = verify_domain_event_proof(
-        state,
-        source_domain,
-        source_height,
-        proven.sequence,
-        proven.expected_block_hash,
-        proven.event.clone(),
-        &proven.proof,
-    )
-    .map_err(|e| e.to_string())?;
+    // A transaction that names the lock event's fact (verified once, by
+    // whoever proved it first) needs no Merkle path of its own.
+    let verified = match fact_backed_event(state, proven) {
+        Some(verified) => verified,
+        None => verify_domain_event_proof(
+            state,
+            source_domain,
+            source_height,
+            proven.sequence,
+            proven.expected_block_hash,
+            proven.event.clone(),
+            &proven.proof,
+        )
+        .map_err(|e| e.to_string())?,
+    };
 
     if verified.event.kind != DomainEventKind::BridgeLocked {
         return Err("Verified event is not a bridge lock event".into());
@@ -534,6 +541,87 @@ pub fn mint_from_verified_event(
     state
         .try_mint_balance(&relayer, fee.get())
         .map_err(|e| format!("Bridge mint fee (relayer): {e}"))
+}
+
+/// The lock event of `proven` as the Fact Ledger vouches for it: `Some`
+/// when the transaction carries the event's fact, the fact is live, and it
+/// names this event under the commitment `proven` points at.
+fn fact_backed_event(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+) -> Option<crate::settlement::proof_verifier::VerifiedDomainEvent> {
+    let id = crate::settlement::binding_proof::lock_event_fact_id(
+        proven.domain,
+        proven.height,
+        proven.event.event_index,
+    );
+    if !state.tx_facts.contains(&id) {
+        return None;
+    }
+    let record = state
+        .settlement
+        .facts
+        .live(&id, state.current_block_height)?;
+    let commitment =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)?;
+    (commitment.domain_block_hash == proven.expected_block_hash
+        && proven.event.domain_id == proven.domain
+        && proven.event.domain_height == proven.height
+        && record.fact.value_hash == proven.event.leaf_hash()
+        && record.fact.finality_ref == commitment.leaf_hash())
+    .then(|| crate::settlement::proof_verifier::VerifiedDomainEvent {
+        commitment: commitment.clone(),
+        event: proven.event.clone(),
+    })
+}
+
+/// The fact a mint consumes: the lock event under its commitment. Checked
+/// before the mint, so a refusal changes nothing: a live record must name
+/// the same value and must not be consumed. `None` when the domain or the
+/// commitment is unknown: the mint itself refuses then, with its own reason.
+fn lock_fact(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+    ctx: &BridgeTxContext,
+) -> Result<Option<crate::settlement::registries::Fact>, String> {
+    let Some(domain) = state.settlement.domains.get(proven.domain) else {
+        return Ok(None);
+    };
+    let Some(commitment) =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)
+    else {
+        return Ok(None);
+    };
+    let pq = ctx.chain_id
+        == crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value();
+    let fact = crate::settlement::registries::Fact {
+        domain: proven.domain,
+        height: proven.height,
+        kind: crate::settlement::registries::FactKind::Event,
+        subject: crate::settlement::binding_proof::event_subject(proven.event.event_index),
+        value_hash: proven.event.leaf_hash(),
+        finality_ref: commitment.leaf_hash(),
+        guarantee: crate::settlement::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+    };
+    if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
+        if record.consumed {
+            return Err("the lock event's fact was consumed already".into());
+        }
+        if record.fact.value_hash != fact.value_hash
+            || record.fact.finality_ref != fact.finality_ref
+        {
+            return Err("the lock event's fact is recorded with another value".into());
+        }
+    }
+    Ok(Some(fact))
 }
 
 /// Burn the units the transfer's recipient holds and emit the burn event.
@@ -1327,7 +1415,18 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Mint(proven) => {
+            let fact = lock_fact(state, proven, ctx).map_err(refused)?;
             mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
+            // The lock event is a value-creating fact: its mint uses it up.
+            if let Some(fact) = fact {
+                let id = fact.id();
+                state
+                    .settlement
+                    .facts
+                    .record(fact, ctx.sender, ctx.height, None)
+                    .and_then(|_| state.settlement.facts.consume(&id, ctx.height))
+                    .map_err(refused)?;
+            }
             state.note_useful_carriage();
             Ok(())
         }
@@ -1383,6 +1482,7 @@ mod tests {
             sender,
             fee: FEE,
             height: 5,
+            chain_id: 45_262,
         }
     }
 
