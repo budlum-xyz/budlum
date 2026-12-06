@@ -4,7 +4,7 @@
 //! All four v1 application domains from one primitive, as required by
 //! Decision (2026-07-22):
 //!
-//! 1. `DeEd` master verifier → `MASTER_VERIFIER` (`RoleId` 2, alias of `VERIFIER`)
+//! 1. Education domain master verifier → `MASTER_VERIFIER` (`RoleId` 2, alias of `VERIFIER`)
 //! 2. `SocialFi` content validator → `CONTENT_VALIDATOR` (`RoleId` 9)
 //! 3. Permissionless relayer → `RELAYER` (`RoleId` 3)
 //! 4. Supply-chain attester → `ATTESTER` (`RoleId` 7)
@@ -37,7 +37,7 @@ fn d4_single_registry_serves_all_four_domains() {
 
     // Four distinct v1 domains registered on the SAME registry primitive.
     reg.register_master_verifier(addr(1), MIN_REGISTRATION_STAKE, 0)
-        .expect("master verifier (DeEd) registration");
+        .expect("master verifier (education domain) registration");
     reg.register_content_validator(addr(2), MIN_REGISTRATION_STAKE, 0)
         .expect("content validator (SocialFi) registration");
     reg.register_relayer(addr(3), MIN_REGISTRATION_STAKE, 0)
@@ -78,7 +78,7 @@ fn d4_same_account_holds_all_four_domains() {
     assert_eq!(reg.len(), 4);
 }
 
-/// `MASTER_VERIFIER` (`RoleId` 2) is a true alias of `VERIFIER` - `DeEd` master
+/// `MASTER_VERIFIER` (`RoleId` 2) is a true alias of `VERIFIER` - education domain master
 /// Verifiers ARE generic verifiers in the unified registry.
 #[test]
 fn d4_master_verifier_is_verifier_alias() {

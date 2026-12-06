@@ -45,7 +45,7 @@
 - [35. Relayer policy layer](#35-relayer-policy-layer)
 - [36. Fee settlement](#36-fee-settlement)
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
-- [38. DeEd content manifest architecture](#38-deed-content-manifest-architecture)
+- [38. Education domain artifacts](#38-education-domain-artifacts)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
 - [40. SocialFi NFT lifecycle](#40-socialfi-nft-lifecycle)
 - [41. budlumxyz app registry](#41-budlumxyz-app-registry)
@@ -1313,21 +1313,14 @@ flowchart TD
   STARK --> Finalize[try_finalize_with_proofs]
 ```
 
-## 38. DeEd content manifest architecture
+## 38. Education domain artifacts
 
 ```mermaid
 flowchart LR
-  Content[Raw content bytes] --> Hash[ContentId = SHA3-256 domain-tagged]
-  Content --> Shards[Off-chain sharding]
-  Shards --> ShardRef["ShardRef: shard_id + size"]
-  Hash --> Manifest["ContentManifest: shards + metadata + owner"]
-  Manifest --> ManifestId["Manifest::id() = deterministic hash"]
-  ManifestId --> Chain[On-chain registration]
-  Chain --> Deal[Storage deal per shard]
-  Deal --> Operator[Storage operator bonds]
-  Deal --> Challenge[Retrieval challenge]
-  Challenge --> Proof[VerifyMerkle 64-depth proof]
-  Roles["Permissionless roles: STORAGE_OPERATOR, ATTESTER"] -. no whitelist .-> Deal
+  Content[Artifact bytes] --> Object["B.U.D. object: RegisterObject"]
+  Object --> Record["Artifact record: kind, visibility, content id, commitment"]
+  Record --> Tag["Committed under BDLM_BUD3_EDUCATION_ARTIFACT_V1"]
+  Roles["Permissionless seats: industry sponsor (12), research contributor (11)"] -. stake floor, no whitelist .-> Record
 ```
 
 ## 39. BNS (Budlum Name Service) lifecycle

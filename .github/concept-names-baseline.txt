@@ -6,7 +6,7 @@ Anaç|0|0
 Atlas|6|49
 Budscan|0|0
 D-Web Passport|9|78
-DeEd|12|31
+DeEd|0|0
 Developer OS|0|0
 Filiz (faucet)|1|12
 Filiz (leader election)|11|221

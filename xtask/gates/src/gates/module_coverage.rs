@@ -42,7 +42,6 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budlum:cross_domain", "src/cross_domain/"),
     ("budlum:crypto", "src/crypto/"),
     ("budlum:data_market", "src/data_market/"),
-    ("budlum:deed", "src/deed/"),
     ("budlum:domain", "src/domain/"),
     ("budlum:education_domain", "src/education_domain/"),
     ("budlum:execution", "src/execution/"),

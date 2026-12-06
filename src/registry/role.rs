@@ -58,7 +58,7 @@ impl std::fmt::Display for RoleId {
 /// Well-known protocol-level roles. These are *conveniences*, not an exhaustive
 /// List - the registry never checks membership against this set.
 ///
-/// Unified stake-based registry for v1 - master verifiers (`DeEd`),
+/// Unified stake-based registry for v1 - master verifiers (education domain),
 /// `SocialFi` content validator, relayer, supply-chain attester all share the
 /// Same primitive. `RoleIds` 1-8 are pinned from budzero/verifier-registry crate
 /// For consistency; 9 is new for `SocialFi` content validator.
@@ -69,7 +69,7 @@ pub mod roles {
     pub const VALIDATOR: RoleId = RoleId(1);
     /// Settlement / proof verifier (generic).
     pub const VERIFIER: RoleId = RoleId(2);
-    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
     /// Distinct semantic label matrix. Preserves `AI_OPERATOR`=8.
     pub const MASTER_VERIFIER: RoleId = RoleId(2);
     /// Cross-domain message relayer (permissionless).

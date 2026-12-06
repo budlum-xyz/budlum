@@ -579,7 +579,6 @@ src/crypto/primitives.rs	fn	generate_pop
 src/crypto/primitives.rs	struct	ValidatorKeyPolicy
 src/crypto/signer.rs	fn	with_pq
 src/crypto/signer.rs	struct	KeyPairSigner
-src/deed/mod.rs	enum	ArtifactKind
 src/project_manifest.rs	enum	ProjectManifestError
 src/project_manifest.rs	enum	DevnetTopology
 src/project_manifest.rs	enum	SdkFeature

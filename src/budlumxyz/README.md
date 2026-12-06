@@ -21,7 +21,7 @@ here.
 ## Maturity warnings
 
 - **Out of scope for mainnet v1.** budlumxyz - the application registry listing
-  DeEd, SocialFi and dApps - is post-launch. It stays empty on mainnet until
+  the education domain, SocialFi and dApps - is post-launch. It stays empty on mainnet until
   governance activates it.
 - **No economic model.** Listing fees, curation and slashing are a post-mainnet
   design.

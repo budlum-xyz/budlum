@@ -59,7 +59,7 @@ pub mod consensus_safety;
 #[cfg(test)]
 pub mod constitution_engine;
 #[cfg(test)]
-pub mod deed;
+pub mod education_roles;
 #[cfg(test)]
 pub mod disaster_recovery;
 #[cfg(test)]
