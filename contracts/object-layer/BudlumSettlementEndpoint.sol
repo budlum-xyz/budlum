@@ -5,7 +5,7 @@ pragma solidity 0.8.26;
 
 import {BudlumHash} from "../lib/BudlumHash.sol";
 import {FinalityMode} from "../external-domain/BudlumFinalityVerifier.sol";
-import {IBudlumObjectLayerFinality} from "./BudlumFinalityVerifier.sol";
+import {IBudlumObjectLayerFinality} from "./BudlumObjectLayerFinality.sol";
 
 /// @title Budlum settlement endpoint (EVM family).
 /// @notice Closed EVM endpoint for the Budlum Universal Object Layer. It

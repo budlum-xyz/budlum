@@ -152,7 +152,11 @@ jobs:
         run: cargo test --manifest-path contracts/object-layer/cosmwasm/Cargo.toml
       - name: CosmWasm deployable binary and digest
         env:
-          RUSTFLAGS: "-C link-arg=-s"
+          # cosmwasm-std 2 declares the host functions (`db_read`, `abort`, ...)
+          # in a plain `extern "C"` block; they become `env` imports only when
+          # the wasm linker is told to allow undefined symbols, which the
+          # pinned toolchain does not do by default.
+          RUSTFLAGS: "-C link-arg=-s -C link-arg=--allow-undefined"
         run: |
           set -euo pipefail
           cargo build --release --lib --target wasm32-unknown-unknown \
