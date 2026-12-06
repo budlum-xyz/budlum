@@ -4709,6 +4709,22 @@ impl Node {
                         }
                     }
 
+                    // A member of the previous deep lock's committee signs
+                    // the hand-over to the pending deep lock, once.
+                    if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
+                        let topic = gossipsub::IdentTopic::new("blocks");
+                        if let Err(e) = self
+                            .swarm
+                            .behaviour_mut()
+                            .gossipsub
+                            .publish(topic, NetworkMessage::LdfAttestation(bridge).to_bytes())
+                        {
+                            if !publish_reached_the_mesh(&e) {
+                                warn!("Failed to gossip the deep lock bridge signature: {e}");
+                            }
+                        }
+                    }
+
                     // --- Periodic prevote ---
                     //
                     // The round named by the aggregator, not this node's own

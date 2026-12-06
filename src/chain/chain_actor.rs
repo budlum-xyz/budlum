@@ -130,6 +130,7 @@ pub enum ChainCommand {
     ),
     /// This node's lane B attestation of the checkpoint at the height.
     ProduceLaneBAttestation(u64, oneshot::Sender<Option<LdfAttestation>>),
+    ProduceDeepLockBridge(oneshot::Sender<Option<LdfAttestation>>),
     /// Take a lane B lock from gossip; `true` when it is new.
     HandleBlockLock(
         Box<crate::consensus::ldf::lock::BlockLock>,
@@ -1020,6 +1021,17 @@ impl ChainHandle {
         let _ = self
             .tx
             .send(ChainCommand::ProduceLaneBAttestation(height, res_tx))
+            .await;
+        res_rx.await.unwrap_or(None)
+    }
+
+    /// This node's bridge signature for the pending deep lock, when its work
+    /// lane key sat on the previous deep lock's committee.
+    pub async fn produce_deep_lock_bridge(&self) -> Option<LdfAttestation> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::ProduceDeepLockBridge(res_tx))
             .await;
         res_rx.await.unwrap_or(None)
     }
@@ -2880,6 +2892,9 @@ impl ChainActor {
                 }
                 ChainCommand::ProduceLaneBAttestation(height, res_tx) => {
                     let _ = res_tx.send(self.blockchain.produce_lane_b_attestation(height));
+                }
+                ChainCommand::ProduceDeepLockBridge(res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_deep_lock_bridge());
                 }
                 ChainCommand::HandleBlockLock(lock, res_tx) => {
                     let _ = res_tx.send(self.blockchain.handle_block_lock(*lock));

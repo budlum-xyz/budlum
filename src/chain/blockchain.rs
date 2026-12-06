@@ -193,6 +193,11 @@ pub struct Blockchain {
     /// subjects, trimmed to the members who signed both, waiting to go on
     /// chain as evidence against both lanes.
     pub pending_certificate_conflicts: Vec<crate::consensus::ldf::lane_tx::ConflictingCertificates>,
+    /// Bridge signatures gathered for the pending deep lock, by height and
+    /// member: the previous deep lock's committee signing the hand-over.
+    pub deep_lock_bridges: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
+    /// The deep lock heights this node already submitted a record for.
+    pub deep_locks_submitted: BTreeSet<u64>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
     /// Cached current-epoch validator snapshot keyed by exact active-validator
     /// state tuple, so off-round votes do not repeat O(N) BLS `PoP` pairings when
@@ -1367,6 +1372,8 @@ impl Blockchain {
             lock_wait_started: BTreeMap::new(),
             pending_lock_equivocations: Vec::new(),
             pending_certificate_conflicts: Vec::new(),
+            deep_lock_bridges: BTreeMap::new(),
+            deep_locks_submitted: BTreeSet::new(),
             validator_snapshots,
             current_epoch_snapshot_cache: None,
             max_validator_snapshots: MAX_VALIDATOR_SNAPSHOTS,
@@ -3890,6 +3897,9 @@ impl Blockchain {
         att: crate::consensus::ldf::aggregate::LdfAttestation,
     ) -> Result<Option<LdfCertificate>, String> {
         let height = att.checkpoint_height;
+        if self.take_deep_lock_bridge(&att)? {
+            return Ok(None);
+        }
         if self.verified_ldf_certificates.contains_key(&height) {
             return Ok(None);
         }
@@ -4021,6 +4031,168 @@ impl Blockchain {
             warn!(height, "own lane B attestation was not taken: {e}");
         }
         Some(att)
+    }
+
+    /// Take a deep lock bridge signature: a lane B attestation at the
+    /// pending deep lock height whose digest names the bridge message, from
+    /// a member of the previous deep lock's committee. Returns whether the
+    /// attestation was a bridge signature (taken or already held).
+    ///
+    /// # Errors
+    ///
+    /// A bridge signer outside the previous committee, or a signature that
+    /// does not verify.
+    pub fn take_deep_lock_bridge(
+        &mut self,
+        att: &crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Result<bool, String> {
+        use crate::consensus::ldf::sig::Lane;
+        let Some((height, message, committee)) = self.state.settlement.ldf.deep_lock_bridge()
+        else {
+            return Ok(false);
+        };
+        if att.lane != Lane::B
+            || att.checkpoint_height != height
+            || att.subject_digest != crate::core::hash::hash_fields_bytes(&[&message])
+        {
+            return Ok(false);
+        }
+        let member = committee
+            .get(&att.member)
+            .ok_or("deep lock bridge signer is not on the previous committee")?;
+        member
+            .key
+            .verify(height, &message, &att.signature)
+            .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
+        self.deep_lock_bridges
+            .entry(height)
+            .or_default()
+            .insert(att.member, att.signature.clone());
+        Ok(true)
+    }
+
+    /// This node's bridge signature for the pending deep lock, when its work
+    /// lane key sat on the previous deep lock's committee. The signature is
+    /// taken into this node's own bridge set as well.
+    pub fn produce_deep_lock_bridge(
+        &mut self,
+    ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        use crate::consensus::ldf::sig::Lane;
+        let member = self.consensus.lane_b_member()?;
+        let (height, message, committee) = self.state.settlement.ldf.deep_lock_bridge()?;
+        committee.get(&member)?;
+        if self
+            .deep_lock_bridges
+            .get(&height)
+            .is_some_and(|signed| signed.contains_key(&member))
+        {
+            return None;
+        }
+        let (member, signature) = self
+            .consensus
+            .lane_sign(Lane::B, self.chain_id, height, &message)
+            .ok()?;
+        let att = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: Lane::B,
+            checkpoint_height: height,
+            subject_digest: crate::core::hash::hash_fields_bytes(&[&message]),
+            member,
+            signature,
+        };
+        if let Err(e) = self.take_deep_lock_bridge(&att) {
+            warn!(height, "own deep lock bridge signature was not taken: {e}");
+            return None;
+        }
+        Some(att)
+    }
+
+    /// The deep lock record of the pending deep lock checkpoint, once this
+    /// node holds its certificate with signatures and (after the first deep
+    /// lock) bridge signatures of more than a third of the previous
+    /// committee.
+    #[must_use]
+    pub fn assemble_deep_lock(&self) -> Option<crate::consensus::ldf::deep_lock::DeepLock> {
+        use crate::consensus::ldf::certificate::LaneAttestation;
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        let ldf = &self.state.settlement.ldf;
+        let pending = ldf.pending_deep_lock.as_ref()?;
+        let certificate = self.get_ldf_certificate(pending.height)?;
+        if certificate.digest() != pending.certificate {
+            return None;
+        }
+        let Some(previous) = ldf.deep_lock.as_ref() else {
+            return Some(DeepLock {
+                certificate,
+                previous: None,
+                bridge: Vec::new(),
+            });
+        };
+        let committee = ldf.deep_lock_committee.as_ref()?;
+        let bridge: Vec<LaneAttestation> = self
+            .deep_lock_bridges
+            .get(&pending.height)?
+            .iter()
+            .map(|(member, signature)| LaneAttestation {
+                member: *member,
+                signature: signature.clone(),
+            })
+            .collect();
+        if !committee.exceeds_one_third(committee.weight_of(bridge.iter().map(|a| &a.member))) {
+            return None;
+        }
+        Some(DeepLock {
+            certificate,
+            previous: Some(previous.digest()),
+            bridge,
+        })
+    }
+
+    /// Submit the pending deep lock from this node's validator account, once
+    /// it can be assembled. Returns whether a record went into the pool.
+    pub fn submit_deep_lock(&mut self) -> bool {
+        let Some(lock) = self.assemble_deep_lock() else {
+            return false;
+        };
+        let height = lock.height();
+        if self.deep_locks_submitted.contains(&height) {
+            return false;
+        }
+        let Some(sender) = self.consensus.validator_address() else {
+            return false;
+        };
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
+        let mut tx = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            0,
+            nonce,
+            Vec::new(),
+            self.chain_id,
+            crate::core::transaction::TransactionType::Settlement(
+                crate::settlement::domains::SettlementTx::DeepLock(Box::new(lock)),
+            ),
+        );
+        tx.fee = self.state.required_fee(&tx);
+        match self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx))
+        {
+            Ok(()) => {
+                info!(height, "deep lock submitted");
+                self.deep_locks_submitted.insert(height);
+                self.deep_lock_bridges.retain(|h, _| *h >= height);
+                true
+            }
+            Err(e) => {
+                warn!(height, "deep lock not submitted: {e}");
+                false
+            }
+        }
     }
 
     /// How many heights of lane B locks the pool keeps behind the tip.
@@ -6214,12 +6386,16 @@ impl Blockchain {
             .metrics
             .as_ref()
             .map(|metrics| metrics.consensus_round_seconds.start_timer());
-        // Recorded lane evidence goes into the pool first, so this block can
-        // carry it.
+        // Recorded lane evidence and a ready deep lock go into the pool
+        // first, so this block can carry them.
         if !self.pending_lock_equivocations.is_empty()
             || !self.pending_certificate_conflicts.is_empty()
         {
             self.submit_lane_evidence();
+        }
+        if self.state.settlement.ldf.pending_deep_lock.is_some() {
+            self.produce_deep_lock_bridge();
+            self.submit_deep_lock();
         }
         let index = self.chain.len() as u64;
         let previous_hash = self
@@ -10571,6 +10747,8 @@ impl Clone for Blockchain {
             lock_wait_started: self.lock_wait_started.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             pending_certificate_conflicts: self.pending_certificate_conflicts.clone(),
+            deep_lock_bridges: self.deep_lock_bridges.clone(),
+            deep_locks_submitted: self.deep_locks_submitted.clone(),
             validator_snapshots: self.validator_snapshots.clone(),
             current_epoch_snapshot_cache: self.current_epoch_snapshot_cache.clone(),
             max_validator_snapshots: self.max_validator_snapshots,

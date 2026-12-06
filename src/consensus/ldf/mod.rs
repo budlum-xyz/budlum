@@ -118,6 +118,41 @@ pub struct LdfState {
     /// that checkpoint to be LDF-final before they take over.
     #[serde(default)]
     pub pending_sets: Option<PendingSets>,
+    /// The deep lock checkpoint certified last and not yet taken, with the
+    /// lane sets that certified it: its deep lock is verified against these
+    /// even after the lanes rotate.
+    #[serde(default)]
+    pub pending_deep_lock: Option<PendingDeepLock>,
+}
+
+/// A certified deep lock checkpoint waiting for its deep lock record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeepLock {
+    /// The checkpoint height.
+    pub height: u64,
+    /// The digest of its LDF certificate.
+    pub certificate: [u8; 32],
+    /// The digest of the certified subject: what the bridge signs.
+    pub subject: [u8; 32],
+    /// Lane A as it certified the checkpoint.
+    pub lane_a: LaneSet,
+    /// The work-lane committee as it certified the checkpoint.
+    pub committee: LaneSet,
+}
+
+impl PendingDeepLock {
+    /// The digest the state root folds in.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        hash_fields_bytes(&[
+            b"BDLM_PENDING_DEEP_LOCK_V1",
+            &self.height.to_le_bytes(),
+            &self.certificate,
+            &self.subject,
+            &self.lane_a.root(),
+            &self.committee.root(),
+        ])
+    }
 }
 
 /// The lane sets that take over at an epoch boundary once the checkpoint
@@ -188,6 +223,7 @@ impl Default for LdfState {
             sidecar: None,
             checkpoints_without_quorum: 0,
             pending_sets: None,
+            pending_deep_lock: None,
         }
     }
 }
@@ -345,6 +381,16 @@ impl LdfState {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
         self.record_certificate(cert.subject.height, verified.digest)?;
+        let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
+        if interval > 0 && cert.subject.height % interval == 0 {
+            self.pending_deep_lock = Some(PendingDeepLock {
+                height: cert.subject.height,
+                certificate: verified.digest,
+                subject: cert.subject.digest(),
+                lane_a: self.lane_a.clone(),
+                committee: self.committee.clone(),
+            });
+        }
         self.checkpoint_hashes
             .insert(cert.subject.height, cert.subject.block_hash);
         while self.checkpoint_hashes.len() > LDF_WINDOW {
@@ -465,23 +511,56 @@ impl LdfState {
     ) -> Result<[u8; 32], LdfError> {
         use crate::settlement::universal_finality::{GateContext, GatedAction};
         let h = lock.height();
-        let certified = self.certificates.get(&h) == Some(&lock.certificate.digest());
+        let digest = lock.certificate.digest();
+        // The checkpoint is certified (its digest is recorded) and was the
+        // last deep lock checkpoint certified: its sets are kept for this.
+        let pending = self
+            .pending_deep_lock
+            .as_ref()
+            .filter(|p| p.height == h && p.certificate == digest);
+        let certified = self.certificates.get(&h) == Some(&digest) || pending.is_some();
         if GatedAction::DeepLock
             .admits(&GateContext::ldf_only(certified && h <= self.final_height))
             .is_err()
         {
             return Err(LdfError::DeepLockNotFinal(h));
         }
+        let (lane_a, committee) = match pending {
+            Some(p) => (p.lane_a.clone(), p.committee.clone()),
+            None => (self.lane_a.clone(), self.committee.clone()),
+        };
         let previous = match (&self.deep_lock, &self.deep_lock_committee) {
             (Some(lock), Some(committee)) => Some(PreviousDeepLock { lock, committee }),
             _ => None,
         };
-        lock.verify(interval, &self.lane_a, &self.committee, policy_id, previous)
+        lock.verify(interval, &lane_a, &committee, policy_id, previous)
             .map_err(LdfError::DeepLock)?;
         let digest = lock.digest();
         self.deep_lock = Some(lock.clone());
-        self.deep_lock_committee = Some(self.committee.clone());
+        self.deep_lock_committee = Some(committee);
+        if self
+            .pending_deep_lock
+            .as_ref()
+            .is_some_and(|p| p.height <= h)
+        {
+            self.pending_deep_lock = None;
+        }
         Ok(digest)
+    }
+
+    /// The bridge message of the pending deep lock, and the committee whose
+    /// members sign it (the previous deep lock's). `None` when no deep lock
+    /// waits, or when it is the first one (it carries no bridge).
+    #[must_use]
+    pub fn deep_lock_bridge(&self) -> Option<(u64, Vec<u8>, &LaneSet)> {
+        let pending = self.pending_deep_lock.as_ref()?;
+        let previous = self.deep_lock.as_ref()?;
+        let committee = self.deep_lock_committee.as_ref()?;
+        Some((
+            pending.height,
+            DeepLock::bridge_message(&previous.digest(), &pending.subject),
+            committee,
+        ))
     }
 
     /// Record a verified block lock and move the ladder head.
@@ -1024,6 +1103,10 @@ impl LdfState {
                 hash_fields_bytes(&[&p.checkpoint.to_le_bytes(), &a, &b])
             }),
             &self.checkpoint_hashes_root(),
+            &self
+                .pending_deep_lock
+                .as_ref()
+                .map_or([0u8; 32], PendingDeepLock::digest),
         ])
     }
 }
@@ -1592,5 +1675,83 @@ mod tests {
             s.apply_deep_lock(&unrecorded, 25, P),
             Err(LdfError::DeepLockNotFinal(25))
         ));
+    }
+
+    #[test]
+    fn a_deep_lock_verifies_against_the_sets_that_certified_it_and_bridges_to_the_next() {
+        let interval = params::LdfParams::for_chain(1).deep_lock_interval;
+        let mut l = lanes(3);
+        let (mut s, mut w) = state_with(&l);
+        let c1 = {
+            let subject = subject(&l, interval, 1);
+            certify(&mut l, subject, 2, 2)
+        };
+        let d1 = s.apply_certificate(&c1, &mut w, P).unwrap();
+        let pending = s.pending_deep_lock.clone().unwrap();
+        assert_eq!(pending.height, interval);
+        assert_eq!(pending.subject, c1.subject.digest());
+        // The first deep lock has no bridge to sign.
+        assert!(s.deep_lock_bridge().is_none());
+
+        // The lanes rotate before the record arrives.
+        let mut next = lanes(4);
+        s.rotate_lanes(next.a.clone(), next.b.clone(), Vec::new());
+        for m in next.b.members.values() {
+            w.members.entry(m.id).or_insert_with(|| WorkMember {
+                bond: 10_000,
+                key: m.key.clone(),
+                hcle_commitment: [0; 32],
+                last_leaf: None,
+                recent_leaves: Vec::new(),
+                work_credit: 0,
+                joined_epoch: 0,
+            });
+        }
+        let first = DeepLock {
+            certificate: c1,
+            previous: None,
+            bridge: Vec::new(),
+        };
+        s.apply_deep_lock(&first, interval, P).unwrap();
+        assert!(s.pending_deep_lock.is_none());
+        assert_eq!(s.deep_lock_committee.as_ref(), Some(&l.b));
+
+        // The fixture's new lanes reuse the old members' keys: move their
+        // LMS counters past the leaves the old signers spend here.
+        for (_, signer) in next.sb.iter_mut().take(3) {
+            signer.sign(0, b"spent").unwrap();
+            signer.sign(0, b"spent").unwrap();
+        }
+        // The next deep lock checkpoint, certified by the new lanes.
+        let mut s2 = subject(&next, interval * 2, 2);
+        s2.prev_certificate = d1;
+        let c2 = certify(&mut next, s2, 3, 3);
+        s.apply_certificate(&c2, &mut w, P).unwrap();
+        let (height, message, committee) = s.deep_lock_bridge().unwrap();
+        assert_eq!(height, interval * 2);
+        assert_eq!(committee, &l.b);
+        let unbridged = DeepLock {
+            certificate: c2.clone(),
+            previous: Some(first.digest()),
+            bridge: Vec::new(),
+        };
+        assert!(s.apply_deep_lock(&unbridged, interval, P).is_err());
+        // Two of the three old committee members sign the hand-over.
+        let bridge =
+            l.sb.iter_mut()
+                .take(2)
+                .map(|(id, signer)| certificate::LaneAttestation {
+                    member: *id,
+                    signature: signer.sign(height, &message).unwrap(),
+                })
+                .collect();
+        let second = DeepLock {
+            certificate: c2,
+            previous: Some(first.digest()),
+            bridge,
+        };
+        s.apply_deep_lock(&second, interval, P).unwrap();
+        assert_eq!(s.header_view().deep_lock_digest, second.digest());
+        assert_eq!(s.deep_lock_committee.as_ref(), Some(&next.b));
     }
 }
