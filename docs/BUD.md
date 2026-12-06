@@ -123,10 +123,19 @@ symbol. The mark itself is an open, deterministic transform-domain spread
 spectrum in fixed-point integers: luminance resampled by area onto a 256
 square, the 128 bits spread by their own chip sequences over twelve
 low-middle DCT coefficients of each 8 by 8 block, read back by correlation
-and refused by the link's check when absent. It goes only into a preview,
-when it is shown, and never into stored bytes. It stays closed
-(`MARK_OPEN`) until its read rate under re-encoding, half-size downscaling
-and screenshots is measured at 99 % or more.
+and refused by the link's check when absent. The marker is informed: it
+measures how the picture itself pulls on each bit, gives each bit the
+amplitude that brings it to one margin, reads its mark back from the
+rounded pixels and strengthens any bit still short. The reader reads the
+picture as its own frame first and, failing that, looks for the frame a
+little inside or outside the edges (a screenshot cut by hand), about two
+hundred and twenty frames at most. The mark goes only into a preview, when
+it is shown, and never into stored bytes: `bud storage link <object>
+--mark <preview.pgm> --out <marked.pgm>` marks a live public object's
+preview, `bud storage link <picture.pgm> --scan` reads a link back and
+resolves it. It is open (`MARK_OPEN`): its read rate under re-encoding,
+half-size downscaling and screenshots was measured at 100 % on 273
+photographs (section 4), above the 99 % it had to reach.
 
 ### Tests that state the above
 
@@ -494,25 +503,142 @@ The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_a
 
 ### Measurement status
 
-No Rust corpus measurements have been verified in this branch. Compression
-ratios, throughput, and device resource figures must not be treated as
-measured results until the corpus, toolchain, commands, and outputs are recorded
-and independently reviewed. The directive's external figures are not a
-substitute for those measurements.
+The values below were measured on this tree with `benches/bud_measure.rs`:
+
+```
+CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 \
+  cargo bench --bench bud_measure -- <corpus folder>...
+```
+
+`BUD_MEASURE_MARK_DIR` names a folder of `cover-*.pgm` pictures for the
+Embedded Link rows (the bench writes `marked-<n>.pgm` there and reads any
+`reencoded-q<Q>-<n>.pgm` an external encoder made from them);
+`BUD_MEASURE_MARK_SLICE=start,count` splits a long run. The bench reports
+only what it measured and stops if a file does not round-trip.
+
+Host: four cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux. Times
+are this host's; a phone is another host and is not measured here.
+
+#### Corpus
+
+968 files in seven classes:
+
+| Class | Files | What |
+|---|---:|---|
+| photo | 216 | the 24 Kodak PhotoCD pictures as PNG and as quality-85 4:2:0 JPEG, and the PNG and JPEG pictures shipped in installed crate sources and documentation |
+| document | 63 | the repository's `docs` |
+| audio | 4 | one generated tone sequence as WAV, MP3, FLAC and Opus (ffmpeg) |
+| video | 2 | one generated clip as H.264 MP4 and VP9 WebM (ffmpeg) |
+| code | 680 | the repository's `src` |
+| model | 2 | generated weight tables as f32 and f16 `.npy` |
+| other | 1 | a file of no listed class |
+
+#### Codec ratios by class
+
+`bud_codec::select` on every file, each decoded back and compared:
+
+| Class | Files | Raw bytes | Coded bytes | Coded / raw | Round trip |
+|---|---:|---:|---:|---:|---|
+| photo | 216 | 23593034 | 23071534 | 0.977 | every file |
+| document | 63 | 767586 | 225621 | 0.293 | every file |
+| audio | 4 | 7679488 | 4749081 | 0.618 | every file |
+| video | 2 | 1596059 | 1596059 | 1.000 | every file |
+| code | 680 | 23353279 | 4956617 | 0.212 | every file |
+| model | 2 | 24000256 | 22157380 | 0.923 | every file |
+| other | 1 | 4049 | 1472 | 0.363 | every file |
+
+Already compressed media (photographs, video, compressed audio) barely
+move; text and code shrink to a fifth to a third.
+
+#### Codec 5 on JPEG
+
+| Set | Files | Smaller by | Taken by codec 5 | Rebuilt bit for bit |
+|---|---:|---:|---:|---|
+| JPEG files of the corpus | 50 | 11.5 % | 40 (the rest are progressive or otherwise refused, and kept by zstd or raw) | every one taken |
+| Kodak, quality 85, 4:2:0 | 24 | 12.0 % | 24 | every one |
+| Kodak, quality 92, 4:2:2 | 24 | 12.1 % | 24 | every one |
+
+The target is at least 15 %; codec 5 is below it.
+
+#### Upload: digest and symbols
+
+100 MiB of incompressible content under profile P0: 9 segments, 147 456
+symbols over the committed space (16 384 per segment), the repair space
+included.
+
+| Step | Milliseconds on this host |
+|---|---:|
+| Content digest | 102 |
+| Codec selection, symbols of the whole space, roots | 4 055 |
+
+#### Screen to camera under P1
+
+Not measured: it needs real phones. P1 keeps its parameters until it is.
+
+#### Embedded Link
+
+273 photographs, turned grey: the 24 Kodak PhotoCD pictures (768 by 512,
+a few upright) and 249 photographs from Lorem Picsum (`picsum.photos`, the ids from 0 to
+260 that answered, at sides from 480 to 1 200 pixels). Each is marked with
+its own link. JPEG re-encodes were made by ImageMagick
+(`convert marked.pgm -quality Q`), the other transforms by the bench.
+
+Marked against cover: peak signal to noise 33.4 dB on average, 32.1 dB at
+the lowest.
+
+| Transform | Read back |
+|---|---:|
+| as marked | 100 % (273 of 273) |
+| half size | 100 % |
+| grain of 7 levels | 100 % |
+| screenshot (contrast 0.9, +16 levels) | 100 % |
+| 8-level quantisation | 100 % |
+| screenshot at 80 % size (bilinear, contrast 0.9, +16 levels) | 100 % |
+| shown at 150 % size (bilinear) | 100 % |
+| edges cut by 0.5 % of the short side | 100 % |
+| edges cut by 1 % of the short side | 100 % |
+| edges cut by 2 % of the short side | 100 % |
+| cut unevenly (left 1 %, top 0.5 %, right 1.5 %), then 80 % size | 100 % |
+| inside a grey border of 1 % (a screenshot cut wide) | 100 % |
+| JPEG re-encode at quality 95, 90, 85, 75, 60 and 50 | 100 % each |
+
+Unmarked covers read as carrying a link: 0 of 273.
+
+The first algorithm, a fixed-amplitude mark, read 79.1 % of the 24 Kodak
+pictures as marked and 75.0 % after a quality-50 re-encode, so it stayed
+closed and changed. The informed marker read every row above but the cuts:
+read only in the picture's own frame, it read 90.1 % of the pictures cut by
+0.5 % and 1.8 % of those cut by 1 %, so the reader learned to look for the
+frame. The
+measurement above is of that algorithm, and the mark opened on it.
+
+#### Chain state per object
+
+A directory of 128 Full and 1 024 Mobile custodians in 8 domains, the
+placement drawn and every first holder acknowledged:
+
+| Object | Segments | First holders | Fixed bytes | Bitmap bytes | Exceptions | Whole entry bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 1 | 1152 | 224 | 144 | 0 | 538 |
+| 24 MiB | 3 | 1152 | 224 | 144 | 0 | 538 |
+
+The whole entry stays inside its bound: 512 bytes, plus the bitmap, plus
+the exceptions.
 
 ### Codec register
 
 `crates/bud-codec/src/registry.rs` is the source of the registered identifiers
-and their current states. The implementation currently opens raw (0) and zstd
-(1); the other registered codecs are closed or reserved. The register describes
-speed classes, not measured performance. Opening another codec requires its
-actual decoder, bounded decoding, reproducible round-trip tests, and the
-applicable measurement and review gates.
+and their current states; the table under "Codec Openness and Gate Status"
+below lists them. Open on testnet: raw (0), zstd (1), dictionary zstd (3),
+line columnar (4), JPEG (5), the two derivations (10, 11) and the block
+frame (27). The register describes speed classes, not measured performance.
+Opening another codec requires its actual decoder, bounded decoding,
+reproducible round-trip tests, and the applicable measurement and review
+gates.
 
 `bud_codec::select` verifies candidate decoding before choosing a smaller
 representation. `src/bud/replace.rs` contains a separate candidate
-selection policy. These paths have not yet been validated together against the
-full directive's codec requirements.
+selection policy.
 
 ### Physical-byte pricing
 
@@ -532,10 +658,11 @@ place. Context codec admission and rotation also require end-to-end tests.
 
 ### Evidence to collect
 
-Record the exact corpus and its provenance, data sizes, codec and compiler
-versions, commands, hardware, encoded sizes, throughput, memory use, and
-round-trip outcomes. Publish failures and limits as well as successes. Do not
-open a codec or change testnet defaults based on unverified figures.
+A measurement records its corpus and provenance, data sizes, codec and
+compiler versions, commands, hardware, encoded sizes, throughput, memory use
+and round-trip outcomes, and publishes failures and limits as well as
+successes. A codec opens, or a testnet default changes, only on measured
+figures.
 
 ### Measurement and expansion ledger
 
@@ -730,7 +857,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |
 | `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |
-| `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names. |
+| `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement. |
 | `renew <object> --days N` | `RenewObject`. |

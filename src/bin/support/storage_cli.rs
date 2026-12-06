@@ -185,15 +185,27 @@ pub(super) enum StorageAction {
         repair: u32,
     },
     /// Print a public object's Embedded Link (hex and its Base45 corner
-    /// text), or with `--resolve` the object a link names.
+    /// text), or with `--resolve` the object a link names. With `--mark`
+    /// the link goes into a preview picture; with `--scan` it is read off
+    /// one and resolved. Pictures are binary PGM (8-bit luminance).
     Link {
         #[command(flatten)]
         signer: V5Signer,
-        /// Catalog name or commitment, or with `--resolve` a link.
+        /// Catalog name or commitment, with `--resolve` a link, with
+        /// `--scan` a picture.
         target: String,
         /// Resolve `target` as a link through `bud_storageResolveLink`.
         #[arg(long)]
         resolve: bool,
+        /// Read the link the picture `target` carries and resolve it.
+        #[arg(long, conflicts_with = "resolve")]
+        scan: bool,
+        /// Mark this preview picture with the object's link.
+        #[arg(long, requires = "out", conflicts_with_all = ["resolve", "scan"])]
+        mark: Option<PathBuf>,
+        /// Where `--mark` writes the marked preview.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// List the wallet: its objects and the grants it gave and received.
     Ls {
@@ -485,10 +497,24 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             target,
             resolve: by_link,
+            scan,
+            mark,
+            out,
         } => {
+            use budlum_core::bud::embed::{self, EmbeddedLink};
             let s = Session::open(rpc_url, signer, 0)?;
-            if *by_link {
-                let answer = s.call("bud_storageResolveLink", json!({ "link": target }))?;
+            let query = if *scan {
+                let (luma, w, h) = read_pgm(Path::new(target))?;
+                let link = embed::read_mark(&luma, w, h).map_err(|e| format!("{target}: {e}"))?;
+                println!("link {}", hex::encode(link.to_bytes()));
+                Some(hex::encode(link.to_bytes()))
+            } else if *by_link {
+                Some(target.clone())
+            } else {
+                None
+            };
+            if let Some(query) = query {
+                let answer = s.call("bud_storageResolveLink", json!({ "link": query }))?;
                 if answer.is_null() {
                     return Err("the link names no live public object".into());
                 }
@@ -497,7 +523,26 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             }
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
-            let link = budlum_core::bud::embed::EmbeddedLink::for_object(&t.object);
+            let link = EmbeddedLink::for_object(&t.object);
+            if let (Some(preview), Some(out)) = (mark, out) {
+                if !embed::MARK_OPEN {
+                    return Err("the Embedded Link mark is not open".into());
+                }
+                // Only a live public object has a preview: the chain's own
+                // answer for the link decides, so a sealed one is never marked.
+                let named = s.call(
+                    "bud_storageResolveLink",
+                    json!({ "link": hex::encode(link.to_bytes()) }),
+                )?;
+                if named.is_null() {
+                    return Err("only a live public object has a preview to mark".into());
+                }
+                let (mut luma, w, h) = read_pgm(preview)?;
+                embed::embed_mark(&mut luma, w, h, &link)
+                    .map_err(|e| format!("{}: {e}", preview.display()))?;
+                write_pgm(out, &luma, w, h)?;
+                println!("marked {}", out.display());
+            }
             println!("link {}", hex::encode(link.to_bytes()));
             println!("text {}", link.to_text());
             Ok(())
@@ -2236,6 +2281,60 @@ fn resolve(view: &CatalogView, target: &str) -> Result<Target, String> {
         object,
         entry: view.entries.get(&object).cloned(),
     })
+}
+
+/// A binary PGM picture (`P5`, 8-bit): its luminance, width and height.
+fn read_pgm(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bad = || format!("{}: not a binary 8-bit PGM picture", path.display());
+    let mut fields: Vec<&[u8]> = Vec::new();
+    let mut at = 0usize;
+    while fields.len() < 4 {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'#') {
+            while bytes.get(at).is_some_and(|b| *b != b'\n') {
+                at += 1;
+            }
+            continue;
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        fields.push(
+            bytes
+                .get(start..at)
+                .filter(|f| !f.is_empty())
+                .ok_or_else(bad)?,
+        );
+    }
+    let number = |field: &[u8]| -> Result<usize, String> {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(bad)
+    };
+    let [magic, width, height, depth] = fields.as_slice() else {
+        return Err(bad());
+    };
+    if *magic != b"P5" || number(depth)? != 255 {
+        return Err(bad());
+    }
+    let (w, h) = (number(width)?, number(height)?);
+    let pixels = bytes
+        .get(at + 1..)
+        .and_then(|rest| rest.get(..w.checked_mul(h)?))
+        .ok_or_else(bad)?;
+    Ok((pixels.to_vec(), w, h))
+}
+
+/// Write a binary PGM picture.
+fn write_pgm(path: &Path, luma: &[u8], width: usize, height: usize) -> Result<(), String> {
+    let mut bytes = format!("P5\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(luma);
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn parse_key(raw: &str) -> Result<[u8; 32], String> {

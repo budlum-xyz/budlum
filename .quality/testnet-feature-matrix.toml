@@ -111,7 +111,12 @@ gates = [
 id = "embedded_link"
 state = "open"
 evidence = "embedded_link_is_open_on_testnet"
-gates = ["an_embedded_link_resolves_to_its_public_object_only"]
+gates = [
+    "an_embedded_link_resolves_to_its_public_object_only",
+    "a_marked_preview_reads_back_its_link_and_an_unmarked_one_none",
+    "a_busy_picture_carries_its_link_as_well_as_a_plain_one",
+    "a_screenshot_cut_by_hand_still_reads_its_link",
+]
 
 [[feature]]
 id = "pull_profiles"

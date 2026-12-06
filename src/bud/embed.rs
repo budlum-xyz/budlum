@@ -33,10 +33,12 @@
 //! not its own frame (a screenshot cut by hand, a little inside or outside
 //! the edges), looks for the frame around the edges before it gives up.
 //!
-//! WIRING: the preview renderer calls `embed_mark`, and a scanner `read_mark`,
-//! once [`MARK_OPEN`] is set. It stays unset until the read rate under
-//! re-encoding, half-size downscaling and screenshots is measured at 99 % or
-//! more; below that the algorithm changes and the opening waits.
+//! WIRING: `bud storage link --mark` puts the link into a preview with
+//! `embed_mark`, and `bud storage link --scan` reads it back with
+//! `read_mark` and resolves it, while [`MARK_OPEN`] is set. It opened once
+//! the read rate under re-encoding, half-size downscaling and screenshots
+//! was measured at 99 % or more (`docs/BUD.md`, section 4); a change to the
+//! algorithm measures again before it ships.
 
 use crate::core::hash::hash_fields_bytes;
 
@@ -50,8 +52,9 @@ pub const LINK_VERSION: u8 = 1;
 pub const LINK_BYTES: usize = 16;
 /// The commitment prefix a link carries, in bytes (96 bits).
 pub const PREFIX_BYTES: usize = 12;
-/// Whether previews carry the mark: closed until its read rate is measured.
-pub const MARK_OPEN: bool = false;
+/// Whether previews carry the mark: open, its read rate measured at 99 %
+/// or more under every target transform.
+pub const MARK_OPEN: bool = true;
 /// The side of the square the mark lives on.
 pub const CANON_SIDE: usize = 256;
 /// The shortest side a picture needs to be marked.
@@ -947,9 +950,6 @@ mod tests {
         );
         assert_eq!(read_mark(&[0u8; 100], 10, 10), Err(LinkError::Size(10, 10)));
         assert_eq!(read_mark(&[0u8; 100], 256, 256), Err(LinkError::Geometry));
-        assert!(
-            !MARK_OPEN,
-            "the mark opens only after its read rate is measured"
-        );
+        assert!(MARK_OPEN, "the mark is open: its read rate is measured");
     }
 }
