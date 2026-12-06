@@ -1,0 +1,173 @@
+name: Release
+
+# One release chain, in one job, in this order: a reproducible build, the
+# software bill of materials, the signatures, then the publication. A step
+# that fails stops the chain, and nothing is published until every step
+# before the publication has passed.
+#
+# 1. Reproducible build. The release binaries are built twice, each from
+#    a fresh extraction of the tagged tree at a different path, with
+#    the source, registry, toolchain and target paths remapped and the build
+#    epoch pinned to the tagged commit. The two builds must be identical byte
+#    for byte; a difference refuses the release and prints both digests.
+# 2. Bill of materials. `generate-sbom` writes the CycloneDX SBOM and refuses
+#    a file with fewer than 50 components (xtask/tools, sbom.rs).
+# 3. Signatures. The binaries, the SBOM and SHA256SUMS get a Sigstore
+#    build-provenance attestation, and an SLH-DSA-SHAKE-256s signature over
+#    their SHA3-256 manifest (release/README.md). A tag run signs with the
+#    release seed held in the repository secret PQ_RELEASE_SEED and refuses
+#    to publish unless the signature verifies under release/RELEASE_PUBKEY.hex.
+#    That key is all zero until the release key ceremony runs, and
+#    `verify-release` refuses an all-zero key, so no tag publishes before it.
+# 4. Publication. The tag run creates the GitHub release with the binaries,
+#    the SBOM, SHA256SUMS, RELEASE.manifest and RELEASE.manifest.sig.
+#
+# A run started by hand (workflow_dispatch) is a rehearsal of steps 1 to 3:
+# it signs with a key generated inside the job, verifies against that key,
+# says so in the log, uploads the bundle as an artifact and publishes nothing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Reproducible build, SBOM, signatures, publication
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      # The release itself is written only by the tag run's last step.
+      contents: write
+      # Sigstore attestation: the OIDC identity and the attestation record.
+      id-token: write
+      attestations: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      RELEASE_BINS: "budlum-core bud budlum-faucet budlum-indexer"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+
+      - name: protoc
+        run: python3 .github/scripts/install_protoc.py
+
+      - name: Pin the build epoch to the tagged commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build twice from two trees and require identical binaries
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          build() {
+            local tree="$1"
+            rm -rf "$tree"
+            mkdir -p "$tree/src"
+            git archive HEAD | tar -x -C "$tree/src"
+            local flags="--remap-path-prefix=$tree/src=/budlum"
+            flags="$flags --remap-path-prefix=$tree/target=/target"
+            flags="$flags --remap-path-prefix=$cargo_home=/cargo"
+            flags="$flags --remap-path-prefix=$rustup_home=/rustup"
+            local bins=()
+            for b in $RELEASE_BINS; do bins+=(--bin "$b"); done
+            (cd "$tree/src" && RUSTFLAGS="$flags" cargo build --release --locked \
+              --target-dir "$tree/target" "${bins[@]}" 2>&1 | tee "$tree.log"; exit "${PIPESTATUS[0]}")
+          }
+          build /tmp/release-tree-a
+          build /tmp/release-tree-b
+          mkdir -p dist
+          differ=0
+          for b in $RELEASE_BINS; do
+            a="/tmp/release-tree-a/target/release/$b"
+            c="/tmp/release-tree-b/target/release/$b"
+            sha256sum "$a" "$c"
+            if cmp -s "$a" "$c"; then
+              cp "$a" "dist/$b"
+            else
+              echo "::error::$b differs between the two builds: the release is not reproducible"
+              differ=1
+            fi
+          done
+          test "$differ" -eq 0
+
+      - name: Software bill of materials (CycloneDX)
+        run: |
+          set -euo pipefail
+          cargo run --release --manifest-path xtask/tools/Cargo.toml -- generate-sbom
+          test -s sbom.cdx.json
+          cp sbom.cdx.json dist/sbom.cdx.json
+
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sigstore build-provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: SLH-DSA-SHAKE-256s signature over the release manifest
+        env:
+          PQ_RELEASE_SEED: ${{ secrets.PQ_RELEASE_SEED }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          umask 077
+          files=()
+          for f in dist/*; do files+=("$(basename "$f")"); done
+          key_dir="$(mktemp -d)"
+          if [ "$IS_TAG" = "true" ]; then
+            if [ -z "${PQ_RELEASE_SEED}" ]; then
+              echo "::error::PQ_RELEASE_SEED is not set: a release is never published unsigned"
+              exit 1
+            fi
+            printf '%s\n' "${PQ_RELEASE_SEED}" > "$key_dir/seed.hex"
+            pubkey=release/RELEASE_PUBKEY.hex
+          else
+            echo "Rehearsal run: signing with a key generated in this job, not the release key."
+            cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
+              keygen "$key_dir/seed.hex" "$key_dir/pub.hex"
+            pubkey="$key_dir/pub.hex"
+          fi
+          cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
+            sign-release "$key_dir/seed.hex" dist dist "${files[@]}"
+          rm -f "$key_dir/seed.hex"
+          cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
+            verify-release "$pubkey" dist/RELEASE.manifest dist/RELEASE.manifest.sig \
+            || { echo "::error::the release manifest signature does not verify under $pubkey"; exit 1; }
+          rm -rf "$key_dir"
+
+      - name: Release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish the release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --notes "Reproducible build of $TAG. Verify RELEASE.manifest.sig with release/RELEASE_PUBKEY.hex (release/README.md)."

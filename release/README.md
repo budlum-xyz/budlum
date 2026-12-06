@@ -15,6 +15,15 @@ cargo run --release --manifest-path xtask/release/Cargo.toml -- verify-release r
 ```
 
 The seed stays offline. The check runs in `.github/workflows/release-signature.yml`.
+
+A `v*` tag starts `.github/workflows/release.yml`: two clean builds of the
+release binaries from the tagged tree at two paths, which must match byte for
+byte; the CycloneDX SBOM; `SHA256SUMS`; a Sigstore build-provenance
+attestation; this manifest and its signature, made with the seed in the
+repository secret `PQ_RELEASE_SEED` and verified against `RELEASE_PUBKEY.hex`
+before anything is published. While the pinned key is all zero no tag
+publishes. A run started by hand rehearses the same chain with a key made inside
+the job and publishes nothing.
 Model checkpoint manifests use the same format and context; see
 `docs/pq/ASSISTANT_CHECKPOINTS.md`.
 

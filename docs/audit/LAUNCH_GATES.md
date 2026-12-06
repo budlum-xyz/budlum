@@ -35,7 +35,7 @@ shipped disabled.
 | 23 | README content rules: definition blocks, no placeholders, numbers from a run | no evidence | |
 | 24 | The concept-name gate runs in absolute mode | no evidence | `.github/concept-names-baseline.txt` |
 | 25 | CI and every nightly workflow green for the last 7 nights | no evidence | |
-| 26 | Reproducible release, software bill of materials, signatures | no evidence | |
+| 26 | Reproducible release, software bill of materials, signatures | no evidence | `.github/workflows/release.yml` runs the chain on a `v*` tag and refuses to publish unless both builds match and the manifest signature verifies under `release/RELEASE_PUBKEY.hex`; the gate closes on the first tag run after the release key ceremony |
 | 27 | Bridge and AI layer exit tests green | no evidence | |
 | 28 | Locked dual finality is the enforced rule: 1,000 consecutive checkpoints final on a multi-device network (8 + 8 validators); temporary block, melt, catch-up lock and rewind drills; the first deep lock and the bridge rule; echo grades recorded | no evidence | |
 | 29 | Cryptographic readiness levels Q0 and Q1 complete; a drill recorded for each of the three canary alarms | no evidence | |
