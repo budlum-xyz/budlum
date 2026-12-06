@@ -21,3 +21,8 @@ execution/*/Cargo.lock
 protoc-*.zip
 sbom.cdx.json
 target/
+
+# The standalone object-layer contract crates resolve their dependencies in CI
+# (`contract-lockfiles.yml` publishes the result for review); no lockfile is kept.
+/contracts/object-layer/cosmwasm/Cargo.lock
+/contracts/object-layer/svm/Cargo.lock
