@@ -824,6 +824,9 @@ const MAX_POSPACE_VDF_CHECKPOINTS: usize = 64;
 
 /// Segmented sequential SHA-256 delay proof coupled to a verified `PoSpace`
 /// Merkle leaf opening (eliminates costless history rewriting / grinding).
+///
+/// WIRING: produced by [`evaluate_space_time_delay`] and checked by
+/// [`verify_space_time_delay`]; no block path admits one yet.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceTimeDelayProof {
     pub plot_id: [u8; 32],
@@ -964,8 +967,8 @@ fn step_delay_chain(mut state: [u8; 32], start_step: u64, count: u64) -> [u8; 32
 
 /// Schedule parameters governing a segmented `PoSpace` delay proof.
 ///
-/// WIRING: Parameter bundle shared by [`evaluate_space_time_delay`],
-/// [`verify_space_time_delay`], and [`crate::unification::UnificationLedger`].
+/// WIRING: Parameter bundle shared by [`evaluate_space_time_delay`] and
+/// [`verify_space_time_delay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceTimeDelayParams {
     pub signage_index: u32,

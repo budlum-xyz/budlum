@@ -21,7 +21,10 @@ fn education_seats_have_their_own_ids() {
 fn education_seats_bond_through_the_role_door() {
     let mut state = crate::core::account::AccountState::new();
     let floor = state.registry.params().min_stake;
-    for (byte, seat) in [(3u8, ROLE_INDUSTRY_SPONSOR), (4u8, ROLE_RESEARCH_CONTRIBUTOR)] {
+    for (byte, seat) in [
+        (3u8, ROLE_INDUSTRY_SPONSOR),
+        (4u8, ROLE_RESEARCH_CONTRIBUTOR),
+    ] {
         let member = test_addr_from_byte(byte);
         state.add_balance(&member, floor);
         state

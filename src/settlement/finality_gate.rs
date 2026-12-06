@@ -259,6 +259,9 @@ pub struct ValueGateVerdict {
 /// guarantees admit cross-domain value transfer, the composed weakest-link
 /// route admits transfer, and the bottleneck fault tolerance is strictly
 /// positive.
+///
+/// WIRING: the route step of [`check_certificate_value_gate`], which refuses
+/// value movement when this returns `None`.
 #[must_use]
 pub fn evaluate_route_guarantee(
     source: &FinalityGuarantee,

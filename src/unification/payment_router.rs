@@ -796,25 +796,6 @@ impl UniversalPaymentRouter {
             .unwrap_or(0)
     }
 
-    /// Deterministic Merkle commitment over settled intent IDs and quote fills.
-    #[must_use]
-    pub(crate) fn state_commitment(&self) -> Hash32 {
-        let intent_leaves: Vec<Hash32> = self.settled_intents.iter().copied().collect();
-        let quote_leaves: Vec<Hash32> = self
-            .consumed_quote_liquidity
-            .iter()
-            .map(|(qid, used)| {
-                hash_domain_fields(b"BDLM_ROUTER_QUOTE_FILL_V1", &[qid, &used.to_le_bytes()])
-            })
-            .collect();
-        let intents_root = unification_merkle_root(b"BDLM_ROUTER_INTENTS_V1", &intent_leaves);
-        let quotes_root = unification_merkle_root(b"BDLM_ROUTER_QUOTES_V1", &quote_leaves);
-        hash_domain_fields(
-            b"BDLM_PAYMENT_ROUTER_ROOT_V1",
-            &[&intents_root, &quotes_root],
-        )
-    }
-
     /// Returns whether `intent_id` has already been settled.
     #[must_use]
     pub fn is_settled(&self, intent_id: &Hash32) -> bool {

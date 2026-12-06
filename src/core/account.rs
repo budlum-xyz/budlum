@@ -972,8 +972,6 @@ pub struct AccountState {
     /// only once non-empty, so a chain that has never opened a proof task
     /// sees no root change from this field existing.
     pub proof_market: crate::settlement::ProofMarketState,
-    /// Unified cross-domain settlement, payment router, and output-bundle ledger.
-    pub unification: crate::unification::UnificationLedger,
 }
 /// Shared quantum-alarm intake gate for cross-domain message registration doors
 /// (`AccountState::register_relayed_cross_domain_message` and
@@ -1097,7 +1095,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
     /// # Errors
@@ -1167,7 +1164,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         };
         state.load_from_storage()?;
         Ok(state)
@@ -1247,7 +1243,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -1404,7 +1399,6 @@ impl AccountState {
             // restored rather than started fresh; a snapshot from before the
             // field existed restores as empty, which is what it was.
             proof_market: snapshot.proof_market.clone().unwrap_or_default(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -6287,10 +6281,6 @@ impl AccountState {
         if !self.proof_market.is_empty() {
             final_hasher.update(b"proof_market_v1");
             final_hasher.update(self.proof_market.root());
-        }
-        if !self.unification.is_empty() {
-            final_hasher.update(b"unification_v1");
-            final_hasher.update(self.unification.state_root());
         }
         if !self.bns_registry.is_empty() {
             final_hasher.update(b"bns_v1");

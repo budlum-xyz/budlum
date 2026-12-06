@@ -1316,6 +1316,9 @@ pub enum DaFraudKind {
 }
 
 /// Signed DA fraud proof bundle evaluated by [`verify_da_fraud_proof`].
+///
+/// WIRING: the input of [`verify_da_fraud_proof`], the dispute door for DA
+/// committee slashing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaFraudProof {
     pub header: DaHeader,
@@ -1324,6 +1327,9 @@ pub struct DaFraudProof {
 }
 
 /// Deterministic slashable attribution emitted when [`verify_da_fraud_proof`] succeeds.
+///
+/// WIRING: the result of [`verify_da_fraud_proof`], read by the caller that
+/// slashes the named signers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaFraudVerdict {
     pub height: u64,

@@ -10,7 +10,7 @@ DeEd|0|0
 Developer OS|0|0
 Filiz (faucet)|1|12
 Filiz (leader election)|11|221
-Fotosentez|6|14
+Fotosentez|3|11
 GT-1|0|0
 Gonca|0|0
 Graft|2|5

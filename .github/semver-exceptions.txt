@@ -24,6 +24,17 @@ AccountState::distribute_block_fees | removed with the unused EIP-1559 fee previ
 Transaction::fee_bid | removed with the unused EIP-1559 fee preview | pull request #247
 chain::fee_market | module removed; `PPM_DENOMINATOR` now lives in `registry::params` | pull request #247
 
+# The unification ledger is removed: it sat in the account state root and
+# carried merchant credits, solver bonds and spend reservations that no block
+# transaction ever wrote. Collateral and credit stay in the account state and
+# the settlement records; quote, route, composition and storage resolution
+# remain as read-only computation behind the RPC doors.
+AccountState::unification | field removed with the unification ledger; it never changed under any transaction | pull request #247
+unification::UnificationLedger | removed with its solver, reservation and storage-deal records (AnchoredDomainState, SolverBondRecord, BondedLiquidityQuote, SolverSlashReceipt, AtomicStorageDeal, CrossDomainWriteAuthority, SpendReservationRequest, CrossDomainSpendReservation, UnificationExecutionError) | pull request #247
+UnifiedStorageFabric::register_owned_object | owner-locked writer removed; its only caller was the removed ledger | pull request #247
+UnifiedStorageFabric::bind_owned_bns_name | owner-locked writer removed; its only caller was the removed ledger | pull request #247
+StorageFabricError::UnauthorizedOwner | variant removed with the owner locks | pull request #247
+
 # PR12 intentional breakages: every entry is a security hardening fix
 # that changes a public API before mainnet, approved by the corresponding
 # BLG decision recorded on PR #9's decision comment (decision). The 0.x line
