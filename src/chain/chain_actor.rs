@@ -273,6 +273,11 @@ pub enum ChainCommand {
     ),
     /// The LDF trust a client without a node starts from.
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
+    /// The account policy of one address, if it has opened one.
+    GetAuthPolicy(
+        Address,
+        oneshot::Sender<Option<crate::account_abstraction::auth_policy::AccountPolicy>>,
+    ),
     /// The export proof of one checkpoint for a target chain profile.
     GetLdfExportProof(
         u64,
@@ -1626,6 +1631,17 @@ impl ChainHandle {
     pub async fn get_ldf_trust(&self) -> Option<budlum_types::ldf::LdfTrust> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetLdfTrust(tx)).await;
+        rx.await.ok()
+    }
+
+    /// The account policy of `address`. The outer `None` means the actor did
+    /// not answer; the inner one that the account has no policy yet.
+    pub async fn get_auth_policy(
+        &self,
+        address: Address,
+    ) -> Option<Option<crate::account_abstraction::auth_policy::AccountPolicy>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetAuthPolicy(address, tx)).await;
         rx.await.ok()
     }
 
@@ -3369,6 +3385,15 @@ impl ChainActor {
                 }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetAuthPolicy(address, tx) => {
+                    let _ = tx.send(
+                        self.blockchain
+                            .state
+                            .auth_policies
+                            .policy(&address)
+                            .cloned(),
+                    );
                 }
                 ChainCommand::GetLdfExportProof(height, profile, tx) => {
                     let _ = tx.send(self.blockchain.ldf_export_proof(height, profile));

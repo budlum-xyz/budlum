@@ -3186,6 +3186,48 @@ mod rpc_tests {
     }
 
     #[tokio::test]
+    async fn get_auth_policy_ok_reports_the_devices_and_version() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+        let root =
+            crate::crypto::key_derivation::RootSecret::derive(&[0x71; 32], "").expect("root");
+        let device = root
+            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .expect("device");
+        let account = Address::from(device.address);
+        let keys = device.signer.keys();
+        blockchain
+            .state
+            .auth_policies
+            .authorize(&account, &keys, 0, 45262)
+            .expect("open the policy");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let empty = server
+            .get_auth_policy(format!("0x{}", "09".repeat(32)))
+            .await
+            .expect("an account without a policy answers null");
+        assert!(empty.is_null());
+        let policy = server
+            .get_auth_policy(format!("0x{}", hex::encode(account.as_bytes())))
+            .await
+            .expect("policy read");
+        assert_eq!(policy["version"], 0);
+        assert_eq!(policy["devices"][0]["next_leaf"], 1);
+        assert_eq!(policy["ed25519"], hex::encode(keys.ed25519));
+    }
+
+    #[tokio::test]
+    async fn get_auth_policy_refused_for_a_short_address() {
+        let (server, _chain) = setup().await;
+        let refused = server
+            .get_auth_policy("0x1234".into())
+            .await
+            .expect_err("a short address must be refused");
+        assert_eq!(refused.code(), -32602);
+    }
+
+    #[tokio::test]
     async fn gas_price_ok_reports_the_base_fee() {
         let (server, chain) = setup().await;
         let price = server.gas_price().await.expect("gas price");

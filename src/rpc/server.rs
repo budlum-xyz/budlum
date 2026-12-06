@@ -2701,6 +2701,41 @@ impl BudlumApiServer for RpcServer {
         Ok(Self::account_proof_to_json(&bundle, &opening, height))
     }
 
+    async fn get_auth_policy(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean_addr = address.strip_prefix("0x").unwrap_or(&address);
+        let addr = Address::from_hex(clean_addr).map_err(|e| {
+            ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
+        })?;
+        let policy = self.chain.get_auth_policy(addr).await.ok_or_else(|| {
+            ErrorObjectOwned::owned(-32603, "Account policy unavailable", None::<()>)
+        })?;
+        let Some(policy) = policy else {
+            return Ok(serde_json::Value::Null);
+        };
+        let devices: Vec<serde_json::Value> = policy
+            .devices
+            .iter()
+            .map(|(digest, state)| {
+                serde_json::json!({
+                    "digest": hex::encode(digest),
+                    "row": state.device.row,
+                    "root": hex::encode(state.device.root),
+                    "next_leaf": state.next_leaf,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "version": policy.version,
+            "ed25519": hex::encode(policy.ed25519),
+            "ml_dsa_87_digest": hex::encode(policy.ml_dsa_87_digest),
+            "root_digest": hex::encode(policy.root_digest),
+            "devices": devices,
+        }))
+    }
+
     async fn send_raw_transaction(&self, tx: Transaction) -> Result<String, ErrorObjectOwned> {
         if let Err(e) = crate::network::protocol::NetworkMessage::validate_tx_size(&tx) {
             return Err(ErrorObjectOwned::owned(

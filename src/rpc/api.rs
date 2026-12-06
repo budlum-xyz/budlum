@@ -39,6 +39,13 @@ pub trait BudlumApi {
         address: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The account policy of one address: its keys, devices with their next
+    /// leaf, and the version a root-signed change must name. `null` until the
+    /// account's first policy-signed transaction or policy change.
+    #[method(name = "bud_getAuthPolicy")]
+    async fn get_auth_policy(&self, address: String)
+        -> Result<serde_json::Value, ErrorObjectOwned>;
+
     #[method(name = "bud_sendRawTransaction")]
     async fn send_raw_transaction(&self, tx: Transaction) -> Result<String, ErrorObjectOwned>;
 

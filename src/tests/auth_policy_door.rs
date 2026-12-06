@@ -191,3 +191,51 @@ fn the_root_alone_recovers_an_account_whose_devices_are_lost() {
     admit_and_apply(&mut state, &transfer(&mut replacement, to, 0, 0)).unwrap();
     assert_eq!(state.get_balance(&to), 10);
 }
+
+/// The wallet's own path: the account's device carries the root-signed
+/// change itself. On an account that never transacted the carrier's
+/// signature opens the policy first, so the change names version 0 and
+/// carries no opening keys.
+#[test]
+fn a_device_carries_its_own_policy_change_on_a_fresh_account() {
+    let root = RootSecret::derive(&[0x71; 32], "").unwrap();
+    let mut first = device(&root, 0);
+    let mut second = device(&root, 2);
+    let account = Address::from(first.address);
+    let to = Address::from([7u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&account, 100 * FEE);
+
+    let mut change = AuthPolicyTx {
+        account,
+        opening: None,
+        change: PolicyChange::AddDevice(DeviceRecord::of(&second.signer.keys().device)),
+        root_key: first.root_public_key.clone(),
+        root_signature: Vec::new(),
+    };
+    change.root_signature = policy::sign_root(
+        first.root_seed.as_slice(),
+        &change.change_digest(DEFAULT_CHAIN_ID, 0),
+    )
+    .unwrap();
+    let mut door = Transaction::new_with_chain_id(
+        account,
+        Address::zero(),
+        0,
+        FEE,
+        0,
+        vec![],
+        DEFAULT_CHAIN_ID,
+        TransactionType::AuthPolicy(Box::new(change)),
+    );
+    door.sign_v9(&mut first.signer, 0, &[0; 32]).unwrap();
+    admit_and_apply(&mut state, &door).unwrap();
+    let policy = state.auth_policies.policy(&account).expect("opened");
+    assert_eq!(policy.devices.len(), 2);
+    assert_eq!(policy.version, 1);
+
+    // The new device spends from its own leaf 0, the carrier from leaf 1.
+    admit_and_apply(&mut state, &transfer(&mut second, to, 1, 0)).unwrap();
+    admit_and_apply(&mut state, &transfer(&mut first, to, 2, 1)).unwrap();
+    assert_eq!(state.get_balance(&to), 20);
+}

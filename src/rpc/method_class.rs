@@ -78,6 +78,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getBalance", Public, Read),
     row("bud_getNonce", Public, Read),
     row("bud_getAccountProof", Public, Read),
+    row("bud_getAuthPolicy", Public, Read),
     row("bud_sendRawTransaction", Public, TxSubmit),
     // A bundle is one composite witness over several V7 bodies: it is the
     // same door as `bud_sendRawTransaction`, admitting members instead of one
