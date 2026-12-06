@@ -4884,6 +4884,11 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u8(out, 16);
             encode_bud_content_id(content, out);
         }
+        BudTx::SetCatalog { tag, object } => {
+            put_u8(out, 17);
+            put_fixed(out, tag);
+            put_fixed(out, object);
+        }
     }
 }
 

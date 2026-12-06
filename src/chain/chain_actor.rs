@@ -221,6 +221,7 @@ pub enum ChainCommand {
         object: [u8; 32],
         segment: u64,
         items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        persist: bool,
         reply: oneshot::Sender<Result<usize, String>>,
     },
     BudGetSymbols {
@@ -1370,13 +1371,16 @@ impl ChainHandle {
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Verify and store node-local B.U.D. custody symbols against live consensus roots.
+    /// Verify node-local B.U.D. custody symbols against live consensus roots
+    /// and keep them in the bounded cache; `persist` also writes them to
+    /// disk, for the shares this node holds itself.
     pub async fn bud_store_verified_symbols(
         &self,
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
         items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        persist: bool,
     ) -> Result<Result<usize, String>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -1385,6 +1389,7 @@ impl ChainHandle {
                 object,
                 segment,
                 items,
+                persist,
                 reply,
             })
             .await
@@ -3256,11 +3261,12 @@ impl ChainActor {
                     object,
                     segment,
                     items,
+                    persist,
                     reply,
                 } => {
                     let res = self
                         .blockchain
-                        .store_verified_bud_symbols(&holder, &object, segment, &items);
+                        .admit_bud_symbols(&holder, &object, segment, &items, persist);
                     let _ = reply.send(res);
                 }
                 ChainCommand::BudGetSymbols {

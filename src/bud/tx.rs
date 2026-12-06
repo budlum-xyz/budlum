@@ -135,6 +135,14 @@ pub enum BudTx {
         /// The public content.
         content: ContentId,
     },
+    /// Point the signer's wallet catalog at its latest catalog object.
+    /// Signed by the owner of the object; the first setter of a tag owns it.
+    SetCatalog {
+        /// The catalog tag the wallet derives from its data root.
+        tag: [u8; 32],
+        /// The latest catalog object, a sealed object the signer owns.
+        object: ObjectKey,
+    },
     /// Pay on-chain for a G8 validator fallback decode receipt (`bud_storageGetContent`).
     PayFallbackView {
         /// Target public object commitment.
@@ -179,6 +187,8 @@ pub enum Applied {
     Replaced(ObjectKey),
     /// On-chain paid fallback view receipt recorded.
     PaidFallbackView,
+    /// The wallet catalog pointer moved.
+    CatalogSet,
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -344,6 +354,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => registry
             .record_paid_view(signer, object, receipt_id, amount_atoms, epoch)
             .map(|()| Applied::PaidFallbackView),
+        BudTx::SetCatalog { tag, object } => registry
+            .set_catalog(tag, signer, &object, epoch)
+            .map(|()| Applied::CatalogSet),
     }
 }
 

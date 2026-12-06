@@ -1,0 +1,587 @@
+//! A wallet's data: the Data Root, the keys under it, and the catalog.
+//!
+//! The Data Root is `KDF(seed, "bud/data-root/v1")` over the wallet's
+//! 32-byte seed (the entropy its 24 words encode). It is the root of the data
+//! keys only and grants no spending authority, so data recovery can be handed
+//! to guardians, a read-only device can be given data access, and data keys
+//! rotate apart from spending keys. Under it:
+//!
+//! | key | derivation |
+//! |---|---|
+//! | content key | `KDF(data root, device ‖ object index)`, one per object |
+//! | catalog tag | `KDF(data root, "catalog-tag")`, where the chain points at the latest catalog |
+//! | catalog key | `KDF(data root, "catalog-key")`, the content key of every catalog version |
+//! | receive seed | `KDF(data root, "receive")`, the seed of the X-Wing pair others seal grants to |
+//! | vault key | `KDF(data root, passphrase)`, for a folder a stolen seed alone does not open |
+//!
+//! The device id enters the content key, so two devices never hand out the
+//! same object index under one key.
+//!
+//! The catalog says what is where: the objects (index, commitment, name,
+//! kind, derivation path), the grants given and received. It is itself a
+//! sealed B.U.D. object, and each version names the previous one in BOF-1's
+//! `prev_object`. Every device writes only its own append-only log, and
+//! [`Catalog::merge`] is deterministic: the same logs give the same catalog
+//! on every device, in any order of merging. The chain keeps one pointer per
+//! catalog tag (`BudTx::SetCatalog`), so a new device holding only the seed
+//! derives the tag, reads the pointer, opens the catalog and reaches every
+//! object.
+//!
+//! KDF is the length-prefixed SHA-256 of [`hash_fields_bytes`]; the wallet
+//! core derives the same bytes, and the vectors in the tests pin them.
+
+use super::bof1::{Flags, Object};
+use super::content_id::ContentKey;
+use super::meter::Meter;
+use super::registry::ObjectKey;
+use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
+use crate::core::hash::hash_fields_bytes;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroize;
+
+/// Domain of the Data Root.
+pub const DATA_ROOT_TAG: &[u8] = b"bud/data-root/v1";
+/// Domain of an object's content key.
+pub const CONTENT_KEY_TAG: &[u8] = b"bud/content-key/v1";
+/// Domain of the catalog tag.
+pub const CATALOG_TAG_TAG: &[u8] = b"bud/catalog-tag/v1";
+/// Domain of the catalog key.
+pub const CATALOG_KEY_TAG: &[u8] = b"bud/catalog-key/v1";
+/// Domain of the receive seed.
+pub const RECEIVE_SEED_TAG: &[u8] = b"bud/receive/v1";
+/// Domain of a vault key.
+pub const VAULT_KEY_TAG: &[u8] = b"bud/vault-key/v1";
+
+/// The catalog format version this module writes and reads.
+pub const CATALOG_VERSION: u16 = 1;
+
+/// The most operations one catalog carries across all devices.
+pub const MAX_CATALOG_OPS: usize = 1 << 20;
+
+/// The root of a wallet's data keys. Zeroed on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DataRoot([u8; 32]);
+
+impl core::fmt::Debug for DataRoot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DataRoot(..)")
+    }
+}
+
+impl Drop for DataRoot {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl DataRoot {
+    /// The Data Root of a wallet seed: the 32-byte entropy of its words.
+    #[must_use]
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(hash_fields_bytes(&[DATA_ROOT_TAG, seed]))
+    }
+
+    /// The content key of object `index` written by `device`.
+    #[must_use]
+    pub fn content_key(&self, device: u32, index: u64) -> ContentKey {
+        ContentKey(hash_fields_bytes(&[
+            CONTENT_KEY_TAG,
+            &self.0,
+            &device.to_le_bytes(),
+            &index.to_le_bytes(),
+        ]))
+    }
+
+    /// The tag the chain's catalog pointer is kept under.
+    #[must_use]
+    pub fn catalog_tag(&self) -> [u8; 32] {
+        hash_fields_bytes(&[CATALOG_TAG_TAG, &self.0])
+    }
+
+    /// The content key every catalog version is sealed under. Each version
+    /// draws its own salt, so versions share no AEAD key or nonce.
+    #[must_use]
+    pub fn catalog_key(&self) -> ContentKey {
+        ContentKey(hash_fields_bytes(&[CATALOG_KEY_TAG, &self.0]))
+    }
+
+    /// The seed of the X-Wing pair others seal grants to.
+    #[must_use]
+    pub fn receive_seed(&self) -> [u8; 32] {
+        hash_fields_bytes(&[RECEIVE_SEED_TAG, &self.0])
+    }
+
+    /// The secret whose reveal revokes the grant `(nft_id, grant_nonce)`.
+    /// The row stores only its lock; the owner rederives it from the seed.
+    #[must_use]
+    pub fn revoke_secret(&self, nft_id: &[u8; 32], grant_nonce: &[u8; 32]) -> [u8; 32] {
+        super::keys::derive_grant_revoke_secret(&self.0, nft_id, grant_nonce)
+    }
+
+    /// The key of a vault opened by `passphrase` on top of the seed.
+    #[must_use]
+    pub fn vault_key(&self, passphrase: &[u8]) -> ContentKey {
+        ContentKey(hash_fields_bytes(&[VAULT_KEY_TAG, &self.0, passphrase]))
+    }
+}
+
+/// How an object is seen on chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EntryVisibility {
+    /// Sealed: the owner and whoever holds a grant open it.
+    Sealed,
+    /// Public: anyone reads it.
+    Public,
+}
+
+/// One object of the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    /// The device that wrote it.
+    pub device: u32,
+    /// Its index on that device: with the device, the derivation path of
+    /// its content key. Unused for a public object.
+    pub index: u64,
+    /// The object commitment.
+    pub object: ObjectKey,
+    /// The name the user gave it.
+    pub name: String,
+    /// What it holds, as a media type (`text/plain`, `image/png`, ...).
+    pub kind: String,
+    /// Sealed or public.
+    pub visibility: EntryVisibility,
+    /// The content length in bytes.
+    pub len: u64,
+    /// The `SocialFi` NFT minted over it, if any.
+    pub nft: Option<u64>,
+}
+
+/// One grant the wallet gave or received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogGrant {
+    /// The unlinkable grant tag.
+    pub grant_tag: [u8; 32],
+    /// The object it opens.
+    pub object: ObjectKey,
+    /// A note the user keeps: whom it was given to, or who gave it.
+    pub note: String,
+    /// The last epoch it holds.
+    pub until_epoch: u64,
+}
+
+/// One operation of a device's log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CatalogOp {
+    /// An object was added.
+    Add(CatalogEntry),
+    /// An object left the wallet (deleted, or expired and let go).
+    Remove {
+        /// The object.
+        object: ObjectKey,
+    },
+    /// An object was replaced by another holding the same or new content
+    /// (`publish`, `reseal`, a rebind): the entry moves to the new object.
+    Move {
+        /// The object before.
+        from: ObjectKey,
+        /// The entry after.
+        to: CatalogEntry,
+    },
+    /// A grant was given.
+    GrantGiven(CatalogGrant),
+    /// A grant was received.
+    GrantReceived(CatalogGrant),
+    /// A grant was revoked.
+    GrantRevoked {
+        /// The grant tag.
+        grant_tag: [u8; 32],
+    },
+}
+
+/// Why a catalog does not open or does not take an operation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogError {
+    /// The sealed catalog object did not open.
+    #[error("the catalog object does not open: {0:?}")]
+    Seal(SealBudError),
+    /// The plaintext is not a catalog of this version.
+    #[error("the catalog bytes are malformed")]
+    Malformed,
+    /// More operations than [`MAX_CATALOG_OPS`].
+    #[error("the catalog holds more operations than it may")]
+    TooLarge,
+}
+
+/// The wallet catalog: one append-only log per device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// Format version.
+    pub version: u16,
+    /// Each device's log, in the order the device wrote it.
+    pub logs: BTreeMap<u32, Vec<CatalogOp>>,
+}
+
+/// What [`Catalog::view`] folds the logs into.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogView {
+    /// The objects the wallet holds, by commitment.
+    pub entries: BTreeMap<ObjectKey, CatalogEntry>,
+    /// Grants given and not revoked, by tag.
+    pub given: BTreeMap<[u8; 32], CatalogGrant>,
+    /// Grants received and not revoked, by tag.
+    pub received: BTreeMap<[u8; 32], CatalogGrant>,
+}
+
+impl Catalog {
+    /// An empty catalog.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            version: CATALOG_VERSION,
+            logs: BTreeMap::new(),
+        }
+    }
+
+    /// Append `op` to `device`'s log.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::TooLarge`] past [`MAX_CATALOG_OPS`].
+    pub fn append(&mut self, device: u32, op: CatalogOp) -> Result<(), CatalogError> {
+        if self.op_count() >= MAX_CATALOG_OPS {
+            return Err(CatalogError::TooLarge);
+        }
+        self.logs.entry(device).or_default().push(op);
+        Ok(())
+    }
+
+    fn op_count(&self) -> usize {
+        self.logs.values().map(Vec::len).sum()
+    }
+
+    /// The next object index of `device`: one past the highest it used.
+    #[must_use]
+    pub fn next_index(&self, device: u32) -> u64 {
+        self.logs
+            .values()
+            .flatten()
+            .filter_map(|op| match op {
+                CatalogOp::Add(e) | CatalogOp::Move { to: e, .. } if e.device == device => {
+                    Some(e.index.saturating_add(1))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Merge `other` into this catalog. A device's log only grows, so the
+    /// longer of two logs is kept when one extends the other. Two logs of
+    /// one device that diverged (the device wrote from two stale copies)
+    /// keep their common prefix, then the operations of both, ordered by
+    /// their canonical bytes, without repeats. The result does not depend
+    /// on the order of merging.
+    pub fn merge(&mut self, other: &Self) {
+        for (device, theirs) in &other.logs {
+            let ours = self.logs.entry(*device).or_default();
+            if theirs.starts_with(ours) {
+                ours.clone_from(theirs);
+                continue;
+            }
+            if ours.starts_with(theirs) {
+                continue;
+            }
+            let common = ours
+                .iter()
+                .zip(theirs.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut tail: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for op in ours.iter().skip(common).chain(theirs.iter().skip(common)) {
+                if let Ok(bytes) = serde_json::to_vec(op) {
+                    tail.insert(bytes);
+                }
+            }
+            ours.truncate(common);
+            ours.extend(
+                tail.iter()
+                    .filter_map(|bytes| serde_json::from_slice::<CatalogOp>(bytes).ok()),
+            );
+        }
+    }
+
+    /// Fold every log into what the wallet holds. Devices fold in id order,
+    /// each log in its own order.
+    #[must_use]
+    pub fn view(&self) -> CatalogView {
+        let mut view = CatalogView::default();
+        for op in self.logs.values().flatten() {
+            match op {
+                CatalogOp::Add(e) => {
+                    view.entries.insert(e.object, e.clone());
+                }
+                CatalogOp::Remove { object } => {
+                    view.entries.remove(object);
+                }
+                CatalogOp::Move { from, to } => {
+                    view.entries.remove(from);
+                    view.entries.insert(to.object, to.clone());
+                }
+                CatalogOp::GrantGiven(g) => {
+                    view.given.insert(g.grant_tag, g.clone());
+                }
+                CatalogOp::GrantReceived(g) => {
+                    view.received.insert(g.grant_tag, g.clone());
+                }
+                CatalogOp::GrantRevoked { grant_tag } => {
+                    view.given.remove(grant_tag);
+                    view.received.remove(grant_tag);
+                }
+            }
+        }
+        view
+    }
+
+    /// The canonical bytes of the catalog.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Malformed`] if the catalog does not serialize.
+    pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
+        serde_json::to_vec(self).map_err(|_| CatalogError::Malformed)
+    }
+
+    /// Parse [`Self::encode`]'s bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Malformed`] for bytes of another shape or version,
+    /// [`CatalogError::TooLarge`] past [`MAX_CATALOG_OPS`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
+        let catalog: Self = serde_json::from_slice(bytes).map_err(|_| CatalogError::Malformed)?;
+        if catalog.version != CATALOG_VERSION {
+            return Err(CatalogError::Malformed);
+        }
+        if catalog.op_count() > MAX_CATALOG_OPS {
+            return Err(CatalogError::TooLarge);
+        }
+        Ok(catalog)
+    }
+
+    /// Seal this catalog as a BOF-1 object under the catalog key, naming
+    /// `prev` (the previous version) in `prev_object`. `salt` must be fresh
+    /// random bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError`] if the catalog does not serialize or seal.
+    pub fn seal(
+        &self,
+        root: &DataRoot,
+        salt: [u8; SEAL_SALT_LEN],
+        prev: Option<ObjectKey>,
+    ) -> Result<Object, CatalogError> {
+        let bytes = self.encode()?;
+        let mut object =
+            seal_object(&bytes, &root.catalog_key(), salt).map_err(CatalogError::Seal)?;
+        if let Some(prev) = prev {
+            object.header.flags = Flags::from_byte(Flags::SEALED | Flags::LIVE)
+                .map_err(|_| CatalogError::Malformed)?;
+            object.header.prev_object = Some(prev);
+        }
+        Ok(object)
+    }
+
+    /// Open a sealed catalog object with the wallet's Data Root. Returns the
+    /// catalog and the previous version it names.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Seal`] for a wrong root or tampered object,
+    /// [`CatalogError::Malformed`] for a plaintext that is not a catalog.
+    pub fn open(
+        object: &Object,
+        root: &DataRoot,
+    ) -> Result<(Self, Option<ObjectKey>), CatalogError> {
+        let mut meter = Meter::for_object(
+            object
+                .header
+                .payload_len
+                .saturating_mul(8)
+                .saturating_add(1 << 20),
+        );
+        let bytes = open_sealed_object(object, &root.catalog_key(), &mut meter)
+            .map_err(CatalogError::Seal)?;
+        Ok((Self::decode(&bytes)?, object.header.prev_object))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: [u8; 32] = [7u8; 32];
+
+    fn entry(device: u32, index: u64, b: u8) -> CatalogEntry {
+        CatalogEntry {
+            device,
+            index,
+            object: [b; 32],
+            name: format!("file-{b}"),
+            kind: "application/octet-stream".to_owned(),
+            visibility: EntryVisibility::Sealed,
+            len: u64::from(b) * 10,
+            nft: None,
+        }
+    }
+
+    /// The derivations are fixed bytes: the wallet core pins the same
+    /// vectors, so a key derived on a phone opens what a desktop sealed.
+    #[test]
+    fn the_key_hierarchy_is_pinned() {
+        let root = DataRoot::from_seed(&SEED);
+        assert_eq!(
+            hex::encode(root.0),
+            "022415355b76ee840c79d11b13a748b85a7373aea78eb466c85de35b5b1b5782"
+        );
+        assert_eq!(
+            hex::encode(root.content_key(1, 2).0),
+            "48d6685a987d67b8cbaf70cc7bb47338e9ad502bc979091c6c8f0445a91f2c77"
+        );
+        assert_eq!(
+            hex::encode(root.catalog_tag()),
+            "e3ed9fbcb480fbc146ad29e85ee564ea42fcd176c8b332fa1c0751575c84062d"
+        );
+        assert_eq!(
+            hex::encode(root.catalog_key().0),
+            "3e22241c0731cf4c8517c1d8814860a422ee3c400b9d5bdeff02df720fa7aeca"
+        );
+        assert_eq!(
+            hex::encode(root.receive_seed()),
+            "facd166ae198badb870a6893f884d9f23442554be59fbe2beacdce9ebe1b0968"
+        );
+        assert_eq!(
+            hex::encode(root.vault_key(b"pass").0),
+            "e867ed6c720204044b79e2fcc95c7959b3174a4d3de266c9a0d100b9e3144ffd"
+        );
+        assert_ne!(root.content_key(1, 2), root.content_key(2, 1));
+        assert_ne!(
+            DataRoot::from_seed(&[8u8; 32]).catalog_tag(),
+            root.catalog_tag()
+        );
+        assert_eq!(format!("{root:?}"), "DataRoot(..)");
+    }
+
+    #[test]
+    fn a_catalog_seals_names_its_previous_version_and_opens_with_the_seed_alone() {
+        let root = DataRoot::from_seed(&SEED);
+        let mut cat = Catalog::new();
+        cat.append(1, CatalogOp::Add(entry(1, 0, 3))).unwrap();
+        let first = cat.seal(&root, [1u8; 32], None).unwrap();
+        assert!(first.header.prev_object.is_none());
+        let encoded = first.encode().unwrap();
+
+        cat.append(1, CatalogOp::Add(entry(1, 1, 4))).unwrap();
+        let second = cat.seal(&root, [2u8; 32], Some([9u8; 32])).unwrap();
+        let second_bytes = second.encode().unwrap();
+        assert_eq!(second.header.prev_object, Some([9u8; 32]));
+
+        // Another device holding only the seed opens it.
+        let again = DataRoot::from_seed(&SEED);
+        let parsed = Object::decode(&second_bytes, &mut Meter::for_object(1 << 20)).unwrap();
+        let (opened, prev) = Catalog::open(&parsed, &again).unwrap();
+        assert_eq!(opened, cat);
+        assert_eq!(prev, Some([9u8; 32]));
+        assert_eq!(opened.view().entries.len(), 2);
+        assert_eq!(opened.next_index(1), 2);
+        assert_eq!(opened.next_index(5), 0);
+
+        let parsed_first = Object::decode(&encoded, &mut Meter::for_object(1 << 20)).unwrap();
+        let wrong = DataRoot::from_seed(&[8u8; 32]);
+        assert!(matches!(
+            Catalog::open(&parsed_first, &wrong),
+            Err(CatalogError::Seal(_))
+        ));
+    }
+
+    #[test]
+    fn merging_is_deterministic_and_order_free() {
+        let mut base = Catalog::new();
+        base.append(1, CatalogOp::Add(entry(1, 0, 1))).unwrap();
+
+        let mut a = base.clone();
+        a.append(1, CatalogOp::Add(entry(1, 1, 2))).unwrap();
+        a.append(2, CatalogOp::Add(entry(2, 0, 3))).unwrap();
+        let mut b = base.clone();
+        b.append(1, CatalogOp::Remove { object: [1u8; 32] })
+            .unwrap();
+        b.append(3, CatalogOp::Add(entry(3, 0, 4))).unwrap();
+
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.logs.len(), 3);
+        // Device 1 diverged: its common prefix is kept and both tails follow.
+        assert_eq!(ab.logs[&1].len(), 3);
+        assert_eq!(ab.logs[&1][0], base.logs[&1][0]);
+
+        // A log that only extends another replaces it.
+        let mut ext = base.clone();
+        ext.merge(&a);
+        assert_eq!(ext.logs[&1], a.logs[&1]);
+        let mut same = a.clone();
+        same.merge(&base);
+        assert_eq!(same, a);
+    }
+
+    #[test]
+    fn the_view_follows_moves_removals_and_revocations() {
+        let mut cat = Catalog::new();
+        cat.append(1, CatalogOp::Add(entry(1, 0, 1))).unwrap();
+        cat.append(1, CatalogOp::Add(entry(1, 1, 2))).unwrap();
+        let mut moved = entry(1, 2, 5);
+        moved.visibility = EntryVisibility::Public;
+        cat.append(
+            1,
+            CatalogOp::Move {
+                from: [1u8; 32],
+                to: moved.clone(),
+            },
+        )
+        .unwrap();
+        cat.append(1, CatalogOp::Remove { object: [2u8; 32] })
+            .unwrap();
+        let grant = CatalogGrant {
+            grant_tag: [6u8; 32],
+            object: [5u8; 32],
+            note: "to a friend".to_owned(),
+            until_epoch: 9,
+        };
+        cat.append(1, CatalogOp::GrantGiven(grant.clone())).unwrap();
+        let view = cat.view();
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[&[5u8; 32]], moved);
+        assert_eq!(view.given[&[6u8; 32]], grant);
+        cat.append(
+            1,
+            CatalogOp::GrantRevoked {
+                grant_tag: [6u8; 32],
+            },
+        )
+        .unwrap();
+        assert!(cat.view().given.is_empty());
+        assert_eq!(cat.next_index(1), 3);
+
+        let bytes = cat.encode().unwrap();
+        assert_eq!(Catalog::decode(&bytes).unwrap(), cat);
+        let mut other = cat.clone();
+        other.version = 2;
+        assert_eq!(
+            Catalog::decode(&other.encode().unwrap()),
+            Err(CatalogError::Malformed)
+        );
+    }
+}

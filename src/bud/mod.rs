@@ -38,6 +38,7 @@
 pub mod access_tiering;
 pub mod app_bundle;
 pub mod bof1;
+pub mod client;
 pub mod compression_context;
 pub mod content_gateway;
 pub mod content_id;
@@ -76,6 +77,7 @@ pub mod varint;
 pub mod video;
 pub mod view;
 pub mod volume;
+pub mod wallet_data;
 
 pub use access_tiering::{
     AccessTier, AccessTierTracker, TierTransition, COLD_DWELL_FOR_ARCHIVE_SECS, COLD_MAX_ACCESSES,

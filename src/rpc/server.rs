@@ -2565,7 +2565,7 @@ impl RpcServer {
                     if !items.is_empty() {
                         let _ = self
                             .chain
-                            .bud_store_verified_symbols(holder, target_key, seg, items)
+                            .bud_store_verified_symbols(holder, target_key, seg, items, true)
                             .await;
                     }
                 }
@@ -8790,6 +8790,13 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storagePrepareRenew", request).await
     }
 
+    async fn storage_get_catalog(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetCatalog", request).await
+    }
+
     async fn storage_get_nft_object(
         &self,
         request: serde_json::Value,
@@ -8804,71 +8811,93 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageGetGrant", request).await
     }
 
-    async fn storage_store_verified_symbols(
+    async fn storage_put_symbols(
         &self,
-        holder: String,
-        object: String,
-        segment: u64,
-        items: Vec<serde_json::Value>,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.require_operator("bud_storageStoreVerifiedSymbols")?;
-        let holder = parse_hex32_field(&holder, "holder")?;
-        let object = parse_hex32_field(&object, "object")?;
+        let field = |name: &str| -> Result<[u8; 32], ErrorObjectOwned> {
+            let raw = request
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        -32602,
+                        format!("missing hex string `{name}`"),
+                        None::<()>,
+                    )
+                })?;
+            parse_hex32_field(raw, name)
+        };
+        let holder = field("holder")?;
+        let object = field("object")?;
+        let segment = request
+            .get("segment")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let raw_items = request
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| ErrorObjectOwned::owned(-32602, "missing array `items`", None::<()>))?;
         let max_items =
             usize::try_from(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST).unwrap_or(64);
-        if items.is_empty() || items.len() > max_items {
+        if raw_items.is_empty() || raw_items.len() > max_items {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 format!("items length must be within 1..={max_items}"),
                 None::<()>,
             ));
         }
-        let mut decoded = Vec::with_capacity(items.len());
-        for raw in items {
-            let item: crate::bud::symbol_protocol::VerifiedSymbolItem = serde_json::from_value(raw)
-                .map_err(|e| {
+        let mut items = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            let item: crate::bud::symbol_protocol::VerifiedSymbolItem =
+                serde_json::from_value(raw.clone()).map_err(|e| {
                     ErrorObjectOwned::owned(
                         -32602,
                         format!("Invalid VerifiedSymbolItem JSON: {e}"),
                         None::<()>,
                     )
                 })?;
-            decoded.push(item);
+            items.push(item);
         }
+        // The holder's own node persists its share. Any other node checks the
+        // items, keeps them in its bounded cache for readers and relays them
+        // to the holder, which checks them again before it keeps them.
+        let holder_peer = match self.chain.validator_peer_id(holder).await {
+            Ok(Some(bytes)) => crate::network::bud_protocol::ed25519_key_to_peer_id(&bytes).ok(),
+            _ => None,
+        };
+        let own = holder_peer.is_some_and(|peer| peer == self.node.peer_id);
         let stored = self
             .chain
-            .bud_store_verified_symbols(holder, object, segment, decoded.clone())
+            .bud_store_verified_symbols(holder, object, segment, items.clone(), own)
             .await
             .map_err(|_| bud_actor_unavailable())?
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        let mut remote_pushed: Option<usize> = None;
-        let mut remote_error: Option<String> = None;
-        if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
-            if let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes) {
-                if peer_id != self.node.peer_id {
-                    match self
-                        .node
-                        .bud_push_custody(
-                            peer_id,
-                            crate::network::bud_protocol::BudCustodyRequest {
-                                holder,
-                                object,
-                                segment,
-                                items: decoded,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(count) => remote_pushed = Some(count),
-                        Err(err) => remote_error = Some(err),
-                    }
-                }
+        let mut relayed: Option<usize> = None;
+        let mut relay_error: Option<String> = None;
+        if let Some(peer_id) = holder_peer.filter(|_| !own) {
+            match self
+                .node
+                .bud_push_custody(
+                    peer_id,
+                    crate::network::bud_protocol::BudCustodyRequest {
+                        holder,
+                        object,
+                        segment,
+                        items,
+                    },
+                )
+                .await
+            {
+                Ok(count) => relayed = Some(count),
+                Err(err) => relay_error = Some(err),
             }
         }
         Ok(serde_json::json!({
             "stored": stored,
-            "remote_pushed": remote_pushed,
-            "remote_error": remote_error,
+            "persisted": own,
+            "relayed": relayed,
+            "relay_error": relay_error,
             "holder": hex::encode(holder),
             "object": hex::encode(object),
             "segment": segment,

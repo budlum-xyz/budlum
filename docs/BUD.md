@@ -492,20 +492,43 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | method | answers |
 |---|---|
 | `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
-| `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight |
+| `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
 | `bud_storageGetCustody` | what one validator holds |
 | `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
 | `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
 | `bud_storageGetNftObject` | the record an NFT names |
+| `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |
 | `bud_storageGetText` | a line range of public text, at most 10 000 lines |
 | `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
 
-Writes are ordinary signed transactions (`BudTx`). The upload-gateway session
-methods, `bud_storageFetchBundle` and `bud_storageAuditRepairSymbol` are
-node-local and not served on the public RPC. The node never assembles frames
+Writes are ordinary signed transactions (`BudTx`). Shares reach their holders
+through `bud_storagePutSymbols` (`{"holder", "object", "segment", "items"}`,
+1 to 64 symbols each with its custody proof): every item is checked against
+the live, paid record and the rule-drawn holder before it is kept. The
+holder's own node persists its share; any other node keeps it in its bounded
+cache and relays it to the holder, which checks it again. The upload-gateway
+session methods, `bud_storageFetchBundle` and `bud_storageAuditRepairSymbol`
+are node-local and not served on the public RPC.
+
+### Client SDK and the wallet's data
+
+`src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and
+`seal` code (and seal) an object on the device, `share_items` cuts each
+holder's share with its proofs, `open_view` checks fetched symbols against the
+record and decodes them, `grant` builds a grant row and its capsule.
+
+`src/bud/wallet_data.rs` holds the key hierarchy under the Data Root
+(`KDF(seed, "bud/data-root/v1")`, which grants no spending authority): one
+content key per `(device, object index)`, the catalog tag and key, the receive
+seed and vault keys. The catalog is a sealed object listing the wallet's
+objects and grants; each version names the previous one in `prev_object`,
+every device appends only to its own log, and merging is deterministic.
+`BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
+only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
+catalog and reaches every object. The node never assembles frames
 of an object for a viewer and never holds a sealed object's plaintext: coding
 and sealing happen on the client. `every_storage_method_is_answered_by_the_storage_service`
 (`src/rpc/method_class.rs`) holds the declared set equal to the service's.

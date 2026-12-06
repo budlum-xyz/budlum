@@ -10808,6 +10808,25 @@ impl Blockchain {
         segment: u64,
         items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
     ) -> Result<usize, String> {
+        self.admit_bud_symbols(holder, object, segment, items, true)
+    }
+
+    /// Verify every item against `self.state.bud` and keep it in the bounded
+    /// node-local cache; with `persist`, also write it to `self.storage`.
+    /// A node persists only the shares it holds itself: symbols it relays
+    /// for another holder stay in the bounded cache.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::store_verified_bud_symbols`].
+    pub fn admit_bud_symbols(
+        &mut self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
+        persist: bool,
+    ) -> Result<usize, String> {
         let (live_key, _) = self
             .state
             .bud
@@ -10817,7 +10836,7 @@ impl Blockchain {
             .bud_symbols
             .insert_verified(&self.state.bud, holder, &live_key, segment, items)
             .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
-        if let Some(ref store) = self.storage {
+        if let Some(ref store) = self.storage.as_ref().filter(|_| persist) {
             store
                 .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
                 .map_err(|e| format!("failed to persist verified symbols: {e}"))?;

@@ -2164,20 +2164,22 @@ mod rpc_tests {
             .map(|item| serde_json::to_value(item).unwrap())
             .collect();
 
-        // Public listener refuses operator-only symbol admission (`require_operator` -> -32004).
-        let denied_pub = pub_server
-            .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, full_json.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(denied_pub.code(), -32004);
-
-        // Tampered symbol fails Merkle proof check on operator admission.
+        // A share is delivered on the public listener; a tampered symbol fails
+        // its Merkle proof and nothing is kept.
         let mut tampered = full_items.clone();
         tampered[0].symbol.data[70] ^= 0xFF;
         let tampered_json = vec![serde_json::to_value(&tampered[0]).unwrap()];
         assert_eq!(
-            op_server
-                .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, tampered_json)
+            pub_server
+                .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": tampered_json}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        assert_eq!(
+            pub_server
+                .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": []}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2194,15 +2196,17 @@ mod rpc_tests {
             -32000
         );
 
-        // Admit both verified shares via Operator listener.
-        let stored_full = op_server
-            .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, full_json)
+        // Deliver both verified shares on the public listener. Neither holder
+        // is this node, so the shares stay in the bounded cache, unpersisted.
+        let stored_full = pub_server
+            .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": full_json}))
             .await
             .unwrap();
         assert_eq!(stored_full["stored"], count_a);
+        assert_eq!(stored_full["persisted"], false);
         assert_eq!(
             op_server
-                .storage_store_verified_symbols(mob_hex, pub_hex.clone(), 0, mob_json)
+                .storage_put_symbols(serde_json::json!({"holder": mob_hex, "object": pub_hex.clone(), "segment": 0, "items": mob_json}))
                 .await
                 .unwrap()["stored"],
             count_b
@@ -2464,7 +2468,7 @@ mod rpc_tests {
             )
             .unwrap();
 
-        let (op_server, chain) = setup_with_blockchain(bc).await;
+        let (_op_server, chain) = setup_with_blockchain(bc).await;
         let pub_node = Node::new(chain.clone()).unwrap();
         let pub_server = RpcServer::with_security_and_mode(
             chain,
@@ -2512,30 +2516,21 @@ mod rpc_tests {
         let obj_hex = format!("0x{}", hex::encode(sealed_key));
         let grant_hex = format!("0x{}", hex::encode(grant_tag));
 
-        op_server
-            .storage_store_verified_symbols(
-                holder_a_hex.clone(),
-                obj_hex.clone(),
-                0,
-                items_a
-                    .iter()
-                    .map(|i| serde_json::to_value(i).unwrap())
-                    .collect(),
-            )
-            .await
-            .unwrap();
-        op_server
-            .storage_store_verified_symbols(
-                holder_b_hex.clone(),
-                obj_hex.clone(),
-                0,
-                items_b
-                    .iter()
-                    .map(|i| serde_json::to_value(i).unwrap())
-                    .collect(),
-            )
-            .await
-            .unwrap();
+        for (holder_hex, items) in [(&holder_a_hex, &items_a), (&holder_b_hex, &items_b)] {
+            let items: Vec<serde_json::Value> = items
+                .iter()
+                .map(|i| serde_json::to_value(i).unwrap())
+                .collect();
+            pub_server
+                .storage_put_symbols(serde_json::json!({
+                    "holder": holder_hex,
+                    "object": obj_hex.clone(),
+                    "segment": 0,
+                    "items": items,
+                }))
+                .await
+                .unwrap();
+        }
 
         // Bob resolves the NFT metadata and reads his unlinkable grant row over RPC.
         let nft_obj = pub_server

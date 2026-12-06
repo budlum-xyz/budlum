@@ -8031,6 +8031,7 @@ impl Node {
                                                 object,
                                                 segment,
                                                 request.items,
+                                                true,
                                             )
                                             .await
                                     } else {

@@ -889,6 +889,24 @@ pub fn prepare_sealed_upload(
         ));
     }
     let object = super::seal::seal_object(content, content_key, salt)?;
+    prepare_sealed_object(&object, profile, symbols_per_segment)
+}
+
+/// Code an already sealed BOF-1 object for upload: its record, symbols and
+/// segment roots. [`prepare_sealed_upload`] seals and calls this; a wallet
+/// catalog sets its `prev_object` link between the two.
+///
+/// # Errors
+///
+/// [`PipelineError`] for an object that is not sealed or a coding error.
+pub fn prepare_sealed_object(
+    object: &Object,
+    profile: &Profile,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    if !object.header.is_sealed() {
+        return Err(PipelineError::ContentMismatch);
+    }
     let content_id = ContentId {
         kind: super::content_id::ContentIdKind::Sealed,
         digest: object.header.content_digest,

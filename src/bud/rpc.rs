@@ -9,7 +9,8 @@
 //! * Chain reads: `bud_storageGetObject`, `bud_storageGetPlacement`,
 //!   `bud_storageGetCustody`, `bud_storageGetGrant` (the 112-byte row and its
 //!   status), `bud_storageGetLineage` (an NFT's lineage chain, checked),
-//!   `bud_storageGetNftObject` (the record an NFT names).
+//!   `bud_storageGetNftObject` (the record an NFT names),
+//!   `bud_storageGetCatalog` (where a wallet's catalog stands).
 //! * Planning: `bud_storagePlan` (the canonical layout, fault base,
 //!   placement epoch and fee for a length, standalone and as a delta).
 //! * Symbols and paid public decode: `bud_storageGetSymbols`,
@@ -51,6 +52,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetGrant",
     "bud_storageGetLineage",
     "bud_storageGetNftObject",
+    "bud_storageGetCatalog",
     "bud_storagePlan",
     "bud_storageGetSymbols",
     "bud_storageGetContent",
@@ -292,7 +294,13 @@ impl BudRpcService {
                 let Some((live_key, _)) = registry.resolve_live_object(&key) else {
                     return Ok(registry.query_json(&BudQuery::Object(key)));
                 };
-                let mut val = registry.query_json(&BudQuery::Placement(live_key));
+                // With `segment`, the shares of that segment: each holder's
+                // first ESI and count, and the object's roots, which is what
+                // an uploader cuts shares by and a reader fetches by.
+                let mut val = match params.get("segment").and_then(Value::as_u64) {
+                    Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
+                    None => registry.query_json(&BudQuery::Placement(live_key)),
+                };
                 if live_key != key {
                     if let Some(map) = val.as_object_mut() {
                         map.insert(
@@ -477,6 +485,10 @@ impl BudRpcService {
                 }))
             }
             "bud_storageGetNftObject" => Self::nft_object(params, view),
+            "bud_storageGetCatalog" => {
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                Ok(registry.query_json(&BudQuery::Catalog(tag)))
+            }
             "bud_storagePrepareBurn"
             | "bud_storagePrepareRenew"
             | "bud_storageGetGrant"

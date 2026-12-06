@@ -1464,6 +1464,14 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Where a wallet catalog stands: `{"tag"}` is the catalog tag a wallet
+    /// derives from its data root; null when no catalog was set.
+    #[method(name = "bud_storageGetCatalog")]
+    async fn storage_get_catalog(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The B.U.D. object an NFT names. `{"nft"}` is a `SocialFi` id (a number
     /// or its decimal string) or a 32-byte `NftId` in hex; null when unbound.
     #[method(name = "bud_storageGetNftObject")]
@@ -1480,15 +1488,15 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Operator-only local admission of Merkle-verified B.U.D. custody symbols.
-    /// Every item is verified against consensus `BudRegistry` roots before persistence.
-    #[method(name = "bud_storageStoreVerifiedSymbols")]
-    async fn storage_store_verified_symbols(
+    /// Deliver a holder's share: `{"holder", "object", "segment", "items"}`
+    /// with 1..=64 symbols, each with its custody proof. Every item is
+    /// checked against the live record and the rule-drawn holder before it
+    /// is kept. A node persists the shares it holds itself and relays the
+    /// others to their holder.
+    #[method(name = "bud_storagePutSymbols")]
+    async fn storage_put_symbols(
         &self,
-        holder: String,
-        object: String,
-        segment: u64,
-        items: Vec<serde_json::Value>,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Validators that offer a relay.

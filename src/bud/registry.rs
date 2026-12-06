@@ -407,6 +407,9 @@ pub struct StoragePlan {
     pub placement_epoch: u64,
     /// The lifetime priced.
     pub lifetime_epochs: u64,
+    /// The symbols every segment commits: the repair space the chain's
+    /// parameters set, which a registered record must carry.
+    pub symbols_per_segment: u32,
 }
 
 /// One object.
@@ -446,6 +449,19 @@ impl ObjectEntry {
                 .any(|f| matches!(f, HolderFlag::Lost { .. }))
             && self.custody.renewals.iter().all(|r| r.acked)
     }
+}
+
+/// Where a wallet's catalog stands: the catalog tag, derived from the
+/// wallet's data root, to its owner and the latest catalog object. A new
+/// device holding only the seed derives the tag and reads the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CatalogPointer {
+    /// The account that set the pointer first; only it moves the pointer.
+    pub owner: Address,
+    /// The latest catalog object, a sealed object the owner registered.
+    pub object: ObjectKey,
+    /// The epoch the pointer last moved.
+    pub epoch: u64,
 }
 
 /// On-chain record of a paid G8 fallback decode authorization.
@@ -567,6 +583,8 @@ pub enum BudQuery {
     /// The live shares of one segment of one object, with the object's
     /// roots: what a reader fetches symbols by.
     Segment(ObjectKey, u64),
+    /// A wallet catalog's pointer by its catalog tag.
+    Catalog([u8; 32]),
 }
 
 /// What a registration did.
@@ -619,6 +637,9 @@ pub struct BudRegistry {
     /// Verified on-chain paid G8 fallback view receipts (`receipt_id -> record`).
     #[serde(with = "crate::core::map_keys")]
     paid_views: BTreeMap<[u8; 32], PaidViewRecord>,
+    /// Wallet catalog pointers by catalog tag.
+    #[serde(with = "crate::core::map_keys")]
+    catalogs: BTreeMap<[u8; 32], CatalogPointer>,
     /// The chain's B.U.D. parameters, from genesis and governance.
     params: BudParams,
     /// The custodian directory of the current epoch.
@@ -662,6 +683,8 @@ struct FlatRegistry {
     #[serde(default)]
     paid_views: Vec<([u8; 32], PaidViewRecord)>,
     #[serde(default)]
+    catalogs: Vec<([u8; 32], CatalogPointer)>,
+    #[serde(default)]
     params: BudParams,
     #[serde(default)]
     directory: Directory,
@@ -696,6 +719,7 @@ impl From<BudRegistry> for FlatRegistry {
             validator_quotas: r.validator_quotas.into_iter().collect(),
             replacements: r.replacements.into_iter().collect(),
             paid_views: r.paid_views.into_iter().collect(),
+            catalogs: r.catalogs.into_iter().collect(),
             params: r.params,
             directory: r.directory,
             snapshots: r.snapshots.into_iter().collect(),
@@ -728,6 +752,7 @@ impl From<FlatRegistry> for BudRegistry {
             validator_quotas: f.validator_quotas.into_iter().collect(),
             replacements: f.replacements.into_iter().collect(),
             paid_views: f.paid_views.into_iter().collect(),
+            catalogs: f.catalogs.into_iter().collect(),
             params: f.params,
             directory: f.directory,
             snapshots: f.snapshots.into_iter().collect(),
@@ -1079,6 +1104,8 @@ impl BudRegistry {
             symbols_per_holder,
             placement_epoch: epoch.saturating_add(self.params.placement.seed_lag_epochs),
             lifetime_epochs,
+            symbols_per_segment: super::pipeline::committed_symbols(&profile, &self.params)
+                .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?,
         })
     }
 
@@ -1266,6 +1293,58 @@ impl BudRegistry {
             cur = rep.new;
         }
         None
+    }
+
+    /// Point the catalog `tag` at `object`, a live sealed object `signer`
+    /// owns. The first setter owns the pointer; only it moves it later.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownObject`] for an object that is not live,
+    /// [`RegistryError::NotAuthorized`] for an object another account owns
+    /// or a pointer another account set, and [`RegistryError::BadRecord`]
+    /// for a public object (a catalog is sealed) or a zero tag.
+    pub fn set_catalog(
+        &mut self,
+        tag: [u8; 32],
+        signer: Address,
+        object: &ObjectKey,
+        epoch: u64,
+    ) -> Result<(), RegistryError> {
+        if tag == [0u8; 32] {
+            return Err(RegistryError::BadRecord("zero catalog tag"));
+        }
+        let (live_key, entry) = self
+            .resolve_live_object(object)
+            .ok_or(RegistryError::UnknownObject)?;
+        if entry.owner != signer {
+            return Err(RegistryError::NotAuthorized);
+        }
+        if entry.record.content_id.kind != ContentIdKind::Sealed {
+            return Err(RegistryError::BadRecord("a catalog is a sealed object"));
+        }
+        if self
+            .catalogs
+            .get(&tag)
+            .is_some_and(|ptr| ptr.owner != signer)
+        {
+            return Err(RegistryError::NotAuthorized);
+        }
+        self.catalogs.insert(
+            tag,
+            CatalogPointer {
+                owner: signer,
+                object: live_key,
+                epoch,
+            },
+        );
+        Ok(())
+    }
+
+    /// The catalog pointer of `tag`.
+    #[must_use]
+    pub fn catalog(&self, tag: &[u8; 32]) -> Option<&CatalogPointer> {
+        self.catalogs.get(tag)
     }
 
     /// Record an on-chain G8 paid fallback decode authorization for a public object.
@@ -3780,6 +3859,9 @@ impl BudRegistry {
                     serde_json::json!({
                         "commitment": hex::encode(key),
                         "status": "live",
+                        "owner": hex::encode(o.owner),
+                        // The whole record, as a reader decodes and checks it.
+                        "record": serde_json::to_value(&o.record).unwrap_or(serde_json::Value::Null),
                         "content_digest": hex::encode(o.record.content_id.digest),
                         "content_len": o.record.content_id.len,
                         "sealed": o.record.content_id.kind == ContentIdKind::Sealed,
@@ -3951,6 +4033,18 @@ impl BudRegistry {
                     "earned_custody_rewards": self.validator_custody_credit(validator),
                     "objects": objects,
                 })
+            }
+            BudQuery::Catalog(tag) => {
+                self.catalogs
+                    .get(tag)
+                    .map_or(serde_json::Value::Null, |ptr| {
+                        serde_json::json!({
+                            "tag": hex::encode(tag),
+                            "owner": hex::encode(ptr.owner),
+                            "object": hex::encode(ptr.object),
+                            "epoch": ptr.epoch,
+                        })
+                    })
             }
             BudQuery::Segment(key, segment) => {
                 let Some(o) = self.objects.get(key) else {
@@ -4192,6 +4286,15 @@ impl BudRegistry {
                 &pv.amount_atoms.to_le_bytes(),
                 &pv.paid_at_epoch.to_le_bytes(),
                 &[u8::from(pv.consumed)],
+            ]);
+        }
+        for (tag, ptr) in &self.catalogs {
+            fold(&[
+                b"catalog",
+                tag,
+                &ptr.owner,
+                &ptr.object,
+                &ptr.epoch.to_le_bytes(),
             ]);
         }
         // Parameters and the custody directory are consensus state. Each
