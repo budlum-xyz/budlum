@@ -9,7 +9,6 @@
 //! Economic behaviour.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::chain::fee_market::PPM_DENOMINATOR;
 use crate::core::chain_config::FIXED_POINT_SCALE;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +27,9 @@ use serde::{Deserialize, Serialize};
 /// gives the two slashing sites one place to read it from without touching a
 /// consensus-critical layout.
 pub const LIVENESS_JAIL_EPOCHS: u64 = 7;
+
+/// Parts-per-million scale of every `_ppm` parameter: `1_000_000` is the whole.
+pub const PPM_DENOMINATOR: u64 = 1_000_000;
 
 /// Reserved `.bud` labels and `budlum.xyz` infrastructure subdomains.
 ///

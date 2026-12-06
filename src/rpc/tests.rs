@@ -2982,7 +2982,7 @@ mod rpc_tests {
     /// fails: the proportional cut alone is 1% of the amount.
     #[tokio::test]
     async fn estimate_gas_quotes_the_proportional_transfer_fee() {
-        use crate::chain::fee_market::PPM_DENOMINATOR;
+        use crate::registry::params::PPM_DENOMINATOR;
 
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);

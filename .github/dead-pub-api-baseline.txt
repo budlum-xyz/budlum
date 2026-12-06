@@ -64,7 +64,6 @@ src/chain/chain_actor.rs:apply_snapshot
 src/chain/chain_actor.rs:get_ai_request
 src/chain/chain_actor.rs:get_domain_height
 src/chain/chain_actor.rs:get_storage_deals
-src/chain/fee_market.rs:next_base_fee
 src/chain/finality.rs:is_checkpoint_height
 src/chain/genesis.rs:with_bud_tokenomics_params
 src/chain/genesis.rs:with_validator
@@ -72,7 +71,6 @@ src/chain/snapshot.rs:save_snapshot
 src/core/account.rs:add_role
 src/core/account.rs:clear_dirty
 src/core/account.rs:dirty_account_count
-src/core/account.rs:distribute_block_fees
 src/core/account.rs:effective_stake
 src/core/account.rs:init_genesis
 src/core/account.rs:is_ai_operator

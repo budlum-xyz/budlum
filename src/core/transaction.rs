@@ -2577,18 +2577,6 @@ impl Transaction {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec())
     }
-    #[must_use]
-    pub const fn fee_bid(&self) -> crate::chain::fee_market::FeeBid {
-        crate::chain::fee_market::FeeBid {
-            max_fee: if self.max_fee == 0 {
-                self.fee
-            } else {
-                self.max_fee
-            },
-            priority_fee: self.priority_fee,
-        }
-    }
-
     /// Consensus-charged fee in the flat-fee protocol.
     ///
     /// `max_fee` and `priority_fee` remain signed wire-compatibility fields;

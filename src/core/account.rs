@@ -900,10 +900,6 @@ pub struct AccountState {
     pub current_block_entropy: [u8; 32],
     pub governance: GovernanceState,
     pub base_fee: u64,
-    /// Legacy EIP-1559 preview records. Not part of live flat-fee settlement.
-    /// NOT included in `calculate_state_root` - this is an audit log, not
-    /// Consensus state. Overwritten each block (not appended).
-    pub fee_distributions: Vec<crate::chain::fee_market::FeeDistribution>,
     pub(crate) dirty_accounts: HashSet<Address>,
     pub(crate) keys_dirty: bool,
     cached_leaves: Vec<[u8; 32]>,
@@ -1077,7 +1073,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1148,7 +1143,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1229,7 +1223,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1371,7 +1364,6 @@ impl AccountState {
             pool_deposit_rows: snapshot.pool_deposit_rows.clone().unwrap_or_default(),
             settlement: snapshot.settlement.clone().unwrap_or_default(),
             base_fee: snapshot.base_fee,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -2514,39 +2506,6 @@ impl AccountState {
             self.spendable_balance(&tx.from),
             TxAuthority::Inline,
         )
-    }
-
-    /// Legacy EIP-1559 distribution preview retained for API compatibility.
-    ///
-    /// This method is deliberately side-effect free. The live flat-fee protocol
-    /// Rejects `priority_fee`, and `Executor::apply_block_checked` is the only
-    /// Authority that credits `fee - metabolic_burn` to the block producer.
-    pub fn distribute_block_fees(
-        &mut self,
-        _proposer: &Address,
-        _treasury: Option<&Address>,
-        txs: &[&Transaction],
-    ) -> Vec<crate::chain::fee_market::FeeDistribution> {
-        let mut distributions = Vec::with_capacity(txs.len());
-        let treasury_rate = crate::chain::fee_market::DEFAULT_TREASURY_RATE_PPM;
-
-        for tx in txs {
-            let bid = tx.fee_bid();
-            // Gas_used defaults to 1 for simple tx (fee is flat, not gas-based)
-            let gas_used = 1u64;
-
-            if let Ok(dist) = crate::chain::fee_market::distribute_fee(
-                bid,
-                self.base_fee,
-                gas_used,
-                treasury_rate,
-            ) {
-                distributions.push(dist);
-            }
-        }
-
-        self.fee_distributions = distributions.clone();
-        distributions
     }
 
     /// Hold the ML-DSA-65 half of a V7 validator transaction to the key the
@@ -7268,48 +7227,6 @@ mod tests {
         assert!(err.contains("max_fee == fee"));
     }
 
-    #[test]
-    fn legacy_eip_preview_has_no_balance_side_effects() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let distributions = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(distributions.len(), 1);
-        assert_eq!(distributions[0].base_fee_burned, 10);
-        assert_eq!(distributions[0].priority_fee_to_proposer, 5);
-        assert_eq!(state.get_balance(&proposer), 0);
-    }
-
-    #[test]
-    fn legacy_eip_preview_cannot_mint_tip() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let proposer_before = state.get_balance(&proposer);
-        let _ = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(state.get_balance(&proposer), proposer_before);
-    }
-
-    /// A start-up add must not reset a slashed validator to an
-    /// active one with stake 1.
     #[test]
     fn ensure_validator_keeps_a_stored_validator() {
         let validator = test_addr_from_byte(9u8);

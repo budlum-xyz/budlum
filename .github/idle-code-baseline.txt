@@ -396,14 +396,6 @@ src/chain/chain_actor.rs	fn	fund_development_account
 src/chain/chain_actor.rs	fn	get_ai_request
 src/chain/chain_actor.rs	fn	get_domain_height
 src/chain/chain_actor.rs	fn	get_storage_deals
-src/chain/fee_market.rs	const	DEFAULT_BASE_FEE_MAX_CHANGE_DENOMINATOR
-src/chain/fee_market.rs	const	DEFAULT_ELASTICITY_MULTIPLIER
-src/chain/fee_market.rs	const	DEFAULT_TARGET_GAS
-src/chain/fee_market.rs	enum	FeeError
-src/chain/fee_market.rs	fn	effective_fee
-src/chain/fee_market.rs	fn	next_base_fee
-src/chain/fee_market.rs	struct	EffectiveFee
-src/chain/fee_market.rs	struct	FeeMarketParams
 src/chain/finality.rs	const	BLS_RFC9380_ACTIVATION_EPOCH
 src/chain/finality.rs	fn	hash_pop_to_g1
 src/chain/finality.rs	fn	is_checkpoint_height
@@ -474,7 +466,6 @@ src/core/account.rs	fn	bond_storage_operator
 src/core/account.rs	fn	circulating_supply
 src/core/account.rs	fn	clear_dirty
 src/core/account.rs	fn	dirty_account_count
-src/core/account.rs	fn	distribute_block_fees
 src/core/account.rs	fn	effective_stake
 src/core/account.rs	fn	has_consensus_keys
 src/core/account.rs	fn	has_role

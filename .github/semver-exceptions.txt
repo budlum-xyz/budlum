@@ -16,11 +16,13 @@
 # Note: comment lines in this file DO NOT AFFECT the gate; only non-comment
 # lines count as exceptions (see scripts/check-semver.sh).
 #
-# EIP-1559 fee distribution (step G): a new public method.
-# AccountState::distribute_block_fees - fee distribution at block finalization.
-# cargo-semver-checks detects that a new method was added; on this 0.x version
-# line a minor addition is accepted. Approval: STATUS_ONLINE 2026-07-21.
-AccountState::distribute_block_fees | EIP-1559 fee distribution wiring (step G) - a new public method wired into block finalization | STATUS_ONLINE 2026-07-21 approval
+# The EIP-1559 fee preview is removed: the flat fee settled by
+# `Executor::apply_block_checked` is the only fee mechanism, and a second one
+# that nothing calls is not kept for compatibility on a network that has not
+# launched. cargo-semver-checks reports the removed items as missing.
+AccountState::distribute_block_fees | removed with the unused EIP-1559 fee preview; the flat fee is the only fee mechanism | pull request #247
+Transaction::fee_bid | removed with the unused EIP-1559 fee preview | pull request #247
+chain::fee_market | module removed; `PPM_DENOMINATOR` now lives in `registry::params` | pull request #247
 
 # PR12 intentional breakages: every entry is a security hardening fix
 # that changes a public API before mainnet, approved by the corresponding

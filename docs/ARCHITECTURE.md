@@ -43,7 +43,7 @@
 - [33. Validator lifecycle: multi-role architecture](#33-validator-lifecycle-multi-role-architecture)
 - [34. Pollen data rights lifecycle](#34-pollen-data-rights-lifecycle)
 - [35. Relayer policy layer](#35-relayer-policy-layer)
-- [36. Fee market (EIP-1559)](#36-fee-market-eip-1559)
+- [36. Fee settlement](#36-fee-settlement)
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
 - [38. DeEd content manifest architecture](#38-deed-content-manifest-architecture)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
@@ -882,13 +882,11 @@ flowchart TD
     TotalBud --> CapCheck
   end
 
-  subgraph sg46[Fee market -EIP-1559]
+  subgraph sg46[Flat fee]
 
-    BaseFee[block base_fee] --> Adjust[±12.5% based on gas usage]
-    Adjust --> NewBase[block N base_fee]
-    Tx2[Transaction] --> Effective["effective_fee = min max_fee base_fee+priority"]
-    Effective --> Burn2[base_fee portion burned]
-    Effective --> Tip[priority_fee -> proposer]
+    Tx2[Transaction] --> Flat["fee >= required fee"]
+    Flat --> Burn2[1% burned]
+    Flat --> Producer2[remainder to the block producer]
   end
 ```
 
@@ -1282,21 +1280,20 @@ flowchart LR
   Slashing --> WrongRelay[Wrong-relay -> 100%]
 ```
 
-## 36. Fee market (EIP-1559)
+## 36. Fee settlement
 
 ```mermaid
 flowchart LR
-  Block[Block base_fee] --> Calc[next_base_fee calculation]
-  Calc --> Adjustment[±12.5% adjustment based on gas usage]
-  Adjustment --> BaseFee[Block N base_fee]
-  Tx[Transaction] --> Bid["FeeBid: max_fee + max_priority_fee"]
-  Bid --> Effective["effective_fee = min(max_fee, base_fee + priority)"]
-  Effective --> Check["effective_fee >= base_fee?"]
-  Check -->|yes| Accept[Accepted]
-  Check -->|no| Reject["Rejected, underpriced"]
-  Accept --> Burn[base_fee burned]
-  Accept --> Tip[priority_fee -> proposer]
+  Tx[Transaction] --> Fee["fee: flat, max_fee == fee"]
+  Fee --> Check["fee >= required fee (base fee + transfer cut)?"]
+  Check -->|no| Reject[Rejected]
+  Check -->|yes| Apply["Executor::apply_block_checked"]
+  Apply --> Burn["1% burned"]
+  Apply --> App["application share, for app-bound transactions"]
+  Apply --> Producer["remainder to the block producer"]
 ```
+
+The flat fee is the only fee mechanism. There is no base-fee auction and no priority tip.
 
 ## 37. AI execution proof pipeline
 

@@ -124,7 +124,6 @@ pub mod pollen_ai_data_rights;
 #[cfg(test)]
 pub mod pow_light_client;
 pub mod privacy_ai_execution;
-pub mod private_transfer_fee_market;
 #[cfg(test)]
 pub mod proptest_core;
 #[cfg(test)]
