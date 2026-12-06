@@ -8,6 +8,7 @@ pub mod hcle {
     pub use super::filiz::{
         chain_for_network, eligibility_output, FilizChain as LeaderChain,
         FilizRegistration as LeaderRegistration,
+        FILIZ_ACTIVATION_DELAY_EPOCHS as ACTIVATION_DELAY_EPOCHS,
     };
 }
 pub mod handoff;

@@ -1910,7 +1910,8 @@ fn send_signed(
     Ok(r.as_str().map_or_else(|| r.to_string(), str::to_string))
 }
 
-/// `bud validator join`: `Stake`, then `RegisterConsensusKeys`.
+/// `bud validator join`: `Stake`, then `RegisterConsensusKeys`, then the
+/// registration of the key set's own leader chain.
 fn run_validator_join(
     rpc_url: &str,
     key_file: &std::path::Path,
@@ -1952,6 +1953,10 @@ fn run_validator_join(
     // RbfFeeTooLow. The stake is awaited here, so what follows is built on the
     // state it leaves.
     wait_for_inclusion(rpc_url, &from, &staked, staking_nonce)?;
+    let keys_nonce = parse_rpc_u64(
+        &rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.clone()]))?,
+        "bud_getNonce",
+    )?;
     let registered = send_signed(
         rpc_url,
         &keys,
@@ -1961,8 +1966,31 @@ fn run_validator_join(
         ValidatorSigning::Enrol,
     )?;
     println!("consensus keys sent: {registered}");
+    // Leader election is the leader chain alone: a validator with no registered
+    // chain is never elected. The chain registered here is the one the node
+    // builds from this same key file when it is started without a seed file,
+    // so the reveal it opens matches the commitment on chain. It is sent once
+    // the keys are in a block: it is a validator transaction from a sender
+    // whose keys the binding gate must already know.
+    wait_for_inclusion(rpc_url, &from, &registered, keys_nonce)?;
+    let chain = keys
+        .leader_chain(chain_id)
+        .map_err(|e| format!("leader chain: {e}"))?;
+    let leader = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::RegisterFiliz {
+            commitment: chain.commitment(),
+            length: chain.length(),
+        },
+        ValidatorSigning::Auto,
+    )?;
+    println!("leader chain sent: {leader}");
     println!(
-        "validator {} is active from the next epoch once both are in a block",
+        "validator {} is active from the next epoch once both are in a block, and is elected \
+         three epochs after its leader chain lands",
         keys.address().to_hex()
     );
     Ok(())
@@ -2016,8 +2044,8 @@ fn run_validator_filiz(
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
     let seed = budlum_core::consensus::filiz::read_seed_file(seed_file)?;
     let chain_id = node_chain_id(rpc_url)?;
-    let chain = budlum_core::consensus::filiz::chain_for_network(keys.address().0, seed, chain_id)
-        .map_err(|e| format!("Filiz chain: {e:?}"))?;
+    let chain = budlum_core::consensus::hcle::chain_for_network(keys.address().0, seed, chain_id)
+        .map_err(|e| format!("leader chain: {e:?}"))?;
     let sent = send_signed(
         rpc_url,
         &keys,
@@ -2029,7 +2057,7 @@ fn run_validator_filiz(
         },
         ValidatorSigning::Auto,
     )?;
-    println!("Filiz registration sent: {sent}");
+    println!("leader chain registration sent: {sent}");
     println!(
         "the chain ({} links) is the leader-election proof three epochs after it lands",
         chain.length()

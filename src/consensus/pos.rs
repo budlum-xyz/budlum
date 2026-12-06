@@ -177,7 +177,7 @@ impl PoSEngine {
     ///
     /// The validator registered a chain this node does not hold, or the held
     /// chain does not open the registered commitment.
-    fn own_filiz_reveal(
+    fn own_leader_reveal(
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
@@ -674,7 +674,7 @@ impl PoSEngine {
                             )
                         });
                         let filiz_reveal =
-                            self.own_filiz_reveal(validator, epoch, block.chain_id)?;
+                            self.own_leader_reveal(validator, epoch, block.chain_id)?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -1635,6 +1635,45 @@ impl ConsensusEngine for PoSEngine {
 }
 #[cfg(test)]
 mod tests {
+
+    /// `bud validator join` registers the leader chain its key file derives,
+    /// and a node started on that key file without a seed file opens it: the
+    /// joiner is elected from the third epoch boundary, and never without the
+    /// registration.
+    #[test]
+    fn a_joiner_opens_the_leader_chain_its_key_file_registered() {
+        use crate::consensus::hcle::{LeaderRegistration, ACTIVATION_DELAY_EPOCHS};
+        let chain_id = crate::core::chain_config::Network::Devnet.chain_id().0;
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().expect("keys");
+        let address = keys.address();
+        let chain = keys.leader_chain(chain_id).expect("leader chain");
+        let mut registration = LeaderRegistration::default();
+        registration
+            .register(address.0, chain.commitment(), chain.length(), 0)
+            .expect("register");
+        let mut validator = crate::core::account::Validator::new(address, 1);
+        validator.filiz = Some(registration.clone());
+        let engine = PoSEngine::new(PoSConfig::default(), Some(keys));
+
+        assert!(matches!(
+            engine.own_leader_reveal(&validator, 0, chain_id),
+            Ok(None)
+        ));
+        let reveal = engine
+            .own_leader_reveal(&validator, ACTIVATION_DELAY_EPOCHS, chain_id)
+            .expect("the key file's chain opens the registered commitment")
+            .expect("active from the third boundary");
+        let commitment = registration
+            .at_epoch(ACTIVATION_DELAY_EPOCHS)
+            .expect("active commitment");
+        assert!(commitment.accepts(&reveal));
+
+        let bare = crate::core::account::Validator::new(address, 1);
+        assert!(matches!(
+            engine.own_leader_reveal(&bare, ACTIVATION_DELAY_EPOCHS, chain_id),
+            Ok(None)
+        ));
+    }
 
     /// A poisoned checkpoint lock must not read as "no checkpoint yet".
     ///

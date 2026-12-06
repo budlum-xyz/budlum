@@ -20,13 +20,14 @@
 //!    sync used to pass them. node2 opens no RPC, so its height is read from
 //!    its own `/metrics` inside the container.
 //! 7. Every one of the four validators produced at least one block: `PoS`
-//!    leadership rotates by VRF, it is not one node producing for everyone
-//!    .
+//!    leadership rotates by each validator's leader chain, it is not one node
+//!    producing for everyone.
 //! 8. `bud_getStatus.finalizedHeight` is above 0 and grows: finality
 //!    certificates form at the checkpoints.
 //! 9. A validator joins while the chain runs: node5, funded at genesis but
-//!    not in its validator set, sends `Stake` and `RegisterConsensusKeys`
-//!    with `bud validator join` and then produces a block of its own.
+//!    not in its validator set, sends `Stake`, `RegisterConsensusKeys` and
+//!    `RegisterFiliz` with `bud validator join` and then produces a block of
+//!    its own once its leader chain activates, three epochs after it lands.
 //! 10. A node stops, restarts and syncs: node3 is stopped while the others
 //!     keep producing, started again, and its tip reaches node1's.
 //!
@@ -451,7 +452,7 @@ pub fn producer_field(body: &str) -> Option<String> {
 
 fn step7_producers() -> Result<(), String> {
     println!(
-        "== [7/10] VRF leadership: each of the {VALIDATORS} validators produced a block (max 240 s) =="
+        "== [7/10] leader-chain leadership: each of the {VALIDATORS} validators produced a block (max 240 s) =="
     );
     let mut seen = std::collections::BTreeSet::new();
     let mut scanned = 0u64;
@@ -612,7 +613,7 @@ fn join_args() -> [&'static str; 14] {
 
 fn step9_join(root: &Path) -> Result<(), String> {
     println!(
-        "== [9/10] join: node5 bonds stake and registers its keys, then produces a block (max 240 s) =="
+        "== [9/10] join: node5 bonds stake and registers its keys and leader chain, then produces a block (max 360 s) =="
     );
     // The join runs inside node1's container against its own public RPC;
     // the key file sits on the read-only ceremony volume every node mounts.
@@ -645,7 +646,9 @@ fn step9_join(root: &Path) -> Result<(), String> {
         .and_then(|b| block_number(&b))
         .unwrap_or(0);
     let joined_at = scanned;
-    for _ in 0..120 {
+    // 360 s: the leader chain activates three epoch boundaries after it lands,
+    // and the joiner then needs slots of its own to win.
+    for _ in 0..180 {
         let tip = node1("bud_blockNumber")
             .ok()
             .and_then(|b| block_number(&b))
@@ -732,7 +735,7 @@ mod tests {
     fn reads_the_joined_address_and_compares_producers() {
         let hex = "ab".repeat(32);
         let output = format!(
-            "stake sent: 0x01\nconsensus keys sent: 0x02\nvalidator {hex} is active from the next epoch once both are in a block\n"
+            "stake sent: 0x01\nconsensus keys sent: 0x02\nleader chain sent: 0x03\nvalidator {hex} is active from the next epoch once both are in a block, and is elected three epochs after its leader chain lands\n"
         );
         assert_eq!(joined_address(&output), Some(hex.clone()));
         assert_eq!(joined_address("validator keys sent"), None);

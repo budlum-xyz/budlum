@@ -101,15 +101,19 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
      validator join --key-file ./secrets/testnet-validator.key --stake-bud 1000
    ```
 
-   This sends a `Stake` transaction and then a `RegisterConsensusKeys`
-   transaction, both signed with the validator's signing key. The replay
+   This sends a `Stake` transaction, a `RegisterConsensusKeys` transaction
+   and the registration of the leader chain the key file derives, each once
+   the one before it is in a block. The replay
    domain is the one `--signing-chain-id` names (45261 on testnet); `bud`
    refuses to sign without it and refuses to sign if the node answers with a
    different chain id. The keys are
    checked in block, including the proof of possession for the node's chain
    id.
-3. The validator is active from the next epoch and starts producing and
-   voting once its node runs with the same key file.
+3. The validator is active from the next epoch and votes once its node runs
+   with the same key file. Leader election is the leader chain alone: the
+   validator is elected from the third epoch boundary after that
+   registration lands. A node started with a separate leader-chain seed file
+   must register the chain of that seed instead (see `bud validator --help`).
 
 ## 7. Leave
 
