@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 const API_SOURCE: &str = include_str!("api.rs");
 
 /// The OpenRPC specification version the document follows.
+/// exposed for: clients and tests that check which version a node answers.
 pub const OPENRPC_VERSION: &str = "1.3.2";
 
 /// Where the committed copy of the document lives, from the repository root.

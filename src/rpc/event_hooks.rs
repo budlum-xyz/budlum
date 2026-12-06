@@ -1,7 +1,7 @@
 //! Event hooks: signed event notifications pushed to a backend.
 //!
 //! A backend that reacts to the chain should not have to poll it. A node
-//! started with [`EVENT_HOOK_URL_ENV`] posts every notification of one feed
+//! started with `BUDLUM_EVENT_HOOK_URL` posts every notification of one feed
 //! (`newHeads` or `finalizedHeads`, the same objects `bud_subscribe` sends)
 //! to that URL. Each delivery carries a `Budlum-Signature` header:
 //!
@@ -10,7 +10,7 @@
 //! ```
 //!
 //! The secret is shared between the node operator and the backend and is
-//! read from the owner-only file [`EVENT_HOOK_SECRET_FILE_ENV`] names; the
+//! read from the owner-only file `BUDLUM_EVENT_HOOK_SECRET_FILE` names; the
 //! backend checks the header with [`verify`] before acting, and refuses a
 //! timestamp outside its tolerance so a captured delivery cannot be replayed
 //! later. The hook only tells the backend what this node saw: a backend that
@@ -22,13 +22,13 @@ use crate::rpc::subscriptions::Feed;
 use std::time::Duration;
 
 /// The URL a node posts its event notifications to.
-pub const EVENT_HOOK_URL_ENV: &str = "BUDLUM_EVENT_HOOK_URL";
+const EVENT_HOOK_URL_ENV: &str = "BUDLUM_EVENT_HOOK_URL";
 /// The owner-only file holding the shared signing secret on its first line.
-pub const EVENT_HOOK_SECRET_FILE_ENV: &str = "BUDLUM_EVENT_HOOK_SECRET_FILE";
+const EVENT_HOOK_SECRET_FILE_ENV: &str = "BUDLUM_EVENT_HOOK_SECRET_FILE";
 /// The feed the hook follows: `finalizedHeads` (the default) or `newHeads`.
-pub const EVENT_HOOK_FEED_ENV: &str = "BUDLUM_EVENT_HOOK_FEED";
+const EVENT_HOOK_FEED_ENV: &str = "BUDLUM_EVENT_HOOK_FEED";
 /// The header a delivery's signature travels in.
-pub const SIGNATURE_HEADER: &str = "Budlum-Signature";
+const SIGNATURE_HEADER: &str = "Budlum-Signature";
 
 /// The shortest secret a hook accepts.
 const MIN_SECRET_LEN: usize = 16;
@@ -216,6 +216,9 @@ fn mac(secret: &[u8], timestamp: u64, body: &str) -> [u8; 32] {
 }
 
 /// The `Budlum-Signature` value of a delivery of `body` at `timestamp`.
+///
+/// exposed for: a backend or its tests building the header a delivery
+/// carries; the node signs every delivery with it.
 #[must_use]
 pub fn signature_header(secret: &[u8], timestamp: u64, body: &str) -> String {
     format!(

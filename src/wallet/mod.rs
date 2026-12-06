@@ -806,7 +806,7 @@ impl KeyFile {
     /// A file a password opens, a malformed envelope, a PRF output of
     /// another passkey (the tag fails), or an address the entropy does not
     /// derive.
-    pub fn open_with_passkey(&self, prf_output: &[u8; 32]) -> Result<[u8; 32], WalletError> {
+    fn open_with_passkey(&self, prf_output: &[u8; 32]) -> Result<[u8; 32], WalletError> {
         if self.kdf != PASSKEY_KDF_NAME
             || self.version != KEY_FILE_VERSION
             || self.cipher != CIPHER_NAME

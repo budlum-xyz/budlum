@@ -32,6 +32,78 @@ pub fn parse_bud_path(path: &str) -> Option<ObjectKey> {
     Some(key)
 }
 
+/// The scheme of a B.U.D. link: `bud://<commitment>` names an object,
+/// `bud://<name>.bud/<path>` a site.
+const BUD_SCHEME: &str = "bud://";
+
+/// The link door: `GET /open?uri=<bud link>`. A page that cannot know
+/// whether a native app is installed links here (or registers it for
+/// `web+bud:` with `navigator.registerProtocolHandler`), and the gateway
+/// redirects to the HTTP form of the link: a `bud://` link falls back to
+/// the gateway when no app takes it.
+pub const OPEN_PATH: &str = "/open";
+
+/// Where a `bud://` link falls back to on a gateway serving `suffix`:
+/// `/bud/<commitment>` for an object, `https://<label>.<suffix>/<path>` for
+/// a site. A browser hands a registered link over as `web+bud:` (often
+/// percent-encoded), which reads the same. `None` for anything else.
+///
+/// exposed for: wallets and pages that write the HTTP form of a link
+/// themselves; the gateway reaches it through [`open_redirect`].
+#[must_use]
+pub fn fallback_location(link: &str, suffix: &str) -> Option<String> {
+    let link = link.trim();
+    let rest = link
+        .strip_prefix(BUD_SCHEME)
+        .or_else(|| link.strip_prefix("web+bud://"))
+        .or_else(|| link.strip_prefix("web+bud:"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if path.contains("..") || path.contains('\\') {
+        return None;
+    }
+    if let Some(commitment) = parse_bud_path(&format!("{BUD_PATH_PREFIX}{authority}")) {
+        return path
+            .is_empty()
+            .then(|| format!("{BUD_PATH_PREFIX}{}", hex::encode(commitment)));
+    }
+    let name = authority.to_ascii_lowercase();
+    let label = name.strip_suffix(".bud")?;
+    if !crate::bns::registry::BnsRegistry::is_valid_name(&name) || suffix.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://{label}.{}/{path}",
+        suffix.trim_matches('.').to_ascii_lowercase()
+    ))
+}
+
+/// The redirect target of an `/open` request: the `uri` query value,
+/// percent-decoded, through [`fallback_location`].
+#[must_use]
+pub fn open_redirect(query: Option<&str>, suffix: &str) -> Option<String> {
+    let raw = query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("uri="))?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut iter = raw.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let hi = iter.next()?;
+            let lo = iter.next()?;
+            let pair = [hi, lo];
+            let hex = std::str::from_utf8(&pair).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    let link = String::from_utf8(bytes).ok()?;
+    fallback_location(&link, suffix)
+}
+
 /// The strong `ETag` of a commitment: the commitment itself, quoted.
 #[must_use]
 pub fn etag(commitment: &ObjectKey) -> String {
@@ -241,6 +313,37 @@ pub const fn range_status(range: ByteRange) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bud_link_falls_back_to_the_gateway() {
+        let c = "ab".repeat(32);
+        assert_eq!(
+            fallback_location(&format!("bud://{c}"), "budlum.xyz"),
+            Some(format!("/bud/{c}"))
+        );
+        assert_eq!(
+            fallback_location(&format!("web+bud://0x{c}"), "budlum.xyz"),
+            Some(format!("/bud/{c}"))
+        );
+        assert_eq!(
+            fallback_location("bud://Ayaz.bud/blog/post.html", "budlum.xyz"),
+            Some("https://ayaz.budlum.xyz/blog/post.html".to_string())
+        );
+        assert_eq!(
+            open_redirect(Some(&format!("uri=bud%3A%2F%2F{c}")), "budlum.xyz"),
+            Some(format!("/bud/{c}"))
+        );
+        // Not a link, a path out of the site, a path on an object, a bad name.
+        assert_eq!(fallback_location("https://example.com", "budlum.xyz"), None);
+        assert_eq!(fallback_location("bud://ayaz.bud/../x", "budlum.xyz"), None);
+        assert_eq!(
+            fallback_location(&format!("bud://{c}/x"), "budlum.xyz"),
+            None
+        );
+        assert_eq!(fallback_location("bud://NO NAME.bud", "budlum.xyz"), None);
+        assert_eq!(open_redirect(Some("uri=%zz"), "budlum.xyz"), None);
+        assert_eq!(open_redirect(None, "budlum.xyz"), None);
+    }
 
     #[test]
     fn the_path_names_one_nonzero_commitment_and_nothing_else() {

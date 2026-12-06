@@ -35,7 +35,8 @@
 //! - [`manifest`] is pure: a site manifest in, a resolved route out. The
 //!   traversal rule lives here and nowhere else.
 //! - [`content_path`] is pure: the `/bud/<commitment>` door, its `ETag`
-//!   and its range requests.
+//!   and its range requests, and the `/open` door a `bud://` link falls
+//!   back to when no native app takes it.
 //! - [`policy`] is pure: the response headers, the rate limiter and the block
 //!   list. A block list affects this gateway only; it never touches a chain
 //!   record.

@@ -1,4 +1,5 @@
 pub mod bud;
+pub mod dns_bind;
 pub mod offers;
 pub mod registry;
 pub mod smt;

@@ -1135,6 +1135,30 @@ enum BnsAction {
         #[arg(long, required = true)]
         name: String,
     },
+    /// Bind a DNS domain to a `.bud` name: list the domain in the name's
+    /// `dns` record and print the TXT record the domain's zone publishes.
+    /// The binding holds once both halves are in place.
+    DnsBind {
+        #[command(flatten)]
+        signer: V5Signer,
+        #[arg(long, required = true)]
+        name: String,
+        /// The DNS domain, e.g. `example.com`.
+        #[arg(long, required = true)]
+        domain: String,
+    },
+    /// Check a domain's binding: its `_budlum` TXT record (asked over
+    /// DNS-over-HTTPS) and the `dns` record of the BNS name it names.
+    DnsCheck {
+        #[arg(long, required = true)]
+        domain: String,
+        /// Require this BNS name; without it, the name the TXT record names.
+        #[arg(long)]
+        name: Option<String>,
+        /// The DNS-over-HTTPS resolver (JSON API) asked for the TXT record.
+        #[arg(long, default_value = "https://cloudflare-dns.com/dns-query")]
+        doh_url: String,
+    },
     /// Register a subdomain `<sub_label>.<parent>` under a live `.bud` name.
     /// A label that exists is refused; remove it first.
     SetSubdomain {
@@ -3718,6 +3742,108 @@ fn run_bns_get_records(rpc_url: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The text records of a live `.bud` name, as the node answers them.
+fn bns_records(
+    rpc_url: &str,
+    name: &str,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let ans = rpc_call(rpc_url, "bud_bnsGetRecords", serde_json::json!([name]))?;
+    let rows = ans.get("records").unwrap_or(&ans);
+    Ok(rows
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// `bud bns dns-bind`: the BNS half of a DNS binding, and the TXT record
+/// for the other half.
+fn run_bns_dns_bind(
+    rpc_url: &str,
+    signer: &V5Signer,
+    name: &str,
+    domain: &str,
+) -> Result<(), String> {
+    use budlum_core::bns::dns_bind;
+    let txt_name = dns_bind::txt_name(domain).map_err(|e| e.to_string())?;
+    let txt_value = dns_bind::txt_value(name).map_err(|e| e.to_string())?;
+    let records = bns_records(rpc_url, name)?;
+    let value = dns_bind::record_with(
+        records.get(dns_bind::RECORD_KEY).map(String::as_str),
+        domain,
+    )
+    .map_err(|e| e.to_string())?;
+    run_bns_set_record(
+        rpc_url,
+        signer,
+        name,
+        dns_bind::RECORD_KEY,
+        Some(&value),
+        false,
+    )?;
+    println!("Publish this record in the domain's zone to complete the binding:");
+    println!("  {txt_name}. TXT \"{txt_value}\"");
+    println!("Then check it with: bud bns dns-check --domain {domain}");
+    Ok(())
+}
+
+/// `bud bns dns-check`: both halves of a DNS binding.
+fn run_bns_dns_check(
+    rpc_url: &str,
+    domain: &str,
+    name: Option<&str>,
+    doh_url: &str,
+) -> Result<(), String> {
+    use budlum_core::bns::dns_bind;
+    let txt_name = dns_bind::txt_name(domain).map_err(|e| e.to_string())?;
+    budlum_core::crypto::tls::install_default_provider();
+    let answer: serde_json::Value = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("tokio runtime: {e}"))?
+        .block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("HTTP client: {e}"))?;
+            let response = client
+                .get(doh_url)
+                .query(&[("name", txt_name.as_str()), ("type", "TXT")])
+                .header("accept", "application/dns-json")
+                .send()
+                .await
+                .map_err(|e| format!("{doh_url}: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("{doh_url} answered HTTP {}", response.status()));
+            }
+            response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| format!("{doh_url}: {e}"))
+        })?;
+    let (txt, validated) = dns_bind::txt_from_doh_json(&answer);
+    let named = dns_bind::names_in_txt(&txt);
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => named
+            .first()
+            .cloned()
+            .ok_or_else(|| dns_bind::DnsBindError::NoTxtRecord.to_string())?,
+    };
+    let records = bns_records(rpc_url, &name)?;
+    dns_bind::check(domain, &txt, &name, &records).map_err(|e| e.to_string())?;
+    println!(
+        "{domain} is bound to {name} (DNS answer {}; BNS record read from {rpc_url})",
+        if validated {
+            "DNSSEC-validated by the resolver"
+        } else {
+            "not DNSSEC-validated"
+        }
+    );
+    Ok(())
+}
+
 fn run_bns_set_subdomain(
     rpc_url: &str,
     signer: &V5Signer,
@@ -5170,6 +5296,16 @@ fn main() {
                 delete,
             } => run_bns_set_record(&cli.rpc_url, signer, name, key, value.as_deref(), *delete),
             BnsAction::GetRecords { name } => run_bns_get_records(&cli.rpc_url, name),
+            BnsAction::DnsBind {
+                signer,
+                name,
+                domain,
+            } => run_bns_dns_bind(&cli.rpc_url, signer, name, domain),
+            BnsAction::DnsCheck {
+                domain,
+                name,
+                doh_url,
+            } => run_bns_dns_check(&cli.rpc_url, domain, name.as_deref(), doh_url),
             BnsAction::SetSubdomain {
                 signer,
                 parent,

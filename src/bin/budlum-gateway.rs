@@ -49,8 +49,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use budlum_core::web_gateway::content_path::{
-    accepts_gzip, etag as content_etag, gzip_body, gzip_etag, not_modified, parse_bud_path,
-    parse_range, range_headers, range_status, ByteRange,
+    accepts_gzip, etag as content_etag, gzip_body, gzip_etag, not_modified, open_redirect,
+    parse_bud_path, parse_range, range_headers, range_status, ByteRange, OPEN_PATH,
 };
 use budlum_core::web_gateway::host::{parse_host, DEFAULT_GATEWAY_SUFFIX};
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
@@ -1174,6 +1174,25 @@ fn answer(
     if method != hyper::Method::GET && method != hyper::Method::HEAD {
         let response = plain(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD");
         return response;
+    }
+    if request.uri().path() == OPEN_PATH {
+        // A `bud://` link with no native app to take it: redirect to its HTTP
+        // form on this gateway.
+        return match open_redirect(request.uri().query(), &state.suffix) {
+            Some(location) => {
+                let mut response = plain(StatusCode::PERMANENT_REDIRECT, &location);
+                if let Ok(value) = hyper::header::HeaderValue::from_str(&location) {
+                    response
+                        .headers_mut()
+                        .insert(hyper::header::LOCATION, value);
+                }
+                response
+            }
+            None => plain(
+                StatusCode::BAD_REQUEST,
+                "/open takes ?uri=bud://<commitment> or ?uri=bud://<name>.bud/<path>",
+            ),
+        };
     }
     if let Some(commitment) = parse_bud_path(request.uri().path()) {
         return answer_bud_path(&request, state, peer, &commitment);
