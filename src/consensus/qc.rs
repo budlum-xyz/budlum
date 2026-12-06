@@ -1069,6 +1069,104 @@ pub const fn qc_blob_max_bytes(validators: usize) -> usize {
     QC_HEADER_MAX_BYTES + validators * QC_ENTRY_MAX_BYTES
 }
 
+/// Slashing evidence of locked dual finality: the double signatures of the
+/// two hash-based lanes. Each variant carries the pair the LDF library checks
+/// and maps to one [`crate::ldf::slashing::OffenceKind`]; the unbacked and
+/// wrong-kind attestations are found by a challenge and by re-execution, not
+/// by a signature pair, and have no variant here.
+///
+/// WIRING: the evidence door of the node lands with the two lanes as the live
+/// finality path; until then [`LdfSlashEvidence::verify_and_record`] is the
+/// one entry, and it feeds the delayed slash queue of the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LdfSlashEvidence {
+    /// Two proposal signatures under one proposal leaf of the signing lane.
+    DoubleProposal(crate::ldf::vote::DoubleProposalEvidence),
+    /// Two vote openings under one vote leaf of the signing lane.
+    DoubleVote(crate::ldf::vote::DoubleVoteEvidence),
+    /// Two block locks for one `(height, round)` of the work lane.
+    DoubleLock(crate::ldf::lock::DoubleLockEvidence),
+    /// Two work-lane attestations for one checkpoint height.
+    DoubleAttestation(crate::ldf::attest::DoubleAttestationEvidence),
+    /// Two LMS signatures under one key and counter.
+    LmsCounterReuse(crate::crypto::lms::counter::DoubleUseEvidence),
+}
+
+/// The key an [`LdfSlashEvidence`] is checked against: the voter key of a
+/// signing-lane validator or the LMS key of a work-lane validator.
+#[derive(Debug, Clone, Copy)]
+pub enum LdfOffenderKey<'a> {
+    /// A signing-lane voter key.
+    Signing(&'a crate::ldf::vote::VoterKey),
+    /// A work-lane LMS key.
+    Work(&'a crate::crypto::lms::tree::PublicKey),
+}
+
+impl LdfSlashEvidence {
+    /// The offence the evidence proves.
+    #[must_use]
+    pub const fn offence(&self) -> crate::ldf::slashing::OffenceKind {
+        use crate::ldf::slashing::OffenceKind;
+        match self {
+            Self::DoubleProposal(_) => OffenceKind::DoubleProposal,
+            Self::DoubleVote(_) => OffenceKind::DoubleVote,
+            Self::DoubleLock(_) => OffenceKind::DoubleLock,
+            Self::DoubleAttestation(_) => OffenceKind::DoubleAttestation,
+            Self::LmsCounterReuse(_) => OffenceKind::LmsCounterReuse,
+        }
+    }
+
+    /// Check the evidence against the offender's key and return the slot it
+    /// was doubled in (a height, or the reused LMS counter), so one offence
+    /// is recorded once.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ldf::LdfError::NotEvidence`] when the pair does not conflict
+    /// or the key belongs to the other lane, and the signature errors.
+    pub fn verify(&self, key: LdfOffenderKey<'_>) -> Result<u64, crate::ldf::LdfError> {
+        use crate::ldf::LdfError;
+        match (self, key) {
+            (Self::DoubleProposal(e), LdfOffenderKey::Signing(k)) => e.check(k).map(|()| e.height),
+            (Self::DoubleVote(e), LdfOffenderKey::Signing(k)) => {
+                e.check(k).map(|_| e.opening_a.checkpoint_height)
+            }
+            (Self::DoubleLock(e), LdfOffenderKey::Work(k)) => e.check(k).map(|_| e.a.height),
+            (Self::DoubleAttestation(e), LdfOffenderKey::Work(k)) => {
+                e.check(k).map(|_| e.a.message.checkpoint_height)
+            }
+            (Self::LmsCounterReuse(e), LdfOffenderKey::Work(k)) => {
+                if e.public_key.as_slice() != k.to_bytes().as_slice() {
+                    return Err(LdfError::NotEvidence("the evidence names another LMS key"));
+                }
+                e.check().map(u64::from).map_err(LdfError::Lms)
+            }
+            _ => Err(LdfError::NotEvidence(
+                "the evidence is checked against the other lane's key",
+            )),
+        }
+    }
+
+    /// Check the evidence and record the slash in `queue`, to execute
+    /// `delay_epochs` after `epoch` (and not while a hash-signature alarm is
+    /// active). Returns whether the offence was new.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::verify`]; nothing is recorded then.
+    pub fn verify_and_record(
+        &self,
+        key: LdfOffenderKey<'_>,
+        offender: [u8; 32],
+        queue: &mut crate::ldf::slashing::SlashQueue,
+        epoch: u64,
+        delay_epochs: u64,
+    ) -> Result<bool, crate::ldf::LdfError> {
+        let slot = self.verify(key)?;
+        Ok(queue.record(offender, self.offence(), slot, epoch, delay_epochs))
+    }
+}
+
 /// Test-only attestation helper (production blobs come from the
 /// validators' own PQ signing paths).
 #[cfg(test)]
@@ -1089,6 +1187,51 @@ pub fn sign_attestation(
         validator_address,
         pq_signature: signature,
     })
+}
+
+#[cfg(test)]
+mod ldf_evidence_tests {
+    use super::*;
+    use crate::consensus::poh::ladder_seed;
+    use crate::ldf::lock::DoubleLockEvidence;
+    use crate::ldf::slashing::{OffenceKind, SlashQueue};
+    use crate::ldf::tests::{lock_for, work_member, CHAIN};
+
+    #[test]
+    fn a_double_lock_is_recorded_once_and_only_against_the_work_key() {
+        let mut leader = work_member(2);
+        let parent = ladder_seed(CHAIN, &[0; 32]);
+        let a = lock_for(&mut leader, 2, 0, b"header one", parent);
+        let b = lock_for(&mut leader, 2, 0, b"header two", parent);
+        let evidence = LdfSlashEvidence::DoubleLock(DoubleLockEvidence { a: a.clone(), b });
+        assert_eq!(evidence.offence(), OffenceKind::DoubleLock);
+        assert!(evidence.offence().is_hash_double_signature());
+
+        let mut queue = SlashQueue::default();
+        let key = LdfOffenderKey::Work(&leader.pk);
+        assert_eq!(
+            evidence.verify_and_record(key, [7; 32], &mut queue, 10, 2),
+            Ok(true)
+        );
+        assert_eq!(
+            evidence.verify_and_record(key, [7; 32], &mut queue, 11, 2),
+            Ok(false),
+            "one offence is recorded once"
+        );
+        assert!(queue.take_due(11, false).is_empty(), "the delay holds");
+        assert!(
+            queue.take_due(12, true).is_empty(),
+            "a hash alarm suspends it"
+        );
+        assert_eq!(queue.take_due(12, false).len(), 1);
+
+        let not_evidence = LdfSlashEvidence::DoubleLock(DoubleLockEvidence { a: a.clone(), b: a });
+        let mut queue = SlashQueue::default();
+        assert!(not_evidence
+            .verify_and_record(key, [7; 32], &mut queue, 10, 2)
+            .is_err());
+        assert!(queue.is_empty(), "a refused pair records nothing");
+    }
 }
 
 #[cfg(test)]

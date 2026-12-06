@@ -4,6 +4,7 @@ pub mod domains;
 pub mod finality_gate;
 pub mod global_block;
 pub mod liquidation_proof;
+pub mod merge_rule;
 pub mod proof_market;
 pub mod proof_verifier;
 pub mod registries;

@@ -251,8 +251,11 @@ The authoritative table is `LaneParam::bound` in `src/ldf/params.rs`; this table
 
 Implemented in this tree with tests: BPQS-2, LMS, the delay ladder, the LDF core in `src/ldf`,
 the scheme registry rows, `AuthPolicy`, the dual-lane decision rule, the guardrails, the new
-proposal types and their state, the canary puzzles and alarm rows, and the mainnet lane key
-types (`src/crypto/mainnet_policy.rs`).
+proposal types and their state, the canary puzzles and alarm rows, the mainnet lane key
+types (`src/crypto/mainnet_policy.rs`), the slashing evidence of the two lanes
+(`LdfSlashEvidence` in `src/consensus/qc.rs`, feeding the delayed slash queue), the capability
+registry with the one acceptance path of a domain commitment (`src/domain/capability.rs`) and
+the merge rule (`src/settlement/merge_rule.rs`).
 
 Removed: Anchor V2 with its key ledger and production pipeline, the Root Seal, resealing,
 the cold committee and cold wallet, the notary built on anchors and seals, and their context
