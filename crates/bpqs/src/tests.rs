@@ -270,8 +270,8 @@ fn bpqs_wire_size_includes_randomizer_at_l5_and_l3() {
 /// the M1 battery green; an editor who changes it must say why in the commit
 /// message (the test prints the live value, so forgery is visible in CI).
 const EXPECTED_KAT_DIGEST: [u8; 32] = [
-    169, 239, 64, 79, 241, 21, 27, 52, 16, 246, 253, 195, 121, 55, 240, 103, 245, 119, 132, 243,
-    142, 76, 243, 28, 38, 0, 160, 211, 186, 223, 154, 246,
+    136, 95, 128, 244, 27, 239, 75, 115, 157, 250, 193, 246, 68, 5, 249, 202, 135, 49, 8, 59, 138,
+    190, 57, 180, 17, 125, 173, 155, 100, 5, 135, 124,
 ];
 // Re-frozen 2026-09-22 for the bar-1 wire change (randomizer field +
 // MESSAGE_BIND_V1): the migration is justified in the commit message of the
@@ -280,3 +280,8 @@ const EXPECTED_KAT_DIGEST: [u8; 32] = [
 // absolute step index into the preimage (see `wots::chain_step`), so every
 // chain digest, public root and signature moved; kat/bpqs-kat-v1.txt and
 // KAT_ROWS were regenerated in the same change.
+// Re-frozen 2026-12-06 for BPQS-2: every leaf seed is now drawn from the
+// forward-secure seed chain (`seed_chain`) at its absolute position, and the
+// randomizer is keyed by that position, so every public root and signature
+// moved; kat/bpqs-kat-v1.txt and KAT_ROWS were regenerated in the same
+// change.
