@@ -140,7 +140,7 @@ const ROWS: [CodecEntry; 28] = [
     CodecEntry {
         id: 11,
         name: "version delta: copy and insert operations against the base, zstd",
-        applies_to: "against the same owner's previous content",
+        applies_to: "against a base: any public base, or the same owner's sealed one",
         speed: Some(Speed::Medium),
         state: CodecState::Open,
     },

@@ -1499,6 +1499,14 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// An Embedded Link: `{"link"}` (32 hex digits or the 24-character
+    /// Base45 text) answers the live public object it names; null otherwise.
+    #[method(name = "bud_storageResolveLink")]
+    async fn storage_resolve_link(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The B.U.D. object an NFT names. `{"nft"}` is a `SocialFi` id (a number
     /// or its decimal string) or a 32-byte `NftId` in hex; null when unbound.
     #[method(name = "bud_storageGetNftObject")]

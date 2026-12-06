@@ -139,9 +139,6 @@ pub(super) enum StorageAction {
         /// Print the object's BOF-1 text form instead.
         #[arg(long)]
         bof: bool,
-        /// Repair symbols per segment the text form carries.
-        #[arg(long, default_value_t = 2)]
-        repair: u32,
     },
     /// Render an object as QR frames, or play frames back into its bytes.
     Qr {
@@ -152,15 +149,31 @@ pub(super) enum StorageAction {
         /// Render: write one PNG per frame here.
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// Play: read the PNG frames of this directory.
+        /// Play: read the PNG frames of this directory, or the one Single
+        /// Frame PNG this file is.
         #[arg(long)]
         play: Option<PathBuf>,
+        /// Single Frame: write the whole object as one QR PNG here, for an
+        /// object one symbol holds.
+        #[arg(long)]
+        single: Option<PathBuf>,
         /// Play: where to write the bytes.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Repair frames per segment rendered.
         #[arg(long, default_value_t = 2)]
         repair: u32,
+    },
+    /// Print a public object's Embedded Link (hex and its Base45 corner
+    /// text), or with `--resolve` the object a link names.
+    Link {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment, or with `--resolve` a link.
+        target: String,
+        /// Resolve `target` as a link through `bud_storageResolveLink`.
+        #[arg(long)]
+        resolve: bool,
     },
     /// List the wallet: its objects and the grants it gave and received.
     Ls {
@@ -320,7 +333,6 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             from,
             lines,
             bof,
-            repair,
         } => {
             let s = Session::open(rpc_url, signer, 0)?;
             let (cat, _) = s.load_catalog()?;
@@ -328,7 +340,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             if *bof {
                 let object = s.fetch_bof(&t.object)?;
                 let text = object
-                    .encode_text(*repair)
+                    .encode_text()
                     .map_err(|e| format!("text form: {e:?}"))?;
                 println!("{text}");
                 return Ok(());
@@ -350,20 +362,57 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             target,
             out_dir,
             play,
+            single,
             out,
             repair,
         } => {
             let s = Session::open(rpc_url, signer, 0)?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
-            match (out_dir, play) {
-                (Some(dir), None) => qr_render(&s, &t, dir, *repair),
-                (None, Some(dir)) => {
-                    let out = out.as_ref().ok_or("--play needs --out")?;
-                    qr_play(&s, &t, dir, out)
+            match (out_dir, play, single) {
+                (Some(dir), None, None) => qr_render(&s, &t, dir, *repair),
+                (None, None, Some(png)) => {
+                    let object = s.fetch_bof(&t.object)?;
+                    let picture = budlum_core::bud::single_frame::single_frame_png(&object)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(png, &picture).map_err(|e| format!("{}: {e}", png.display()))?;
+                    println!("one symbol in {}", png.display());
+                    Ok(())
                 }
-                _ => Err("give either --out-dir (render) or --play (read back)".into()),
+                (None, Some(path), None) => {
+                    let out = out.as_ref().ok_or("--play needs --out")?;
+                    if path.is_file() {
+                        single_frame_play(&s, &t, path, out)
+                    } else {
+                        qr_play(&s, &t, path, out)
+                    }
+                }
+                _ => Err(
+                    "give one of --out-dir (render), --single (one symbol) or --play (read back)"
+                        .into(),
+                ),
             }
+        }
+        StorageAction::Link {
+            signer,
+            target,
+            resolve: by_link,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            if *by_link {
+                let answer = s.call("bud_storageResolveLink", json!({ "link": target }))?;
+                if answer.is_null() {
+                    return Err("the link names no live public object".into());
+                }
+                println!("{answer:#}");
+                return Ok(());
+            }
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            let link = budlum_core::bud::embed::EmbeddedLink::for_object(&t.object);
+            println!("link {}", hex::encode(link.to_bytes()));
+            println!("text {}", link.to_text());
+            Ok(())
         }
         StorageAction::Ls { signer } => {
             let s = Session::open(rpc_url, signer, 0)?;
@@ -1774,6 +1823,43 @@ fn qr_play(s: &Session, t: &Target, dir: &Path, out: &Path) -> Result<(), String
     println!(
         "{} frames read, {} bytes to {}",
         frames.len(),
+        bytes.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+/// Read a Single Frame picture back into the object's content, checked
+/// against the record it names.
+fn single_frame_play(s: &Session, t: &Target, png: &Path, out: &Path) -> Result<(), String> {
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(t.object) }),
+    )?;
+    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
+    let picture = std::fs::read(png).map_err(|e| format!("{}: {e}", png.display()))?;
+    let mut meter = Meter::for_object(1 << 20);
+    let object = budlum_core::bud::single_frame::object_from_single_frame_png(&picture, &mut meter)
+        .map_err(|e| e.to_string())?;
+    let bin = object.encode().map_err(|e| format!("{e:?}"))?;
+    if commit_object(&bin, &record.profile) != Some(record.commitment) {
+        return Err("the symbol holds another object".into());
+    }
+    let bytes = match record.content_id.kind {
+        ContentIdKind::Public => object.public_content().map_err(|e| format!("{e:?}"))?,
+        ContentIdKind::Sealed => {
+            let entry = t
+                .entry
+                .as_ref()
+                .ok_or("a sealed object needs its catalog entry")?;
+            let key = s.key_of(entry).ok_or("no content key")?;
+            budlum_core::bud::seal::open_sealed_object(&object, &key, &mut meter)
+                .map_err(|e| format!("{e:?}"))?
+        }
+    };
+    write_private(out, &bytes)?;
+    println!(
+        "one symbol read, {} bytes to {}",
         bytes.len(),
         out.display()
     );

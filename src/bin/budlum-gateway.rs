@@ -49,8 +49,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use budlum_core::web_gateway::content_path::{
-    etag as content_etag, not_modified, parse_bud_path, parse_range, range_headers, range_status,
-    ByteRange,
+    accepts_gzip, etag as content_etag, gzip_body, gzip_etag, not_modified, parse_bud_path,
+    parse_range, range_headers, range_status, ByteRange,
 };
 use budlum_core::web_gateway::host::{parse_host, DEFAULT_GATEWAY_SUFFIX};
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
@@ -1327,7 +1327,12 @@ fn answer_bud_path(
             .map(str::to_string)
     };
     let tag = content_etag(commitment);
-    if not_modified(header(hyper::header::IF_NONE_MATCH).as_deref(), &tag) {
+    let gzip = accepts_gzip(header(hyper::header::ACCEPT_ENCODING).as_deref());
+    let held = header(hyper::header::IF_NONE_MATCH);
+    let held_tag = [tag.clone(), gzip_etag(commitment)]
+        .into_iter()
+        .find(|t| not_modified(held.as_deref(), t));
+    if let Some(tag) = held_tag {
         let mut response = Response::new(BoxBody::from(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         apply_headers(
@@ -1379,12 +1384,28 @@ fn answer_bud_path(
     };
     let len = bytes.len() as u64;
     let range = parse_range(header(hyper::header::RANGE).as_deref(), len);
-    let body = match range {
+    let mut body = match range {
         ByteRange::Unsatisfiable => Vec::new(),
         _ => range.slice(&bytes).to_vec(),
     };
     let mut headers = content_headers_with_csp("application/octet-stream", IMMUTABLE_CACHE, None);
     headers.extend(range_headers(commitment, range, len));
+    // A whole answer goes gzip-coded to a client that takes it, when that
+    // is smaller: text recovers most of what its alphabet costs. A range
+    // names identity bytes and is never coded.
+    if range == ByteRange::Full {
+        headers.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+        if let Some(coded) = gzip.then(|| gzip_body(&body)).flatten() {
+            body = coded;
+            let coded_tag = gzip_etag(commitment);
+            for (name, value) in &mut headers {
+                if name == "ETag" {
+                    value.clone_from(&coded_tag);
+                }
+            }
+            headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+        }
+    }
     let mut response = Response::new(BoxBody::from(Bytes::from(body)));
     *response.status_mut() = StatusCode::from_u16(range_status(range)).unwrap_or(StatusCode::OK);
     apply_headers(&mut response, headers);

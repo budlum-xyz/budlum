@@ -179,6 +179,55 @@ pub fn range_headers(commitment: &ObjectKey, range: ByteRange, len: u64) -> Vec<
     headers
 }
 
+/// The smallest whole answer worth compressing.
+pub const GZIP_MIN_BYTES: usize = 256;
+
+/// The strong `ETag` of the gzip-coded answer: a content coding is another
+/// representation of the same bytes, so it carries its own tag.
+#[must_use]
+pub fn gzip_etag(commitment: &ObjectKey) -> String {
+    format!("\"{}-gzip\"", hex::encode(commitment))
+}
+
+/// Whether an `Accept-Encoding` header takes gzip: `gzip`, `x-gzip` or
+/// `*`, unless its weight is zero.
+#[must_use]
+pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    accept_encoding.is_some_and(|header| {
+        header.split(',').any(|item| {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            let named = ["gzip", "x-gzip", "*"]
+                .iter()
+                .any(|c| coding.eq_ignore_ascii_case(c));
+            let refused = parts.any(|p| {
+                p.trim()
+                    .strip_prefix("q=")
+                    .is_some_and(|q| !q.is_empty() && q.bytes().all(|b| b == b'0' || b == b'.'))
+            });
+            named && !refused
+        })
+    })
+}
+
+/// A whole answer gzip-coded, when that makes it smaller: text, JSON and
+/// an object's text form shrink by most of what their alphabet costs;
+/// content that is already compressed does not, and goes out as it is.
+#[must_use]
+pub fn gzip_body(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    if body.len() < GZIP_MIN_BYTES {
+        return None;
+    }
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(body.len() / 2),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(body).ok()?;
+    let out = encoder.finish().ok()?;
+    (out.len() < body.len()).then_some(out)
+}
+
 /// The status a range answers with.
 #[must_use]
 pub const fn range_status(range: ByteRange) -> u16 {
@@ -203,6 +252,33 @@ mod tests {
         assert!(parse_bud_path(&format!("/bud/{}", "00".repeat(32))).is_none());
         assert!(parse_bud_path(&format!("/site/{hex64}")).is_none());
         assert!(parse_bud_path(&format!("/bud/{}zz", "ab".repeat(31))).is_none());
+    }
+
+    #[test]
+    fn a_whole_text_answer_is_gzip_coded_for_a_client_that_takes_it() {
+        assert!(accepts_gzip(Some("gzip, deflate, br")));
+        assert!(accepts_gzip(Some("br;q=1.0, GZIP;q=0.5")));
+        assert!(accepts_gzip(Some("*")));
+        assert!(!accepts_gzip(Some("gzip;q=0")));
+        assert!(!accepts_gzip(Some("gzip;q=0.000, br")));
+        assert!(!accepts_gzip(Some("identity")));
+        assert!(!accepts_gzip(None));
+        // An object's text form: base64 lines shrink back toward the bytes.
+        let object = crate::bud::bof1::Object::raw_public(&b"a line of plain text\n".repeat(400));
+        let text = object.encode_text().unwrap();
+        let coded = gzip_body(text.as_bytes()).unwrap();
+        assert!(coded.len() * 4 < text.len());
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&coded[..]), &mut back)
+            .unwrap();
+        assert_eq!(back, text.as_bytes());
+        // Small or incompressible answers go out as they are.
+        assert!(gzip_body(b"short").is_none());
+        let noise: Vec<u8> = (0u64..64)
+            .flat_map(|i| crate::core::hash::hash_fields_bytes(&[b"noise", &i.to_le_bytes()]))
+            .collect();
+        assert!(gzip_body(&noise).is_none());
+        assert_ne!(gzip_etag(&[1u8; 32]), etag(&[1u8; 32]));
     }
 
     #[test]

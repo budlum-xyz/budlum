@@ -52,6 +52,48 @@ whole of it.
  joined object is the record's commitment. Encoding refuses an object whose
  flags and optional fields disagree.
 
+### Text, Single Frame and Embedded Link
+
+An object's text form is a view, never stored, and it carries the object
+through any text channel. It is canonical: an object has exactly one text,
+and `Object::decode_text` refuses any other, so a single changed character
+never parses. The text is `BUD-OBJECT 1`, the header lines (`profile`,
+`codec`, `dictionary`, `flags` when set, `base <digest>` for a derivative,
+`content`, `payload`), then for each segment one line `segment <i> k=<k>
+root=<hex>` followed by its source symbols in order, one URL-safe unpadded
+base64 line per symbol, every line the length of a full symbol but the
+segment's last, and `end commitment=<hex>`. Nothing a reader can derive is
+written: no repair symbols (they are coded from the source), no per-line
+indices, no timing. A mebibyte's text is 4/3 of the object plus under a
+tenth of a percent (`the_text_of_a_mebibyte_is_a_third_larger_and_no_more`),
+and the gateway codes a whole answer with gzip for a client that takes it,
+which wins back most of the alphabet's cost in transit.
+
+**Single Frame** (`src/bud/single_frame.rs`). An object of at most 2 861
+bytes after its codec is written whole into one version-40 level-L symbol:
+`BUD:` and the object in Base45 (RFC 9285), the alphabet of the QR
+alphanumeric mode, so the payload grows by about 3 % in the symbol instead
+of 33 %. The picture is the symbol and the symbol is the object: an NFT's
+image may be the symbol itself or carry it visibly, and reading it back
+checks the object against its record.
+
+**Embedded Link** (`src/bud/embed.rs`). A picture cannot carry an object's
+whole text (a robust mark holds a few hundred bits, and a marked picture is
+a new picture), so it carries the location: 128 bits, the first 96 of the
+commitment, a 4-bit version and a 28-bit check. Objects are kept in
+commitment order, so the prefix is a range of that index:
+`BudRegistry::resolve_link` and `bud_storageResolveLink` answer the live
+public object a link names, and never a sealed one, which has no preview.
+The link travels visibly as the 24-character Base45 text of a corner
+symbol. The mark itself is an open, deterministic transform-domain spread
+spectrum in fixed-point integers: luminance resampled by area onto a 256
+square, the 128 bits spread by their own chip sequences over twelve
+low-middle DCT coefficients of each 8 by 8 block, read back by correlation
+and refused by the link's check when absent. It goes only into a preview,
+when it is shown, and never into stored bytes. It stays closed
+(`MARK_OPEN`) until its read rate under re-encoding, half-size downscaling
+and screenshots is measured at 99 % or more.
+
 ### Tests that state the above
 
 | Test | What it shows |
@@ -593,6 +635,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
 | `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
+| `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |
 | `bud_storageGetText` | a line range of public text, at most 10 000 lines |
@@ -619,8 +662,9 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT. The catalog gains the entry and the chain's pointer moves to the new version. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
-| `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its BOF-1 text form. |
-| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--play <dir> --out <file>` reads frames back into the bytes. |
+| `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |
+| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |
+| `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement. |
 | `renew <object> --days N` | `RenewObject`. |

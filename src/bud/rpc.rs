@@ -56,6 +56,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetBoard",
     "bud_storageFindBase",
     "bud_storageGetRetirement",
+    "bud_storageResolveLink",
     "bud_storagePlan",
     "bud_storageGetSymbols",
     "bud_storageGetContent",
@@ -554,6 +555,31 @@ impl BudRpcService {
                     })
                     .collect();
                 Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageResolveLink" => {
+                // An Embedded Link read off a picture or a corner symbol:
+                // the commitment prefix is a range of the chain's objects.
+                let link = params
+                    .get("link")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "link: 32 hex digits or 24 Base45 characters".to_string())
+                    .and_then(|t| {
+                        super::embed::EmbeddedLink::parse(t).map_err(|e| format!("link: {e}"))
+                    })?;
+                let Some(key) = registry.resolve_link(&link) else {
+                    return Ok(Value::Null);
+                };
+                Ok(registry.object(&key).map_or(Value::Null, |e| {
+                    json!({
+                        "object": hex::encode(key),
+                        "link": hex::encode(link.to_bytes()),
+                        "content_digest": hex::encode(e.record.content_id.digest),
+                        "content_len": e.record.content_id.len,
+                        "object_len": e.record.object_len,
+                        "codec": e.record.codec,
+                        "single_frame": super::single_frame::fits_single_frame(e.record.object_len),
+                    })
+                }))
             }
             "bud_storageGetRetirement" => {
                 // A retiring base: its successor, the dependents still to

@@ -12,6 +12,13 @@
 /// Largest payload a version-40 level-L byte-mode symbol can carry.
 pub const MAX_DATA_BYTES: usize = 2953;
 
+/// Most characters a version-40 level-L alphanumeric-mode symbol carries.
+pub const MAX_ALPHANUMERIC_CHARS: usize = 4296;
+
+/// The 45 characters of the alphanumeric mode, in value order: the Base45
+/// alphabet.
+pub const ALPHANUMERIC: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
 /// Longest Reed-Solomon generator this module builds (version 40 level L).
 const MAX_EC: usize = 30;
 
@@ -22,6 +29,8 @@ pub enum QrError {
     TooLong(usize),
     /// No deterministic mask candidate decoded back to the payload.
     Undecodable,
+    /// A character outside the alphanumeric mode's 45.
+    NotAlphanumeric,
 }
 
 impl std::fmt::Display for QrError {
@@ -29,6 +38,7 @@ impl std::fmt::Display for QrError {
         match self {
             Self::TooLong(len) => write!(f, "payload of {len} bytes exceeds {MAX_DATA_BYTES}"),
             Self::Undecodable => write!(f, "no QR mask candidate decoded back to the payload"),
+            Self::NotAlphanumeric => write!(f, "a character outside the alphanumeric mode"),
         }
     }
 }
@@ -261,6 +271,25 @@ fn capacity_bytes(version: u8) -> usize {
     (data_codewords(version) * 8 - header_bits) / 8
 }
 
+/// Alphanumeric-mode character count width of a version.
+const fn alphanumeric_count_bits(version: u8) -> u32 {
+    if version < 10 {
+        9
+    } else if version < 27 {
+        11
+    } else {
+        13
+    }
+}
+
+/// Alphanumeric-mode capacity of a version: 11 bits per pair of characters
+/// and 6 for a last odd one, after the mode indicator and the count.
+fn capacity_alphanumeric(version: u8) -> usize {
+    let header = 4 + alphanumeric_count_bits(version) as usize;
+    let avail = (data_codewords(version) * 8).saturating_sub(header);
+    (avail / 11) * 2 + usize::from(avail % 11 >= 6)
+}
+
 fn version_for(len: usize) -> Result<u8, QrError> {
     (1..=40u8)
         .find(|&v| capacity_bytes(v) >= len)
@@ -315,6 +344,48 @@ fn build_codewords(data: &[u8]) -> Result<(Vec<u8>, u8), QrError> {
     for &b in data {
         bits.push(u32::from(b), 8);
     }
+    finish_codewords(bits, version, dcw, data.len())
+}
+
+/// Terminated, padded and interleaved codewords of an alphanumeric-mode
+/// symbol for `text`.
+fn build_alphanumeric_codewords(text: &[u8]) -> Result<(Vec<u8>, u8), QrError> {
+    let values: Vec<u32> = text
+        .iter()
+        .map(|c| {
+            ALPHANUMERIC
+                .iter()
+                .position(|a| a == c)
+                .and_then(|v| u32::try_from(v).ok())
+        })
+        .collect::<Option<_>>()
+        .ok_or(QrError::NotAlphanumeric)?;
+    let version = (1..=40u8)
+        .find(|&v| capacity_alphanumeric(v) >= text.len())
+        .ok_or(QrError::TooLong(text.len()))?;
+    let dcw = data_codewords(version);
+    let mut bits = BitWriter::new();
+    let count = u32::try_from(text.len()).map_err(|_| QrError::TooLong(text.len()))?;
+    bits.push(0b0010, 4);
+    bits.push(count, alphanumeric_count_bits(version));
+    for pair in values.chunks(2) {
+        match pair {
+            [a, b] => bits.push(a * 45 + b, 11),
+            [a] => bits.push(*a, 6),
+            _ => {}
+        }
+    }
+    finish_codewords(bits, version, dcw, text.len())
+}
+
+/// Terminate and pad `bits` to the version's data codewords, then add the
+/// Reed-Solomon blocks and interleave.
+fn finish_codewords(
+    mut bits: BitWriter,
+    version: u8,
+    dcw: usize,
+    payload_len: usize,
+) -> Result<(Vec<u8>, u8), QrError> {
     let term = u32::try_from(core::cmp::min(4, dcw * 8 - bits.len)).unwrap_or(0);
     bits.push(0, term);
     let pad = u32::try_from((8 - bits.len % 8) % 8).unwrap_or(0);
@@ -327,7 +398,7 @@ fn build_codewords(data: &[u8]) -> Result<(Vec<u8>, u8), QrError> {
     }
 
     let Some((_, ec, sd, sn, ld, ln)) = cap_l(version) else {
-        return Err(QrError::TooLong(data.len()));
+        return Err(QrError::TooLong(payload_len));
     };
     let (sd, sn, ld, ln, ec) = (
         sd as usize,
@@ -550,6 +621,24 @@ fn place_function_patterns(
 /// Propagates `QrError` from the step that failed; its variants name the refused conditions.
 pub fn encode(data: &[u8]) -> Result<EncodedMatrix, QrError> {
     let (stream, version) = build_codewords(data)?;
+    place_and_mask(&stream, version, data)
+}
+
+/// Encodes an alphanumeric-mode, level-L symbol for `text` (characters of
+/// [`ALPHANUMERIC`] only), with the same deterministic mask fallback.
+///
+/// # Errors
+///
+/// [`QrError::NotAlphanumeric`], [`QrError::TooLong`] past
+/// [`MAX_ALPHANUMERIC_CHARS`], or [`QrError::Undecodable`].
+pub fn encode_alphanumeric(text: &str) -> Result<EncodedMatrix, QrError> {
+    let (stream, version) = build_alphanumeric_codewords(text.as_bytes())?;
+    place_and_mask(&stream, version, text.as_bytes())
+}
+
+/// Place a codeword stream and pick the first mask whose symbol decodes
+/// back to `expect`.
+fn place_and_mask(stream: &[u8], version: u8, expect: &[u8]) -> Result<EncodedMatrix, QrError> {
     let side = side_len(version);
     let mut dark = vec![vec![false; side]; side];
     let mut reserved = vec![vec![false; side]; side];
@@ -600,7 +689,7 @@ pub fn encode(data: &[u8]) -> Result<EncodedMatrix, QrError> {
             mask,
             dark: candidate,
         };
-        if matrix_decodes_to(&matrix, data) {
+        if matrix_decodes_to(&matrix, expect) {
             return Ok(matrix);
         }
     }
@@ -713,6 +802,29 @@ fn matrix_decodes_to(matrix: &EncodedMatrix, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alphanumeric_symbols_hold_base45_text_up_to_version_40() {
+        for text in ["BUD:0", "HELLO WORLD $%*+-./:", &"A1".repeat(2148)] {
+            let m = encode_alphanumeric(text).unwrap();
+            assert!(matrix_decodes_to(&m, text.as_bytes()), "{}", text.len());
+        }
+        assert_eq!(capacity_alphanumeric(40), MAX_ALPHANUMERIC_CHARS);
+        assert_eq!(
+            encode_alphanumeric(&"Z".repeat(MAX_ALPHANUMERIC_CHARS + 1)).err(),
+            Some(QrError::TooLong(MAX_ALPHANUMERIC_CHARS + 1))
+        );
+        assert_eq!(
+            encode_alphanumeric("lower case").err(),
+            Some(QrError::NotAlphanumeric)
+        );
+        // Alphanumeric text is denser than the same characters as bytes.
+        let text = "0".repeat(1800);
+        assert!(
+            encode_alphanumeric(&text).unwrap().version()
+                < encode(text.as_bytes()).unwrap().version()
+        );
+    }
 
     fn decode_roundtrip(data: &[u8]) {
         let m = encode(data).unwrap();

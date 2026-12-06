@@ -119,6 +119,28 @@ impl QrMatrix {
         )
     }
 
+    /// Encode `text` in the alphanumeric mode, the 45 characters Base45
+    /// writes: the mode a Single Frame symbol uses.
+    ///
+    /// # Errors
+    ///
+    /// Empty / oversized / a character outside the mode / encode failure.
+    pub fn encode_alphanumeric(text: &str) -> Result<Self, QrMatrixError> {
+        if text.is_empty() {
+            return Err(QrMatrixError::Empty);
+        }
+        if text.len() > qr_encode::MAX_ALPHANUMERIC_CHARS {
+            return Err(QrMatrixError::TooLarge {
+                len: text.len(),
+                max: qr_encode::MAX_ALPHANUMERIC_CHARS,
+            });
+        }
+        Self::from_encoded(
+            &qr_encode::encode_alphanumeric(text).map_err(QrMatrixError::Encode)?,
+            BUD_QR_EC,
+        )
+    }
+
     /// Flatten the encoder's own grid into the row-major form a raster wants.
     ///
     /// # Errors

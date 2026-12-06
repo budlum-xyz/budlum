@@ -1120,6 +1120,27 @@ impl BudRegistry {
             .is_some_and(|r| epoch > r.began_at.saturating_add(self.epochs_per_day()))
     }
 
+    /// The live public object an Embedded Link names. Objects are kept in
+    /// commitment order, so the link's 96-bit prefix is a range of that
+    /// index; sealed objects have no preview and are never answered.
+    #[must_use]
+    pub fn resolve_link(&self, link: &super::embed::EmbeddedLink) -> Option<ObjectKey> {
+        let (mut lo, mut hi) = ([0u8; 32], [0xFFu8; 32]);
+        for ((l, h), p) in lo.iter_mut().zip(hi.iter_mut()).zip(link.prefix()) {
+            *l = *p;
+            *h = *p;
+        }
+        self.objects
+            .range(lo..=hi)
+            .find(|(key, e)| {
+                link.names(key)
+                    && e.custody_confirmed
+                    && e.record.content_id.kind == ContentIdKind::Public
+                    && !self.takedowns.contains(&e.record.content_id.digest)
+            })
+            .map(|(key, _)| *key)
+    }
+
     /// `bud_storageFindBase`: the objects that may serve as a base and share
     /// at least one super-feature with `sketch`, most shared first. Only
     /// public, standalone, live objects that accept dependents and have
@@ -8205,5 +8226,32 @@ mod tests {
             r.register_object(addr(2), d_up.record, 0, 50),
             Err(RegistryError::BadBase("the base has its most dependents"))
         );
+    }
+
+    #[test]
+    fn an_embedded_link_resolves_to_its_public_object_only() {
+        use super::super::embed::EmbeddedLink;
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"a public picture whose preview carries its link");
+        let key = up.record.commitment;
+        let link = EmbeddedLink::for_object(&key);
+        placed(&mut r, addr(1), up.record, 0, 50).unwrap();
+        assert_eq!(r.resolve_link(&link), None, "not confirmed yet");
+        r.ack_all(&key);
+        assert_eq!(r.resolve_link(&link), Some(key));
+        // A parsed link from its corner text resolves the same.
+        assert_eq!(
+            r.resolve_link(&EmbeddedLink::parse(&link.to_text()).unwrap()),
+            Some(key)
+        );
+        // Sealed objects have no preview and are never answered.
+        let sealed_up = sealed(b"a sealed object has no preview", 0x51);
+        let sealed_key = sealed_up.record.commitment;
+        placed(&mut r, addr(1), sealed_up.record, 0, 50).unwrap();
+        r.ack_all(&sealed_key);
+        assert_eq!(r.resolve_link(&EmbeddedLink::for_object(&sealed_key)), None);
+        // A deleted object no longer resolves.
+        r.delete_object(&key, &addr(1), 3).unwrap();
+        assert_eq!(r.resolve_link(&link), None);
     }
 }
