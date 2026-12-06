@@ -69,14 +69,10 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
 pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
     if alarm.has(AlarmKind::LatticeBreak) {
-        schemes.extend([
-            SchemeId::ML_DSA_44,
-            SchemeId::ML_DSA_65,
-            SchemeId::ML_DSA_87,
-        ]);
+        schemes.extend([SchemeId::ML_DSA_65, SchemeId::ML_DSA_87]);
     }
     if alarm.has(AlarmKind::HashSigBreak) {
-        schemes.extend([SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]);
+        schemes.push(SchemeId::SLH_DSA_SHAKE_256S);
     }
     schemes
 }
@@ -186,15 +182,11 @@ mod tests {
         assert!(dropped_schemes(&alarm_with(&[CanaryId::EccK1])).is_empty());
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
-            vec![
-                SchemeId::ML_DSA_44,
-                SchemeId::ML_DSA_65,
-                SchemeId::ML_DSA_87
-            ]
+            vec![SchemeId::ML_DSA_65, SchemeId::ML_DSA_87]
         );
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Slh256s])),
-            vec![SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]
+            vec![SchemeId::SLH_DSA_SHAKE_256S]
         );
         assert!(dropped_schemes(&alarm_with(&[CanaryId::HashSha3])).is_empty());
     }

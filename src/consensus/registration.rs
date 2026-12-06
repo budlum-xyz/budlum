@@ -195,14 +195,14 @@ mod tests {
             .transition_scheme(
                 SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Deprecated,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolDecision,
             )
             .expect("deprecate ed25519");
         statuses
             .transition_scheme(
                 SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Disabled,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolDecision,
             )
             .expect("disable ed25519");
         assert!(

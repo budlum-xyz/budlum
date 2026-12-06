@@ -5879,15 +5879,15 @@ impl AccountState {
         )
     }
 
-    /// Move a scheme one rung because the cold committee signed an emergency
-    /// record.
+    /// Move a scheme one rung by a protocol decision (two thirds of each
+    /// lane). The ldf-v1 domain is never disabled.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_transition_from_cold_committee(
+    /// forward or would disable the ldf-v1 domain.
+    /// WIRING: unwired - the governance executor's scheme-decision arm is the caller; kept as the one decision door of the registry.
+    pub fn scheme_transition_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
@@ -5895,25 +5895,7 @@ impl AccountState {
         self.scheme_registry.transition_scheme(
             id,
             to,
-            crate::crypto::scheme::TransitionSource::ColdCommittee,
-        )
-    }
-
-    /// Open a `Reserved` scheme by an ordinary governance decision. The only
-    /// step governance may take is `Reserved -> Active`.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::crypto::scheme::SchemeError`] when the scheme is not `Reserved`.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_activate_by_governance(
-        &mut self,
-        id: crate::crypto::scheme::SchemeId,
-    ) -> Result<(), crate::crypto::scheme::SchemeError> {
-        self.scheme_registry.transition_scheme(
-            id,
-            crate::crypto::scheme::SchemeStatus::Active,
-            crate::crypto::scheme::TransitionSource::Governance,
+            crate::crypto::scheme::TransitionSource::ProtocolDecision,
         )
     }
 

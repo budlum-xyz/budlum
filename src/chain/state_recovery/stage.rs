@@ -194,7 +194,8 @@ impl ProofFamily {
                 SchemeFamily::Lattice
                 | SchemeFamily::Hash
                 | SchemeFamily::LatticeKem
-                | SchemeFamily::Stark,
+                | SchemeFamily::Stark
+                | SchemeFamily::DualConsensus,
             ) => Self::PostQuantum,
             _ => Self::Classical,
         }

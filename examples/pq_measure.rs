@@ -73,10 +73,6 @@ fn suite_name(id: SuiteId) -> &'static str {
         "user"
     } else if id == SuiteId::VALIDATOR {
         "validator"
-    } else if id == SuiteId::USER_FN_DSA {
-        "user-fn-dsa"
-    } else if id == SuiteId::EMERGENCY_VALIDATOR {
-        "emergency-validator"
     } else {
         "unlisted"
     }

@@ -14765,14 +14765,14 @@ mod bond_and_reorg_tests {
             .transition_scheme(
                 crate::crypto::scheme::SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Deprecated,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolDecision,
             )
             .unwrap();
         disabled_ed
             .transition_scheme(
                 crate::crypto::scheme::SchemeId::ED25519,
                 crate::crypto::scheme::SchemeStatus::Disabled,
-                crate::crypto::scheme::TransitionSource::ColdCommittee,
+                crate::crypto::scheme::TransitionSource::ProtocolDecision,
             )
             .unwrap();
         let err = burn

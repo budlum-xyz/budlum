@@ -848,12 +848,18 @@ mod tests {
             verify(SchemeId(0x7777), &pk, MSG, ctx::TX_V7, &sig),
             Err(PqError::UnknownScheme(SchemeId(0x7777)))
         );
-        // ML-DSA-44 is Reserved at genesis: listed, not verifiable.
-        let pk44 = vec![0u8; 1312];
-        let sig44 = vec![0u8; 2420];
+        // SLH-DSA-SHAKE-256f is Reserved at genesis: listed, not verifiable.
+        let pk256f = vec![0u8; 64];
+        let sig256f = vec![0u8; 49_856];
         assert_eq!(
-            verify(SchemeId::ML_DSA_44, &pk44, MSG, ctx::TX_V7, &sig44),
-            Err(PqError::SchemeNotVerifiable(SchemeId::ML_DSA_44))
+            verify(
+                SchemeId::SLH_DSA_SHAKE_256F,
+                &pk256f,
+                MSG,
+                ctx::TX_V7,
+                &sig256f
+            ),
+            Err(PqError::SchemeNotVerifiable(SchemeId::SLH_DSA_SHAKE_256F))
         );
         // A 87 signature under the 65 name: the scheme is named, the length is checked.
         let pk87 = ml_dsa_public_key(SchemeId::ML_DSA_87, &seed(1)).unwrap();
@@ -913,34 +919,26 @@ mod tests {
     }
 
     #[test]
-    fn slh_dsa_128s_round_trips_and_binds_the_context() {
+    fn a_burned_slh_dsa_set_is_never_verifiable_or_activated() {
         let scheme = SchemeId::SLH_DSA_SHAKE_128S;
         let seed = [9u8; 48];
         let pk = slh_dsa_public_key(scheme, &seed).unwrap();
         assert_eq!(pk.len(), 32);
         let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::RECOVERY_V1, None).unwrap();
         assert_eq!(sig.len(), 7856);
-        let mut registry = SchemeStatusRegistry::genesis();
-        // Reserved at genesis: the genesis facade refuses it until it is activated.
         assert_eq!(
             verify(scheme, &pk, MSG, ctx::RECOVERY_V1, &sig),
-            Err(PqError::SchemeNotVerifiable(scheme))
+            Err(PqError::UnknownScheme(scheme))
         );
-        registry
+        let mut registry = SchemeStatusRegistry::genesis();
+        assert!(registry
             .transition_scheme(
                 scheme,
                 crate::crypto::scheme::SchemeStatus::Active,
-                crate::crypto::scheme::TransitionSource::CanaryAlarm,
+                crate::crypto::scheme::TransitionSource::ProtocolDecision,
             )
-            .unwrap();
-        assert_eq!(
-            verify_in(&registry, scheme, &pk, MSG, ctx::RECOVERY_V1, &sig),
-            Ok(())
-        );
-        assert_eq!(
-            verify_in(&registry, scheme, &pk, MSG, ctx::SEAL_V1, &sig),
-            Err(PqError::Rejected)
-        );
+            .is_err());
+        assert!(crate::crypto::scheme::is_burned(scheme));
     }
 
     #[test]

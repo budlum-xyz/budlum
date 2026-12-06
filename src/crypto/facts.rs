@@ -87,7 +87,9 @@ impl ObservedScheme {
                     SchemeFamily::Lattice | SchemeFamily::LatticeKem | SchemeFamily::HybridKem => {
                         QuantumClass::Lattice
                     }
-                    SchemeFamily::Hash | SchemeFamily::Stark => QuantumClass::Hash,
+                    SchemeFamily::Hash | SchemeFamily::Stark | SchemeFamily::DualConsensus => {
+                        QuantumClass::Hash
+                    }
                 },
                 None => QuantumClass::Classical,
             },

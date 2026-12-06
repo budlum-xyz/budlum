@@ -966,3 +966,27 @@ fn fork_choice_prefers_finality_then_locks_then_low_rounds() {
     };
     assert_eq!(choose(&[later_round, base]), Some(&base));
 }
+
+#[test]
+fn the_scheme_table_matches_the_lane_implementations() {
+    use crate::crypto::scheme::SchemeId;
+    for (id, profile) in [
+        (SchemeId::BPQS2_L5_H24, Profile::H24),
+        (SchemeId::BPQS2_L5_H20, Profile::H20),
+        (SchemeId::BPQS2_L5_H16, Profile::H16),
+        (SchemeId::BPQS2_L5_H12, Profile::H12),
+    ] {
+        assert_eq!(profile.scheme_id(), id.0);
+        assert_eq!(
+            id.info().and_then(|i| i.signature_len),
+            Some(profile.signature_len())
+        );
+    }
+    use crate::crypto::lms::params::{WORK_LANE_LMS, WORK_LANE_OTS};
+    assert_eq!(
+        SchemeId::LMS_SHA256_M32_H20_W8
+            .info()
+            .and_then(|i| i.signature_len),
+        Some(WORK_LANE_LMS.signature_len(WORK_LANE_OTS))
+    );
+}

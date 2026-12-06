@@ -783,42 +783,4 @@ mod tests {
         ]);
         assert_eq!(m, expected);
     }
-
-    #[test]
-    fn composite_slh_dsa_emergency_suite_round_trips_once_activated() {
-        let keys =
-            CompositeKeypair::from_seeds(SuiteId::EMERGENCY_VALIDATOR, &[12u8; 48], &[13u8; 32])
-                .unwrap();
-        let pk = keys.public_key().unwrap();
-        let mut registry = SchemeStatusRegistry::genesis();
-        assert_eq!(
-            keys.sign_in(&registry, ctx::BLOCK_V6, PAYLOAD, &RND).err(),
-            Some(CompositeError::SuiteNotSignable(
-                SuiteId::EMERGENCY_VALIDATOR
-            ))
-        );
-        registry
-            .transition_scheme(
-                SchemeId::SLH_DSA_SHAKE_128S,
-                SchemeStatus::Active,
-                TransitionSource::CanaryAlarm,
-            )
-            .unwrap();
-        registry
-            .transition_suite(
-                SuiteId::EMERGENCY_VALIDATOR,
-                SchemeStatus::Active,
-                TransitionSource::CanaryAlarm,
-            )
-            .unwrap();
-        let sig = keys
-            .sign_in(&registry, ctx::BLOCK_V6, PAYLOAD, &RND)
-            .unwrap();
-        assert_eq!(sig.encode().len(), 3 + 7856 + 64);
-        assert_eq!(
-            verify_in(&registry, &pk, ctx::BLOCK_V6, PAYLOAD, &sig),
-            Ok(())
-        );
-        assert!(verify_in(&registry, &pk, ctx::BLOCK_V6, b"other", &sig).is_err());
-    }
 }
