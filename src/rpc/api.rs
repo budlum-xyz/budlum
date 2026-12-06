@@ -1499,6 +1499,14 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// A Polen sale: `{"sale"}`, `{"listing"}` or `{"object"}` answers the
+    /// sale in flight, the listing, or an object's listing and sale lock.
+    #[method(name = "bud_storageGetSale")]
+    async fn storage_get_sale(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// An Embedded Link: `{"link"}` (32 hex digits or the 24-character
     /// Base45 text) answers the live public object it names; null otherwise.
     #[method(name = "bud_storageResolveLink")]

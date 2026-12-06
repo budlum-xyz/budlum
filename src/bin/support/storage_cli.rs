@@ -267,6 +267,64 @@ pub(super) enum StorageAction {
         #[command(flatten)]
         signer: V5Signer,
     },
+    /// List a sealed object for sale on Polen: buyers encapsulate to this
+    /// wallet's receive key and the seller answers each sale.
+    Sell {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        /// The price, in atoms.
+        #[arg(long, required = true)]
+        price: u64,
+        /// The bond, in atoms (default: the price).
+        #[arg(long)]
+        bond: Option<u64>,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Buy a listing; the ticket keeps the seed that opens or disputes it.
+    Buy {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The listing id.
+        listing: String,
+        /// Where to write the ticket.
+        #[arg(long, required = true)]
+        ticket: PathBuf,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Answer every sale awaiting its key under a listing of this wallet.
+    Answer {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The listing id.
+        listing: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Open a bought object with its posted key, or dispute a wrong key.
+    Unlock {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The ticket `buy` wrote.
+        ticket: PathBuf,
+        /// Where to write the content.
+        #[arg(long, required = true)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Settle a sale whose window passed.
+    CloseSale {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The sale id.
+        sale: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
 }
 
 /// Run one `bud storage` command.
@@ -498,6 +556,54 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             change_visibility(&mut s, target, *days, EntryVisibility::Sealed)
+        }
+        StorageAction::Sell {
+            signer,
+            target,
+            price,
+            bond,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sell(&mut s, target, *price, bond.unwrap_or(*price))
+        }
+        StorageAction::Buy {
+            signer,
+            listing,
+            ticket,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            buy(&mut s, listing, ticket)
+        }
+        StorageAction::Answer {
+            signer,
+            listing,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            answer(&mut s, listing)
+        }
+        StorageAction::Unlock {
+            signer,
+            ticket,
+            out,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            unlock(&mut s, ticket, out)
+        }
+        StorageAction::CloseSale {
+            signer,
+            sale,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let sale = parse_key(sale)?;
+            let hash = s.send_bud(BudTx::CloseSale { sale })?;
+            s.wait_included(&[hash])?;
+            println!("closed {}", hex::encode(sale));
+            Ok(())
         }
         StorageAction::ReceiveKey { signer } => {
             let s = Session::open(rpc_url, signer, 0)?;
@@ -1589,6 +1695,214 @@ fn revoke(s: &mut Session, grant_tag: &str) -> Result<(), String> {
     s.wait_included(&pending)?;
     println!("revoked {}", hex::encode(tag));
     s.finish_catalog(&cat_prepared, head)
+}
+
+/// What `buy` keeps for `unlock`: the seed opens the posted key and, if the
+/// key is wrong, proves the dispute.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SaleTicket {
+    listing: String,
+    sale: String,
+    object: String,
+    seed: String,
+}
+
+fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), String> {
+    use budlum_core::data_market::sale::{listing_id, sale_key_digest};
+    let (mut cat, head) = s.load_catalog()?;
+    let t = resolve(&cat.view(), target)?;
+    let mut entry = t
+        .entry
+        .ok_or("the wallet catalog does not list this object")?;
+    let content_key = s
+        .key_of(&entry)
+        .ok_or("public content is not sold: anyone reads it already")?;
+    let mut pending = Vec::new();
+    // A listing hangs on an NFT the seller holds: mint one if it has none.
+    let id = match entry.nft {
+        Some(id) => id,
+        None => {
+            let id = s.mint_and_bind(&t.object, &entry.name, entry.visibility)?;
+            entry.nft = Some(id);
+            cat.append(
+                s.device,
+                CatalogOp::Move {
+                    from: t.object,
+                    to: entry.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+    let receive = s
+        .root
+        .receive_key()
+        .map_err(|e| format!("receive key: {e}"))?;
+    let key_digest = sale_key_digest(&t.object, &content_key.0);
+    pending.push(s.send_bud(BudTx::ListForSale {
+        nft: derive_bud_nft_id(id),
+        object: t.object,
+        price_atoms: price,
+        key_digest,
+        receive_key: receive.public_key().to_vec(),
+        board_grant: None,
+        bond_atoms: bond,
+        preview: None,
+    })?);
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    let mut seller = [0u8; 32];
+    seller.copy_from_slice(&s.key.address().0);
+    println!(
+        "listed {}",
+        hex::encode(listing_id(&seller, &t.object, &key_digest))
+    );
+    s.finish_catalog(&cat_prepared, head)
+}
+
+fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
+    use budlum_core::crypto::hpke::encapsulate_seeded;
+    use budlum_core::data_market::sale::sale_id;
+    let id = parse_key(listing)?;
+    let answer = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
+    if answer.get("mode").and_then(Value::as_str) != Some("online") {
+        return Err("no online listing with this id".into());
+    }
+    let receive_key = answer
+        .get("receive_key")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no receive key")
+        .and_then(|k| hex::decode(k).map_err(|_| "a malformed receive key"))?;
+    let object = answer
+        .get("object")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no object")?
+        .to_owned();
+    let mut seed = [0u8; 32];
+    {
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut seed);
+    }
+    let (encapsulated, _) =
+        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+    let mut buyer = [0u8; 32];
+    buyer.copy_from_slice(&s.key.address().0);
+    let sale = sale_id(&id, &buyer, &encapsulated, 0);
+    let record = SaleTicket {
+        listing: hex::encode(id),
+        sale: hex::encode(sale),
+        object,
+        seed: hex::encode(seed),
+    };
+    // The ticket is written before the payment: without its seed the key
+    // could neither be opened nor disputed.
+    let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    write_private(ticket, text.as_bytes())?;
+    let hash = s.send_bud(BudTx::BuySale {
+        listing: id,
+        encapsulated,
+    })?;
+    s.wait_included(&[hash])?;
+    println!("bought: sale {}, ticket {}", record.sale, ticket.display());
+    Ok(())
+}
+
+fn answer(s: &mut Session, listing: &str) -> Result<(), String> {
+    use budlum_core::data_market::sale::{apply_mask, sale_mask};
+    let id = parse_key(listing)?;
+    let found = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
+    let object = found
+        .get("object")
+        .and_then(Value::as_str)
+        .ok_or("no such listing")?;
+    let (cat, _) = s.load_catalog()?;
+    let t = resolve(&cat.view(), object)?;
+    let content_key = t
+        .entry
+        .as_ref()
+        .and_then(|e| s.key_of(e))
+        .ok_or("the wallet catalog holds no key for the listed object")?;
+    let receive = s
+        .root
+        .receive_key()
+        .map_err(|e| format!("receive key: {e}"))?;
+    let sales: Vec<[u8; 32]> = found
+        .get("sales")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|v| v.get("sale").and_then(Value::as_str))
+                .filter_map(|h| parse_key(h).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut pending = Vec::new();
+    for sale in sales {
+        let state = s.call("bud_storageGetSale", json!({ "sale": hex::encode(sale) }))?;
+        if state.get("stage").and_then(Value::as_str) != Some("awaiting_key") {
+            continue;
+        }
+        let enc = state
+            .get("encapsulated")
+            .and_then(Value::as_str)
+            .and_then(|h| hex::decode(h).ok())
+            .ok_or("a sale without its encapsulated key")?;
+        let secret = receive
+            .decapsulate(&enc)
+            .map_err(|e| format!("decapsulate: {e}"))?;
+        let masked_key = apply_mask(&content_key.0, &sale_mask(&sale, &secret));
+        pending.push(s.send_bud(BudTx::AnswerSale { sale, masked_key })?);
+        println!("answered {}", hex::encode(sale));
+    }
+    s.wait_included(&pending)
+}
+
+fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
+    use budlum_core::crypto::hpke::encapsulate_seeded;
+    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask};
+    let raw = std::fs::read_to_string(ticket)
+        .map_err(|e| format!("cannot read {}: {e}", ticket.display()))?;
+    let record: SaleTicket =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", ticket.display()))?;
+    let (sale, seed, object) = (
+        parse_key(&record.sale)?,
+        parse_key(&record.seed)?,
+        parse_key(&record.object)?,
+    );
+    let listing = s.call("bud_storageGetSale", json!({ "listing": record.listing }))?;
+    let state = s.call("bud_storageGetSale", json!({ "sale": record.sale }))?;
+    if state.get("stage").and_then(Value::as_str) != Some("key_posted") {
+        return Err("the seller has not posted the key yet".into());
+    }
+    let masked = state
+        .get("masked_key")
+        .and_then(Value::as_str)
+        .ok_or("no masked key")
+        .and_then(|h| parse_key(h).map_err(|_| "a malformed masked key"))?;
+    let receive_key = listing
+        .get("receive_key")
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
+        .ok_or("the listing names no receive key")?;
+    let digest = listing
+        .get("key_digest")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no key digest")
+        .and_then(|h| parse_key(h).map_err(|_| "a malformed digest"))?;
+    let (_, secret) =
+        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+    let key = apply_mask(&masked, &sale_mask(&sale, &secret));
+    if sale_key_digest(&object, &key) != digest {
+        // The key is wrong: the seed proves it and the chain refunds.
+        let hash = s.send_bud(BudTx::DisputeSale { sale, seed })?;
+        s.wait_included(&[hash])?;
+        return Err("the posted key was wrong: disputed, the payment is refunded".into());
+    }
+    let content = s.open_with(&object, Some(&ContentKey(key)))?;
+    write_private(out, &content)?;
+    println!("opened {} into {}", hex::encode(object), out.display());
+    Ok(())
 }
 
 /// `publish` and `reseal`: the content moves to a new object of the other

@@ -1,8 +1,16 @@
-//! B.U.D. Data Market (Section 5.6).
+//! Polen, the B.U.D. data market: one module for listings, sales, data
+//! rights and the read gate.
 //!
-//! Sales bind a B.U.D. [`ContentId`] and [`ContentRef`], verify post-quantum
-//! ML-DSA-87 buyer authorization bound to `(chain_id, listing_id, content_id, price_atoms)`,
-//! settle payment atomically, and issue unlinkable access through `bud::grants`.
+//! * [`sale`]: the optimistic sale an online seller answers and the sale the
+//!   Key Release Board releases for an offline one, with the sale lock.
+//! * [`DataMarketRegistry`] (this file): a signed purchase that binds a
+//!   B.U.D. [`ContentId`] and [`ContentRef`], verifies an ML-DSA-87 buyer
+//!   authorization bound to `(chain_id, listing_id, content_id,
+//!   price_atoms)`, settles payment and issues an unlinkable `bud::grants`
+//!   row.
+//! * [`data_rights`], [`offers`], [`content_gate`]: data assets, access
+//!   grants and sale authorizations, the registry the chain state holds,
+//!   and the gate between a data asset and its bytes.
 //!
 //! exposed for: Data Market `bud_dataMarket*` RPC handlers and block execution.
 
@@ -13,6 +21,8 @@ pub mod content_gate;
 pub mod data_rights;
 /// The seller-offer economy and the registry the chain state holds.
 pub mod offers;
+/// The optimistic sale and the board-released sale.
+pub mod sale;
 
 pub use assets::{AssetId, GrantId, Signature64};
 pub use content_gate::{ContentGateError, ProtectedContent};

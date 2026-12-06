@@ -202,6 +202,59 @@ pub enum BudTx {
         /// One lineage per moved NFT.
         evidence: Vec<LineageEvidence>,
     },
+    /// List a sealed object for sale on Polen
+    /// ([`crate::data_market::sale`]); the bond goes to the sale escrow.
+    ListForSale {
+        /// The NFT the seller holds for the object.
+        nft: NftId,
+        /// The sealed object.
+        object: ObjectKey,
+        /// The price, in atoms.
+        price_atoms: u64,
+        /// The digest of the sale key.
+        key_digest: [u8; 32],
+        /// The seller's X-Wing receive key for an online listing; empty for
+        /// a board listing.
+        receive_key: Vec<u8>,
+        /// A board listing's escrowed grant tag and the nonce proving it.
+        board_grant: Option<([u8; 32], [u8; 32])>,
+        /// The bond, in atoms.
+        bond_atoms: u64,
+        /// An open preview object.
+        preview: Option<ObjectKey>,
+    },
+    /// Buy a listing: the price goes to the sale escrow.
+    BuySale {
+        /// The listing.
+        listing: [u8; 32],
+        /// The encapsulated key of the sale's shared secret (empty for a
+        /// board listing).
+        encapsulated: Vec<u8>,
+    },
+    /// The seller posts the sale key under the sale's mask.
+    AnswerSale {
+        /// The sale.
+        sale: [u8; 32],
+        /// The masked sale key.
+        masked_key: [u8; 32],
+    },
+    /// The buyer disputes a posted key by revealing the encapsulation seed.
+    DisputeSale {
+        /// The sale.
+        sale: [u8; 32],
+        /// The seed of the sale's encapsulation.
+        seed: [u8; 32],
+    },
+    /// Settle a sale whose window passed. Signed by anyone.
+    CloseSale {
+        /// The sale.
+        sale: [u8; 32],
+    },
+    /// Close a listing with no sale in flight; the bond returns.
+    Delist {
+        /// The listing.
+        listing: [u8; 32],
+    },
 }
 
 /// What an applied transaction did.
@@ -249,6 +302,8 @@ pub enum Applied {
     ReleaseReported(u64),
     /// A retirement completed; the burning NFT it deleted and its holder.
     RetireCompleted(Option<(NftId, Address)>),
+    /// A Polen sale step; the atoms it moves through the sale escrow.
+    SaleMoved(crate::data_market::sale::SaleFlow),
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -442,6 +497,56 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::CompleteRetire { object, evidence } => registry
             .complete_retire(&object, &evidence, epoch)
             .map(Applied::RetireCompleted),
+        BudTx::ListForSale {
+            nft,
+            object,
+            price_atoms,
+            key_digest,
+            receive_key,
+            board_grant,
+            bond_atoms,
+            preview,
+        } => {
+            use crate::data_market::sale::{ListingTerms, SaleMode};
+            let (mode, nonce) = match board_grant {
+                Some((grant_tag, nonce)) if receive_key.is_empty() => {
+                    (SaleMode::Board { grant_tag }, Some(nonce))
+                }
+                None => (SaleMode::Online { receive_key }, None),
+                Some(_) => {
+                    return Err(RegistryError::BadRecord(
+                        "a listing is online or through the board, not both",
+                    ))
+                }
+            };
+            let terms = ListingTerms {
+                object,
+                price_atoms,
+                key_digest,
+                mode,
+                bond_atoms,
+                preview,
+            };
+            registry
+                .list_for_sale(&signer, &nft, terms, nonce, epoch)
+                .map(|(_, flow)| Applied::SaleMoved(flow))
+        }
+        BudTx::BuySale {
+            listing,
+            encapsulated,
+        } => registry
+            .buy_sale(&signer, &listing, encapsulated, epoch)
+            .map(|(_, flow)| Applied::SaleMoved(flow)),
+        BudTx::AnswerSale { sale, masked_key } => registry
+            .answer_sale(&signer, &sale, masked_key, epoch)
+            .map(|()| Applied::SaleMoved(crate::data_market::sale::SaleFlow::default())),
+        BudTx::DisputeSale { sale, seed } => registry
+            .dispute_sale(&signer, &sale, &seed, epoch)
+            .map(Applied::SaleMoved),
+        BudTx::CloseSale { sale } => registry.close_sale(&sale, epoch).map(Applied::SaleMoved),
+        BudTx::Delist { listing } => registry
+            .delist_sale(&signer, &listing)
+            .map(Applied::SaleMoved),
     }
 }
 

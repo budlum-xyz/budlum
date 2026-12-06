@@ -278,6 +278,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageFindBase", Public, Read),
     row("bud_storageGetRetirement", Public, Read),
     row("bud_storageResolveLink", Public, Read),
+    row("bud_storageGetSale", Public, Read),
     row("bud_storageGetGrant", Public, Read),
     row("bud_storageGetText", Public, LocalAdmin),
     row("bud_storagePlan", Public, Read),

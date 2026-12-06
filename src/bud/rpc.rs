@@ -57,6 +57,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageFindBase",
     "bud_storageGetRetirement",
     "bud_storageResolveLink",
+    "bud_storageGetSale",
     "bud_storagePlan",
     "bud_storageGetSymbols",
     "bud_storageGetContent",
@@ -555,6 +556,84 @@ impl BudRpcService {
                     })
                     .collect();
                 Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageGetSale" => {
+                // A Polen listing or sale by id, or the listing and sale
+                // lock of an object: what a wallet buys, answers, disputes
+                // or closes against.
+                use crate::data_market::sale::{SaleMode, Stage};
+                let book = registry.sales();
+                let listing_json = |id: &[u8; 32], l: &crate::data_market::sale::Listing| {
+                    let (mode, receive_key, grant_tag) = match &l.mode {
+                        SaleMode::Online { receive_key } => {
+                            ("online", Some(hex::encode(receive_key)), None)
+                        }
+                        SaleMode::Board { grant_tag } => {
+                            ("board", None, Some(hex::encode(grant_tag)))
+                        }
+                    };
+                    json!({
+                        "listing": hex::encode(id),
+                        "seller": hex::encode(l.seller),
+                        "object": hex::encode(l.object),
+                        "price_atoms": l.price_atoms,
+                        "key_digest": hex::encode(l.key_digest),
+                        "mode": mode,
+                        "receive_key": receive_key,
+                        "grant_tag": grant_tag,
+                        "bond_atoms": l.bond_atoms,
+                        "reserved_atoms": l.reserved_atoms,
+                        "preview": l.preview.map(hex::encode),
+                        "sales": book
+                            .sales_of(id)
+                            .into_iter()
+                            .map(|(sale, s)| json!({
+                                "sale": hex::encode(sale),
+                                "buyer": hex::encode(s.buyer),
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                };
+                if let Some(object) = params.get("object") {
+                    let object: [u8; 32] = parse_hex32(Some(object), "object")?;
+                    return Ok(json!({
+                        "object": hex::encode(object),
+                        "listing": book.listing_of(&object).map(|(id, l)| listing_json(&id, l)),
+                        "sale_lock_until": book.sale_lock_until(&object),
+                    }));
+                }
+                if let Some(id) = params.get("listing") {
+                    let id: [u8; 32] = parse_hex32(Some(id), "listing")?;
+                    return Ok(book
+                        .listing(&id)
+                        .map_or(Value::Null, |l| listing_json(&id, l)));
+                }
+                let id: [u8; 32] = parse_hex32(params.get("sale"), "sale")?;
+                let Some(sale) = book.sale(&id) else {
+                    return Ok(Value::Null);
+                };
+                let (stage, deadline, masked_key) = match &sale.stage {
+                    Stage::AwaitingKey { answer_by } => ("awaiting_key", Some(*answer_by), None),
+                    Stage::KeyPosted {
+                        masked_key,
+                        dispute_until,
+                    } => (
+                        "key_posted",
+                        Some(*dispute_until),
+                        Some(hex::encode(masked_key)),
+                    ),
+                    Stage::AwaitingBoard => ("awaiting_board", None, None),
+                };
+                Ok(json!({
+                    "sale": hex::encode(id),
+                    "listing": hex::encode(sale.listing),
+                    "buyer": hex::encode(sale.buyer),
+                    "price_atoms": sale.price_atoms,
+                    "encapsulated": hex::encode(&sale.encapsulated),
+                    "stage": stage,
+                    "deadline_epoch": deadline,
+                    "masked_key": masked_key,
+                }))
             }
             "bud_storageResolveLink" => {
                 // An Embedded Link read off a picture or a corner symbol:

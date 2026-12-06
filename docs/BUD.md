@@ -330,6 +330,29 @@ condition holds; two lanes, stake, the 90-day bound and the owner's choice are
 the mitigations. `bud_storageGetBoard` answers the selection a wallet seals to
 and the consumption members release to.
 
+### Polen sales
+
+`src/data_market/sale.rs` holds the two sale flows; `BudRegistry` keeps the
+sale book, checks the object, its NFT and any board grant before each step,
+and folds the book into its root. Prices and bonds in flight sit in one sale
+escrow account (`escrow_account`); the book tracks whose each atom is, and the
+executor moves only what a step returns.
+
+| step | online seller (no board) | offline seller (board) |
+|---|---|---|
+| `ListForSale` | a sealed object whose NFT the seller holds; price, `sale_key_digest(object, key)`, an X-Wing receive key and a bond of at least the price | the same, naming a live `BOARD \| SALE \| ONCE` grant of that NFT with its nonce |
+| `BuySale` | the price goes to escrow; the buyer encapsulates a shared secret to the receive key from a seed (`encapsulate_seeded`), and the sale reserves its price from the bond | the price goes to escrow and the buyer alone may `ConsumeGrant` the sold capsule |
+| `AnswerSale` | the seller posts `key XOR sale_mask(sale, secret)` within 96 epochs | no answer: the board releases after LDF finality |
+| `DisputeSale` | within 576 epochs the buyer reveals the seed: the chain encapsulates again, checks the stored encapsulated key, unmasks the key and checks the digest; a wrong key pays the buyer the price and the reserved bond | none |
+| `CloseSale` | after the window the seller is paid; a key never posted refunds the buyer with no slash | five release reports pay the seller; a grant that ends without them refunds the buyer |
+| `Delist` | with no sale in flight, the bond returns | the same |
+
+A listed object cannot be deleted, burned or replaced by its seller, and a
+sale locks it until `sale_lock_until` (the answer and dispute windows plus
+17,280 epochs, thirty days). The buyer may reseal the content under their own
+key and register it as their own object. `bud_storageGetSale` answers a
+listing, a sale in flight or an object's listing and lock.
+
 ## 3. Domain transforms, shared compression context and private deduplication
 
 ### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)
@@ -636,6 +659,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
 | `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
+| `bud_storageGetSale` | a Polen sale (`sale`), a listing (`listing`) or an object's listing and `sale_lock_until` (`object`): price, key digest, mode, bond and reservation; a sale's stage, deadline and masked key |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |
 | `bud_storageGetText` | a line range of public text, at most 10 000 lines |
@@ -674,6 +698,11 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `publish <object>` | Sealed to public: a new public object, `MoveNft`, the sealed object deleted. |
 | `reseal <object>` | Public to sealed: a new sealed object, `MoveNft` with the sealed metadata commitment, the public object deleted. |
 | `receive-key` | The wallet's X-Wing receive key, which others seal grants to. |
+| `sell <object> --price <atoms>` | `ListForSale` on Polen with the object's content key digest, the wallet's receive key and a bond (`--bond`, default the price); mints an NFT first when the object has none. |
+| `buy <listing> --ticket <file>` | Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. |
+| `answer <listing>` | The seller's side: decapsulates each sale awaiting its key and sends `AnswerSale` with the masked content key. |
+| `unlock <ticket> --out <file>` | Unmasks the posted key and checks its digest: a right key opens the object; a wrong one sends `DisputeSale` with the seed. |
+| `close-sale <sale>` | `CloseSale` once the sale's window passed. |
 
 A new machine needs only the words: `bud wallet import`, then `bud storage ls`
 and `bud storage get` derive the catalog tag, read the pointer, open the

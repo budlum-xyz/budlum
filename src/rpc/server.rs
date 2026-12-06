@@ -8818,6 +8818,13 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageGetRetirement", request).await
     }
 
+    async fn storage_get_sale(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetSale", request).await
+    }
+
     async fn storage_resolve_link(
         &self,
         request: serde_json::Value,

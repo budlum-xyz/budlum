@@ -42,7 +42,7 @@ pub use super::holdings::{
     ShareHealth, SymbolRoot, View,
 };
 use super::key_release::{
-    check_board_capsule, select_members, BoardKey, Consumption, KeyReleaseError,
+    check_board_capsule, select_members, BoardKey, Consumption, KeyReleaseError, BOARD_THRESHOLD,
     MAX_BOARD_CAPSULE_DAYS,
 };
 use super::lineage::{LineageError, Transition, TransitionKind};
@@ -52,8 +52,12 @@ use super::placement::{renewal_holder, Class, Directory, Share};
 use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT, MAX_DEPENDENTS};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
+use super::visibility::{Move as VisibilityMove, Visibility};
 use crate::consensus::ldf::sig::Lane;
 use crate::core::hash::hash_fields_bytes;
+use crate::data_market::sale::{
+    BoardRelease, ListingTerms, SaleBook, SaleError, SaleFlow, SaleMode,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of bound NFT references tracked on a single B.U.D. object.
@@ -662,6 +666,11 @@ pub enum RegistryError {
     Retire(&'static str),
     /// A lineage chain does not prove what it claims.
     BadLineage(LineageError),
+    /// A Polen sale step was refused.
+    Sale(SaleError),
+    /// The object is listed, or sold and locked against its seller until
+    /// this epoch.
+    SaleLocked(u64),
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -770,6 +779,8 @@ pub struct BudRegistry {
     /// The current epoch and its seed.
     epoch: u64,
     epoch_seed: [u8; 32],
+    /// Polen listings, sales in flight and sale locks.
+    sales: SaleBook,
 }
 
 /// The serialized form of [`BudRegistry`].
@@ -824,6 +835,8 @@ struct FlatRegistry {
     epoch: u64,
     #[serde(default)]
     epoch_seed: [u8; 32],
+    #[serde(default)]
+    sales: SaleBook,
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -860,6 +873,7 @@ impl From<BudRegistry> for FlatRegistry {
             snapshots: r.snapshots.into_iter().collect(),
             epoch: r.epoch,
             epoch_seed: r.epoch_seed,
+            sales: r.sales,
         }
     }
 }
@@ -901,6 +915,7 @@ impl From<FlatRegistry> for BudRegistry {
             snapshots: f.snapshots.into_iter().collect(),
             epoch: f.epoch,
             epoch_seed: f.epoch_seed,
+            sales: f.sales,
         }
     }
 }
@@ -2449,6 +2464,7 @@ impl BudRegistry {
         if holder != *signer {
             return Err(RegistryError::NotAuthorized);
         }
+        self.refuse_if_sale_locked(&key, epoch)?;
         let owner = self
             .objects
             .get(&key)
@@ -2523,6 +2539,7 @@ impl BudRegistry {
         if owner != *signer {
             return Err(RegistryError::NotAuthorized);
         }
+        self.refuse_if_sale_locked(key, epoch)?;
         let live_leaf = self.pending_replacement_leaf(key);
         let lineage = self.pending_replacement_sources(&live_leaf);
         if lineage
@@ -2974,6 +2991,13 @@ impl BudRegistry {
         if !row.policy.contains(GrantPolicy::BOARD) || !self.board_grants.contains_key(grant_tag) {
             return Err(RegistryError::Grant(GrantBudError::PolicyNeedsBoard));
         }
+        // A sold capsule opens for the buyer who paid for it, and no one
+        // else: the purchase, not the request, decides.
+        if row.policy.contains(GrantPolicy::SALE)
+            && self.sales.board_buyer(grant_tag) != Some(payer)
+        {
+            return Err(RegistryError::Sale(SaleError::NotParty));
+        }
         if self.consumptions.contains_key(grant_tag) {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
@@ -3028,13 +3052,222 @@ impl BudRegistry {
             consumption.paid = consumption.paid.saturating_add(payout);
             return Ok(payout);
         }
-        if !live && *signer == consumption.payer {
+        // While a sale of the grant is in flight its reports decide who is
+        // paid, so the payer's reclaim waits for `CloseSale`.
+        if !live && *signer == consumption.payer && self.sales.board_buyer(grant_tag).is_none() {
             let rest = consumption.fee_atoms.saturating_sub(consumption.paid);
             self.consumptions.remove(grant_tag);
             self.board_grants.remove(grant_tag);
             return Ok(rest);
         }
         Err(RegistryError::NotAuthorized)
+    }
+
+    /// The Polen sale book.
+    #[must_use]
+    pub fn sales(&self) -> &SaleBook {
+        &self.sales
+    }
+
+    /// Refuse a delete, burn or replacement of an object that is listed, or
+    /// sold and still inside its `sale_lock_until`.
+    fn refuse_if_sale_locked(&self, key: &ObjectKey, epoch: u64) -> Result<(), RegistryError> {
+        if self.sales.locks_object(key, epoch) {
+            let until = self.sales.sale_lock_until(key).unwrap_or(epoch);
+            return Err(RegistryError::SaleLocked(until.max(epoch)));
+        }
+        Ok(())
+    }
+
+    /// `ListForSale`: list a sealed object the seller owns and whose NFT
+    /// they hold. The visibility machine moves it from sealed to listed in
+    /// place. A board listing names a live `BOARD | SALE | ONCE` grant of
+    /// that NFT, proven by its nonce, not yet consumed. Returns the listing
+    /// id and the bond to escrow.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownNft`], [`RegistryError::NotAuthorized`],
+    /// [`RegistryError::UnknownObject`], [`RegistryError::Tombstoned`],
+    /// [`RegistryError::BadRecord`] for public content or a preview that is
+    /// not live public content, [`RegistryError::Grant`] for a board grant
+    /// that does not qualify, or [`RegistryError::Sale`].
+    pub fn list_for_sale(
+        &mut self,
+        seller: &Address,
+        nft: &NftId,
+        terms: ListingTerms,
+        grant_nonce: Option<[u8; 32]>,
+        epoch: u64,
+    ) -> Result<([u8; 32], SaleFlow), RegistryError> {
+        let (key, holder) = *self.nfts.get(nft).ok_or(RegistryError::UnknownNft)?;
+        if holder != *seller || key != terms.object {
+            return Err(RegistryError::NotAuthorized);
+        }
+        let entry = self.objects.get(&key).ok_or(RegistryError::UnknownObject)?;
+        if entry.owner != *seller {
+            return Err(RegistryError::NotAuthorized);
+        }
+        if self.tombstones.contains_key(&key)
+            || self.retiring.contains(&key)
+            || self.retirements.contains_key(&key)
+        {
+            return Err(RegistryError::Tombstoned);
+        }
+        if entry.record.content_id.kind == ContentIdKind::Public {
+            return Err(RegistryError::BadRecord(
+                "public content is not sold: anyone reads it already",
+            ));
+        }
+        super::visibility::step(Visibility::Sealed, VisibilityMove::List)
+            .map_err(|_| RegistryError::BadRecord("the object does not take a listing"))?;
+        if let Some(preview) = &terms.preview {
+            let public = self.tombstones.get(preview).is_none()
+                && self
+                    .objects
+                    .get(preview)
+                    .is_some_and(|o| o.record.content_id.kind == ContentIdKind::Public);
+            if !public {
+                return Err(RegistryError::BadRecord("a preview is live public content"));
+            }
+        }
+        if let SaleMode::Board { grant_tag } = &terms.mode {
+            let nonce = grant_nonce.ok_or(RegistryError::BadRecord(
+                "a board listing proves its grant with the nonce",
+            ))?;
+            if super::grants::compute_grant_tag(nft, &nonce) != *grant_tag {
+                return Err(RegistryError::Grant(GrantBudError::InvalidGrantTag));
+            }
+            let row = self
+                .active_grant(grant_tag, epoch)
+                .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
+            let sold = GrantPolicy::BOARD
+                .with(GrantPolicy::SALE)
+                .with(GrantPolicy::ONCE);
+            if !row.policy.contains(sold)
+                || !self.board_grants.contains_key(grant_tag)
+                || self.consumptions.contains_key(grant_tag)
+            {
+                return Err(RegistryError::Grant(GrantBudError::PolicyNeedsBoard));
+            }
+        }
+        self.sales.list(*seller, terms).map_err(RegistryError::Sale)
+    }
+
+    /// `BuySale`: pay into escrow and open a sale of a listed object that
+    /// still stands. The visibility machine moves it from listed to granted
+    /// for the buyer. A board listing's grant must still be live and
+    /// unconsumed.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownObject`], [`RegistryError::Grant`] for a
+    /// board grant that ended, or [`RegistryError::Sale`].
+    pub fn buy_sale(
+        &mut self,
+        buyer: &Address,
+        listing: &[u8; 32],
+        encapsulated: Vec<u8>,
+        epoch: u64,
+    ) -> Result<([u8; 32], SaleFlow), RegistryError> {
+        let offered = self
+            .sales
+            .listing(listing)
+            .ok_or(RegistryError::Sale(SaleError::UnknownListing))?;
+        if !self.objects.contains_key(&offered.object)
+            || self.tombstones.contains_key(&offered.object)
+        {
+            return Err(RegistryError::UnknownObject);
+        }
+        if let SaleMode::Board { grant_tag } = &offered.mode {
+            if self.active_grant(grant_tag, epoch).is_none()
+                || self.consumptions.contains_key(grant_tag)
+            {
+                return Err(RegistryError::Grant(GrantBudError::UnknownGrant));
+            }
+        }
+        super::visibility::step(Visibility::Listed, VisibilityMove::Purchase)
+            .map_err(|_| RegistryError::BadRecord("the listing does not take a purchase"))?;
+        self.sales
+            .buy(*buyer, listing, encapsulated, epoch)
+            .map_err(RegistryError::Sale)
+    }
+
+    /// `AnswerSale`: the seller posts the sale key under the sale's mask.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Sale`].
+    pub fn answer_sale(
+        &mut self,
+        seller: &Address,
+        sale: &[u8; 32],
+        masked_key: [u8; 32],
+        epoch: u64,
+    ) -> Result<(), RegistryError> {
+        self.sales
+            .answer(seller, sale, masked_key, epoch)
+            .map_err(RegistryError::Sale)
+    }
+
+    /// `DisputeSale`: the buyer reveals the seed; a wrong key refunds them
+    /// and slashes the seller's bond.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Sale`], [`SaleError::KeyWasRight`] included.
+    pub fn dispute_sale(
+        &mut self,
+        buyer: &Address,
+        sale: &[u8; 32],
+        seed: &[u8; 32],
+        epoch: u64,
+    ) -> Result<SaleFlow, RegistryError> {
+        self.sales
+            .dispute(buyer, sale, seed, epoch)
+            .map_err(RegistryError::Sale)
+    }
+
+    /// `CloseSale`: settle a sale whose window passed; a board sale reads
+    /// its grant's release reports here.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Sale`].
+    pub fn close_sale(&mut self, sale: &[u8; 32], epoch: u64) -> Result<SaleFlow, RegistryError> {
+        let release = self
+            .sales
+            .sale(sale)
+            .and_then(|s| self.sales.listing(&s.listing))
+            .and_then(|l| match &l.mode {
+                SaleMode::Board { grant_tag } => Some(BoardRelease {
+                    reports: self
+                        .consumptions
+                        .get(grant_tag)
+                        .map_or(0, |c| c.reported.len()),
+                    threshold: usize::from(BOARD_THRESHOLD),
+                    live: self.active_grant(grant_tag, epoch).is_some(),
+                }),
+                SaleMode::Online { .. } => None,
+            });
+        self.sales
+            .close(sale, epoch, release)
+            .map_err(RegistryError::Sale)
+    }
+
+    /// `Delist`: close a listing with no sale in flight; its bond returns.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Sale`].
+    pub fn delist_sale(
+        &mut self,
+        seller: &Address,
+        listing: &[u8; 32],
+    ) -> Result<SaleFlow, RegistryError> {
+        self.sales
+            .delist(seller, listing)
+            .map_err(RegistryError::Sale)
     }
 
     /// Return a grant only while it is live at `current_epoch`.
@@ -3092,6 +3325,7 @@ impl BudRegistry {
         if holder != *signer {
             return Err(RegistryError::NotAuthorized);
         }
+        self.refuse_if_sale_locked(&key, epoch)?;
         let owner = self
             .objects
             .get(&key)
@@ -3266,6 +3500,7 @@ impl BudRegistry {
         if self.tombstones.contains_key(old_key) {
             return Err(RegistryError::Tombstoned);
         }
+        self.refuse_if_sale_locked(old_key, epoch)?;
         let old_entry = self
             .objects
             .get(old_key)
@@ -3881,6 +4116,7 @@ impl BudRegistry {
         self.epoch_seed = seed;
         self.directory = directory;
         self.close_windows(epoch);
+        self.sales.sweep_locks(epoch);
         self.mark_losses(epoch);
         self.renew_all(epoch);
         self.place_due(epoch);
@@ -5310,6 +5546,35 @@ impl BudRegistry {
         for (epoch, root) in &self.epoch_roots {
             fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);
         }
+        // The board and the sale book decide who opens what and who is
+        // paid; each folds only when it holds anything.
+        for (member, key) in &self.board_keys {
+            let lane: &[u8] = match key.lane {
+                Lane::A => b"A",
+                Lane::B => b"B",
+            };
+            fold(&[b"board_key", member, lane, &key.kem_public]);
+        }
+        for (tag, members) in &self.board_grants {
+            let named: Vec<u8> = members.concat();
+            fold(&[b"board_grant", tag, &named]);
+        }
+        for (tag, c) in &self.consumptions {
+            let reported: Vec<u8> = c.reported.concat();
+            fold(&[
+                b"consumption",
+                tag,
+                &c.payer,
+                &c.ephemeral_public,
+                &c.height.to_le_bytes(),
+                &c.fee_atoms.to_le_bytes(),
+                &reported,
+                &c.paid.to_le_bytes(),
+            ]);
+        }
+        if !self.sales.is_empty() {
+            fold(&[b"sales", &self.sales.digest()]);
+        }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry
         // without storage keeps its root.
@@ -6265,6 +6530,326 @@ mod tests {
             r.issue_view_grant(&nft, &nonce, &addr(1), (row, &capsule), 10),
             Err(RegistryError::Grant(GrantBudError::ExpiredGrant))
         );
+    }
+
+    /// A sealed object of `addr(1)` with NFT `[0x33; 32]`, and its content
+    /// key: the sale key a listing sells.
+    fn sale_fixture() -> (BudRegistry, ObjectKey, NftId, [u8; 32]) {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = sealed(b"a sealed dataset for sale", 3);
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
+        let nft = [0x33; 32];
+        r.bind_nft(nft, addr(1), Some(addr(1)), &key).unwrap();
+        let sale_key = super::super::keys::derive_object_content_key(&[3; 32], 1).0;
+        (r, key, nft, sale_key)
+    }
+
+    fn list_online(
+        r: &mut BudRegistry,
+        (key, nft, sale_key): (ObjectKey, NftId, [u8; 32]),
+        seller: &crate::crypto::hpke::HpkeKeyPair,
+        (price, bond): (u64, u64),
+    ) -> [u8; 32] {
+        use crate::data_market::sale::{listing_id, sale_key_digest};
+        let digest = sale_key_digest(&key, &sale_key);
+        let listed = super::super::tx::apply(
+            r,
+            addr(1),
+            super::super::tx::BudTx::ListForSale {
+                nft,
+                object: key,
+                price_atoms: price,
+                key_digest: digest,
+                receive_key: seller.public_key().to_vec(),
+                board_grant: None,
+                bond_atoms: bond,
+                preview: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            super::super::tx::Applied::SaleMoved(SaleFlow {
+                deposit: bond,
+                ..SaleFlow::default()
+            })
+        );
+        listing_id(&addr(1), &key, &digest)
+    }
+
+    #[test]
+    fn an_optimistic_sale_settles_and_its_object_stays_until_the_lock_ends() {
+        use super::super::tx::{apply, Applied, BudTx};
+        use crate::crypto::hpke::{encapsulate_seeded, HpkeKeyPair};
+        use crate::data_market::sale::{
+            apply_mask, sale_id, sale_key_digest, sale_mask, SALE_ANSWER_EPOCHS,
+            SALE_DISPUTE_EPOCHS, SALE_LOCK_EPOCHS,
+        };
+        let (mut r, key, nft, sale_key) = sale_fixture();
+        let seller = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let listing = list_online(&mut r, (key, nft, sale_key), &seller, (500, 500));
+        // Listed content stays: the seller cannot pull it from under a buyer.
+        assert!(matches!(
+            r.delete_object(&key, &addr(1), 2),
+            Err(RegistryError::SaleLocked(_))
+        ));
+
+        let seed = [0x71; 32];
+        let (enc, secret) = encapsulate_seeded(seller.public_key(), &seed).unwrap();
+        let bought = apply(
+            &mut r,
+            addr(2),
+            BudTx::BuySale {
+                listing,
+                encapsulated: enc.clone(),
+            },
+            2,
+        )
+        .unwrap();
+        assert!(matches!(bought, Applied::SaleMoved(f) if f.deposit == 500));
+        let sale = sale_id(&listing, &addr(2), &enc, 0);
+
+        // The seller decapsulates and answers with the masked key.
+        let theirs = seller.decapsulate(&enc).unwrap();
+        let masked = apply_mask(&sale_key, &sale_mask(&sale, &theirs));
+        apply(
+            &mut r,
+            addr(1),
+            BudTx::AnswerSale {
+                sale,
+                masked_key: masked,
+            },
+            3,
+        )
+        .unwrap();
+        // The buyer unmasks it, checks it and opens the content with it.
+        let key_out = apply_mask(&masked, &sale_mask(&sale, &secret));
+        assert_eq!(
+            sale_key_digest(&key, &key_out),
+            r.sales().listing(&listing).unwrap().key_digest
+        );
+        let object = super::super::seal::seal_object(
+            b"a sealed dataset for sale",
+            &super::super::content_id::ContentKey(sale_key),
+            [3; 32],
+        )
+        .unwrap();
+        let opened = super::super::seal::open_sealed_object(
+            &object,
+            &super::super::content_id::ContentKey(key_out),
+            &mut super::super::meter::Meter::for_object(1 << 20),
+        )
+        .unwrap();
+        assert_eq!(opened, b"a sealed dataset for sale");
+        // The buyer reseals it under their own key: their own object.
+        let mine = super::super::pipeline::prepare_sealed_upload(
+            &opened,
+            &super::super::keys::derive_object_content_key(&[9; 32], 1),
+            [9; 32],
+            &P,
+            &BudLimits::default(),
+            space(),
+        )
+        .unwrap();
+        assert!(placed(&mut r, addr(2), mine.record, 3, 100).is_ok());
+
+        // Too early to settle; after the dispute window the seller is paid.
+        assert_eq!(
+            apply(&mut r, addr(7), BudTx::CloseSale { sale }, 4),
+            Err(RegistryError::Sale(SaleError::WindowOpen))
+        );
+        let paid = apply(
+            &mut r,
+            addr(7),
+            BudTx::CloseSale { sale },
+            4 + SALE_DISPUTE_EPOCHS,
+        )
+        .unwrap();
+        let expected = SaleFlow {
+            deposit: 0,
+            payouts: [(addr(1), 500), ([0u8; 32], 0)],
+        };
+        assert_eq!(paid, Applied::SaleMoved(expected));
+
+        // Delisting returns the bond; the sale lock still holds the object.
+        apply(&mut r, addr(1), BudTx::Delist { listing }, 5).unwrap();
+        let until = 2 + SALE_ANSWER_EPOCHS + SALE_DISPUTE_EPOCHS + SALE_LOCK_EPOCHS;
+        assert_eq!(r.sales().sale_lock_until(&key), Some(until));
+        assert_eq!(
+            r.burn_reference(&nft, &addr(1), until - 1),
+            Err(RegistryError::SaleLocked(until))
+        );
+        assert!(r.delete_object(&key, &addr(1), until).is_ok());
+    }
+
+    #[test]
+    fn a_seller_who_posts_a_wrong_key_is_slashed_and_the_buyer_refunded() {
+        use super::super::tx::{apply, Applied, BudTx};
+        use crate::crypto::hpke::{encapsulate_seeded, HpkeKeyPair};
+        use crate::data_market::sale::{apply_mask, sale_id, sale_mask};
+        let (mut r, key, nft, sale_key) = sale_fixture();
+        let seller = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let listing = list_online(&mut r, (key, nft, sale_key), &seller, (500, 1_000));
+        let seed = [0x71; 32];
+        let (enc, _) = encapsulate_seeded(seller.public_key(), &seed).unwrap();
+        apply(
+            &mut r,
+            addr(2),
+            BudTx::BuySale {
+                listing,
+                encapsulated: enc.clone(),
+            },
+            2,
+        )
+        .unwrap();
+        let sale = sale_id(&listing, &addr(2), &enc, 0);
+        let theirs = seller.decapsulate(&enc).unwrap();
+        let wrong = apply_mask(&[0xee; 32], &sale_mask(&sale, &theirs));
+        apply(
+            &mut r,
+            addr(1),
+            BudTx::AnswerSale {
+                sale,
+                masked_key: wrong,
+            },
+            3,
+        )
+        .unwrap();
+        // Only the buyer disputes, and only with the seed of the sale.
+        assert_eq!(
+            apply(
+                &mut r,
+                addr(2),
+                BudTx::DisputeSale {
+                    sale,
+                    seed: [0x72; 32]
+                },
+                4
+            ),
+            Err(RegistryError::Sale(SaleError::SeedMismatch))
+        );
+        assert_eq!(
+            apply(&mut r, addr(3), BudTx::DisputeSale { sale, seed }, 4),
+            Err(RegistryError::Sale(SaleError::NotParty))
+        );
+        let refund = apply(&mut r, addr(2), BudTx::DisputeSale { sale, seed }, 4).unwrap();
+        let expected = SaleFlow {
+            deposit: 0,
+            payouts: [(addr(2), 1_000), ([0u8; 32], 0)],
+        };
+        assert_eq!(refund, Applied::SaleMoved(expected));
+        assert!(r.sales().sale(&sale).is_none());
+        assert_eq!(r.sales().listing(&listing).unwrap().bond_atoms, 500);
+    }
+
+    #[test]
+    fn a_board_sale_opens_only_for_its_buyer_and_pays_on_release() {
+        use super::super::content_id::ContentKey;
+        use super::super::grants::{build_grant, compute_grant_tag, GrantTerms};
+        use super::super::key_release::{open_released, release_share, seal_board_capsule};
+        use super::super::tx::{apply, Applied, BudTx};
+        use crate::data_market::sale::{listing_id, sale_id, sale_key_digest};
+
+        let (mut r, key, nft, sale_key) = sale_fixture();
+        let pairs = seat_board(&mut r);
+        let nonce = [0x45; 32];
+        let tag = compute_grant_tag(&nft, &nonce);
+        let members = r.board_selection(&tag).unwrap();
+        let with_keys: Vec<(Address, Vec<u8>)> = members
+            .iter()
+            .map(|m| (*m, r.board_key(m).unwrap().kem_public.clone()))
+            .collect();
+        let mut n = 3u8;
+        let mut fill = |buf: &mut [u8]| {
+            for b in buf {
+                n = n.wrapping_mul(37).wrapping_add(5);
+                *b = n;
+            }
+        };
+        let content_key = ContentKey(sale_key);
+        let capsule =
+            seal_board_capsule(&with_keys, &tag, (&key, &content_key), &mut fill).unwrap();
+        let terms = GrantTerms {
+            revoke_secret: &[0x46; 32],
+            capsule: &capsule,
+            policy: GrantPolicy::BOARD
+                .with(GrantPolicy::SALE)
+                .with(GrantPolicy::ONCE),
+            expires_at_epoch: 50,
+        };
+        let (row, bytes) = build_grant(&nft, &nonce, &terms, 1).unwrap();
+        r.issue_view_grant(&nft, &nonce, &addr(1), (row, &bytes), 1)
+            .unwrap();
+        // A sold capsule is not open to a request without a purchase.
+        let ephemeral = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x5E; 32]).unwrap();
+        assert_eq!(
+            r.consume_grant(addr(2), &tag, ephemeral.public_key().to_vec(), (100, 40, 2)),
+            Err(RegistryError::Sale(SaleError::NotParty))
+        );
+
+        let digest = sale_key_digest(&key, &sale_key);
+        let list = BudTx::ListForSale {
+            nft,
+            object: key,
+            price_atoms: 700,
+            key_digest: digest,
+            receive_key: Vec::new(),
+            board_grant: Some((tag, nonce)),
+            bond_atoms: 0,
+            preview: None,
+        };
+        apply(&mut r, addr(1), list, 2).unwrap();
+        let listing = listing_id(&addr(1), &key, &digest);
+        apply(
+            &mut r,
+            addr(2),
+            BudTx::BuySale {
+                listing,
+                encapsulated: Vec::new(),
+            },
+            2,
+        )
+        .unwrap();
+        let sale = sale_id(&listing, &addr(2), &[], 0);
+        // Another account still cannot consume it; the buyer can.
+        assert_eq!(
+            r.consume_grant(addr(8), &tag, ephemeral.public_key().to_vec(), (100, 40, 2)),
+            Err(RegistryError::Sale(SaleError::NotParty))
+        );
+        r.consume_grant(addr(2), &tag, ephemeral.public_key().to_vec(), (100, 40, 2))
+            .unwrap();
+        let consumption = r.consumption(&tag).unwrap().clone();
+        let released: Vec<(Address, Vec<u8>)> = members
+            .iter()
+            .take(usize::from(BOARD_THRESHOLD))
+            .map(|m| {
+                (
+                    *m,
+                    release_share(&capsule, (m, &pairs[m]), &tag, &consumption, 40).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            open_released(&capsule, &ephemeral, &tag, &released).unwrap(),
+            (key, content_key)
+        );
+        // Until a threshold reports, the seller waits.
+        assert_eq!(
+            apply(&mut r, addr(1), BudTx::CloseSale { sale }, 3),
+            Err(RegistryError::Sale(SaleError::WindowOpen))
+        );
+        for m in members.iter().take(usize::from(BOARD_THRESHOLD)) {
+            r.report_release(m, &tag, 3).unwrap();
+        }
+        let paid = apply(&mut r, addr(1), BudTx::CloseSale { sale }, 3).unwrap();
+        let expected = SaleFlow {
+            deposit: 0,
+            payouts: [(addr(1), 700), ([0u8; 32], 0)],
+        };
+        assert_eq!(paid, Applied::SaleMoved(expected));
+        assert!(r.sales().listing(&listing).is_none());
     }
 
     /// Seat four lane A and four lane B board keys; returns their key pairs.

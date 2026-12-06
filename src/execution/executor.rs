@@ -4479,6 +4479,14 @@ impl Executor {
                     }
                     // The release fee is escrowed for the board members.
                     BudTx::ConsumeGrant { fee_atoms, .. } => *fee_atoms,
+                    // A listing's bond and a purchase's price go to the
+                    // sale escrow.
+                    BudTx::ListForSale { bond_atoms, .. } => *bond_atoms,
+                    BudTx::BuySale { listing, .. } => state
+                        .bud
+                        .sales()
+                        .listing(listing)
+                        .map_or(0, |l| l.price_atoms),
                     _ => 0,
                 };
 
@@ -4695,9 +4703,17 @@ impl Executor {
                     Applied::ReleaseReported(paid) => (0, paid),
                     _ => (0, 0),
                 };
+                // A sale step pays into the sale escrow and out of it to the
+                // parties the book names, never from thin air: the book
+                // tracks whose every escrowed atom is.
+                let sale_flow = match applied {
+                    Applied::SaleMoved(flow) => flow,
+                    _ => crate::data_market::sale::SaleFlow::default(),
+                };
                 let final_debit = total_cost
                     .checked_add(charged_storage_fee)
                     .and_then(|d| d.checked_add(escrow_deposit))
+                    .and_then(|d| d.checked_add(sale_flow.deposit))
                     .ok_or_else(|| {
                         BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                     })?;
@@ -4707,6 +4723,27 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+
+                let sale_escrow = Address::from(crate::data_market::sale::escrow_account());
+                if sale_flow.deposit > 0 {
+                    let acc = state.get_or_create(&sale_escrow);
+                    acc.balance = acc.balance.checked_add(sale_flow.deposit).ok_or_else(|| {
+                        BudlumError::validation("balance_overflow", "sale escrow balance overflow")
+                    })?;
+                }
+                for (to, atoms) in sale_flow.payouts {
+                    if atoms == 0 {
+                        continue;
+                    }
+                    let acc = state.get_or_create(&sale_escrow);
+                    acc.balance = acc.balance.checked_sub(atoms).ok_or_else(|| {
+                        BudlumError::validation("balance_underflow", "sale escrow holds less than owed")
+                    })?;
+                    let payee = state.get_or_create(&Address::from(to));
+                    payee.balance = payee.balance.checked_add(atoms).ok_or_else(|| {
+                        BudlumError::validation("balance_overflow", "balance overflow")
+                    })?;
+                }
 
                 if let Some(escrow) = board_escrow {
                     if escrow_deposit > 0 {

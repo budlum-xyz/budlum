@@ -4964,6 +4964,65 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
                 put_fixed(out, &ev.proof_object);
             }
         }
+        BudTx::ListForSale {
+            nft,
+            object,
+            price_atoms,
+            key_digest,
+            receive_key,
+            board_grant,
+            bond_atoms,
+            preview,
+        } => {
+            put_u8(out, 23);
+            put_fixed(out, nft);
+            put_fixed(out, object);
+            put_u64(out, *price_atoms);
+            put_fixed(out, key_digest);
+            put_bytes(out, receive_key);
+            match board_grant {
+                Some((tag, nonce)) => {
+                    put_u8(out, 1);
+                    put_fixed(out, tag);
+                    put_fixed(out, nonce);
+                }
+                None => put_u8(out, 0),
+            }
+            put_u64(out, *bond_atoms);
+            match preview {
+                Some(p) => {
+                    put_u8(out, 1);
+                    put_fixed(out, p);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        BudTx::BuySale {
+            listing,
+            encapsulated,
+        } => {
+            put_u8(out, 24);
+            put_fixed(out, listing);
+            put_bytes(out, encapsulated);
+        }
+        BudTx::AnswerSale { sale, masked_key } => {
+            put_u8(out, 25);
+            put_fixed(out, sale);
+            put_fixed(out, masked_key);
+        }
+        BudTx::DisputeSale { sale, seed } => {
+            put_u8(out, 26);
+            put_fixed(out, sale);
+            put_fixed(out, seed);
+        }
+        BudTx::CloseSale { sale } => {
+            put_u8(out, 27);
+            put_fixed(out, sale);
+        }
+        BudTx::Delist { listing } => {
+            put_u8(out, 28);
+            put_fixed(out, listing);
+        }
     }
 }
 
