@@ -3,4 +3,6 @@ target/
 .DS_Store
 .direnv/
 .envrc
-EOF
+# State files are written by bud-cli runs, never committed.
+state.json
+state_out.json

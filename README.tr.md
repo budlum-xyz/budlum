@@ -238,6 +238,15 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | `LICENSE.md` | GitHub lisans tespiti, `cargo-deny` ve `license-consistency` kapısı dosyayı kökten okur |
 | `.gitignore` · `.gitleaks.toml` | Git ve gitleaks yapılandırmaları kökten çözer |
 
+BudZero kendi başına bir Cargo çalışma alanıdır. Kökteki Nix kabuğunu ve kökteki `cargo-deny` politikasını kullanır; yalnızca ayrı bir çalışma alanının paylaşamadığı dosyaları tutar ve her biri bir denetimle köke bağlıdır:
+
+| BudZero dosyası | Neden var | Köke ne bağlar |
+| --- | --- | --- |
+| `budzero/Cargo.lock` | Çalışma alanının kendi çözümü, `--locked` ile derlenir | `tree-pin` ve kök politikasıyla kilit dosyası başına `cargo-deny` ve OSV taramaları |
+| `budzero/rust-toolchain.toml` | BudZero tek başına derlenirken rustup en yakın dosyayı okur | `docker-toolchain-matches-pin` kök kanalını şart koşar |
+| `budzero/osv-scanner.toml` | osv-scanner taradığı kilit dosyasının yanındaki yapılandırmayı okur | Bir test her girdinin kelimesi kelimesine bir kök girdisi olmasını şart koşar |
+| `budzero/LICENSE` | Çalışma alanıyla gelen lisans metni | `license-consistency` kök metnini şart koşar |
+
 Konteyner ve lisans bildirim dosyaları ağaç içine taşındı: `ops/Dockerfile`,
 `ops/docker-compose*.yml` (derleme bağlamı kökte kalır), `docs/NOTICE`.
 

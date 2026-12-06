@@ -18,7 +18,7 @@
 //! it (`license.workspace = true`, or `license = { workspace = true }`).
 //!
 //! Third-party attributions are protected in the same pass: the Plonky3
-//! notice and the `deny.toml` licence allow-list are the record of what the
+//! notice and the `.quality/deny.toml` licence allow-list are the record of what the
 //! tree owes upstream, and a licence change must not sweep them away.
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -279,11 +279,11 @@ fn check_notices(root: &Path, problems: &mut Vec<String>) -> Result<(), String> 
             ));
         }
     }
-    let deny = std::fs::read_to_string(root.join("budzero/deny.toml"))
-        .map_err(|e| format!("cannot read budzero/deny.toml: {e}"))?;
+    let deny = std::fs::read_to_string(root.join(".quality/deny.toml"))
+        .map_err(|e| format!("cannot read .quality/deny.toml: {e}"))?;
     if !(deny.contains("\"Apache-2.0\"") && deny.contains("\"MIT\"")) {
         problems.push(String::from(
-            "budzero/deny.toml lost the upstream licence allow-list (MIT, Apache-2.0)",
+            ".quality/deny.toml lost the upstream licence allow-list (MIT, Apache-2.0)",
         ));
     }
     Ok(())
@@ -356,7 +356,7 @@ fn consistent_fixture(dir: &Path) -> Result<Vec<u8>, String> {
     )?;
     write(
         dir,
-        "budzero/deny.toml",
+        ".quality/deny.toml",
         "allow = [\"MIT\", \"Apache-2.0\"]\n",
     )?;
     write(

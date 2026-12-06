@@ -7,7 +7,7 @@ workspace root unless a command says otherwise.
 
 |  | Command | Notes |
 | --- | --- | --- |
-| Enter the reproducible shell | `nix develop` | Provides the Rust toolchain used by the workspace. |
+| Enter the reproducible shell | `nix develop` | Provides the Rust toolchain used by the workspace from the repository root flake; Nix finds it from `budzero/` by walking up to the repository root. |
 | Run a one-off command in the shell | `nix develop --command <command>` | Useful for CI parity without entering an interactive shell. |
 | Inspect workspace crates | `cargo metadata --no-deps` | Confirms crate membership and package names. |
 
@@ -29,7 +29,7 @@ same baseline checks.
 
 |  | Command | Notes |
 | --- | --- | --- |
-| Compile and run a Bud program | `cargo run -p bud-cli -- run --program examples/example.bud --state-in examples/state.json --sender 1` | Uses the local VM path and the example state file. |
+| Compile and run a Bud program | `cargo run -p bud-cli -- run --program examples/example.bud --state-in target/state.json` | Uses the local VM path. A missing state file starts empty and the run writes it; `--sender` needs an account already in the file. |
 | Deploy a Bud program | `cargo run -p bud-cli -- deploy --program examples/example.bud --output example.budc` | Emits a `.budc` bytecode artifact. |
 | Call deployed bytecode | `cargo run -p bud-cli -- call --bytecode example.budc --sender 1 --args 10 --args 20` | Exercises state and call handling. |
 

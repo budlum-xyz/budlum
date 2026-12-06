@@ -237,6 +237,15 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | `LICENSE.md` | GitHub license detection, `cargo-deny` and the `license-consistency` gate read it from the root |
 | `.gitignore` · `.gitleaks.toml` | Git and gitleaks resolve configs from the root |
 
+BudZero is a Cargo workspace of its own. It uses the root Nix shell and the root `cargo-deny` policy, and keeps only the files a separate workspace cannot share, each held to the root by a check:
+
+| BudZero file | Why it exists | What holds it to the root |
+| --- | --- | --- |
+| `budzero/Cargo.lock` | The workspace's own resolution, built with `--locked` | `tree-pin`, and the per-lockfile `cargo-deny` and OSV scans under the root policy |
+| `budzero/rust-toolchain.toml` | rustup reads the nearest file when BudZero is built on its own | `docker-toolchain-matches-pin` requires the root channel |
+| `budzero/osv-scanner.toml` | osv-scanner reads the config beside the lockfile it scans | A test requires every entry to be a root entry, word for word |
+| `budzero/LICENSE` | Licence text shipped with the workspace | `license-consistency` requires the root text |
+
 Container and licence-notice files moved in-tree: `ops/Dockerfile`, `ops/docker-compose*.yml` (build context stays at the root), `docs/NOTICE`.
 
 ### Related repositories

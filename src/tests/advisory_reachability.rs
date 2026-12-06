@@ -306,7 +306,6 @@ mod tests {
                 ".quality/deny-fuzz.toml",
                 include_str!("../../.quality/deny-fuzz.toml"),
             ),
-            ("budzero/deny.toml", include_str!("../../budzero/deny.toml")),
         ] {
             assert!(
                 deny.contains("unknown-git = \"deny\""),
@@ -797,6 +796,46 @@ mod tests {
                 "{id} is ignored in an osv-scanner.toml but has no row in \
                  waiver_must_name_a_crate_that_is_still_locked: add the crate it \
                  exists for, or delete the waiver"
+            );
+        }
+    }
+
+    /// The `[[IgnoredVulns]]` entries of one osv-scanner config as
+    /// `(id, reason)` pairs, in file order.
+    fn ignored_vulns(toml: &str) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        let mut id: Option<String> = None;
+        for line in toml.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("id = \"") {
+                id = value.strip_suffix('"').map(str::to_owned);
+            } else if let Some(value) = line.strip_prefix("reason = \"") {
+                if let (Some(id), Some(reason)) = (id.take(), value.strip_suffix('"')) {
+                    entries.push((id, reason.to_owned()));
+                }
+            }
+        }
+        entries
+    }
+
+    /// The root `osv-scanner.toml` is the one reviewed exception list. The
+    /// BudZero copy exists only because osv-scanner reads the config beside
+    /// the lockfile it scans; every entry in it is a root entry, word for
+    /// word, so the copy cannot carry an exception the root never reviewed.
+    #[test]
+    fn the_budzero_osv_exceptions_are_copies_of_root_entries() {
+        let root = ignored_vulns(include_str!("../../osv-scanner.toml"));
+        let budzero = ignored_vulns(include_str!("../../budzero/osv-scanner.toml"));
+        assert!(
+            !budzero.is_empty(),
+            "no entry parsed from budzero/osv-scanner.toml"
+        );
+        for entry in &budzero {
+            assert!(
+                root.contains(entry),
+                "budzero/osv-scanner.toml carries {} with a reason the root \
+                 osv-scanner.toml does not: copy the root entry or delete it",
+                entry.0
             );
         }
     }

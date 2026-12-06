@@ -56,8 +56,6 @@ budzero/bud-proof/src/trace_layout_tests.rs	4
 budzero/bud-proof/tests/regression.rs	1
 budzero/bud-state/src/lib.rs	1
 budzero/bud-vm/src/lib.rs	1
-budzero/deny.toml	1
-budzero/osv-scanner.toml	2
 budzero/verifier-registry/src/evidence.rs	1
 budzero/verifier-registry/src/registry.rs	4
 contracts/test/AppBinding.t.sol	1

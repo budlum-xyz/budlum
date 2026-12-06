@@ -1,8 +1,8 @@
 # deny.toml: the Budlum Core supply chain gate
 #
 # This file is a required CI gate through `cargo deny check` (strict mode:
-# a failing gate from day one; NO loosening). Its counterpart on the BudZero side
-# is budzero/deny.toml; the two graphs are checked in separate matrix steps.
+# a failing gate from day one; NO loosening). The BudZero workspace is checked
+# against `.quality/deny.toml` too, in a matrix step of its own.
 #
 # Schema: cargo-deny 0.20+ (the old keys were removed).
 # In the modern semantics every licence NOT on the `allow` list is an automatic FAIL

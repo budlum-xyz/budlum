@@ -1672,7 +1672,7 @@ jobs:
           set -euo pipefail
           entries=(
             "root|Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
             "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
@@ -1756,7 +1756,7 @@ jobs:
           set -euo pipefail
           entries=(
             "root|./Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
             "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
@@ -1793,7 +1793,7 @@ jobs:
           set -uo pipefail
           entries=(
             "root|./Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
             "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
