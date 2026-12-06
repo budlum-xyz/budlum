@@ -37,6 +37,7 @@
 
 pub mod checkpoint;
 pub mod class;
+pub mod export;
 pub mod ldf;
 pub mod presence;
 

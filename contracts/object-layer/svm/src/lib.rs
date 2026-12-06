@@ -1,7 +1,8 @@
 //! Budlum settlement endpoint, SVM family.
 //!
 //! Custody and home calls are closed until departure and escape can return
-//! assets. Only finalized checkpoint tracking remains available. The program
+//! assets. Checkpoint tracking is closed too: no SVM pull profile exists
+//! (`verifier.rs`), so no height is ever final here. The program
 //! is deployed with the upgrade authority
 //! set to none: no admin, no upgrade, no pause.
 //!
@@ -106,19 +107,9 @@ pub enum Instruction {
         calls: Vec<u8>,
     },
     /// Accounts: verifier state PDA (writable, seed `b"verifier"`).
-    InitVerifier {
-        committee: verifier::CommitteeConfig,
-    },
-    /// Accounts: verifier state PDA (writable, seed `b"verifier"`), `sysvar::instructions`.
-    RotateCommittee {
-        handoff: verifier::CommitteeHandoffProof,
-    },
-    /// Accounts: verifier state PDA (writable, seed `b"verifier"`), `sysvar::instructions`.
-    RecordCheckpoint {
-        height: u64,
-        state_root: [u8; 32],
-        header_hash: [u8; 32],
-        proof: verifier::SignedFinalityProof,
+    /// Always refused: the verifier is closed.
+    SubmitCheckpoint {
+        proof: Vec<u8>,
     },
     /// Accounts: endpoint state PDA (writable), verifier state PDA (seed `b"verifier"`).
     AcceptHeader {
@@ -276,7 +267,7 @@ pub fn process_instruction(
                 },
             )
         }
-        Instruction::InitVerifier { committee } => {
+        Instruction::SubmitCheckpoint { proof } => {
             let verifier_account = next_account_info(&mut it)?;
             let (expected, _) = Pubkey::find_program_address(&[b"verifier"], program_id);
             if *verifier_account.key != expected || verifier_account.owner != program_id {
@@ -285,52 +276,7 @@ pub fn process_instruction(
             let mut vstate =
                 verifier::VerifierState::try_from_slice(&verifier_account.try_borrow_data()?)
                     .unwrap_or_default();
-            verifier::initialize_committee(&mut vstate, committee)?;
-            vstate
-                .serialize(&mut &mut verifier_account.try_borrow_mut_data()?[..])
-                .map_err(|_| ProgramError::AccountDataTooSmall)
-        }
-        Instruction::RotateCommittee { handoff } => {
-            let verifier_account = next_account_info(&mut it)?;
-            let sysvar_ix_account = next_account_info(&mut it)?;
-            let (expected, _) = Pubkey::find_program_address(&[b"verifier"], program_id);
-            if *verifier_account.key != expected || verifier_account.owner != program_id {
-                return Err(ProgramError::InvalidSeeds);
-            }
-            let mut vstate =
-                verifier::VerifierState::try_from_slice(&verifier_account.try_borrow_data()?)
-                    .unwrap_or_default();
-            verifier::rotate_committee(&mut vstate, sysvar_ix_account, &handoff)?;
-            vstate
-                .serialize(&mut &mut verifier_account.try_borrow_mut_data()?[..])
-                .map_err(|_| ProgramError::AccountDataTooSmall)
-        }
-        Instruction::RecordCheckpoint {
-            height,
-            state_root,
-            header_hash,
-            proof,
-        } => {
-            let verifier_account = next_account_info(&mut it)?;
-            let sysvar_ix_account = next_account_info(&mut it)?;
-            let (expected, _) = Pubkey::find_program_address(&[b"verifier"], program_id);
-            if *verifier_account.key != expected || verifier_account.owner != program_id {
-                return Err(ProgramError::InvalidSeeds);
-            }
-            let mut vstate =
-                verifier::VerifierState::try_from_slice(&verifier_account.try_borrow_data()?)
-                    .unwrap_or_default();
-            verifier::record(
-                &mut vstate,
-                sysvar_ix_account,
-                height,
-                state_root,
-                header_hash,
-                &proof,
-            )?;
-            vstate
-                .serialize(&mut &mut verifier_account.try_borrow_mut_data()?[..])
-                .map_err(|_| ProgramError::AccountDataTooSmall)
+            verifier::submit(&mut vstate, &proof)
         }
         Instruction::AcceptHeader { height } => {
             let state_account = next_account_info(&mut it)?;
