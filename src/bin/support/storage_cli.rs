@@ -110,6 +110,26 @@ pub(super) enum StorageAction {
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
+    /// Serve the S3-compatible face on this machine: `PUT`, `GET` and
+    /// `HEAD` object calls and `ListObjectsV2`, path-style, with the
+    /// wallet's BNS name as the only bucket. Objects are sealed here with
+    /// this wallet's keys before they leave the machine.
+    S3 {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The wallet's BNS name (`name.bud`): the bucket.
+        #[arg(long, required = true)]
+        bucket: String,
+        /// Where to listen. Loopback only: the face holds the wallet.
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        listen: String,
+        /// Days paid for each uploaded object.
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Seconds an upload waits for its placement and transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
     /// Download an object to a file.
     Get {
         #[command(flatten)]
@@ -358,6 +378,16 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             deliver_cmd(&mut s, target.as_deref(), file.as_deref())
+        }
+        StorageAction::S3 {
+            signer,
+            bucket,
+            listen,
+            days,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            serve_s3(&mut s, bucket, listen, *days)
         }
         StorageAction::Get {
             signer,
@@ -2238,6 +2268,291 @@ fn load_device(state_dir: &Path) -> Result<u32, String> {
 
 /// Write a file only its owner reads, making its directory as needed.
 /// A new file at `path`, truncated, readable by this user alone.
+/// One HTTP response of the S3 face.
+struct S3Reply {
+    status: u16,
+    content_type: &'static str,
+    etag: Option<[u8; 32]>,
+    body: S3Body,
+}
+
+enum S3Body {
+    Bytes(Vec<u8>),
+    /// A file streamed back and removed afterwards; `send` false for HEAD.
+    File {
+        path: PathBuf,
+        len: u64,
+        send: bool,
+    },
+}
+
+impl S3Reply {
+    fn xml(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/xml",
+            etag: None,
+            body: S3Body::Bytes(body.into_bytes()),
+        }
+    }
+
+    fn error(e: &budlum_core::bud::s3_face::S3Error) -> Self {
+        Self::xml(e.status, e.xml())
+    }
+
+    fn write(self, stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+        let reason = match self.status {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            411 => "Length Required",
+            413 => "Payload Too Large",
+            _ => "Error",
+        };
+        let len = match &self.body {
+            S3Body::Bytes(b) => u64::try_from(b.len()).unwrap_or(u64::MAX),
+            S3Body::File { len, .. } => *len,
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nConnection: close\r\n",
+            self.status, self.content_type
+        );
+        if let Some(etag) = self.etag {
+            head.push_str(&format!("ETag: \"{}\"\r\n", hex::encode(etag)));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        match self.body {
+            S3Body::Bytes(b) => stream.write_all(&b)?,
+            S3Body::File { path, send, .. } => {
+                let guard = TempFile::new(&path);
+                if send {
+                    let mut file = std::fs::File::open(&path)?;
+                    std::io::copy(&mut file, stream)?;
+                }
+                drop(guard);
+            }
+        }
+        stream.flush()
+    }
+}
+
+/// The request line, headers and the rest of the stream of one call.
+struct S3Request {
+    method: String,
+    target: String,
+    content_length: Option<u64>,
+    content_type: String,
+    reader: std::io::BufReader<std::net::TcpStream>,
+}
+
+fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
+    use std::io::BufRead as _;
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    let mut head_len = 0usize;
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    head_len += line.len();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().ok_or("an empty request")?.to_string();
+    let target = parts.next().ok_or("a request with no target")?.to_string();
+    let (mut content_length, mut content_type) = (None, String::from("application/octet-stream"));
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).map_err(|e| e.to_string())?;
+        head_len += header.len();
+        if head_len > MAX_HEAD {
+            return Err(String::from("the request head is over 16 KiB"));
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.trim().parse().ok(),
+                "content-type" => content_type = value.trim().chars().take(128).collect(),
+                _ => {}
+            }
+        }
+    }
+    Ok(S3Request {
+        method,
+        target,
+        content_length,
+        content_type,
+        reader,
+    })
+}
+
+/// `bud storage s3`: serve the S3 face until interrupted.
+fn serve_s3(s: &mut Session, bucket: &str, listen: &str, days: u64) -> Result<(), String> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| format!("--listen {listen}: {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(String::from(
+            "the S3 face holds the wallet and listens on loopback only",
+        ));
+    }
+    let owner = rpc_call(&s.rpc, "bud_bnsResolve", json!([bucket]))?;
+    let owner = owner.as_str().unwrap_or_default().trim_start_matches("0x");
+    if !owner.eq_ignore_ascii_case(&s.address_hex()) {
+        return Err(format!(
+            "{bucket} does not resolve to this wallet; the bucket is the wallet's own BNS name"
+        ));
+    }
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("{listen}: {e}"))?;
+    println!("S3 face for {bucket} on http://{addr} (path-style; objects sealed on this machine)");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let reply = match read_s3_request(&stream) {
+            Ok(request) => s3_call(s, bucket, days, request),
+            Err(e) => S3Reply::xml(
+                400,
+                budlum_core::bud::s3_face::S3Error {
+                    status: 400,
+                    code: "BadRequest",
+                    message: e,
+                }
+                .xml(),
+            ),
+        };
+        if let Err(e) = reply.write(&mut stream) {
+            eprintln!("s3 face: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn s3_call(s: &mut Session, bucket: &str, days: u64, mut request: S3Request) -> S3Reply {
+    use budlum_core::bud::s3_face::{self, S3Error, S3Op};
+    let fail = |status: u16, code: &'static str, message: String| {
+        S3Reply::error(&S3Error {
+            status,
+            code,
+            message,
+        })
+    };
+    let op = match s3_face::parse_request(&request.method, &request.target) {
+        Ok(op) => op,
+        Err(e) => return S3Reply::error(&e),
+    };
+    let named = match &op {
+        S3Op::Put { bucket: b, .. }
+        | S3Op::Get { bucket: b, .. }
+        | S3Op::Head { bucket: b, .. }
+        | S3Op::List { bucket: b, .. } => b.clone(),
+    };
+    if named != bucket {
+        return fail(
+            404,
+            "NoSuchBucket",
+            format!("this face serves {bucket} only"),
+        );
+    }
+    let catalog = match s.load_catalog() {
+        Ok((cat, _)) => cat.view(),
+        Err(e) => return fail(500, "InternalError", e),
+    };
+    match op {
+        S3Op::List { prefix, .. } => {
+            let objects: Vec<s3_face::ListedObject> = catalog
+                .entries
+                .values()
+                .filter_map(|e| {
+                    let key = s3_face::key_of(bucket, &e.name)?;
+                    key.starts_with(&prefix).then(|| s3_face::ListedObject {
+                        key: key.to_string(),
+                        size: e.len,
+                        commitment: e.object,
+                    })
+                })
+                .collect();
+            S3Reply::xml(200, s3_face::list_objects_xml(bucket, &prefix, &objects))
+        }
+        S3Op::Get { key, .. } | S3Op::Head { key, .. } => {
+            let name = s3_face::catalog_name(bucket, &key);
+            let Some(entry) = catalog.entries.values().find(|e| e.name == name).cloned() else {
+                return fail(404, "NoSuchKey", format!("no object {key}"));
+            };
+            let content_key = s.key_of(&entry);
+            let path = std::env::temp_dir().join(format!(
+                "bud-s3-{}-{}",
+                std::process::id(),
+                hex::encode(entry.object)
+            ));
+            let len = match s.view_into(&entry.object, content_key.as_ref(), &path) {
+                Ok(len) => len,
+                Err(e) => return fail(500, "InternalError", e),
+            };
+            S3Reply {
+                status: 200,
+                content_type: "application/octet-stream",
+                etag: Some(entry.object),
+                body: S3Body::File {
+                    path,
+                    len,
+                    send: request.method == "GET",
+                },
+            }
+        }
+        S3Op::Put { key, .. } => {
+            let name = s3_face::catalog_name(bucket, &key);
+            if catalog.entries.values().any(|e| e.name == name) {
+                return fail(
+                    409,
+                    "ObjectExists",
+                    format!("{key} exists; an object never changes (delete it first)"),
+                );
+            }
+            let Some(len) = request.content_length else {
+                return fail(411, "MissingContentLength", "a PUT names its length".into());
+            };
+            if len > s3_face::MAX_PUT_BYTES {
+                return fail(
+                    413,
+                    "EntityTooLarge",
+                    "a larger file goes through bud storage put".into(),
+                );
+            }
+            let path = std::env::temp_dir().join(format!("bud-s3-put-{}", std::process::id()));
+            let guard = TempFile::new(&path);
+            let copied = create_private(&path).and_then(|mut file| {
+                let mut body = (&mut request.reader).take(len);
+                std::io::copy(&mut body, &mut file).map_err(|e| e.to_string())
+            });
+            match copied {
+                Ok(n) if n == len => {}
+                Ok(_) => return fail(400, "IncompleteBody", "the body ended early".into()),
+                Err(e) => return fail(500, "InternalError", e),
+            }
+            let kind = request.content_type.clone();
+            if let Err(e) = put(s, &path, false, days, false, &name, &kind) {
+                return fail(500, "InternalError", e);
+            }
+            drop(guard);
+            let etag = s.load_catalog().ok().and_then(|(cat, _)| {
+                cat.view()
+                    .entries
+                    .values()
+                    .find(|e| e.name == name)
+                    .map(|e| e.object)
+            });
+            S3Reply {
+                status: 200,
+                content_type: "application/xml",
+                etag,
+                body: S3Body::Bytes(Vec::new()),
+            }
+        }
+    }
+}
+
 fn create_private(path: &Path) -> Result<std::fs::File, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

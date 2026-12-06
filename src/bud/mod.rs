@@ -70,6 +70,7 @@ pub mod registry;
 pub mod repair;
 pub mod replace;
 pub mod rpc;
+pub mod s3_face;
 pub mod seal;
 pub mod segment;
 pub mod single_frame;

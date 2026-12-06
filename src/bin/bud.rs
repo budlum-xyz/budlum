@@ -652,6 +652,21 @@ enum WalletAction {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// Sign in with Budlum: re-seal the wallet in place so a device passkey
+    /// unlocks it instead of a password. The passkey only unlocks the
+    /// wallet; every transaction is still signed by the account policy. The
+    /// file is replaced, not copied, so one leaf counter stays in use.
+    Passkey {
+        /// The password-sealed key file to re-seal.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
+        /// An owner-only file holding the passkey's WebAuthn PRF output (64
+        /// hex characters), as the platform authenticator returns it.
+        #[arg(long, required = true)]
+        prf_file: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3033,6 +3048,38 @@ fn read_key_file(path: &std::path::Path) -> Result<budlum_core::wallet::KeyFile,
     budlum_core::wallet::KeyFile::read(path)
 }
 
+/// `bud wallet passkey`: re-seal a wallet under a device passkey.
+fn run_wallet_passkey(
+    key_file: &std::path::Path,
+    password_file: Option<&std::path::Path>,
+    prf_file: &std::path::Path,
+) -> Result<(), String> {
+    use budlum_core::wallet::KeyFile;
+    let file = KeyFile::read(key_file)?;
+    if file.is_passkey() {
+        return Err(format!(
+            "{} already opens with a passkey",
+            key_file.display()
+        ));
+    }
+    let password = wallet_password(password_file)?;
+    let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
+    let prf = zeroize::Zeroizing::new(budlum_core::wallet::read_passkey_prf(prf_file)?);
+    let mut sealed =
+        KeyFile::seal_with_passkey(&entropy, &prf, file.device).map_err(|e| e.to_string())?;
+    sealed.next_leaf = file.next_leaf;
+    // The PRF output may be needed again if the replace fails midway; the
+    // replace is crash-safe, so the file is either the old or the new one.
+    sealed.replace(key_file)?;
+    println!("address: 0x{}", sealed.address);
+    println!(
+        "{} now opens with the passkey ({}); the password no longer opens it",
+        key_file.display(),
+        budlum_core::wallet::PASSKEY_PRF_FILE_ENV
+    );
+    Ok(())
+}
+
 fn run_wallet_create(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
@@ -4942,6 +4989,11 @@ fn main() {
                 println!("0x{}", file.address);
             }),
             WalletAction::Device { action } => run_wallet_device(&cli.rpc_url, action),
+            WalletAction::Passkey {
+                key_file,
+                password_file,
+                prf_file,
+            } => run_wallet_passkey(key_file, password_file.as_deref(), prf_file),
         },
         Command::Faucet { action } => run_faucet(action),
         Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),

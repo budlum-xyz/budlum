@@ -66,6 +66,12 @@ const LEGACY_KEY_FILE_VERSION: u32 = 1;
 /// The retired format whose address was an Address V3.
 const RETIRED_ADDRESS_V3_KEY_FILE_VERSION: u32 = 2;
 const KDF_NAME: &str = "pbkdf2-hmac-sha256";
+/// A key file a device passkey unlocks: the key is the HMAC-SHA256 of the
+/// file's salt under the passkey's WebAuthn PRF output. The passkey only
+/// unlocks the entropy; every chain signature is still the account policy's.
+const PASSKEY_KDF_NAME: &str = "webauthn-prf-hmac-sha256";
+/// The domain tag of the passkey key derivation.
+const PASSKEY_KDF_TAG: &[u8] = b"BUDLUM_PASSKEY_WALLET_V1";
 const CIPHER_NAME: &str = "xchacha20poly1305";
 
 /// Accept a node's chain-id answer only when it is the replay domain the
@@ -122,7 +128,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// HMAC-SHA256 (RFC 2104) over the concatenated parts.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut block = [0u8; BLOCK];
     let hashed;
@@ -379,6 +385,16 @@ pub fn open_key_file(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
 ) -> Result<SigningKey, String> {
+    let raw = std::fs::read_to_string(key_file)
+        .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?;
+    let file: KeyFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} is not a wallet key file: {e}", key_file.display()))?;
+    if file.is_passkey() {
+        let prf = zeroize::Zeroizing::new(passkey_prf_from_env()?);
+        let entropy =
+            zeroize::Zeroizing::new(file.open_with_passkey(&prf).map_err(|e| e.to_string())?);
+        return SigningKey::from_key_file(&file, &entropy, key_file);
+    }
     let password = match password_file {
         Some(path) => {
             #[cfg(unix)]
@@ -412,12 +428,42 @@ pub fn open_key_file(
     if password.chars().count() < 8 {
         return Err("the wallet password must have at least 8 characters".into());
     }
-    let raw = std::fs::read_to_string(key_file)
-        .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?;
-    let file: KeyFile = serde_json::from_str(&raw)
-        .map_err(|e| format!("{} is not a wallet key file: {e}", key_file.display()))?;
     let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
     SigningKey::from_key_file(&file, &entropy, key_file)
+}
+
+/// The environment variable naming an owner-only file that holds a device
+/// passkey's WebAuthn PRF output (64 hex characters): what the platform
+/// authenticator hands the wallet app after the user's gesture.
+pub const PASSKEY_PRF_FILE_ENV: &str = "BUD_WALLET_PASSKEY_PRF_FILE";
+
+/// Read a passkey PRF output from the owner-only file `path`.
+///
+/// # Errors
+///
+/// An unreadable or group-readable file, or one that does not hold 32 bytes
+/// of hex.
+pub fn read_passkey_prf(path: &std::path::Path) -> Result<[u8; 32], String> {
+    crate::crypto::key_file::require_owner_only(path).map_err(|e| e.to_string())?;
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    );
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(text.trim().trim_start_matches("0x"))
+            .map_err(|_| format!("{} does not hold hex", path.display()))?,
+    );
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("{} does not hold a 32-byte PRF output", path.display()))
+}
+
+fn passkey_prf_from_env() -> Result<[u8; 32], String> {
+    let path = std::env::var(PASSKEY_PRF_FILE_ENV).map_err(|_| {
+        format!(
+            "this wallet opens with its passkey: set {PASSKEY_PRF_FILE_ENV} to the PRF output file"
+        )
+    })?;
+    read_passkey_prf(std::path::Path::new(&path))
 }
 
 /// The key a tool signs its transactions with.
@@ -643,13 +689,16 @@ impl KeyFile {
     /// A file of another format, a wrong password, or an address that the
     /// sealed key does not derive.
     pub fn open(&self, password: &str) -> Result<[u8; 32], WalletError> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
         if self.version == RETIRED_ADDRESS_V3_KEY_FILE_VERSION {
             return Err(WalletError::Format(
                 "version 2 named an Address V3, which no longer exists; restore the recovery \
                  phrase into a new key file"
                     .into(),
+            ));
+        }
+        if self.kdf == PASSKEY_KDF_NAME {
+            return Err(WalletError::Format(
+                "this key file opens with its passkey, not a password".into(),
             ));
         }
         if (self.version != KEY_FILE_VERSION && self.version != LEGACY_KEY_FILE_VERSION)
@@ -693,14 +742,115 @@ impl KeyFile {
                 ciphertext.len()
             )));
         }
-        let key = pbkdf2_sha256(password.as_bytes(), &salt, self.iterations);
-        let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        let key =
+            zeroize::Zeroizing::new(pbkdf2_sha256(password.as_bytes(), &salt, self.iterations));
+        self.decrypt_entropy(&key)
+    }
+
+    /// Seal `entropy` so the device passkey whose WebAuthn PRF output is
+    /// `prf_output` unlocks it ("Sign in with Budlum"). The passkey is a
+    /// classical key held by the device authenticator; it signs nothing on
+    /// the chain and only opens the file, whose entropy derives the account
+    /// policy (Ed25519, ML-DSA-87 and this device's BPQS-2 key).
+    ///
+    /// # Errors
+    ///
+    /// A key component that cannot be derived, or a cipher failure.
+    pub fn seal_with_passkey(
+        entropy: &[u8; 32],
+        prf_output: &[u8; 32],
+        device: u32,
+    ) -> Result<Self, WalletError> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        {
+            use rand::Rng;
+            let mut rng = rand::rng();
+            rng.fill_bytes(&mut salt);
+            rng.fill_bytes(&mut nonce);
+        }
+        let key = zeroize::Zeroizing::new(hmac_sha256(prf_output, &[PASSKEY_KDF_TAG, &salt]));
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
+            .map_err(|_| WalletError::Format("cipher key".into()))?;
+        let nonce_value =
+            XNonce::try_from(nonce.as_slice()).map_err(|_| WalletError::Format("nonce".into()))?;
+        let ciphertext = cipher
+            .encrypt(&nonce_value, entropy.as_slice())
+            .map_err(|_| WalletError::Format("encryption".into()))?;
+        Ok(Self {
+            version: KEY_FILE_VERSION,
+            kdf: PASSKEY_KDF_NAME.into(),
+            iterations: 1,
+            salt: hex::encode(salt),
+            cipher: CIPHER_NAME.into(),
+            nonce: hex::encode(nonce),
+            ciphertext: hex::encode(ciphertext),
+            address: Address::from(policy_account_from_entropy(entropy, 0, 0)?.address).to_hex(),
+            device,
+            next_leaf: 0,
+        })
+    }
+
+    /// Whether a passkey, not a password, opens this file.
+    #[must_use]
+    pub fn is_passkey(&self) -> bool {
+        self.kdf == PASSKEY_KDF_NAME
+    }
+
+    /// Open a passkey-sealed key file with the passkey's PRF output.
+    ///
+    /// # Errors
+    ///
+    /// A file a password opens, a malformed envelope, a PRF output of
+    /// another passkey (the tag fails), or an address the entropy does not
+    /// derive.
+    pub fn open_with_passkey(&self, prf_output: &[u8; 32]) -> Result<[u8; 32], WalletError> {
+        if self.kdf != PASSKEY_KDF_NAME
+            || self.version != KEY_FILE_VERSION
+            || self.cipher != CIPHER_NAME
+        {
+            return Err(WalletError::Format(format!(
+                "version {} {}/{} is not a passkey key file",
+                self.version, self.kdf, self.cipher
+            )));
+        }
+        let salt =
+            hex::decode(&self.salt).map_err(|_| WalletError::Format("salt is not hex".into()))?;
+        if salt.len() != SALT_LEN {
+            return Err(WalletError::Format(format!(
+                "salt length {} != expected {SALT_LEN}",
+                salt.len()
+            )));
+        }
+        let key = zeroize::Zeroizing::new(hmac_sha256(prf_output, &[PASSKEY_KDF_TAG, &salt]));
+        self.decrypt_entropy(&key)
+    }
+
+    /// Decrypt the sealed entropy under `key` and check it derives the
+    /// address the file names.
+    fn decrypt_entropy(&self, key: &[u8; 32]) -> Result<[u8; 32], WalletError> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let nonce =
+            hex::decode(&self.nonce).map_err(|_| WalletError::Format("nonce is not hex".into()))?;
+        let ciphertext = hex::decode(&self.ciphertext)
+            .map_err(|_| WalletError::Format("ciphertext is not hex".into()))?;
+        if nonce.len() != NONCE_LEN || ciphertext.len() < MIN_CIPHERTEXT_LEN {
+            return Err(WalletError::Format(
+                "nonce or ciphertext has the wrong length".into(),
+            ));
+        }
+        let cipher = XChaCha20Poly1305::new_from_slice(key)
             .map_err(|_| WalletError::Format("cipher key".into()))?;
         let nonce_value = XNonce::try_from(nonce.as_slice())
             .map_err(|_| WalletError::Format("nonce length".into()))?;
-        let plain = cipher
-            .decrypt(&nonce_value, ciphertext.as_slice())
-            .map_err(|_| WalletError::WrongPassword)?;
+        let plain = zeroize::Zeroizing::new(
+            cipher
+                .decrypt(&nonce_value, ciphertext.as_slice())
+                .map_err(|_| WalletError::WrongPassword)?,
+        );
         let entropy = <[u8; 32]>::try_from(plain.as_slice())
             .map_err(|_| WalletError::Format("sealed entropy length".into()))?;
         let address = if self.is_legacy() {
@@ -724,6 +874,24 @@ mod tests {
         assert_eq!(bind_signing_chain_id(45_261, 45_261), Ok(45_261));
         let error = bind_signing_chain_id(45_260, 45_261).unwrap_err();
         assert!(error.contains("--signing-chain-id 45261"), "{error}");
+    }
+
+    #[test]
+    fn a_passkey_unlocks_its_wallet_and_nothing_else() {
+        let entropy = [0x42u8; 32];
+        let prf = [0x07u8; 32];
+        let file = KeyFile::seal_with_passkey(&entropy, &prf, 1).unwrap();
+        assert!(file.is_passkey());
+        assert_eq!(file.device, 1);
+        assert_eq!(file.open_with_passkey(&prf).unwrap(), entropy);
+        assert!(file.open_with_passkey(&[0x08u8; 32]).is_err());
+        // A password never opens a passkey file, nor a passkey a password file.
+        assert!(file.open("a long password").is_err());
+        let password_file = KeyFile::seal(&entropy, "a long password", 2).unwrap();
+        assert!(password_file.open_with_passkey(&prf).is_err());
+        // Both forms name the same account: the passkey changes the lock,
+        // not the keys the account policy signs with.
+        assert_eq!(file.address, password_file.address);
     }
 
     #[test]

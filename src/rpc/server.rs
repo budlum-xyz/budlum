@@ -1465,6 +1465,13 @@ impl RpcServer {
         }
     }
 
+    /// A block as `bud_getBlockByNumber` returns it; the subscription feeds
+    /// and the event hooks send the same object.
+    #[must_use]
+    pub fn block_json(b: Block) -> serde_json::Value {
+        Self::block_to_json(b)
+    }
+
     fn block_to_json(b: Block) -> serde_json::Value {
         // a block whose witnesses were pruned says so, so a client
         // does not read an empty signature as an unsigned transaction.

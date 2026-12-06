@@ -1821,6 +1821,18 @@ async fn async_main() {
                 }
             }
         };
+        // Event hook: signed notifications of one feed pushed to a backend.
+        match budlum_core::rpc::event_hooks::EventHook::from_env() {
+            Ok(Some(hook)) => {
+                println!("   Event hook: {hook:?}");
+                tokio::spawn(hook.run(chain.clone(), RpcServer::block_json));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("ERROR: event hook: {e}");
+                std::process::exit(1);
+            }
+        }
         let mut pub_server = RpcServer::with_security_and_mode(
             chain.clone(),
             node.get_client(),
