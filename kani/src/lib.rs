@@ -523,9 +523,9 @@ pub fn split_uel_fee(base_fee_paid: u64, priority_fee_paid: u64) -> Option<(u64,
 mod proofs {
     use super::{
         allocate_capped_seats, bitmap_voted_stake, checked_add_frac_attos, checked_sub_frac_attos,
-        merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64, merkle_sibling_index,
-        penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM, FIXED_POINT_SCALE,
-        MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
+        ldf_quorum, merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64,
+        merkle_sibling_index, penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM,
+        FIXED_POINT_SCALE, MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
     };
 
     /// A slash can never take more stake than the member has.
