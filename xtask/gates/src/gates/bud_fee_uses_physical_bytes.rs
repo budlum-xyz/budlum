@@ -107,7 +107,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     for wired in [
-        "FeeRecord::from_placed_shares",
+        "FeeRecord::from_rule",
         "storage_fee_for_epochs",
         "renewal_fee_epochs",
         "split_storage_fee",
@@ -165,7 +165,7 @@ pub fn replace_object_refund() {}
 ";
         let clean_reg = "\
 pub fn reg() {
-    let _ = FeeRecord::from_placed_shares();
+    let _ = FeeRecord::from_rule();
     let _ = storage_fee_for_epochs();
     let _ = renewal_fee_epochs();
     let _ = split_storage_fee();

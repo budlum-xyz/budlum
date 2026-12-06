@@ -37,7 +37,7 @@ use super::registry::NftId;
 use super::segment::{commit_object, ObjectCommitment};
 use crate::core::hash::hash_fields_bytes;
 
-/// The default segment duration, in milliseconds. TESTNET-DEFAULT.
+/// The default segment duration, in milliseconds, on the testnet.
 pub const LIVE_SEGMENT_MS: u64 = 2_000;
 
 /// A viewer joins within this many segment durations of the head (two).

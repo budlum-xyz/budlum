@@ -66,6 +66,7 @@ mod gates {
     pub mod bud_module_claims;
     pub mod bud_object_is_universal;
     pub mod bud_paid_view;
+    pub mod bud_params_from_genesis;
     pub mod bud_placement;
     pub mod bud_proto_is_total;
     pub mod bud_qr_is_presentation;
@@ -645,6 +646,14 @@ const GATES: &[Gate] = &[
         run: gates::no_numbered_bud::run,
         run_args: None,
         self_test: gates::no_numbered_bud::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "bud-params-from-genesis",
+        replaces: None,
+        run: gates::bud_params_from_genesis::run,
+        run_args: None,
+        self_test: gates::bud_params_from_genesis::self_test,
         run_log: None,
     },
     Gate {

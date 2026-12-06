@@ -38,7 +38,7 @@ use crate::core::hash::hash_fields_bytes;
 
 /// The domain tag of every volume hash.
 pub const VOLUME_TAG: &[u8] = b"BDLM_BUD_VOLUME_V1";
-/// TESTNET-DEFAULT volume length: 4 MiB (section 6.12 item 6).
+/// Testnet volume length: 4 MiB (section 6.12 item 6).
 pub const DEFAULT_VOLUME_BYTES: u64 = 4 * 1024 * 1024;
 /// A public volume with a freed slot is recoded within seven days.
 pub const RECODE_DEADLINE_SECS: u64 = 7 * 24 * 60 * 60;

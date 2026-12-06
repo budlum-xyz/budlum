@@ -1,13 +1,17 @@
-//! B.U.D. class-aware placement gate (`bud-placement`).
+//! B.U.D. rule placement gate (`bud-placement`).
 //!
 //! Enforces statically that:
-//! 1. `src/bud/placement.rs` uses integer-only fixed-point rendezvous
-//!    hashing (`log2_q32`, `neg_log2_unit_q32`) with zero floating-point tokens,
-//!    enforces the `MOBILE_SYMBOL_FLOOR_MILLI` (`300`, 30%) floor, implements
-//!    `lookup_with_shrink` down to a single Full validator, and computes
-//!    `physical_bytes_split` (`user_physical_bytes` vs `decentralization_physical_bytes`).
-//! 2. `xtask/tools/src/placement_table.rs` exists and verifies the canonical
-//!    Section 6.9.4 buckets.
+//! 1. `src/bud/placement.rs` is a pure placement rule: holders ranked by an
+//!    integer-only, quota-weighted hash (`log2_q32`, `pub fn rank`), the BFT
+//!    base (`fault_base`), the refusal below four Full holders
+//!    (`NotEnoughHolders`), class read from the directory (`get_custodian`),
+//!    domain diversity (`per_domain`) and the committed repair space
+//!    (`repair_space`), with zero floating-point tokens.
+//! 2. `src/bud/registry.rs` draws the placement from the seed of a later epoch
+//!    (`seed_lag_epochs`), and the `RegisterObject` transaction in
+//!    `src/bud/tx.rs` carries no share list.
+//! 3. `xtask/tools/src/placement_table.rs` computes the published base rows
+//!    off chain (`compute_canonical_table`, `fault_base`).
 
 use std::path::Path;
 
@@ -49,12 +53,14 @@ pub fn run(root: &Path) -> Result<String, String> {
     let placement_src =
         strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/placement.rs")?));
     for required in [
-        "MOBILE_SYMBOL_FLOOR_MILLI",
         "log2_q32",
-        "neg_log2_unit_q32",
-        "pub fn lookup_with_shrink",
-        "pub fn physical_bytes_split",
-        "survives_mobile_exit",
+        "pub fn rank",
+        "pub const fn fault_base",
+        "pub fn place_segment",
+        "NotEnoughHolders",
+        "pub fn get_custodian",
+        "per_domain",
+        "pub fn repair_space",
     ] {
         if !placement_src.contains(required) {
             return Err(format!(
@@ -70,8 +76,30 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
+    let reg_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/registry.rs")?));
+    if !reg_src.contains("seed_lag_epochs") {
+        return Err(String::from(
+            "bud-placement: src/bud/registry.rs does not draw the placement from a later epoch's seed (`seed_lag_epochs`)",
+        ));
+    }
+    let tx_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/tx.rs")?));
+    let Some(start) = tx_src.find("RegisterObject {") else {
+        return Err(String::from(
+            "bud-placement: src/bud/tx.rs has no `RegisterObject` variant",
+        ));
+    };
+    let variant = tx_src
+        .get(start..)
+        .and_then(|rest| rest.find('}').and_then(|end| rest.get(..end)))
+        .unwrap_or_default();
+    if variant.contains("shares") {
+        return Err(String::from(
+            "bud-placement: `RegisterObject` carries a share list; the chain computes the shares by rule",
+        ));
+    }
+
     let tool_src = strip_line_comments(&read_rel(root, "xtask/tools/src/placement_table.rs")?);
-    for required in ["pub fn compute_canonical_table", "mobile_floor"] {
+    for required in ["pub fn compute_canonical_table", "fault_base"] {
         if !tool_src.contains(required) {
             return Err(format!(
                 "bud-placement: xtask/tools/src/placement_table.rs missing `{required}`"
@@ -80,7 +108,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud-placement OK: Q32 integer rendezvous, 30% mobile floor, network shrink, and off-chain placement-table verified.",
+        "bud-placement OK: integer quota-weighted ranking, BFT base, four-holder floor, directory classes, domain diversity, seed lag, share-free registration, and the off-chain table verified.",
     ))
 }
 
@@ -101,18 +129,24 @@ pub fn self_test() -> Result<String, String> {
         };
 
         let clean_placement = "\
-pub const MOBILE_SYMBOL_FLOOR_MILLI: u64 = 300;
 fn log2_q32() {}
-fn neg_log2_unit_q32() {}
-pub fn survives_mobile_exit() {}
-pub fn lookup_with_shrink() {}
-pub fn physical_bytes_split() {}
+pub fn rank() {}
+pub const fn fault_base() {}
+pub fn place_segment() { let per_domain = 1; }
+pub enum E { NotEnoughHolders }
+pub fn get_custodian() {}
+pub fn repair_space() {}
 ";
         let clean_tool = "\
-pub struct Inputs { pub mobile_floor: f64 }
-pub fn compute_canonical_table() {}
+pub struct Inputs { pub lambda_full: f64 }
+pub fn compute_canonical_table() { fault_base(); }
 ";
         put("src/bud/placement.rs", clean_placement)?;
+        put("src/bud/registry.rs", "fn r(p: P) { let _ = p.seed_lag_epochs; }\n")?;
+        put(
+            "src/bud/tx.rs",
+            "pub enum BudTx { RegisterObject { record: R, lifetime_epochs: u64 } }\n",
+        )?;
         put("xtask/tools/src/placement_table.rs", clean_tool)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
@@ -123,13 +157,21 @@ pub fn compute_canonical_table() {}
         if run(&dir).is_ok() {
             return Err(String::from("canary: f64 in placement.rs passed"));
         }
+        put("src/bud/placement.rs", clean_placement)?;
+        put(
+            "src/bud/tx.rs",
+            "pub enum BudTx { RegisterObject { record: R, shares: Vec<S> } }\n",
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: a share list in RegisterObject passed"));
+        }
 
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result?;
     Ok(String::from(
-        "bud-placement canary OK: clean tree passed; float in consensus placement.rs failed.",
+        "bud-placement canary OK: clean tree passed; a float in placement.rs and a share list in RegisterObject failed.",
     ))
 }
 

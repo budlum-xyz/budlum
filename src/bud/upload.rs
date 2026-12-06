@@ -281,6 +281,12 @@ impl UploadSessionManager {
         }
     }
 
+    /// Follow the chain's limits: the gateway admits what the current
+    /// parameters admit, not what a built-in set did.
+    pub fn set_limits(&mut self, limits: BudLimits) {
+        self.limits = limits;
+    }
+
     /// Purge sessions older than `UPLOAD_SESSION_TTL_SECS` (6 hours) and prune
     /// historical daily quota buckets so node RAM stays strictly bounded.
     pub fn purge_expired(&mut self, now_sec: u64) {

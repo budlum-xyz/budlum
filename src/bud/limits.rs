@@ -1,7 +1,7 @@
 //! Profiles and the B.U.D. limits.
 //!
 //! Every limit is a genesis parameter. The values in
-//! [`BudLimits::TESTNET_DEFAULT`] are starting points: governance changes
+//! [`BudLimits::TESTNET`] are starting points: governance changes
 //! them once measurements arrive. The segment ceiling is not a parameter: it
 //! follows from the profile (`k_max` x `symbol_size`).
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
@@ -160,8 +160,8 @@ pub enum LimitError {
 }
 
 impl BudLimits {
-    /// TESTNET-DEFAULT values.
-    pub const TESTNET_DEFAULT: Self = Self {
+    /// The public testnet's starting limits.
+    pub const TESTNET: Self = Self {
         max_content_bytes: 16 * GIB,
         volume_bytes: super::volume::DEFAULT_VOLUME_BYTES,
         upload_session_secs: 6 * 3600,
@@ -251,7 +251,7 @@ impl BudLimits {
 
 impl Default for BudLimits {
     fn default() -> Self {
-        Self::TESTNET_DEFAULT
+        Self::TESTNET
     }
 }
 
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn bud_limits_are_genesis_parameters() {
         let l = BudLimits::default();
-        assert_eq!(l, BudLimits::TESTNET_DEFAULT);
+        assert_eq!(l, BudLimits::TESTNET);
         assert!(l.validate().is_ok());
         assert_eq!(l.max_content_bytes, 16 * GIB);
         assert_eq!(l.volume_bytes, super::super::volume::DEFAULT_VOLUME_BYTES);
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn requests_outside_the_limits_are_refused() {
-        let l = BudLimits::TESTNET_DEFAULT;
+        let l = BudLimits::TESTNET;
         assert!(l.admit_content(16 * GIB).is_ok());
         assert_eq!(
             l.admit_content(16 * GIB + 1),

@@ -17,7 +17,6 @@
 //! `replace_object_refund`) are also exposed for RPC and wallet callers.
 
 use super::pipeline::ObjectRecord;
-use super::placement::Share;
 use crate::core::address::Address as ChainAddress;
 use crate::core::hash::hash_fields_bytes;
 use crate::tokenomics::reward_pool::reward_pool_account;
@@ -33,14 +32,11 @@ pub const GIB_BYTES: u128 = 1 << 30;
 /// Days in one pricing year.
 pub const DAYS_PER_YEAR: u128 = 365;
 
-/// TESTNET-DEFAULT storage price `P_s`: `1 BUD / GiB / year` in base units.
+/// The testnet storage price `P_s`: `1 BUD / GiB / year` in base units.
 pub const DEFAULT_PRICE_PER_GIB_YEAR_BUD: u64 = BUD_UNIT;
 
 /// Minimum storage fee per paid storage action: `0.001 BUD` (`1_000` base units).
 pub const MIN_STORAGE_FEE_BUD: u64 = BUD_UNIT / 1_000;
-
-/// TESTNET-DEFAULT epochs per day (`86_400s / (3s * 50 slots) = 576`).
-pub const DEFAULT_EPOCHS_PER_DAY: u64 = 576;
 
 /// Basis-point denominator for fee splits.
 pub const FEE_SPLIT_BPS_SCALE: u64 = 10_000;
@@ -72,22 +68,25 @@ pub struct FeeParams {
     pub price_per_gib_year: u64,
     /// Minimum storage fee in base units (`0.001 BUD` on testnet).
     pub min_fee: u64,
-    /// Epochs per pricing day (`576` on testnet).
+    /// Epochs per pricing day. The chain derives it from its epoch length
+    /// ([`super::params::BudParams::fee_schedule`]); the stored value is
+    /// not read.
     pub epochs_per_day: u64,
 }
 
 impl FeeParams {
-    /// TESTNET-DEFAULT storage pricing schedule.
-    pub const TESTNET_DEFAULT: Self = Self {
+    /// The public testnet's storage pricing schedule, with the pricing day
+    /// in the testnet's epochs.
+    pub const TESTNET: Self = Self {
         price_per_gib_year: DEFAULT_PRICE_PER_GIB_YEAR_BUD,
         min_fee: MIN_STORAGE_FEE_BUD,
-        epochs_per_day: DEFAULT_EPOCHS_PER_DAY,
+        epochs_per_day: 86_400u64.div_ceil(super::params::TESTNET_EPOCH_SECS),
     };
 }
 
 impl Default for FeeParams {
     fn default() -> Self {
-        Self::TESTNET_DEFAULT
+        Self::TESTNET
     }
 }
 
@@ -106,32 +105,19 @@ pub enum FeeError {
     ArithmeticOverflow,
 }
 
-/// Physical-byte accounting split between the user's minimum non-floored
-/// redundancy and the extra redundancy added by the Mobile decentralization floor.
+/// Physical-byte accounting: the bytes the uploader pays for (the Full base
+/// of the placement rule at its widest) and the extra redundancy the network
+/// adds on top.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FeeRecord {
-    /// Physical bytes billed to the user (`object_bytes * min_redundancy`).
+    /// Physical bytes billed to the user (`object_bytes * base_redundancy`).
     pub user_physical_bytes: u64,
-    /// Extra physical bytes induced by the Mobile decentralization floor and
-    /// subsidized by the Network Security Pool.
+    /// Extra physical bytes the network adds (Mobile shares), subsidized by
+    /// the Network Security Pool and never billed to the uploader.
     pub decentralization_physical_bytes: u64,
 }
 
 impl FeeRecord {
-    /// Compute physical bytes from placed shares when all placed symbols belong
-    /// to the user's baseline redundancy (`decentralization_physical_bytes = 0`).
-    #[must_use]
-    pub fn from_placed_shares(record: &ObjectRecord, shares: &[(u64, Share)]) -> Self {
-        let symbol_bytes = u64::from(record.profile.symbol_size);
-        let total = shares.iter().fold(0u64, |acc, (_, s)| {
-            acc.saturating_add(u64::from(s.symbols).saturating_mul(symbol_bytes))
-        });
-        Self {
-            user_physical_bytes: total,
-            decentralization_physical_bytes: 0,
-        }
-    }
-
     /// The physical bytes the placement rule can take for `record`: per
     /// segment, the Full base at its widest, `ceil(3 (k + 2) / 2)` symbols
     /// (the fault base never exceeds 1.5x). The fee is fixed when the record
@@ -151,31 +137,6 @@ impl FeeRecord {
         Self {
             user_physical_bytes: symbols.saturating_mul(symbol_bytes),
             decentralization_physical_bytes: 0,
-        }
-    }
-
-    /// Convenience: split placed physical bytes against the unfloored symbol
-    /// count per segment so any Mobile-floor excess is recorded in
-    /// `decentralization_physical_bytes`.
-    #[must_use]
-    pub fn with_unfloored_symbols(
-        record: &ObjectRecord,
-        shares: &[(u64, Share)],
-        unfloored_symbols_per_segment: u64,
-    ) -> Self {
-        let symbol_bytes = u64::from(record.profile.symbol_size);
-        let total_symbols = shares
-            .iter()
-            .fold(0u64, |acc, (_, s)| acc.saturating_add(u64::from(s.symbols)));
-        let segments = super::segment::Segmentation::new(record.object_len, &record.profile)
-            .map_or(0, |s| s.count());
-        let baseline_symbols = segments
-            .saturating_mul(unfloored_symbols_per_segment)
-            .min(total_symbols);
-        let floor_symbols = total_symbols.saturating_sub(baseline_symbols);
-        Self {
-            user_physical_bytes: baseline_symbols.saturating_mul(symbol_bytes),
-            decentralization_physical_bytes: floor_symbols.saturating_mul(symbol_bytes),
         }
     }
 
@@ -450,7 +411,7 @@ mod tests {
 
     #[test]
     fn one_gib_for_one_year_costs_one_bud_and_tiny_objects_pay_minimum() {
-        let params = FeeParams::TESTNET_DEFAULT;
+        let params = FeeParams::TESTNET;
         let one_gib = 1u64 << 30;
         let fee_year = storage_fee_for_days(one_gib, 365, &params).unwrap();
         assert_eq!(fee_year, BUD_UNIT);
@@ -467,7 +428,7 @@ mod tests {
 
     #[test]
     fn zero_bytes_or_zero_lifetime_refuses() {
-        let params = FeeParams::TESTNET_DEFAULT;
+        let params = FeeParams::TESTNET;
         assert_eq!(
             storage_fee_for_days(0, 30, &params),
             Err(FeeError::ZeroPhysicalBytes)
@@ -499,7 +460,7 @@ mod tests {
 
     #[test]
     fn shared_public_object_splits_physical_bytes_and_sealed_dedup_is_free() {
-        let params = FeeParams::TESTNET_DEFAULT;
+        let params = FeeParams::TESTNET;
         let two_gib = 2u64 << 30;
         let full_year_epochs = 365 * params.epochs_per_day;
         // Second NFT binding to a 2 GiB public object pays for 1 GiB (ceil(2 GiB / 2)).
@@ -577,7 +538,7 @@ mod tests {
     fn custom_rates_overflow_and_shared_reference_rounding_stay_exact() {
         let one_gib = 1u64 << 30;
         let year_days = 365;
-        let default = FeeParams::TESTNET_DEFAULT;
+        let default = FeeParams::TESTNET;
         let ten_rate = FeeParams {
             price_per_gib_year: DEFAULT_PRICE_PER_GIB_YEAR_BUD * 10,
             ..default

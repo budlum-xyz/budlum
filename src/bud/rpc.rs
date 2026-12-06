@@ -142,6 +142,7 @@ impl BudRpcService {
     ) -> Result<Value, String> {
         match method {
             "bud_storageUploadOpen" => {
+                self.uploads.set_limits(registry.params().limits);
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
@@ -578,9 +579,7 @@ mod upload_delivery_tests {
 
     #[test]
     fn bud_storage_get_content_blocks_paid_view_receipt_replay() {
-        use super::super::view::{
-            MemorySymbolNetwork, MIN_PAID_VIEW_FEE_ATOMS, PAID_VIEW_RETENTION_EPOCHS,
-        };
+        use super::super::view::{MemorySymbolNetwork, MIN_PAID_VIEW_FEE_ATOMS};
 
         let content = b"one time paid view content".repeat(4);
         let prepared = prepare_public_upload(
@@ -593,7 +592,12 @@ mod upload_delivery_tests {
         let key = prepared.record.commitment;
         let mut registry = BudRegistry::with_full_custodians(4);
         registry
-            .register_placed([1; 32], prepared.record, 0, PAID_VIEW_RETENTION_EPOCHS * 3)
+            .register_placed(
+                [1; 32],
+                prepared.record,
+                0,
+                crate::bud::params::BudParams::default().paid_view_retention_epochs() * 3,
+            )
             .unwrap();
 
         let mut net = MemorySymbolNetwork::default();
@@ -627,7 +631,8 @@ mod upload_delivery_tests {
         // the registry has recorded activity past the retention horizon.
         let expired_receipt = [0xD4; 32];
         let fresh_receipt = [0xD5; 32];
-        let post_ttl_epoch = PAID_VIEW_RETENTION_EPOCHS + 2;
+        let post_ttl_epoch =
+            crate::bud::params::BudParams::default().paid_view_retention_epochs() + 2;
         registry
             .record_paid_view(payer, key, expired_receipt, MIN_PAID_VIEW_FEE_ATOMS, 1)
             .unwrap();
@@ -658,7 +663,9 @@ mod upload_delivery_tests {
 
         // Once paid_views expire out of the registry, the next paid-view lookup
         // prunes stale consumed receipt IDs so node memory stays bounded.
-        let sweep_epoch = post_ttl_epoch + PAID_VIEW_RETENTION_EPOCHS + 2;
+        let sweep_epoch = post_ttl_epoch
+            + crate::bud::params::BudParams::default().paid_view_retention_epochs()
+            + 2;
         let _ = registry.expire(sweep_epoch);
         let stale_probe = rpc.handle(
             "bud_storageGetContent",

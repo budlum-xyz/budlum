@@ -776,7 +776,7 @@ mod tests {
     #[test]
     fn bud_sixteen_gib_object() {
         let p = Profile::P0;
-        let limits = super::super::limits::BudLimits::TESTNET_DEFAULT;
+        let limits = super::super::limits::BudLimits::TESTNET;
         let four_gib_plus = 4 * super::super::limits::GIB + 1;
         let sixteen_gib = 16 * super::super::limits::GIB;
         assert_eq!(limits.max_content_bytes, sixteen_gib);

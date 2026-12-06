@@ -32,10 +32,10 @@ use super::live::{
 };
 use crate::core::chain_config::{ChainId, Network};
 
-/// TESTNET-DEFAULT: the largest number of simultaneous viewers of one stream.
+/// Testnet starting value: the largest number of simultaneous viewers of one stream.
 pub const MAX_LIVE_SUBSCRIBERS: usize = 1024;
 
-/// TESTNET-DEFAULT: the largest pending-symbol queue of one viewer. A slow
+/// Testnet starting value: the largest pending-symbol queue of one viewer. A slow
 /// viewer loses the oldest symbol; it never grows the sender's memory.
 pub const MAX_LIVE_PENDING_SYMBOLS: usize = 4096;
 

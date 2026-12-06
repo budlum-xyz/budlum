@@ -42,7 +42,7 @@ use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{renewal_holder, Class, Directory, Share};
 use super::segment::Segmentation;
-use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS, PAID_VIEW_RETENTION_EPOCHS};
+use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
 use crate::core::hash::hash_fields_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1091,8 +1091,9 @@ impl BudRegistry {
         // entries awaiting the next epoch boundary cannot crowd out new views.
         let objects = &self.objects;
         let tombstones = &self.tombstones;
+        let retention = self.params.paid_view_retention_epochs();
         self.paid_views.retain(|_, rec| {
-            rec.paid_at_epoch.saturating_add(PAID_VIEW_RETENTION_EPOCHS) >= epoch
+            rec.paid_at_epoch.saturating_add(retention) >= epoch
                 && objects.contains_key(&rec.object)
                 && !tombstones.contains_key(&rec.object)
         });
@@ -1174,7 +1175,10 @@ impl BudRegistry {
     pub fn verify_paid_view_at(&self, receipt: &PaidViewReceipt, current_epoch: u64) -> bool {
         self.verify_paid_view(receipt)
             && self.paid_views.get(&receipt.receipt_id).is_some_and(|rec| {
-                current_epoch <= rec.paid_at_epoch.saturating_add(PAID_VIEW_RETENTION_EPOCHS)
+                current_epoch
+                    <= rec
+                        .paid_at_epoch
+                        .saturating_add(self.params.paid_view_retention_epochs())
             })
     }
 
@@ -2209,7 +2213,9 @@ impl BudRegistry {
             .paid_views
             .iter()
             .filter(|(_, rec)| {
-                rec.paid_at_epoch.saturating_add(PAID_VIEW_RETENTION_EPOCHS) < epoch
+                rec.paid_at_epoch
+                    .saturating_add(self.params.paid_view_retention_epochs())
+                    < epoch
                     || !self.objects.contains_key(&rec.object)
             })
             .map(|(receipt_id, _)| *receipt_id)
@@ -2867,31 +2873,42 @@ impl BudRegistry {
     /// makes a holder lost ([`Self::begin_epoch`]). Returns the number of
     /// misses.
     pub fn close_windows(&mut self, epoch: u64) -> usize {
-        let mut missed = 0;
-        for obj in self.objects.values_mut() {
-            let ended: Vec<Address> = obj
-                .custody
-                .audits
-                .iter()
-                .filter(|(_, a)| a.deadline < epoch)
-                .map(|(h, _)| *h)
-                .collect();
-            for h in ended {
-                obj.custody.audits.remove(&h);
-                missed += 1;
-                let next = match obj.custody.flags.get(&h) {
-                    Some(HolderFlag::Lost { .. }) => continue,
-                    Some(HolderFlag::Suspect { since, misses }) => HolderFlag::Suspect {
-                        since: *since,
-                        misses: misses.saturating_add(1),
-                    },
-                    None => HolderFlag::Suspect {
-                        since: epoch,
-                        misses: 1,
-                    },
+        // A holder that misses is unseen since its audit opened: it had
+        // nothing to answer before that, and the loss time counts from
+        // there, not from the end of the answer window.
+        let audit = self.params.audit_epochs();
+        let mut ended: Vec<(ObjectKey, Address, u64)> = Vec::new();
+        for (key, obj) in &self.objects {
+            let view = self.view(obj);
+            for (h, a) in &obj.custody.audits {
+                if a.deadline >= epoch {
+                    continue;
+                }
+                let window = match view.as_ref().map(|v| Self::holder_class(v, h)) {
+                    Some(Class::Mobile) => audit.mobile_window,
+                    _ => audit.full_window,
                 };
-                obj.custody.flags.insert(h, next);
+                ended.push((*key, *h, a.deadline.saturating_sub(window)));
             }
+        }
+        let missed = ended.len();
+        for (key, h, opened) in ended {
+            let Some(obj) = self.objects.get_mut(&key) else {
+                continue;
+            };
+            obj.custody.audits.remove(&h);
+            let next = match obj.custody.flags.get(&h) {
+                Some(HolderFlag::Lost { .. }) => continue,
+                Some(HolderFlag::Suspect { since, misses }) => HolderFlag::Suspect {
+                    since: *since,
+                    misses: misses.saturating_add(1),
+                },
+                None => HolderFlag::Suspect {
+                    since: opened,
+                    misses: 1,
+                },
+            };
+            obj.custody.flags.insert(h, next);
         }
         missed
     }
@@ -4443,7 +4460,7 @@ mod tests {
 
         let mut r = BudRegistry::with_full_custodians(4);
         let mut big_up = upload(b"ceiling check");
-        big_up.record.object_len = BudLimits::TESTNET_DEFAULT.max_content_bytes + 1;
+        big_up.record.object_len = BudLimits::TESTNET.max_content_bytes + 1;
         assert!(matches!(
             placed(&mut r, addr(1), big_up.record, 0, 10),
             Err(RegistryError::BadRecord(_))
@@ -4550,7 +4567,8 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"paid view pruning");
         let key = up.record.commitment;
-        let lifetime = PAID_VIEW_RETENTION_EPOCHS
+        let lifetime = BudParams::default()
+            .paid_view_retention_epochs()
             .saturating_mul(2)
             .saturating_add(10);
         placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
@@ -4567,12 +4585,12 @@ mod tests {
         assert!(r.verify_paid_view(&receipt));
 
         // Still valid at the retention boundary.
-        r.expire(5 + PAID_VIEW_RETENTION_EPOCHS);
+        r.expire(5 + BudParams::default().paid_view_retention_epochs());
         assert!(r.verify_paid_view(&receipt));
 
-        // Pruned once past PAID_VIEW_RETENTION_EPOCHS.
+        // Pruned once past BudParams::default().paid_view_retention_epochs().
         let root_with_receipt = r.state_root();
-        r.expire(6 + PAID_VIEW_RETENTION_EPOCHS);
+        r.expire(6 + BudParams::default().paid_view_retention_epochs());
         assert!(!r.verify_paid_view(&receipt));
         assert!(r.paid_views.is_empty());
         assert_ne!(r.state_root(), root_with_receipt);
@@ -4590,7 +4608,7 @@ mod tests {
             key,
             second_id,
             MIN_PAID_VIEW_FEE_ATOMS,
-            7 + PAID_VIEW_RETENTION_EPOCHS,
+            7 + BudParams::default().paid_view_retention_epochs(),
         )
         .unwrap();
         assert!(r.verify_paid_view(&second));
@@ -4605,7 +4623,8 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"payer cap and eager reaping");
         let key = up.record.commitment;
-        let lifetime = PAID_VIEW_RETENTION_EPOCHS
+        let lifetime = BudParams::default()
+            .paid_view_retention_epochs()
             .saturating_mul(2)
             .saturating_add(20);
         placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
@@ -4629,7 +4648,7 @@ mod tests {
             key,
             [0xEF; 32],
             MIN_PAID_VIEW_FEE_ATOMS,
-            3 + PAID_VIEW_RETENTION_EPOCHS,
+            3 + BudParams::default().paid_view_retention_epochs(),
         )
         .unwrap();
         assert_eq!(r.paid_views.len(), 1);
@@ -4640,7 +4659,9 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"paid view at epoch check");
         let key = up.record.commitment;
-        let lifetime = PAID_VIEW_RETENTION_EPOCHS.saturating_add(50);
+        let lifetime = BudParams::default()
+            .paid_view_retention_epochs()
+            .saturating_add(50);
         placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
 
         let receipt_id = [0xD1; 32];
@@ -4661,9 +4682,15 @@ mod tests {
             receipt_id,
             fee_paid_atoms: MIN_PAID_VIEW_FEE_ATOMS,
         };
-        assert!(r.verify_paid_view_at(&valid, 5 + PAID_VIEW_RETENTION_EPOCHS));
+        assert!(r.verify_paid_view_at(
+            &valid,
+            5 + BudParams::default().paid_view_retention_epochs()
+        ));
         // Expired at `paid_at + retention + 1` even before `expire` runs.
-        assert!(!r.verify_paid_view_at(&valid, 6 + PAID_VIEW_RETENTION_EPOCHS));
+        assert!(!r.verify_paid_view_at(
+            &valid,
+            6 + BudParams::default().paid_view_retention_epochs()
+        ));
     }
 
     #[test]
@@ -5569,7 +5596,8 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"single use paid view content");
         let key = up.record.commitment;
-        let lifetime = PAID_VIEW_RETENTION_EPOCHS
+        let lifetime = BudParams::default()
+            .paid_view_retention_epochs()
             .saturating_mul(2)
             .saturating_add(20);
         placed(&mut r, addr(1), up.record, 1, lifetime).unwrap();
@@ -5615,9 +5643,221 @@ mod tests {
         assert!(!restored.verify_paid_view(&receipt));
         assert!(!restored.consume_paid_view_at(&receipt, 6));
 
-        // Retention sweep still prunes spent records past PAID_VIEW_RETENTION_EPOCHS.
-        restored.expire(6 + PAID_VIEW_RETENTION_EPOCHS);
+        // Retention sweep still prunes spent records past BudParams::default().paid_view_retention_epochs().
+        restored.expire(6 + BudParams::default().paid_view_retention_epochs());
         assert!(!restored.has_paid_view(&receipt_id));
         assert!(!restored.is_paid_view_consumed(&receipt_id));
+    }
+
+    /// The custodians `[10..=13; 32]` with two Full newcomers `[30; 32]` and
+    /// `[31; 32]` that joined after the placement: where renewals go.
+    fn grown_directory() -> Directory {
+        let mut holders = BudRegistry::full_directory(4).holders().to_vec();
+        for b in [30u8, 31] {
+            holders.push(super::super::placement::Holder {
+                address: addr(b),
+                class: Class::Full,
+                quota_bytes: 1 << 40,
+                domain: 0,
+            });
+        }
+        Directory::new(holders)
+    }
+
+    fn lose(r: &mut BudRegistry, key: &ObjectKey, holder: Address, epoch: u64) {
+        r.objects
+            .get_mut(key)
+            .unwrap()
+            .custody
+            .flags
+            .insert(holder, HolderFlag::Lost { since: epoch });
+    }
+
+    #[test]
+    fn repairs_take_fresh_symbols_and_a_new_space_once_the_committed_one_runs_out() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(31)) as u8).collect();
+        let up = upload(&content);
+        let Registered::New(key) = placed(&mut r, addr(1), up.record.clone(), 0, 100_000).unwrap()
+        else {
+            panic!("a new object");
+        };
+        r.ack_all(&key);
+        let segments = r.object_view(&key).unwrap().segments();
+        assert!(segments >= 1);
+        let first_end: Vec<u32> = (0..segments)
+            .map(|seg| {
+                r.object_view(&key)
+                    .unwrap()
+                    .first_placement(seg)
+                    .unwrap()
+                    .end_esi()
+            })
+            .collect();
+        assert!(first_end.iter().all(|e| *e < space()));
+
+        // A lost holder's shares are renewed on a newcomer, each from the
+        // fresh part of the committed space: past every symbol the first
+        // placement used, and never a symbol twice.
+        lose(&mut r, &key, addr(10), 3);
+        r.begin_epoch(4, [4; 32], grown_directory());
+        let renewals = r.objects[&key].custody.renewals.clone();
+        assert_eq!(renewals.len(), usize::try_from(segments).unwrap());
+        for ren in &renewals {
+            let seg = usize::try_from(ren.segment).unwrap();
+            assert_eq!(ren.replaces, addr(10));
+            assert!([addr(30), addr(31)].contains(&ren.share.validator));
+            assert!(ren.share.first_esi >= first_end[seg]);
+            assert!(ren.share.first_esi + ren.share.symbols <= space());
+            assert_eq!(
+                r.objects[&key].custody.cursors[&ren.segment],
+                ren.share.first_esi + ren.share.symbols
+            );
+        }
+
+        // The repair is a constant-size record: holder, range and epoch. It
+        // carries no symbol, whatever the share holds.
+        let one = bincode::serialize(&renewals[0]).unwrap().len();
+        let mut wide = renewals[0];
+        wide.share.symbols = u32::MAX / 2;
+        assert_eq!(bincode::serialize(&wide).unwrap().len(), one);
+        assert!(one <= 160, "a renewal record is {one} bytes");
+        let ack = bincode::serialize(&super::super::tx::BudTx::CustodyAck { object: key })
+            .unwrap()
+            .len();
+        assert!(ack <= 64, "a custody acknowledgment is {ack} bytes");
+
+        // The committed space runs out: the next loss marks its segments for
+        // a new space instead of reusing a symbol.
+        for seg in 0..segments {
+            r.objects
+                .get_mut(&key)
+                .unwrap()
+                .custody
+                .cursors
+                .insert(seg, space());
+        }
+        lose(&mut r, &key, addr(11), 4);
+        r.begin_epoch(5, [5; 32], grown_directory());
+        let custody = &r.objects[&key].custody;
+        assert_eq!(
+            custody.renewals.len(),
+            renewals.len(),
+            "no symbol is reused"
+        );
+        assert_eq!(custody.exhausted.len(), usize::try_from(segments).unwrap());
+        assert!(r.total_segments_at_risk() >= custody.exhausted.len());
+
+        // Governance opens a new space after the committed one; the renewal
+        // drawn next takes its first fresh symbol.
+        for seg in 0..segments {
+            let first = r.recommit_segment(&key, seg, [0xAB; 32]).unwrap();
+            assert_eq!(first, space());
+        }
+        assert!(r.objects[&key].custody.exhausted.is_empty());
+        assert!(r.recommit_segment(&key, segments, [0xAB; 32]).is_err());
+        assert!(r.recommit_segment(&key, 0, [0; 32]).is_err());
+        r.begin_epoch(6, [6; 32], grown_directory());
+        let fresh: Vec<_> = r.objects[&key]
+            .custody
+            .renewals
+            .iter()
+            .filter(|ren| ren.replaces == addr(11))
+            .copied()
+            .collect();
+        assert_eq!(fresh.len(), usize::try_from(segments).unwrap());
+        for ren in fresh {
+            assert!(ren.share.first_esi >= space());
+            let in_new_space = r.objects[&key].custody.spaces.iter().any(|sp| {
+                sp.segment == ren.segment
+                    && ren.share.first_esi >= sp.first_esi
+                    && ren.share.first_esi + ren.share.symbols <= sp.first_esi + sp.count
+            });
+            assert!(in_new_space);
+        }
+    }
+
+    #[test]
+    fn the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size() {
+        // The registration of a 16 GiB object: a record of fixed fields,
+        // a lifetime and a gateway. No holder list, no symbol, no per-segment
+        // root.
+        let params = BudParams::default();
+        let len = 16u64 << 30;
+        let record = ObjectRecord {
+            content_id: super::super::content_id::ContentId {
+                kind: super::super::content_id::ContentIdKind::Public,
+                digest: [7; 32],
+                len,
+            },
+            object_len: len + 64,
+            commitment: [8; 32],
+            profile: Profile::P0,
+            codec: super::super::bof1::CODEC_RAW,
+            symbols_per_segment: super::super::pipeline::committed_symbols(&Profile::P0, &params)
+                .unwrap(),
+            segments_root: [9; 32],
+        };
+        let segments = Segmentation::new(record.object_len, &record.profile)
+            .unwrap()
+            .count();
+        assert!(segments > 1_000, "{segments} segments");
+        let tx = super::super::tx::BudTx::RegisterObject {
+            record: record.clone(),
+            lifetime_epochs: 1 << 20,
+            gateway: Some([3; 32]),
+        };
+        let bytes = bincode::serialize(&tx).unwrap().len();
+        assert!(bytes < 1024, "the registration is {bytes} bytes");
+
+        // Per object, a healthy placement keeps the fixed fields and one bit
+        // per snapshot holder; the size of the object does not enter it.
+        let mut r = BudRegistry::with_full_custodians(4);
+        let small: Vec<u8> = (0u16..300).map(|i| (i.wrapping_mul(7)) as u8).collect();
+        let large: Vec<u8> = (0u32..20_000).map(|i| (i.wrapping_mul(13)) as u8).collect();
+        let mut keys = Vec::new();
+        for content in [&small, &large] {
+            let up = upload(content);
+            let Registered::New(key) =
+                placed(&mut r, addr(1), up.record.clone(), 0, 100_000).unwrap()
+            else {
+                panic!("a new object");
+            };
+            r.ack_all(&key);
+            keys.push(key);
+        }
+        let seg_counts: Vec<u64> = keys
+            .iter()
+            .map(|k| r.object_view(k).unwrap().segments())
+            .collect();
+        assert!(seg_counts[1] > seg_counts[0], "{seg_counts:?}");
+        let state = |k: &ObjectKey| {
+            let mut entry = r.objects[k].clone();
+            // Open audits are this epoch's work, not the object's state.
+            entry.custody.audits.clear();
+            assert!(entry.custody_stands());
+            assert!(entry.custody.flags.is_empty());
+            assert!(entry.custody.renewals.is_empty());
+            assert!(entry.custody.cursors.is_empty());
+            assert!(entry.custody.spaces.is_empty());
+            assert!(entry.custody.exhausted.is_empty());
+            (
+                bincode::serialize(&entry).unwrap().len(),
+                entry.custody.base_bytes(),
+                entry.custody.acks.len(),
+            )
+        };
+        let (a_bytes, a_base, a_bits) = state(&keys[0]);
+        let (b_bytes, b_base, b_bits) = state(&keys[1]);
+        assert_eq!(a_base, b_base);
+        assert_eq!(a_bits, b_bits);
+        assert_eq!(
+            a_bytes, b_bytes,
+            "a healthy object costs the same at any size"
+        );
+        assert!(
+            a_bytes <= 512 + a_bits,
+            "a healthy object's state is {a_bytes} bytes"
+        );
     }
 }

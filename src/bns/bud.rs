@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn bns_resolve_via_bud_view_fetches_each_share_once_and_checks_paid_expiry() {
-        use crate::bud::view::{MIN_PAID_VIEW_FEE_ATOMS, PAID_VIEW_RETENTION_EPOCHS};
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingNetwork<'a> {
@@ -433,7 +433,9 @@ mod tests {
 
         let alice = Address([0x12; 32]);
         let mut bns = BnsRegistry::new();
-        let lifetime = PAID_VIEW_RETENTION_EPOCHS.saturating_add(50);
+        let lifetime = crate::bud::params::BudParams::default()
+            .paid_view_retention_epochs()
+            .saturating_add(50);
         bns.register(String::from("singlepass.bud"), alice, 1, lifetime)
             .unwrap();
 
@@ -482,7 +484,8 @@ mod tests {
             receipt_id,
             fee_paid_atoms: MIN_PAID_VIEW_FEE_ATOMS,
         };
-        let expired_epoch = 3 + PAID_VIEW_RETENTION_EPOCHS;
+        let expired_epoch =
+            3 + crate::bud::params::BudParams::default().paid_view_retention_epochs();
         assert_eq!(
             BudBnsResolver::resolve_via_bud_view(
                 &bns,

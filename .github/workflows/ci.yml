@@ -765,6 +765,7 @@ jobs:
             bud-module-claims-do-not-collide \
             bud-proto-is-total \
             no-numbered-bud \
+            bud-params-from-genesis \
             no-legacy-storage \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
@@ -798,6 +799,7 @@ jobs:
             bud-module-claims-do-not-collide \
             bud-proto-is-total \
             no-numbered-bud \
+            bud-params-from-genesis \
             no-legacy-storage \
             guards-are-reachable \
             dead-public-api-is-ratcheted \

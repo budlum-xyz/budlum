@@ -19,6 +19,11 @@ use serde::{Deserialize, Serialize};
 /// Seconds in a day: the pricing day of the fee schedule.
 const DAY_SECS: u64 = 86_400;
 
+/// Seconds per epoch on the public testnet: 3-second slots, 50 per epoch.
+/// Only the testnet set reads it; a chain's own length comes from its
+/// genesis file.
+pub const TESTNET_EPOCH_SECS: u64 = 150;
+
 /// Audit windows and loss times, in seconds, and audit rates, in ppm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditTimes {
@@ -131,8 +136,8 @@ impl BudParams {
     /// epoch. A genesis file that names no `bud` set starts with these, its
     /// epoch length taken from its own slots.
     pub const TESTNET: Self = Self {
-        limits: BudLimits::TESTNET_DEFAULT,
-        fees: FeeParams::TESTNET_DEFAULT,
+        limits: BudLimits::TESTNET,
+        fees: FeeParams::TESTNET,
         audit: AuditTimes {
             full_window_secs: 2 * 3600,
             mobile_window_secs: 24 * 3600,
@@ -152,7 +157,7 @@ impl BudParams {
             space_multiplier: 4,
             repair_audit_ppm: 10_000,
         },
-        epoch_secs: 150,
+        epoch_secs: TESTNET_EPOCH_SECS,
     };
 
     /// The same parameters on a chain whose epoch lasts `epoch_secs`.
@@ -209,6 +214,12 @@ impl BudParams {
     #[must_use]
     pub const fn ack_deadline_epochs(&self) -> u64 {
         self.epochs_for(self.placement.ack_deadline_secs)
+    }
+
+    /// How long a paid view receipt is kept, in epochs.
+    #[must_use]
+    pub const fn paid_view_retention_epochs(&self) -> u64 {
+        self.epochs_for(super::view::PAID_VIEW_RETENTION_SECS)
     }
 
     /// A lifetime in days as epochs.
