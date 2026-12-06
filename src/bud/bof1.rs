@@ -178,6 +178,104 @@ pub struct Header {
 }
 
 impl Header {
+    /// The header's canonical bytes: everything an object's encoding
+    /// carries before its payload. A streaming writer emits these, then
+    /// `payload_len` bytes of payload.
+    #[must_use]
+    pub fn encode_prefix(&self) -> Vec<u8> {
+        let h = self;
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(h.flags.bits());
+        varint::write(&mut out, u64::from(h.profile));
+        varint::write(&mut out, u64::from(h.codec));
+        varint::write(&mut out, u64::from(h.dictionary));
+        if let Some(base) = h.base {
+            out.extend_from_slice(&base);
+        }
+        varint::write(&mut out, h.content_len);
+        out.extend_from_slice(&h.content_digest);
+        varint::write(&mut out, h.payload_len);
+        if let Some(prev) = h.prev_object {
+            out.extend_from_slice(&prev);
+        }
+        if let Some(context) = h.context_manifest {
+            out.extend_from_slice(&context);
+        }
+        out
+    }
+
+    /// Parse the header at the start of `input`: the header and how many
+    /// bytes it took. The payload is not read, so a streaming reader parses
+    /// the header from the first segment alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Object::decode`] for the header's fields.
+    pub fn decode_prefix(input: &[u8]) -> Result<(Self, usize), Bof1Error> {
+        let mut r = Reader::new(input);
+        if r.take(2, "magic")? != MAGIC {
+            return Err(Bof1Error::BadMagic);
+        }
+        let version = r.byte("version")?;
+        if version != VERSION {
+            return Err(Bof1Error::BadVersion(version));
+        }
+        let flags = Flags::from_byte(r.byte("flags")?)?;
+        let profile_raw = r.varint(MAX_PROFILE_BYTES, "profile")?;
+        let profile = ProfileId::try_from(profile_raw)
+            .ok()
+            .filter(|p| Profile::by_id(*p).is_some())
+            .ok_or(Bof1Error::UnknownProfile(profile_raw))?;
+        let codec_raw = r.varint(MAX_CODEC_BYTES, "codec")?;
+        let codec = CodecId::try_from(codec_raw)
+            .ok()
+            .filter(|c| codec_is_registered(*c))
+            .ok_or(Bof1Error::UnknownCodec(codec_raw))?;
+        let dict_raw = r.varint(MAX_DICTIONARY_BYTES, "dictionary")?;
+        let dictionary = u32::try_from(dict_raw)
+            .ok()
+            .filter(|d| dictionary_is_registered(*d))
+            .ok_or(Bof1Error::UnknownDictionary(dict_raw))?;
+        let base = if flags.has(Flags::HAS_BASE) {
+            Some(r.array32("base")?)
+        } else {
+            None
+        };
+        let content_len = r.varint(MAX_LEN_BYTES, "content_len")?;
+        if flags.has(Flags::SEALED) && content_len != 0 {
+            return Err(Bof1Error::SealedContentLen);
+        }
+        let content_digest = r.array32("content_digest")?;
+        let payload_len = r.varint(MAX_LEN_BYTES, "payload_len")?;
+        let prev_object = if flags.has(Flags::LIVE) {
+            Some(r.array32("prev_object")?)
+        } else {
+            None
+        };
+        let context_manifest = if flags.has(Flags::HAS_CONTEXT) {
+            Some(r.array32("context_manifest")?)
+        } else {
+            None
+        };
+        let used = input.len() - r.rest().len();
+        Ok((
+            Self {
+                flags,
+                profile,
+                codec,
+                dictionary,
+                base,
+                content_len,
+                content_digest,
+                payload_len,
+                prev_object,
+                context_manifest,
+            },
+            used,
+        ))
+    }
     /// The profile this header names.
     #[must_use]
     pub const fn profile(&self) -> Option<Profile> {
@@ -349,26 +447,8 @@ impl Object {
     }
 
     fn encode_checked(&self) -> Vec<u8> {
-        let h = &self.header;
-        let mut out = Vec::with_capacity(self.payload.len().saturating_add(128));
-        out.extend_from_slice(&MAGIC);
-        out.push(VERSION);
-        out.push(h.flags.bits());
-        varint::write(&mut out, u64::from(h.profile));
-        varint::write(&mut out, u64::from(h.codec));
-        varint::write(&mut out, u64::from(h.dictionary));
-        if let Some(base) = h.base {
-            out.extend_from_slice(&base);
-        }
-        varint::write(&mut out, h.content_len);
-        out.extend_from_slice(&h.content_digest);
-        varint::write(&mut out, self.payload.len() as u64);
-        if let Some(prev) = h.prev_object {
-            out.extend_from_slice(&prev);
-        }
-        if let Some(context) = h.context_manifest {
-            out.extend_from_slice(&context);
-        }
+        let mut out = self.header.encode_prefix();
+        out.reserve(self.payload.len());
         out.extend_from_slice(&self.payload);
         out
     }
@@ -382,73 +462,18 @@ impl Object {
     /// over-long varint, a truncated field, bytes after the payload, or a
     /// payload the meter does not cover.
     pub fn decode(input: &[u8], meter: &mut Meter) -> Result<Self, Bof1Error> {
-        let mut r = Reader::new(input);
-        if r.take(2, "magic")? != MAGIC {
-            return Err(Bof1Error::BadMagic);
-        }
-        let version = r.byte("version")?;
-        if version != VERSION {
-            return Err(Bof1Error::BadVersion(version));
-        }
-        let flags = Flags::from_byte(r.byte("flags")?)?;
-        let profile_raw = r.varint(MAX_PROFILE_BYTES, "profile")?;
-        let profile = ProfileId::try_from(profile_raw)
-            .ok()
-            .filter(|p| Profile::by_id(*p).is_some())
-            .ok_or(Bof1Error::UnknownProfile(profile_raw))?;
-        let codec_raw = r.varint(MAX_CODEC_BYTES, "codec")?;
-        let codec = CodecId::try_from(codec_raw)
-            .ok()
-            .filter(|c| codec_is_registered(*c))
-            .ok_or(Bof1Error::UnknownCodec(codec_raw))?;
-        let dict_raw = r.varint(MAX_DICTIONARY_BYTES, "dictionary")?;
-        let dictionary = u32::try_from(dict_raw)
-            .ok()
-            .filter(|d| dictionary_is_registered(*d))
-            .ok_or(Bof1Error::UnknownDictionary(dict_raw))?;
-        let base = if flags.has(Flags::HAS_BASE) {
-            Some(r.array32("base")?)
-        } else {
-            None
-        };
-        let content_len = r.varint(MAX_LEN_BYTES, "content_len")?;
-        if flags.has(Flags::SEALED) && content_len != 0 {
-            return Err(Bof1Error::SealedContentLen);
-        }
-        let content_digest = r.array32("content_digest")?;
-        let payload_len = r.varint(MAX_LEN_BYTES, "payload_len")?;
-        let prev_object = if flags.has(Flags::LIVE) {
-            Some(r.array32("prev_object")?)
-        } else {
-            None
-        };
-        let context_manifest = if flags.has(Flags::HAS_CONTEXT) {
-            Some(r.array32("context_manifest")?)
-        } else {
-            None
-        };
-        let rest = r.rest();
+        let (header, used) = Header::decode_prefix(input)?;
+        let rest = input.get(used..).ok_or(Bof1Error::Truncated("payload"))?;
         let rest_len = rest.len() as u64;
-        if rest_len < payload_len {
+        if rest_len < header.payload_len {
             return Err(Bof1Error::Truncated("payload"));
         }
-        if rest_len > payload_len {
-            return Err(Bof1Error::TrailingBytes(rest_len - payload_len));
+        if rest_len > header.payload_len {
+            return Err(Bof1Error::TrailingBytes(rest_len - header.payload_len));
         }
-        meter.charge_bytes(payload_len)?;
+        meter.charge_bytes(header.payload_len)?;
         Ok(Self {
-            header: Header {
-                flags,
-                profile,
-                codec,
-                dictionary,
-                base,
-                content_len,
-                content_digest,
-                payload_len,
-                prev_object,
-                context_manifest,
-            },
+            header,
             payload: rest.to_vec(),
         })
     }

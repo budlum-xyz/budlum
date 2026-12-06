@@ -26,9 +26,12 @@ pub const UPLOAD_PROTOCOL_ID: &str = "/budlum/bud/upload/1";
 /// Maximum content bytes per upload session (16 GiB, Section 6.21.1).
 pub const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Until A0 and BOF-1 are streamed, this gateway retains the entire input in
-/// memory. Refuse larger uploads rather than accepting the 16 GiB protocol
-/// maximum and exhausting the node. This is not the two-segment streaming path.
+/// The gateway session holds its whole input in memory, so it takes small
+/// objects only and refuses larger ones rather than accepting the 16 GiB
+/// protocol maximum and exhausting the node. Large content does not come
+/// through a gateway: the client codes and seals it with
+/// [`super::stream::StreamUpload`], one segment in memory, and hands each
+/// holder its symbols.
 pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP (Section 6.11.3).

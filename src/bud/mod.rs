@@ -69,6 +69,7 @@ pub mod replace;
 pub mod rpc;
 pub mod seal;
 pub mod segment;
+pub mod stream;
 pub mod symbol_protocol;
 pub mod two_path;
 pub mod tx;

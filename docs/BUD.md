@@ -524,7 +524,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 |---|---|
 | `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT. The catalog gains the entry and the chain's pointer moves to the new version. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
-| `get <name\|commitment> --out <file>` | Fetches enough symbols of every segment, checks them against the record and opens the object; `--grant <file>` opens one another wallet granted. |
+| `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its BOF-1 text form. |
 | `qr <object>` | `--out-dir` renders one QR PNG per frame; `--play <dir> --out <file>` reads frames back into the bytes. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
@@ -543,12 +543,61 @@ catalog and every object it lists. The machine's device id (in
 `<key file>.storage/device`) enters every new content-key path, so two machines
 never derive one key for two objects.
 
+`put`, `deliver`, `get`, `publish` and `reseal` stream: the file is read again
+at each pass and one segment is in memory at a time, so a 4 GiB file costs the
+same memory as a 40 MiB one. `publish` and `reseal` view the old object into a
+private file in the state directory and upload the new one from it, removing
+the file when they return.
+
+### Streaming upload and view
+
+`src/bud/stream.rs` codes, seals and views an object of any length with one
+segment of it in memory. An upload reads its source (`Reopen`: a file, or any
+content that can be opened again) in passes:
+
+1. A sealed object's salt derives from the content (`seal_salt_stream`), so
+   the first pass hashes it.
+2. The content id and, block by block, the codec's choice: content up to one
+   8 MiB block is coded as the in-memory path codes it, larger content as a
+   block frame. Coded blocks go to a spool file beside the wallet state;
+   content the codecs do not shrink is read again from the source. The BOF-1
+   header is the one the in-memory path writes, so both paths make the same
+   object.
+3. The object's bytes (header, salt, 64 KiB sealed chunks, padding) stream
+   through the fountain coder segment by segment: each segment's committed
+   symbols and root come out in turn and the object commitment folds as they
+   pass. `StreamUpload::record` runs this once for the record to register.
+4. Delivery runs the same pass again (`for_each_segment`): it is
+   deterministic, so every segment's root matches the registered one and its
+   shares are cut and sent as the placement names them. A source that changed
+   since the first pass is refused.
+
+A view (`view_stream`) asks for one segment at a time: the candidate symbols
+and the roots holders claim for it. A segment is accepted only when a root
+proven against the record's segments root codes from its symbols; its bytes go
+through an incremental parser (header, salt, sealed chunks, inner frame, codec
+blocks) straight to the output, so every sealed chunk is authenticated as it
+opens. The object commitment and the content id are checked at the end; the
+CLI writes to a `.part` file and keeps it only then.
+
+Memory is one segment (11.9 MB under P0), its committed symbol space (up to
+16384 symbols of 2911 bytes) and one codec block. `tests/bud_stream_memory.rs`
+uploads and views a generated sealed object with the two running side by side
+and holds the whole process under 256 MB resident: 48 MiB by default, and with
+`BUD_STREAM_TEST_BYTES` at 4 GiB and 16 GiB in the nightly run. The gateway
+upload session (`src/bud/upload.rs`) still buffers its input and takes small
+objects only.
+
 ### Client SDK and the wallet's data
 
 `src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and
 `seal` code (and seal) an object on the device, `share_items` cuts each
 holder's share with its proofs, `open_view` checks fetched symbols against the
-record and decodes them, `grant` builds a grant row and its capsule.
+record and decodes them, `grant` builds a grant row and its capsule. Their
+streaming forms, `prepare_upload_stream`, `seal_stream` and
+`open_view_stream`, keep one segment in memory, and `cut_share` cuts a share
+from the segment a stream hands over; `roots_from_answer` reads the segment
+roots a holder claims, which a view proves before it trusts them.
 
 `src/bud/wallet_data.rs` holds the key hierarchy under the Data Root
 (`KDF(seed, "bud/data-root/v1")`, which grants no spending authority): one

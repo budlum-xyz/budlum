@@ -35,7 +35,7 @@ use super::content_id::ContentKey;
 use super::meter::Meter;
 use super::registry::ObjectKey;
 use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
-use crate::core::hash::hash_fields_bytes;
+use crate::core::hash::{hash_fields_bytes, FieldsHasher};
 use crate::crypto::hpke::{HpkeError, HpkeKeyPair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,6 +148,40 @@ impl DataRoot {
             &index.to_le_bytes(),
             content,
         ])
+    }
+
+    /// [`Self::seal_salt`] of content read from `reader`, `len` bytes long,
+    /// without holding it.
+    ///
+    /// # Errors
+    ///
+    /// The reader's error, or [`std::io::ErrorKind::InvalidData`] when it
+    /// ends before or after `len` bytes.
+    pub fn seal_salt_stream<R: std::io::Read>(
+        &self,
+        device: u32,
+        index: u64,
+        len: u64,
+        mut reader: R,
+    ) -> std::io::Result<[u8; SEAL_SALT_LEN]> {
+        let mut h = FieldsHasher::new();
+        h.field(SEAL_SALT_TAG);
+        h.field(&self.0);
+        h.field(&device.to_le_bytes());
+        h.field(&index.to_le_bytes());
+        h.begin(len);
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if !h.update(buf.get(..n).unwrap_or_default()) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        h.finish()
+            .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
     }
 
     /// The metadata commitment of a sealed NFT minted over `object` under
@@ -531,6 +565,25 @@ mod tests {
         assert_ne!(
             root.seal_salt(1, 2, b"hello"),
             root.seal_salt(1, 2, b"other")
+        );
+        assert_eq!(
+            root.seal_salt_stream(1, 2, 5, &b"hello"[..]).unwrap(),
+            root.seal_salt(1, 2, b"hello")
+        );
+        assert!(root.seal_salt_stream(1, 2, 6, &b"hello"[..]).is_err());
+        let tag = crate::bud::grants::compute_grant_tag(&[9u8; 32], &[8u8; 32]);
+        let secret = root.revoke_secret(&[9u8; 32], &[8u8; 32]);
+        assert_eq!(
+            hex::encode(tag),
+            "381b732c71eb1f7cf469a9e96f4c87edcf0f614225b042b4a9b09a3a93c51b7d"
+        );
+        assert_eq!(
+            hex::encode(secret),
+            "14013da7444847c4ed8d54627642323d263e79b86142707d165dcb87da709bdf"
+        );
+        assert_eq!(
+            hex::encode(crate::bud::grants::revoke_lock(&tag, &secret)),
+            "017202e38c75d55eba0d766c424474d520217238482207f76e8db3e7b9d38e88"
         );
         assert!(root.receive_key().is_ok());
         assert_ne!(root.content_key(1, 2), root.content_key(2, 1));

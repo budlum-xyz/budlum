@@ -419,6 +419,125 @@ pub fn open_sealed_chunk(
     open_chunk_with(&keys, &sealed_aad(content_digest), index, last, sealed)
 }
 
+/// The key of the sealed content id under `(content_key, salt)`: a
+/// streaming sealer feeds the content through [`super::content_id::SealedHasher`]
+/// under it before the first chunk is sealed.
+#[must_use]
+pub fn sealed_id_key(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> ContentKey {
+    ContentKey(object_keys(content_key, salt).id_key.0)
+}
+
+/// The head of a sealed object's inner frame: the content length, the
+/// content codec and the length of its payload, each a varint. The payload
+/// follows, then zeros up to [`padme_padded_len`] of the whole frame.
+#[must_use]
+pub fn sealed_inner_prefix(content_len: u64, codec: CodecId, payload_len: u64) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(20);
+    varint::write(&mut prefix, content_len);
+    varint::write(&mut prefix, u64::from(codec));
+    varint::write(&mut prefix, payload_len);
+    prefix
+}
+
+/// Read the head of an inner frame: the content length, the codec, the
+/// payload length and how many bytes the head took. `None` until `bytes`
+/// holds the whole head, or for a malformed one.
+#[must_use]
+pub fn parse_sealed_inner_prefix(bytes: &[u8]) -> Option<(u64, CodecId, u64, usize)> {
+    let (content_len, used1) = varint::read(bytes, 9).ok()?;
+    let (codec, used2) = varint::read(bytes.get(used1..)?, 2).ok()?;
+    let (payload_len, used3) = varint::read(bytes.get(used1 + used2..)?, 9).ok()?;
+    Some((
+        content_len,
+        CodecId::try_from(codec).ok()?,
+        payload_len,
+        used1 + used2 + used3,
+    ))
+}
+
+/// The payload length of a sealed object whose inner frame is `inner_len`
+/// bytes (already its Padme bucket): the salt, then each 64 KiB chunk with
+/// its tag.
+#[must_use]
+pub fn sealed_payload_len(inner_len: u64) -> u64 {
+    let chunk = SEAL_CHUNK_LEN as u64;
+    let count = inner_len.div_ceil(chunk).max(1);
+    (SEAL_SALT_LEN as u64)
+        .saturating_add(inner_len)
+        .saturating_add(count.saturating_mul(SEAL_AUTH_TAG_LEN as u64))
+}
+
+/// Seals an inner frame chunk by chunk as it streams: the same bytes
+/// [`seal_object`] writes, without the frame in memory.
+pub struct ChunkSealer {
+    keys: ObjectKeys,
+    aad: [u8; 32],
+    count: usize,
+    next: usize,
+}
+
+impl ChunkSealer {
+    /// A sealer for an inner frame of `inner_len` bytes (its Padme bucket)
+    /// of the object whose header carries `content_digest`.
+    ///
+    /// # Errors
+    ///
+    /// [`SealBudError::EncryptFailed`] for a frame with more chunks than a
+    /// 32-bit counter numbers.
+    pub fn new(
+        content_key: &ContentKey,
+        salt: &[u8; SEAL_SALT_LEN],
+        content_digest: &[u8; 32],
+        inner_len: u64,
+    ) -> Result<Self, SealBudError> {
+        let count = usize::try_from(inner_len.div_ceil(SEAL_CHUNK_LEN as u64).max(1))
+            .map_err(|_| SealBudError::EncryptFailed)?;
+        u32::try_from(count).map_err(|_| SealBudError::EncryptFailed)?;
+        Ok(Self {
+            keys: object_keys(content_key, salt),
+            aad: sealed_aad(content_digest),
+            count,
+            next: 0,
+        })
+    }
+
+    /// The number of chunks the frame seals to.
+    #[must_use]
+    pub const fn chunk_count(&self) -> usize {
+        self.count
+    }
+
+    /// Seal the next chunk of the frame: [`SEAL_CHUNK_LEN`] bytes, fewer
+    /// only for the last.
+    ///
+    /// # Errors
+    ///
+    /// [`SealBudError::EncryptFailed`] past the last chunk or for a chunk of
+    /// the wrong size.
+    pub fn seal_next(&mut self, plain: &[u8]) -> Result<Vec<u8>, SealBudError> {
+        let last = self.next + 1 == self.count;
+        if self.next >= self.count
+            || plain.len() > SEAL_CHUNK_LEN
+            || (!last && plain.len() != SEAL_CHUNK_LEN)
+        {
+            return Err(SealBudError::EncryptFailed);
+        }
+        let counter = u32::try_from(self.next).map_err(|_| SealBudError::EncryptFailed)?;
+        let cipher = XChaCha20Poly1305::new((&self.keys.aead_key).into());
+        let mut nonce = chunk_nonce(&self.keys.nonce_prefix, counter, last);
+        let sealed = cipher.encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: plain,
+                aad: &self.aad,
+            },
+        );
+        nonce.zeroize();
+        self.next += 1;
+        sealed.map_err(|_| SealBudError::EncryptFailed)
+    }
+}
+
 /// Compress `content`, pad the inner length-prefixed frame to its Padme bucket,
 /// seal it in 64 KiB `XChaCha20-Poly1305` chunks under keys derived from
 /// `(content_key, object_salt)`, and build a canonical sealed BOF-1 [`Object`]

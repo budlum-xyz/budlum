@@ -67,7 +67,8 @@ pub const SAMPLE_BYTES: usize = 64 << 10;
 pub const SAMPLE_RAW_PERCENT: u64 = 97;
 
 /// The version byte of the block frame.
-const FRAME_VERSION: u8 = 1;
+/// The block frame's format version.
+pub const FRAME_VERSION: u8 = 1;
 
 /// Why a payload did not decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +226,28 @@ pub fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'
         return Err(bad("trailing bytes"));
     }
     Ok(blocks)
+}
+
+/// Decode one block of a block frame, read on its own: the codecs a frame
+/// may carry, each to exactly `len` bytes. A streaming reader decodes a
+/// frame's blocks as they arrive with this.
+///
+/// # Errors
+///
+/// [`CodecError`] for a codec a frame does not carry, or a block that does
+/// not decode to `len` bytes.
+pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Vec<u8>, CodecError> {
+    if codec == BLOCK_FRAME
+        || !is_open(codec)
+        || matches!(codec, codecs::DERIVATION | codecs::VERSION_DELTA)
+        || len == 0
+        || len > MAX_BLOCK_BYTES
+    {
+        return Err(CodecError::Malformed(String::from(
+            "block frame: block codec",
+        )));
+    }
+    decode_stream(codec, payload, len)
 }
 
 /// Decode `payload` with `codec` block by block, handing each decoded block

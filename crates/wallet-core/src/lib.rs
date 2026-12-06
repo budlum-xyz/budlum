@@ -58,6 +58,8 @@ pub mod consent_screen;
 /// FIPS 205 context strings, the dual-verifier facade and the composite
 /// signature. The files are the node's own (`src/crypto`), mounted by path.
 pub mod crypto;
+/// B.U.D. data keys under the Data Root, the same bytes the node derives.
+pub mod data_root;
 /// Dual-lane finality checkpoints and deep locks, verified without a node.
 pub mod ldf;
 mod privacy_crypto;
