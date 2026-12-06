@@ -8,7 +8,7 @@ rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
-# There is no signature-backend feature: BPQS-2, LMS, SLH-DSA, ML-DSA-87 and
+# There is no signature-backend feature: BUDL, LMS, SLH-DSA, ML-DSA-87 and
 # the retiring ML-DSA-65 validator key are all part of the default path, so a
 # node can never be built with a scheme set that disagrees with the chain.
 default = []
@@ -185,9 +185,9 @@ bud-codec = { path = "crates/bud-codec" }
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
-# BPQS-2: the hash-based signature of the signing lane (proposals, votes,
+# BUDL: the hash-based signature of the signing lane (proposals, votes,
 # ownership proofs, era handovers) and of account device keys.
-budlum-bpqs = { path = "crates/bpqs" }
+budlum-budl = { path = "crates/budl" }
 
 [build-dependencies]
 prost-build = "0.14.3"

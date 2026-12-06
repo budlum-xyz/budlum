@@ -1,6 +1,6 @@
-//! # BPQS-2: a chain-synchronous hash-based signature
+//! # BUDL: a chain-synchronous hash-based signature
 //!
-//! BPQS-2 is one tree of the XMSS layer inside FIPS 205 (SLH-DSA). No new
+//! BUDL is one tree of the XMSS layer inside FIPS 205 (SLH-DSA). No new
 //! hash construction is invented: `F`, `H`, `T_l`, `PRF`, the 32-byte `ADRS`
 //! and WOTS+ with `n = 32`, `w = 16`, `len = 67` are the standard's SHAKE-256
 //! instantiation. Three things are particular to Budlum:
@@ -52,7 +52,7 @@ pub use signer::{
 
 /// SHAKE-256 of the concatenated `parts`, 32 bytes of output: the signing
 /// lane's hash family, shared with the commitments the root package builds
-/// over BPQS-2 signatures (vote and proposal commitments, the commitment
+/// over BUDL signatures (vote and proposal commitments, the commitment
 /// tree), so the lane has one SHAKE-256 implementation.
 #[must_use]
 pub fn shake256(parts: &[&[u8]]) -> [u8; 32] {

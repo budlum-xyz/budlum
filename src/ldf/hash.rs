@@ -1,6 +1,6 @@
 //! The two hash families of locked dual finality.
 //!
-//! The signing lane (A) hashes with SHAKE-256: its BPQS-2 signatures, the
+//! The signing lane (A) hashes with SHAKE-256: its BUDL signatures, the
 //! vote and proposal commitments and the commitment tree. The work lane (B)
 //! hashes with SHA-256: its LMS signatures, the delay ladder and the digests
 //! it signs. Every input starts with a length-prefixed domain tag and every
@@ -15,7 +15,7 @@ pub(crate) fn shake_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     all.push(&len);
     all.push(tag);
     all.extend_from_slice(parts);
-    budlum_bpqs::shake256(&all)
+    budlum_budl::shake256(&all)
 }
 
 /// SHA-256 of a tagged input.
@@ -36,7 +36,7 @@ pub(crate) fn sha(bytes: &[u8]) -> [u8; 32] {
 
 /// SHAKE-256 (32 bytes) of raw bytes.
 pub(crate) fn shake(bytes: &[u8]) -> [u8; 32] {
-    budlum_bpqs::shake256(&[bytes])
+    budlum_budl::shake256(&[bytes])
 }
 
 /// A `u32` length prefix for a variable-length field.

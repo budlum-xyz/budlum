@@ -79,7 +79,7 @@ impl SealKind {
     pub const fn schemes(self) -> &'static [SchemeId] {
         match self {
             Self::DeepLock | Self::LdfCertificate => {
-                &[SchemeId::BPQS2_L5_H24, SchemeId::LMS_SHA256_M32_H20_W8]
+                &[SchemeId::BUDL_L5_H24, SchemeId::LMS_SHA256_M32_H20_W8]
             }
             Self::BlockLock => &[SchemeId::LMS_SHA256_M32_H20_W8],
         }

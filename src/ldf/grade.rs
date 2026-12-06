@@ -217,7 +217,7 @@ impl CoFinality {
         let counted: Vec<EchoLeg> = echoes.iter().copied().filter(|e| e.counts(rules)).collect();
         Self {
             signing_lane: Leg {
-                name: "signing lane (BLS and BPQS-2)",
+                name: "signing lane (BLS and BUDL)",
                 family: LegFamily::StakedQuorum,
                 hash_family: Some(HashFamily::ShakeKeccak),
                 trusted: !shake_alarm,

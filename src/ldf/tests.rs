@@ -1,5 +1,5 @@
 //! End-to-end tests of locked dual finality. Whole checkpoints are built
-//! with real BPQS-2 and LMS keys on small test parameters (a BPQS-2 tree of
+//! with real BUDL and LMS keys on small test parameters (a BUDL tree of
 //! height 7, an LMS tree of height 5).
 //!
 //! WIRING: the fixtures are `pub(crate)` for the recovery tests of
@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use budlum_bpqs::{EraKey, MemoryStore, Profile, Signer};
+use budlum_budl::{EraKey, MemoryStore, Profile, Signer};
 
 use super::attest::DoubleAttestationEvidence;
 use super::cert::{
@@ -1127,10 +1127,10 @@ fn fork_choice_prefers_finality_then_locks_then_low_rounds() {
 fn the_scheme_table_matches_the_lane_implementations() {
     use crate::crypto::scheme::SchemeId;
     for (id, profile) in [
-        (SchemeId::BPQS2_L5_H24, Profile::H24),
-        (SchemeId::BPQS2_L5_H20, Profile::H20),
-        (SchemeId::BPQS2_L5_H16, Profile::H16),
-        (SchemeId::BPQS2_L5_H12, Profile::H12),
+        (SchemeId::BUDL_L5_H24, Profile::H24),
+        (SchemeId::BUDL_L5_H20, Profile::H20),
+        (SchemeId::BUDL_L5_H16, Profile::H16),
+        (SchemeId::BUDL_L5_H12, Profile::H12),
     ] {
         assert_eq!(profile.scheme_id(), id.0);
         assert_eq!(

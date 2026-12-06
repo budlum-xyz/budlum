@@ -29,7 +29,7 @@ to the rung its evidence reaches.
 | `src/crypto/composite.rs` | The composite signature: a post-quantum component plus Ed25519 over one message representative. Replaced by `AuthPolicy` on accounts; still the validator block signature until the LDF lanes take over. |
 | `src/crypto/auth_policy.rs` | `AuthPolicy`, address version 4, the network minimum, restricted mode and account operations. |
 | `src/crypto/lms/` | LMS (RFC 8554) for the work lane: verifier, signer, counter rule, double-use evidence. |
-| `crates/bpqs` | BPQS-2: the synchronous hash-based signature of the signing lane and of account device keys. |
+| `crates/budl` | BUDL: the synchronous hash-based signature of the signing lane and of account device keys. |
 
 ## Layout of locked dual finality
 

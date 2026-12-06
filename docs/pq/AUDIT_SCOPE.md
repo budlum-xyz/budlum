@@ -16,7 +16,7 @@ makes a hardware claim.
 | A4 PUL-Lite, Seal Layer, regeneration | OPEN (not yet sent) |
 | A5 BudZero parameters, VerifyMerkle, Poseidon set | OPEN (not yet sent) |
 | A6 Network PQ layer and HPKE | OPEN (not yet sent) |
-| A7 BPQS-2 | OPEN (not yet sent) |
+| A7 BUDL | OPEN (not yet sent) |
 | A8 LMS integration | OPEN (not yet sent) |
 | A9 Delay ladder | OPEN (not yet sent) |
 | A10 LDF protocol | OPEN (not yet sent) |
@@ -117,9 +117,9 @@ HPKE, a gossip author signature treated as consensus input.
 Evidence: negotiated group tests, HPKE KAT and round-trip tests, the Pollen
 policy rejection test, the gossip author test.
 
-## A7 BPQS-2
+## A7 BUDL
 
-Scope: `crates/bpqs` (FIPS 205 XMSS layer over SHAKE-256, WOTS+ with
+Scope: `crates/budl` (FIPS 205 XMSS layer over SHAKE-256, WOTS+ with
 checksum, leaf map, seed chain and ratchet, sign-once stores, ownership and
 handover messages).
 
@@ -128,7 +128,7 @@ a used leaf after a crash or a restored backup; a leaf-map confusion; a seed
 that survives the ratchet.
 
 Evidence: the round-trip, refusal, checksum, domination, sign-once, crash and
-restored-backup tests in `crates/bpqs/src/tests.rs`, the frozen known-answer
+restored-backup tests in `crates/budl/src/tests.rs`, the frozen known-answer
 digest, the fuzz target, the used-leaf canary.
 
 ## A8 LMS integration
@@ -171,7 +171,7 @@ Evidence: `src/ldf/tests.rs` and the module tests under `src/ldf/`.
 Scope: `src/crypto/auth_policy.rs` (policy digest, address derivation,
 network minimum, restricted mode, account operations, delays and vetoes,
 device counters) and derivation version 2 in `src/crypto/key_derivation.rs`
-(two root secrets, the separate root seed, the per-device BPQS-2 era master,
+(two root secrets, the separate root seed, the per-device BUDL era master,
 the wallet's mirror of the policy digest and the version-4 address).
 
 Threat: a domain signature removed or moved to another transaction; a policy

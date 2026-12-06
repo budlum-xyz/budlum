@@ -26,7 +26,7 @@ const HEADER: usize = 4 + 4;
 /// Management leaves at the start of every tree.
 pub const MANAGEMENT_LEAVES: u32 = 4;
 
-/// One registered BPQS-2 profile: a scheme id and a tree height.
+/// One registered BUDL profile: a scheme id and a tree height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Profile {
     scheme_id: u16,

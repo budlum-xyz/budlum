@@ -68,8 +68,8 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| Account authorisation | `AuthPolicy`: a classical key, a live hash key (BPQS-2 or SLH-DSA), ML-DSA-87 and an SLH-DSA-SHAKE-256s root key, combined by an AND rule | hash family required; lattice and classical as extra components | Category 5 |
-| Finality, signing lane | BLS12-381 aggregate and BPQS-2 vote openings (SHAKE-256) | hash assumption; the pairing is extra assurance only | Category 5 |
+| Account authorisation | `AuthPolicy`: a classical key, a live hash key (BUDL or SLH-DSA), ML-DSA-87 and an SLH-DSA-SHAKE-256s root key, combined by an AND rule | hash family required; lattice and classical as extra components | Category 5 |
+| Finality, signing lane | BLS12-381 aggregate and BUDL vote openings (SHAKE-256) | hash assumption; the pairing is extra assurance only | Category 5 |
 | Finality, work lane | LMS attestations and block locks (SHA-256), delay ladder | hash assumption | Category 5 |
 | Deep lock | the LDF certificate kept with its native signatures, bridge rule | hash assumption, two families | Category 5 |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
@@ -107,7 +107,7 @@ binds only within one proof.
 - It does not claim an independent audit before rung I-4.
 - The BudZero proof system does not support recursion today. The size gains that depend on it are tracked in the
   recursion plan and no claim depends on them.
-- It does not claim the LDF composition is proven. The proof obligations (one-time unforgeability of BPQS-2 under
+- It does not claim the LDF composition is proven. The proof obligations (one-time unforgeability of BUDL under
   the leaf map, binding vote commitments, LMS with the chain counter, conflicting finality needing a third of each
   lane, bounded-time recovery under the leak rule, bounded selection bias, forward security under the ratchet) are
   unwritten and listed as debt in `LDF_DESIGN.md`.

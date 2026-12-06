@@ -1,4 +1,4 @@
-//! Fuzz harness for the BPQS-2 verify path (crates/bpqs).
+//! Fuzz harness for the BUDL verify path (crates/budl).
 //!
 //! What the fuzzer explores: an honest signature over a fuzzed message at a
 //! fuzzed leaf of one fixed small key, then fuzz-driven damage to its wire
@@ -18,7 +18,7 @@
 
 use std::sync::OnceLock;
 
-use budlum_bpqs::{verify_bytes, EraKey, MemoryStore, Profile, PublicKey, Signer};
+use budlum_budl::{verify_bytes, EraKey, MemoryStore, Profile, PublicKey, Signer};
 use libfuzzer_sys::fuzz_target;
 
 const CTX: &[u8] = b"BDLM/LDF_VOTE/V1";
@@ -51,13 +51,13 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let chain = budlum_bpqs::SeedChain::from_bytes(chain).expect("stored chain");
+    let chain = budlum_budl::SeedChain::from_bytes(chain).expect("stored chain");
     let key = EraKey::from_parts(profile(), 0, *pk, tree, chain).expect("stored key");
     let mut signer = Signer::open(key, MemoryStore::default(), None).expect("fresh store");
     let honest = signer.sign(leaf, CTX, &msg).expect("honest signature").to_bytes();
     assert!(
         verify_bytes(profile(), pk, 0, leaf, CTX, &msg, &honest).is_ok(),
-        "an honest BPQS-2 signature must verify"
+        "an honest BUDL signature must verify"
     );
 
     let mut damaged = honest.clone();
@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
     if damaged != honest {
         assert!(
             verify_bytes(profile(), pk, 0, leaf, CTX, &msg, &damaged).is_err(),
-            "a changed BPQS-2 signature must be refused"
+            "a changed BUDL signature must be refused"
         );
     }
 });

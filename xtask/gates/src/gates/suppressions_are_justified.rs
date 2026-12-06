@@ -249,7 +249,7 @@ const BUDGETS: &[Budget] = &[
         reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
     },
     Budget {
-        file: "crates/bpqs/src/signer.rs",
+        file: "crates/budl/src/signer.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
         reason: "the era handover verifier takes every field of the signed handover message; each argument is part of what is signed, and a struct would hide which one a caller left out",

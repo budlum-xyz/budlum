@@ -54,7 +54,7 @@ value moves between domains without trusting an intermediary.
 | --- | --- |
 | **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A settlement layer that verifies *any* domain's finality proof and records the result in one global header. |
 | **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | A `lock → mint → burn → unlock` lifecycle where every mint recomputes a bounded proof and re-derives the payload hash from `(asset_id, amount)` before crediting anything. |
-| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Locked dual finality (LDF), in the tree as a library: a checkpoint is final only with two thirds plus one of the weight of each of two validator lanes, a classical BLS12-381 aggregate together with hash-based signatures (BPQS-2 on the signing lane, LMS on the work lane). No lattice signature sits in finality and proof compression is off. It is not yet the finality path of a running network. <!-- claim:L-LDF-01 --> |
+| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Locked dual finality (LDF), in the tree as a library: a checkpoint is final only with two thirds plus one of the weight of each of two validator lanes, a classical BLS12-381 aggregate together with hash-based signatures (BUDL on the signing lane, LMS on the work lane). No lattice signature sits in finality and proof compression is off. It is not yet the finality path of a running network. <!-- claim:L-LDF-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
 | **Unverifiable off-chain compute.** AI output presented as fact with nothing behind it. | An in-tree zkVM (BudZero) that produces and verifies Plonky3 STARK proofs for registered proof-required models bound to chain, model architecture, weights digest, and sender context ([status details](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -178,7 +178,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | [`src/core/`](src/core) | Accounts, blocks, transactions, chain config, genesis |
 | [`src/mempool/`](src/mempool) | Admission control and cheap pre-signature rejection |
 | [`src/network/`](src/network) | libp2p stack, wire protocol, peer scoring and bans |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (account component only), SLH-DSA (root key), BPQS-2 ([`crates/bpqs`](crates/bpqs)), LMS, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (account component only), SLH-DSA (root key), BUDL ([`crates/budl`](crates/budl)), LMS, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: split public/operator listeners, auth, per-IP quota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` supply, burn schedule, vesting, validator rewards |
 
@@ -348,7 +348,7 @@ public listener.
 
 > [!IMPORTANT]
 > **Validator keys under locked dual finality:** a signing-lane validator registers a BLS
-> key and a BPQS-2 key; a work-lane validator registers an LMS key. Whether mainnet
+> key and a BUDL key; a work-lane validator registers an LMS key. Whether mainnet
 > requires hardware for them is decided at the external audit, and nothing here claims
 > it does. The mainnet profile refuses disk-backed `ValidatorKeys` today; the node
 > refuses to start.

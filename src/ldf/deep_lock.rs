@@ -46,7 +46,7 @@ impl SigningSnapshotMember {
     ///
     /// # Errors
     ///
-    /// [`LdfError::Bpqs`] for an unknown profile.
+    /// [`LdfError::Budl`] for an unknown profile.
     pub fn member(&self) -> Result<SigningMember, LdfError> {
         Ok(SigningMember {
             weight: self.weight,
@@ -224,7 +224,7 @@ pub fn bridge(
                             .key
                             .vote_leaf(VotePhase::Precommit, next.certificate.checkpoint_height);
                         leaf.is_ok_and(|leaf| {
-                            budlum_bpqs::verify_bytes(
+                            budlum_budl::verify_bytes(
                                 m.key.profile,
                                 &m.key.pk,
                                 m.key.era,
@@ -269,10 +269,10 @@ fn verify_handover(h: &HandoverProof) -> bool {
     let (Ok(old), Ok(new)) = (h.old.voter_key(), h.new.voter_key()) else {
         return false;
     };
-    let Ok(sig) = budlum_bpqs::Signature::from_bytes(old.profile, &h.authorisation) else {
+    let Ok(sig) = budlum_budl::Signature::from_bytes(old.profile, &h.authorisation) else {
         return false;
     };
-    budlum_bpqs::verify_handover(
+    budlum_budl::verify_handover(
         old.profile,
         old.era,
         &old.pk,

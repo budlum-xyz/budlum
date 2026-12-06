@@ -12,7 +12,7 @@
 //!   SHAKE-256 digest of the full header bytes (family separation: the
 //!   header digest the chain keys blocks by is SHA-256).
 //! * Proposal commitment: SHAKE-256 of the commit tag, `PK.root`, era, leaf,
-//!   `m` and the proposer's BPQS-2 signature.
+//!   `m` and the proposer's BUDL signature.
 //! * Sealed digest: SHA-256 of the seal tag, the SHA-256 of the header bytes
 //!   and the SHA-256 of the proposal commitment.
 //! * Lock message: SHA-256 of the lock tag, chain id, height, round, lock
@@ -89,7 +89,7 @@ pub struct ProposalHeader<'a> {
 }
 
 impl ProposalHeader<'_> {
-    /// `m`: the digest the proposer signs with its BPQS-2 proposal leaf.
+    /// `m`: the digest the proposer signs with its BUDL proposal leaf.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         shake_tagged(

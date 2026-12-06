@@ -8,7 +8,7 @@ the label **not measured** until `MEASUREMENTS.md` records a number for it.
 ## 1. The result in one paragraph
 
 Finality on the hub needs two native validator lanes to agree on the same checkpoint. The
-signing lane (A) is the proof-of-stake set; it signs with BLS12-381 and with BPQS-2, a
+signing lane (A) is the proof-of-stake set; it signs with BLS12-381 and with BUDL, a
 synchronous hash-based signature on SHAKE-256. The work lane (B) is a separate, bonded committee;
 it locks blocks with a sequential SHA-256 delay ladder and attests checkpoints with LMS
 (RFC 8554, SHA-256). A checkpoint is final only when both lanes reach `floor(2N/3) + 1` of their
@@ -25,7 +25,7 @@ families (SHAKE-256 and SHA-256). That reduction has not been written or audited
 
 | Structure | Path |
 |---|---|
-| BPQS-2 (FIPS 205 XMSS layer, SHAKE-256, sign-once store, seed ratchet) | `crates/bpqs` |
+| BUDL (FIPS 205 XMSS layer, SHAKE-256, sign-once store, seed ratchet) | `crates/budl` |
 | LMS verifier, signer and counter rule | `src/crypto/lms/` |
 | Delay ladder (replaces the PoH engine) | `src/consensus/poh.rs` |
 | LDF core: votes, commitment tree, certificate, lock, attestations, deep lock, evidence mode, fork choice, grade, keys, slashing, witness store, work lane | `src/ldf/` |
@@ -42,14 +42,14 @@ families (SHAKE-256 and SHA-256). That reduction has not been written or audited
 
 | Use | Family |
 |---|---|
-| Signing-lane signatures (BPQS-2), vote commitments, commitment tree, addresses, lock-candidate ranking chain of the signing lane, proof Merkle tree | SHAKE-256 / Keccak |
+| Signing-lane signatures (BUDL), vote commitments, commitment tree, addresses, lock-candidate ranking chain of the signing lane, proof Merkle tree | SHAKE-256 / Keccak |
 | Work-lane signatures (LMS), delay ladder, work-lane lock-candidate chain, block and global header digests, state roots | SHA-256 |
 
 Every hashed input is length prefixed and carries a `BDLM_*` domain tag registered in
 `src/crypto/domain_tags.rs`. A known structural weakness: the state commitments sit in one family
 (SHA-2). A structural SHA-2 break takes the state roots and the work-lane signatures down together.
 
-## 4. BPQS-2
+## 4. BUDL
 
 * Profiles `0x0411` to `0x0414` (tree heights 24, 20, 16, 12); wire signatures of 2952, 2824,
   2696 and 2568 bytes. One era key per tree; management leaves 0 (ownership) and 1 (handover).
@@ -93,7 +93,7 @@ The existing finality certificate gains: the vote commitment root, the LDF bitma
 tip, the attestation list, an evidence field (none, open-blob digest or proof digest) and the
 deep-lock flag. Rules:
 
-1. Signing-lane votes travel as 32-byte commitments; the BPQS-2 openings travel on the witness
+1. Signing-lane votes travel as 32-byte commitments; the BUDL openings travel on the witness
    channel. A vote whose opening is missing is not counted.
 2. Each lane needs `floor(2N/3) + 1` of its own weight. A certificate with one lane only is
    refused.
@@ -160,7 +160,7 @@ rule only; there is no BLS-only path.
 | Lattice alarm | ML-DSA-87 leaves account policies; the minimum stays met through the hash family |
 | SHAKE/Keccak alarm | The signing lane's guarantee is lowered; `Proven` returns to `Open`; the record falls to the work lane's level |
 | SHA-2 alarm | The work lane, header digests and state roots are untrusted; exits that need finality stop; a hash change needs a version upgrade |
-| Hash-signature alarm (SLH-DSA, BPQS-2 or LMS) | The broken scheme leaves the registry; double-signature slashes are recorded and not executed |
+| Hash-signature alarm (SLH-DSA, BUDL or LMS) | The broken scheme leaves the registry; double-signature slashes are recorded and not executed |
 | Proof alarm | `Proven` returns to `Open` |
 
 No alarm opens single-lane finality: an alarm lowers the guarantee record and tightens exits.
@@ -249,7 +249,7 @@ The authoritative table is `LaneParam::bound` in `src/ldf/params.rs`; this table
 
 ## 18. Implementation state
 
-Implemented in this tree with tests: BPQS-2, LMS, the delay ladder, the LDF core in `src/ldf`,
+Implemented in this tree with tests: BUDL, LMS, the delay ladder, the LDF core in `src/ldf`,
 the scheme registry rows, `AuthPolicy`, the dual-lane decision rule, the guardrails, the new
 proposal types and their state, the canary puzzles and alarm rows, the mainnet lane key
 types (`src/crypto/mainnet_policy.rs`), the slashing evidence of the two lanes
@@ -313,7 +313,7 @@ sidecar, refuses a record that does not chain with its archived neighbours, hono
 the object through `bud_getDeepLock`.
 
 Key derivation version 2 (`src/crypto/key_derivation.rs`, mounted in `crates/wallet-core`) serves
-the account policy: the transaction keys (Ed25519, ML-DSA-87, one BPQS-2 era master per device, or
+the account policy: the transaction keys (Ed25519, ML-DSA-87, one BUDL era master per device, or
 a stateless SLH-DSA transaction key) come from one root secret and the SLH-DSA-SHAKE-256s root key
 from another, which a wallet may take from a separate seed. A single-seed wallet is allowed and
 carries the warning the wallet must show. The wallet derives the first policy and its version-4

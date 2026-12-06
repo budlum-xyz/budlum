@@ -21,11 +21,11 @@ use crate::wots::{digits, leaf_adrs, Ctx};
 use crate::xmss::root_from_leaf;
 
 /// Domain tag of the message digest.
-pub(crate) const TAG_MSG: &[u8] = b"BDLM_BPQS2_MSG_V1";
+pub(crate) const TAG_MSG: &[u8] = b"BDLM_BUDL_MSG_V1";
 /// Domain tag of the randomizer.
-pub(crate) const TAG_PRF: &[u8] = b"BDLM_BPQS2_PRF_V1";
+pub(crate) const TAG_PRF: &[u8] = b"BDLM_BUDL_PRF_V1";
 
-/// A BPQS-2 public key: `PK.seed || PK.root`, 64 bytes.
+/// A BUDL public key: `PK.seed || PK.root`, 64 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PublicKey {
     /// The public seed of the era.
@@ -63,7 +63,7 @@ impl PublicKey {
     }
 }
 
-/// A BPQS-2 signature.
+/// A BUDL signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
     /// The era of the signing key.

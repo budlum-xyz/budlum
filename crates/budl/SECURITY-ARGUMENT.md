@@ -1,4 +1,4 @@
-# BPQS-2 security argument
+# BUDL security argument
 
 Status: an obligation, not a proof. Nothing in this file has been reviewed
 by a third party. Every statement is one of PROVEN (follows from a cited
@@ -7,7 +7,7 @@ standard or from a computation the tests in this crate repeat), ASSUMED
 
 ## 1. Construction
 
-BPQS-2 is one tree of the XMSS layer of FIPS 205 (SLH-DSA), SHAKE-256
+BUDL is one tree of the XMSS layer of FIPS 205 (SLH-DSA), SHAKE-256
 instantiation, category 5 parameters: `n = 32`, `lg_w = 4`, `len1 = 64`,
 `len2 = 3`, `len = 67`. The functions `F`, `H`, `T_l`, `PRF` and the
 32-byte address `ADRS` are used exactly as section 11.1 of the standard
@@ -35,7 +35,7 @@ Three things differ from SLH-DSA:
 | Property | Test |
 |---|---|
 | With every leaf seed set to `SK.seed`, the tree builder at height 8 and layer 7 yields the `PK.root` of SLH-DSA-SHAKE-256s | `tree_builder_reproduces_the_slh_dsa_shake_256s_public_root` |
-| The top-layer XMSS signature inside an SLH-DSA signature verifies through the BPQS-2 WOTS+ and path code | `slh_dsa_top_layer_signature_verifies_through_the_bpqs2_path` |
+| The top-layer XMSS signature inside an SLH-DSA signature verifies through the BUDL WOTS+ and path code | `slh_dsa_top_layer_signature_verifies_through_the_budl_path` |
 | Wire lengths are 2 568, 2 696, 2 824 and 2 952 bytes | `wire_lengths_are_exact` |
 | Wrong leaf, wrong era, wrong context, flipped bytes and cut paths refuse | `verify_refuses_wrong_leaf_era_context_message_and_flipped_bytes` |
 | Raising a digit forces a lower checksum digit | `a_digit_raised_with_its_honest_checksum_does_not_verify` |

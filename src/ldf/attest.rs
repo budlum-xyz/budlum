@@ -1,7 +1,7 @@
 //! Work-lane attestations (F5) and double-attestation evidence (S6).
 //!
 //! A committee member attests after verifying, locally, every opening in the
-//! bitmap (BPQS-2 verification and commitment match), recomputing the
+//! bitmap (BUDL verification and commitment match), recomputing the
 //! commitment root and knowing the checkpoint and its ancestors are valid
 //! and locked. The attestation names the signing lane's commitment root, so
 //! the work lane signs the signing lane's state (mutual lock, S2).

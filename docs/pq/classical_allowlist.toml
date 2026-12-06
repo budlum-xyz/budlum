@@ -7,7 +7,7 @@
 #      domains,
 #   b  the BLS12-381 finality peer: today required together with the ML-DSA-65
 #      QC; under locked dual finality the signing lane's BLS aggregate, never
-#      valid without the BPQS-2 openings and LMS attestations of the same
+#      valid without the BUDL openings and LMS attestations of the same
 #      certificate (src/ldf/cert.rs, a single-lane certificate is refused),
 #   c  X25519 inside a hybrid KEM,
 #   d  proofs of external networks, marked in the domain profile,
@@ -41,7 +41,7 @@ category = "a"
 [[entry]]
 path = "src/crypto/key_derivation.rs"
 function = "policy_account"
-pq_companion = "ML-DSA-87 and BPQS-2 (or SLH-DSA-SHAKE-256s) transaction keys and the SLH-DSA-SHAKE-256s root of the same AuthPolicy; every live domain signs (AND across domains)"
+pq_companion = "ML-DSA-87 and BUDL (or SLH-DSA-SHAKE-256s) transaction keys and the SLH-DSA-SHAKE-256s root of the same AuthPolicy; every live domain signs (AND across domains)"
 category = "a"
 
 [[entry]]

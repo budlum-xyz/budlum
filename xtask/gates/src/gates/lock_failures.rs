@@ -12,7 +12,7 @@ const SCAN_ROOTS: &[&str] = &[
     "src",
     "budzero",
     "crates/ai-inference",
-    "crates/bpqs",
+    "crates/budl",
     "crates/bud-codec",
     "crates/budlum-explorer",
     "crates/budlum-nipopow",

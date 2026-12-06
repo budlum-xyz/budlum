@@ -24,7 +24,7 @@ fn slh_tree_address(tree: u64) -> [u8; 12] {
     t
 }
 
-/// With every leaf seed set to `SK.seed`, the tree builder of BPQS-2 at
+/// With every leaf seed set to `SK.seed`, the tree builder of BUDL at
 /// height 8 and layer address 7 is the top XMSS tree of
 /// SLH-DSA-SHAKE-256s, so its root is `PK.root` of the SLH-DSA key.
 #[test]
@@ -39,9 +39,9 @@ fn tree_builder_reproduces_the_slh_dsa_shake_256s_public_root() {
 }
 
 /// The top-layer XMSS signature inside an SLH-DSA-SHAKE-256s signature
-/// verifies through the BPQS-2 WOTS+ and path code to `PK.root`.
+/// verifies through the BUDL WOTS+ and path code to `PK.root`.
 #[test]
-fn slh_dsa_top_layer_signature_verifies_through_the_bpqs2_path() {
+fn slh_dsa_top_layer_signature_verifies_through_the_budl_path() {
     let sk = SigningKey::<Shake256s>::slh_keygen_internal(&SK_SEED, &SK_PRF, &PK_SEED);
     let vk: &slh_dsa::VerifyingKey<Shake256s> = sk.as_ref();
     let vk_bytes = vk.to_bytes();
@@ -245,7 +245,7 @@ fn sign_once_returns_the_stored_signature_and_refuses_a_second_message() {
 
 #[test]
 fn file_store_survives_a_crash_drops_a_torn_tail_and_detects_a_restored_backup() {
-    let dir = std::env::temp_dir().join(format!("bpqs2-store-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("budl-store-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("journal");
     let _ = std::fs::remove_file(&path);
@@ -390,7 +390,7 @@ fn kat_signature_digest_is_frozen() {
     assert_eq!(hex, KAT_DIGEST);
 }
 
-const KAT_DIGEST: &str = "7196be825232df508a1c7e6d2a1086f769cd7c3976cc28596c64bbfdb2e5e2a7";
+const KAT_DIGEST: &str = "b5471b4e11de5232a10314dd8fb4f6fdd80751d8a469e0b6ee229c48c539fbac";
 
 /// The account default profile at full size: 4 096 leaves, first and last
 /// mapped leaves. Run in release by the crate's CI job.

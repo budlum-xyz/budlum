@@ -40,7 +40,7 @@ pub enum EvidenceField {
 pub struct SigningMember {
     /// Seat weight.
     pub weight: u64,
-    /// The member's BPQS-2 key.
+    /// The member's BUDL key.
     pub key: VoterKey,
 }
 

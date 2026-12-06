@@ -1,10 +1,10 @@
 [package]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "BPQS-2: one FIPS 205 XMSS-layer tree with chain-assigned leaves, management leaves and a forward-secure seed chain."
+description = "BUDL: one FIPS 205 XMSS-layer tree with chain-assigned leaves, management leaves and a forward-secure seed chain."
 
 # Deliberately minimal: an auditor reads the whole surface in one sitting.
 # keccak carries the Keccak-f[1600] permutation of the in-crate SHAKE-256
@@ -13,7 +13,7 @@ description = "BPQS-2: one FIPS 205 XMSS-layer tree with chain-assigned leaves, 
 keccak = { version = "0.2", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false }
 
-# The cross test: the BPQS-2 tree builder against SLH-DSA-SHAKE-256s key
+# The cross test: the BUDL tree builder against SLH-DSA-SHAKE-256s key
 # generation and signing (the same pinned version the root package links).
 [dev-dependencies]
 slh-dsa = "=0.2.0-rc.5"

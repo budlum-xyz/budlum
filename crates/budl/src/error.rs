@@ -3,10 +3,10 @@
 
 use core::fmt;
 
-/// Why a BPQS-2 operation refused.
+/// Why a BUDL operation refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The scheme id names no BPQS-2 profile.
+    /// The scheme id names no BUDL profile.
     UnknownProfile(u16),
     /// The byte string has the wrong length for the profile.
     WrongLength {
@@ -64,7 +64,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::UnknownProfile(id) => write!(f, "scheme id {id:#06x} is no BPQS-2 profile"),
+            Error::UnknownProfile(id) => write!(f, "scheme id {id:#06x} is no BUDL profile"),
             Error::WrongLength { expected, got } => {
                 write!(f, "wrong length: expected {expected} bytes, got {got}")
             }

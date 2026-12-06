@@ -3,7 +3,7 @@
 //!
 //! The functions are the standard's `F`, `H`, `T_l` and `PRF`. The only
 //! difference from SLH-DSA is the secret fed to `PRF`: SLH-DSA uses one
-//! `SK.seed` for every leaf, BPQS-2 uses the leaf's own seed from the
+//! `SK.seed` for every leaf, BUDL uses the leaf's own seed from the
 //! forward-secure chain (`seed.rs`). With the leaf seed set to `SK.seed` the
 //! functions here are SLH-DSA's, and the cross test in `tests.rs` holds the
 //! crate to that.

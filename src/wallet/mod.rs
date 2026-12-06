@@ -233,7 +233,7 @@ pub fn user_account_from_entropy(
 /// The version-2 account `account` of `entropy` and its version-4 address.
 ///
 /// The first policy is the default profile: Ed25519, ML-DSA-87 and the
-/// BPQS-2 h12 key of device 0, with an SLH-DSA-SHAKE-256s root. `root_entropy` is a
+/// BUDL h12 key of device 0, with an SLH-DSA-SHAKE-256s root. `root_entropy` is a
 /// separate root seed; without one the account carries
 /// [`crate::crypto::key_derivation::RootSource::warning`], which the wallet
 /// shows before it creates the account.
@@ -251,12 +251,12 @@ pub fn policy_account_from_entropy(
     let wallet = WalletV2::derive(entropy, "", root_entropy.map(|r| (r.as_slice(), "")))
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))?;
     let device =
-        budlum_bpqs::EraKey::generate(budlum_bpqs::Profile::H12, &wallet.era_bpqs2(account, 0), 0)
+        budlum_budl::EraKey::generate(budlum_budl::Profile::H12, &wallet.era_budl(account, 0), 0)
             .public_key()
             .to_bytes()
             .to_vec();
     let profile = PolicyProfile::Default {
-        devices: vec![(crate::crypto::scheme::SchemeId::BPQS2_L5_H12.0, device)],
+        devices: vec![(crate::crypto::scheme::SchemeId::BUDL_L5_H12.0, device)],
     };
     wallet
         .policy_account(account, &profile)

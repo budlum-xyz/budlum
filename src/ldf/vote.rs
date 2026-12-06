@@ -1,8 +1,8 @@
-//! Signing-lane votes (F1, F2): the BPQS-2 vote, its 32-byte commitment and
+//! Signing-lane votes (F1, F2): the BUDL vote, its 32-byte commitment and
 //! its opening.
 //!
 //! A vote's hash-based signature never enters the ledger. The gossiped vote
-//! carries a BLS vote and the 32-byte commitment; the BPQS-2 signature (the
+//! carries a BLS vote and the 32-byte commitment; the BUDL signature (the
 //! opening) travels on the witness channel. A vote whose opening is missing
 //! or invalid is not counted (S4).
 //!
@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::hash::{len32, shake_tagged};
 use super::LdfError;
 use crate::crypto::ctx;
-use budlum_bpqs::leaf_map;
-use budlum_bpqs::{Profile, PublicKey as BpqsPublicKey};
+use budlum_budl::leaf_map;
+use budlum_budl::{Profile, PublicKey as BudlPublicKey};
 
 /// Domain tag of the vote commitment (the same tag family as the proposal
 /// commitment).
@@ -85,7 +85,7 @@ pub struct VoteMessage {
 }
 
 impl VoteMessage {
-    /// The 32-byte digest the BPQS-2 vote leaf signs.
+    /// The 32-byte digest the BUDL vote leaf signs.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         let (has_next, next_a, next_b) = match self.next_lane_set_roots {
@@ -112,14 +112,14 @@ impl VoteMessage {
     }
 }
 
-/// A signing-lane validator's registered BPQS-2 key, as the verifier needs
+/// A signing-lane validator's registered BUDL key, as the verifier needs
 /// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoterKey {
     /// The profile (tree height).
     pub profile: Profile,
     /// The public key.
-    pub pk: BpqsPublicKey,
+    pub pk: BudlPublicKey,
     /// The key's era.
     pub era: u32,
     /// The era's first height.
@@ -131,7 +131,7 @@ impl VoterKey {
     ///
     /// # Errors
     ///
-    /// [`LdfError::Bpqs`] when the checkpoint is outside the key's era.
+    /// [`LdfError::Budl`] when the checkpoint is outside the key's era.
     pub fn vote_leaf(&self, phase: VotePhase, checkpoint: u64) -> Result<u32, LdfError> {
         match phase {
             VotePhase::Prevote => {
@@ -141,7 +141,7 @@ impl VoterKey {
                 leaf_map::validator_precommit(self.profile, checkpoint, self.era_start)
             }
         }
-        .map_err(LdfError::Bpqs)
+        .map_err(LdfError::Budl)
     }
 }
 
@@ -175,7 +175,7 @@ pub struct SigningVote {
     pub message: VoteMessage,
     /// The voter's index in the signing-lane set.
     pub voter: u32,
-    /// The 32-byte commitment to the BPQS-2 signature.
+    /// The 32-byte commitment to the BUDL signature.
     pub vote_commit: [u8; 32],
     /// The BLS vote, when BLS is enabled.
     pub bls_signature: Option<Vec<u8>>,
@@ -192,7 +192,7 @@ pub struct VoteOpening {
     pub voter: u32,
     /// The phase.
     pub phase: VotePhase,
-    /// The BPQS-2 signature bytes.
+    /// The BUDL signature bytes.
     pub signature: Vec<u8>,
 }
 
@@ -219,7 +219,7 @@ impl VoteOpening {
         }
         let leaf = key.vote_leaf(self.phase, self.checkpoint_height)?;
         let digest = message.digest();
-        budlum_bpqs::verify_bytes(
+        budlum_budl::verify_bytes(
             key.profile,
             &key.pk,
             key.era,
@@ -228,7 +228,7 @@ impl VoteOpening {
             &digest,
             &self.signature,
         )
-        .map_err(LdfError::Bpqs)?;
+        .map_err(LdfError::Budl)?;
         if vote_commitment(&key.pk.pk_root, key.era, leaf, &digest, &self.signature) != *vote_commit
         {
             return Err(LdfError::Vote("commitment does not match the opening"));
@@ -257,7 +257,7 @@ impl DoubleVoteEvidence {
     /// # Errors
     ///
     /// [`LdfError::NotEvidence`] when the two votes do not share a leaf or
-    /// carry the same message, and the BPQS-2 errors of either opening.
+    /// carry the same message, and the BUDL errors of either opening.
     pub fn check(&self, key: &VoterKey) -> Result<u32, LdfError> {
         let (a, b) = (&self.opening_a, &self.opening_b);
         if a.voter != b.voter || a.phase != b.phase || a.checkpoint_height != b.checkpoint_height {
@@ -269,7 +269,7 @@ impl DoubleVoteEvidence {
         }
         let leaf = key.vote_leaf(a.phase, a.checkpoint_height)?;
         for (opening, digest) in [(a, da), (b, db)] {
-            budlum_bpqs::verify_bytes(
+            budlum_budl::verify_bytes(
                 key.profile,
                 &key.pk,
                 key.era,
@@ -278,7 +278,7 @@ impl DoubleVoteEvidence {
                 &digest,
                 &opening.signature,
             )
-            .map_err(LdfError::Bpqs)?;
+            .map_err(LdfError::Budl)?;
         }
         Ok(a.voter)
     }
@@ -307,7 +307,7 @@ impl DoubleProposalEvidence {
     ///
     /// # Errors
     ///
-    /// [`LdfError::NotEvidence`] for equal digests and the BPQS-2 errors of
+    /// [`LdfError::NotEvidence`] for equal digests and the BUDL errors of
     /// either signature.
     pub fn check(&self, key: &VoterKey) -> Result<(), LdfError> {
         if self.digest_a == self.digest_b {
@@ -315,12 +315,12 @@ impl DoubleProposalEvidence {
         }
         let leaf =
             leaf_map::validator_proposal(key.profile, self.height, key.era_start, self.attempt)
-                .map_err(LdfError::Bpqs)?;
+                .map_err(LdfError::Budl)?;
         for (digest, sig) in [
             (&self.digest_a, &self.signature_a),
             (&self.digest_b, &self.signature_b),
         ] {
-            budlum_bpqs::verify_bytes(
+            budlum_budl::verify_bytes(
                 key.profile,
                 &key.pk,
                 key.era,
@@ -329,7 +329,7 @@ impl DoubleProposalEvidence {
                 digest,
                 sig,
             )
-            .map_err(LdfError::Bpqs)?;
+            .map_err(LdfError::Budl)?;
         }
         Ok(())
     }

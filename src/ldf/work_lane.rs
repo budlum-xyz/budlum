@@ -32,7 +32,7 @@ pub const TAG_COMMITTEE: &[u8] = b"BDLM_LDF_COMMITTEE_V1";
 /// The lane a validator is bonded to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Lane {
-    /// The signing lane (proof of stake, BLS and BPQS-2).
+    /// The signing lane (proof of stake, BLS and BUDL).
     Signing,
     /// The work lane (delay ladder and LMS).
     Work,

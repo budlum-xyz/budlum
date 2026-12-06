@@ -3,7 +3,7 @@
 //!
 //! The work lane signs block locks and checkpoint attestations with LMS. Its
 //! value is that it sits in a different hash family (SHA-256) and on a
-//! different verification path than the signing lane's BPQS-2 (SHAKE-256),
+//! different verification path than the signing lane's BUDL (SHAKE-256),
 //! so it is verified natively and never moved into a proof.
 //!
 //! * [`params`]: the parameter sets and the rotation threshold.

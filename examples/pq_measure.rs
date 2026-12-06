@@ -147,18 +147,18 @@ fn daily_table(out: &mut String) {
             .and_then(|s| s.signature_len)
             .unwrap_or(0) as u64
     };
-    let bpqs2 = sig_len(SchemeId::BPQS2_L5_H24);
+    let budl = sig_len(SchemeId::BUDL_L5_H24);
     let lms = sig_len(SchemeId::LMS_SHA256_M32_H20_W8);
     let _ = writeln!(
         out,
-        "A deep lock closes every {interval_secs} s, so a day has {per_day}. A record carries the quorum of each lane: one BPQS-2 opening ({bpqs2} bytes) per signing-lane signer and one LMS attestation ({lms} bytes) per work-lane seat. Computed from the scheme table, not measured.\n"
+        "A deep lock closes every {interval_secs} s, so a day has {per_day}. A record carries the quorum of each lane: one BUDL opening ({budl} bytes) per signing-lane signer and one LMS attestation ({lms} bytes) per work-lane seat. Computed from the scheme table, not measured.\n"
     );
     out.push_str(
         "| Lane size | Quorum | Signature bytes per record | Signature bytes per day |\n|---|---|---|---|\n",
     );
     for n in LANE_SIZES {
         let q = quorum(n);
-        let record = q * (bpqs2 + lms);
+        let record = q * (budl + lms);
         let _ = writeln!(out, "| {n} | {q} | {record} | {} |", record * per_day);
     }
     out.push_str("\nSignature bytes only: the snapshots, digests and bridge signatures of each record are not counted.\n\n");

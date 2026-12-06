@@ -672,8 +672,8 @@ mod tests {
                 include_str!("../../crates/ai-inference/Cargo.lock"),
             ),
             (
-                "crates/bpqs/Cargo.lock",
-                include_str!("../../crates/bpqs/Cargo.lock"),
+                "crates/budl/Cargo.lock",
+                include_str!("../../crates/budl/Cargo.lock"),
             ),
             (
                 "crates/bud-codec/Cargo.lock",

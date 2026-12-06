@@ -76,12 +76,12 @@ pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     if alarm.has(AlarmKind::SlhDsaBreak) {
         schemes.extend([SchemeId::SLH_DSA_SHAKE_256S, SchemeId::SLH_DSA_SHAKE_256F]);
     }
-    if alarm.has(AlarmKind::Bpqs2Break) {
+    if alarm.has(AlarmKind::BudlBreak) {
         schemes.extend([
-            SchemeId::BPQS2_L5_H24,
-            SchemeId::BPQS2_L5_H20,
-            SchemeId::BPQS2_L5_H16,
-            SchemeId::BPQS2_L5_H12,
+            SchemeId::BUDL_L5_H24,
+            SchemeId::BUDL_L5_H20,
+            SchemeId::BUDL_L5_H16,
+            SchemeId::BUDL_L5_H12,
         ]);
     }
     if alarm.has(AlarmKind::LmsBreak) {
@@ -99,10 +99,10 @@ pub fn double_signature_slashing_suspended(alarm: &QuantumAlarmState) -> bool {
 }
 
 /// Whether the signing lane's guarantee is lowered: its hash family
-/// (SHAKE and Keccak) or its signature (BPQS-2) is broken.
+/// (SHAKE and Keccak) or its signature (BUDL) is broken.
 #[must_use]
 pub fn signing_lane_untrusted(alarm: &QuantumAlarmState) -> bool {
-    alarm.has(AlarmKind::ShakeKeccakBreak) || alarm.has(AlarmKind::Bpqs2Break)
+    alarm.has(AlarmKind::ShakeKeccakBreak) || alarm.has(AlarmKind::BudlBreak)
 }
 
 /// Whether the work lane's guarantee is lowered: its hash family (SHA-2)
@@ -263,7 +263,7 @@ mod tests {
             dropped_schemes(&alarm_with(&[CanaryId::Lms])),
             vec![SchemeId::LMS_SHA256_M32_H20_W8]
         );
-        assert_eq!(dropped_schemes(&alarm_with(&[CanaryId::Bpqs2])).len(), 4);
+        assert_eq!(dropped_schemes(&alarm_with(&[CanaryId::Budl])).len(), 4);
         assert!(dropped_schemes(&alarm_with(&[CanaryId::HashSha3])).is_empty());
         assert!(!dropped_schemes(&alarm_with(&CanaryId::ALL)).contains(&SchemeId::LDF_V1));
     }
@@ -279,8 +279,8 @@ mod tests {
 
         for id in [
             CanaryId::Slh256s,
-            CanaryId::Bpqs2,
-            CanaryId::Bpqs2UsedLeaf,
+            CanaryId::Budl,
+            CanaryId::BudlUsedLeaf,
             CanaryId::Lms,
         ] {
             assert!(

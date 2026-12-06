@@ -3,7 +3,7 @@
 //! An account is governed by an ordered policy of keys: each entry names a
 //! scheme, the digest of a public key and a role (transaction or root). All
 //! signature domains sign the same 32-byte message, and a transaction needs
-//! every live domain (AND across domains). Inside the BPQS-2 domain any
+//! every live domain (AND across domains). Inside the BUDL domain any
 //! registered device key is enough; each device key has its own counter.
 //!
 //! - The address (version 4) is the digest of the **first** policy and never
@@ -98,7 +98,7 @@ pub struct PolicyEntry {
     pub role: KeyRole,
 }
 
-/// The signature domain of a scheme: every BPQS-2 profile is one domain.
+/// The signature domain of a scheme: every BUDL profile is one domain.
 fn domain_of(scheme: SchemeId) -> u16 {
     if (0x0411..=0x0414).contains(&scheme.0) {
         0x0410
@@ -241,7 +241,7 @@ pub fn auth_claim(
     tagged(TAG_CLAIM, &[policy_digest, message, witness_digest])
 }
 
-/// Where a BPQS-2 device signature sits in its key's leaf map.
+/// Where a BUDL device signature sits in its key's leaf map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLeaf {
     /// The key's era.
@@ -263,7 +263,7 @@ pub struct DomainSignature {
     pub public_key: Vec<u8>,
     /// The signature.
     pub signature: Vec<u8>,
-    /// The leaf position, for a BPQS-2 device key.
+    /// The leaf position, for a BUDL device key.
     pub device: Option<DeviceLeaf>,
 }
 
@@ -335,18 +335,18 @@ fn verify_one(
         .is_ok()
     } else if (0x0411..=0x0414).contains(&s.scheme) {
         let device = s.device.ok_or(AuthError::BadSignature(s.scheme))?;
-        let profile = budlum_bpqs::Profile::from_scheme_id(s.scheme)
+        let profile = budlum_budl::Profile::from_scheme_id(s.scheme)
             .map_err(|_| AuthError::Unsupported(s.scheme))?;
-        let pk = budlum_bpqs::PublicKey::from_bytes(&s.public_key)
+        let pk = budlum_budl::PublicKey::from_bytes(&s.public_key)
             .map_err(|_| AuthError::BadSignature(s.scheme))?;
-        let leaf = budlum_bpqs::leaf_map::account_device(
+        let leaf = budlum_budl::leaf_map::account_device(
             profile,
             device.counter,
             device.era_first_counter,
             device.attempt,
         )
         .map_err(|_| AuthError::BadSignature(s.scheme))?;
-        budlum_bpqs::verify_bytes(
+        budlum_budl::verify_bytes(
             profile,
             &pk,
             device.era,
@@ -408,8 +408,8 @@ pub fn verify_transaction(
 pub enum AccountOperation {
     /// An ordinary transaction.
     Ordinary,
-    /// A BPQS-2 era handover (the old tree's handover leaf included).
-    BpqsEraHandover,
+    /// A BUDL era handover (the old tree's handover leaf included).
+    BudlEraHandover,
     /// Add a device key (with the new key's leaf-0 ownership proof).
     AddDeviceKey,
     /// Remove a device key.
@@ -436,7 +436,7 @@ impl AccountOperation {
     #[must_use]
     pub const fn authorised(self, s: Signers) -> bool {
         match self {
-            Self::Ordinary | Self::BpqsEraHandover | Self::AddDeviceKey | Self::RootChange => {
+            Self::Ordinary | Self::BudlEraHandover | Self::AddDeviceKey | Self::RootChange => {
                 s.all_transaction_keys
             }
             Self::RemoveDeviceKey | Self::PolicyChange => s.all_transaction_keys && s.root,
@@ -449,7 +449,7 @@ impl AccountOperation {
     #[must_use]
     pub const fn delay_epochs(self) -> u64 {
         match self {
-            Self::Ordinary | Self::BpqsEraHandover | Self::AddDeviceKey => 0,
+            Self::Ordinary | Self::BudlEraHandover | Self::AddDeviceKey => 0,
             Self::RemoveDeviceKey | Self::PolicyChange => 16,
             Self::Recovery => 256,
             Self::RootChange => 1_024,
@@ -493,7 +493,7 @@ pub struct AccountPolicyState {
     pub policy: AuthPolicy,
     /// The policy counter: changes applied so far.
     pub policy_counter: u64,
-    /// The next device counter by BPQS-2 key digest. Ordered: consensus data.
+    /// The next device counter by BUDL key digest. Ordered: consensus data.
     #[serde(with = "crate::core::map_keys")]
     pub device_next: BTreeMap<[u8; 32], u64>,
     /// A delayed operation.
@@ -629,7 +629,7 @@ mod tests {
             entries: vec![
                 entry(SchemeId::ED25519, &[1; 32], KeyRole::Transaction),
                 entry(SchemeId::ML_DSA_87, &[2; 2592], KeyRole::Transaction),
-                entry(SchemeId::BPQS2_L5_H12, &[3; 64], KeyRole::Transaction),
+                entry(SchemeId::BUDL_L5_H12, &[3; 64], KeyRole::Transaction),
                 entry(SchemeId::SLH_DSA_SHAKE_256S, &[4; 64], KeyRole::Root),
             ],
         }
@@ -641,7 +641,7 @@ mod tests {
         let address = state.address;
         assert_eq!(address, default_policy().address_v4());
         let mut rotated = default_policy();
-        rotated.entries[2] = entry(SchemeId::BPQS2_L5_H12, &[9; 64], KeyRole::Transaction);
+        rotated.entries[2] = entry(SchemeId::BUDL_L5_H12, &[9; 64], KeyRole::Transaction);
         assert_ne!(rotated.digest(), default_policy().digest());
         let reg = SchemeStatusRegistry::genesis();
         let all = Signers {
@@ -651,7 +651,7 @@ mod tests {
         state
             .submit(
                 &reg,
-                AccountOperation::BpqsEraHandover,
+                AccountOperation::BudlEraHandover,
                 all,
                 Some(rotated.clone()),
                 3,
@@ -838,7 +838,7 @@ mod tests {
 
     #[test]
     fn every_live_domain_signs_the_same_message() {
-        use budlum_bpqs::{EraKey, MemoryStore, Profile, Signer};
+        use budlum_budl::{EraKey, MemoryStore, Profile, Signer};
         let reg = SchemeStatusRegistry::genesis();
         let ed = crate::crypto::primitives::KeyPair::generate().expect("ed25519 key");
         let ed_pk = ed.public_key_bytes().to_vec();
@@ -850,7 +850,7 @@ mod tests {
             version: 1,
             entries: vec![
                 entry(SchemeId::ED25519, &ed_pk, KeyRole::Transaction),
-                entry(SchemeId::BPQS2_L5_H12, &device_pk, KeyRole::Transaction),
+                entry(SchemeId::BUDL_L5_H12, &device_pk, KeyRole::Transaction),
                 entry(SchemeId::SLH_DSA_SHAKE_256S, &[4; 64], KeyRole::Root),
             ],
         };
@@ -862,9 +862,9 @@ mod tests {
             signature: ed.sign(&message).to_vec(),
             device: None,
         };
-        let leaf = budlum_bpqs::leaf_map::account_device(profile, 0, 0, 0).expect("leaf");
-        let bpqs_sig = DomainSignature {
-            scheme: SchemeId::BPQS2_L5_H12.0,
+        let leaf = budlum_budl::leaf_map::account_device(profile, 0, 0, 0).expect("leaf");
+        let budl_sig = DomainSignature {
+            scheme: SchemeId::BUDL_L5_H12.0,
             public_key: device_pk,
             signature: signer
                 .sign(leaf, ctx::TX_V9, &message)
@@ -878,7 +878,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            verify_transaction(&reg, &policy, 1, &tx, &[ed_sig.clone(), bpqs_sig.clone()]),
+            verify_transaction(&reg, &policy, 1, &tx, &[ed_sig.clone(), budl_sig.clone()]),
             Ok(message)
         );
         // A domain left out, a signature moved to another transaction or
@@ -892,16 +892,16 @@ mod tests {
             &policy,
             1,
             &[8; 32],
-            &[ed_sig.clone(), bpqs_sig.clone()]
+            &[ed_sig.clone(), budl_sig.clone()]
         )
         .is_err());
         assert!(
-            verify_transaction(&reg, &policy, 2, &tx, &[ed_sig.clone(), bpqs_sig.clone()]).is_err()
+            verify_transaction(&reg, &policy, 2, &tx, &[ed_sig.clone(), budl_sig.clone()]).is_err()
         );
         let mut stranger = ed_sig;
         stranger.public_key = vec![9; 32];
         assert_eq!(
-            verify_transaction(&reg, &policy, 1, &tx, &[stranger, bpqs_sig]),
+            verify_transaction(&reg, &policy, 1, &tx, &[stranger, budl_sig]),
             Err(AuthError::KeyNotInPolicy(SchemeId::ED25519.0))
         );
         let claim = auth_claim(&policy.digest(), &message, &[0; 32]);

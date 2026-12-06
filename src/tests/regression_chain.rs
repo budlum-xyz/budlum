@@ -212,7 +212,7 @@ fn role_bond_is_additive_and_rpc_doors_are_refused() {
 /// Closed proposals are dropped after a
 /// retention window, so `GovernanceState::proposals` and the governance root
 /// stay bounded. (The `bpqs::EpochWindow` half is `u32::try_from` in
-/// `crates/bpqs/src/epoch.rs::epoch_of`, outside this crate's test target.)
+/// `crates/budl/src/epoch.rs::epoch_of`, outside this crate's test target.)
 /// One proposer cannot hold more than 8
 /// active proposals.
 #[test]

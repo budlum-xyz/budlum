@@ -42,15 +42,15 @@ impl SchemeId {
     /// LMS_SHA256_M32_H20 with LMOTS_SHA256_N32_W8 (RFC 8554, SP 800-208):
     /// the work lane of locked dual finality.
     pub const LMS_SHA256_M32_H20_W8: Self = Self(0x0210);
-    /// BPQS-2, level 5, tree height 24: the signing lane.
-    pub const BPQS2_L5_H24: Self = Self(0x0411);
-    /// BPQS-2, level 5, tree height 20: the signing lane's first era and
+    /// BUDL, level 5, tree height 24: the signing lane.
+    pub const BUDL_L5_H24: Self = Self(0x0411);
+    /// BUDL, level 5, tree height 20: the signing lane's first era and
     /// light validators.
-    pub const BPQS2_L5_H20: Self = Self(0x0412);
-    /// BPQS-2, level 5, tree height 16: accounts.
-    pub const BPQS2_L5_H16: Self = Self(0x0413);
-    /// BPQS-2, level 5, tree height 12: accounts (default).
-    pub const BPQS2_L5_H12: Self = Self(0x0414);
+    pub const BUDL_L5_H20: Self = Self(0x0412);
+    /// BUDL, level 5, tree height 16: accounts.
+    pub const BUDL_L5_H16: Self = Self(0x0413);
+    /// BUDL, level 5, tree height 12: accounts (default).
+    pub const BUDL_L5_H12: Self = Self(0x0414);
     /// Locked dual finality, version 1: a dual-consensus domain, never
     /// disabled.
     pub const LDF_V1: Self = Self(0x0601);
@@ -139,7 +139,7 @@ pub const BURNED_SCHEME_IDS: &[u16] = &[0x0003, 0x0101, 0x0201, 0x0301, 0x0302, 
 
 /// Identifiers on their way to the burned list. ML-DSA-65 (`0x0102`) stays
 /// only as the post-quantum half of the validator composite block signature
-/// until the BPQS-2 proposal signature replaces it; it is then burned like
+/// until the BUDL proposal signature replaces it; it is then burned like
 /// the rest and never registered again.
 /// exposed for: auditors and the registry tests that read the retiring ids.
 pub const RETIRING_SCHEME_IDS: &[u16] = &[0x0102];
@@ -312,9 +312,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(1772),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5_H24,
-        canonical: "bpqs2-l5-h24-v1",
-        short: "bpqs2-l5-h24",
+        id: SchemeId::BUDL_L5_H24,
+        canonical: "budl-l5-h24-v1",
+        short: "budl-l5-h24",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -322,9 +322,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2952),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5_H20,
-        canonical: "bpqs2-l5-h20-v1",
-        short: "bpqs2-l5-h20",
+        id: SchemeId::BUDL_L5_H20,
+        canonical: "budl-l5-h20-v1",
+        short: "budl-l5-h20",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -332,9 +332,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2824),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5_H16,
-        canonical: "bpqs2-l5-h16-v1",
-        short: "bpqs2-l5-h16",
+        id: SchemeId::BUDL_L5_H16,
+        canonical: "budl-l5-h16-v1",
+        short: "budl-l5-h16",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -342,9 +342,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2696),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5_H12,
-        canonical: "bpqs2-l5-h12-v1",
-        short: "bpqs2-l5-h12",
+        id: SchemeId::BUDL_L5_H12,
+        canonical: "budl-l5-h12-v1",
+        short: "budl-l5-h12",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -791,10 +791,10 @@ mod tests {
         );
         assert_eq!(sizes(SchemeId::ED25519), Some((Some(32), Some(64), None)));
         for (id, sig) in [
-            (SchemeId::BPQS2_L5_H24, 2952),
-            (SchemeId::BPQS2_L5_H20, 2824),
-            (SchemeId::BPQS2_L5_H16, 2696),
-            (SchemeId::BPQS2_L5_H12, 2568),
+            (SchemeId::BUDL_L5_H24, 2952),
+            (SchemeId::BUDL_L5_H20, 2824),
+            (SchemeId::BUDL_L5_H16, 2696),
+            (SchemeId::BUDL_L5_H12, 2568),
         ] {
             assert_eq!(sizes(id), Some((Some(64), Some(sig), Some(5))));
         }
@@ -819,8 +819,8 @@ mod tests {
             (SchemeId::SLH_DSA_SHAKE_256S, SchemeStatus::Active),
             (SchemeId::SLH_DSA_SHAKE_256F, SchemeStatus::Reserved),
             (SchemeId::LMS_SHA256_M32_H20_W8, SchemeStatus::Active),
-            (SchemeId::BPQS2_L5_H24, SchemeStatus::Active),
-            (SchemeId::BPQS2_L5_H12, SchemeStatus::Active),
+            (SchemeId::BUDL_L5_H24, SchemeStatus::Active),
+            (SchemeId::BUDL_L5_H12, SchemeStatus::Active),
             (SchemeId::LDF_V1, SchemeStatus::Active),
             (SchemeId::BUDZERO_STARK_V2, SchemeStatus::Active),
         ] {

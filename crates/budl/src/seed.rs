@@ -24,7 +24,7 @@ use crate::params::N;
 use crate::shake::shake256_32;
 
 /// Domain tag of every derivation in this module.
-pub(crate) const TAG_FS: &[u8] = b"BDLM_BPQS2_FS_V1";
+pub(crate) const TAG_FS: &[u8] = b"BDLM_BUDL_FS_V1";
 
 const SUB_FIRST_SEED: u8 = 0x00;
 const SUB_NEXT_SEED: u8 = 0x01;

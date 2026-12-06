@@ -35,9 +35,9 @@ use crate::xmss::Tree;
 
 /// Context string of the ownership proof and of the era handover message.
 pub const KEY_ERA_CONTEXT: &[u8] = b"BDLM/KEY_ERA/V1";
-const TAG_OWNERSHIP: &[u8] = b"BDLM_BPQS2_OWNERSHIP_V1";
-const TAG_HANDOVER: &[u8] = b"BDLM_BPQS2_HANDOVER_V1";
-const TAG_BINDING: &[u8] = b"BDLM_BPQS2_BINDING_V1";
+const TAG_OWNERSHIP: &[u8] = b"BDLM_BUDL_OWNERSHIP_V1";
+const TAG_HANDOVER: &[u8] = b"BDLM_BUDL_HANDOVER_V1";
+const TAG_BINDING: &[u8] = b"BDLM_BUDL_BINDING_V1";
 
 /// The secret and public state of one era of one key.
 pub struct EraKey {

@@ -104,9 +104,9 @@ pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
 
-/// Locked dual finality: a signing-lane proposal signature (BPQS-2).
+/// Locked dual finality: a signing-lane proposal signature (BUDL).
 pub const LDF_PROPOSAL_V1: &[u8] = b"BDLM/LDF_PROPOSAL/V1";
-/// Locked dual finality: a signing-lane prevote or precommit (BPQS-2).
+/// Locked dual finality: a signing-lane prevote or precommit (BUDL).
 pub const LDF_VOTE_V1: &[u8] = b"BDLM/LDF_VOTE/V1";
 /// Locked dual finality: a work-lane block lock (LMS).
 pub const LDF_LOCK_V1: &[u8] = b"BDLM/LDF_LOCK/V1";
@@ -119,7 +119,7 @@ pub const KEY_ERA_V1: &[u8] = b"BDLM/KEY_ERA/V1";
 pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 
 /// The context strings of locked dual finality and the account policy path.
-/// They ride inside hash-based signatures (BPQS-2, LMS) and the policy
+/// They ride inside hash-based signatures (BUDL, LMS) and the policy
 /// message, not inside FIPS 204 or FIPS 205 signatures, and are registered
 /// here so the whole separation surface reads in one place.
 /// WIRING: the LDF certificate context; the node signs under it once it runs both lanes.

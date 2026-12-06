@@ -4846,7 +4846,7 @@ impl Blockchain {
         let ledger = &self.state.settlement.ldf;
         match sidecar.body {
             // An opening is kept only once verified against the voter's
-            // BPQS-2 key, and first-wins storage of an unverified one would
+            // BUDL key, and first-wins storage of an unverified one would
             // let a peer shut out the real opening.
             SidecarBody::VoteOpening(_) => Ok(false),
             SidecarBody::EpochBlob(blob) => {

@@ -907,7 +907,7 @@ mod target_dir_tests {
     #[test]
     fn a_tests_directory_below_src_is_a_module_tree() {
         assert!(exempt("budzero/bud-vm/tests/x.rs"));
-        assert!(is_crate_root("crates/bpqs/examples/x.rs"));
+        assert!(is_crate_root("crates/budl/examples/x.rs"));
         assert!(!exempt("src/tests/undeclared.rs"));
         assert!(!is_crate_root("src/tests/undeclared.rs"));
         assert!(exempt("src/tests/mod.rs"));

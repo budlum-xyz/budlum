@@ -9,7 +9,7 @@ use crate::crypto::scheme::SchemeId;
 use crate::ldf::work_lane::Lane;
 
 /// The key types a mainnet validator of `lane` announces: a BLS key and a
-/// BPQS-2 key of the validator profile on the signing lane, an LMS key on the
+/// BUDL key of the validator profile on the signing lane, an LMS key on the
 /// work lane, and nothing else. No lattice key is part of finality.
 ///
 /// # Errors
@@ -23,7 +23,7 @@ pub fn check_mainnet_lane_keys(
     announced: &[SchemeId],
 ) -> Result<(), MainnetKeyPolicyViolation> {
     let required: &[SchemeId] = match lane {
-        Lane::Signing => &[SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24],
+        Lane::Signing => &[SchemeId::BLS12381_MINSIG, SchemeId::BUDL_L5_H24],
         Lane::Work => &[SchemeId::LMS_SHA256_M32_H20_W8],
     };
     if announced.iter().any(|scheme| !required.contains(scheme)) {
@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn each_lane_announces_its_own_key_types_and_no_lattice_key() {
-        let signing = [SchemeId::BLS12381_MINSIG, SchemeId::BPQS2_L5_H24];
+        let signing = [SchemeId::BLS12381_MINSIG, SchemeId::BUDL_L5_H24];
         assert!(check_mainnet_lane_keys(Lane::Signing, &signing).is_ok());
         assert!(check_mainnet_lane_keys(Lane::Work, &[SchemeId::LMS_SHA256_M32_H20_W8]).is_ok());
         assert_eq!(
@@ -53,7 +53,7 @@ mod tests {
                 Lane::Signing,
                 &[
                     SchemeId::BLS12381_MINSIG,
-                    SchemeId::BPQS2_L5_H24,
+                    SchemeId::BUDL_L5_H24,
                     SchemeId::ML_DSA_65
                 ]
             ),

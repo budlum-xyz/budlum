@@ -30,12 +30,12 @@
 //! R              = SHAKE256("BDLM_KDF_ROOT_KEY_V2" || root_entropy || NFKD(root_password), 64)
 //! seed_ed(a)     = SHAKE256("BDLM_KDF_ED25519_V1"    || T || u32 a || u32 0, 32)
 //! xi_mldsa87(a)  = SHAKE256("BDLM_KDF_MLDSA87_V1"    || T || u32 a || u32 0, 32)
-//! era_bpqs2(a,d) = SHAKE256("BDLM_KDF_BPQS2_V1"      || T || u32 a || u32 d, 32)
+//! era_budl(a,d) = SHAKE256("BDLM_KDF_BUDL_V1"      || T || u32 a || u32 d, 32)
 //! seed_tx_slh(a) = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || T || u32 a || u32 1, 96)
 //! seed_root(a)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || R || u32 a || u32 0, 96)
 //! ```
 //!
-//! `d` is the device: every device has its own BPQS-2 key, never a copy.
+//! `d` is the device: every device has its own BUDL key, never a copy.
 //! With a separate root seed (another 24 words or another device) a thief of
 //! the transaction phrase cannot take the account over: the root alone
 //! recovers it. One seed may serve both (`root_entropy = entropy`); the tags
@@ -88,9 +88,9 @@ pub const ROOT_V2_TAG: &[u8] = b"BDLM_KDF_ROOT_V2";
 /// Tag of the root-key secret of derivation version 2.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const ROOT_KEY_V2_TAG: &[u8] = b"BDLM_KDF_ROOT_KEY_V2";
-/// Tag of the BPQS-2 era master of a device.
+/// Tag of the BUDL era master of a device.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
-pub const BPQS2_TAG: &[u8] = b"BDLM_KDF_BPQS2_V1";
+pub const BUDL_TAG: &[u8] = b"BDLM_KDF_BUDL_V1";
 /// Tag of the policy digest (mirrors `auth_policy::TAG_POLICY`).
 const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V1";
 /// Tag of the version-4 address (mirrors `auth_policy::TAG_ADDRESS`).
@@ -116,9 +116,9 @@ pub enum KdfError {
     Composite(CompositeError),
     /// The address derivation failed.
     Address(AddressV3Error),
-    /// A default-profile policy needs at least one BPQS-2 device key.
+    /// A default-profile policy needs at least one BUDL device key.
     NoDeviceKey,
-    /// A device key names a scheme outside the BPQS-2 family.
+    /// A device key names a scheme outside the BUDL family.
     DeviceScheme(u16),
 }
 
@@ -132,8 +132,8 @@ impl core::fmt::Display for KdfError {
             Self::Pq(e) => write!(f, "{e}"),
             Self::Composite(e) => write!(f, "{e}"),
             Self::Address(e) => write!(f, "{e}"),
-            Self::NoDeviceKey => write!(f, "the default profile needs a BPQS-2 device key"),
-            Self::DeviceScheme(s) => write!(f, "scheme {s:#06x} is not a BPQS-2 profile"),
+            Self::NoDeviceKey => write!(f, "the default profile needs a BUDL device key"),
+            Self::DeviceScheme(s) => write!(f, "scheme {s:#06x} is not a BUDL profile"),
         }
     }
 }
@@ -300,9 +300,9 @@ impl RootSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub enum PolicyProfile {
-    /// Ed25519, ML-DSA-87 and one BPQS-2 key per device sign transactions;
+    /// Ed25519, ML-DSA-87 and one BUDL key per device sign transactions;
     /// SLH-DSA-SHAKE-256s is the root. Each device key is `(scheme, public
-    /// key)`, built from [`WalletV2::era_bpqs2`].
+    /// key)`, built from [`WalletV2::era_budl`].
     Default {
         /// The device keys, in device order.
         devices: Vec<(u16, Vec<u8>)>,
@@ -376,10 +376,10 @@ impl WalletV2 {
         self.transaction.xi_mldsa87(account, 0)
     }
 
-    /// The BPQS-2 era master of `device` of `account`.
+    /// The BUDL era master of `device` of `account`.
     #[must_use]
-    pub fn era_bpqs2(&self, account: u32, device: u32) -> Zeroizing<[u8; 32]> {
-        self.transaction.branch::<32>(BPQS2_TAG, account, device)
+    pub fn era_budl(&self, account: u32, device: u32) -> Zeroizing<[u8; 32]> {
+        self.transaction.branch::<32>(BUDL_TAG, account, device)
     }
 
     /// The SLH-DSA-SHAKE-256s transaction seed of a stateless `account`.
@@ -403,7 +403,7 @@ impl WalletV2 {
     /// # Errors
     ///
     /// [`KdfError`] when a key cannot be derived or a device key is missing
-    /// or not a BPQS-2 profile.
+    /// or not a BUDL profile.
     pub fn policy_account(
         &self,
         account: u32,
@@ -428,7 +428,7 @@ impl WalletV2 {
                     return Err(KdfError::NoDeviceKey);
                 }
                 for (scheme, public_key) in devices {
-                    if !(SchemeId::BPQS2_L5_H16.0..=SchemeId::BPQS2_L5_H12.0).contains(scheme) {
+                    if !(SchemeId::BUDL_L5_H16.0..=SchemeId::BUDL_L5_H12.0).contains(scheme) {
                         return Err(KdfError::DeviceScheme(*scheme));
                     }
                     keys.push((*scheme, public_key.clone(), PolicyRole::Transaction));
@@ -662,14 +662,14 @@ mod tests {
         );
         assert_eq!(*single.seed_ed25519(0), *separate.seed_ed25519(0));
         assert_eq!(*single.xi_mldsa87(0), *separate.xi_mldsa87(0));
-        assert_eq!(*single.era_bpqs2(0, 1), *separate.era_bpqs2(0, 1));
+        assert_eq!(*single.era_budl(0, 1), *separate.era_budl(0, 1));
         assert_ne!(*single.seed_root(0), *separate.seed_root(0));
         // Version 2 never reuses a version-1 secret, and the root secret of
         // a single-seed wallet is still not the transaction secret.
         let v1 = root("");
         assert_ne!(*single.seed_ed25519(0), *v1.seed_ed25519(0, 0));
         assert_ne!(*single.seed_root(0), *single.seed_transaction_slh(0));
-        assert_ne!(*single.era_bpqs2(0, 0), *single.era_bpqs2(0, 1));
+        assert_ne!(*single.era_budl(0, 0), *single.era_budl(0, 1));
         assert!(matches!(
             WalletV2::derive(&[0x42; 32], "", Some((&[1; 16], ""))),
             Err(KdfError::EntropyLength(16))
@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn the_policy_address_follows_the_first_policy() {
         let wallet = WalletV2::derive(&[0x42; 32], "", Some((&[0x43; 32], ""))).unwrap();
-        let device = (SchemeId::BPQS2_L5_H12.0, vec![9u8; 64]);
+        let device = (SchemeId::BUDL_L5_H12.0, vec![9u8; 64]);
         let profile = PolicyProfile::Default {
             devices: vec![device],
         };

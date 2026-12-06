@@ -26,30 +26,30 @@ use std::collections::BTreeMap;
 use super::params::{LaneParam, LaneParams};
 use super::vote::VoterKey;
 use super::LdfError;
-use budlum_bpqs::{leaf_map, Profile, PublicKey as BpqsPublicKey, Signature};
+use budlum_budl::{leaf_map, Profile, PublicKey as BudlPublicKey, Signature};
 
-/// The BPQS-2 profile of a scheme id. Only the four registered profiles
+/// The BUDL profile of a scheme id. Only the four registered profiles
 /// resolve; unit tests also accept the small test profiles (`0xFF03` to
 /// `0xFF0A`) so that whole certificates can be built quickly.
 ///
 /// # Errors
 ///
-/// [`LdfError::Bpqs`] for any other id.
+/// [`LdfError::Budl`] for any other id.
 pub fn resolve_profile(scheme: u16) -> Result<Profile, LdfError> {
     match Profile::from_scheme_id(scheme) {
         Ok(p) => Ok(p),
         #[cfg(test)]
         Err(_) if (0xFF03..=0xFF0A).contains(&scheme) => {
-            Profile::test_only(u32::from(scheme & 0xFF)).map_err(LdfError::Bpqs)
+            Profile::test_only(u32::from(scheme & 0xFF)).map_err(LdfError::Budl)
         }
-        Err(e) => Err(LdfError::Bpqs(e)),
+        Err(e) => Err(LdfError::Budl(e)),
     }
 }
 
-/// A registered BPQS-2 consensus key.
+/// A registered BUDL consensus key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusKey {
-    /// BPQS-2 scheme id (profile).
+    /// BUDL scheme id (profile).
     pub scheme: u16,
     /// `PK.seed`.
     pub pk_seed: [u8; 32],
@@ -66,7 +66,7 @@ impl ConsensusKey {
     ///
     /// # Errors
     ///
-    /// [`LdfError::Bpqs`] for an unknown profile or malformed key.
+    /// [`LdfError::Budl`] for an unknown profile or malformed key.
     pub fn voter_key(&self) -> Result<VoterKey, LdfError> {
         Ok(VoterKey {
             profile: self.profile()?,
@@ -76,10 +76,10 @@ impl ConsensusKey {
         })
     }
 
-    /// The BPQS-2 public key.
+    /// The BUDL public key.
     #[must_use]
-    pub const fn public_key(&self) -> BpqsPublicKey {
-        BpqsPublicKey {
+    pub const fn public_key(&self) -> BudlPublicKey {
+        BudlPublicKey {
             pk_seed: self.pk_seed,
             pk_root: self.pk_root,
         }
@@ -95,7 +95,7 @@ impl ConsensusKey {
 
     /// Build from a profile and a public key.
     #[must_use]
-    pub fn new(profile: Profile, pk: BpqsPublicKey, era: u32, era_start: u64) -> Self {
+    pub fn new(profile: Profile, pk: BudlPublicKey, era: u32, era_start: u64) -> Self {
         Self {
             scheme: profile.scheme_id(),
             pk_seed: pk.pk_seed,
@@ -113,7 +113,7 @@ impl ConsensusKey {
     ///
     /// # Errors
     ///
-    /// [`LdfError::Bpqs`] for an unknown profile.
+    /// [`LdfError::Budl`] for an unknown profile.
     pub fn era_end(&self, epoch_len: u64) -> Result<u64, LdfError> {
         Ok(self
             .era_start
@@ -161,17 +161,17 @@ pub struct KeyRegistry {
     records: BTreeMap<[u8; 32], KeyRecord>,
 }
 
-fn decode(key: &ConsensusKey) -> Result<(Profile, BpqsPublicKey), LdfError> {
+fn decode(key: &ConsensusKey) -> Result<(Profile, BudlPublicKey), LdfError> {
     Ok((key.profile()?, key.public_key()))
 }
 
 fn check_ownership(key: &ConsensusKey, proof: &[u8]) -> Result<(), LdfError> {
     let (profile, pk) = decode(key)?;
-    let sig = Signature::from_bytes(profile, proof).map_err(LdfError::Bpqs)?;
+    let sig = Signature::from_bytes(profile, proof).map_err(LdfError::Budl)?;
     if sig.leaf != leaf_map::OWNERSHIP_LEAF {
         return Err(LdfError::Keys("an ownership proof uses leaf 0 only"));
     }
-    budlum_bpqs::verify_ownership(profile, key.era, &pk, &sig).map_err(LdfError::Bpqs)
+    budlum_budl::verify_ownership(profile, key.era, &pk, &sig).map_err(LdfError::Budl)
 }
 
 impl KeyRegistry {
@@ -185,7 +185,7 @@ impl KeyRegistry {
     ///
     /// # Errors
     ///
-    /// [`LdfError::Keys`] for a known validator; the BPQS-2 errors of the
+    /// [`LdfError::Keys`] for a known validator; the BUDL errors of the
     /// proof.
     pub fn register(
         &mut self,
@@ -215,7 +215,7 @@ impl KeyRegistry {
     /// # Errors
     ///
     /// [`LdfError::Keys`] when late, when another handover is pending or
-    /// when the new era does not start at the old era's end; the BPQS-2
+    /// when the new era does not start at the old era's end; the BUDL
     /// errors of the authorisation or the ownership proof.
     #[allow(clippy::too_many_arguments)]
     pub fn ordinary_handover(
@@ -250,8 +250,8 @@ impl KeyRegistry {
         }
         let (old_profile, old_pk) = decode(&rec.current)?;
         let (next_profile, next_pk) = decode(&next)?;
-        let sig = Signature::from_bytes(old_profile, authorisation).map_err(LdfError::Bpqs)?;
-        budlum_bpqs::verify_handover(
+        let sig = Signature::from_bytes(old_profile, authorisation).map_err(LdfError::Budl)?;
+        budlum_budl::verify_handover(
             old_profile,
             rec.current.era,
             &old_pk,
@@ -261,7 +261,7 @@ impl KeyRegistry {
             effective_epoch,
             &sig,
         )
-        .map_err(LdfError::Bpqs)?;
+        .map_err(LdfError::Budl)?;
         check_ownership(&next, next_ownership)?;
         if let Some(r) = self.records.get_mut(id) {
             r.pending = Some(PendingHandover {

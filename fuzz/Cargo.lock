@@ -490,7 +490,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.2.0"
 dependencies = [
  "keccak",
@@ -509,7 +509,7 @@ dependencies = [
  "bud-node",
  "bud-proof",
  "bud-vm",
- "budlum-bpqs",
+ "budlum-budl",
  "budlum-note-packing",
  "budlum-types",
  "budlum-uel-abi",
@@ -576,7 +576,7 @@ dependencies = [
  "bud-isa",
  "bud-proof",
  "bud-vm",
- "budlum-bpqs",
+ "budlum-budl",
  "budlum-core",
  "budlum-uel-abi",
  "libfuzzer-sys",

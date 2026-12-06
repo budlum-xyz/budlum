@@ -1,4 +1,4 @@
-//! The single Merkle tree of BPQS-2: FIPS 205 section 6 (`xmss_node`,
+//! The single Merkle tree of BUDL: FIPS 205 section 6 (`xmss_node`,
 //! `xmss_sign`, `xmss_pkFromSig`) for one tree of height `T`.
 //!
 //! The nodes are public. The tree keeps every level so an authentication

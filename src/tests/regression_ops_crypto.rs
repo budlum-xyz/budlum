@@ -242,7 +242,7 @@ fn ci_runs_every_standalone_package_test_suite() {
     let ci = read_repo(".github/workflows/ci.yml");
     for pkg in [
         "crates/ai-inference",
-        "crates/bpqs",
+        "crates/budl",
         "crates/bud-codec",
         "crates/budlum-explorer",
         "crates/note-packing",

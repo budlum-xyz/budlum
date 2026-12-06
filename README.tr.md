@@ -54,7 +54,7 @@ alanlar arasında hareket eder.
 | --- | --- |
 | **Parçalanma.** Binlerce yalıtılmış zincir; her birinin kendi kesinliği var, hiçbiri diğerininkini doğrulayamıyor. | *Herhangi* bir alanın kesinlik kanıtını doğrulayan ve sonucu tek bir küresel başlığa kaydeden bir uzlaşma katmanı. |
 | **Köprü riski.** Emanetçi ve çoklu imza köprüleri milyarlarca dolar kaybettirdi; arızalar neredeyse her zaman eksik doğrulamadan kaynaklandı, kırık kriptografiden değil. | Her mint işleminin sınırlı bir kanıtı yeniden hesapladığı ve alacak yazmadan önce yük özetini `(asset_id, amount)` değerlerinden yeniden türettiği bir `lock -> mint -> burn -> unlock` yaşam döngüsü. |
-| **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Kilitli çift kesinlik (LDF), ağaçta bir kütüphane olarak: bir kontrol noktası ancak iki validatör şeridinin her birinin ağırlığının üçte iki artı biriyle kesinleşir; klasik BLS12-381 toplamı ve hash tabanlı imzalar birlikte (imza şeridinde BPQS-2, iş şeridinde LMS). Kesinlikte kafes imzası yoktur ve ispat sıkıştırması kapalıdır. Henüz çalışan bir ağın kesinlik yolu değildir. <!-- claim:L-LDF-01 --> |
+| **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Kilitli çift kesinlik (LDF), ağaçta bir kütüphane olarak: bir kontrol noktası ancak iki validatör şeridinin her birinin ağırlığının üçte iki artı biriyle kesinleşir; klasik BLS12-381 toplamı ve hash tabanlı imzalar birlikte (imza şeridinde BUDL, iş şeridinde LMS). Kesinlikte kafes imzası yoktur ve ispat sıkıştırması kapalıdır. Henüz çalışan bir ağın kesinlik yolu değildir. <!-- claim:L-LDF-01 --> |
 | **Kullanıcı verisinin operatör emanetinde olması.** Depolaması, RPC'si ve çıkarımı tek bir şirkette sonlanan "merkeziyetsiz" ağlar. | Yönetici anahtarı yok, duraklatma kancası yok, beyaz liste yok. Depolama, RPC ve yapay zeka uç noktaları herhangi bir düğümde çalışır; katılım izinle değil, teminatla kapılanır. |
 | **Doğrulanamayan zincir dışı hesaplama.** Arkasında hiçbir şey olmadan olgu diye sunulan yapay zeka çıktısı. | Kayıtlı `require_execution_proof` modelleri için zincir, model mimarisi, ağırlık özeti ve gönderici bağlamına bağlı Plonky3 STARK yürütme kanıtları üreten ve doğrulayan ağaç içi zkVM (BudZero) ([durum ayrıntıları](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -179,7 +179,7 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | [`src/core/`](src/core) | Hesaplar, bloklar, işlemler, zincir yapılandırması, genesis |
 | [`src/mempool/`](src/mempool) | Kabul denetimi ve imza öncesi ucuz reddetme |
 | [`src/network/`](src/network) | libp2p yığını, tel protokolü, eş puanlama ve yasaklar |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (yalnızca hesap bileşeni), SLH-DSA (kök anahtar), BPQS-2 ([`crates/bpqs`](crates/bpqs)), LMS, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (yalnızca hesap bileşeni), SLH-DSA (kök anahtar), BUDL ([`crates/budl`](crates/budl)), LMS, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: ayrık genel/operatör dinleyicileri, kimlik doğrulama, IP başına kota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` arzı, yakım takvimi, hak ediş, doğrulayıcı ödülleri |
 
@@ -349,7 +349,7 @@ tutar ve hiçbir açık dinleyici açmaz.
 
 > [!IMPORTANT]
 > **Kilitli çift kesinlikte doğrulayıcı anahtarları:** imza şeridindeki bir doğrulayıcı
-> bir BLS anahtarı ve bir BPQS-2 anahtarı, iş şeridindeki bir doğrulayıcı bir LMS anahtarı
+> bir BLS anahtarı ve bir BUDL anahtarı, iş şeridindeki bir doğrulayıcı bir LMS anahtarı
 > kaydeder. Ana ağın bunlar için donanım isteyip istemeyeceğine dış denetimde karar
 > verilir ve burada böyle bir iddia yoktur. Ana ağ profili bugün diske dayalı
 > `ValidatorKeys` kabul etmez; düğüm başlamayı reddeder.

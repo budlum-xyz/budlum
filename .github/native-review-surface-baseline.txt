@@ -37,7 +37,7 @@ manifest	crates/ai-inference/crates/ai-knowledge/Cargo.toml
 manifest	crates/ai-inference/crates/ai-ops/Cargo.toml
 manifest	crates/ai-inference/crates/ai-serve/Cargo.toml
 manifest	crates/ai-inference/crates/ai-tune/Cargo.toml
-manifest	crates/bpqs/Cargo.toml
+manifest	crates/budl/Cargo.toml
 manifest	crates/bud-codec/Cargo.toml
 manifest	crates/budlum-explorer/Cargo.toml
 manifest	crates/budlum-nipopow/Cargo.toml

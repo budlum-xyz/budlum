@@ -88,18 +88,18 @@ pub enum CanaryId {
     HashSha256,
     /// A Keccak-256 collision.
     HashKeccak,
-    /// A valid BPQS-2 signature under a key derived from a public seed, so
+    /// A valid BUDL signature under a key derived from a public seed, so
     /// nobody holds its secret.
-    Bpqs2,
+    Budl,
     /// A valid LMS signature under a key derived from a public seed.
     Lms,
     /// A proof the STARK verifier accepts for a statement known to be false.
     ProofFalse,
-    /// A second valid BPQS-2 signature under a leaf that signed exactly one
+    /// A second valid BUDL signature under a leaf that signed exactly one
     /// published message; the key's secret was discarded after that one
     /// signature. Guards against framing an honest validator with a forged
     /// second opening.
-    Bpqs2UsedLeaf,
+    BudlUsedLeaf,
 }
 
 /// How far the chain reacts to a solved canary.
@@ -123,8 +123,8 @@ pub enum AlarmKind {
     LatticeBreak,
     /// The SLH-DSA signature is broken (Hash-Imza, stateless).
     SlhDsaBreak,
-    /// The BPQS-2 signature is broken (Hash-Imza, synchronous).
-    Bpqs2Break,
+    /// The BUDL signature is broken (Hash-Imza, synchronous).
+    BudlBreak,
     /// The LMS signature is broken (Hash-Imza, stateful).
     LmsBreak,
     /// A SHAKE or Keccak function collides: the signing lane's family.
@@ -142,7 +142,7 @@ impl AlarmKind {
     /// WIRING: the hash-family alarm path reads it once the canary drives the lanes.
     #[must_use]
     pub const fn is_hash_signature_break(self) -> bool {
-        matches!(self, Self::SlhDsaBreak | Self::Bpqs2Break | Self::LmsBreak)
+        matches!(self, Self::SlhDsaBreak | Self::BudlBreak | Self::LmsBreak)
     }
 
     /// Whether this is a hash-function break of either family.
@@ -179,10 +179,10 @@ impl CanaryId {
         Self::HashSha3,
         Self::HashSha256,
         Self::HashKeccak,
-        Self::Bpqs2,
+        Self::Budl,
         Self::Lms,
         Self::ProofFalse,
-        Self::Bpqs2UsedLeaf,
+        Self::BudlUsedLeaf,
     ];
 
     /// The wire code of the puzzle: its position in [`Self::ALL`], used by the
@@ -202,10 +202,10 @@ impl CanaryId {
             Self::HashSha3 => 9,
             Self::HashSha256 => 10,
             Self::HashKeccak => 11,
-            Self::Bpqs2 => 12,
+            Self::Budl => 12,
             Self::Lms => 13,
             Self::ProofFalse => 14,
-            Self::Bpqs2UsedLeaf => 15,
+            Self::BudlUsedLeaf => 15,
         }
     }
 
@@ -231,10 +231,10 @@ impl CanaryId {
             Self::HashSha3 => "C-H-SHA3",
             Self::HashSha256 => "C-H-SHA256",
             Self::HashKeccak => "C-H-KECCAK",
-            Self::Bpqs2 => "C-BPQS2",
+            Self::Budl => "C-BUDL",
             Self::Lms => "C-LMS",
             Self::ProofFalse => "C-PROOF",
-            Self::Bpqs2UsedLeaf => "C-BPQS2-LEAF",
+            Self::BudlUsedLeaf => "C-BUDL-LEAF",
         }
     }
 
@@ -249,7 +249,7 @@ impl CanaryId {
             }
             Self::Lat65 | Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
             Self::Slh256s => CanaryEffect::Kind(AlarmKind::SlhDsaBreak),
-            Self::Bpqs2 | Self::Bpqs2UsedLeaf => CanaryEffect::Kind(AlarmKind::Bpqs2Break),
+            Self::Budl | Self::BudlUsedLeaf => CanaryEffect::Kind(AlarmKind::BudlBreak),
             Self::Lms => CanaryEffect::Kind(AlarmKind::LmsBreak),
             Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::ShakeKeccakBreak),
             Self::HashSha256 => CanaryEffect::Kind(AlarmKind::Sha2Break),
@@ -273,10 +273,10 @@ impl CanaryId {
             Self::Lat87 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_87),
             Self::Slh256s => xof_key(self, crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S),
             Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => Vec::new(),
-            Self::Bpqs2 => xof_bytes(self, BPQS2_PUBLIC_KEY_LEN),
+            Self::Budl => xof_bytes(self, BUDL_PUBLIC_KEY_LEN),
             Self::Lms => lms_puzzle(),
             Self::ProofFalse => proof_statement_bytes(),
-            Self::Bpqs2UsedLeaf => USED_LEAF_RECORD.to_vec(),
+            Self::BudlUsedLeaf => USED_LEAF_RECORD.to_vec(),
         }
     }
 
@@ -306,19 +306,19 @@ impl CanaryId {
             Self::HashSha3 => collision_check(proof, |m| Sha3_256::digest(m).to_vec()),
             Self::HashSha256 => collision_check(proof, |m| sha2::Sha256::digest(m).to_vec()),
             Self::HashKeccak => collision_check(proof, |m| sha3::Keccak256::digest(m).to_vec()),
-            Self::Bpqs2 => bpqs2_check(self, proof),
+            Self::Budl => budl_check(self, proof),
             Self::Lms => lms_check(proof),
             Self::ProofFalse => proof_check(proof),
-            Self::Bpqs2UsedLeaf => used_leaf_check(proof),
+            Self::BudlUsedLeaf => used_leaf_check(proof),
         }
     }
 }
 
-/// The BPQS-2 public key length: public seed and root.
-const BPQS2_PUBLIC_KEY_LEN: usize = 64;
+/// The BUDL public key length: public seed and root.
+const BUDL_PUBLIC_KEY_LEN: usize = 64;
 
-/// The profile the BPQS-2 puzzle is stated for: the validator profile.
-const BPQS2_PUZZLE_PROFILE: budlum_bpqs::Profile = budlum_bpqs::Profile::H24;
+/// The profile the BUDL puzzle is stated for: the validator profile.
+const BUDL_PUZZLE_PROFILE: budlum_budl::Profile = budlum_budl::Profile::H24;
 
 /// The used-leaf record: public key (64) || the one message (32) || its
 /// signature at leaf [`USED_LEAF_INDEX`], era 0, profile `H12`, context
@@ -329,7 +329,7 @@ const USED_LEAF_RECORD: &[u8] = include_bytes!("canary_used_leaf.bin");
 /// The leaf the used-leaf record signed with.
 const USED_LEAF_INDEX: u32 = 4;
 
-fn bpqs2_check(id: CanaryId, proof: &[u8]) -> bool {
+fn budl_check(id: CanaryId, proof: &[u8]) -> bool {
     // Proof: u32 era || u32 leaf || message (32) || signature.
     let Some((era, rest)) = proof.split_first_chunk::<4>() else {
         return false;
@@ -340,11 +340,11 @@ fn bpqs2_check(id: CanaryId, proof: &[u8]) -> bool {
     let Some((message, signature)) = rest.split_first_chunk::<32>() else {
         return false;
     };
-    let Ok(pk) = budlum_bpqs::PublicKey::from_bytes(&id.puzzle()) else {
+    let Ok(pk) = budlum_budl::PublicKey::from_bytes(&id.puzzle()) else {
         return false;
     };
-    budlum_bpqs::verify_bytes(
-        BPQS2_PUZZLE_PROFILE,
+    budlum_budl::verify_bytes(
+        BUDL_PUZZLE_PROFILE,
         &pk,
         u32::from_be_bytes(*era),
         u32::from_be_bytes(*leaf),
@@ -411,7 +411,7 @@ fn proof_check(proof: &[u8]) -> bool {
 fn used_leaf_check(proof: &[u8]) -> bool {
     // Proof: a message (32) other than the recorded one || its signature
     // under the recorded key at the recorded leaf.
-    let (pk_bytes, rest) = USED_LEAF_RECORD.split_at(BPQS2_PUBLIC_KEY_LEN);
+    let (pk_bytes, rest) = USED_LEAF_RECORD.split_at(BUDL_PUBLIC_KEY_LEN);
     let (recorded, _) = rest.split_at(32);
     let Some((message, signature)) = proof.split_first_chunk::<32>() else {
         return false;
@@ -419,11 +419,11 @@ fn used_leaf_check(proof: &[u8]) -> bool {
     if message.as_slice() == recorded {
         return false;
     }
-    let Ok(pk) = budlum_bpqs::PublicKey::from_bytes(pk_bytes) else {
+    let Ok(pk) = budlum_budl::PublicKey::from_bytes(pk_bytes) else {
         return false;
     };
-    budlum_bpqs::verify_bytes(
-        budlum_bpqs::Profile::H12,
+    budlum_budl::verify_bytes(
+        budlum_budl::Profile::H12,
         &pk,
         0,
         USED_LEAF_INDEX,
@@ -741,7 +741,7 @@ impl AlarmKind {
         match self {
             Self::LatticeBreak => "lattice-break (kafes)",
             Self::SlhDsaBreak => "slh-dsa-break (hash-imza)",
-            Self::Bpqs2Break => "bpqs2-break (hash-imza)",
+            Self::BudlBreak => "budl-break (hash-imza)",
             Self::LmsBreak => "lms-break (hash-imza)",
             Self::ShakeKeccakBreak => "shake-keccak-break (hash)",
             Self::Sha2Break => "sha2-break (hash)",
@@ -1041,7 +1041,7 @@ pub struct QuantumAlarmView {
     /// The `CoFinality` record of the hub at the current alarm: the grade
     /// with no echo counted, and whether each lane is still trusted.
     pub ldf_grade: &'static str,
-    /// Whether the signing lane (BLS and BPQS-2, SHAKE family) is trusted.
+    /// Whether the signing lane (BLS and BUDL, SHAKE family) is trusted.
     pub ldf_signing_lane_trusted: bool,
     /// Whether the work lane (LMS and delay ladder, SHA-2 family) is trusted.
     pub ldf_work_lane_trusted: bool,
@@ -1244,12 +1244,12 @@ mod tests {
             CanaryEffect::Kind(AlarmKind::SlhDsaBreak)
         );
         assert_eq!(
-            CanaryId::Bpqs2.effect(),
-            CanaryEffect::Kind(AlarmKind::Bpqs2Break)
+            CanaryId::Budl.effect(),
+            CanaryEffect::Kind(AlarmKind::BudlBreak)
         );
         assert_eq!(
-            CanaryId::Bpqs2UsedLeaf.effect(),
-            CanaryEffect::Kind(AlarmKind::Bpqs2Break)
+            CanaryId::BudlUsedLeaf.effect(),
+            CanaryEffect::Kind(AlarmKind::BudlBreak)
         );
         assert_eq!(
             CanaryId::Lms.effect(),
@@ -1297,21 +1297,21 @@ mod tests {
         assert_eq!(CanaryId::Lat65.puzzle().len(), 1952);
         assert_eq!(CanaryId::Lat87.puzzle().len(), 2592);
         assert_eq!(CanaryId::Slh256s.puzzle().len(), 64);
-        assert_eq!(CanaryId::Bpqs2.puzzle().len(), 64);
+        assert_eq!(CanaryId::Budl.puzzle().len(), 64);
         assert_eq!(CanaryId::Lms.puzzle().len(), 56);
         assert_eq!(CanaryId::ProofFalse.puzzle().len(), 24);
-        assert_eq!(CanaryId::Bpqs2UsedLeaf.puzzle().len(), 64 + 32 + 2568);
+        assert_eq!(CanaryId::BudlUsedLeaf.puzzle().len(), 64 + 32 + 2568);
     }
 
     #[test]
     fn the_used_leaf_record_verifies_and_its_own_message_is_no_solution() {
         let (pk, rest) = USED_LEAF_RECORD.split_at(64);
         let (message, signature) = rest.split_at(32);
-        let pk = budlum_bpqs::PublicKey::from_bytes(pk).unwrap();
+        let pk = budlum_budl::PublicKey::from_bytes(pk).unwrap();
         let mut msg = [0u8; 32];
         msg.copy_from_slice(message);
-        assert!(budlum_bpqs::verify_bytes(
-            budlum_bpqs::Profile::H12,
+        assert!(budlum_budl::verify_bytes(
+            budlum_budl::Profile::H12,
             &pk,
             0,
             USED_LEAF_INDEX,
@@ -1322,10 +1322,10 @@ mod tests {
         .is_ok());
         let mut replay = message.to_vec();
         replay.extend_from_slice(signature);
-        assert!(!CanaryId::Bpqs2UsedLeaf.verify(&replay));
+        assert!(!CanaryId::BudlUsedLeaf.verify(&replay));
         let mut other = vec![0u8; 32];
         other.extend_from_slice(signature);
-        assert!(!CanaryId::Bpqs2UsedLeaf.verify(&other));
+        assert!(!CanaryId::BudlUsedLeaf.verify(&other));
     }
 
     #[test]
@@ -1377,7 +1377,7 @@ mod tests {
             CanaryId::Lat65,
             CanaryId::Lat87,
             CanaryId::Slh256s,
-            CanaryId::Bpqs2,
+            CanaryId::Budl,
             CanaryId::Lms,
         ] {
             assert!(!id.verify(&[]));
@@ -1698,7 +1698,7 @@ mod tests {
                 "b7deea0b5b5a771b92d515f688a2573fc3637332e9b53312be816b74fcbfbfc9",
             ),
             (
-                CanaryId::Bpqs2,
+                CanaryId::Budl,
                 "386c96083095562d1d3818b01a4b428a3d4072ba96a52fd56abbc59e93077096",
             ),
             (
@@ -1710,7 +1710,7 @@ mod tests {
                 "3d9aacfba14cf59b8815dc9def7a849058efba6e8ad848685512654ed5117704",
             ),
             (
-                CanaryId::Bpqs2UsedLeaf,
+                CanaryId::BudlUsedLeaf,
                 "7538392be27763ee367368866ed1a05cc78ed0bce91cbd4073c761eab5d99989",
             ),
         ];
@@ -1727,7 +1727,7 @@ mod tests {
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
-        // The set digest moved again when the BPQS-2, LMS, proof and
+        // The set digest moved again when the BUDL, LMS, proof and
         // used-leaf canaries joined the genesis set.
         assert_eq!(
             hex::encode(genesis_digest()),

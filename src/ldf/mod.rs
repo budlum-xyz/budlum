@@ -2,7 +2,7 @@
 //!
 //! Two native lanes finalise each checkpoint together:
 //!
-//! - the signing lane (proof of stake): BLS for speed and BPQS-2
+//! - the signing lane (proof of stake): BLS for speed and BUDL
 //!   (SHAKE-256) for post-quantum votes, carried as 32-byte commitments
 //!   with openings on the witness channel;
 //! - the work lane: a bonded committee whose leader runs the delay ladder
@@ -50,8 +50,8 @@ pub enum LdfError {
     Ladder(crate::consensus::poh::LadderError),
     /// An LMS signature or counter check failed.
     Lms(crate::crypto::lms::LmsError),
-    /// A BPQS-2 signature or leaf-map check failed.
-    Bpqs(budlum_bpqs::Error),
+    /// A BUDL signature or leaf-map check failed.
+    Budl(budlum_budl::Error),
     /// Two items are not slashing evidence.
     NotEvidence(&'static str),
     /// A vote check failed.
@@ -76,7 +76,7 @@ impl fmt::Display for LdfError {
             Self::Lock(why) => write!(f, "block lock: {why}"),
             Self::Ladder(e) => write!(f, "delay ladder: {e}"),
             Self::Lms(e) => write!(f, "LMS: {e}"),
-            Self::Bpqs(e) => write!(f, "BPQS-2: {e}"),
+            Self::Budl(e) => write!(f, "BUDL: {e}"),
             Self::NotEvidence(why) => write!(f, "not evidence: {why}"),
             Self::Vote(why) => write!(f, "vote: {why}"),
             Self::Cert(why) => write!(f, "LDF certificate: {why}"),

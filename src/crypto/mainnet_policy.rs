@@ -5,7 +5,7 @@
 //! violations to hard process termination.
 //!
 //! Under locked dual finality a signing-lane validator announces a BLS key and
-//! a BPQS-2 key, and a work-lane validator an LMS key
+//! a BUDL key, and a work-lane validator an LMS key
 //! ([`crate::crypto::lane_key_policy`]). Whether mainnet requires those keys to be
 //! held in hardware is decided at the external audit; until then the custody
 //! rules below stay as they are and the README makes no hardware claim.
@@ -169,7 +169,7 @@ impl std::fmt::Display for MainnetKeyPolicyViolation {
             Self::ValidatorPqNotInHsm => write!(f, "mainnet validator ML-DSA-65 signing must be performed inside the HSM"),
             Self::LaneKeyMissing => write!(
                 f,
-                "a signing-lane validator announces a BLS and a BPQS-2 key, a work-lane validator an LMS key"
+                "a signing-lane validator announces a BLS and a BUDL key, a work-lane validator an LMS key"
             ),
             Self::LaneKeyForeign => write!(f, "the validator announces a key type its lane does not use"),
         }

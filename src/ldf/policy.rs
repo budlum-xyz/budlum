@@ -34,7 +34,7 @@ pub const FINALITY_POLICY_LDF_V1: u32 = 1;
 pub struct MinimumPolicyRule {
     /// A classical transaction key.
     pub classical: bool,
-    /// A live hash-based transaction key (BPQS-2 or SLH-DSA).
+    /// A live hash-based transaction key (BUDL or SLH-DSA).
     pub live_hash: bool,
     /// An ML-DSA-87 transaction key.
     pub ml_dsa_87: bool,
@@ -162,10 +162,10 @@ pub fn hash_family_of(scheme: SchemeId) -> Option<HashFamily> {
     match scheme {
         SchemeId::SLH_DSA_SHAKE_256S
         | SchemeId::SLH_DSA_SHAKE_256F
-        | SchemeId::BPQS2_L5_H24
-        | SchemeId::BPQS2_L5_H20
-        | SchemeId::BPQS2_L5_H16
-        | SchemeId::BPQS2_L5_H12 => Some(HashFamily::ShakeKeccak),
+        | SchemeId::BUDL_L5_H24
+        | SchemeId::BUDL_L5_H20
+        | SchemeId::BUDL_L5_H16
+        | SchemeId::BUDL_L5_H12 => Some(HashFamily::ShakeKeccak),
         SchemeId::LMS_SHA256_M32_H20_W8 => Some(HashFamily::Sha2),
         _ => None,
     }
@@ -686,7 +686,7 @@ mod tests {
             .register_lane_kind(8, LaneKindClass::StakedQuorum, SchemeId::ED25519.0)
             .is_err());
         assert!(state
-            .register_lane_kind(7, LaneKindClass::StakedQuorum, SchemeId::BPQS2_L5_H24.0)
+            .register_lane_kind(7, LaneKindClass::StakedQuorum, SchemeId::BUDL_L5_H24.0)
             .is_err());
     }
 
