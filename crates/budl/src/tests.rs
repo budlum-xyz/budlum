@@ -390,6 +390,9 @@ fn kat_signature_digest_is_frozen() {
     assert_eq!(hex, KAT_DIGEST);
 }
 
+/// Re-frozen 2026-12-06 for the BPQS-2 -> BUDL rename: the only input that
+/// moved is the domain tags (`BDLM_BPQS2_*` -> `BDLM_BUDL_*`); with the old
+/// tags restored the previous digest `7196be82...e5e2a7` reproduces.
 const KAT_DIGEST: &str = "b5471b4e11de5232a10314dd8fb4f6fdd80751d8a469e0b6ee229c48c539fbac";
 
 /// The account default profile at full size: 4 096 leaves, first and last

@@ -156,8 +156,9 @@ test = false
 doc = false
 bench = false
 
-# WOTS chain-walk refusal safety for BUDL (see the harness
-# header for the two checked properties and the iteration-cost budget).
+# WOTS chain-walk refusal safety for BUDL, the signing-lane signature (see the
+# harness header for the two checked properties and the iteration-cost
+# budget). The `budl_compile*` targets above fuzz BudL, the BudZero language.
 [[bin]]
 name = "budl_wots_reject"
 path = "fuzz_targets/budl_wots_reject.rs"

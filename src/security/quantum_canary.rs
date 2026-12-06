@@ -324,6 +324,8 @@ const BUDL_PUZZLE_PROFILE: budlum_budl::Profile = budlum_budl::Profile::H24;
 /// signature at leaf [`USED_LEAF_INDEX`], era 0, profile `H12`, context
 /// `BDLM/CANARY/V1`. The era master was drawn from the operating system's
 /// random source, used for this one signature and erased; nobody holds it.
+/// Minted again on 2026-12-06 for the BPQS-2 -> BUDL rename (new domain
+/// tags), the same way: a fresh random master and message, one signature.
 const USED_LEAF_RECORD: &[u8] = include_bytes!("canary_used_leaf.bin");
 
 /// The leaf the used-leaf record signed with.
@@ -1699,7 +1701,7 @@ mod tests {
             ),
             (
                 CanaryId::Budl,
-                "386c96083095562d1d3818b01a4b428a3d4072ba96a52fd56abbc59e93077096",
+                "8b6dba3c854e6fb8a9b452e5c3e7becdc03858b639fc3fd59d43c1c20db24d78",
             ),
             (
                 CanaryId::Lms,
@@ -1711,7 +1713,7 @@ mod tests {
             ),
             (
                 CanaryId::BudlUsedLeaf,
-                "7538392be27763ee367368866ed1a05cc78ed0bce91cbd4073c761eab5d99989",
+                "f4427d5964105a2cef83c6bebd016b1f92af59973f427fcb09c0a464dde13aea",
             ),
         ];
         for (id, expected) in pins {
@@ -1728,10 +1730,13 @@ mod tests {
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
         // The set digest moved again when the BUDL, LMS, proof and
-        // used-leaf canaries joined the genesis set.
+        // used-leaf canaries joined the genesis set, and once more with the
+        // BPQS-2 -> BUDL rename (2026-12-06): the labels became `C-BUDL` and
+        // `C-BUDL-LEAF`, and the used-leaf record was minted again under the
+        // new domain tags.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "95763972c17d37e4f704bc37c9920dda8eaed916e66359b4fc2446eccba7de28"
+            "1cf4d1fca65b6cf31da555d4a9a44bbbbe5a5ab08dcea9634f8cf5d3571939a1"
         );
     }
 }

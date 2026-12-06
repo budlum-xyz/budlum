@@ -68,7 +68,7 @@ const CRYPTO_WORDS: &[&str] = &[
     "quantum",
     "ml_dsa",
     "mldsa",
-    "bpqs",
+    "budl",
     "lms",
     "lattice",
     "hybrid",

@@ -51,6 +51,10 @@ Every hashed input is length prefixed and carries a `BDLM_*` domain tag register
 
 ## 4. BUDL
 
+BUDL stands for Block-bound, Use-once, Derived Leaf. It was called BPQS-2 until 2026-12-06; the
+rename changed its domain tags, so nothing signed under the old name verifies under the new one.
+It is not BudL, the BudZero programming language.
+
 * Profiles `0x0411` to `0x0414` (tree heights 24, 20, 16, 12); wire signatures of 2952, 2824,
   2696 and 2568 bytes. One era key per tree; management leaves 0 (ownership) and 1 (handover).
 * The leaf a signature must use is fixed by the leaf map: validator leaves follow the height and

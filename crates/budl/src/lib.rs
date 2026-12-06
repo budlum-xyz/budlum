@@ -19,6 +19,12 @@
 //! `0x0412`), 16 and 12 for accounts (`0x0413`, `0x0414`). Signatures are
 //! 2 952, 2 824, 2 696 and 2 568 bytes.
 //!
+//! The name reads as the three rules above: **B**lock-bound, **U**se-once,
+//! **D**erived **L**eaf. The scheme was called BPQS-2 until 2026-12-06. The
+//! rename moved its domain tags from `BDLM_BPQS2_*` to `BDLM_BUDL_*`, so no
+//! signature, seed or known-answer vector of the old name carries over.
+//! Not to be confused with BudL, the BudZero programming language (`.bud`).
+//!
 //! The security argument is in `SECURITY-ARGUMENT.md`. It is written as an
 //! obligation: the reduction is adapted from the published line for the
 //! XMSS layer of FIPS 205 and has not been reviewed.

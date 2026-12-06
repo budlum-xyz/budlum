@@ -1315,7 +1315,7 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Both crates carry their own lock file and are not members of the root
     # package, so `cargo test --lib` at the root never runs their tests. Without this
-    # job a break in the note packing code or in the BUDL crate stays green.
+    # job a break in the note packing code or in the BUDL signature crate stays green.
     name: Standalone crates (budl, note-packing)
     runs-on: ubuntu-latest
     timeout-minutes: 45

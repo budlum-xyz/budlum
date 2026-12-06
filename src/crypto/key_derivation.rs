@@ -30,7 +30,7 @@
 //! R              = SHAKE256("BDLM_KDF_ROOT_KEY_V2" || root_entropy || NFKD(root_password), 64)
 //! seed_ed(a)     = SHAKE256("BDLM_KDF_ED25519_V1"    || T || u32 a || u32 0, 32)
 //! xi_mldsa87(a)  = SHAKE256("BDLM_KDF_MLDSA87_V1"    || T || u32 a || u32 0, 32)
-//! era_budl(a,d) = SHAKE256("BDLM_KDF_BUDL_V1"      || T || u32 a || u32 d, 32)
+//! era_budl(a,d)  = SHAKE256("BDLM_KDF_BUDL_V1"       || T || u32 a || u32 d, 32)
 //! seed_tx_slh(a) = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || T || u32 a || u32 1, 96)
 //! seed_root(a)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || R || u32 a || u32 0, 96)
 //! ```

@@ -7,7 +7,8 @@ standard or from a computation the tests in this crate repeat), ASSUMED
 
 ## 1. Construction
 
-BUDL is one tree of the XMSS layer of FIPS 205 (SLH-DSA), SHAKE-256
+BUDL (Block-bound, Use-once, Derived Leaf; called BPQS-2 until
+2026-12-06) is one tree of the XMSS layer of FIPS 205 (SLH-DSA), SHAKE-256
 instantiation, category 5 parameters: `n = 32`, `lg_w = 4`, `len1 = 64`,
 `len2 = 3`, `len = 67`. The functions `F`, `H`, `T_l`, `PRF` and the
 32-byte address `ADRS` are used exactly as section 11.1 of the standard
