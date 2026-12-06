@@ -206,6 +206,63 @@ pub enum LdfError {
     Lane(LaneError),
 }
 
+/// The certificate part of a block, as the certificate rule reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockCertificateView<'a> {
+    /// The chain id.
+    pub chain_id: u64,
+    /// The block height.
+    pub height: u64,
+    /// The header's `ldf_certificate_digest`.
+    pub digest: Option<[u8; 32]>,
+    /// The certificate in the body.
+    pub certificate: Option<&'a LdfCertificate>,
+}
+
+/// Why the certificate a block carries was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockCertificateError {
+    /// The header digest and the body certificate do not match (or only one
+    /// of them is present).
+    DigestMismatch,
+    /// The certificate is for another chain.
+    WrongChain,
+    /// The certificate's height is not a checkpoint height.
+    NotACheckpoint(u64),
+    /// The block is not within the certificate window of the checkpoint:
+    /// after the checkpoint and at most
+    /// [`params::CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints later.
+    OutsideWindow { checkpoint: u64, height: u64 },
+    /// The certificate names a block the chain does not hold at its height.
+    UnknownCheckpoint(u64),
+    /// The LDF state refused the certificate.
+    Ldf(LdfError),
+}
+
+impl std::fmt::Display for BlockCertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DigestMismatch => {
+                write!(
+                    f,
+                    "the header's LDF certificate digest does not match the body"
+                )
+            }
+            Self::WrongChain => write!(f, "the LDF certificate is for another chain"),
+            Self::NotACheckpoint(h) => write!(f, "LDF certificate height {h} is not a checkpoint"),
+            Self::OutsideWindow { checkpoint, height } => write!(
+                f,
+                "block {height} is outside the certificate window of checkpoint {checkpoint}"
+            ),
+            Self::UnknownCheckpoint(h) => write!(
+                f,
+                "the LDF certificate names another block than the chain holds at {h}"
+            ),
+            Self::Ldf(e) => write!(f, "LDF certificate refused: {e:?}"),
+        }
+    }
+}
+
 /// The lock fields a producer writes into the next header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderLockFields {
@@ -290,6 +347,75 @@ impl LdfState {
     /// Note a checkpoint that passed without a certificate (feeds the leak).
     pub fn note_missed_checkpoint(&mut self) {
         self.checkpoints_without_quorum = self.checkpoints_without_quorum.saturating_add(1);
+    }
+
+    /// Apply the certificate rule of one block.
+    ///
+    /// A block carries at most one LDF certificate, in its body, and the
+    /// header commits its digest. The certificate must be the next of the
+    /// certificate chain, for a checkpoint block this chain holds, and the
+    /// block must come after that checkpoint and at most
+    /// [`params::CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints later: a
+    /// checkpoint's certificate digest is in a header within two checkpoints
+    /// or never. At every checkpoint block the window of the checkpoint that
+    /// many checkpoints back closes; if that checkpoint is still not final,
+    /// it counts as missed (the leak counts from there).
+    ///
+    /// `checkpoint_hash(h)` is the hash of the block at height `h` of the
+    /// chain the block extends. Returns the digest of the recorded
+    /// certificate, if the block carries one.
+    ///
+    /// # Errors
+    ///
+    /// [`BlockCertificateError`].
+    pub fn apply_block_certificate(
+        &mut self,
+        work_lane: &mut WorkLaneState,
+        view: &BlockCertificateView<'_>,
+        checkpoint_hash: impl Fn(u64) -> Option<[u8; 32]>,
+    ) -> Result<Option<[u8; 32]>, BlockCertificateError> {
+        let p = params::LdfParams::for_chain(view.chain_id);
+        let window = p
+            .checkpoint_blocks
+            .saturating_mul(params::CERTIFICATE_WINDOW_CHECKPOINTS);
+        let recorded = match (view.certificate, view.digest) {
+            (None, None) => None,
+            (Some(cert), Some(digest)) => {
+                if cert.digest() != digest {
+                    return Err(BlockCertificateError::DigestMismatch);
+                }
+                let checkpoint = cert.subject.height;
+                if cert.subject.chain_id != view.chain_id {
+                    return Err(BlockCertificateError::WrongChain);
+                }
+                if checkpoint == 0 || !p.is_checkpoint(checkpoint) {
+                    return Err(BlockCertificateError::NotACheckpoint(checkpoint));
+                }
+                if checkpoint >= view.height || view.height > checkpoint.saturating_add(window) {
+                    return Err(BlockCertificateError::OutsideWindow {
+                        checkpoint,
+                        height: view.height,
+                    });
+                }
+                if checkpoint_hash(checkpoint) != Some(cert.subject.block_hash) {
+                    return Err(BlockCertificateError::UnknownCheckpoint(checkpoint));
+                }
+                Some(
+                    self.apply_certificate(cert, work_lane, p.finality_policy_id)
+                        .map_err(BlockCertificateError::Ldf)?,
+                )
+            }
+            _ => return Err(BlockCertificateError::DigestMismatch),
+        };
+        if view.height > 0 && p.is_checkpoint(view.height) {
+            if let Some(closing) = view.height.checked_sub(window) {
+                let can_certify = !self.lane_a.is_empty() && !self.committee.is_empty();
+                if closing > 0 && closing > self.final_height && can_certify {
+                    self.note_missed_checkpoint();
+                }
+            }
+        }
+        Ok(recorded)
     }
 
     /// Verify and take the deep lock `lock`.
@@ -1195,12 +1321,90 @@ mod tests {
                     key: m.key.clone(),
                     hcle_commitment: [0; 32],
                     last_leaf: None,
+                    recent_leaves: Vec::new(),
                     work_credit: 0,
                     joined_epoch: 0,
                 },
             );
         }
         (s, w)
+    }
+
+    #[test]
+    fn a_block_carries_the_next_certificate_within_two_checkpoints() {
+        let mut l = lanes(3);
+        let (mut s, mut w) = state_with(&l);
+        let iv = params::LdfParams::for_chain(1).checkpoint_blocks;
+        let cert = {
+            let sub = subject(&l, iv, 1);
+            certify(&mut l, sub, 2, 2)
+        };
+        let d = cert.digest();
+        let at_iv = |h: u64| (h == iv).then_some([1u8; 32]);
+        fn view(
+            height: u64,
+            certificate: Option<&LdfCertificate>,
+            digest: Option<[u8; 32]>,
+        ) -> BlockCertificateView<'_> {
+            BlockCertificateView {
+                chain_id: 1,
+                height,
+                digest,
+                certificate,
+            }
+        }
+        // The header digest and the body travel together and match.
+        assert_eq!(
+            s.apply_block_certificate(&mut w, &view(iv + 1, None, Some(d)), at_iv),
+            Err(BlockCertificateError::DigestMismatch)
+        );
+        assert_eq!(
+            s.apply_block_certificate(&mut w, &view(iv + 1, Some(&cert), Some([0; 32])), at_iv),
+            Err(BlockCertificateError::DigestMismatch)
+        );
+        // Not on the checkpoint block itself, not past two checkpoints.
+        assert!(matches!(
+            s.apply_block_certificate(&mut w, &view(iv, Some(&cert), Some(d)), at_iv),
+            Err(BlockCertificateError::OutsideWindow { .. })
+        ));
+        assert!(matches!(
+            s.apply_block_certificate(&mut w, &view(3 * iv + 1, Some(&cert), Some(d)), at_iv),
+            Err(BlockCertificateError::OutsideWindow { .. })
+        ));
+        // A certificate of another block at that height is refused.
+        assert_eq!(
+            s.apply_block_certificate(&mut w, &view(iv + 1, Some(&cert), Some(d)), |_| Some(
+                [9; 32]
+            )),
+            Err(BlockCertificateError::UnknownCheckpoint(iv))
+        );
+        assert_eq!(s.final_height, 0);
+        // The last block of the window takes it.
+        assert_eq!(
+            s.apply_block_certificate(&mut w, &view(3 * iv, Some(&cert), Some(d)), at_iv),
+            Ok(Some(d))
+        );
+        assert_eq!(s.final_height, iv);
+        assert_eq!(s.checkpoints_without_quorum, 0);
+        // Checkpoint 2·iv gets no certificate: its window closes at 4·iv,
+        // where it counts as missed, and a later certificate is refused.
+        s.apply_block_certificate(&mut w, &view(4 * iv, None, None), at_iv)
+            .unwrap();
+        assert_eq!(s.checkpoints_without_quorum, 1);
+        let late = {
+            let mut sub = subject(&l, 2 * iv, 2);
+            sub.prev_certificate = d;
+            certify(&mut l, sub, 2, 2)
+        };
+        assert!(matches!(
+            s.apply_block_certificate(
+                &mut w,
+                &view(4 * iv + 1, Some(&late), Some(late.digest())),
+                |h| (h == 2 * iv).then_some([2; 32])
+            ),
+            Err(BlockCertificateError::OutsideWindow { .. })
+        ));
+        assert_eq!(s.final_height, iv);
     }
 
     #[test]

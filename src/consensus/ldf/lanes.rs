@@ -240,13 +240,24 @@ pub struct WorkMember {
     pub key: LaneKey,
     /// The head of its SHA-256 HCLE chain; each lock it leads opens one link.
     pub hcle_commitment: [u8; 32],
-    /// The last LMS leaf the chain accepted from it.
+    /// The highest LMS leaf the chain accepted from it.
     pub last_leaf: Option<u32>,
+    /// The other leaves accepted within [`LEAF_REORDER_WINDOW`] below
+    /// `last_leaf`, ascending. A lock and a checkpoint attestation of one
+    /// member are signed at about the same time but land in blocks in
+    /// either order, so a leaf a little below the highest is still taken
+    /// once.
+    #[serde(default)]
+    pub recent_leaves: Vec<u32>,
     /// Work credit earned by locks and attestations.
     pub work_credit: u128,
     /// The epoch it joined.
     pub joined_epoch: u64,
 }
+
+/// How far below a member's highest accepted LMS leaf another leaf of it
+/// is still taken (once).
+pub const LEAF_REORDER_WINDOW: u32 = 64;
 
 /// A member that left the work lane, waiting for its bond.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +343,7 @@ impl WorkLaneState {
                 key,
                 hcle_commitment,
                 last_leaf: None,
+                recent_leaves: Vec::new(),
                 work_credit: 0,
                 joined_epoch: epoch,
             },
@@ -339,26 +351,44 @@ impl WorkLaneState {
         Ok(())
     }
 
-    /// Accept LMS leaf `leaf` from `member`: it must be above the last one.
+    /// Accept LMS leaf `leaf` from `member`: once only, and either above
+    /// the highest leaf taken so far or within [`LEAF_REORDER_WINDOW`] below
+    /// it.
     ///
     /// # Errors
     ///
-    /// [`LaneError::Unknown`] or [`LaneError::LeafReused`].
+    /// [`LaneError::Unknown`] or [`LaneError::LeafReused`] for a leaf taken
+    /// before or too far below the highest.
     pub fn accept_leaf(&mut self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
         let m = self
             .members
             .get_mut(member)
             .ok_or(LaneError::Unknown(*member))?;
-        if let Some(last) = m.last_leaf {
-            if leaf <= last {
+        match m.last_leaf {
+            None => m.last_leaf = Some(leaf),
+            Some(last) if leaf > last => {
+                m.recent_leaves.push(last);
+                m.last_leaf = Some(leaf);
+            }
+            Some(last)
+                if leaf != last
+                    && last - leaf < LEAF_REORDER_WINDOW
+                    && m.recent_leaves.binary_search(&leaf).is_err() =>
+            {
+                let at = m.recent_leaves.partition_point(|l| *l < leaf);
+                m.recent_leaves.insert(at, leaf);
+            }
+            Some(last) => {
                 return Err(LaneError::LeafReused {
                     member: *member,
                     last,
                     got: leaf,
-                });
+                })
             }
         }
-        m.last_leaf = Some(leaf);
+        if let Some(last) = m.last_leaf {
+            m.recent_leaves.retain(|l| last - *l < LEAF_REORDER_WINDOW);
+        }
         Ok(())
     }
 
@@ -434,6 +464,10 @@ impl WorkLaneState {
                     }),
                     &m.work_credit.to_le_bytes(),
                     &m.joined_epoch.to_le_bytes(),
+                    &m.recent_leaves
+                        .iter()
+                        .flat_map(|l| l.to_le_bytes())
+                        .collect::<Vec<u8>>(),
                 ]),
             );
         }
@@ -719,6 +753,23 @@ mod tests {
             w.accept_leaf(&[2; 32], 3),
             Err(LaneError::LeafReused { .. })
         ));
+        // A leaf a little below the highest lands once (a lock and an
+        // attestation signed close together, carried in either order).
+        w.accept_leaf(&[2; 32], 2).unwrap();
+        assert!(matches!(
+            w.accept_leaf(&[2; 32], 2),
+            Err(LaneError::LeafReused { .. })
+        ));
+        assert!(matches!(
+            w.accept_leaf(&[2; 32], 0),
+            Err(LaneError::LeafReused { .. })
+        ));
+        w.accept_leaf(&[2; 32], 2 + LEAF_REORDER_WINDOW).unwrap();
+        assert!(matches!(
+            w.accept_leaf(&[2; 32], 1),
+            Err(LaneError::LeafReused { .. })
+        ));
+        assert_eq!(w.members[&[2; 32]].recent_leaves, vec![3]);
     }
 
     #[test]

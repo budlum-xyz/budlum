@@ -882,6 +882,8 @@ impl GenesisConfig {
                 self.chain_id,
             ),
             claim_frame: None,
+            ldf_certificate_digest: None,
+            ldf_certificate: None,
         };
 
         block.tx_root = block.calculate_tx_root();

@@ -4377,13 +4377,7 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_fixed(out, root);
             put_u64(out, *entry_count);
         }
-        SettlementTx::LdfCertificate(cert) => {
-            put_u8(out, 12);
-            let bytes = cert
-                .to_wire()
-                .unwrap_or_else(|_| b"budlum/ldf-certificate/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
-        }
+        // Tag 12 carried LDF certificates; they travel in the block body now.
         SettlementTx::DeepLock(lock) => {
             put_u8(out, 13);
             let bytes = bincode::serialize(lock.as_ref())

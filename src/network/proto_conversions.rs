@@ -89,6 +89,9 @@ fn decode_lock_fields(
 /// Ceiling for one encoded block lock: the fixed fields and an LMS H10
 /// signature, with room to spare.
 const MAX_BLOCK_LOCK_BYTES: usize = 16 * 1024;
+/// The most attestations (both lanes) of the LDF certificate a block
+/// carries; the decode bound follows from it.
+const MAX_BLOCK_LDF_MEMBERS: usize = crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS;
 const MAX_SLASHING_REPORT_BYTES: usize = crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
 
 /// Encode the seat participation record for the wire. Absent stays absent.
@@ -2270,6 +2273,10 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
+            ldf_certificate_digest: header
+                .ldf_certificate_digest
+                .map(Vec::from)
+                .unwrap_or_default(),
             producer_public_key: header.producer_public_key.clone(),
             slashing_reports: header
                 .slashing_reports
@@ -2362,6 +2369,10 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
                 "block header seat_participation",
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block header frame_hash")?,
+            ldf_certificate_digest: decode_optional_hash32(
+                proto.ldf_certificate_digest,
+                "block header ldf_certificate_digest",
+            )?,
         })
     }
 }
@@ -2415,6 +2426,15 @@ impl From<&Block> for pb::ProtoBlock {
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
+            ldf_certificate_digest: block
+                .ldf_certificate_digest
+                .map(Vec::from)
+                .unwrap_or_default(),
+            ldf_certificate: block
+                .ldf_certificate
+                .as_ref()
+                .and_then(|c| c.to_wire().ok())
+                .unwrap_or_default(),
             claim_frame: block
                 .claim_frame
                 .as_ref()
@@ -2504,6 +2524,17 @@ impl TryFrom<pb::ProtoBlock> for Block {
                 .map_err(|e| format!("Invalid block parent_lock: {e}"))?,
             )
         };
+        let ldf_certificate = if proto.ldf_certificate.is_empty() {
+            None
+        } else {
+            Some(Box::new(
+                crate::consensus::ldf::certificate::LdfCertificate::from_wire(
+                    &proto.ldf_certificate,
+                    MAX_BLOCK_LDF_MEMBERS,
+                )
+                .map_err(|e| format!("Invalid block ldf_certificate: {e}"))?,
+            ))
+        };
 
         Ok(Self {
             index: proto.index,
@@ -2542,6 +2573,11 @@ impl TryFrom<pb::ProtoBlock> for Block {
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block frame_hash")?,
             claim_frame: crate::aggregation::chain::decode_wire_frame(&proto.claim_frame)?,
+            ldf_certificate_digest: decode_optional_hash32(
+                proto.ldf_certificate_digest,
+                "block ldf_certificate_digest",
+            )?,
+            ldf_certificate,
         })
     }
 }

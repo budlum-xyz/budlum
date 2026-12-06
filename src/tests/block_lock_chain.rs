@@ -1,16 +1,20 @@
-//! Locked blocks end to end (T0).
+//! Locked blocks and certified checkpoints end to end (T0 and T1).
 //!
 //! A node that leads the lane B lock order locks its own tip; the next block
 //! carries that lock over its parent, writes the lock hash and the ladder
 //! step into its header, and a follower that holds no lane key accepts the
-//! chain by verifying every lock against its own state.
+//! chain by verifying every lock against its own state. Once both lanes
+//! attest a checkpoint, the next block carries its LDF certificate and every
+//! node raises `final_height` from it.
 
 use std::sync::Arc;
 
 use budlum_bpqs::lms::LmsHeight;
 
 use crate::chain::blockchain::Blockchain;
-use crate::consensus::ldf::lanes::{committee_set, select_committee, WorkHcleChain, MIN_WORK_BOND};
+use crate::consensus::ldf::lanes::{
+    committee_set, select_committee, LaneMember, WorkHcleChain, MIN_WORK_BOND,
+};
 use crate::consensus::ldf::lock::LaneFlags;
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::LaneSigner;
@@ -48,6 +52,15 @@ fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
     blockchain.state.validators.insert(pubkey, validator);
 
     let settlement = &mut blockchain.state.settlement;
+    settlement
+        .ldf
+        .lane_a
+        .insert(LaneMember {
+            id: pubkey.0,
+            weight: 1000,
+            key: keys.lane_signer(DEV).unwrap().key(),
+        })
+        .unwrap();
     let lane_a = settlement.ldf.lane_a.clone();
     settlement
         .work_lane
@@ -126,4 +139,80 @@ fn a_block_whose_lock_was_swapped_for_a_forged_one_is_refused() {
     assert!(follower.validate_and_add_block(second.clone()).is_err());
     second.hash = second.calculate_hash();
     assert!(follower.validate_and_add_block(second).is_err());
+}
+
+#[test]
+fn a_checkpoint_certificate_rides_in_the_next_block_and_raises_final_height() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    let mut blocks = Vec::new();
+    for _ in 0..interval {
+        blocks.push(leader.produce_block(producer).unwrap());
+    }
+    let checkpoint = blocks.last().unwrap().clone();
+    assert_eq!(checkpoint.index, interval);
+    assert!(checkpoint.ldf_certificate.is_none());
+
+    // Lane A attests in this node's precommit, lane B on its own; the round
+    // gathers the certificate.
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let gathered = leader
+        .get_ldf_certificate(interval)
+        .expect("both lanes attested the checkpoint");
+
+    let next = leader.produce_block(producer).unwrap();
+    let carried = next
+        .ldf_certificate
+        .as_deref()
+        .expect("the next block carries the certificate");
+    assert_eq!(*carried, gathered);
+    assert_eq!(next.ldf_certificate_digest, Some(gathered.digest()));
+    let ldf = &leader.state.settlement.ldf;
+    assert_eq!(ldf.final_height, interval);
+    assert_eq!(ldf.last_certificate, gathered.digest());
+    blocks.push(next);
+
+    // The block after carries none: the certificate is recorded once.
+    let after = leader.produce_block(producer).unwrap();
+    assert!(after.ldf_certificate.is_none());
+    blocks.push(after);
+
+    for block in &blocks {
+        follower
+            .validate_and_add_block(block.clone())
+            .unwrap_or_else(|e| panic!("follower refused block {}: {e}", block.index));
+    }
+    assert_eq!(follower.state.settlement.ldf.final_height, interval);
+    assert_eq!(
+        follower.state.settlement.ldf.last_certificate,
+        gathered.digest()
+    );
+}
+
+#[test]
+fn a_block_whose_certificate_was_dropped_from_the_body_is_refused() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        let block = leader.produce_block(producer).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+    }
+    let checkpoint = leader.chain[usize::try_from(interval).unwrap()].clone();
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let mut next = leader.produce_block(producer).unwrap();
+    assert!(next.ldf_certificate.is_some());
+    // The header still commits the digest; the body no longer holds it.
+    next.ldf_certificate = None;
+    assert!(follower.validate_and_add_block(next).is_err());
+    assert_eq!(follower.state.settlement.ldf.final_height, 0);
 }

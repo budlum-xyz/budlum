@@ -23,6 +23,11 @@ pub const DEEP_LOCK_INTERVAL_SECS: u64 = 3_600;
 /// Validators each lane needs at the network launch.
 pub const MIN_LANE_VALIDATORS: usize = 8;
 
+/// Checkpoints within which a checkpoint's LDF certificate digest must
+/// appear in a block header. A certificate carried later is refused, and the
+/// checkpoint counts as missed.
+pub const CERTIFICATE_WINDOW_CHECKPOINTS: u64 = 2;
+
 /// The LDF parameters of one network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LdfParams {

@@ -102,6 +102,12 @@ pub struct BlockHeader {
     /// another chain.
     #[serde(default)]
     pub frame_hash: Option<[u8; 32]>,
+    /// The digest of the LDF certificate the block carries
+    /// ([`crate::consensus::ldf::certificate::LdfCertificate::digest`]). A
+    /// checkpoint's certificate digest must appear in a header within two
+    /// checkpoints. Folded into the block hash when present.
+    #[serde(default)]
+    pub ldf_certificate_digest: Option<[u8; 32]>,
 }
 
 /// Stand-in bytes hashed when slashing evidence cannot be serialized.
@@ -135,6 +141,7 @@ struct BlockPreimage<'a> {
     witness_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
+    ldf_certificate_digest: Option<&'a [u8; 32]>,
 }
 
 /// The lock fields of the header, as they enter the hash.
@@ -267,6 +274,11 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         fields.push(b"BDLM_BLOCK_FRAME_HASH_V1");
         fields.push(frame_hash.as_slice());
     }
+    // Tagged and folded only when present: most blocks carry no certificate.
+    if let Some(digest) = &p.ldf_certificate_digest {
+        fields.push(b"BDLM_BLOCK_LDF_CERT_V1");
+        fields.push(digest.as_slice());
+    }
     hash_fields_bytes(&fields)
 }
 
@@ -303,6 +315,7 @@ impl BlockHeader {
             witness_root: block.witness_root,
             seat_participation: block.seat_participation.clone(),
             frame_hash: block.frame_hash,
+            ldf_certificate_digest: block.ldf_certificate_digest,
         }
     }
 
@@ -343,6 +356,7 @@ impl BlockHeader {
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
+            ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
         })
     }
 
@@ -457,6 +471,16 @@ pub struct Block {
     /// commits to it through `parent_lock_hash`.
     #[serde(default)]
     pub parent_lock: Option<crate::consensus::ldf::lock::BlockLock>,
+    /// The digest of the LDF certificate the block carries (see
+    /// [`BlockHeader::ldf_certificate_digest`]).
+    #[serde(default)]
+    pub ldf_certificate_digest: Option<[u8; 32]>,
+    /// The LDF certificate the block carries: the next one of the
+    /// certificate chain, for a checkpoint at most two checkpoints back. Part
+    /// of the body; the header commits to it through
+    /// `ldf_certificate_digest`.
+    #[serde(default)]
+    pub ldf_certificate: Option<Box<crate::consensus::ldf::certificate::LdfCertificate>>,
 }
 
 impl Block {
@@ -511,6 +535,8 @@ impl Block {
             frame_hash: None,
             claim_frame: None,
             parent_lock: None,
+            ldf_certificate_digest: None,
+            ldf_certificate: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
@@ -733,6 +759,7 @@ impl Block {
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
+            ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
         })
     }
     pub fn sign(&mut self, keypair: &KeyPair) {

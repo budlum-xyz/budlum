@@ -548,6 +548,9 @@ message ProtoBlockHeader {
     bytes frame_hash = 22;
     // Block lock fields. All of them enter the block hash.
     ProtoBlockLockFields lock_fields = 23;
+    // Digest of the LDF certificate the block carries. Empty when it carries
+    // none.
+    bytes ldf_certificate_digest = 24;
 }
 
 // The block lock fields of a header: lane A's proposal commitment, the
@@ -617,6 +620,12 @@ message ProtoBlock {
     // The lane B lock over the parent block, bincode-encoded. Empty when the
     // block carries none.
     bytes parent_lock = 28;
+    // Digest of the LDF certificate the block carries. Empty when it carries
+    // none.
+    bytes ldf_certificate_digest = 29;
+    // The LDF certificate in its wire encoding. Empty when the block carries
+    // none.
+    bytes ldf_certificate = 30;
 }
 
 

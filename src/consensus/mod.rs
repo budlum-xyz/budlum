@@ -284,6 +284,11 @@ fn round_affordable_from_anchor(anchor_ms: u128, now_ms: u128) -> u64 {
 /// above this one (JSON), or gossip starts admitting blocks every validator
 /// then refuses.
 pub const MAX_BLOCK_SIZE: usize = 1_000_000;
+
+/// The most attestations (both lanes together) of the LDF certificate one
+/// block carries. The certificate is bounded by its wire size for this count,
+/// apart from [`MAX_BLOCK_SIZE`].
+pub const MAX_BLOCK_LDF_ATTESTATIONS: usize = 2_048;
 /// Largest single slashing-evidence entry a block may carry.
 ///
 /// Enforced where evidence is admitted (`submit_slashing_evidence`), where it
@@ -498,6 +503,30 @@ pub trait ConsensusEngine: Send + Sync {
                 block.transactions.len()
             )));
         }
+        // The LDF certificate the block carries is bounded on its own (its
+        // wire size, by the attestation count), not against the
+        // transactions: a large lane A set must not crowd them out or make
+        // a block unbuildable.
+        let without_certificate;
+        let block = if let Some(cert) = &block.ldf_certificate {
+            let wire = cert.to_wire().map_err(|e| {
+                ConsensusError(format!("Failed to encode the block's LDF certificate: {e}"))
+            })?;
+            let limit =
+                crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_BLOCK_LDF_ATTESTATIONS);
+            if wire.len() > limit {
+                return Err(ConsensusError(format!(
+                    "LDF certificate too large. Max: {limit} bytes, Got: {} bytes",
+                    wire.len()
+                )));
+            }
+            let mut b = block.clone();
+            b.ldf_certificate = None;
+            without_certificate = b;
+            &without_certificate
+        } else {
+            block
+        };
         // A silent empty serialization would let an oversized block pass
         // This size check. Surface the error instead of defaulting to empty.
         let serialized = serde_json::to_vec(block).map_err(|e| {

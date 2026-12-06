@@ -4179,6 +4179,51 @@ impl Blockchain {
             .map(|_| lock.clone())
     }
 
+    /// The LDF certificate the block at `index` carries: the lowest one this
+    /// node holds that continues the chain's certificate chain, names the
+    /// checkpoint block this chain holds, sits within the certificate window
+    /// and verifies against the current lanes.
+    fn take_block_certificate(&self, index: u64) -> Option<LdfCertificate> {
+        let ldf = &self.state.settlement.ldf;
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let window = params
+            .checkpoint_blocks
+            .saturating_mul(crate::consensus::ldf::params::CERTIFICATE_WINDOW_CHECKPOINTS);
+        let first = index
+            .saturating_sub(window)
+            .max(ldf.final_height.saturating_add(1));
+        let mut candidates: Vec<LdfCertificate> = self
+            .verified_ldf_certificates
+            .range(first..index)
+            .map(|(_, cert)| cert.clone())
+            .collect();
+        if candidates.is_empty() {
+            if let Some(store) = &self.storage {
+                let mut height = first.div_ceil(params.checkpoint_blocks.max(1))
+                    * params.checkpoint_blocks.max(1);
+                while height < index && height > 0 {
+                    if let Ok(Some(cert)) = store.get_ldf_certificate(height) {
+                        candidates.push(cert);
+                    }
+                    height = height.saturating_add(params.checkpoint_blocks.max(1));
+                }
+            }
+        }
+        candidates.into_iter().find(|cert| {
+            let height = cert.subject.height;
+            cert.subject.chain_id == self.chain_id
+                && cert.subject.prev_certificate == ldf.last_certificate
+                && !ldf.certificates.contains_key(&height)
+                && self
+                    .chain
+                    .get(usize::try_from(height).unwrap_or(usize::MAX))
+                    .is_some_and(|b| b.hash == cert.block_hash_hex())
+                && cert
+                    .verify(&ldf.lane_a, &ldf.committee, params.finality_policy_id)
+                    .is_ok()
+        })
+    }
+
     /// Whether a checkpoint needs its LDF certificate to finalize: always on
     /// testnet and mainnet, and on any chain whose state holds both lane sets.
     /// A devnet without lane sets finalizes on the BLS certificate alone.
@@ -4197,8 +4242,8 @@ impl Blockchain {
     /// state (two thirds of lane A weight and two thirds of the lane B
     /// committee, each lane in its own hash family) and must name the
     /// checkpoint block this node holds. A verified certificate is kept and
-    /// persisted; the proposer carries it on chain
-    /// ([`crate::settlement::SettlementTx::LdfCertificate`]).
+    /// persisted; a proposer carries it on chain in the body of its next
+    /// block, its digest in the header (`ldf_certificate_digest`).
     ///
     /// # Errors
     ///
@@ -5769,6 +5814,35 @@ impl Blockchain {
             }
             _ => None,
         };
+        // The certificate rule (T1): the next certificate of the chain, for a
+        // checkpoint of this chain at most two checkpoints back, recorded
+        // before the lanes may hand over.
+        let certificate_view = crate::consensus::ldf::BlockCertificateView {
+            chain_id: block.chain_id,
+            height: block.index,
+            digest: block.ldf_certificate_digest,
+            certificate: block.ldf_certificate.as_deref(),
+        };
+        let settlement = &mut state.settlement;
+        if let Some(digest) = settlement
+            .ldf
+            .apply_block_certificate(&mut settlement.work_lane, &certificate_view, |height| {
+                let held = preceding_chain
+                    .get(usize::try_from(height).ok()?)
+                    .filter(|b| b.index == height)?;
+                hex::decode(&held.hash)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            })
+            .map_err(|e| e.to_string())?
+        {
+            info!(
+                height = block.index,
+                final_height = state.settlement.ldf.final_height,
+                digest = %hex::encode(digest),
+                "LDF certificate recorded"
+            );
+        }
         // The lanes hand over at an epoch boundary once the checkpoint that
         // committed them is LDF-final; slashed work bonds burn after their
         // delay at the same boundary.
@@ -6266,6 +6340,12 @@ impl Blockchain {
         block.next_validator_set_hash = fields.next_validator_set_hash;
         block.next_lane_set_root = fields.next_lane_set_root;
         block.hub_echo = None;
+        // The certificate (T1): the next LDF certificate of the chain this
+        // node holds, carried in the body, its digest in the header.
+        if let Some(cert) = self.take_block_certificate(block.index) {
+            block.ldf_certificate_digest = Some(cert.digest());
+            block.ldf_certificate = Some(Box::new(cert));
+        }
 
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut committed_state, unfrozen_domains) = match Self::apply_block_effects_with_unfreezes(

@@ -187,6 +187,7 @@ mod tests {
             hub_echo: None,
             next_validator_set_hash: None,
             next_lane_set_root: None,
+            ldf_certificate_digest: None,
         };
         let enc = encode_block_header(&header);
         assert!(!enc.is_empty());
