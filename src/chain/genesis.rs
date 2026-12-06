@@ -55,6 +55,12 @@ pub struct BootstrapDomainConfig {
     /// The launch ceremony replaces them with real institutional addresses.
     #[serde(default)]
     pub poa_authorities: Vec<String>,
+    /// The validator addresses of a BFT domain (only for a BFT domain). The
+    /// ceremony names them; their set hash becomes the domain's registered
+    /// validator set, so the domain's quorum proofs verify from genesis. An
+    /// empty list leaves the set unregistered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bft_validators: Vec<String>,
 }
 
 impl BootstrapDomainConfig {
@@ -80,6 +86,7 @@ impl BootstrapDomainConfig {
                 bridge_enabled: true,
                 min_confirmations: 6,
                 poa_authorities: vec![],
+                bft_validators: vec![],
             },
             Self {
                 id: 2,
@@ -88,6 +95,7 @@ impl BootstrapDomainConfig {
                 bridge_enabled: true,
                 min_confirmations: 1,
                 poa_authorities: vec![],
+                bft_validators: vec![],
             },
             Self {
                 id: 3,
@@ -96,6 +104,7 @@ impl BootstrapDomainConfig {
                 bridge_enabled: true,
                 min_confirmations: 1,
                 poa_authorities: vec![],
+                bft_validators: vec![],
             },
             // PoA domain: placeholder authority adresleri (politika:
             // Start with a placeholder; the launch ceremony turns these into
@@ -114,8 +123,82 @@ impl BootstrapDomainConfig {
                     "0x0000000000000000000000000000000000000000000000000000000000000AA3"
                         .to_string(),
                 ],
+                bft_validators: vec![],
             },
         ]
+    }
+
+    /// The testnet topology: the hub runs both lanes, and four domains run
+    /// beside it, `PoW` (1), `PoS` (2), BFT (3) and `PoA` (4). The `PoW`, BFT
+    /// and `PoA` domains are the echo domains: each writes the hub's LDF
+    /// checkpoint into its own blocks, under its own finality family. The
+    /// `PoS` domain runs the hub's own engine and echoes nothing.
+    ///
+    /// The ceremony names the four `PoA` authorities and the four BFT
+    /// validators; the template carries none, so a `PoA` domain without a
+    /// ceremony set starts frozen and a BFT domain without one finalizes
+    /// nothing.
+    #[must_use]
+    pub fn testnet_defaults() -> Vec<Self> {
+        let mut domains = Self::mainnet_defaults();
+        for domain in &mut domains {
+            domain.poa_authorities.clear();
+            domain.bft_validators.clear();
+        }
+        domains
+    }
+}
+
+/// One genesis member of the work lane (lane B): the account, its LMS key
+/// and the head of its HCLE chain. Every genesis member is bonded with the
+/// genesis validator stake, drawn from the ecosystem share like a
+/// validator's, so the two lanes start with the same weight per seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisWorkMember {
+    /// The member's account address; its bytes are the member id.
+    pub address: Address,
+    /// The member's lane B key (LMS over SHA-256), hex.
+    pub lane_key: String,
+    /// The head of the member's HCLE chain, hex (32 bytes).
+    pub hcle_commitment: String,
+}
+
+impl GenesisWorkMember {
+    /// The decoded key and HCLE head.
+    ///
+    /// # Errors
+    ///
+    /// A key or head that is not hex, a key that does not decode or is not
+    /// a lane B key, or a head that does not hold 32 bytes.
+    pub fn decode(&self) -> Result<(crate::consensus::ldf::sig::LaneKey, [u8; 32]), String> {
+        let raw = hex::decode(self.lane_key.trim().trim_start_matches("0x"))
+            .map_err(|_| format!("the lane key of work member {} is not hex", self.address))?;
+        let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&raw).map_err(|e| {
+            format!(
+                "the lane key of work member {} does not decode: {e:?}",
+                self.address
+            )
+        })?;
+        if key.lane() != crate::consensus::ldf::sig::Lane::B {
+            return Err(format!(
+                "work member {} names a lane A key; lane B takes LMS keys",
+                self.address
+            ));
+        }
+        let head =
+            hex::decode(self.hcle_commitment.trim().trim_start_matches("0x")).map_err(|_| {
+                format!(
+                    "the HCLE commitment of work member {} is not hex",
+                    self.address
+                )
+            })?;
+        let head = <[u8; 32]>::try_from(head.as_slice()).map_err(|_| {
+            format!(
+                "the HCLE commitment of work member {} does not hold 32 bytes",
+                self.address
+            )
+        })?;
+        Ok((key, head))
     }
 }
 
@@ -208,6 +291,14 @@ pub struct GenesisConfig {
     #[serde(default)]
     pub poa_authorities: Vec<Address>,
 
+    /// The genesis members of the work lane (lane B). With members, genesis
+    /// seats both lanes of dual-lane finality: lane A from the keyed
+    /// validators, the work-lane committee drawn from these members, so the
+    /// first block is already locked and the first checkpoint certified.
+    /// Empty on a chain without lanes at genesis (devnet, custom chains).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_lane: Vec<GenesisWorkMember>,
+
     /// Post-quantum signature scheme this chain was launched with.
     ///
     /// The PQ backend is a compile-time feature, but the public key it emits is
@@ -295,6 +386,7 @@ impl Default for GenesisConfig {
             aggregation: None,
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
+            work_lane: Vec::new(),
         }
     }
 }
@@ -415,15 +507,25 @@ impl GenesisConfig {
                     } else {
                         cfg.poa_authorities.clone()
                     };
-                if matches!(domain.kind, crate::domain::ConsensusKind::PoA)
-                    && !poa_authorities.is_empty()
-                {
-                    let mut entries = Vec::with_capacity(poa_authorities.len());
-                    for authority in &poa_authorities {
+                let named_set: &[String] = match domain.kind {
+                    crate::domain::ConsensusKind::PoA => &poa_authorities,
+                    crate::domain::ConsensusKind::Bft => &cfg.bft_validators,
+                    _ => &[],
+                };
+                if !named_set.is_empty() {
+                    let mut entries = Vec::with_capacity(named_set.len());
+                    for authority in named_set {
                         let address = Address::from_hex(authority).map_err(|e| {
                             format!(
-                                "Invalid PoA authority '{}' in bootstrap domain {}: {}",
-                                authority, cfg.id, e
+                                "Invalid {} authority '{}' in bootstrap domain {}: {}",
+                                if domain.kind == crate::domain::ConsensusKind::Bft {
+                                    "BFT"
+                                } else {
+                                    "PoA"
+                                },
+                                authority,
+                                cfg.id,
+                                e
                             )
                         })?;
                         entries.push(ValidatorEntry {
@@ -760,6 +862,129 @@ impl GenesisConfig {
                     registered.len()
                 ));
             }
+            self.validate_launch_lanes(network)?;
+            self.validate_launch_domains(network)?;
+        }
+        Ok(())
+    }
+
+    /// Both lanes of dual-lane finality hold at least
+    /// [`crate::consensus::ldf::params::MIN_LANE_VALIDATORS`] members at a
+    /// network launch: lane A the keyed validators with a production lane A
+    /// key, lane B the work members with a production LMS key, every member
+    /// unique and the two lanes disjoint by account and by key.
+    fn validate_launch_lanes(&self, network: Network) -> Result<(), String> {
+        use crate::consensus::ldf::params::MIN_LANE_VALIDATORS;
+        use crate::consensus::ldf::sig::{Lane, LaneKey};
+        let mut lane_a_keys = std::collections::BTreeSet::new();
+        for keys in &self.validator_consensus_keys {
+            let key = LaneKey::from_bytes(&keys.registration.lane_key).map_err(|e| {
+                format!("validator {} carries no lane A key: {e:?}", keys.validator)
+            })?;
+            if key.lane() != Lane::A || !key.is_production() {
+                return Err(format!(
+                    "validator {} needs a production lane A key at the {network} launch",
+                    keys.validator
+                ));
+            }
+            lane_a_keys.insert(key.digest());
+        }
+        if lane_a_keys.len() < MIN_LANE_VALIDATORS {
+            return Err(format!(
+                "{network} genesis seats {} lane A validators; dual-lane finality needs at least {MIN_LANE_VALIDATORS}",
+                lane_a_keys.len()
+            ));
+        }
+        let validators: std::collections::BTreeSet<Address> =
+            self.validators.iter().copied().collect();
+        let mut members = std::collections::BTreeSet::new();
+        let mut lane_b_keys = std::collections::BTreeSet::new();
+        for member in &self.work_lane {
+            let (key, _) = member.decode()?;
+            if !key.is_production() {
+                return Err(format!(
+                    "work member {} needs a production LMS key (height 10 or 15) at the {network} launch",
+                    member.address
+                ));
+            }
+            if validators.contains(&member.address) || lane_a_keys.contains(&key.digest()) {
+                return Err(format!(
+                    "work member {} also sits in lane A; the lanes are disjoint",
+                    member.address
+                ));
+            }
+            if !members.insert(member.address) || !lane_b_keys.insert(key.digest()) {
+                return Err(format!(
+                    "work member {} or its key appears twice",
+                    member.address
+                ));
+            }
+        }
+        if members.len() < MIN_LANE_VALIDATORS {
+            return Err(format!(
+                "{network} genesis seats {} lane B work members; dual-lane finality needs at least {MIN_LANE_VALIDATORS}",
+                members.len()
+            ));
+        }
+        let bond = u128::from(self.validator_stake());
+        if bond < crate::consensus::ldf::lanes::MIN_WORK_BOND {
+            return Err(format!(
+                "the genesis bond {bond} is below the work-lane floor {}",
+                crate::consensus::ldf::lanes::MIN_WORK_BOND
+            ));
+        }
+        Ok(())
+    }
+
+    /// The launch echo domains: a `PoW` domain, a BFT domain with at least
+    /// four validators and a `PoA` domain with at least four authorities
+    /// (3f+1 each), every set unique.
+    fn validate_launch_domains(&self, network: Network) -> Result<(), String> {
+        const MIN_DOMAIN_SET: usize = 4;
+        if !self.bootstrap_domains.iter().any(|d| d.kind == "pow") {
+            return Err(format!("{network} genesis requires a PoW echo domain"));
+        }
+        let unique = |set: &[String], what: &str, id: u32| -> Result<usize, String> {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in set {
+                let address = Address::from_hex(entry)
+                    .map_err(|e| format!("Invalid {what} '{entry}' in domain {id}: {e}"))?;
+                if address == Address::zero() || !seen.insert(address) {
+                    return Err(format!(
+                        "{what} {address} in domain {id} is zero or repeated"
+                    ));
+                }
+            }
+            Ok(seen.len())
+        };
+        let bft = self
+            .bootstrap_domains
+            .iter()
+            .find(|d| d.kind == "bft")
+            .ok_or_else(|| format!("{network} genesis requires a BFT echo domain"))?;
+        let bft_count = unique(&bft.bft_validators, "BFT validator", bft.id)?;
+        if bft_count < MIN_DOMAIN_SET {
+            return Err(format!(
+                "{network} BFT domain {} names {bft_count} validators; it needs at least {MIN_DOMAIN_SET}",
+                bft.id
+            ));
+        }
+        let poa = self
+            .bootstrap_domains
+            .iter()
+            .find(|d| d.kind == "poa")
+            .ok_or_else(|| format!("{network} genesis requires a PoA echo domain"))?;
+        let poa_set: Vec<String> = if poa.poa_authorities.is_empty() {
+            self.poa_authorities.iter().map(Address::to_hex).collect()
+        } else {
+            poa.poa_authorities.clone()
+        };
+        let poa_count = unique(&poa_set, "PoA authority", poa.id)?;
+        if poa_count < MIN_DOMAIN_SET {
+            return Err(format!(
+                "{network} PoA domain {} names {poa_count} authorities; it needs at least {MIN_DOMAIN_SET}",
+                poa.id
+            ));
         }
         Ok(())
     }
@@ -951,26 +1176,15 @@ impl GenesisConfig {
         // ceremony-declared bootstrap PoA domain authorities when top-level
         // `poa_authorities` is empty, keeping `poa_authorities` as an explicit
         // override for custom chains that declare no bootstrap PoA domain.
-        let declared: Vec<Address> = if self.poa_authorities.is_empty() {
-            self.bootstrap_domains
-                .iter()
-                .find(|domain| domain.kind == "poa")
-                .map(|domain| {
-                    domain
-                        .poa_authorities
-                        .iter()
-                        .filter_map(|authority| Address::from_hex(authority).ok())
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            self.poa_authorities.clone()
-        };
+        let declared: Vec<Address> = self.declared_poa_authorities();
         // Address-only PoA authorities: active stake-1 entries with
         // no consensus keys. Bootstrap-domain authorities must enter the same
         // consensus state as top-level authorities; otherwise a restart has
-        // an authority hash but no producer set to replay against.
-        for authority in &declared {
+        // an authority hash but no producer set to replay against. On a
+        // chain whose hub runs keyed validators the bootstrap-domain
+        // authorities produce the PoA domain's blocks, not the hub's, and
+        // stay out of the hub's validator set.
+        for authority in &self.hub_poa_authorities() {
             state.ensure_validator(*authority, 1);
             if let Some(entry) = state.get_validator_mut(authority) {
                 entry.active = true;
@@ -1008,6 +1222,37 @@ impl GenesisConfig {
                 );
             }
             state.refresh_poa_admissions(0);
+        }
+
+        // The work lane and both lanes of dual-lane finality. Genesis seats
+        // them itself: lane A from the keyed validators, the committee drawn
+        // from the genesis work members with no certificate yet behind it
+        // (zero randomness, epoch 0), so the first block is locked and the
+        // first checkpoint certified by the sets every node derives here.
+        if !self.work_lane.is_empty() {
+            let bond = u128::from(self.validator_stake());
+            let lane_a = crate::consensus::ldf::lane_tx::derived_lane_a(&state);
+            for member in &self.work_lane {
+                // A member that does not decode, or would break the lanes'
+                // disjointness, is refused by `validate_consensus_ceremony`;
+                // an unchecked configuration simply leaves it out.
+                if let Ok((key, head)) = member.decode() {
+                    let _ = state.settlement.work_lane.register(
+                        member.address.0,
+                        bond,
+                        key,
+                        head,
+                        0,
+                        &lane_a,
+                    );
+                }
+            }
+            let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+            let lane_b = state.settlement.work_lane.lane_set();
+            let seats =
+                crate::consensus::ldf::lanes::select_committee(&lane_b, &[0; 32], 0, &params);
+            let committee = crate::consensus::ldf::lanes::committee_set(&lane_b, &seats);
+            state.settlement.ldf.rotate_lanes(lane_a, committee, seats);
         }
 
         // $BUD tokenomics: seed the distribution accounts and configure
@@ -1136,7 +1381,23 @@ impl GenesisConfig {
         let base = u64::try_from(self.validators.len())
             .unwrap_or(u64::MAX)
             .saturating_mul(self.validator_stake());
-        let declared: Vec<Address> = if self.poa_authorities.is_empty() {
+        let declared: Vec<Address> = self.hub_poa_authorities();
+        let mut seen: std::collections::BTreeSet<Address> =
+            self.validators.iter().copied().collect();
+        let mut extra_poa = 0u64;
+        for authority in declared {
+            if seen.insert(authority) {
+                extra_poa = extra_poa.saturating_add(1);
+            }
+        }
+        base.saturating_add(extra_poa)
+            .saturating_add(self.genesis_work_bonds())
+    }
+
+    /// The `PoA` authorities genesis declares: the top-level list, else the
+    /// bootstrap `PoA` domain's.
+    fn declared_poa_authorities(&self) -> Vec<Address> {
+        if self.poa_authorities.is_empty() {
             self.bootstrap_domains
                 .iter()
                 .find(|domain| domain.kind == "poa")
@@ -1150,16 +1411,27 @@ impl GenesisConfig {
                 .unwrap_or_default()
         } else {
             self.poa_authorities.clone()
-        };
-        let mut seen: std::collections::BTreeSet<Address> =
-            self.validators.iter().copied().collect();
-        let mut extra_poa = 0u64;
-        for authority in declared {
-            if seen.insert(authority) {
-                extra_poa = extra_poa.saturating_add(1);
-            }
         }
-        base.saturating_add(extra_poa)
+    }
+
+    /// The declared `PoA` authorities that genesis seats in the hub's own
+    /// validator set: the top-level list always, the bootstrap domain's
+    /// only on a chain without keyed validators (a `PoA` hub).
+    fn hub_poa_authorities(&self) -> Vec<Address> {
+        if self.poa_authorities.is_empty() && !self.validator_consensus_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.declared_poa_authorities()
+        }
+    }
+
+    /// The bonds of the genesis work members, summed: each is bonded with
+    /// the genesis validator stake.
+    #[must_use]
+    pub fn genesis_work_bonds(&self) -> u64 {
+        u64::try_from(self.work_lane.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.validator_stake())
     }
 }
 
@@ -1271,6 +1543,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         aggregation: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        work_lane: Vec::new(),
     }
 }
 
@@ -1299,13 +1572,14 @@ pub fn testnet_genesis() -> GenesisConfig {
         bud_tokenomics: Some(tokenomics),
         tokenomics_addresses: None,
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
-        bootstrap_domains: vec![],
+        bootstrap_domains: BootstrapDomainConfig::testnet_defaults(),
         poa_authorities: Vec::new(),
         // testnet: the reward pool is on, and genesis says so.
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        work_lane: Vec::new(),
     }
 }
 
@@ -1351,6 +1625,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         aggregation: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        work_lane: Vec::new(),
     }
 }
 

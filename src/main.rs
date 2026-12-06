@@ -510,6 +510,7 @@ async fn async_main() {
             aggregation: network_defaults.aggregation,
             bns_primary_sellers: network_defaults.bns_primary_sellers,
             bns_reserved_labels: network_defaults.bns_reserved_labels,
+            work_lane: network_defaults.work_lane,
         };
 
         let data = match serde_json::to_string_pretty(&genesis_config) {

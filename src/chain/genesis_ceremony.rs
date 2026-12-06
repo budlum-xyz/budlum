@@ -9,6 +9,12 @@
 //! `GenesisConfig::validate_consensus_ceremony`, and publishes the file and
 //! its hash. Nothing secret passes through the ceremony, and every input is
 //! public, so any operator can repeat the assembly and compare the hash.
+//!
+//! A work-lane member (lane B) runs `bud work init` and publishes a
+//! [`WorkMemberRecord`]: its account, its LMS public key and the head of its
+//! HCLE chain. The coordinator also names the four `PoA` authorities and the
+//! four BFT validators of the echo domains. The genesis seats both lanes of
+//! dual-lane finality from these records.
 
 use crate::chain::genesis::GenesisConfig;
 use crate::core::address::Address;
@@ -27,6 +33,32 @@ pub struct OperatorRecord {
     /// A display name. Not part of the genesis.
     #[serde(default)]
     pub moniker: String,
+}
+
+/// One work-lane member's public contribution to the ceremony.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkMemberRecord {
+    /// The member's account address; its bytes are the member id.
+    pub address: Address,
+    /// The member's lane B (LMS) public key, hex.
+    pub lane_key: String,
+    /// The head of the member's HCLE chain, hex.
+    pub hcle_commitment: String,
+    /// A display name. Not part of the genesis.
+    #[serde(default)]
+    pub moniker: String,
+}
+
+impl WorkMemberRecord {
+    /// The genesis entry this record contributes.
+    #[must_use]
+    pub fn genesis_member(&self) -> crate::chain::genesis::GenesisWorkMember {
+        crate::chain::genesis::GenesisWorkMember {
+            address: self.address,
+            lane_key: self.lane_key.clone(),
+            hcle_commitment: self.hcle_commitment.clone(),
+        }
+    }
 }
 
 /// Everything the coordinator supplies besides the operator records.
@@ -50,6 +82,12 @@ pub struct CeremonyInputs {
     /// a `Primary` offer names its own seller here. The list is public input:
     /// it enters the genesis hash like every other field.
     pub bns_primary_sellers: Vec<Address>,
+    /// The work-lane member records, in any order.
+    pub work_members: Vec<WorkMemberRecord>,
+    /// The authorities of the `PoA` echo domain.
+    pub poa_authorities: Vec<Address>,
+    /// The validators of the BFT echo domain.
+    pub bft_validators: Vec<Address>,
 }
 
 /// A published testnet/mainnet ceremony needs eight full validators.
@@ -91,9 +129,14 @@ pub fn supply_audit(genesis: &GenesisConfig) -> Result<SupplyAudit, String> {
         .sum();
     // Fold rather than cast a `usize` count into `u128`: the sum stays
     // independent of the host word size.
-    let validator_stake = genesis.validators.iter().fold(0u128, |sum, _| {
-        sum.saturating_add(u128::from(network.min_stake()))
-    });
+    // The work-lane bonds are stake as well, drawn from the same share.
+    let validator_stake = genesis
+        .validators
+        .iter()
+        .fold(0u128, |sum, _| {
+            sum.saturating_add(u128::from(network.min_stake()))
+        })
+        .saturating_add(u128::from(genesis.genesis_work_bonds()));
     let validation_pool = u128::from(
         network
             .reward_pool()
@@ -176,6 +219,29 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
     if let Some(timestamp) = inputs.timestamp_ms {
         genesis.timestamp = timestamp;
     }
+    let mut work = inputs.work_members;
+    work.sort_by_key(|record| record.address);
+    if work
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.address == b.address))
+    {
+        return Err("two work-member records name the same account".into());
+    }
+    genesis.work_lane = work.iter().map(WorkMemberRecord::genesis_member).collect();
+    let sorted_hex = |mut set: Vec<Address>| -> Vec<String> {
+        set.sort();
+        set.dedup();
+        set.iter().map(Address::to_hex).collect()
+    };
+    let poa = sorted_hex(inputs.poa_authorities);
+    let bft = sorted_hex(inputs.bft_validators);
+    for domain in &mut genesis.bootstrap_domains {
+        match domain.kind.as_str() {
+            "poa" if !poa.is_empty() => domain.poa_authorities.clone_from(&poa),
+            "bft" if !bft.is_empty() => domain.bft_validators.clone_from(&bft),
+            _ => {}
+        }
+    }
     supply_audit(&genesis)?;
     genesis.validate_consensus_ceremony(network)?;
     Ok(genesis)
@@ -186,6 +252,57 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
 #[must_use]
 pub fn genesis_hash(genesis: &GenesisConfig) -> String {
     genesis.build_genesis_block().hash
+}
+
+/// Ceremony inputs for tests: eight work members and the echo-domain sets.
+#[cfg(test)]
+pub mod fixtures {
+    use super::WorkMemberRecord;
+    use crate::core::address::Address;
+
+    /// The eight work members every test ceremony seats (H10 keys: the
+    /// smallest a network genesis takes).
+    pub fn work_members() -> Vec<WorkMemberRecord> {
+        use crate::consensus::ldf::lanes::WorkHcleChain;
+        use crate::consensus::ldf::sig::LaneSigner;
+        use crate::consensus::ldf::work_key::{hcle_seed, lms_identifier};
+        static MEMBERS: std::sync::OnceLock<Vec<WorkMemberRecord>> = std::sync::OnceLock::new();
+        MEMBERS
+            .get_or_init(|| {
+                (0u8..8)
+                    .map(|i| {
+                        let seed = [0xC0 + i; 32];
+                        let address = Address::from([0xE0 + i; 32]);
+                        let key = LaneSigner::lms(
+                            budlum_bpqs::lms::LmsHeight::H10,
+                            seed,
+                            lms_identifier(&seed),
+                        )
+                        .key();
+                        let head = WorkHcleChain::new(address.0, hcle_seed(&seed), 4).commitment();
+                        WorkMemberRecord {
+                            address,
+                            lane_key: hex::encode(key.to_bytes()),
+                            hcle_commitment: hex::encode(head),
+                            moniker: String::new(),
+                        }
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// Four `PoA` authorities.
+    #[must_use]
+    pub fn poa_authorities() -> Vec<Address> {
+        (0x61u8..0x65).map(|b| Address::from([b; 32])).collect()
+    }
+
+    /// Four BFT validators.
+    #[must_use]
+    pub fn bft_validators() -> Vec<Address> {
+        (0x71u8..0x75).map(|b| Address::from([b; 32])).collect()
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +339,9 @@ mod tests {
             timestamp_ms: Some(1_800_000_000_000),
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
+            work_members: fixtures::work_members(),
+            poa_authorities: fixtures::poa_authorities(),
+            bft_validators: fixtures::bft_validators(),
         }
     }
 
@@ -255,10 +375,21 @@ mod tests {
             .reward_pool()
             .expect("the testnet pays from a pool")
             .validation_reward_pool;
+        // Eight validators and eight work members, each bonded with the
+        // genesis stake. The PoA authorities produce the PoA domain's
+        // blocks and hold no hub stake.
         assert_eq!(
             state.get_balance(&destinations().ecosystem),
-            ecosystem - 8 * stake - pool
+            ecosystem - 16 * stake - pool
         );
+        for authority in super::fixtures::poa_authorities() {
+            assert!(state.validators.get(&authority).is_none());
+        }
+        // Both lanes are seated from genesis: the first block is locked.
+        let ldf = &state.settlement.ldf;
+        assert_eq!(ldf.lane_a.len(), 8);
+        assert!(ldf.locks_active());
+        assert_eq!(state.settlement.work_lane.members.len(), 8);
         assert_eq!(
             state.get_balance(&crate::tokenomics::reward_pool::reward_pool_account()),
             pool
@@ -317,7 +448,7 @@ mod tests {
         assert_eq!(audit.extra_allocations, 0);
         assert_eq!(
             audit.validator_stake,
-            u128::from(Network::Testnet.min_stake()) * 8
+            u128::from(Network::Testnet.min_stake()) * 16
         );
         assert!(audit.validation_pool > 0);
         // Stakes and the pool are drawn from the ecosystem category; they
@@ -351,5 +482,51 @@ mod tests {
         let mut ceremony = inputs(operators(8));
         ceremony.allocations = vec![(Address::from([0x77; 32]), 1)];
         assert!(assemble(Network::Testnet, ceremony).is_err());
+    }
+
+    #[test]
+    fn fewer_than_eight_work_members_are_refused() {
+        let mut ceremony = inputs(operators(8));
+        ceremony.work_members.truncate(7);
+        let err = assemble(Network::Testnet, ceremony).unwrap_err();
+        assert!(err.contains("lane B"), "{err}");
+    }
+
+    #[test]
+    fn a_work_member_that_is_also_a_validator_is_refused() {
+        let records = operators(8);
+        let mut ceremony = inputs(records.clone());
+        ceremony.work_members[0].address = records[0].validator;
+        let err = assemble(Network::Testnet, ceremony).unwrap_err();
+        assert!(err.contains("disjoint"), "{err}");
+    }
+
+    #[test]
+    fn the_echo_domains_need_four_authorities_and_four_validators() {
+        let mut short_poa = inputs(operators(8));
+        short_poa.poa_authorities.truncate(3);
+        let err = assemble(Network::Testnet, short_poa).unwrap_err();
+        assert!(err.contains("authorities"), "{err}");
+        let mut short_bft = inputs(operators(8));
+        short_bft.bft_validators.truncate(3);
+        let err = assemble(Network::Testnet, short_bft).unwrap_err();
+        assert!(err.contains("BFT domain"), "{err}");
+    }
+
+    #[test]
+    fn the_testnet_genesis_registers_the_echo_domains_with_their_sets() {
+        let genesis = assemble(Network::Testnet, inputs(operators(8))).expect("assembles");
+        let state = genesis.build_state();
+        for (id, kind) in [
+            (1, crate::domain::ConsensusKind::PoW),
+            (3, crate::domain::ConsensusKind::Bft),
+            (4, crate::domain::ConsensusKind::PoA),
+        ] {
+            let domain = state.settlement.domains.get(id).expect("registered");
+            assert_eq!(domain.kind, kind);
+            assert!(domain.is_active(), "domain {id} is active at genesis");
+        }
+        let bft = state.settlement.domains.get(3).expect("registered");
+        assert_ne!(bft.validator_set_hash, [0; 32]);
     }
 }

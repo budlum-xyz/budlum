@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -53,6 +55,24 @@ def write_seat_config(seat: str, bootnodes: list[str]) -> Path:
     return node_toml
 
 
+def seat_work_key(seat: str) -> Path | None:
+    """The seat's work-lane key, copied out of the read-only ceremony volume.
+
+    The node writes the sign-once leaf counter beside the key file before
+    every LMS signature, so the key has to live on the seat's own volume.
+    The copy is made once: a restart keeps the counter it already advanced.
+    """
+    source = CEREMONY_DIR / f"work{seat}.key"
+    if not source.exists():
+        return None
+    target = DATA_DIR / f"validator{seat}/work.key"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        shutil.copyfile(source, target)
+        target.chmod(0o600)
+    return target
+
+
 def start_seat(
     seat: str,
     bootstrap: str,
@@ -64,6 +84,12 @@ def start_seat(
     bootnodes = seat_bootnodes(seat, bootstrap)
     node_file = write_seat_config(seat, bootnodes)
     seat_db = DATA_DIR / f"validator{seat}/db"
+    env = dict(os.environ)
+    work_key = seat_work_key(seat)
+    if work_key is not None:
+        # The seat also runs its lane B member: it locks blocks and signs
+        # the work lane's half of every LDF certificate.
+        env["BUDLUM_WORK_LANE_KEY_FILE"] = work_key.as_posix()
     return subprocess.Popen(
         [
             "budlum-core",
@@ -80,7 +106,8 @@ def start_seat(
             f"--rpc-operator-listener=127.0.0.1:{operator_port}",
             f"--metrics-listener=0.0.0.0:{metrics_port}",
             f"--bootstrap={bootnodes[0]}",
-        ]
+        ],
+        env=env,
     )
 
 

@@ -119,6 +119,12 @@ enum Command {
         #[command(subcommand)]
         action: GenesisAction,
     },
+    /// The work lane (lane B of dual-lane finality): the LMS key, the
+    /// ceremony record and the lane transactions.
+    Work {
+        #[command(subcommand)]
+        action: WorkAction,
+    },
     /// Node identity and seed records.
     Node {
         #[command(subcommand)]
@@ -466,9 +472,73 @@ enum GenesisAction {
         /// no rehearsal holds a key for.
         #[arg(long)]
         bns_primary_seller: Vec<String>,
+        /// A directory of work-lane member records (`*.json`, from
+        /// `bud work init`). A testnet or mainnet genesis seats at least
+        /// eight.
+        #[arg(long)]
+        work_members: Option<std::path::PathBuf>,
+        /// An authority of the `PoA` echo domain (hex address); repeatable,
+        /// at least four on a testnet or mainnet genesis.
+        #[arg(long)]
+        poa_authority: Vec<String>,
+        /// A validator of the BFT echo domain (hex address); repeatable, at
+        /// least four on a testnet or mainnet genesis.
+        #[arg(long)]
+        bft_validator: Vec<String>,
         /// Where to write the genesis file.
         #[arg(long, required = true)]
         out: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkAction {
+    /// Generate a work-lane key file and write the public ceremony record.
+    ///
+    /// The key file holds the LMS seed in plaintext (mode 0600); the node
+    /// reads it from `BUDLUM_WORK_LANE_KEY_FILE` and keeps the sign-once
+    /// leaf counter beside it. The record holds only the member account,
+    /// the LMS public key and the head of the HCLE chain.
+    Init {
+        /// The member's account address (the wallet that bonds and signs
+        /// the lane transactions), hex.
+        #[arg(long, required = true)]
+        member: String,
+        /// Where to write the key file. An existing file is never overwritten.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// Where to write the public member record (JSON).
+        #[arg(long, required = true)]
+        record_out: std::path::PathBuf,
+        /// The LMS tree height: 10 (1 024 signatures) or 15 (32 768).
+        #[arg(long, default_value_t = 15)]
+        height: u8,
+        /// A display name for the record.
+        #[arg(long, default_value = "")]
+        moniker: String,
+    },
+    /// Join the work lane (`RegisterWork`): bond and register the key file's
+    /// LMS key and HCLE head. The wallet must be the key file's member.
+    Join {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The key file `bud work init` wrote.
+        #[arg(long, required = true)]
+        work_key_file: std::path::PathBuf,
+        /// The bond, in whole BUD.
+        #[arg(long, required = true)]
+        bond_bud: u64,
+    },
+    /// Leave the work lane (`ExitWork`): the member stops at once and the
+    /// bond returns after the unbonding delay.
+    Exit {
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Withdraw a matured work-lane exit (`WithdrawWork`).
+    Withdraw {
+        #[command(flatten)]
+        signer: V5Signer,
     },
 }
 
@@ -2561,6 +2631,7 @@ fn run_genesis_assemble(
     timestamp_ms: Option<u128>,
     fund: &[String],
     bns_primary_seller: &[String],
+    lanes: &GenesisLaneInputs<'_>,
     out: &std::path::Path,
 ) -> Result<(), String> {
     use budlum_core::chain::genesis_ceremony::{
@@ -2579,22 +2650,11 @@ fn run_genesis_assemble(
             ))
         }
     };
-    let mut paths: Vec<_> = std::fs::read_dir(operators)
-        .map_err(|e| format!("cannot read {}: {e}", operators.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    paths.sort();
-    let mut records = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        records.push(
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("{} is not an operator record: {e}", path.display()))?,
-        );
-    }
+    let records = read_json_records(operators, "an operator record")?;
+    let work_members = match lanes.work_members {
+        Some(dir) => read_json_records(dir, "a work-member record")?,
+        None => Vec::new(),
+    };
     let [community, liquidity, ecosystem, team, burn_reserve] = destinations;
     let inputs = CeremonyInputs {
         operators: records,
@@ -2614,6 +2674,17 @@ fn run_genesis_assemble(
             .iter()
             .map(|entry| parse_address(entry))
             .collect::<Result<_, _>>()?,
+        work_members,
+        poa_authorities: lanes
+            .poa_authorities
+            .iter()
+            .map(|entry| parse_address(entry.strip_prefix("0x").unwrap_or(entry)))
+            .collect::<Result<_, _>>()?,
+        bft_validators: lanes
+            .bft_validators
+            .iter()
+            .map(|entry| parse_address(entry.strip_prefix("0x").unwrap_or(entry)))
+            .collect::<Result<_, _>>()?,
     };
     let genesis = assemble(network, inputs)?;
     // The ceremony publishes the audit report beside the file
@@ -2622,6 +2693,7 @@ fn run_genesis_assemble(
     let json = serde_json::to_string_pretty(&genesis).map_err(|e| e.to_string())?;
     std::fs::write(out, json + "\n").map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("validators: {}", genesis.validators.len());
+    println!("work members: {}", genesis.work_lane.len());
     println!("genesis file: {}", out.display());
     println!("genesis hash: {}", genesis_hash(&genesis));
     println!(
@@ -2629,6 +2701,133 @@ fn run_genesis_assemble(
         serde_json::to_string(&audit).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// The lane and echo-domain inputs of `bud genesis assemble`.
+struct GenesisLaneInputs<'a> {
+    work_members: Option<&'a std::path::Path>,
+    poa_authorities: &'a [String],
+    bft_validators: &'a [String],
+}
+
+/// Every `*.json` record in `dir`, in file-name order.
+fn read_json_records<T: serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    what: &str,
+) -> Result<Vec<T>, String> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    let mut records = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        records.push(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("{} is not {what}: {e}", path.display()))?,
+        );
+    }
+    Ok(records)
+}
+
+/// `bud work init`: a fresh LMS seed, the key file and the public record.
+fn run_work_init(
+    member: &str,
+    key_file: &std::path::Path,
+    record_out: &std::path::Path,
+    height: u8,
+    moniker: &str,
+) -> Result<(), String> {
+    use budlum_core::consensus::ldf::lanes::WorkHcleChain;
+    use budlum_core::consensus::ldf::sig::LaneSigner;
+    use budlum_core::consensus::ldf::work_key::{
+        hcle_seed, lms_identifier, WORK_HCLE_CHAIN_LENGTH,
+    };
+    use rand::Rng;
+    let lms_height = match height {
+        10 => budlum_bpqs::lms::LmsHeight::H10,
+        15 => budlum_bpqs::lms::LmsHeight::H15,
+        other => {
+            return Err(format!(
+                "LMS height {other} is not a network height (10 or 15)"
+            ))
+        }
+    };
+    let address = parse_address(member.strip_prefix("0x").unwrap_or(member))?;
+    let mut seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut seed);
+    let key = LaneSigner::lms(lms_height, seed, lms_identifier(&seed)).key();
+    let head = WorkHcleChain::new(address.0, hcle_seed(&seed), WORK_HCLE_CHAIN_LENGTH).commitment();
+    let body = format!(
+        "member={}\nseed={}\nheight={height}\n",
+        hex::encode(address.0),
+        hex::encode(seed)
+    );
+    {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut handle = options.open(key_file).map_err(|e| {
+            format!(
+                "cannot create {} (a key file is never overwritten): {e}",
+                key_file.display()
+            )
+        })?;
+        handle
+            .write_all(body.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
+    }
+    let record = budlum_core::chain::genesis_ceremony::WorkMemberRecord {
+        address,
+        lane_key: hex::encode(key.to_bytes()),
+        hcle_commitment: hex::encode(head),
+        moniker: moniker.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    std::fs::write(record_out, json + "\n")
+        .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
+    println!("work member: {}", address.to_hex());
+    println!("key file (secret, mode 0600): {}", key_file.display());
+    println!("ceremony record (public): {}", record_out.display());
+    Ok(())
+}
+
+/// `bud work join`: `RegisterWork` from the member's wallet, bonding
+/// `bond_bud` whole BUD.
+fn run_work_join(
+    rpc_url: &str,
+    signer: &V5Signer,
+    work_key_file: &std::path::Path,
+    bond_bud: u64,
+) -> Result<(), String> {
+    use budlum_core::consensus::ldf::lane_tx::LaneTx;
+    check_key_file_mode(work_key_file)?;
+    let work = budlum_core::consensus::ldf::work_key::load(work_key_file)?;
+    let key = open_wallet(signer)?;
+    if key.address().0 != work.member {
+        return Err(format!(
+            "the work key file names member {} but the wallet is {}",
+            hex::encode(work.member),
+            key.address().to_hex()
+        ));
+    }
+    let bond = bond_bud
+        .checked_mul(budlum_core::tokenomics::BUD_UNIT)
+        .ok_or("the bond overflows the base unit")?;
+    let tx_type = TransactionType::Lane(LaneTx::RegisterWork {
+        key: work.signer.key(),
+        hcle_commitment: work.hcle.commitment(),
+    });
+    send_v5(rpc_url, &key, v5_template(tx_type, bond, signer.fee), None)
 }
 
 /// The wallet password: the first line of `--password-file`, else the
@@ -4718,6 +4917,9 @@ fn main() {
                 timestamp_ms,
                 fund,
                 bns_primary_seller,
+                work_members,
+                poa_authority,
+                bft_validator,
                 out,
             } => run_genesis_assemble(
                 network,
@@ -4726,8 +4928,55 @@ fn main() {
                 *timestamp_ms,
                 fund,
                 bns_primary_seller,
+                &GenesisLaneInputs {
+                    work_members: work_members.as_deref(),
+                    poa_authorities: poa_authority,
+                    bft_validators: bft_validator,
+                },
                 out,
             ),
+        },
+        Command::Work { action } => match action {
+            WorkAction::Init {
+                member,
+                key_file,
+                record_out,
+                height,
+                moniker,
+            } => run_work_init(member, key_file, record_out, *height, moniker),
+            WorkAction::Join {
+                signer,
+                work_key_file,
+                bond_bud,
+            } => run_work_join(&cli.rpc_url, signer, work_key_file, *bond_bud),
+            WorkAction::Exit { signer } => open_wallet(signer).and_then(|key| {
+                send_v5(
+                    &cli.rpc_url,
+                    &key,
+                    v5_template(
+                        TransactionType::Lane(
+                            budlum_core::consensus::ldf::lane_tx::LaneTx::ExitWork,
+                        ),
+                        0,
+                        signer.fee,
+                    ),
+                    None,
+                )
+            }),
+            WorkAction::Withdraw { signer } => open_wallet(signer).and_then(|key| {
+                send_v5(
+                    &cli.rpc_url,
+                    &key,
+                    v5_template(
+                        TransactionType::Lane(
+                            budlum_core::consensus::ldf::lane_tx::LaneTx::WithdrawWork,
+                        ),
+                        0,
+                        signer.fee,
+                    ),
+                    None,
+                )
+            }),
         },
         Command::Project { action } => match action {
             ProjectAction::Id { name, source_hash } => run_project_id(name, source_hash),
