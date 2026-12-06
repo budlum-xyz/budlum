@@ -277,9 +277,13 @@ fields and the key file. A proposer elects itself only with its Filiz Chain (the
 leader election): a genesis validator's chain head is part of its genesis record and active
 from the first block, and a later validator registers one with its seat or `RegisterFiliz`.
 
-Not yet on the chain's live path: the block-header fields of the lock, `GlobalBlockHeader`
-version 12, the node running both lanes, the witness gossip channel and the deep-lock archive
-writer. Until they land, the chain's finality remains the BLS12-381 certificate with the
+Not yet done, in this order of dependence: the block-header fields of the lock and
+`GlobalBlockHeader` version 12; the node running both lanes; the reduction of the separate
+post-quantum handoff committee to the epoch-end certificate; the removal of the ML-DSA-65
+validator signature, the ML-DSA quorum certificate blob, the composite signature and `SuiteId`
+(replaced by `AuthPolicy`); address version 4 with a separate root; the segment attestation of
+the aggregation layer on LMS instead of ML-DSA-87; the witness gossip channel and the deep-lock
+archive writer. Until they land, the chain's finality remains the BLS12-381 certificate with the
 ML-DSA-65 quorum certificate blob that `CLAIMS.md` describes, and no document may claim LDF
 finality on a running network.
 
