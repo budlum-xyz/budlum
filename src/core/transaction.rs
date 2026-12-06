@@ -3743,6 +3743,10 @@ fn encode_pollen_grant(grant: &crate::data_market::AccessGrant, out: &mut Vec<u8
         },
     );
     put_fixed(out, grant.owner_signature.as_bytes());
+    // Written only when bound, so an unbound record keeps its preimage.
+    if grant.bud_grant_tag != [0u8; 32] {
+        put_fixed(out, &grant.bud_grant_tag);
+    }
 }
 
 fn encode_pollen_sale_authorization(

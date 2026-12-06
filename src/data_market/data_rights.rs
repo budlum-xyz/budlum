@@ -506,9 +506,25 @@ pub struct AccessGrant {
     #[serde(default)]
     pub status: AccessGrantStatus,
     pub owner_signature: Signature64,
+    /// The B.U.D. grant row (`bud::grants::GrantRow`) this access stands on.
+    /// There is one grant system: the row decides who opens the content, and
+    /// this record only narrows it to a grantee, a read count and a purpose.
+    /// The chain admits a record only while its row is live, so revoking the
+    /// row ends the access. Zero on a record bound to no row, which the
+    /// chain refuses.
+    #[serde(default)]
+    pub bud_grant_tag: [u8; 32],
 }
 
 impl AccessGrant {
+    /// The same access bound to the B.U.D. grant row `grant_tag`. Bind
+    /// before signing: the signing hash covers the tag.
+    #[must_use]
+    pub fn bound_to_bud_grant(mut self, grant_tag: [u8; 32]) -> Self {
+        self.bud_grant_tag = grant_tag;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new_unsigned(
@@ -547,6 +563,7 @@ impl AccessGrant {
             purpose_hash,
             status: AccessGrantStatus::Active,
             owner_signature: Signature64::SENTINEL,
+            bud_grant_tag: [0u8; 32],
         }
     }
 
@@ -593,6 +610,11 @@ impl AccessGrant {
         hasher.update(self.expires_at_block.to_le_bytes());
         hasher.update(self.max_reads.to_le_bytes());
         hasher.update(self.purpose_hash);
+        // Folded only when bound, so an unbound record keeps its hash.
+        if self.bud_grant_tag != [0u8; 32] {
+            hasher.update(b"bud_grant");
+            hasher.update(self.bud_grant_tag);
+        }
         hasher.finalize().into()
     }
 
@@ -682,6 +704,10 @@ impl AccessGrant {
             AccessGrantStatus::Revoked => 2,
         }]);
         hasher.update(self.owner_signature.as_bytes());
+        if self.bud_grant_tag != [0u8; 32] {
+            hasher.update(b"bud_grant");
+            hasher.update(self.bud_grant_tag);
+        }
         hasher.finalize().into()
     }
 }

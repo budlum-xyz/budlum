@@ -94,6 +94,45 @@ fn ai_request_tx(from: Address, req: AiInferenceRequest, nonce: u64) -> Transact
 }
 
 fn signed_grant(asset: &DataAsset, grantee: Address, max_reads: u32) -> AccessGrant {
+    signed_grant_on(asset, grantee, max_reads, [0u8; 32])
+}
+
+/// A live B.U.D. grant row of `owner` over the object holding `content`:
+/// the one grant system an access record has to stand on.
+fn live_bud_row(state: &mut AccountState, owner: Address, content: &ContentId) -> [u8; 32] {
+    use crate::bud::content_id::ContentKey;
+    use crate::bud::grants::{build_grant, compute_grant_tag, Capsule, GrantPolicy, GrantTerms};
+    let object = content.digest;
+    let nft = [0x3c; 32];
+    state
+        .bud
+        .bind_nft(nft, owner.0, Some(owner.0), &object)
+        .expect("bind the NFT");
+    let nonce = [0x4d; 32];
+    let tag = compute_grant_tag(&nft, &nonce);
+    let receive = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x5e; 32]).expect("receive key");
+    let capsule = Capsule::direct(receive.public_key(), &tag, &object, &ContentKey([0x6f; 32]))
+        .expect("capsule");
+    let terms = GrantTerms {
+        revoke_secret: &[0x70; 32],
+        capsule: &capsule,
+        policy: GrantPolicy::DIRECT,
+        expires_at_epoch: 1_000,
+    };
+    let (row, bytes) = build_grant(&nft, &nonce, &terms, 0).expect("grant row");
+    state
+        .bud
+        .issue_view_grant(&nft, &nonce, &owner.0, (row, &bytes), 0)
+        .expect("issue the row");
+    tag
+}
+
+fn signed_grant_on(
+    asset: &DataAsset,
+    grantee: Address,
+    max_reads: u32,
+    bud_grant_tag: [u8; 32],
+) -> AccessGrant {
     let mut grant = AccessGrant::new_unsigned(
         asset.asset_id,
         asset.owner,
@@ -104,7 +143,8 @@ fn signed_grant(asset: &DataAsset, grantee: Address, max_reads: u32) -> AccessGr
         10,
         max_reads,
         [0xD7; 32],
-    );
+    )
+    .bound_to_bud_grant(bud_grant_tag);
     // Owner signature: asset.owner = addr(1), with the test keypair.
     let signer = test_keypair(1);
     grant.owner_signature = Signature64::from(signer.sign(&grant.signing_hash()));
@@ -163,9 +203,11 @@ fn pollen_ai_data_ref_with_access_grant_is_consumed_once() {
         .marketplace
         .register_data_asset(asset.clone())
         .unwrap();
+    let held = registered_plaintext_content(&mut state, addr(1), 0x22);
+    let row = live_bud_row(&mut state, addr(1), &held);
     let grant_id = state
         .marketplace
-        .create_access_grant(signed_grant(&asset, requester, 1))
+        .create_access_grant(signed_grant_on(&asset, requester, 1, row))
         .unwrap();
     let input = AiDataInputRef { asset_id, grant_id }.encode();
 
@@ -290,7 +332,17 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     )
     .unwrap();
 
-    let grant = signed_grant(&asset, requester, 1);
+    // An access that stands on no B.U.D. grant row is refused.
+    let unbound = signed_grant(&asset, requester, 1);
+    let err = Executor::apply_transaction_checked(
+        &mut state,
+        &pollen_tx(owner, TransactionType::PollenGrantAccess(unbound), 1),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "pollen_grant_without_bud_grant");
+
+    let row = live_bud_row(&mut state, owner, &content_id);
+    let grant = signed_grant_on(&asset, requester, 1, row);
     let grant_id = grant.grant_id;
     Executor::apply_transaction_checked(
         &mut state,
@@ -485,4 +537,40 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_window");
+}
+
+#[test]
+fn revoking_the_bud_grant_row_closes_the_ai_read() {
+    let owner = addr(1);
+    let requester = addr(2);
+    let model_owner = addr(9);
+    let mut state = AccountState::new();
+    state.add_balance(&owner, 100);
+    state.add_balance(&requester, 100);
+    let spec = model_spec(model_owner);
+    let model_id = spec.model_id;
+    state.ai_registry.register_model(spec).unwrap();
+
+    let content_id = registered_plaintext_content(&mut state, owner, 0x99);
+    let asset = DataAsset::new(owner, content_id, [0x99; 32], true);
+    let asset_id = state
+        .marketplace
+        .register_data_asset(asset.clone())
+        .unwrap();
+    let row = live_bud_row(&mut state, owner, &content_id);
+    let grant_id = state
+        .marketplace
+        .create_access_grant(signed_grant_on(&asset, requester, 3, row))
+        .unwrap();
+    // The row is the authority: once it is revoked, the access record
+    // alone opens nothing.
+    state
+        .bud
+        .revoke_view_grant(&row, &[0x70; 32])
+        .expect("revoke the row");
+    let input = AiDataInputRef { asset_id, grant_id }.encode();
+    let req = request(requester, model_id, input, 1);
+    let err = Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0))
+        .unwrap_err();
+    assert_eq!(err.code(), "ai_data_access_denied");
 }

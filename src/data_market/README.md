@@ -49,6 +49,12 @@ and keep it as their own object.
 
 ## Data rights
 
+There is one grant system: B.U.D. grant rows decide who opens what. An
+`AccessGrant` stands on a live row (`bud_grant_tag`): the chain refuses one
+bound to no live row, and an AI read whose row was revoked or ended is
+refused. The record itself only narrows the row to a grantee, a read count
+and a purpose.
+
 An AI inference request that carries a data-market `AiDataInputRef` is not
 admitted without a valid `AccessGrant`. That is an on-chain read prohibition;
 it does not by itself keep plaintext from a storage node. Sealed objects and

@@ -1277,6 +1277,26 @@ impl Executor {
                         .marketplace
                         .validate_ai_read_ref(req.input_ref.as_slice(), &tx.from, current_block)
                         .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;
+                    // The B.U.D. row the access stands on must still be live:
+                    // revoking or letting it end closes the AI read too.
+                    if let Some(grant_id) = pollen_grant.as_ref() {
+                        let row_live = state
+                            .marketplace
+                            .access_grants
+                            .get(grant_id)
+                            .is_some_and(|g| {
+                                state
+                                    .bud
+                                    .active_grant(&g.bud_grant_tag, state.epoch_index)
+                                    .is_some()
+                            });
+                        if !row_live {
+                            return Err(BudlumError::validation(
+                                "ai_data_access_denied",
+                                "the B.U.D. grant row behind this access is not live",
+                            ));
+                        }
+                    }
                     if let Some(perception) = req.perception.as_ref() {
                         state
                             .marketplace
@@ -3253,6 +3273,18 @@ impl Executor {
                     return Err(BudlumError::validation(
                         "pollen_grant_window",
                         "AccessGrant must be issued within the backdate window and not be expired",
+                    ));
+                }
+                // One grant system: the access stands on a live B.U.D.
+                // grant row, which decides who opens the content.
+                if state
+                    .bud
+                    .active_grant(&grant.bud_grant_tag, state.epoch_index)
+                    .is_none()
+                {
+                    return Err(BudlumError::validation(
+                        "pollen_grant_without_bud_grant",
+                        "AccessGrant must stand on a live B.U.D. grant row",
                     ));
                 }
                 state
