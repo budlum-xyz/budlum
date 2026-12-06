@@ -470,7 +470,8 @@ overdue, and the base still stays: data others stand on is never deleted.
 
 **Completion.** `CompleteRetire` deletes the base and only then burns its
 NFT, once no dependent stands on it, every move is final behind a later
-checkpoint, and every NFT the moves carried proves its lineage: the chain
+checkpoint (with both lanes running, the hub checkpoint of the epoch the
+last move settled in must be LDF-final), and every NFT the moves carried proves its lineage: the chain
 checks against the head the executor computes for the NFT record (never one
 the sender writes), its last link is exactly the move (a succession for the
 successor's NFTs, a rebind for the rest), the old and new records are proven

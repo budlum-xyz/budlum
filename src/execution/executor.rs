@@ -4691,6 +4691,30 @@ impl Executor {
                 // the storage registry, so a tampered chain cannot match it.
                 let retire_plans = match &mut verified_storage_tx {
                     BudTx::CompleteRetire { object, evidence } => {
+                        // Every move must be LDF-final before the base's shares
+                        // go: the last settlement happened by the end of its
+                        // epoch, and that block's checkpoint must be final.
+                        let last_settled = state
+                            .bud
+                            .retirement(object)
+                            .and_then(|r| r.rebases.iter().filter_map(|rb| rb.settled_at).max());
+                        if let Some(epoch_settled) = last_settled {
+                            let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(
+                                tx.chain_id,
+                            );
+                            let by_height = epoch_settled.saturating_add(1).saturating_mul(epoch_len);
+                            crate::settlement::hub_gate::admit(
+                                state,
+                                crate::consensus::universal_finality::GatedAction::BudShareRelease,
+                                by_height,
+                            )
+                            .map_err(|e| {
+                                BudlumError::validation(
+                                    "bud_refused",
+                                    format!("the retirement's moves wait for hub finality: {e}"),
+                                )
+                            })?;
+                        }
                         let plans = plan_retire_moves(state, object);
                         for ev in evidence.iter_mut() {
                             ev.head = plans
