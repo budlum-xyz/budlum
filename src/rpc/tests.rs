@@ -4210,7 +4210,7 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: pk.clone(),
+                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
@@ -4442,7 +4442,7 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: pk.clone(),
+                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {

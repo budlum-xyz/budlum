@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: ab36fbdc7c8c89042cd3ecae8bb1f749732516d52abcb36ffa20babd6945ff92
+digest: c629b571b926f21d56fe15bb07f7b54d81e39efc0541782a75c46ef5fe2fcca8
 files: 184
 Cargo.lock	7a2830ec9206a455ad5bbaef19dcedd3e88df2aa4eedaca3b5861a2107138856
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -126,7 +126,7 @@ src/gates/paid_content.rs	791d8409946cbbf65db6547dd74477e2bef8ac211f4b281cffdaaf
 src/gates/pinned_downloads.rs	17cf7b5de54f5d997be41b674bb6af049279bdb2941ccdb917e5d6c7a3fbf291
 src/gates/poa_compliance_gate.rs	2f3f13940fe3ec88a7ed7c78029872c686d39561fd34e5dd387fc5727af95adc
 src/gates/pq_claims_are_backed.rs	141152bd7f6ebbf1a458d92ae608e22c122685fad897cd78d297668537ee7006
-src/gates/pq_core_gate.rs	3ef8298d4befa87fddfb2709b7623dd3911797e0683914c2647fe590440d993d
+src/gates/pq_core_gate.rs	d5a7fccfeffae8acde5bd906d51c9a3cf7fcfd489f7f06b739668ef1d62678e5
 src/gates/pq_ctx_is_bound.rs	8dded55084eebfff5636241d5688a70af4c2fc9da84da7038ccacc04f11d3adb
 src/gates/pq_scan.rs	d5a903e57f574bfb6955ec16147a112e81ac02d6b5a75641f429b5121147a788
 src/gates/proof_deps_are_exactly_pinned.rs	ff0ae294f7a15c0ed690f646a9a0e79b37a39512437d2ae39bca2354d701ebf2

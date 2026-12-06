@@ -14,16 +14,6 @@ pub const GENESIS_ALLOCATION: u64 = 1_000_000_000;
 
 pub const GENESIS_TIMESTAMP: u128 = 0;
 
-/// Post-quantum signature scheme the shipped networks launched with.
-///
-/// Fixed here rather than read from `crate::crypto::primitives::PQ_SCHEME_ID`:
-/// that constant names whatever backend this binary was compiled with, so a
-/// genesis built from it follows the build instead of the chain, and the
-/// startup comparison in `GenesisConfig::validate_pq_scheme` passes for every
-/// build. The shipped `config/*-genesis.json` files declare this same word,
-/// and `Blockchain::new_with_genesis` refuses to start a binary built for any
-/// other scheme. Custom chains (`GenesisConfig::new`) still record the scheme
-/// of the build that created them.
 /// Minimum per-header difficulty (leading zero bits) of a mainnet
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
 /// for a self-mined forgery; the cumulative minimum scales with the
@@ -32,8 +22,6 @@ pub const GENESIS_TIMESTAMP: u128 = 0;
 /// Convenience: pub so the bridge finality side can read the same
 /// mainnet floor the genesis parameters in this file are built with.
 pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
-
-const LAUNCHED_PQ_SCHEME: &str = "ml-dsa-65";
 
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
@@ -299,22 +287,6 @@ pub struct GenesisConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_lane: Vec<GenesisWorkMember>,
 
-    /// Post-quantum signature scheme this chain was launched with.
-    ///
-    /// The PQ backend is a compile-time feature, but the public key it emits is
-    /// consensus data - its length is enforced on the validation path, and
-    /// Dilithium5 (2592 bytes) and ML-DSA-65 (1952) disagree. Two nodes built
-    /// with different features would reject each other's validator
-    /// registrations as malformed keys and split the network with no error
-    /// naming the cause.
-    ///
-    /// Recording the scheme in genesis turns that into a startup failure: a
-    /// node whose build does not match the chain refuses to run instead of
-    /// joining and diverging. `None` means a chain launched before this field
-    /// existed; the check is skipped rather than guessing.
-    #[serde(default)]
-    pub pq_scheme: Option<String>,
-
     /// Bootstrap domain listesi. Her domain genesis'te otomatik
     /// Registered when storage is empty, which means a new chain. The four
     /// domains `PoW`, `PoS`, BFT and `PoA` are the mainnet default. The default is
@@ -386,7 +358,6 @@ impl Default for GenesisConfig {
             timestamp: GENESIS_TIMESTAMP,
             bud_tokenomics: None,
             tokenomics_addresses: None,
-            pq_scheme: Some(crate::crypto::primitives::PQ_SCHEME_ID.to_string()),
             bootstrap_domains: vec![],
             poa_authorities: Vec::new(),
             reward_pool: None,
@@ -555,36 +526,6 @@ impl GenesisConfig {
                 Ok(domain)
             })
             .collect()
-    }
-
-    /// Refuse to run when this binary's PQ backend is not the one the chain
-    /// was launched with.
-    ///
-    /// Deliberately fail-closed. The alternative, starting anyway, produces a
-    /// node that accepts blocks but rejects every validator registration from
-    /// its peers, which looks like a peering problem rather than a build
-    /// problem and costs an operator hours to diagnose.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn validate_pq_scheme(&self) -> Result<(), String> {
-        let Some(chain_scheme) = self.pq_scheme.as_deref() else {
-            // Chain predates the field. Nothing to compare against; the
-            // operator gets no false assurance either way.
-            return Ok(());
-        };
-        let build_scheme = crate::crypto::primitives::PQ_SCHEME_ID;
-        if chain_scheme != build_scheme {
-            return Err(format!(
-                "post-quantum backend mismatch: this binary was built for `{build_scheme}` \
-                 (public keys {} bytes) but the chain genesis declares `{chain_scheme}`. \
-                 Rebuild with the matching feature - running anyway would reject every \
-                 validator registration on this chain as a malformed key.",
-                crate::crypto::primitives::pq_public_key_len()
-            ));
-        }
-        Ok(())
     }
 
     /// Everything `build_state` credits to balances at genesis - the plain
@@ -781,7 +722,6 @@ impl GenesisConfig {
         self.bud_params()
             .validate()
             .map_err(|e| format!("genesis bud parameters: {e}"))?;
-        self.validate_pq_scheme()?;
         self.validate_reward_pool_flag()?;
         if self.chain_id != network.chain_id().value() {
             return Err(format!(
@@ -1557,7 +1497,6 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         // 4 domain bootstrap (PoW/PoS/BFT/PoA).
         // PoA: placeholder authorities (the launch ceremony turns these into
         // real addresses).
-        pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: BootstrapDomainConfig::mainnet_defaults(),
         poa_authorities: Vec::new(),
         // mainnet: no pool until Ayaz fixes the schedule. The flag is
@@ -1597,7 +1536,6 @@ pub fn testnet_genesis() -> GenesisConfig {
         timestamp: 1_735_689_600_000,
         bud_tokenomics: Some(tokenomics),
         tokenomics_addresses: None,
-        pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: BootstrapDomainConfig::testnet_defaults(),
         poa_authorities: Vec::new(),
         // testnet: the reward pool is on, and genesis says so.
@@ -1644,7 +1582,6 @@ pub fn devnet_genesis() -> GenesisConfig {
         timestamp: GENESIS_TIMESTAMP,
         bud_tokenomics: None,
         tokenomics_addresses: None,
-        pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: vec![],
         poa_authorities: Vec::new(),
         // devnet: no distribution to fund a pool from.
@@ -2362,10 +2299,6 @@ mod tests {
         assert_eq!(from_json.gas_schedule, from_code.gas_schedule);
         assert_eq!(from_json.timestamp, from_code.timestamp);
         assert_eq!(from_json.bud_tokenomics, from_code.bud_tokenomics);
-        // The scheme is the launched one, fixed, not whichever backend this
-        // test binary was built with; and the file says the same word.
-        assert_eq!(from_code.pq_scheme.as_deref(), Some(LAUNCHED_PQ_SCHEME));
-        assert_eq!(from_json.pq_scheme, from_code.pq_scheme);
 
         let code_block = from_code.build_genesis_block();
         let json_block = from_json.build_genesis_block();
@@ -2391,12 +2324,6 @@ mod tests {
             assert_eq!(from_json.block_reward, from_code.block_reward, "{path}");
             assert_eq!(from_json.gas_schedule, from_code.gas_schedule, "{path}");
             assert_eq!(from_json.timestamp, from_code.timestamp, "{path}");
-            assert_eq!(
-                from_code.pq_scheme.as_deref(),
-                Some(LAUNCHED_PQ_SCHEME),
-                "{path}"
-            );
-            assert_eq!(from_json.pq_scheme, from_code.pq_scheme, "{path}");
             assert_eq!(
                 from_code.build_genesis_block().hash,
                 from_json.build_genesis_block().hash,

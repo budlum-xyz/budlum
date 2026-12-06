@@ -497,10 +497,6 @@ async fn async_main() {
             timestamp: network_defaults.timestamp,
             bud_tokenomics: network_defaults.bud_tokenomics,
             tokenomics_addresses: network_defaults.tokenomics_addresses,
-            // Record which PQ backend produced this file, so a node built with
-            // the other one refuses the chain at startup instead of joining it
-            // and rejecting every peer's validator registration.
-            pq_scheme: network_defaults.pq_scheme.clone(),
             bootstrap_domains: network_defaults.bootstrap_domains.clone(),
             poa_authorities: Vec::new(),
             // The generated file states the flag instead of inheriting it from
@@ -881,18 +877,9 @@ async fn async_main() {
                 );
                 std::process::exit(1);
             };
-            // A PQ mechanism is optional: the validator's post-quantum
+            // No PQ mechanism is asked for: the validator's post-quantum
             // signature is its lane A (BPQS) attestation, which no token
-            // mechanism serves. A configured one is still floor-checked. The
-            // PKCS#11 3.2 standard mechanism takes precedence over a vendor
-            // one.
-            let pq_raw = match (
-                config.pkcs11_pq_key_label.as_deref(),
-                config.pkcs11_pq_mechanism.as_deref(),
-            ) {
-                (None, Some(raw)) => Some(raw),
-                _ => None,
-            };
+            // mechanism serves.
             // Parse and floor-check, then ask the vendor policy.
             //
             // `validate_vendor_mechanism_id` only proves the string is a
@@ -902,10 +889,7 @@ async fn async_main() {
             // false`, and one outside the vendor's own documented range,
             // which `validate_mechanism_id` refuses for YubiHSM2 above
             // `0x8000_FFFF`. Both checks existed; neither had a caller.
-            let mut mechanisms = vec![("BLS", bls_raw)];
-            if let Some(pq_raw) = pq_raw {
-                mechanisms.push(("PQ", pq_raw));
-            }
+            let mechanisms = [("BLS", bls_raw)];
             let known = budlum_core::crypto::pkcs11::yubihsm2_default_capabilities();
             for (which, raw) in mechanisms {
                 let id =
@@ -959,12 +943,8 @@ async fn async_main() {
             config.pkcs11_bls_public_key.as_deref(),
             "pkcs11-bls-public-key",
         );
-        let expected_pq_key = decode_expected(
-            config.pkcs11_pq_public_key.as_deref(),
-            "pkcs11-pq-public-key",
-        );
         match signer_result.map(|s| {
-            let s = match s.with_expected_consensus_public_keys(expected_bls_key, expected_pq_key) {
+            let s = match s.with_expected_bls_public_key(expected_bls_key) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("CRITICAL: consensus public key cross-check failed: {e}");
@@ -985,20 +965,7 @@ async fn async_main() {
                 },
                 None => s,
             };
-            let signer = s.with_vendor_mechanisms(
-                config.pkcs11_bls_mechanism.clone(),
-                config.pkcs11_pq_mechanism.clone(),
-            );
-            let signer = match config.pkcs11_pq_key_label.as_deref() {
-                Some(label) => match signer.with_standard_pq_key(label) {
-                    Ok(signer) => signer,
-                    Err(e) => {
-                        eprintln!("CRITICAL: PKCS#11 3.2 PQ key `{label}`: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                None => signer,
-            };
+            let signer = s.with_vendor_mechanism(config.pkcs11_bls_mechanism.clone());
             // The binding challenge must run under the strict policy, not
             // before it: otherwise a software fallback can pass the probe.
             let signer = if strict_vendor_native {
@@ -1023,10 +990,10 @@ async fn async_main() {
                         std::process::exit(1);
                     }
                 }
-                // In strict mainnet mode BLS/PQ secrets must be
-                // Non-extractable vendor-native objects. `has_bls_key` and
-                // `has_pq_key` intentionally report only software fallback
-                // Material, so using them as an admission check would reject
+                // In strict mainnet mode the BLS secret must be a
+                // non-extractable vendor-native object. `has_bls_key`
+                // intentionally reports only software fallback
+                // material, so using them as an admission check would reject
                 // The secure configuration we just required above. The
                 // Vendor-capability gate is the sole mainnet admission check.
                 println!("PKCS#11 HSM initialized (slot: {slot_id})");

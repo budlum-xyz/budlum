@@ -3948,7 +3948,7 @@ impl AccountState {
                 );
                 crate::crypto::pq::verify_in(
                     &self.scheme_registry,
-                    crate::crypto::scheme::SchemeId::ML_DSA_65,
+                    crate::crypto::scheme::SchemeId::ML_DSA_87,
                     &record.operator_key,
                     &message,
                     crate::crypto::ctx::VALIDATOR_V1,

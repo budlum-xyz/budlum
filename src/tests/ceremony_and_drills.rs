@@ -167,7 +167,7 @@ fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     // T-4: Mobile quota / class changes activate strictly at E + 1 via activate_due.
     let mut dir = ValidatorDirectory::new();
     let owner = Address::from([0x81; 32]);
-    let op_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x81; 32]).expect("keygen");
+    let op_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &[0x81; 32]).expect("keygen");
     let vkeys = crate::crypto::primitives::ValidatorKeys::generate().expect("validator keys");
     let bls = vkeys.bls_key.as_ref().expect("bls key");
     let reg = ValidatorRegistration {

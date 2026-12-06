@@ -375,13 +375,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
     },
 ];
 
-/// The wire name of the validator PQ scheme this build speaks, derived from
-/// the registry. It is the string genesis files carry in `pq_scheme`.
-pub const PQ_SCHEME_NAME: &str = match SchemeId::ML_DSA_65.short_name() {
-    Some(name) => name,
-    None => "none",
-};
-
 /// Who is moving a scheme along the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionSource {
@@ -608,11 +601,6 @@ mod tests {
             Some((Some(32), Some(7856), Some(1)))
         );
         assert_eq!(sizes(SchemeId::ED25519), Some((Some(32), Some(64), None)));
-    }
-
-    #[test]
-    fn pq_scheme_name_is_derived_from_the_registry() {
-        assert_eq!(PQ_SCHEME_NAME, "ml-dsa-65");
     }
 
     #[test]

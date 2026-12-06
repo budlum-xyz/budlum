@@ -18,7 +18,7 @@ PUBLIC_KEY_LENGTHS = {
     "vrf_public_key": 32,
     "bls_public_key": 96,
     "pop_signature": 48,
-    "pq_public_key": 1952,
+    "lane_key": 48,
 }
 TEMPLATE_FIELDS = (
     "chain_id",
@@ -27,7 +27,6 @@ TEMPLATE_FIELDS = (
     "base_fee",
     "gas_schedule",
     "bud_tokenomics",
-    "pq_scheme",
 )
 MIN_FULL_VALIDATORS = 8
 MAX_RECORD_BYTES = 64 * 1024
@@ -128,8 +127,6 @@ def validate_template(path):
     timestamp = template.get("timestamp")
     if type(timestamp) is not int or timestamp < 0:
         refuse("rehearsal template must contain a non-negative integer timestamp")
-    if template.get("pq_scheme") != "ml-dsa-65":
-        refuse("rehearsal template must pin the testnet PQ scheme to ml-dsa-65")
     for field in ("gas_schedule", "bud_tokenomics"):
         if not isinstance(template.get(field), dict):
             refuse(f"rehearsal template must contain {field}")
@@ -146,7 +143,7 @@ def stage_public_records(registrations_dir, staging_dir):
 
     records = []
     seen_addresses = set()
-    seen_keys = {field: set() for field in ("vrf_public_key", "bls_public_key", "pq_public_key")}
+    seen_keys = {field: set() for field in ("vrf_public_key", "bls_public_key", "lane_key")}
     for path in paths:
         if path.is_symlink() or not path.is_file():
             refuse(f"registration entry {path.name!r} is not a regular file")
@@ -285,7 +282,7 @@ def finalize_genesis(template, assembled_path, expected_records, timestamp_ms):
             "vrf_public_key",
             "bls_public_key",
             "pop_signature",
-            "pq_public_key",
+            "lane_key",
         }:
             refuse("assembled genesis contains an incomplete consensus-key registration")
         if registration["scheme_id"] != BLS_SCHEME:

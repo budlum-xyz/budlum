@@ -5,7 +5,7 @@
 //! operator key and raises its custody quota. The owner account (the stake
 //! owner, who also receives the rewards) is the only signer of the registration,
 //! class change and operator key rotation. The operator key, a separate
-//! ML-DSA-65 key that lives on the phone, signs only the custody quota update
+//! ML-DSA-87 key that lives on the phone, signs only the custody quota update
 //! and can do nothing else: it cannot move stake, change the class or change
 //! the reward address.
 //!
@@ -94,7 +94,7 @@ pub struct SeatFields {
     /// chain election is the only election; it is refused for the
     /// mobile classes.
     pub vrf_key: Vec<u8>,
-    /// The ML-DSA-65 half of the finality vote.
+    /// The lane A (BPQS) key of the finality vote.
     pub lane_key: Vec<u8>,
     pub leader_commitment: LeaderCommitment,
 }
@@ -105,7 +105,7 @@ pub struct ValidatorRegistration {
     /// The stake owner. It must be the transaction sender.
     pub owner: Address,
     pub class: ValidatorClass,
-    /// ML-DSA-65 operator key.
+    /// ML-DSA-87 operator key.
     pub operator_key: Vec<u8>,
     pub bls_key: Vec<u8>,
     pub bls_pop: Vec<u8>,
@@ -148,10 +148,10 @@ pub enum ValidatorTx {
 }
 
 fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
-    crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, key).map_err(|e| {
+    crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_87, key).map_err(|e| {
         ValidatorError::new(
             "validator_operator_key_invalid",
-            format!("the operator key must be an ML-DSA-65 public key: {e}"),
+            format!("the operator key must be an ML-DSA-87 public key: {e}"),
         )
     })
 }
@@ -310,7 +310,7 @@ impl ValidatorTx {
                     ));
                 }
                 let expected =
-                    crate::crypto::pq::signature_len(SchemeId::ML_DSA_65).map_err(|e| {
+                    crate::crypto::pq::signature_len(SchemeId::ML_DSA_87).map_err(|e| {
                         ValidatorError::new("validator_operator_key_invalid", e.to_string())
                     })?;
                 if operator_signature.len() != expected {

@@ -19,12 +19,12 @@ fn op_seed(n: u8) -> [u8; 32] {
 }
 
 fn op_pubkey(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &op_seed(n)).unwrap()
+    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &op_seed(n)).unwrap()
 }
 
 fn op_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
     crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &op_seed(n),
         &quota_update_message(chain_id, owner, quota, seq),
         crate::crypto::ctx::VALIDATOR_V1,
@@ -442,7 +442,7 @@ fn quantum_class_and_chain_id_replay_separation() {
     // Valid on TESTNET (45261).
     assert!(crate::crypto::pq::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &pk,
         &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
@@ -453,7 +453,7 @@ fn quantum_class_and_chain_id_replay_separation() {
     // Cross-chain replay onto DEFAULT_CHAIN_ID fails.
     assert!(crate::crypto::pq::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &pk,
         &quota_update_message(DEFAULT_CHAIN_ID, &owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
@@ -464,7 +464,7 @@ fn quantum_class_and_chain_id_replay_separation() {
     // Cross-owner replay fails.
     assert!(crate::crypto::pq::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &pk,
         &quota_update_message(TESTNET, &other_owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
@@ -475,7 +475,7 @@ fn quantum_class_and_chain_id_replay_separation() {
     // Wrong FIPS 204 context tag fails.
     assert!(crate::crypto::pq::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &pk,
         &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         b"WRONG_CONTEXT_V1",

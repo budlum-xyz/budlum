@@ -286,7 +286,9 @@ pub struct ValidatorKeys {
 /// Bytes of the lane seed block in a validator key file.
 const LANE_SEED_LEN: usize = 32;
 
-/// The validator ML-DSA-65 key pair (suite 0x0002 post-quantum half).
+/// An ML-DSA-65 key pair. No validator or account signs with it: it serves
+/// the off-chain surfaces that name ML-DSA-65 (content attestations, the
+/// external network adapters).
 ///
 /// The secret is the 32-byte FIPS 204 seed and it is wiped on drop.
 #[derive(Clone)]
@@ -298,23 +300,9 @@ pub struct PqKeyPair {
 // The secret half is `Zeroizing`, so dropping the key pair wipes the seed.
 impl zeroize::ZeroizeOnDrop for PqKeyPair {}
 
-/// Wire identifier of the post-quantum signature scheme this binary speaks.
-///
-/// The public key it produces is consensus data: it is folded into the
-/// consensus-key registration digest and its length is enforced by
-/// `validate_public_key` on the validation path. The name is derived from the
-/// scheme registry, not typed here, and genesis pins
-/// it and checks it at startup so a mismatch is an explained refusal rather
-/// than a network split with no error message pointing at its cause.
-pub const PQ_SCHEME_ID: &str = super::scheme::PQ_SCHEME_NAME;
-
-/// Public key length this build accepts, in bytes, read from the registry.
-///
-/// Exposed so the genesis check can explain a mismatch in terms an operator
-/// can act on ("this build wants 1952-byte keys, the chain uses 2592") instead
-/// of only reporting that a key failed to parse.
+/// The ML-DSA-65 public key length, in bytes, read from the registry.
 #[must_use]
-pub const fn pq_public_key_len() -> usize {
+const fn pq_public_key_len() -> usize {
     match super::scheme::SchemeId::ML_DSA_65.info() {
         Some(info) => match info.public_key_len {
             Some(len) => len,
@@ -845,13 +833,6 @@ pub fn verify_signature(
 pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length (wallet/user signatures).
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
-
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set,
-/// the validator PQ backend behind the `pq-dilithium` feature).
-pub const PQ_DILITHIUM5_SIGNATURE_LEN: usize = 4595;
-/// FIPS 204 ML-DSA-65 signature length in bytes (validator PQ backend behind
-/// the `pq-ml-dsa` feature).
-pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 
 /// V5 user keypair backed by FIPS 204 ML-DSA-87.
 ///
@@ -1738,11 +1719,10 @@ mod pq_identity_tests {
             SchemeId::ML_DSA_87.info().expect("entry").public_key_len,
             Some(2592)
         );
-        assert_eq!(crate::crypto::primitives::PQ_SCHEME_ID, "ml-dsa-65");
         assert_eq!(
-            crate::crypto::primitives::pq_public_key_len(),
+            super::pq_public_key_len(),
             1952,
-            "this build's key length comes from the registry, not a literal"
+            "the key length comes from the registry, not a literal"
         );
 
         // A key of the other scheme's length is refused, so the two are not

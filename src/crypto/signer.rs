@@ -1,5 +1,5 @@
 use crate::core::address::Address;
-use crate::crypto::primitives::{BlsKeypair, CryptoError, KeyPair, PqKeyPair};
+use crate::crypto::primitives::{BlsKeypair, CryptoError, KeyPair};
 
 pub trait ConsensusSigner: Send + Sync {
     fn public_key_bytes(&self) -> [u8; 32];
@@ -57,16 +57,6 @@ pub trait ConsensusSigner: Send + Sync {
             "raw Ed25519 message signing not supported by this backend".to_string(),
         ))
     }
-    /// Sign `msg` with the validator PQ key under the FIPS 204 context `ctx`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    fn pq_sign(&self, _ctx: &[u8], _msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::Signing(
-            "PQ signing not supported by this backend".to_string(),
-        ))
-    }
     /// Public BLS key advertised by this signer, if the backend owns one.
     ///
     /// This lets mainnet policy and finality code distinguish
@@ -75,15 +65,8 @@ pub trait ConsensusSigner: Send + Sync {
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    /// Public Dilithium/PQ key advertised by this signer, if the backend owns one.
-    fn pq_public_key(&self) -> Option<Vec<u8>> {
-        None
-    }
     fn has_bls_key(&self) -> bool {
         self.bls_public_key().is_some()
-    }
-    fn has_pq_key(&self) -> bool {
-        self.pq_public_key().is_some()
     }
     fn backend_name(&self) -> &'static str;
 }
@@ -91,7 +74,6 @@ pub trait ConsensusSigner: Send + Sync {
 pub struct KeyPairSigner {
     keypair: KeyPair,
     bls_key: Option<BlsKeypair>,
-    pq_key: Option<PqKeyPair>,
 }
 
 impl KeyPairSigner {
@@ -100,19 +82,12 @@ impl KeyPairSigner {
         Self {
             keypair,
             bls_key: None,
-            pq_key: None,
         }
     }
 
     #[must_use]
     pub fn with_bls(mut self, bls: BlsKeypair) -> Self {
         self.bls_key = Some(bls);
-        self
-    }
-
-    #[must_use]
-    pub fn with_pq(mut self, pq: PqKeyPair) -> Self {
-        self.pq_key = Some(pq);
         self
     }
 }
@@ -138,22 +113,8 @@ impl ConsensusSigner for KeyPairSigner {
         Ok(crate::chain::finality::sign_bls(&bls.secret_key, msg))
     }
 
-    fn pq_sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let pq = self
-            .pq_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::Signing("No PQ key available".to_string()))?;
-        pq.sign(ctx, msg)
-    }
-
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         self.bls_key.as_ref().map(|bls| bls.public_key.clone())
-    }
-
-    fn pq_public_key(&self) -> Option<Vec<u8>> {
-        self.pq_key
-            .as_ref()
-            .map(|pq| pq.public_key_bytes().to_vec())
     }
 
     fn backend_name(&self) -> &'static str {
@@ -166,24 +127,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keypair_signer_advertises_bls_pq_capabilities_only_when_bound() {
+    fn keypair_signer_advertises_bls_capabilities_only_when_bound() {
         let signer = KeyPairSigner::new(KeyPair::generate().expect("ed25519 key"));
         assert!(!signer.has_bls_key());
-        assert!(!signer.has_pq_key());
         assert!(signer.bls_public_key().is_none());
-        assert!(signer.pq_public_key().is_none());
 
         let bls = BlsKeypair::generate().expect("bls key");
-        let pq = PqKeyPair::generate();
         let expected_bls_pk = bls.public_key.clone();
-        let expected_pq_pk = pq.public_key_bytes().to_vec();
 
         let keypair = KeyPair::generate().expect("ed25519 key");
-        let signer = KeyPairSigner::new(keypair).with_bls(bls).with_pq(pq);
+        let signer = KeyPairSigner::new(keypair).with_bls(bls);
         assert!(signer.has_bls_key());
-        assert!(signer.has_pq_key());
         assert_eq!(signer.bls_public_key(), Some(expected_bls_pk));
-        assert_eq!(signer.pq_public_key(), Some(expected_pq_pk));
     }
 
     ///  lock, signer half. One Ed25519 key signs blocks, prevotes and
@@ -227,12 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn default_consensus_signer_rejects_missing_bls_pq_material() {
+    fn default_consensus_signer_rejects_missing_bls_material() {
         let signer = KeyPairSigner::new(KeyPair::generate().expect("ed25519 key"));
         assert!(signer.bls_sign(b"msg").is_err());
-        assert!(signer
-            .pq_sign(crate::crypto::ctx::BLOCK_V6, b"msg")
-            .is_err());
     }
 
     /// the three consensus messages a validator signs must never be

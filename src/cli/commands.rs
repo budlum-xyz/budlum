@@ -353,22 +353,10 @@ pub struct NodeConfig {
     /// Vendor-native BLS mechanism ID for PKCS#11.
     #[arg(long)]
     pub pkcs11_bls_mechanism: Option<String>,
-    /// Vendor-native PQ mechanism ID for PKCS#11.
-    #[arg(long)]
-    pub pkcs11_pq_mechanism: Option<String>,
     /// Operator-configured BLS public key (hex), cross-checked against the
     /// HSM-held `PUBLIC_KEY` object at startup.
     #[arg(long)]
     pub pkcs11_bls_public_key: Option<String>,
-    /// Operator-configured PQ public key (hex), cross-checked the same way.
-    #[arg(long)]
-    pub pkcs11_pq_public_key: Option<String>,
-
-    /// Label of the validator ML-DSA-65 key pair in the token. When set the
-    /// PQ key signs through the PKCS#11 3.2 standard mechanism, the
-    /// first path; `pkcs11_pq_mechanism` is the fallback for tokens without 3.2.
-    #[arg(long)]
-    pub pkcs11_pq_key_label: Option<String>,
 
     /// Enable the node-local pruning manager. Consensus governance is always
     /// represented by its signed `Vote` transactions; it is not a startup
@@ -490,10 +478,7 @@ impl Default for NodeConfig {
             pkcs11_bls_key_label: None,
             hsm_socket_path: "./data/hsm/socket.sock".to_string(),
             pkcs11_bls_mechanism: None,
-            pkcs11_pq_mechanism: None,
             pkcs11_bls_public_key: None,
-            pkcs11_pq_public_key: None,
-            pkcs11_pq_key_label: None,
             features_pruning: false,
             features_verify_merkle: false,
             features_archive_mode: false,
@@ -664,18 +649,13 @@ pub struct Pkcs11Section {
     /// Hex or decimal string (e.g. "0x80000001" or "2147483649").
     /// If absent, BLS signing falls back to software (data object).
     pub bls_mechanism: Option<String>,
-    /// Operator-configured BLS/PQ public keys (hex) for the startup
+    /// Operator-configured BLS public key (hex) for the startup
     /// cross-check.
     pub bls_public_key: Option<String>,
-    pub pq_public_key: Option<String>,
-    /// Label of the ML-DSA-65 key pair signed with through PKCS#11 3.2.
-    pub pq_key_label: Option<String>,
     /// Label of the token object the vendor-native BLS mechanism signs
     /// through (). Absent means the compiled-in `BUD_BLS_KEY`, which is
     /// what every existing deployment uses.
     pub bls_key_label: Option<String>,
-    /// Vendor-native PQ/Dilithium mechanism ID.
-    pub pq_mechanism: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -1040,21 +1020,12 @@ impl NodeConfig {
                     if self.pkcs11_token_pin_env.is_none() {
                         self.pkcs11_token_pin_env = pkcs11.token_pin_env;
                     }
-                    // Vendor-native BLS/PQ mechanism IDs
+                    // Vendor-native BLS mechanism ID
                     if self.pkcs11_bls_mechanism.is_none() {
                         self.pkcs11_bls_mechanism = pkcs11.bls_mechanism;
                     }
-                    if self.pkcs11_pq_mechanism.is_none() {
-                        self.pkcs11_pq_mechanism = pkcs11.pq_mechanism;
-                    }
                     if self.pkcs11_bls_public_key.is_none() {
                         self.pkcs11_bls_public_key = pkcs11.bls_public_key;
-                    }
-                    if self.pkcs11_pq_public_key.is_none() {
-                        self.pkcs11_pq_public_key = pkcs11.pq_public_key;
-                    }
-                    if self.pkcs11_pq_key_label.is_none() {
-                        self.pkcs11_pq_key_label = pkcs11.pq_key_label;
                     }
                     if self.pkcs11_bls_key_label.is_none() {
                         self.pkcs11_bls_key_label = pkcs11.bls_key_label;

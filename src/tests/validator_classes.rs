@@ -28,12 +28,12 @@ fn operator_seed(n: u8) -> [u8; 32] {
 }
 
 fn operator_key(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &operator_seed(n)).unwrap()
+    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &operator_seed(n)).unwrap()
 }
 
 fn operator_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
     crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &operator_seed(n),
         &quota_update_message(chain_id, owner, quota, seq),
         crate::crypto::ctx::VALIDATOR_V1,

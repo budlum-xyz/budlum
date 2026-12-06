@@ -60,7 +60,7 @@ FAKE_BUD = textwrap.dedent(
         field: template[field]
         for field in (
             "chain_id", "allocations", "block_reward", "base_fee", "gas_schedule",
-            "timestamp", "bud_tokenomics", "pq_scheme",
+            "timestamp", "bud_tokenomics",
         )
     }
     genesis["timestamp"] = int(option("--timestamp-ms"))
@@ -103,7 +103,7 @@ def public_record(index):
             "vrf_public_key": [byte] * 32,
             "bls_public_key": [byte] * 96,
             "pop_signature": [byte] * 48,
-            "pq_public_key": [byte] * 1952,
+            "lane_key": [byte] * 48,
         },
         "moniker": f"operator-{index}",
     }
@@ -287,12 +287,12 @@ class GenesisRehearsalTests(unittest.TestCase):
 
     def test_invalid_public_key_shape_is_refused(self):
         records = [public_record(index) for index in range(8)]
-        records[3]["registration"]["pq_public_key"] = [1, 2, 3]
+        records[3]["registration"]["lane_key"] = [1, 2, 3]
         result = self.run_ceremony(
             [(f"operator-{index}.json", record) for index, record in enumerate(records)]
         )
         self.assert_refused_before_assembly(result)
-        self.assertIn("1952-byte", result.stderr)
+        self.assertIn("48-byte", result.stderr)
 
 
 class LocalTestnetConfigTests(unittest.TestCase):

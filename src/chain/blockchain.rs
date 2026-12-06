@@ -836,18 +836,6 @@ impl Blockchain {
                 #[cfg(test)]
                 panic!("Invalid genesis bootstrap domain configuration: {e}");
             });
-        // The genesis names the PQ scheme the chain launched with; a binary
-        // built for the other one would join and then reject every peer's
-        // validator registration as a malformed key. Checked here, on every
-        // path that builds a chain, not only when a genesis file is passed
-        // on the command line.
-        if let Err(e) = resolved_genesis_config.validate_pq_scheme() {
-            error!("CRITICAL ERROR: {e}");
-            #[cfg(not(test))]
-            std::process::exit(1);
-            #[cfg(test)]
-            panic!("Genesis PQ scheme mismatch: {e}");
-        }
         // The aggregation parameters decide which blocks are valid. A chain
         // that turns the layer on in a build with no backend, or on the main
         // network, would refuse every block that uses it: stop here instead.
