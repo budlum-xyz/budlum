@@ -8663,11 +8663,18 @@ mod tests {
             r.complete_retire(&x, &[], settled + 1),
             Err(RegistryError::Retire("a moved NFT carries no lineage"))
         );
+        assert!(
+            !r.shares_of(&x).is_empty(),
+            "the base is held until it completes"
+        );
         assert_eq!(
             r.complete_retire(&x, &[evidence], settled + 1),
             Ok(Some((x_nft, alice)))
         );
         assert!(r.object(&x).is_none());
+        // No holder keeps a share of it: a node's symbol store drops what
+        // the registry no longer holds at its next block.
+        assert!(r.shares_of(&x).is_empty());
         assert!(r.is_tombstoned(&x));
         assert!(!r.is_retiring(&x));
         assert!(!r.is_burning(&x_nft));

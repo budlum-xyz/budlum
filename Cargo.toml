@@ -294,6 +294,16 @@ name = "ratio_rayon"
 path = "benches/micro/ratio_rayon.rs"
 harness = false
 
+# B.U.D. measurements: codec ratios per corpus class, the JPEG codec, an
+# upload's digest and symbols, the Embedded Link read rate and the chain
+# state per object. `cargo bench --bench bud_measure -- <corpus-dir>...`
+# prints a Markdown report; its numbers belong to the host and corpus that
+# ran it.
+[[bench]]
+name = "bud_measure"
+path = "benches/bud_measure.rs"
+harness = false
+
 # Aggregation Phase 0 baseline: what a post-quantum witness costs today, per
 # scheme and per block of 100 and 1000 transfers. A plain `main` like the
 # bench above; `cargo bench --bench agg_baseline` runs it in CI and its
