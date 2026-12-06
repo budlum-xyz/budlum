@@ -3,10 +3,18 @@
 //! A baseline JPEG stores quantised DCT coefficients behind Huffman codes.
 //! Huffman coding spends whole bits per symbol and knows nothing of the
 //! picture; this codec undoes it and codes the same coefficients with an
-//! adaptive range coder whose contexts are the neighbouring blocks (the block
-//! above and the block to the left in the same component), predicting the DC
-//! term from them. The bytes around the entropy-coded scan (headers, tables,
-//! metadata, everything after the scan) are kept verbatim.
+//! adaptive range coder. Each block goes in three parts. The 7 by 7
+//! interior first: how many of its coefficients are nonzero, then each in
+//! zig-zag order under the neighbouring blocks' magnitude at the same
+//! frequency, the block's own at the two lower ones and how many are still
+//! to come. Then the first column and the first row: pixels run on across
+//! a block's edge, so the left neighbour's far edge, less what the
+//! interior already gives this block's near edge, predicts each first
+//! column coefficient, and the block above does the same for the first
+//! row; the prediction is the context of the coefficient's magnitude and
+//! sign. Last the DC term, predicted from both edges the same way. The
+//! bytes around the entropy-coded scan (headers, tables, metadata,
+//! everything after the scan) are kept verbatim.
 //!
 //! Decoding rebuilds the Huffman stream with the file's own tables, byte
 //! stuffing and restart markers. The rebuild must be bit exact, and the
@@ -15,15 +23,15 @@
 //! raw) when one bit differs. Progressive, arithmetic-coded, 12-bit and
 //! multi-scan files are refused the same way.
 //!
-//! Payload: `5`, version `1`, `u32` prefix length, `u32` suffix length,
+//! Payload: `5`, version `2`, `u32` prefix length, `u32` suffix length,
 //! `u32` length of the zstd frame of prefix and suffix, that frame, then the
 //! range-coded coefficients.
 
-use crate::rc::{BitCoder, RangeDecoder, RangeEncoder, PROB_INIT};
+use crate::rc::{BitCoder, Counter, RangeDecoder, RangeEncoder};
 use crate::{CodecError, MAX_BLOCK_BYTES};
 
 const TAG: u8 = 5;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 /// The largest DC difference category of an 8-bit baseline scan.
 const MAX_DC_CATEGORY: u32 = 11;
 /// The largest AC category of an 8-bit baseline scan.
@@ -32,12 +40,32 @@ const MAX_AC_CATEGORY: u32 = 10;
 const MAX_ABS_DC: i32 = 1 << 14;
 /// Exponent classes of a coded magnitude (1 ..= 15).
 const EXP_SLOTS: usize = 16;
-/// Neighbour magnitude buckets.
-const NB_BUCKETS: usize = 5;
+/// Buckets of the neighbouring blocks' magnitude at the same frequency.
+const INTER_BUCKETS: usize = 8;
+/// Buckets of the block's own magnitude at the two lower frequencies.
+const INTRA_BUCKETS: usize = 5;
+/// Buckets of how many interior coefficients are still to come.
+const REM_BUCKETS: usize = 6;
+/// Buckets of the neighbours' interior counts.
+const COUNT_BUCKETS: usize = 10;
+/// Buckets of a predicted edge coefficient's magnitude, the last for none.
+const PRED_BUCKETS: usize = 9;
+/// DC contexts: the spread between the two edge predictions, one edge
+/// only, none.
+const DC_CONTEXTS: usize = 9;
 /// Zig-zag position buckets.
 const K_BUCKETS: usize = 10;
-/// Last-nonzero context buckets.
-const LNZ_BUCKETS: usize = 9;
+/// Weights of a block's near edge: what each frequency adds to the edge
+/// pixels (2^12 is one).
+const EDGE_NEAR: [i64; 8] = [1448, 2009, 1892, 1703, 1448, 1138, 784, 400];
+/// The same at the far edge, where odd frequencies change sign.
+const EDGE_FAR: [i64; 8] = [1448, -2009, 1892, -1703, 1448, -1138, 784, -400];
+/// The natural (row-major) position of each zig-zag index.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
 
 fn malformed(why: &str) -> CodecError {
     CodecError::Malformed(format!("jpeg: {why}"))
@@ -250,6 +278,8 @@ struct ScanComponent {
     ac: usize,
     luma: bool,
     width: usize,
+    /// The quantisation table, in natural order.
+    quant: [i64; 64],
 }
 
 /// What the header says about the one scan.
@@ -307,7 +337,8 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
         return Err(malformed("no SOI"));
     }
     let mut pos = 2usize;
-    let mut frame: Option<(usize, usize, Vec<(u8, usize, usize)>)> = None;
+    let mut frame: Option<(usize, usize, Vec<(u8, usize, usize, usize)>)> = None;
+    let mut quant: [Option<[i64; 64]>; 4] = [None; 4];
     let mut dc_tables: [Option<Huffman>; 4] = [None, None, None, None];
     let mut ac_tables: [Option<Huffman>; 4] = [None, None, None, None];
     let mut restart = 0u32;
@@ -353,7 +384,11 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                     if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
                         return Err(malformed("sampling factors"));
                     }
-                    comps.push((id, h, v));
+                    let tq = usize::from(seg[8 + 3 * i]);
+                    if tq > 3 {
+                        return Err(malformed("quantisation table id"));
+                    }
+                    comps.push((id, h, v, tq));
                 }
                 frame = Some((width, height, comps));
             }
@@ -387,6 +422,33 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                     at += 17 + total;
                 }
             }
+            0xDB => {
+                let mut at = 0usize;
+                while at < seg.len() {
+                    let pq_tq = seg[at];
+                    let (pq, tq) = (pq_tq >> 4, usize::from(pq_tq & 15));
+                    if pq > 1 || tq > 3 {
+                        return Err(malformed("quantisation table"));
+                    }
+                    let wide = pq == 1;
+                    let size = if wide { 128 } else { 64 };
+                    let body = seg
+                        .get(at + 1..at + 1 + size)
+                        .ok_or_else(|| malformed("quantisation table"))?;
+                    // Kept in natural (row-major) order.
+                    let mut table = [0i64; 64];
+                    for (k, n) in ZIGZAG.iter().enumerate() {
+                        let q = if wide {
+                            (i64::from(body[2 * k]) << 8) | i64::from(body[2 * k + 1])
+                        } else {
+                            i64::from(body[k])
+                        };
+                        table[usize::from(*n)] = q.max(1);
+                    }
+                    quant[tq] = Some(table);
+                    at += 1 + size;
+                }
+            }
             0xDD => {
                 if seg.len() != 2 {
                     return Err(malformed("restart interval"));
@@ -410,7 +472,7 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                 let (mcux, mcuy) = if interleaved {
                     (width.div_ceil(8 * hmax), height.div_ceil(8 * vmax))
                 } else {
-                    let (_, h, v) = frame_comps[0];
+                    let (_, h, v, _) = frame_comps[0];
                     (
                         (width * h).div_ceil(hmax).div_ceil(8),
                         (height * v).div_ceil(vmax).div_ceil(8),
@@ -424,8 +486,9 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                         .iter()
                         .position(|c| c.0 == id)
                         .ok_or_else(|| malformed("scan component not in the frame"))?;
-                    let (_, h, v) = frame_comps[index];
+                    let (_, h, v, tq) = frame_comps[index];
                     let (h, v) = if interleaved { (h, v) } else { (1, 1) };
+                    let quant = quant[tq].ok_or_else(|| malformed("missing quantisation table"))?;
                     let (dc, ac) = (usize::from(tables >> 4), usize::from(tables & 15));
                     if dc > 3 || ac > 3 || dc_tables[dc].is_none() || ac_tables[ac].is_none() {
                         return Err(malformed("scan names a missing table"));
@@ -437,6 +500,7 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                         ac,
                         luma: index == 0,
                         width: mcux * h,
+                        quant,
                     });
                 }
                 return Ok(Layout {
@@ -456,10 +520,29 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
     }
 }
 
+/// What the coder keeps of a coded block for its neighbours.
+#[derive(Clone, Copy)]
+struct Block {
+    /// The coefficients, in zig-zag order.
+    coefs: [i16; 64],
+    /// Nonzero coefficients of the 7 by 7 interior.
+    interior: u8,
+    /// Nonzero coefficients of the first column and of the first row
+    /// (the DC term apart).
+    edges: [u8; 2],
+}
+
+impl Block {
+    const EMPTY: Self = Self {
+        coefs: [0; 64],
+        interior: 0,
+        edges: [0; 2],
+    };
+}
+
 /// Neighbour state of one component: the last `v + 1` block rows.
 struct Rows {
-    coefs: Vec<[i16; 64]>,
-    lnz: Vec<u8>,
+    blocks: Vec<Block>,
     width: usize,
     slots: usize,
 }
@@ -468,8 +551,7 @@ impl Rows {
     fn new(width: usize, v: usize) -> Self {
         let slots = v + 1;
         Self {
-            coefs: vec![[0i16; 64]; width * slots],
-            lnz: vec![0u8; width * slots],
+            blocks: vec![Block::EMPTY; width * slots],
             width,
             slots,
         }
@@ -479,51 +561,203 @@ impl Rows {
         ((y + 1) % self.slots) * self.width + x
     }
 
-    fn store(&mut self, x: usize, y: usize, coefs: [i16; 64], lnz: u8) {
+    fn store(&mut self, x: usize, y: usize, block: Block) {
         let i = self.index(x, y);
-        if let (Some(c), Some(l)) = (self.coefs.get_mut(i), self.lnz.get_mut(i)) {
-            *c = coefs;
-            *l = lnz;
+        if let Some(slot) = self.blocks.get_mut(i) {
+            *slot = block;
+        }
+    }
+
+    fn get(&self, x: usize, y: usize) -> Option<&Block> {
+        self.blocks.get(self.index(x, y))
+    }
+}
+
+/// The blocks above, to the left and above-left of a block.
+struct Around<'a> {
+    above: Option<&'a Block>,
+    left: Option<&'a Block>,
+    corner: Option<&'a Block>,
+}
+
+impl<'a> Around<'a> {
+    fn of(rows: &'a Rows, x: usize, y: usize) -> Self {
+        Self {
+            above: if y > 0 { rows.get(x, y - 1) } else { None },
+            left: if x > 0 { rows.get(x - 1, y) } else { None },
+            corner: if x > 0 && y > 0 {
+                rows.get(x - 1, y - 1)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// The neighbours' magnitude at zig-zag index `k`, the corner at half
+    /// weight; a missing side counts as the other one.
+    fn near(&self, k: usize) -> u32 {
+        let mag = |b: &Block| u32::from(b.coefs.get(k).copied().unwrap_or(0).unsigned_abs());
+        match (self.above, self.left) {
+            (Some(a), Some(l)) => mag(a) + mag(l) + self.corner.map_or(0, |c| mag(c) / 2),
+            (Some(b), None) | (None, Some(b)) => 2 * mag(b),
+            (None, None) => 0,
         }
     }
 }
 
-/// The adaptive probabilities of the coefficient model.
+/// The shape of a block: where its parts sit in zig-zag order.
+struct Shape {
+    /// For each zig-zag index, the zig-zag indices one step lower in
+    /// horizontal and in vertical frequency, where that step stays in the
+    /// interior (64 where it does not: the edges are coded later).
+    lower: [(usize, usize); 64],
+    /// The zig-zag indices of the 7 by 7 interior, in zig-zag order.
+    interior: Vec<usize>,
+    /// The zig-zag index of each natural position.
+    at: [usize; 64],
+}
+
+impl Shape {
+    fn new() -> Self {
+        let mut at = [0usize; 64];
+        for (k, n) in ZIGZAG.iter().enumerate() {
+            if let Some(slot) = at.get_mut(usize::from(*n)) {
+                *slot = k;
+            }
+        }
+        let mut lower = [(64usize, 64usize); 64];
+        let mut interior = Vec::with_capacity(49);
+        for (k, n) in ZIGZAG.iter().enumerate() {
+            let (row, col) = (usize::from(*n) / 8, usize::from(*n) % 8);
+            let left = if col > 1 && row > 0 {
+                at.get(row * 8 + col - 1).copied().unwrap_or(64)
+            } else {
+                64
+            };
+            let up = if row > 1 && col > 0 {
+                at.get((row - 1) * 8 + col).copied().unwrap_or(64)
+            } else {
+                64
+            };
+            if let Some(slot) = lower.get_mut(k) {
+                *slot = (left, up);
+            }
+            if row > 0 && col > 0 {
+                interior.push(k);
+            }
+        }
+        Self {
+            lower,
+            interior,
+            at,
+        }
+    }
+
+    /// The coefficient at natural position (`row`, `col`).
+    fn get(&self, coefs: &[i16; 64], row: usize, col: usize) -> i64 {
+        let k = self.at.get(row * 8 + col).copied().unwrap_or(64);
+        i64::from(coefs.get(k).copied().unwrap_or(0))
+    }
+}
+
+/// The adaptive models of the coefficient coder.
 struct Model {
-    lnz: Vec<u16>,
-    zero: Vec<u16>,
-    exp: Vec<u16>,
-    sign: Vec<u16>,
-    mant: Vec<u16>,
-    dc_zero: Vec<u16>,
-    dc_exp: Vec<u16>,
-    dc_sign: Vec<u16>,
-    dc_mant: Vec<u16>,
+    shape: Shape,
+    count: Vec<Counter>,
+    zero: Vec<Counter>,
+    exp: Vec<Counter>,
+    sign: Vec<Counter>,
+    mant: Vec<Counter>,
+    edge_count: Vec<Counter>,
+    edge_zero: Vec<Counter>,
+    edge_exp: Vec<Counter>,
+    edge_sign: Vec<Counter>,
+    edge_mant: Vec<Counter>,
+    dc_zero: Vec<Counter>,
+    dc_exp: Vec<Counter>,
+    dc_sign: Vec<Counter>,
+    dc_mant: Vec<Counter>,
 }
 
 impl Model {
     fn new() -> Self {
+        let edge_lines = 2 * 2 * 7;
         Self {
-            lnz: vec![PROB_INIT; 2 * LNZ_BUCKETS * 64],
-            zero: vec![PROB_INIT; 2 * 64 * NB_BUCKETS],
-            exp: vec![PROB_INIT; 2 * K_BUCKETS * NB_BUCKETS * EXP_SLOTS],
-            sign: vec![PROB_INIT; 2 * K_BUCKETS],
-            mant: vec![PROB_INIT; 2 * K_BUCKETS * EXP_SLOTS],
-            dc_zero: vec![PROB_INIT; 2 * NB_BUCKETS],
-            dc_exp: vec![PROB_INIT; 2 * NB_BUCKETS * EXP_SLOTS],
-            dc_sign: vec![PROB_INIT; 2],
-            dc_mant: vec![PROB_INIT; 2 * EXP_SLOTS],
+            shape: Shape::new(),
+            count: vec![Counter::NEW; 2 * COUNT_BUCKETS * 64],
+            zero: vec![Counter::NEW; 2 * 49 * REM_BUCKETS * INTER_BUCKETS * 3],
+            exp: vec![Counter::NEW; 2 * K_BUCKETS * INTER_BUCKETS * INTRA_BUCKETS * EXP_SLOTS],
+            sign: vec![Counter::NEW; 2 * 64 * 9],
+            mant: vec![Counter::NEW; 2 * K_BUCKETS * EXP_SLOTS * EXP_SLOTS],
+            edge_count: vec![Counter::NEW; 2 * 2 * 5 * 4 * 8],
+            edge_zero: vec![Counter::NEW; edge_lines * PRED_BUCKETS * 3],
+            edge_exp: vec![Counter::NEW; edge_lines * PRED_BUCKETS * EXP_SLOTS],
+            edge_sign: vec![Counter::NEW; edge_lines * 12],
+            edge_mant: vec![Counter::NEW; edge_lines * EXP_SLOTS * EXP_SLOTS],
+            dc_zero: vec![Counter::NEW; 2 * DC_CONTEXTS],
+            dc_exp: vec![Counter::NEW; 2 * DC_CONTEXTS * EXP_SLOTS],
+            dc_sign: vec![Counter::NEW; 2 * DC_CONTEXTS],
+            dc_mant: vec![Counter::NEW; 2 * EXP_SLOTS * EXP_SLOTS],
         }
     }
 }
 
-const fn bucket(mag: u32) -> usize {
+const fn inter_bucket(sum: u32) -> usize {
+    match sum {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3..=4 => 3,
+        5..=7 => 4,
+        8..=12 => 5,
+        13..=24 => 6,
+        _ => 7,
+    }
+}
+
+const fn intra_bucket(sum: u32) -> usize {
+    match sum {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3..=5 => 3,
+        _ => 4,
+    }
+}
+
+const fn rem_bucket(left: usize) -> usize {
+    match left {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        _ => 5,
+    }
+}
+
+const fn pred_bucket(mag: u64) -> usize {
     match mag {
         0 => 0,
         1 => 1,
-        2..=3 => 2,
-        4..=7 => 3,
-        _ => 4,
+        2 => 2,
+        3..=4 => 3,
+        5..=8 => 4,
+        9..=16 => 5,
+        17..=32 => 6,
+        _ => 7,
+    }
+}
+
+const fn dc_bucket(spread: u64) -> usize {
+    match spread {
+        0 => 0,
+        1..=2 => 1,
+        3..=5 => 2,
+        6..=10 => 3,
+        11..=20 => 4,
+        21..=40 => 5,
+        _ => 6,
     }
 }
 
@@ -542,143 +776,340 @@ const fn k_bucket(k: usize) -> usize {
     }
 }
 
-fn slot<'a>(probs: &'a mut [u16], index: usize) -> Result<&'a mut u16, CodecError> {
-    probs.get_mut(index).ok_or_else(|| malformed("model index"))
+/// A sign as a context: none, positive, negative.
+const fn sign_class(v: i64) -> usize {
+    if v > 0 {
+        1
+    } else if v < 0 {
+        2
+    } else {
+        0
+    }
+}
+
+fn slot(models: &mut [Counter], index: usize) -> Result<&mut Counter, CodecError> {
+    models
+        .get_mut(index)
+        .ok_or_else(|| malformed("model index"))
+}
+
+/// Where the models of one nonzero magnitude sit.
+struct Magnitude {
+    exp: usize,
+    sign: usize,
+    mant: usize,
 }
 
 /// Code a nonzero magnitude with its sign: an exponent in unary, the sign,
-/// the top mantissa bit adaptively, the rest at one half.
+/// then every mantissa bit under its own model.
 fn code_nonzero<C: BitCoder>(
     coder: &mut C,
-    exp: &mut [u16],
-    exp_base: usize,
-    sign: &mut u16,
-    mant: &mut [u16],
-    mant_base: usize,
+    exp: &mut [Counter],
+    sign: &mut [Counter],
+    mant: &mut [Counter],
+    at: &Magnitude,
     value: i32,
 ) -> Result<i32, CodecError> {
     let mag = value.unsigned_abs();
     let e_in = 32 - mag.leading_zeros();
-    let mut e = 1u32;
+    let mut e = 1usize;
     while e < 15 {
-        let more = coder.bit(slot(exp, exp_base + e as usize)?, u32::from(e_in > e))?;
+        let more =
+            slot(exp, at.exp + e)?.bit(coder, u32::from(e_in > u32::try_from(e).unwrap_or(15)))?;
         if more == 0 {
             break;
         }
         e += 1;
     }
-    let negative = coder.bit(sign, u32::from(value < 0))?;
+    let negative = slot(sign, at.sign)?.bit(coder, u32::from(value < 0))?;
     let mut m = 1u32;
     for b in (0..e - 1).rev() {
         let bit_in = (mag >> b) & 1;
-        let bit = if b == e - 2 {
-            coder.bit(slot(mant, mant_base + e as usize)?, bit_in)?
-        } else {
-            coder.direct(bit_in)?
-        };
+        let bit = slot(mant, at.mant + e * EXP_SLOTS + b)?.bit(coder, bit_in)?;
         m = (m << 1) | bit;
     }
     let v = i32::try_from(m).map_err(|_| malformed("magnitude"))?;
     Ok(if negative == 1 { -v } else { v })
 }
 
+/// Code a count of at most `2^bits - 1` in a binary tree under the models
+/// from `base`.
+fn code_count<C: BitCoder>(
+    coder: &mut C,
+    models: &mut [Counter],
+    base: usize,
+    bits: u32,
+    value: usize,
+) -> Result<usize, CodecError> {
+    let mut node = 1usize;
+    for i in (0..bits).rev() {
+        let bit = slot(models, base + node)?.bit(coder, u32::from((value >> i) & 1 == 1))?;
+        node = node * 2 + usize::try_from(bit).unwrap_or(0);
+    }
+    Ok(node - (1usize << bits))
+}
+
+/// `a / b` to the nearest integer, for `b > 0`.
+const fn div_nearest(a: i64, b: i64) -> i64 {
+    (a + b / 2).div_euclid(b)
+}
+
+/// The weighted, dequantised sum along one line of a block: across the
+/// columns of row `line` when `across_row`, else down the rows of column
+/// `line`, from position `from`.
+fn line_sum(
+    shape: &Shape,
+    coefs: &[i16; 64],
+    quant: &[i64; 64],
+    weights: &[i64; 8],
+    (line, across_row): (usize, bool),
+    from: usize,
+) -> i64 {
+    (from..8)
+        .map(|i| {
+            let (row, col) = if across_row { (line, i) } else { (i, line) };
+            let q = quant.get(row * 8 + col).copied().unwrap_or(1);
+            shape.get(coefs, row, col) * q * weights.get(i).copied().unwrap_or(0)
+        })
+        .sum()
+}
+
+/// What continuity with a neighbour predicts for the coefficient at the
+/// start of a line of this block: the neighbour's far edge, less what the
+/// rest of the line already gives this block's near edge. Row `line` is
+/// the left neighbour's (vertical frequency `line`), column `line` the
+/// block above's.
+fn predict(
+    shape: &Shape,
+    current: &[i16; 64],
+    neighbour: &Block,
+    quant: &[i64; 64],
+    (line, across_row): (usize, bool),
+) -> i64 {
+    let far = line_sum(
+        shape,
+        &neighbour.coefs,
+        quant,
+        &EDGE_FAR,
+        (line, across_row),
+        0,
+    );
+    let near = line_sum(shape, current, quant, &EDGE_NEAR, (line, across_row), 1);
+    let (row, col) = if across_row { (line, 0) } else { (0, line) };
+    let q = quant.get(row * 8 + col).copied().unwrap_or(1);
+    let den = (q * EDGE_NEAR[0]).max(1);
+    div_nearest(far - near, den).clamp(-2048, 2048)
+}
+
 /// Code one block in place: `coefs` is read on the encoding side and written
-/// on the decoding side. Returns the last nonzero AC index.
+/// on the decoding side. The 7 by 7 interior goes first, then the first
+/// column and the first row, each coefficient with what continuity with
+/// the neighbour predicts for it, and last the DC term, predicted from
+/// both edges.
 fn code_block<C: BitCoder>(
     coder: &mut C,
     model: &mut Model,
     luma: bool,
-    above: Option<(&[i16; 64], u8)>,
-    left: Option<(&[i16; 64], u8)>,
+    quant: &[i64; 64],
+    around: &Around<'_>,
     coefs: &mut [i16; 64],
-) -> Result<u8, CodecError> {
+) -> Result<Block, CodecError> {
     let class = usize::from(!luma);
-    // DC, predicted from the neighbours.
-    let a_dc = above.map(|(b, _)| i32::from(b[0]));
-    let l_dc = left.map(|(b, _)| i32::from(b[0]));
-    let (pred, spread) = match (a_dc, l_dc) {
-        (Some(a), Some(l)) => ((a + l) >> 1, (a - l).unsigned_abs()),
-        (Some(a), None) => (a, 0),
-        (None, Some(l)) => (l, 0),
-        (None, None) => (0, 0),
-    };
-    let ctx = class * NB_BUCKETS + bucket(spread);
-    let residual = i32::from(coefs[0]) - pred;
-    let nonzero = coder.bit(slot(&mut model.dc_zero, ctx)?, u32::from(residual != 0))?;
-    let r = if nonzero == 1 {
-        let sign = slot(&mut model.dc_sign, class)?;
-        code_nonzero(
-            coder,
-            &mut model.dc_exp,
-            ctx * EXP_SLOTS,
-            sign,
-            &mut model.dc_mant,
-            class * EXP_SLOTS,
-            residual,
-        )?
-    } else {
-        0
-    };
-    let dc = pred + r;
-    if dc.abs() > MAX_ABS_DC {
-        return Err(malformed("DC term out of range"));
-    }
-    coefs[0] = i16::try_from(dc).map_err(|_| malformed("DC term out of range"))?;
+    let shape = &model.shape;
 
-    // The last nonzero AC position, in a six-bit tree.
-    let lnz_in = (1..64).rev().find(|&k| coefs[k] != 0).unwrap_or(0);
-    let neighbour_lnz = match (above, left) {
-        (Some((_, a)), Some((_, l))) => (usize::from(a) + usize::from(l)) / 2,
-        (Some((_, a)), None) => usize::from(a),
-        (None, Some((_, l))) => usize::from(l),
+    // The interior: how many are nonzero, then each in zig-zag order.
+    let count_in = shape.interior.iter().filter(|&&k| coefs[k] != 0).count();
+    let near_count = match (around.above, around.left) {
+        (Some(a), Some(l)) => (usize::from(a.interior) + usize::from(l.interior)).div_ceil(2),
+        (Some(b), None) | (None, Some(b)) => usize::from(b.interior),
         (None, None) => 0,
     };
-    let lctx = (neighbour_lnz + 3) / 8;
-    let base = (class * LNZ_BUCKETS + lctx.min(LNZ_BUCKETS - 1)) * 64;
-    let mut node = 1usize;
-    for i in (0..6).rev() {
-        let bit = coder.bit(
-            slot(&mut model.lnz, base + node)?,
-            u32::from((lnz_in >> i) & 1 == 1),
-        )?;
-        node = node * 2 + bit as usize;
+    let cb = ((near_count + 2) / 5).min(COUNT_BUCKETS - 1);
+    let count = code_count(
+        coder,
+        &mut model.count,
+        (class * COUNT_BUCKETS + cb) * 64,
+        6,
+        count_in,
+    )?;
+    if count > 49 {
+        return Err(malformed("interior count"));
     }
-    let lnz = node - 64;
-
-    for k in 1..64 {
-        if k > lnz {
+    let mut left = count;
+    for i in 0..shape.interior.len() {
+        let k = shape.interior[i];
+        if left == 0 {
             coefs[k] = 0;
             continue;
         }
-        let near = above.map_or(0, |(b, _)| u32::from(b[k].unsigned_abs()))
-            + left.map_or(0, |(b, _)| u32::from(b[k].unsigned_abs()));
-        let nb = bucket(near);
+        let ib = inter_bucket(around.near(k));
+        let (lo_h, lo_v) = shape.lower[k];
+        let own = |i: usize| u32::from(coefs.get(i).copied().unwrap_or(0).unsigned_abs());
+        let lower_sum = own(lo_h) + own(lo_v);
         let v_in = i32::from(coefs[k]);
-        if k < lnz {
-            let z = coder.bit(
-                slot(&mut model.zero, (class * 64 + k) * NB_BUCKETS + nb)?,
-                u32::from(v_in != 0),
-            )?;
+        // Once as many positions are left as nonzero coefficients, every
+        // one is nonzero.
+        if left < shape.interior.len() - i {
+            let jb3 = match lower_sum {
+                0 => 0,
+                1..=2 => 1,
+                _ => 2,
+            };
+            let ctx = (((class * 49 + i) * REM_BUCKETS + rem_bucket(left)) * INTER_BUCKETS + ib)
+                * 3
+                + jb3;
+            let z = slot(&mut model.zero, ctx)?.bit(coder, u32::from(v_in != 0))?;
             if z == 0 {
                 coefs[k] = 0;
                 continue;
             }
         }
         let kb = class * K_BUCKETS + k_bucket(k);
-        let exp_base = (kb * NB_BUCKETS + nb) * EXP_SLOTS;
-        let sign = slot(&mut model.sign, kb)?;
+        let jb = intra_bucket(lower_sum);
+        let sa = around
+            .above
+            .map_or(0, |b| sign_class(i64::from(b.coefs[k])));
+        let sl = around.left.map_or(0, |b| sign_class(i64::from(b.coefs[k])));
+        let at = Magnitude {
+            exp: ((kb * INTER_BUCKETS + ib) * INTRA_BUCKETS + jb) * EXP_SLOTS,
+            sign: (class * 64 + k) * 9 + sa * 3 + sl,
+            mant: kb * EXP_SLOTS * EXP_SLOTS,
+        };
         let v = code_nonzero(
             coder,
             &mut model.exp,
-            exp_base,
-            sign,
+            &mut model.sign,
             &mut model.mant,
-            kb * EXP_SLOTS,
+            &at,
             v_in,
         )?;
         coefs[k] = i16::try_from(v).map_err(|_| malformed("coefficient out of range"))?;
+        left -= 1;
     }
-    u8::try_from(lnz).map_err(|_| malformed("lnz"))
+    let interior = u8::try_from(count).map_err(|_| malformed("interior count"))?;
+
+    // The first column (from the left neighbour) and the first row (from
+    // the block above).
+    let mut edges = [0u8; 2];
+    for (edge, neighbour) in [(0usize, around.left), (1usize, around.above)] {
+        let across_row = edge == 0;
+        let at_line = |i: usize| -> usize {
+            let (row, col) = if across_row { (i, 0) } else { (0, i) };
+            shape.at[row * 8 + col]
+        };
+        let count_in = (1..8).filter(|&i| coefs[at_line(i)] != 0).count();
+        let near_edge = match (around.above, around.left) {
+            (Some(a), Some(l)) => {
+                (usize::from(a.edges[edge]) + usize::from(l.edges[edge])).div_ceil(2)
+            }
+            (Some(b), None) | (None, Some(b)) => usize::from(b.edges[edge]),
+            (None, None) => 0,
+        };
+        let nb = match near_edge {
+            0 => 0,
+            1 => 1,
+            2..=3 => 2,
+            _ => 3,
+        };
+        let ib = match count {
+            0 => 0,
+            1..=2 => 1,
+            3..=5 => 2,
+            6..=10 => 3,
+            _ => 4,
+        };
+        let base = (((class * 2 + edge) * 5 + ib) * 4 + nb) * 8;
+        let n = code_count(coder, &mut model.edge_count, base, 3, count_in)?;
+        let mut left = n;
+        for i in 1..8 {
+            let k = at_line(i);
+            if left == 0 {
+                coefs[k] = 0;
+                continue;
+            }
+            let pred = neighbour.map(|b| predict(shape, coefs, b, quant, (i, across_row)));
+            let pb = pred.map_or(PRED_BUCKETS - 1, |p| pred_bucket(p.unsigned_abs()));
+            let line = (class * 2 + edge) * 7 + i - 1;
+            let v_in = i32::from(coefs[k]);
+            if left < 8 - i {
+                let rb = left.min(3) - 1;
+                let z = slot(&mut model.edge_zero, (line * PRED_BUCKETS + pb) * 3 + rb)?
+                    .bit(coder, u32::from(v_in != 0))?;
+                if z == 0 {
+                    coefs[k] = 0;
+                    continue;
+                }
+            }
+            let (ps, pm) = pred.map_or((0, 0), |p| {
+                let pm = match p.unsigned_abs() {
+                    0 => 0,
+                    1..=2 => 1,
+                    3..=8 => 2,
+                    _ => 3,
+                };
+                (sign_class(p), pm)
+            });
+            let at = Magnitude {
+                exp: (line * PRED_BUCKETS + pb) * EXP_SLOTS,
+                sign: line * 12 + ps * 4 + pm,
+                mant: line * EXP_SLOTS * EXP_SLOTS,
+            };
+            let v = code_nonzero(
+                coder,
+                &mut model.edge_exp,
+                &mut model.edge_sign,
+                &mut model.edge_mant,
+                &at,
+                v_in,
+            )?;
+            coefs[k] = i16::try_from(v).map_err(|_| malformed("coefficient out of range"))?;
+            left -= 1;
+        }
+        edges[edge] = u8::try_from(n).map_err(|_| malformed("edge count"))?;
+    }
+
+    // DC, last: what each edge predicts, or the neighbours' DC terms.
+    let from_left = around
+        .left
+        .map(|b| predict(shape, coefs, b, quant, (0, true)));
+    let from_above = around
+        .above
+        .map(|b| predict(shape, coefs, b, quant, (0, false)));
+    let (pred, ctx) = match (from_left, from_above) {
+        (Some(l), Some(a)) => ((l + a).div_euclid(2), dc_bucket((l - a).unsigned_abs())),
+        (Some(p), None) | (None, Some(p)) => (p, DC_CONTEXTS - 2),
+        (None, None) => (0, DC_CONTEXTS - 1),
+    };
+    let ctx = class * DC_CONTEXTS + ctx;
+    let residual = i32::from(coefs[0]) - i32::try_from(pred).unwrap_or(0);
+    let nonzero = slot(&mut model.dc_zero, ctx)?.bit(coder, u32::from(residual != 0))?;
+    let r = if nonzero == 1 {
+        let at = Magnitude {
+            exp: ctx * EXP_SLOTS,
+            sign: ctx,
+            mant: class * EXP_SLOTS * EXP_SLOTS,
+        };
+        code_nonzero(
+            coder,
+            &mut model.dc_exp,
+            &mut model.dc_sign,
+            &mut model.dc_mant,
+            &at,
+            residual,
+        )?
+    } else {
+        0
+    };
+    let dc = i32::try_from(pred).unwrap_or(0) + r;
+    if dc.abs() > MAX_ABS_DC {
+        return Err(malformed("DC term out of range"));
+    }
+    coefs[0] = i16::try_from(dc).map_err(|_| malformed("DC term out of range"))?;
+    Ok(Block {
+        coefs: *coefs,
+        interior,
+        edges,
+    })
 }
 
 /// One step of the scan walk.
@@ -722,19 +1153,6 @@ fn check_block_count(layout: &Layout, content_len: usize) -> Result<(), CodecErr
     Ok(())
 }
 
-/// A neighbour block and its last nonzero index.
-type Neighbour = Option<([i16; 64], u8)>;
-
-fn neighbours(rows: &Rows, x: usize, y: usize) -> (Neighbour, Neighbour) {
-    let at = |x: usize, y: usize| {
-        let i = rows.index(x, y);
-        Some((*rows.coefs.get(i)?, *rows.lnz.get(i)?))
-    };
-    let above = if y > 0 { at(x, y - 1) } else { None };
-    let left = if x > 0 { at(x - 1, y) } else { None };
-    (above, left)
-}
-
 /// Encode a JPEG. Refused unless the payload rebuilds the input bit for bit.
 ///
 /// # Errors
@@ -771,16 +1189,15 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
             let mut coefs = [0i16; 64];
             huffman_decode_block(&mut reader, dc_table, ac_table, &mut preds[c], &mut coefs)?;
             let comp_rows = &mut rows[c];
-            let (above, left) = neighbours(comp_rows, x, y);
-            let lnz = code_block(
+            let block = code_block(
                 &mut coder,
                 &mut model,
                 comp.luma,
-                above.as_ref().map(|(b, l)| (b, *l)),
-                left.as_ref().map(|(b, l)| (b, *l)),
+                &comp.quant,
+                &Around::of(comp_rows, x, y),
                 &mut coefs,
             )?;
-            comp_rows.store(x, y, coefs, lnz);
+            comp_rows.store(x, y, block);
             Ok(())
         }
     })
@@ -984,17 +1401,16 @@ pub fn decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
         Step::Block(c, x, y) => {
             let comp = &layout.comps[c];
             let comp_rows = &mut rows[c];
-            let (above, left) = neighbours(comp_rows, x, y);
             let mut coefs = [0i16; 64];
-            let lnz = code_block(
+            let block = code_block(
                 &mut coder,
                 &mut model,
                 comp.luma,
-                above.as_ref().map(|(b, l)| (b, *l)),
-                left.as_ref().map(|(b, l)| (b, *l)),
+                &comp.quant,
+                &Around::of(comp_rows, x, y),
                 &mut coefs,
             )?;
-            comp_rows.store(x, y, coefs, lnz);
+            comp_rows.store(x, y, block);
             let (dc_table, ac_table) = layout.tables(comp)?;
             huffman_encode_block(&mut writer, dc_table, ac_table, &mut preds[c], &coefs)
         }

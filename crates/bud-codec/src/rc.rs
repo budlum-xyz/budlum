@@ -1,4 +1,4 @@
-//! A binary range coder with adaptive 11-bit probabilities.
+//! A binary range coder with adaptive 16-bit probabilities.
 //!
 //! The coder of the LZMA family: 32-bit range, carry propagation through a
 //! cached byte, five flush bytes. One model routine drives both sides through
@@ -7,28 +7,50 @@
 
 use crate::CodecError;
 
-/// Probability scale: 11 bits.
-const PROB_BITS: u32 = 11;
-/// One half.
-pub(crate) const PROB_INIT: u16 = 1 << (PROB_BITS - 1);
-/// Adaptation speed.
-const MOVE_BITS: u32 = 5;
+/// Probability scale: 16 bits.
+const PROB_BITS: u32 = 16;
 /// Renormalise below this range.
 const TOP: u32 = 1 << 24;
+/// The least and the most chance of a zero a model may state.
+const P_MIN: i64 = 32;
+const P_MAX: i64 = (1 << PROB_BITS) - 32;
+/// After this many bits a model learns at its slowest rate.
+const SETTLED: u8 = 60;
 
 /// One side of the coder.
 pub(crate) trait BitCoder {
-    /// Code `bit` (encoder) or read a bit (decoder) under the adaptive `prob`.
-    fn bit(&mut self, prob: &mut u16, bit: u32) -> Result<u32, CodecError>;
-    /// Code `bit` (encoder) or read a bit (decoder) at probability one half.
-    fn direct(&mut self, bit: u32) -> Result<u32, CodecError>;
+    /// Code `bit` (encoder) or read a bit (decoder) when a zero has the
+    /// chance `p0` in 2^16.
+    fn code(&mut self, p0: u32, bit: u32) -> Result<u32, CodecError>;
 }
 
-fn adapt(prob: &mut u16, bit: u32) {
-    if bit == 0 {
-        *prob += ((1u16 << PROB_BITS) - *prob) >> MOVE_BITS;
-    } else {
-        *prob -= *prob >> MOVE_BITS;
+/// An adaptive bit model: the chance of a zero in 2^16, which learns fast
+/// from its first bits and settles to a slow rate.
+#[derive(Clone, Copy)]
+pub(crate) struct Counter {
+    p0: u16,
+    seen: u8,
+}
+
+impl Counter {
+    /// A model that has seen nothing: one half.
+    pub(crate) const NEW: Self = Self {
+        p0: 1 << (PROB_BITS - 1),
+        seen: 0,
+    };
+
+    /// Code (or read) one bit under this model, then learn from it.
+    pub(crate) fn bit<C: BitCoder>(&mut self, coder: &mut C, bit: u32) -> Result<u32, CodecError> {
+        let got = coder.code(u32::from(self.p0), bit)?;
+        let target: i64 = if got == 0 { (1 << PROB_BITS) - 1 } else { 0 };
+        let p = i64::from(self.p0);
+        // A step of 1 / (seen + 1.5) toward the bit just seen.
+        let next = p + (target - p) * 2 / (2 * i64::from(self.seen) + 3);
+        self.p0 = u16::try_from(next.clamp(P_MIN, P_MAX)).unwrap_or(self.p0);
+        if self.seen < SETTLED {
+            self.seen += 1;
+        }
+        Ok(got)
     }
 }
 
@@ -87,23 +109,13 @@ impl RangeEncoder {
 }
 
 impl BitCoder for RangeEncoder {
-    fn bit(&mut self, prob: &mut u16, bit: u32) -> Result<u32, CodecError> {
-        let bound = (self.range >> PROB_BITS) * u32::from(*prob);
+    fn code(&mut self, p0: u32, bit: u32) -> Result<u32, CodecError> {
+        let bound = (self.range >> PROB_BITS) * p0;
         if bit == 0 {
             self.range = bound;
         } else {
             self.low += u64::from(bound);
             self.range -= bound;
-        }
-        adapt(prob, bit);
-        self.normalize();
-        Ok(bit)
-    }
-
-    fn direct(&mut self, bit: u32) -> Result<u32, CodecError> {
-        self.range >>= 1;
-        if bit != 0 {
-            self.low += u64::from(self.range);
         }
         self.normalize();
         Ok(bit)
@@ -163,8 +175,8 @@ impl<'a> RangeDecoder<'a> {
 }
 
 impl BitCoder for RangeDecoder<'_> {
-    fn bit(&mut self, prob: &mut u16, _bit: u32) -> Result<u32, CodecError> {
-        let bound = (self.range >> PROB_BITS) * u32::from(*prob);
+    fn code(&mut self, p0: u32, _bit: u32) -> Result<u32, CodecError> {
+        let bound = (self.range >> PROB_BITS) * p0;
         let bit = if self.code < bound {
             self.range = bound;
             0
@@ -172,19 +184,6 @@ impl BitCoder for RangeDecoder<'_> {
             self.code -= bound;
             self.range -= bound;
             1
-        };
-        adapt(prob, bit);
-        self.normalize()?;
-        Ok(bit)
-    }
-
-    fn direct(&mut self, _bit: u32) -> Result<u32, CodecError> {
-        self.range >>= 1;
-        let bit = if self.code >= self.range {
-            self.code -= self.range;
-            1
-        } else {
-            0
         };
         self.normalize()?;
         Ok(bit)
@@ -200,24 +199,16 @@ mod tests {
         let bits: Vec<u32> = (0..10_000u32)
             .map(|i| u32::from(i % 7 == 0 || i % 13 == 3))
             .collect();
-        let mut probs = [PROB_INIT; 4];
+        let mut probs = [Counter::NEW; 4];
         let mut enc = RangeEncoder::new();
         for (i, &b) in bits.iter().enumerate() {
-            if i % 5 == 0 {
-                enc.direct(b).unwrap();
-            } else {
-                enc.bit(&mut probs[i % 4], b).unwrap();
-            }
+            probs[i % 4].bit(&mut enc, b).unwrap();
         }
         let stream = enc.finish();
-        let mut probs = [PROB_INIT; 4];
+        let mut probs = [Counter::NEW; 4];
         let mut dec = RangeDecoder::new(&stream).unwrap();
         for (i, &b) in bits.iter().enumerate() {
-            let got = if i % 5 == 0 {
-                dec.direct(0).unwrap()
-            } else {
-                dec.bit(&mut probs[i % 4], 0).unwrap()
-            };
+            let got = probs[i % 4].bit(&mut dec, 0).unwrap();
             assert_eq!(got, b, "bit {i}");
         }
         assert!(dec.consumed() <= stream.len());
@@ -226,15 +217,15 @@ mod tests {
     #[test]
     fn a_stream_that_runs_dry_is_refused() {
         let mut enc = RangeEncoder::new();
-        let mut p = PROB_INIT;
+        let mut p = Counter::NEW;
         for i in 0..4_000u32 {
-            enc.bit(&mut p, i & 1).unwrap();
+            p.bit(&mut enc, i & 1).unwrap();
         }
         let stream = enc.finish();
         let short = &stream[..stream.len() / 2];
         let mut dec = RangeDecoder::new(short).unwrap();
-        let mut p = PROB_INIT;
-        let refused = (0..4_000).any(|_| dec.bit(&mut p, 0).is_err());
+        let mut p = Counter::NEW;
+        let refused = (0..4_000).any(|_| p.bit(&mut dec, 0).is_err());
         assert!(refused);
         assert!(RangeDecoder::new(&[1, 0, 0, 0, 0]).is_err());
     }

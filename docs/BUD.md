@@ -539,7 +539,7 @@ are this host's; a phone is another host and is not measured here.
 
 | Class | Files | Raw bytes | Coded bytes | Coded / raw | Round trip |
 |---|---:|---:|---:|---:|---|
-| photo | 216 | 23593034 | 23071534 | 0.977 | every file |
+| photo | 216 | 23593034 | 22957628 | 0.973 | every file |
 | document | 63 | 767586 | 225621 | 0.293 | every file |
 | audio | 4 | 7679488 | 4749081 | 0.618 | every file |
 | video | 2 | 1596059 | 1596059 | 1.000 | every file |
@@ -554,11 +554,19 @@ move; text and code shrink to a fifth to a third.
 
 | Set | Files | Smaller by | Taken by codec 5 | Rebuilt bit for bit |
 |---|---:|---:|---:|---|
-| JPEG files of the corpus | 50 | 11.5 % | 40 (the rest are progressive or otherwise refused, and kept by zstd or raw) | every one taken |
-| Kodak, quality 85, 4:2:0 | 24 | 12.0 % | 24 | every one |
-| Kodak, quality 92, 4:2:2 | 24 | 12.1 % | 24 | every one |
+| JPEG files of the corpus | 50 | 15.7 % | 40 (the other 10 are progressive, which codec 5 refuses; they count at the size zstd or raw keeps) | every one taken |
+| Kodak, quality 85, 4:2:0 | 24 | 16.4 % | 24 | every one |
+| Kodak, quality 92, 4:2:2 | 24 | 16.4 % | 24 | every one |
+| Lorem Picsum photographs re-encoded as baseline, quality 90, 4:2:0 (ImageMagick) | 249 | 19.8 % | 249 | every one |
 
-The target is at least 15 %; codec 5 is below it.
+The target is at least 15 % with every file rebuilt bit for bit, and
+codec 5 meets it on every set. Its first model (the blocks above and to
+the left as contexts, the DC term from their mean) measured 11.5 %,
+12.0 % and 12.1 % on the first three sets, below the target, and was
+replaced by the one `crates/bud-codec/src/jpeg.rs` describes: the
+interior first, then the first column and row predicted by continuity
+with the neighbouring blocks, then the DC term predicted from both edges,
+under adaptive 16-bit models (payload version 2).
 
 #### Upload: digest and symbols
 
@@ -568,8 +576,8 @@ included.
 
 | Step | Milliseconds on this host |
 |---|---:|
-| Content digest | 102 |
-| Codec selection, symbols of the whole space, roots | 4 055 |
+| Content digest | 97 |
+| Codec selection, symbols of the whole space, roots | 3 851 |
 
 #### Screen to camera under P1
 
