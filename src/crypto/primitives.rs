@@ -2,8 +2,8 @@
 
 #[cfg(feature = "pq-ml-dsa")]
 use super::ctx;
-#[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
 use super::password_seal::{CIPHER_NAME as SEAL_CIPHER, KDF_NAME as SEAL_KDF};
+#[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
 use super::{pq, scheme::SchemeId};
 use bls12_381::{G1Affine, G2Affine, G2Projective, Scalar};
 use ed25519_dalek::{
