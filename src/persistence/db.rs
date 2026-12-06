@@ -1,3 +1,4 @@
+use crate::consensus::global_block::GlobalBlockHeader;
 use crate::core::account::Account;
 use crate::core::address::Address;
 use crate::core::block::Block;
@@ -6,7 +7,6 @@ use crate::cross_domain::message::CrossDomainMessage;
 use crate::cross_domain::BridgeState;
 use crate::domain::{ConsensusDomain, DomainCommitment};
 use crate::persistence::traits::{BlockchainStorage, DurableCommitBatch, SeenBlockMap};
-use crate::settlement::GlobalBlockHeader;
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
 use std::str::from_utf8;
@@ -3095,7 +3095,7 @@ mod tests {
     /// a non-contiguous prefix and skip every header past the fork point.
     #[test]
     fn prune_global_headers_from_removes_orphaned_rows_and_keeps_a_contiguous_prefix() {
-        use crate::settlement::GlobalBlockHeader;
+        use crate::consensus::global_block::GlobalBlockHeader;
 
         let header = |height: u64, prev: [u8; 32], salt: u8| GlobalBlockHeader {
             version: 1,
@@ -3115,8 +3115,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],

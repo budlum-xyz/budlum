@@ -330,7 +330,7 @@ const MAX_LEDGER_BUNDLES: usize = 16_384;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchoredDomainState {
     pub domain_id: crate::domain::types::DomainId,
-    pub guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     pub slashable_bond_atoms: u128,
     pub routing_ceiling_atoms: u128,
     pub finalized_height: u64,
@@ -465,7 +465,7 @@ pub enum UnificationExecutionError {
 /// gas, or storage authorization failure.
 #[derive(Debug, Clone)]
 pub struct UnificationLedger {
-    hub_guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+    hub_guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     domains: std::collections::BTreeMap<crate::domain::types::DomainId, AnchoredDomainState>,
     solvers: std::collections::BTreeMap<Hash32, SolverBondRecord>,
     settled_quote_obligations: std::collections::BTreeMap<(Hash32, Hash32), (Hash32, u128)>,
@@ -483,7 +483,7 @@ pub struct UnificationLedger {
 
 impl Default for UnificationLedger {
     fn default() -> Self {
-        Self::new(crate::settlement::universal_finality::FinalityGuarantee::settlement_hub())
+        Self::new(crate::consensus::universal_finality::FinalityGuarantee::settlement_hub())
     }
 }
 
@@ -503,9 +503,9 @@ impl UnificationLedger {
     /// Construct a new ledger anchored on Budlum's `hub_guarantee`.
     ///
     /// WIRING: Atomic in-block state transition coordinator across `payment_router`,
-    /// `output_composer`, `storage_fabric`, and `settlement::universal_finality`.
+    /// `output_composer`, `storage_fabric`, and `consensus::universal_finality`.
     #[must_use]
-    pub fn new(hub_guarantee: crate::settlement::universal_finality::FinalityGuarantee) -> Self {
+    pub fn new(hub_guarantee: crate::consensus::universal_finality::FinalityGuarantee) -> Self {
         Self {
             hub_guarantee,
             domains: std::collections::BTreeMap::new(),
@@ -533,7 +533,7 @@ impl UnificationLedger {
     pub fn anchor_domain_finality(
         &mut self,
         domain_id: crate::domain::types::DomainId,
-        guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+        guarantee: crate::consensus::universal_finality::FinalityGuarantee,
         slashable_bond_atoms: u128,
         routing_ceiling_atoms: u128,
         finalized_height: u64,
@@ -706,7 +706,7 @@ impl UnificationLedger {
                     source_domain: leg.source_domain,
                     target_domain: intent.target_domain,
                 })?;
-                let econ = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+                let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
                     &src.guarantee,
                     src.slashable_bond_atoms,
                     src.routing_ceiling_atoms,
@@ -1607,9 +1607,9 @@ mod tests {
 
     #[test]
     fn unification_ledger_enforces_finality_conservation_slashing_and_atomic_rollback() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::unification::payment_router::RATE_SCALE;
         use budlum_uel_abi::EeId;
         use std::collections::BTreeMap;
@@ -2085,9 +2085,9 @@ mod tests {
 
     #[test]
     fn atomic_storage_deal_enforces_anchored_external_merkle_and_multi_replica_proofs() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
 
         let bft = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
@@ -2294,10 +2294,10 @@ mod tests {
 
     #[test]
     fn exclusive_spend_lock_and_account_state_freeze_prevent_double_spend_and_bypass() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::domain::types::ConsensusKind;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
 
         let bft = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,

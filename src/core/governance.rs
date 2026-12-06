@@ -398,8 +398,8 @@ impl ProposalType {
     /// change is a domain registry action, everything else a governance
     /// parameter change. Both need the two-lane vote and LDF.
     #[must_use]
-    pub const fn gated_action(&self) -> crate::settlement::universal_finality::GatedAction {
-        use crate::settlement::universal_finality::GatedAction;
+    pub const fn gated_action(&self) -> crate::consensus::universal_finality::GatedAction {
+        use crate::consensus::universal_finality::GatedAction;
         match self {
             Self::UnfreezeConsensusDomain { .. }
             | Self::PoaAddAdmin { .. }
@@ -1277,7 +1277,7 @@ mod tests {
         );
         assert_eq!(
             install(5, &backed, [1; 32]).gated_action(),
-            crate::settlement::universal_finality::GatedAction::DomainRegistry
+            crate::consensus::universal_finality::GatedAction::DomainRegistry
         );
     }
 

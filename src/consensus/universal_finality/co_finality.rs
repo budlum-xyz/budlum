@@ -438,9 +438,9 @@ impl GatedAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::universal_finality::FinalityReversibility;
     use crate::crypto::facts::QuantumClass;
     use crate::settlement::domains::CommitmentAttestation;
-    use crate::settlement::universal_finality::FinalityReversibility;
 
     fn g(bps: u16) -> FinalityGuarantee {
         FinalityGuarantee {
@@ -613,9 +613,9 @@ mod tests {
 #[cfg(test)]
 mod laws {
     use super::*;
+    use crate::consensus::universal_finality::FinalityReversibility;
     use crate::crypto::facts::QuantumClass;
     use crate::settlement::domains::CommitmentAttestation;
-    use crate::settlement::universal_finality::FinalityReversibility;
     use proptest::prelude::*;
 
     fn family() -> impl Strategy<Value = FinalityFamily> {

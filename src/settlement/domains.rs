@@ -112,7 +112,7 @@ pub enum SettlementTx {
 
     /// Universal Object Layer state write (closed by `ACTIVATION` until M7).
     ObjectLayer(Box<crate::object_layer::ObjectLayerTx>),
-    /// Anchor a notary batch root (`crate::settlement::notary`). Anyone may
+    /// Anchor a notary batch root (`crate::consensus::notary`). Anyone may
     /// anchor; the fee pays for the registry row. The next deep lock
     /// certifies a state that holds it.
     NotaryAnchor {
@@ -2275,7 +2275,7 @@ fn execute_object_layer_tx(
             .unwrap_or(0);
         crate::settlement::hub_gate::admit(
             state,
-            crate::settlement::universal_finality::GatedAction::ObjectLayerTransit,
+            crate::consensus::universal_finality::GatedAction::ObjectLayerTransit,
             recorded,
         )
         .map_err(|e| {
@@ -2558,7 +2558,7 @@ fn enforce_relayer_route_finality_and_ceiling(
     else {
         return Ok(());
     };
-    let hub = crate::settlement::universal_finality::FinalityGuarantee::settlement_hub();
+    let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
     let mut legs = [source_domain, target_domain];
     let leg_count = if source_domain == target_domain { 1 } else { 2 };
     for domain_id in legs.iter_mut().take(leg_count) {
@@ -2567,19 +2567,19 @@ fn enforce_relayer_route_finality_and_ceiling(
             continue;
         };
         match proof.entry.verdict {
-            crate::settlement::universal_finality::FinalityVerdict::Established => {}
-            crate::settlement::universal_finality::FinalityVerdict::Pending { reason } => {
+            crate::consensus::universal_finality::FinalityVerdict::Established => {}
+            crate::consensus::universal_finality::FinalityVerdict::Pending { reason } => {
                 return Err(SettlementTxError::Refused(format!(
                     "relayer intent cannot take leg on pending domain {dom} ({reason:?})"
                 )));
             }
-            crate::settlement::universal_finality::FinalityVerdict::Refuted { code } => {
+            crate::consensus::universal_finality::FinalityVerdict::Refuted { code } => {
                 return Err(SettlementTxError::Refused(format!(
                     "relayer intent cannot take leg on refuted domain {dom} (code {code})"
                 )));
             }
         }
-        let route = crate::settlement::universal_finality::compose_cross_domain_route(
+        let route = crate::consensus::universal_finality::compose_cross_domain_route(
             &proof.entry.guarantee,
             &hub,
             &hub,
@@ -2593,7 +2593,7 @@ fn enforce_relayer_route_finality_and_ceiling(
                 proof.entry.guarantee.label()
             )));
         }
-        let econ = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &proof.entry.guarantee,
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,

@@ -14,15 +14,15 @@
 //! - Admin-keyless invariant on the on-chain external finality verifier
 //!   contracts under `contracts/`.
 
+use crate::consensus::universal_finality::{
+    compose, DomainFinalityEntry, EconomicSecurityBound, FinalityBucket, FinalityGuarantee,
+    FinalityPendingReason, FinalityReversibility, FinalityVerdict,
+};
 use crate::cross_domain::external::prover::{
     honesty_is_cheaper, ChallengeReward, DomainEconomics, ProverFee,
 };
 use crate::crypto::facts::QuantumClass;
 use crate::settlement::domains::CommitmentAttestation;
-use crate::settlement::universal_finality::{
-    compose, DomainFinalityEntry, EconomicSecurityBound, FinalityBucket, FinalityGuarantee,
-    FinalityPendingReason, FinalityReversibility, FinalityVerdict,
-};
 
 fn sample_entry(
     domain_id: u32,
@@ -41,7 +41,7 @@ fn sample_entry(
         finality_proof_hash: [tag.wrapping_add(1); 32],
         guarantee_backing_hash: [tag.wrapping_add(2); 32],
         bond_atoms: 1_000_000_000,
-        binds: crate::settlement::universal_finality::FinalityBinds::ALL,
+        binds: crate::consensus::universal_finality::FinalityBinds::ALL,
         guarantee,
         verdict,
     }

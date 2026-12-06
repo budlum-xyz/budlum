@@ -15,7 +15,7 @@
 //! G3 runs end to end in `block_lock_chain` (a node records the conflict
 //! and the next block slashes both lanes) and at the transaction door in
 //! `consensus::ldf::lane_tx`; G4 at the same door. D2 runs as the property
-//! tests of `settlement::universal_finality::co_finality` and of
+//! tests of `consensus::universal_finality::co_finality` and of
 //! `universal_finality_properties`.
 
 use crate::consensus::ldf::certificate::tests::{certify, lanes, subject, Lanes};
@@ -31,10 +31,10 @@ use crate::consensus::ldf::lock::lock_order;
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::{Lane, LaneKey};
 use crate::consensus::ldf::{LdfError, LdfState};
-use crate::settlement::universal_finality::{FinalityFamily, FinalityGrade, FinalityGuarantee};
+use crate::consensus::universal_finality::{FinalityFamily, FinalityGrade, FinalityGuarantee};
 use std::collections::BTreeMap;
 
-const P: u32 = crate::settlement::global_block::FINALITY_POLICY_ID;
+const P: u32 = crate::consensus::global_block::FINALITY_POLICY_ID;
 
 fn cert(
     l: &mut Lanes,

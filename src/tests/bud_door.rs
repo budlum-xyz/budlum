@@ -1568,9 +1568,9 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         sealed_plaintext_root, ConsentProof, ContentKey, DeletionSet, Meter, ObjectVisibility,
         SealBudError, SEAL_SALT_LEN,
     };
+    use crate::consensus::global_block::GlobalBlockHeader;
     use crate::light_client::{RemoteMerkleStep, RemoteStateView, VerifiedCheckpoint};
     use crate::privacy::{EscrowCommittee, ThresholdEscrow, THRESHOLD_ESCROW_N};
-    use crate::settlement::GlobalBlockHeader;
 
     // 1. Sealed object manifest + FieldNative cipher round-trip + archival candidates wiring.
     let key = ContentKey([0x61u8; 32]);
@@ -1641,8 +1641,8 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         ldf_root: [0u8; 32],
         prev_ldf_root: [0u8; 32],
         final_height: 0,
-        finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-        lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+        finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+        lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
         deep_lock_digest: [0u8; 32],
         echo_root: [0u8; 32],
         sidecar_hash: [0u8; 32],

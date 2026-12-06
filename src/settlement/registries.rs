@@ -14,6 +14,7 @@
 //! Each registry joins in the change that gives it a transaction door.
 
 use crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter;
+use crate::consensus::global_block::GlobalHeaderWindow;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::event_bus::UniversalEventBus;
 use crate::cross_domain::external::IntakeState;
@@ -22,7 +23,6 @@ use crate::domain::{ConsensusDomainRegistry, DomainCommitmentRegistry, Sovereign
 use crate::object_layer::ObjectLayerRegistry;
 use crate::prover::ProofClaimRegistry;
 use crate::security::quantum_canary::CanaryBook;
-use crate::settlement::global_block::GlobalHeaderWindow;
 use serde::{Deserialize, Serialize};
 
 /// The digest folded in place of a registry that cannot be encoded.
@@ -81,7 +81,7 @@ pub struct SettlementRegistries {
     /// Anchored notary batch roots. Its root is the `notary_v1` leaf of the
     /// Module Root Tree, not part of [`Self::root`].
     #[serde(default)]
-    pub notary: crate::settlement::notary::NotaryRegistry,
+    pub notary: crate::consensus::notary::NotaryRegistry,
     /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
@@ -330,7 +330,7 @@ impl SettlementRegistries {
     ///
     /// Returns `None` when no active external domain holds a finalized
     /// commitment, matching the empty-gate convention of the other optional
-    /// roots in [`crate::settlement::GlobalBlockHeader`].
+    /// roots in [`crate::consensus::global_block::GlobalBlockHeader`].
     #[must_use]
     pub fn ulp_domains_root(&self) -> Option<[u8; 32]> {
         let snapshots = self.ulp_domain_snapshots();
@@ -343,7 +343,7 @@ impl SettlementRegistries {
         }
     }
 
-    /// Derive the canonical three-bucket [`crate::settlement::GlobalFinalityCertificate`]
+    /// Derive the canonical three-bucket [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// for `checkpoint_height` strictly from on-chain settlement state.
     ///
     /// Guarantees are always re-derived from registered consensus domains and
@@ -353,13 +353,13 @@ impl SettlementRegistries {
     pub fn universal_finality_certificate(
         &self,
         checkpoint_height: u64,
-    ) -> Option<crate::settlement::GlobalFinalityCertificate> {
-        use crate::crypto::facts::QuantumClass;
-        use crate::domain::types::DomainStatus;
-        use crate::settlement::universal_finality::{
+    ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
             FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use crate::crypto::facts::QuantumClass;
+        use crate::domain::types::DomainStatus;
 
         if self.domains.is_empty() {
             return None;
@@ -433,7 +433,7 @@ impl SettlementRegistries {
                 // Bindings this row actually carries: derived from the adapter's
                 // attestation, not asserted. A row can therefore never claim a
                 // binding it did not compute.
-                binds: crate::settlement::universal_finality::attestation_bits(
+                binds: crate::consensus::universal_finality::attestation_bits(
                     guarantee.attestation,
                 ),
                 guarantee,
@@ -460,7 +460,7 @@ impl SettlementRegistries {
     }
 
     /// Canonical Keccak-256 digest of the checkpoint
-    /// [`crate::settlement::GlobalFinalityCertificate`], or `None` when no
+    /// [`crate::consensus::universal_finality::GlobalFinalityCertificate`], or `None` when no
     /// consensus domain is registered.
     #[must_use]
     pub fn finality_certificate_root(&self, checkpoint_height: u64) -> Option<[u8; 32]> {
@@ -697,7 +697,7 @@ pub struct Fact {
     /// LDF certificate digest of a hub checkpoint).
     pub finality_ref: [u8; 32],
     /// The guarantee of that finality.
-    pub guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
 }
 
 impl Fact {
@@ -1080,12 +1080,14 @@ mod tests {
 
     #[test]
     fn universal_finality_certificate_derives_three_buckets_from_consensus_state() {
+        use crate::consensus::universal_finality::{
+            FinalityBucket, FinalityPendingReason, FinalityVerdict,
+        };
         use crate::core::address::Address;
         use crate::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme};
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
         };
-        use crate::settlement::{FinalityBucket, FinalityPendingReason, FinalityVerdict};
 
         let mut registries = SettlementRegistries::new();
         assert_eq!(registries.finality_certificate_root(100), None);

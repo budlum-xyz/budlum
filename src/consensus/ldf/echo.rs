@@ -1,6 +1,6 @@
 //! Echo attestations: another domain's own finality over an LDF checkpoint.
 //!
-//! An echo raises the [`crate::settlement::universal_finality::FinalityGrade`]
+//! An echo raises the [`crate::consensus::universal_finality::FinalityGrade`]
 //! of a final checkpoint; it never makes a checkpoint final and never lowers
 //! one. When an echo domain stops, only the grade falls (finality goes on).
 //!
@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use super::lanes::intersection_bps;
 use super::params::LdfParams;
+use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
 use crate::core::hash::hash_fields_bytes;
-use crate::settlement::universal_finality::{FinalityFamily, FinalityGuarantee};
 
 /// An echo domain as the hub sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

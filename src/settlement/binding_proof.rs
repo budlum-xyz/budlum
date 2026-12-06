@@ -33,11 +33,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::consensus::universal_finality::FinalityGuarantee;
 use crate::core::account::AccountState;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::types::DomainId;
 use crate::settlement::registries::{Fact, FactId, FactKind};
-use crate::settlement::universal_finality::FinalityGuarantee;
 
 /// Attachments one transaction may carry.
 pub const MAX_PROOFS_PER_TX: usize = 4;
@@ -241,7 +241,7 @@ impl BindingProof {
         &self,
         state: &AccountState,
     ) -> Result<([u8; 32], FinalityGuarantee), String> {
-        if self.domain != crate::settlement::universal_finality::co_finality::HUB_DOMAIN
+        if self.domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
             || self.opening.scheme != OpeningScheme::HubCheckpoint
             || !self.opening.bytes.is_empty()
         {

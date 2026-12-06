@@ -37,11 +37,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::chain::finality::{FinalityCert, ValidatorSetSnapshot};
+use crate::consensus::global_block::LaneSetRoots;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::ldf::lanes::LaneSet;
 use crate::core::block::BlockHeader;
 use crate::network::protocol::is_canonical_hash;
-use crate::settlement::global_block::LaneSetRoots;
 
 /// Maximum number of verified un-advanced headers cached in `LightClient::linked`.
 ///
@@ -68,7 +68,7 @@ pub struct UniversalRoutePolicy {
     /// Optional caller-pinned `ULP-1` domain-set Merkle root.
     ///
     /// [`LightClient::verify_multi_hop_light_route`] anchors first to the
-    /// consensus-committed [`crate::settlement::GlobalBlockHeader::ulp_domains_root`];
+    /// consensus-committed [`crate::consensus::global_block::GlobalBlockHeader::ulp_domains_root`];
     /// if both `global_header.ulp_domains_root` and `trusted_domains_root` are
     /// `Some` and differ, verification fails closed. If both are `None`, value
     /// routes remain fail-closed.
@@ -145,16 +145,16 @@ pub struct UniversalLightPacket {
 }
 
 /// Verified single-domain finality outcome extracted from a trusted
-/// [`crate::settlement::GlobalBlockHeader::finality_certificate_root`].
+/// [`crate::consensus::global_block::GlobalBlockHeader::finality_certificate_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDomainFinality {
     pub domain_id: u32,
-    pub bucket: crate::settlement::FinalityBucket,
+    pub bucket: crate::consensus::universal_finality::FinalityBucket,
     pub height: u64,
     pub state_root: crate::domain::types::Hash32,
-    pub verdict: crate::settlement::FinalityVerdict,
-    pub guarantee: crate::settlement::FinalityGuarantee,
-    pub hub_composed_guarantee: crate::settlement::FinalityGuarantee,
+    pub verdict: crate::consensus::universal_finality::FinalityVerdict,
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
+    pub hub_composed_guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     pub guarantee_label: String,
 }
 
@@ -313,7 +313,7 @@ impl LightClient {
             trusted,
             linked: BTreeMap::new(),
             lane_roots: None,
-            policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+            policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
         })
     }
 
@@ -656,7 +656,7 @@ impl LightClient {
     pub fn verify_global_header(
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        header: &crate::settlement::GlobalBlockHeader,
+        header: &crate::consensus::global_block::GlobalBlockHeader,
     ) -> Result<(), LightClientError> {
         if header.checkpoint_height != checkpoint.height {
             return Err(LightClientError::GlobalHeaderBinding(format!(
@@ -794,7 +794,7 @@ impl LightClient {
     }
 
     /// Verify a single domain's finality row and Merkle inclusion proof against
-    /// a consensus-committed [`crate::settlement::GlobalBlockHeader`].
+    /// a consensus-committed [`crate::consensus::global_block::GlobalBlockHeader`].
     ///
     /// Re-verifies checkpoint trust, global-header state-root binding,
     /// `finality_certificate_root == Some(certificate.certificate_digest)`,
@@ -812,9 +812,9 @@ impl LightClient {
         &self,
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        global_header: &crate::settlement::GlobalBlockHeader,
-        certificate: &crate::settlement::GlobalFinalityCertificate,
-        proof: &crate::settlement::DomainFinalityInclusionProof,
+        global_header: &crate::consensus::global_block::GlobalBlockHeader,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
+        proof: &crate::consensus::universal_finality::DomainFinalityInclusionProof,
     ) -> Result<VerifiedDomainFinality, LightClientError> {
         self.ensure_checkpoint_bound_to_trust(checkpoint)?;
         Self::verify_global_header(checkpoint, state_root_body, global_header)?;
@@ -836,7 +836,7 @@ impl LightClient {
             ));
         }
         certificate.verify_integrity().map_err(
-            |err: crate::settlement::FinalityComposeError| {
+            |err: crate::consensus::universal_finality::FinalityComposeError| {
                 LightClientError::VerificationFailed(format!(
                     "global finality certificate integrity failed: {err:?}"
                 ))
@@ -870,7 +870,7 @@ impl LightClient {
             hub_composed_guarantee: proof
                 .entry
                 .guarantee
-                .meet(&crate::settlement::FinalityGuarantee::settlement_hub()),
+                .meet(&crate::consensus::universal_finality::FinalityGuarantee::settlement_hub()),
             guarantee_label: proof.entry.guarantee.label(),
         })
     }
@@ -898,7 +898,7 @@ impl LightClient {
         &self,
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        global_header: &crate::settlement::GlobalBlockHeader,
+        global_header: &crate::consensus::global_block::GlobalBlockHeader,
         packet: &UniversalLightPacket,
         policy: &UniversalRoutePolicy,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -1157,12 +1157,12 @@ impl LightClient {
     /// Returns a `ValueGateRefusal` when the certificate rejects the route or
     /// when `ProofRequirement::ProvenRequired` waits for `proven_height`.
     pub fn check_value_gate_liveness(
-        cert: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        cert: &crate::consensus::universal_finality::GlobalFinalityCertificate,
         sentry: &crate::cross_domain::external::sentry::ConsensusSentry,
         gate: crate::settlement::finality_gate::ValueGate,
         source_domain: u32,
         target_domain: Option<u32>,
-        required_binds: crate::settlement::universal_finality::FinalityBinds,
+        required_binds: crate::consensus::universal_finality::FinalityBinds,
         liveness: crate::settlement::finality_gate::ProofLivenessCheck,
     ) -> Result<
         crate::settlement::finality_gate::ValueGateVerdict,
@@ -1203,7 +1203,7 @@ pub struct RemoteMerkleStep {
 /// Verified cross-domain remote state view (`RemoteStateView`).
 ///
 /// Binds an external domain's finalized `remote_state_root` to a checkpointed
-/// [`crate::settlement::GlobalBlockHeader`], verifies Merkle inclusion of
+/// [`crate::consensus::global_block::GlobalBlockHeader`], verifies Merkle inclusion of
 /// `(state_key, state_value)`. Attached ownership/capability predicates stay
 /// closed until their public statement is bound to this exact leaf and domain;
 /// verifying an unrelated valid STARK is not ownership evidence.
@@ -1214,7 +1214,7 @@ pub struct RemoteStateView {
     /// Committed state root of the remote domain at `header.checkpoint_height`.
     pub remote_state_root: [u8; 32],
     /// Global block header anchored at the trusted checkpoint.
-    pub header: crate::settlement::GlobalBlockHeader,
+    pub header: crate::consensus::global_block::GlobalBlockHeader,
     /// Key inside the remote domain state tree.
     pub state_key: Vec<u8>,
     /// Claimed state value bytes stored under `state_key`.
@@ -1507,7 +1507,7 @@ mod tests {
                 state_root: [0; 32],
                 prev_certificate: [0; 32],
                 lane_set_roots: LaneSetRoots::default(),
-                policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+                policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
             },
             lane_a: Vec::new(),
             lane_b: Vec::new(),
@@ -1841,8 +1841,8 @@ mod tests {
 
     #[test]
     fn a_global_header_binds_to_its_checkpoint_through_the_state_root() {
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::settlement::GlobalBlockHeader;
 
         let mut state = AccountState::new();
         let header = GlobalBlockHeader {
@@ -1863,8 +1863,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],
@@ -1913,8 +1913,8 @@ mod tests {
 
     #[test]
     fn remote_state_view_verifies_inclusion_and_refuses_unbound_predicates() {
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::settlement::GlobalBlockHeader;
         use bud_proof::predicates::{
             prove_predicate, verify_predicate, PredicateKind, PredicateStatement,
         };
@@ -1969,8 +1969,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],
@@ -2150,9 +2150,9 @@ mod tests {
             compile_ulp_program, prove_ulp_domain_inclusion, prove_universal_light_proof,
             UlpDomainKind, UlpDomainSnapshot,
         };
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
         use crate::crypto::scheme::SchemeStatusRegistry;
-        use crate::settlement::GlobalBlockHeader;
 
         let registry = SchemeStatusRegistry::genesis();
         let hub_chain_id: u32 = 45_262;
@@ -2178,8 +2178,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],
@@ -2710,13 +2710,14 @@ mod tests {
 
     #[test]
     fn verify_finality_certificate_domain_accepts_certified_row_and_rejects_tampering() {
+        use crate::consensus::global_block::GlobalBlockHeader;
+        use crate::consensus::universal_finality::FinalityBucket;
         use crate::core::account::AccountState;
         use crate::core::address::Address;
         use crate::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme};
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
         };
-        use crate::settlement::{FinalityBucket, GlobalBlockHeader};
 
         let mut state = AccountState::new();
         // An attestation-complete kind: a bare BFT registration binds no
@@ -2799,8 +2800,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],

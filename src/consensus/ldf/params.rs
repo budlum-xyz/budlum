@@ -88,7 +88,7 @@ impl LdfParams {
             echo_stale_checkpoints: 8,
             overlap_cap_bps: 3_334,
             work_echo_min_conf: 6,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
         }
     }
 

@@ -480,7 +480,7 @@ mod tests {
             subject: slot_subject(&inbox_slot_key(0)),
             value_hash: slot_value_hash(value),
             finality_ref: [1u8; 32],
-            guarantee: crate::settlement::universal_finality::FinalityGuarantee::settlement_hub(),
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(),
         };
         let id = fact.id();
         let height = state.current_block_height;

@@ -6107,35 +6107,39 @@ mod tests {
         // And the settlement layer reads the same pin: probabilistic work with
         // the pinned suffix depth, never a slashable quorum.
         let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::NipopowSuperblock {
                     network: network.clone(),
                     genesis: Some(pinned.clone()),
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::Work {
-                    difficulty_bits: 96,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::Work {
+                        difficulty_bits: 96,
+                    },
+                ),
             );
         assert_eq!(
             guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: pinned.min_suffix_k as u64
             }
         );
         assert!(!guarantee.slashable_backing);
         let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::NipopowSuperblock {
                     network,
                     genesis: None,
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::Work {
-                    difficulty_bits: 96,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::Work {
+                        difficulty_bits: 96,
+                    },
+                ),
             );
         assert_eq!(
             unpinned.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: 0
             },
             "an unpinned spec promises no depth at all"
@@ -6305,7 +6309,7 @@ mod tests {
             difficulty_bits: 96,
         };
         let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::Ghostdag {
                     network: network.clone(),
                     anchor: Some(pinned.clone()),
@@ -6314,13 +6318,13 @@ mod tests {
             );
         assert_eq!(
             guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: pinned.required_blue_depth
             }
         );
         assert!(!guarantee.slashable_backing);
         let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::Ghostdag {
                     network,
                     anchor: None,
@@ -6329,7 +6333,7 @@ mod tests {
             );
         assert_eq!(
             unpinned.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: 0
             },
             "an unpinned spec promises no depth at all"
@@ -6515,44 +6519,48 @@ mod tests {
         // Settlement reads the same pin: deterministic quorum finality, not a
         // depth, and no Budlum-side slashability over a foreign committee.
         let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::HoneyBadgerBft {
                     network: FIXTURE_NETWORK.to_string(),
                     committee: Some(pinned.clone()),
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
-                    scheme: crate::crypto::facts::ObservedScheme::Scheme(
-                        crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    ),
-                    signers: 3,
-                    required: 3,
-                    total_weight: 100,
-                    slashable: true,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
+                        scheme: crate::crypto::facts::ObservedScheme::Scheme(
+                            crate::crypto::scheme::SchemeId::ML_DSA_65,
+                        ),
+                        signers: 3,
+                        required: 3,
+                        total_weight: 100,
+                        slashable: true,
+                    },
+                ),
             );
         assert_eq!(
             guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::DeterministicQuorum
+            crate::consensus::universal_finality::FinalityReversibility::DeterministicQuorum
         );
         assert!(
             !guarantee.slashable_backing,
             "a foreign committee is never slashable from Budlum"
         );
         let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::HoneyBadgerBft {
                     network: FIXTURE_NETWORK.to_string(),
                     committee: None,
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
-                    scheme: crate::crypto::facts::ObservedScheme::Scheme(
-                        crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    ),
-                    signers: 3,
-                    required: 3,
-                    total_weight: 100,
-                    slashable: true,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
+                        scheme: crate::crypto::facts::ObservedScheme::Scheme(
+                            crate::crypto::scheme::SchemeId::ML_DSA_65,
+                        ),
+                        signers: 3,
+                        required: 3,
+                        total_weight: 100,
+                        slashable: true,
+                    },
+                ),
             );
         assert_eq!(
             unpinned.fault_tolerance_bps, 0,

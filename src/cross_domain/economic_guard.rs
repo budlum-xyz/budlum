@@ -1088,7 +1088,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 }
 
 /// Pure-integer computation of a domain's per-window bridge ceiling derived
-/// directly from its row in the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+/// directly from its row in the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
 ///
 /// Any domain whose certificate verdict is `Pending` or `Refuted` receives a
 /// strict `0` ceiling in that block so bridge outflows halt immediately when a
@@ -1098,7 +1098,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 #[must_use]
 pub fn effective_ceiling_from_certificate_row(
     record: &DomainEconomicRecord,
-    entry: &crate::settlement::universal_finality::DomainFinalityEntry,
+    entry: &crate::consensus::universal_finality::DomainFinalityEntry,
 ) -> u128 {
     if matches!(
         record.status,
@@ -1108,7 +1108,7 @@ pub fn effective_ceiling_from_certificate_row(
     }
     if !matches!(
         entry.verdict,
-        crate::settlement::universal_finality::FinalityVerdict::Established
+        crate::consensus::universal_finality::FinalityVerdict::Established
     ) {
         return 0;
     }
@@ -1116,7 +1116,7 @@ pub fn effective_ceiling_from_certificate_row(
         return 0;
     }
     let policy_cap = effective_ceiling_atoms(record);
-    let cert_bound = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+    let cert_bound = crate::consensus::universal_finality::EconomicSecurityBound::derive(
         &entry.guarantee,
         entry.bond_atoms,
         entry.bond_atoms,
@@ -1705,7 +1705,7 @@ impl BridgeEconomicGuard {
     }
 
     /// Verify and record an inbound bridge flow while deriving the domain's
-    /// ceiling directly from its [`crate::settlement::universal_finality::GlobalFinalityCertificate`]
+    /// ceiling directly from its [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// row when present.
     ///
     /// When `domain_id` appears in `certificate` with a `Pending` or `Refuted`
@@ -1723,7 +1723,7 @@ impl BridgeEconomicGuard {
         domain_id: DomainId,
         amount_atoms: u128,
         current_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), EconomicGuardError> {
         self.ensure_not_paused(domain_id)?;
         let Some(rec) = self.domains.get(&domain_id) else {
@@ -4193,11 +4193,11 @@ mod tests {
 
     #[test]
     fn certificate_pending_or_refuted_zeroes_economic_guard_ceiling_immediately() {
-        use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
             FinalityReversibility, FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use crate::crypto::facts::QuantumClass;
 
         let mut guard = BridgeEconomicGuard::new();
         let domain_id = 404u32;
@@ -4230,7 +4230,7 @@ mod tests {
             finality_proof_hash: [0x22; 32],
             guarantee_backing_hash: [0x33; 32],
             bond_atoms: 300_000,
-            binds: crate::settlement::universal_finality::FinalityBinds::ALL,
+            binds: crate::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::DeterministicQuorum,
                 quantum_posture: QuantumClass::Hash,
@@ -4505,8 +4505,8 @@ mod tests {
 
     fn pending_certificate_entry(
         domain_id: u32,
-    ) -> crate::settlement::universal_finality::DomainFinalityEntry {
-        crate::settlement::universal_finality::DomainFinalityEntry {
+    ) -> crate::consensus::universal_finality::DomainFinalityEntry {
+        crate::consensus::universal_finality::DomainFinalityEntry {
             domain_id,
             height: 1_000,
             checkpoint_height: 1_000,
@@ -4516,17 +4516,18 @@ mod tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000,
-            guarantee: crate::settlement::universal_finality::FinalityGuarantee {
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee {
                 reversibility:
-                    crate::settlement::universal_finality::FinalityReversibility::DeterministicQuorum,
+                    crate::consensus::universal_finality::FinalityReversibility::DeterministicQuorum,
                 quantum_posture: crate::crypto::facts::QuantumClass::Hash,
-                attestation: crate::settlement::universal_finality::FINALITY_BINDS_ALL,
+                attestation: crate::consensus::universal_finality::FINALITY_BINDS_ALL,
                 slashable_backing: true,
                 fault_tolerance_bps: 3_333,
             },
-            binds: crate::settlement::universal_finality::FinalityBinds::ALL,
-            verdict: crate::settlement::universal_finality::FinalityVerdict::Pending {
-                reason: crate::settlement::universal_finality::FinalityPendingReason::EvidenceMissing,
+            binds: crate::consensus::universal_finality::FinalityBinds::ALL,
+            verdict: crate::consensus::universal_finality::FinalityVerdict::Pending {
+                reason:
+                    crate::consensus::universal_finality::FinalityPendingReason::EvidenceMissing,
             },
         }
     }
@@ -4691,7 +4692,7 @@ mod tests {
         // guard reads what `prove_domain` returns, and a fixture that skipped
         // composition would not exercise that.
         let certificate =
-            crate::settlement::universal_finality::compose(&[pending_certificate_entry(13)])
+            crate::consensus::universal_finality::compose(&[pending_certificate_entry(13)])
                 .expect("a single pending row seals");
         let err = guard
             .check_and_record_flow_with_certificate(13, 1, 1_050, &certificate)
@@ -4716,12 +4717,12 @@ mod tests {
 
     fn refusal_test_certificate(
         height: u64,
-    ) -> crate::settlement::universal_finality::GlobalFinalityCertificate {
-        use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{
+    ) -> crate::consensus::universal_finality::GlobalFinalityCertificate {
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityReversibility,
             FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use crate::crypto::facts::QuantumClass;
         compose(&[DomainFinalityEntry {
             domain_id: 999,
             height,

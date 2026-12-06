@@ -8719,8 +8719,8 @@ mod sync_handler_order_tests {
                 lock_hash: [0; 32],
                 state_root: [0; 32],
                 prev_certificate: [0; 32],
-                lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
-                policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+                lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+                policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
             },
             lane_a: (0..signers)
                 .map(|i| LaneAttestation {

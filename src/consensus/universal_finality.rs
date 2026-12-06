@@ -17,7 +17,7 @@
 //! Every finality checkpoint builds a canonical three-bucket
 //! [`GlobalFinalityCertificate`] via [`compose`] from consensus state in
 //! [`crate::settlement::SettlementRegistries`], commits its Keccak-256 digest
-//! into [`crate::settlement::GlobalBlockHeader::finality_certificate_root`],
+//! into [`crate::consensus::global_block::GlobalBlockHeader::finality_certificate_root`],
 //! and exposes `O(log N)` Merkle inclusion proofs verified by
 //! [`crate::light_client::LightClient::verify_finality_certificate_domain`].
 
@@ -3161,11 +3161,14 @@ mod external_backing_tests {
     fn a_settlement_write_path_refuses_a_spec_only_guarantee() {
         let sources: [(&str, &str); 4] = [
             (
-                "src/settlement/universal_finality.rs",
+                "src/consensus/universal_finality.rs",
                 include_str!("universal_finality.rs"),
             ),
             ("src/rpc/server.rs", include_str!("../rpc/server.rs")),
-            ("src/settlement/domains.rs", include_str!("domains.rs")),
+            (
+                "src/settlement/domains.rs",
+                include_str!("../settlement/domains.rs"),
+            ),
             (
                 "src/unification/mod.rs",
                 include_str!("../unification/mod.rs"),
@@ -3175,7 +3178,7 @@ mod external_backing_tests {
             let mut outside = Vec::new();
             for (at, _) in source.match_indices("for_external_spec_declared") {
                 let is_call = source[at..].starts_with("for_external_spec_declared(");
-                if is_call && path != "src/settlement/universal_finality.rs" {
+                if is_call && path != "src/consensus/universal_finality.rs" {
                     outside.push(source[..at].lines().count() + 1);
                 }
             }

@@ -2367,8 +2367,8 @@ mod zk_finality_real_proof {
         let a = chain.build_global_header(None);
         let b = chain.build_global_header(None);
         assert_eq!(
-            crate::settlement::GlobalBlockHeader::calculate_hash_bytes(&a),
-            crate::settlement::GlobalBlockHeader::calculate_hash_bytes(&b)
+            crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes(&a),
+            crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes(&b)
         );
     }
 }

@@ -1563,7 +1563,9 @@ impl RpcServer {
         format!("0x{}", hex::encode(bytes))
     }
 
-    fn global_header_to_json(h: crate::settlement::GlobalBlockHeader) -> serde_json::Value {
+    fn global_header_to_json(
+        h: crate::consensus::global_block::GlobalBlockHeader,
+    ) -> serde_json::Value {
         serde_json::json!({
                    "version": Self::to_hex(u64::from(h.version)),
                    "globalHeight": Self::to_hex(h.global_height),
@@ -1614,7 +1616,7 @@ impl RpcServer {
 
     /// The value of one named root of a header, as the JSON view names it.
     fn global_header_root(
-        h: &crate::settlement::GlobalBlockHeader,
+        h: &crate::consensus::global_block::GlobalBlockHeader,
         name: &str,
     ) -> Option<Option<crate::domain::Hash32>> {
         Some(match name {
@@ -3055,14 +3057,14 @@ impl BudlumApiServer for RpcServer {
             )
         })?;
         let bucket_root = cert.bucket_root(proof.bucket);
-        let econ = crate::settlement::EconomicSecurityBound::derive(
+        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &proof.entry.guarantee,
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
         );
         let established = matches!(
             proof.entry.verdict,
-            crate::settlement::FinalityVerdict::Established
+            crate::consensus::universal_finality::FinalityVerdict::Established
         );
         let admits_value = established && proof.entry.guarantee.admits_cross_domain_value();
         let safe_ceiling = if admits_value {
@@ -3123,8 +3125,8 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             )
         })?;
-        let hub = crate::settlement::FinalityGuarantee::settlement_hub();
-        let bound = crate::settlement::compose_cross_domain_route(
+        let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
+        let bound = crate::consensus::universal_finality::compose_cross_domain_route(
             &src.entry.guarantee,
             &hub,
             &dst.entry.guarantee,
@@ -3139,7 +3141,7 @@ impl BudlumApiServer for RpcServer {
             crate::settlement::finality_gate::ValueGate::UniversalPayment,
             source_domain,
             Some(target_domain),
-            crate::settlement::universal_finality::FinalityBinds::EVENT_ROOT,
+            crate::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
             crate::settlement::finality_gate::ProofLivenessCheck {
                 block_height: cert.checkpoint_height,
                 proven_height: cert.checkpoint_height,
@@ -3512,7 +3514,7 @@ impl BudlumApiServer for RpcServer {
                 )
             })
         };
-        let hub = crate::settlement::FinalityGuarantee::settlement_hub();
+        let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
         // The guarantee is bound to the backing the domain's LAST ACCEPTED
         // attestation actually carried, not to the registration spec alone.
         // `profile.last_backing` is that backing (`None` until the domain has
@@ -3520,11 +3522,11 @@ impl BudlumApiServer for RpcServer {
         // been attested reports zero fault tolerance instead of the
         // registration's promise.
         let finality_guarantee =
-            crate::settlement::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &entry.spec,
                 profile.last_backing.as_ref(),
             );
-        let economic_security = crate::settlement::EconomicSecurityBound::derive(
+        let economic_security = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &finality_guarantee,
             profile.bond_atoms,
             profile.bond_atoms,
@@ -3532,15 +3534,19 @@ impl BudlumApiServer for RpcServer {
         let value_outflow_open = economic_security
             .check_value_outflow_conservation(0, 1)
             .is_ok();
-        let composed_with_hub: crate::settlement::RouteFinalityBound =
-            crate::settlement::compose_cross_domain_route(&finality_guarantee, &hub, &hub);
+        let composed_with_hub: crate::consensus::universal_finality::RouteFinalityBound =
+            crate::consensus::universal_finality::compose_cross_domain_route(
+                &finality_guarantee,
+                &hub,
+                &hub,
+            );
         let reversibility_kind = match composed_with_hub.bottleneck_reversibility {
-            crate::settlement::FinalityReversibility::CryptographicValidity => "validity",
-            crate::settlement::FinalityReversibility::DeterministicQuorum => "deterministic-quorum",
-            crate::settlement::FinalityReversibility::ProbabilisticWork { .. } => {
+            crate::consensus::universal_finality::FinalityReversibility::CryptographicValidity => "validity",
+            crate::consensus::universal_finality::FinalityReversibility::DeterministicQuorum => "deterministic-quorum",
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork { .. } => {
                 "probabilistic-work"
             }
-            crate::settlement::FinalityReversibility::DataAvailabilitySampled { .. } => {
+            crate::consensus::universal_finality::FinalityReversibility::DataAvailabilitySampled { .. } => {
                 "da-sampled"
             }
         };
@@ -9047,16 +9053,21 @@ impl BudlumApiServer for RpcServer {
                 .value();
         match domain {
             Some(domain) => {
-                let hub = crate::settlement::FinalityGuarantee::settlement_hub();
-                let guarantee =
-                    crate::settlement::FinalityGuarantee::for_domain(&domain, pq_enforced);
-                let route_bound: crate::settlement::RouteFinalityBound =
-                    crate::settlement::compose_cross_domain_route(&guarantee, &hub, &hub);
-                let economic_security = crate::settlement::EconomicSecurityBound::derive(
-                    &guarantee,
-                    u128::from(domain.operator_bond),
-                    u128::from(domain.operator_bond),
+                let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
+                let guarantee = crate::consensus::universal_finality::FinalityGuarantee::for_domain(
+                    &domain,
+                    pq_enforced,
                 );
+                let route_bound: crate::consensus::universal_finality::RouteFinalityBound =
+                    crate::consensus::universal_finality::compose_cross_domain_route(
+                        &guarantee, &hub, &hub,
+                    );
+                let economic_security =
+                    crate::consensus::universal_finality::EconomicSecurityBound::derive(
+                        &guarantee,
+                        u128::from(domain.operator_bond),
+                        u128::from(domain.operator_bond),
+                    );
                 Ok(serde_json::json!({
                     "domainId": domain.id,
                     "registered": true,

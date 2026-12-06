@@ -395,7 +395,7 @@ pub struct AppBindingPaymentProof {
     pub payment: AppBindingPayment,
     pub path: crate::cross_domain::event_tree::MerkleProof,
     pub opening: AppBindingRootOpening,
-    pub header: crate::settlement::GlobalBlockHeader,
+    pub header: crate::consensus::global_block::GlobalBlockHeader,
     pub block_height: u64,
     pub state_root: String,
     pub state_root_body: Option<[u8; 32]>,
@@ -2720,7 +2720,7 @@ mod tests {
                 payments_root: leaf,
                 rest_hash: [0x88; 32],
             },
-            header: crate::settlement::GlobalBlockHeader {
+            header: crate::consensus::global_block::GlobalBlockHeader {
                 version: 7,
                 global_height: 15,
                 previous_global_hash: [0u8; 32],
@@ -2738,8 +2738,8 @@ mod tests {
                 ldf_root: [0u8; 32],
                 prev_ldf_root: [0u8; 32],
                 final_height: 0,
-                finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-                lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+                finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+                lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
                 deep_lock_digest: [0u8; 32],
                 echo_root: [0u8; 32],
                 sidecar_hash: [0u8; 32],

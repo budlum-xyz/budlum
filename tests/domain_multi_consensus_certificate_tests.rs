@@ -16,6 +16,11 @@ use budlum_core::chain::finality::{
     pop_signing_message, sign_bls_pop, ValidatorEntry, ValidatorSetSnapshot,
 };
 use budlum_core::consensus::ldf::sig::LaneSigner;
+use budlum_core::consensus::universal_finality::{
+    compose, compose_cross_domain_route, DomainFinalityEntry, EconomicSecurityBound,
+    FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
+    FINALITY_BINDS_ALL,
+};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
@@ -38,11 +43,6 @@ use budlum_core::domain::{
 use budlum_core::registry::role::roles::RELAYER;
 use budlum_core::settlement::domains::{
     execute_settlement_tx, SettlementTx, SettlementTxContext, SettlementTxError,
-};
-use budlum_core::settlement::universal_finality::{
-    compose, compose_cross_domain_route, DomainFinalityEntry, EconomicSecurityBound,
-    FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
-    FINALITY_BINDS_ALL,
 };
 
 const HUB_CHAIN_ID: u64 = 45_262;
@@ -451,7 +451,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             finality_proof_hash: verified.commitment.finality_proof_hash,
             guarantee_backing_hash: backing_hash,
             bond_atoms: u128::from(dom.operator_bond),
-            binds: budlum_core::settlement::universal_finality::attestation_bits(
+            binds: budlum_core::consensus::universal_finality::attestation_bits(
                 guarantee.attestation,
             ),
             guarantee,

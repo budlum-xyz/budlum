@@ -37,9 +37,9 @@ use serde::{Deserialize, Serialize};
 
 use super::lanes::LaneSet;
 use super::sig::Lane;
+use crate::consensus::global_block::LaneSetRoots;
 use crate::core::hash::hash_fields_bytes;
 use crate::core::module_tree::KeyedMerkle;
-use crate::settlement::global_block::LaneSetRoots;
 
 /// What both lanes sign for one checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,7 +422,7 @@ pub(crate) mod tests {
                 lane_a: l.a.root(),
                 lane_b: l.b.root(),
             },
-            policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+            policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
         }
     }
 
@@ -458,7 +458,7 @@ pub(crate) mod tests {
         }
     }
 
-    const P: u32 = crate::settlement::global_block::FINALITY_POLICY_ID;
+    const P: u32 = crate::consensus::global_block::FINALITY_POLICY_ID;
 
     #[test]
     fn two_thirds_of_both_lanes_certify() {

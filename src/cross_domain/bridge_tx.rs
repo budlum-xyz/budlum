@@ -378,7 +378,7 @@ pub fn lock(
 /// recorded at genesis.
 fn ensure_source_commitment_final(
     state: &AccountState,
-    action: crate::settlement::universal_finality::GatedAction,
+    action: crate::consensus::universal_finality::GatedAction,
     proven: &ProvenBridgeEvent,
 ) -> Result<(), String> {
     let recorded = state
@@ -442,7 +442,7 @@ pub fn mint_from_verified_event(
     }
     ensure_source_commitment_final(
         state,
-        crate::settlement::universal_finality::GatedAction::BridgeMint,
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
         proven,
     )?;
 
@@ -610,7 +610,7 @@ fn lock_fact(
         subject: crate::settlement::binding_proof::event_subject(proven.event.event_index),
         value_hash: proven.event.leaf_hash(),
         finality_ref: commitment.leaf_hash(),
-        guarantee: crate::settlement::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+        guarantee: crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain, pq),
     };
     if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
         if record.consumed {
@@ -775,7 +775,7 @@ pub fn unlock_from_verified_event(
     // from the other side's burn: the same gate as a mint.
     ensure_source_commitment_final(
         state,
-        crate::settlement::universal_finality::GatedAction::BridgeMint,
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
         proven,
     )?;
 

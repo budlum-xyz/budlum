@@ -13,8 +13,8 @@
 //! still bringing its lanes up). There the LDF requirement is open, as it is
 //! for the work-lane slash executor; a chain with both lanes waits for LDF.
 
+use crate::consensus::universal_finality::{FinalityGrade, GateContext, GateRefusal, GatedAction};
 use crate::core::account::AccountState;
-use crate::settlement::universal_finality::{FinalityGrade, GateContext, GateRefusal, GatedAction};
 
 /// Whether the chain runs LDF: the work lane seats a committee.
 #[must_use]

@@ -175,7 +175,7 @@ mod tests {
     use super::*;
     use crate::consensus::ldf::certificate::tests::{lanes, subject};
 
-    const P: u32 = crate::settlement::global_block::FINALITY_POLICY_ID;
+    const P: u32 = crate::consensus::global_block::FINALITY_POLICY_ID;
 
     #[test]
     fn a_round_certifies_once_both_lanes_reach_two_thirds() {

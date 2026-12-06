@@ -1,4 +1,5 @@
 use crate::chain::finality::FinalityCert;
+use crate::consensus::global_block::GlobalBlockHeader;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::Checkpoint;
 use crate::core::account::Account;
@@ -8,7 +9,6 @@ use crate::core::transaction::Transaction;
 use crate::cross_domain::message::CrossDomainMessage;
 use crate::cross_domain::BridgeState;
 use crate::domain::{ConsensusDomain, DomainCommitment};
-use crate::settlement::GlobalBlockHeader;
 use std::collections::HashMap;
 
 pub type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;

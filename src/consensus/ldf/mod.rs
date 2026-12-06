@@ -60,11 +60,11 @@ use self::echo::EchoAttestation;
 use self::lanes::{CommitteeSeat, LaneError, LaneSet, WorkLaneState};
 use self::lock::BlockLock;
 use self::sig::Lane;
-use crate::core::hash::hash_fields_bytes;
-use crate::core::module_tree::{empty_root, KeyedMerkle};
-use crate::settlement::global_block::{
+use crate::consensus::global_block::{
     LaneSetRoots, LdfHeaderView, ECHO_WINDOW_DOMAIN, LDF_WINDOW_DOMAIN, SIDECAR_DOMAIN,
 };
+use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::{empty_root, KeyedMerkle};
 
 /// How many LDF certificates, lock records and echo attestations the state
 /// keeps. Older ones stay committed through the `prev_ldf_root` chain of
@@ -535,7 +535,7 @@ impl LdfState {
         interval: u64,
         policy_id: u32,
     ) -> Result<[u8; 32], LdfError> {
-        use crate::settlement::universal_finality::{GateContext, GatedAction};
+        use crate::consensus::universal_finality::{GateContext, GatedAction};
         let h = lock.height();
         let digest = lock.certificate.digest();
         // The checkpoint is certified (its digest is recorded) and was the
@@ -650,8 +650,8 @@ impl LdfState {
     pub fn co_finality(
         &self,
         checkpoint: u64,
-    ) -> Option<crate::settlement::universal_finality::CoFinality> {
-        use crate::settlement::universal_finality::{CoFinality, CoFinalityLeg, FinalityGuarantee};
+    ) -> Option<crate::consensus::universal_finality::CoFinality> {
+        use crate::consensus::universal_finality::{CoFinality, CoFinalityLeg, FinalityGuarantee};
         self.certificates.get(&checkpoint)?;
         let mut record = CoFinality::ldf(FinalityGuarantee::settlement_hub());
         let mut families = std::collections::BTreeSet::new();
@@ -806,8 +806,8 @@ impl LdfState {
             return false;
         }
         let can_certify = !self.lane_a.is_empty() && !self.committee.is_empty();
-        let gate = crate::settlement::universal_finality::GatedAction::LaneSetChange.admits(
-            &crate::settlement::universal_finality::GateContext::ldf_only(
+        let gate = crate::consensus::universal_finality::GatedAction::LaneSetChange.admits(
+            &crate::consensus::universal_finality::GateContext::ldf_only(
                 self.final_height >= pending.checkpoint,
             ),
         );
@@ -1206,10 +1206,10 @@ impl LdfState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::global_block::FINALITY_POLICY_ID as P;
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
     use crate::consensus::ldf::lanes::WorkMember;
-    use crate::settlement::global_block::FINALITY_POLICY_ID as P;
-    use crate::settlement::universal_finality::FinalityFamily;
+    use crate::consensus::universal_finality::FinalityFamily;
 
     mod block_lock_rule {
         use super::super::lock::{
@@ -1619,13 +1619,13 @@ mod tests {
             commitment_digest: [5; 32],
             domain_finality_digest: [8; 32],
             confirmations: 0,
-            guarantee: crate::settlement::universal_finality::FinalityGuarantee::settlement_hub(),
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(),
         }
     }
 
     #[test]
     fn echoes_raise_the_grade_once_per_family_and_a_frozen_domain_drops_out() {
-        use crate::settlement::universal_finality::FinalityGrade;
+        use crate::consensus::universal_finality::FinalityGrade;
         let mut s = LdfState::default();
         assert!(s.co_finality(10).is_none());
         s.record_certificate(10, [1; 32]).unwrap();
@@ -1657,7 +1657,7 @@ mod tests {
         // The LDF leg's guarantee never changes with the grade.
         assert_eq!(
             s.co_finality(10).unwrap().hub_guarantee(),
-            crate::settlement::universal_finality::FinalityGuarantee::settlement_hub()
+            crate::consensus::universal_finality::FinalityGuarantee::settlement_hub()
         );
     }
 

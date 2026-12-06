@@ -517,7 +517,7 @@ mod tests {
             subject: [4u8; 32],
             value_hash: [5u8; 32],
             finality_ref: [6u8; 32],
-            guarantee: crate::settlement::universal_finality::FinalityGuarantee::settlement_hub(),
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(),
         };
         let fact_id = fact.id();
         state

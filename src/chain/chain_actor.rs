@@ -292,13 +292,13 @@ pub enum ChainCommand {
     ),
     GetGlobalHeader(
         u64,
-        oneshot::Sender<Option<crate::settlement::GlobalBlockHeader>>,
+        oneshot::Sender<Option<crate::consensus::global_block::GlobalBlockHeader>>,
     ),
     /// Derive the three-bucket Universal Finality Certificate at `checkpoint_height`
     /// (`None` selects the current chain tip; future heights return `None`).
     GetFinalityCertificate(
         Option<u64>,
-        oneshot::Sender<Option<crate::settlement::GlobalFinalityCertificate>>,
+        oneshot::Sender<Option<crate::consensus::universal_finality::GlobalFinalityCertificate>>,
     ),
     /// Snapshot the state-rooted `ConsensusSentry` health and circuit breaker state.
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
@@ -462,13 +462,17 @@ pub enum ChainCommand {
     GetAiAgentRanking(oneshot::Sender<Vec<(crate::core::address::Address, u64)>>),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
-    BuildGlobalHeader(oneshot::Sender<Result<crate::settlement::GlobalBlockHeader, String>>),
+    BuildGlobalHeader(
+        oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
+    ),
     GetDomainHeight(
         crate::domain::DomainId,
         oneshot::Sender<Result<u64, String>>,
     ),
     #[cfg(test)]
-    SealGlobalHeader(oneshot::Sender<Result<crate::settlement::GlobalBlockHeader, String>>),
+    SealGlobalHeader(
+        oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
+    ),
     /// a committed checkpoint header with the material a light client
     /// checks it against: the checkpoint block and the state root opening.
     GetGlobalHeaderProof(
@@ -1685,7 +1689,7 @@ impl ChainHandle {
     pub async fn get_global_header(
         &self,
         height: u64,
-    ) -> Option<crate::settlement::GlobalBlockHeader> {
+    ) -> Option<crate::consensus::global_block::GlobalBlockHeader> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1707,14 +1711,14 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Derive the canonical three-bucket [`crate::settlement::GlobalFinalityCertificate`]
+    /// Derive the canonical three-bucket [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// for `checkpoint_height` (`None` uses the current chain tip height).
     /// Returns `None` when no consensus domain is registered or when `checkpoint_height`
     /// exceeds the node's current tip.
     pub async fn get_finality_certificate(
         &self,
         checkpoint_height: Option<u64>,
-    ) -> Option<crate::settlement::GlobalFinalityCertificate> {
+    ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1782,7 +1786,7 @@ impl ChainHandle {
     pub async fn build_global_header(
         &self,
         _dummy: Option<()>,
-    ) -> Result<crate::settlement::GlobalBlockHeader, String> {
+    ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::BuildGlobalHeader(tx)).await;
         rx.await
@@ -2398,7 +2402,9 @@ impl ChainHandle {
     }
 
     #[cfg(test)]
-    pub async fn seal_global_header(&self) -> Result<crate::settlement::GlobalBlockHeader, String> {
+    pub async fn seal_global_header(
+        &self,
+    ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::SealGlobalHeader(tx)).await;
         rx.await
@@ -3437,7 +3443,7 @@ impl ChainActor {
                         "globalHeight": global_height,
                         "latestGlobalHash": latest
                             .as_ref()
-                            .map(super::super::settlement::global_block::GlobalBlockHeader::calculate_hash)
+                            .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
                             .map(|hash| format!("0x{hash}")),
                         "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
                         "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),

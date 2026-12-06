@@ -197,10 +197,10 @@ pub fn lms_public_key(member: &LaneMemberWire) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID as P};
     use crate::consensus::ldf::certificate::{CheckpointSubject, LaneAttestation};
     use crate::consensus::ldf::lanes::LaneMember;
     use crate::consensus::ldf::sig::{Lane, LaneSigner};
-    use crate::settlement::global_block::{LaneSetRoots, FINALITY_POLICY_ID as P};
     use bls12_381::{G1Affine, G1Projective, G2Affine, Scalar};
     use budlum_bpqs::lms::LmsHeight;
 

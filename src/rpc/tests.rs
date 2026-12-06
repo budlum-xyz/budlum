@@ -4589,12 +4589,12 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn finality_certificate_domain_and_route_rpc_verify_and_refuse() {
+        use crate::consensus::universal_finality::{
+            DomainFinalityInclusionProof, FinalityBucket, GlobalFinalityCertificate,
+        };
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, PoWDomainParameters,
             RootScheme, POW_HEADER_CHAIN_ADAPTER,
-        };
-        use crate::settlement::{
-            DomainFinalityInclusionProof, FinalityBucket, GlobalFinalityCertificate,
         };
 
         // 1. Empty chain: every finality read endpoint refuses fail-closed.

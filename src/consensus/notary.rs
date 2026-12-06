@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use subtle::ConstantTimeEq;
 
+use crate::consensus::global_block::LaneSetRoots;
 use crate::consensus::ldf::deep_lock::DeepLock;
 use crate::consensus::ldf::lanes::LaneSet;
 use crate::consensus::merkle_tree::{
@@ -40,7 +41,6 @@ use crate::consensus::merkle_tree::{
 };
 use crate::core::hash::hash_fields_bytes;
 use crate::core::module_tree::{verify_keyed, KeyedMerkle, KeyedMerkleProof, ModuleInclusion};
-use crate::settlement::global_block::LaneSetRoots;
 
 /// Maximum byte length of an optional human-readable notary label.
 const MAX_NOTARY_LABEL_BYTES: usize = 256;

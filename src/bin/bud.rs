@@ -4319,13 +4319,14 @@ fn parse_hex_bytes32(value: &str, field: &str) -> Result<[u8; 32], String> {
 
 fn verify_certificate_rpc_response(
     resp: &serde_json::Value,
-) -> Result<budlum_core::settlement::GlobalFinalityCertificate, String> {
-    let cert: budlum_core::settlement::GlobalFinalityCertificate = serde_json::from_value(
-        resp.get("certificate")
-            .cloned()
-            .ok_or_else(|| "RPC response missing `certificate`".to_string())?,
-    )
-    .map_err(|e| format!("failed to decode GlobalFinalityCertificate: {e}"))?;
+) -> Result<budlum_core::consensus::universal_finality::GlobalFinalityCertificate, String> {
+    let cert: budlum_core::consensus::universal_finality::GlobalFinalityCertificate =
+        serde_json::from_value(
+            resp.get("certificate")
+                .cloned()
+                .ok_or_else(|| "RPC response missing `certificate`".to_string())?,
+        )
+        .map_err(|e| format!("failed to decode GlobalFinalityCertificate: {e}"))?;
     cert.verify_integrity()
         .map_err(|e| format!("certificate integrity verification failed: {e:?}"))?;
     if let Some(hex_digest) = resp.get("certificateDigest").and_then(|v| v.as_str()) {
@@ -4397,7 +4398,7 @@ fn require_finality_anchor(
 /// Bind a fetched certificate to the operator's anchor: the checkpoint first
 /// (a stale or forked height gets the more specific error), then the digest.
 fn check_certificate_against_anchor(
-    cert: &budlum_core::settlement::GlobalFinalityCertificate,
+    cert: &budlum_core::consensus::universal_finality::GlobalFinalityCertificate,
     anchor: &FinalityAnchor,
 ) -> Result<(), String> {
     if cert.checkpoint_height != anchor.checkpoint {
@@ -4457,9 +4458,9 @@ fn run_finality_show(
         // hxIS: derive admitsCrossDomainValue and safeValueOutflowCeilingAtoms locally.
         let established = matches!(
             proof.entry.verdict,
-            budlum_core::settlement::FinalityVerdict::Established
+            budlum_core::consensus::universal_finality::FinalityVerdict::Established
         );
-        let econ = budlum_core::settlement::EconomicSecurityBound::derive(
+        let econ = budlum_core::consensus::universal_finality::EconomicSecurityBound::derive(
             &proof.entry.guarantee,
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
@@ -4573,7 +4574,7 @@ fn run_finality_route(
     }
 
     // hxIW: compute all route values locally from the certificate.
-    let hub = budlum_core::settlement::FinalityGuarantee::settlement_hub();
+    let hub = budlum_core::consensus::universal_finality::FinalityGuarantee::settlement_hub();
     let composed_guarantee = src.entry.guarantee.meet(&hub).meet(&dst.entry.guarantee);
 
     let gate_result: Result<
@@ -4590,7 +4591,7 @@ fn run_finality_route(
         budlum_core::settlement::finality_gate::ValueGate::UniversalPayment,
         source,
         Some(target),
-        budlum_core::settlement::universal_finality::FinalityBinds::EVENT_ROOT,
+        budlum_core::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
     );
 
     let (admits_value, refusal_reason, safe_ceiling) = match gate_result {
@@ -5526,8 +5527,8 @@ fn run_event_bus(action: &EventBusAction) -> Result<(), String> {
 }
 
 fn run_notary(action: &NotaryAction) -> Result<(), String> {
-    use budlum_core::settlement::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
-    use budlum_core::settlement::notary::{
+    use budlum_core::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
+    use budlum_core::consensus::notary::{
         build_notary_batch, verify_notary_proof_offline, NotaryEntry, NotaryTimestampProof,
     };
 
@@ -6661,11 +6662,11 @@ mod rpc_auth_tests {
 
     #[test]
     fn finality_cli_verifiers_accept_valid_proofs_and_reject_forged_payloads() {
-        use budlum_core::crypto::facts::QuantumClass;
-        use budlum_core::settlement::{
-            compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
+        use budlum_core::consensus::universal_finality::{
+            compose as compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
             FinalityReversibility, FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use budlum_core::crypto::facts::QuantumClass;
 
         let make_entry = |id: u32| DomainFinalityEntry {
             domain_id: id,
@@ -6677,7 +6678,7 @@ mod rpc_auth_tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000_000,
-            binds: budlum_core::settlement::universal_finality::FinalityBinds::ALL,
+            binds: budlum_core::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::ProbabilisticWork { confirmations: 6 },
                 quantum_posture: QuantumClass::Hash,
@@ -6720,11 +6721,11 @@ mod rpc_auth_tests {
 #[cfg(test)]
 mod finality_anchor_tests {
     use super::*;
-    use budlum_core::crypto::facts::QuantumClass;
-    use budlum_core::settlement::{
-        compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
+    use budlum_core::consensus::universal_finality::{
+        compose as compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
         FinalityReversibility, FinalityVerdict, GlobalFinalityCertificate, FINALITY_BINDS_ALL,
     };
+    use budlum_core::crypto::facts::QuantumClass;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -6745,7 +6746,7 @@ mod finality_anchor_tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000_000,
-            binds: budlum_core::settlement::universal_finality::FinalityBinds::ALL,
+            binds: budlum_core::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::ProbabilisticWork { confirmations: 6 },
                 quantum_posture: QuantumClass::Hash,

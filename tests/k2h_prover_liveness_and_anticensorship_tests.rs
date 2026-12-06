@@ -6,6 +6,10 @@ use budlum_core::aggregation::params::AggParams;
 use budlum_core::aggregation::pool::{
     Admission, ObjectPool, Rejection, TxFacts, TxLookup, ANTI_CENSORSHIP_WAIT_TICKS,
 };
+use budlum_core::consensus::universal_finality::{
+    compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityReversibility,
+    FinalityVerdict, FINALITY_BINDS_ALL,
+};
 use budlum_core::core::address::Address;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::Transaction;
@@ -20,10 +24,6 @@ use budlum_core::domain::types::Hash32;
 use budlum_core::light_client::LightClient;
 use budlum_core::settlement::finality_gate::{
     ProofLivenessCheck, ProofRequirement, ValueGate, ValueGateRefusal,
-};
-use budlum_core::settlement::universal_finality::{
-    compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityReversibility,
-    FinalityVerdict, FINALITY_BINDS_ALL,
 };
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {

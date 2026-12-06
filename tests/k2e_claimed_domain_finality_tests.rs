@@ -9,6 +9,9 @@ use budlum_core::aggregation::params::AggParams;
 use budlum_core::aggregation::pool::PoolItem;
 use budlum_core::aggregation::programs::prog_claim::{verify_vm_proof, StarkProofObject};
 use budlum_core::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
+use budlum_core::consensus::universal_finality::{
+    FinalityBucket, FinalityReversibility, FinalityVerdict,
+};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
@@ -20,9 +23,6 @@ use budlum_core::domain::types::{
 };
 use budlum_core::domain::VerifiedDomainCommitment;
 use budlum_core::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};
-use budlum_core::settlement::universal_finality::{
-    FinalityBucket, FinalityReversibility, FinalityVerdict,
-};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 

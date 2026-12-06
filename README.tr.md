@@ -84,6 +84,9 @@ kesinlik veremez ya da geçmişi yeniden yazamaz. <!-- claim:L-FINALITY-01 -->
 | Uygulama | BNS, SocialFi, Polen, yapay zekâ | `src/bns/`, `src/socialfi/`, `src/data_market/`, `src/ai/`, `src/ai_inference/` |
 | Erişim | RPC, geçit, CLI, SDK, cüzdan | `src/rpc/`, `src/bin/`, `crates/wallet-core/` |
 
+Kesinlik çekirdeği (`global_block`, `universal_finality`, `notary`)
+`src/consensus/` altındadır; `src/settlement/` bağlama ve taşıma kodunu tutar.
+
 Her blok, modül kökü bütün modüllerin durumunu bağlayan tek bir
 `GlobalBlockHeader` (V12) taşır. Doğrulayıcı anahtarları bir PKCS#11
 imzalayıcısının arkasında durabilir. Şema için İngilizce README'ye bakın.

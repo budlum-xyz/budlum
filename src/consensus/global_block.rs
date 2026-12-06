@@ -101,7 +101,7 @@ pub struct GlobalBlockHeader {
     pub ulp_domains_root: Option<Hash32>,
 
     /// Canonical Keccak-256 digest of the checkpoint
-    /// [`crate::settlement::GlobalFinalityCertificate`] over all registered
+    /// [`crate::consensus::universal_finality::GlobalFinalityCertificate`] over all registered
     /// consensus domains (V11), presence-tagged.
     ///
     /// `None` when no consensus domain is registered; `Some(digest)` anchors

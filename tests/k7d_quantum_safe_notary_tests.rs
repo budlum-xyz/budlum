@@ -5,17 +5,17 @@
 //! over SHA-256). Nothing in the chain is a lattice signature.
 
 use budlum_bpqs::lms::LmsHeight;
+use budlum_core::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
 use budlum_core::consensus::ldf::certificate::{
     CheckpointSubject, LaneAttestation, LdfCertificate,
 };
 use budlum_core::consensus::ldf::deep_lock::DeepLock;
 use budlum_core::consensus::ldf::lanes::{LaneMember, LaneSet};
 use budlum_core::consensus::ldf::sig::{Lane, LaneSigner};
-use budlum_core::core::account::AccountState;
-use budlum_core::settlement::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
-use budlum_core::settlement::notary::{
+use budlum_core::consensus::notary::{
     build_notary_batch, verify_notary_proof_offline, NotaryEntry, NotaryError, NotaryTimestampProof,
 };
+use budlum_core::core::account::AccountState;
 
 /// The deep lock interval of these tests, in blocks.
 const INTERVAL: u64 = 10;

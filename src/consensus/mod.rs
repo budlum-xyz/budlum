@@ -1,15 +1,18 @@
 pub mod authority_signature;
 pub mod budget;
 pub mod dag;
+pub mod global_block;
 pub mod hash_chain_election;
 pub mod ldf;
 pub mod merkle_tree;
+pub mod notary;
 pub mod poa;
 pub mod poh;
 pub mod pos;
 pub mod pospace;
 pub mod pow;
 pub mod split_resolver;
+pub mod universal_finality;
 pub mod zk_verifier;
 use crate::core::block::Block;
 pub use dag::DagEngine;

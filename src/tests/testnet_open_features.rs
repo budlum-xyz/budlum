@@ -11,12 +11,12 @@ use crate::bud::tx::BudTx;
 use crate::consensus::ldf::echo::{check_echo, EchoAttestation, EchoContext, EchoDomain};
 use crate::consensus::ldf::lock::LaneFlags;
 use crate::consensus::ldf::params::LdfParams;
+use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::check_transaction_features;
-use crate::settlement::universal_finality::{FinalityFamily, FinalityGuarantee};
 
 fn testnet() -> u64 {
     Network::Testnet.chain_id().value()

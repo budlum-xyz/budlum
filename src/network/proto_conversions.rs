@@ -4044,7 +4044,7 @@ mod tests {
 
     #[test]
     fn test_global_header_message_conversion() {
-        let header = crate::settlement::GlobalBlockHeader {
+        let header = crate::consensus::global_block::GlobalBlockHeader {
             version: 1,
             global_height: 7,
             previous_global_hash: [1u8; 32],
@@ -4062,8 +4062,8 @@ mod tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],

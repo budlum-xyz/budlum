@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 
 use crate::consensus::ldf::echo::{check_echo, EchoAttestation, EchoContext, EchoDomain};
 use crate::consensus::ldf::params::LdfParams;
+use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
 use crate::core::account::AccountState;
 use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
 use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainCommitment};
 use crate::settlement::domains::CommitmentAttestation;
-use crate::settlement::universal_finality::{FinalityFamily, FinalityGuarantee};
 
 /// What became of the echo a commitment carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,11 +227,11 @@ pub fn check_domain_block_echo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::universal_finality::FinalityGrade;
     use crate::domain::plugin::default_domain;
     use crate::domain::producer::{build_pow_commitment, PowBlockContent, PowChainSpec};
     use crate::domain::types::{DomainStatus, HubEcho, PoWDomainParameters};
     use crate::domain::VerifiedDomainCommitment;
-    use crate::settlement::universal_finality::FinalityGrade;
 
     const DEV: u64 = 45_262;
     const DOMAIN: u32 = 9;

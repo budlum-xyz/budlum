@@ -166,8 +166,8 @@ impl DeepLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::global_block::FINALITY_POLICY_ID as P;
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
-    use crate::settlement::global_block::FINALITY_POLICY_ID as P;
 
     #[test]
     fn the_first_deep_lock_and_a_bridged_second_one_verify() {

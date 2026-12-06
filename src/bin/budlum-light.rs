@@ -56,16 +56,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use budlum_core::chain::finality::{FinalityCert, ValidatorSetSnapshot};
+use budlum_core::consensus::global_block::GlobalBlockHeader;
+use budlum_core::consensus::global_block::LaneSetRoots;
 use budlum_core::consensus::ldf::certificate::LdfCertificate;
 use budlum_core::consensus::ldf::lanes::LaneSet;
+use budlum_core::consensus::universal_finality::FinalityBinds;
+use budlum_core::consensus::universal_finality::{
+    DomainFinalityInclusionProof, FinalityVerdict, GlobalFinalityCertificate,
+};
 use budlum_core::core::block::BlockHeader;
 use budlum_core::light_client::{
     LightClient, LightClientError, TrustedCheckpoint, VerifiedCheckpoint,
-};
-use budlum_core::settlement::global_block::LaneSetRoots;
-use budlum_core::settlement::universal_finality::FinalityBinds;
-use budlum_core::settlement::{
-    DomainFinalityInclusionProof, FinalityVerdict, GlobalBlockHeader, GlobalFinalityCertificate,
 };
 use clap::Parser;
 
@@ -791,14 +792,14 @@ mod finality_read_tests {
         check_finality_reads_unique, ensure_finality_reads_consumed, verify_finality_reads,
         FinalityRead, GlobalHeaderOpening, LightClient, TrustedCheckpoint, VerifiedCheckpoint,
     };
+    use budlum_core::consensus::global_block::GlobalBlockHeader;
+    use budlum_core::consensus::universal_finality::FinalityBinds;
+    use budlum_core::consensus::universal_finality::{
+        compose as compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
+        FinalityReversibility, FinalityVerdict, GlobalFinalityCertificate, FINALITY_BINDS_ALL,
+    };
     use budlum_core::core::account::AccountState;
     use budlum_core::crypto::facts::QuantumClass;
-    use budlum_core::settlement::universal_finality::FinalityBinds;
-    use budlum_core::settlement::{
-        compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
-        FinalityReversibility, FinalityVerdict, GlobalBlockHeader, GlobalFinalityCertificate,
-        FINALITY_BINDS_ALL,
-    };
     use std::collections::BTreeSet;
 
     const HEIGHT: u64 = 10;
@@ -814,7 +815,7 @@ mod finality_read_tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000_000,
-            binds: budlum_core::settlement::universal_finality::FinalityBinds::ALL,
+            binds: budlum_core::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::ProbabilisticWork { confirmations: 6 },
                 quantum_posture: QuantumClass::Hash,
@@ -850,8 +851,8 @@ mod finality_read_tests {
             ldf_root: [0u8; 32],
             prev_ldf_root: [0u8; 32],
             final_height: 0,
-            finality_policy_id: budlum_core::settlement::global_block::FINALITY_POLICY_ID,
-            lane_set_roots: budlum_core::settlement::global_block::LaneSetRoots::default(),
+            finality_policy_id: budlum_core::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: budlum_core::consensus::global_block::LaneSetRoots::default(),
             deep_lock_digest: [0u8; 32],
             echo_root: [0u8; 32],
             sidecar_hash: [0u8; 32],
@@ -952,7 +953,7 @@ mod finality_read_tests {
         let mut stalled = row(2, 0x03);
         stalled.verdict = FinalityVerdict::Pending {
             reason:
-                budlum_core::settlement::universal_finality::FinalityPendingReason::EvidenceMissing,
+                budlum_core::consensus::universal_finality::FinalityPendingReason::EvidenceMissing,
         };
         let cert = compose_global_finality_certificate(&[row(1, 0x01), stalled])
             .expect("compose the certificate");

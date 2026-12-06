@@ -6226,7 +6226,7 @@ impl AccountState {
 
     /// What the LDF state contributes to the next global header.
     #[must_use]
-    pub fn ldf_header_view(&self) -> crate::settlement::global_block::LdfHeaderView {
+    pub fn ldf_header_view(&self) -> crate::consensus::global_block::LdfHeaderView {
         self.settlement.ldf.header_view()
     }
 
@@ -6251,19 +6251,19 @@ impl AccountState {
     /// The proof that notary batch `root` is anchored in this state: its
     /// anchor record, its path in the notary registry, the registry's path in
     /// the Module Root Tree and the opening of the state root
-    /// ([`crate::settlement::notary`]).
+    /// ([`crate::consensus::notary`]).
     pub fn prove_notary_root(
         &mut self,
         root: &[u8; 32],
     ) -> Option<(
-        crate::settlement::notary::NotaryAnchorRecord,
+        crate::consensus::notary::NotaryAnchorRecord,
         crate::core::module_tree::KeyedMerkleProof,
         crate::core::module_tree::ModuleInclusion,
-        crate::settlement::notary::StateOpening,
+        crate::consensus::notary::StateOpening,
     )> {
         let (record, registry_proof) = self.settlement.notary.prove(root)?;
-        let module = self.prove_module(crate::settlement::notary::NOTARY_MODULE_TAG)?;
-        let opening = crate::settlement::notary::StateOpening {
+        let module = self.prove_module(crate::consensus::notary::NOTARY_MODULE_TAG)?;
+        let opening = crate::consensus::notary::StateOpening {
             accounts_root: self.consensus_accounts_root(),
             module_tree_root: self.module_tree_root(),
             global_header_summary: self.global_header_summary,
@@ -6438,7 +6438,7 @@ impl AccountState {
         tree.insert("ldf_v1", self.settlement.ldf.root());
         tree.insert("work_lane_v1", self.settlement.work_lane.root());
         tree.insert(
-            crate::settlement::notary::NOTARY_MODULE_TAG,
+            crate::consensus::notary::NOTARY_MODULE_TAG,
             self.settlement.notary.root(),
         );
         tree.insert("governance_v1", self.governance.root());

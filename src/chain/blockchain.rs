@@ -4,6 +4,7 @@ use crate::chain::finality::{
 };
 use crate::chain::genesis::GenesisConfig;
 use crate::chain::snapshot::PruningManager;
+use crate::consensus::global_block::GlobalBlockHeader;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::SlashingEvidence;
 use crate::consensus::ConsensusEngine;
@@ -26,7 +27,7 @@ use crate::domain::{FinalityProof, Hash32};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
-use crate::settlement::{merkle_root, GlobalBlockHeader};
+use crate::settlement::merkle_root;
 #[cfg(test)]
 use crate::settlement::{ProofVerificationError, VerifiedDomainEvent};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2239,9 +2240,9 @@ impl Blockchain {
         chain_id: u64,
     ) -> GlobalBlockHeader {
         let previous = state.settlement.global_headers.latest();
-        let v12 = crate::settlement::global_block::V12Roots::from_state(state, previous);
+        let v12 = crate::consensus::global_block::V12Roots::from_state(state, previous);
         GlobalBlockHeader {
-            version: crate::settlement::global_block::GLOBAL_HEADER_VERSION,
+            version: crate::consensus::global_block::GLOBAL_HEADER_VERSION,
             global_height: previous.map_or(0, |h| h.global_height.saturating_add(1)),
             previous_global_hash: previous
                 .map_or([0u8; 32], GlobalBlockHeader::calculate_hash_bytes),
@@ -2435,7 +2436,7 @@ impl Blockchain {
                         ),
                     );
                     while self.app_binding_payment_windows.len()
-                        > crate::settlement::global_block::GLOBAL_HEADER_WINDOW
+                        > crate::consensus::global_block::GLOBAL_HEADER_WINDOW
                     {
                         self.app_binding_payment_windows.pop_first();
                     }
@@ -2659,10 +2660,10 @@ impl Blockchain {
             merkle_root(&settlement_window)
         };
 
-        let v12 = crate::settlement::global_block::V12Roots::from_state(&self.state, previous);
+        let v12 = crate::consensus::global_block::V12Roots::from_state(&self.state, previous);
         let checkpoint_height = self.chain.last().map_or(0, |b| b.index);
         GlobalBlockHeader {
-            version: crate::settlement::global_block::GLOBAL_HEADER_VERSION,
+            version: crate::consensus::global_block::GLOBAL_HEADER_VERSION,
             global_height,
             previous_global_hash,
             chain_id: self.chain_id,
@@ -11406,8 +11407,8 @@ mod tests {
                 lock_hash: [0; 32],
                 state_root: [0; 32],
                 prev_certificate: [0; 32],
-                lane_set_roots: crate::settlement::global_block::LaneSetRoots::default(),
-                policy_id: crate::settlement::global_block::FINALITY_POLICY_ID,
+                lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+                policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
             },
             lane_a: Vec::new(),
             lane_b: Vec::new(),

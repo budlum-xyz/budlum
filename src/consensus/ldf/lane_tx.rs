@@ -31,7 +31,7 @@ use crate::core::hash::hash_fields_bytes;
 
 /// Epochs a slashed work bond waits before it is destroyed.
 pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
-    crate::settlement::universal_finality::SLASH_EXECUTION_DELAY_EPOCHS;
+    crate::consensus::universal_finality::SLASH_EXECUTION_DELAY_EPOCHS;
 
 /// Epochs a work-lane exit waits before its bond can be withdrawn. The bond
 /// stays slashable for the whole window.
@@ -709,7 +709,7 @@ pub fn prospective_sets(
 /// height is LDF-final (or every one, on a chain without lane B locks).
 /// Runs at an epoch boundary inside the block transition.
 pub fn execute_matured_slashes(state: &mut AccountState, epoch: u64) {
-    use crate::settlement::universal_finality::GatedAction;
+    use crate::consensus::universal_finality::GatedAction;
     // The burn is an irreversible penalty: LDF over the evidence height, then
     // the slash delay (counted from the evidence epoch, the earliest the
     // checkpoint can have become final).

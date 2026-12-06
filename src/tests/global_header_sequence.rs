@@ -24,7 +24,7 @@ fn header_hashes(chain: &Blockchain) -> Vec<[u8; 32]> {
         .settlement
         .global_headers
         .iter()
-        .map(crate::settlement::GlobalBlockHeader::calculate_hash_bytes)
+        .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes)
         .collect()
 }
 

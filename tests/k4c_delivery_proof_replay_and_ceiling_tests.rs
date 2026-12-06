@@ -1,4 +1,5 @@
 use bincode::Options;
+use budlum_core::consensus::universal_finality::{EconomicSecurityBound, FinalityVerdict};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::core::chain_config::Network;
@@ -19,7 +20,6 @@ use budlum_core::relayer::{
 use budlum_core::settlement::domains::{
     execute_settlement_tx, SettlementTx, SettlementTxContext, SettlementTxError,
 };
-use budlum_core::settlement::universal_finality::{EconomicSecurityBound, FinalityVerdict};
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {

@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 
 use super::params::{LdfParams, WORK_SEATS_PER_VALIDATOR};
 use super::sig::{Lane, LaneKey};
+use crate::consensus::global_block::LANE_SET_DOMAIN;
 use crate::core::hash::hash_fields_bytes;
 use crate::core::module_tree::KeyedMerkle;
-use crate::settlement::global_block::LANE_SET_DOMAIN;
 
 /// One member of a lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
