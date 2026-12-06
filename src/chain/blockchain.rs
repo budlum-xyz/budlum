@@ -189,6 +189,10 @@ pub struct Blockchain {
     /// Two locks by one leader for one height and round, seen on gossip and
     /// verified, waiting to go on chain as evidence.
     pub pending_lock_equivocations: Vec<crate::consensus::ldf::lock::LockEquivocation>,
+    /// Two LDF certificates for one checkpoint height over different
+    /// subjects, trimmed to the members who signed both, waiting to go on
+    /// chain as evidence against both lanes.
+    pub pending_certificate_conflicts: Vec<crate::consensus::ldf::lane_tx::ConflictingCertificates>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
     /// Cached current-epoch validator snapshot keyed by exact active-validator
     /// state tuple, so off-round votes do not repeat O(N) BLS `PoP` pairings when
@@ -1362,6 +1366,7 @@ impl Blockchain {
             block_locks_signed: BTreeMap::new(),
             lock_wait_started: BTreeMap::new(),
             pending_lock_equivocations: Vec::new(),
+            pending_certificate_conflicts: Vec::new(),
             validator_snapshots,
             current_epoch_snapshot_cache: None,
             max_validator_snapshots: MAX_VALIDATOR_SNAPSHOTS,
@@ -4278,6 +4283,11 @@ impl Blockchain {
                 cert.subject.chain_id, self.chain_id
             ));
         }
+        if self.record_certificate_conflict(&cert) {
+            return Err(format!(
+                "Conflicting LDF certificate at height {height}: recorded as evidence"
+            ));
+        }
         let block = self
             .chain
             .get(height as usize)
@@ -4318,6 +4328,131 @@ impl Blockchain {
             );
         }
         Ok(())
+    }
+
+    /// Record `cert` as evidence when this node holds another certificate for
+    /// its height over a different subject and at least one member signed
+    /// both with a signature that verifies. Both certificates are trimmed to
+    /// those members. Returns whether evidence was recorded.
+    pub fn record_certificate_conflict(&mut self, cert: &LdfCertificate) -> bool {
+        use crate::consensus::ldf::lane_tx::{ConflictingCertificates, LaneEvidence};
+        let height = cert.subject.height;
+        let Some(ours) = self.get_ldf_certificate(height) else {
+            return false;
+        };
+        let signers = ours.double_signers(cert);
+        if signers.is_empty() {
+            return false;
+        }
+        let trim = |c: &LdfCertificate| {
+            let keep = |lane, list: &[crate::consensus::ldf::certificate::LaneAttestation]| {
+                list.iter()
+                    .filter(|a| signers.contains(&(lane, a.member)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            LdfCertificate {
+                subject: c.subject.clone(),
+                lane_a: keep(crate::consensus::ldf::sig::Lane::A, &c.lane_a),
+                lane_b: keep(crate::consensus::ldf::sig::Lane::B, &c.lane_b),
+            }
+        };
+        let conflict = ConflictingCertificates {
+            first: trim(&ours),
+            second: trim(cert),
+        };
+        let evidence = LaneEvidence::ConflictingCertificates(conflict.clone());
+        let Ok(offenders) = evidence.verify(&self.state) else {
+            return false;
+        };
+        let digest = evidence.digest();
+        if self
+            .state
+            .settlement
+            .work_lane
+            .used_evidence
+            .contains(&digest)
+            || self
+                .pending_certificate_conflicts
+                .iter()
+                .any(|c| LaneEvidence::ConflictingCertificates(c.clone()).digest() == digest)
+        {
+            return true;
+        }
+        warn!(
+            height,
+            offenders = offenders.len(),
+            "conflicting LDF certificates recorded as evidence"
+        );
+        self.pending_certificate_conflicts.push(conflict);
+        true
+    }
+
+    /// Turn the lane evidence this node recorded (lock equivocations and
+    /// conflicting certificates) into lane transactions from its validator
+    /// account and admit them to the pool. Evidence the pool refuses stays
+    /// recorded for the next try. Returns how many went in.
+    pub fn submit_lane_evidence(&mut self) -> usize {
+        use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
+        let Some(sender) = self.consensus.validator_address() else {
+            return 0;
+        };
+        let mut evidence: Vec<LaneEvidence> = self
+            .pending_lock_equivocations
+            .drain(..)
+            .map(LaneEvidence::LockEquivocation)
+            .collect();
+        evidence.extend(
+            self.pending_certificate_conflicts
+                .drain(..)
+                .map(LaneEvidence::ConflictingCertificates),
+        );
+        let mut nonce = self.state.get_nonce(&sender);
+        nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
+        let mut submitted = 0;
+        for item in evidence {
+            if self
+                .state
+                .settlement
+                .work_lane
+                .used_evidence
+                .contains(&item.digest())
+            {
+                continue;
+            }
+            let mut tx = Transaction::new_lane(
+                sender,
+                LaneTx::SubmitEvidence(Box::new(item.clone())),
+                0,
+                0,
+                nonce,
+                self.chain_id,
+            );
+            tx.fee = self.state.required_fee(&tx);
+            let admitted = self
+                .consensus
+                .sign_transaction(&mut tx)
+                .and_then(|()| self.add_transaction(tx));
+            match admitted {
+                Ok(()) => {
+                    submitted += 1;
+                    nonce = nonce.saturating_add(1);
+                }
+                Err(e) => {
+                    warn!("lane evidence not submitted: {e}");
+                    match item {
+                        LaneEvidence::LockEquivocation(e) => {
+                            self.pending_lock_equivocations.push(e);
+                        }
+                        LaneEvidence::ConflictingCertificates(c) => {
+                            self.pending_certificate_conflicts.push(c);
+                        }
+                        LaneEvidence::LeafReuse(_) => {}
+                    }
+                }
+            }
+        }
+        submitted
     }
 
     /// A stored LDF certificate must name the same checkpoint block as the
@@ -6073,6 +6208,13 @@ impl Blockchain {
             .metrics
             .as_ref()
             .map(|metrics| metrics.consensus_round_seconds.start_timer());
+        // Recorded lane evidence goes into the pool first, so this block can
+        // carry it.
+        if !self.pending_lock_equivocations.is_empty()
+            || !self.pending_certificate_conflicts.is_empty()
+        {
+            self.submit_lane_evidence();
+        }
         let index = self.chain.len() as u64;
         let previous_hash = self
             .chain
@@ -10422,6 +10564,7 @@ impl Clone for Blockchain {
             block_locks_signed: self.block_locks_signed.clone(),
             lock_wait_started: self.lock_wait_started.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
+            pending_certificate_conflicts: self.pending_certificate_conflicts.clone(),
             validator_snapshots: self.validator_snapshots.clone(),
             current_epoch_snapshot_cache: self.current_epoch_snapshot_cache.clone(),
             max_validator_snapshots: self.max_validator_snapshots,

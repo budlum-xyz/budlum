@@ -1105,6 +1105,29 @@ impl Transaction {
         )
     }
 
+    /// A lane transaction: zero recipient, empty data, and an amount only for
+    /// a work-lane registration (its bond).
+    #[must_use]
+    pub fn new_lane(
+        from: Address,
+        lane_tx: crate::consensus::ldf::lane_tx::LaneTx,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            amount,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::Lane(lane_tx),
+        )
+    }
+
     #[must_use]
     pub fn new_stake(from: Address, amount: u64, nonce: u64) -> Self {
         Self::new_with_chain_id(
@@ -4582,6 +4605,22 @@ fn encode_signed_lane_message(
     put_bytes(out, &m.message);
     put_bytes(out, &m.signature);
 }
+fn encode_ldf_certificate(
+    cert: &crate::consensus::ldf::certificate::LdfCertificate,
+    out: &mut Vec<u8>,
+) {
+    put_bytes(
+        out,
+        &cert.subject.message(crate::consensus::ldf::sig::Lane::A),
+    );
+    for lane in [&cert.lane_a, &cert.lane_b] {
+        put_u64(out, lane.len() as u64);
+        for a in lane {
+            put_fixed(out, &a.member);
+            put_bytes(out, &a.signature);
+        }
+    }
+}
 fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>) {
     use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
     match tx {
@@ -4612,6 +4651,11 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
                     put_fixed(out, &r.member);
                     encode_signed_lane_message(&r.first, out);
                     encode_signed_lane_message(&r.second, out);
+                }
+                LaneEvidence::ConflictingCertificates(c) => {
+                    put_u8(out, 2);
+                    encode_ldf_certificate(&c.first, out);
+                    encode_ldf_certificate(&c.second, out);
                 }
             }
         }

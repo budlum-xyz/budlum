@@ -167,9 +167,11 @@ fn decode_bud_tx(data: &[u8]) -> Result<crate::bud::tx::BudTx, String> {
         .map_err(|e| format!("Invalid BudTx payload: {e}"))
 }
 
-/// The largest `LaneTx` payload a peer may send: two locks or two signed
-/// messages with LMS signatures.
-const MAX_LANE_TX_BYTES: usize = 64 * 1024;
+/// The largest `LaneTx` payload a peer may send: a whole transaction. Two
+/// conflicting certificates fit once the submitter trims both to the members
+/// who signed both; a large double-signing group is convicted over several
+/// submissions.
+const MAX_LANE_TX_BYTES: usize = crate::network::protocol::MAX_TX_SIZE;
 
 /// The largest `VerifyStarkTx` payload a peer may send.
 const MAX_VERIFY_STARK_TX_BYTES: usize = 1 << 20;

@@ -453,6 +453,14 @@ pub trait ConsensusEngine: Send + Sync {
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         None
     }
+    /// Sign `tx` with this node's validator account key. The node signs the
+    /// lane evidence it records with it.
+    fn sign_transaction(
+        &self,
+        _tx: &mut crate::core::transaction::Transaction,
+    ) -> Result<(), String> {
+        Err("no account key on this node".into())
+    }
     /// The HCLE reveal that opens this node's work-lane chain head `head`,
     /// for a lock it leads. `None` when the node holds no work-lane chain or
     /// `head` is not a link of it.

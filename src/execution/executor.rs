@@ -4719,6 +4719,7 @@ impl Executor {
                     amount: tx.amount,
                     epoch: state.epoch_index,
                     height: state.current_block_height,
+                    chain_id: tx.chain_id,
                 };
                 crate::consensus::ldf::lane_tx::apply(state, &ctx, lane_tx)
                     .map_err(|e| BudlumError::validation("lane_tx_refused", e.to_string()))?;

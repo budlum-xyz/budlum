@@ -1304,6 +1304,20 @@ impl ConsensusEngine for PoSEngine {
             .ok()
             .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
     }
+    fn sign_transaction(
+        &self,
+        tx: &mut crate::core::transaction::Transaction,
+    ) -> Result<(), String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        if tx.from != keys.address() {
+            return Err("the transaction names another sender".into());
+        }
+        tx.sign(&keys.sig_key);
+        Ok(())
+    }
     fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
         let chain = self.lane_b_hcle.as_ref()?;
         if Some(*chain.member()) != self.lane_b_member() {

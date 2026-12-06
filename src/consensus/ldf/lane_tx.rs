@@ -2,9 +2,13 @@
 //!
 //! Joining and leaving the work lane (lane B, the `WORK_VALIDATOR` role),
 //! renewing a member's SHA-256 HCLE chain, and the lane evidence door: a lock
-//! equivocation (two locks by one leader for one height and round) and an LMS
-//! leaf reuse (one leaf over two messages) are slashable. A lane A double
-//! proposal is the existing block-header double-sign evidence.
+//! equivocation (two locks by one leader for one height and round), an LMS
+//! leaf reuse (one leaf over two messages) and two conflicting LDF
+//! certificates for one checkpoint height are slashable. Conflicting
+//! certificates are double-sign evidence on both lanes at once: every lane B
+//! member who signed both loses its work bond and every lane A validator who
+//! signed both loses its stake. A lane A double proposal is the existing
+//! block-header double-sign evidence.
 //!
 //! Every write here runs inside a block, in the `(state, block) -> state`
 //! transition. A slashed bond leaves the member at once and is destroyed only
@@ -14,6 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::certificate::LdfCertificate;
 use super::lanes::{LaneError, WorkExit, WorkLaneState, WorkSlash, MIN_WORK_BOND};
 use super::lock::{LockEquivocation, LockError};
 use super::sig::{Lane, LaneKey};
@@ -59,6 +64,36 @@ pub enum LaneEvidence {
     LockEquivocation(LockEquivocation),
     /// One LMS leaf used over two different messages.
     LeafReuse(LeafReuse),
+    /// Two LDF certificates of one chain and height over different subjects.
+    ConflictingCertificates(ConflictingCertificates),
+}
+
+/// Two LDF certificates of one chain and one checkpoint height whose
+/// subjects differ. Only the signers who appear in both, with a signature
+/// that verifies in both, are slashed; neither certificate needs a quorum,
+/// so a submitter trims both to the double signers it names. The evidence is
+/// remembered by its subject pair and that signer list: a large group is
+/// convicted over several submissions, and a submission whose signers were
+/// all slashed already is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictingCertificates {
+    /// The first certificate.
+    pub first: LdfCertificate,
+    /// The second certificate.
+    pub second: LdfCertificate,
+}
+
+/// The most attestations one conflicting-certificate half may carry, per
+/// lane.
+pub const MAX_EVIDENCE_ATTESTATIONS: usize = crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS;
+
+/// A member a verified piece of evidence convicts, with its lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Offender {
+    /// The lane the member signed on.
+    pub lane: Lane,
+    /// The member id: a work-lane member, or a validator address.
+    pub member: [u8; 32],
 }
 
 /// One signed message of a lane member.
@@ -143,22 +178,45 @@ impl LaneEvidence {
                 let (a, b) = if one <= two { (one, two) } else { (two, one) };
                 hash_fields_bytes(&[b"BDLM_LANE_EVIDENCE_LEAF_V1", &r.member, &a, &b])
             }
+            Self::ConflictingCertificates(c) => {
+                let one = c.first.subject.digest();
+                let two = c.second.subject.digest();
+                let (a, b) = if one <= two { (one, two) } else { (two, one) };
+                let mut signers: Vec<(Lane, [u8; 32])> = c.first.double_signers(&c.second);
+                signers.sort_unstable();
+                let mut named = Vec::with_capacity(signers.len() * 33);
+                for (lane, member) in signers {
+                    named.push(lane.tag());
+                    named.extend_from_slice(&member);
+                }
+                hash_fields_bytes(&[b"BDLM_LANE_EVIDENCE_CERT_V1", &a, &b, &named])
+            }
         }
     }
 
-    /// Verify the evidence and return the offender.
+    /// Verify the evidence and return the offenders.
     ///
     /// A lock equivocation is checked against the epoch's committee, falling
     /// back to the offender's work-lane key; a leaf reuse against the
-    /// member's work-lane key (or its exiting key).
+    /// member's work-lane key (or its exiting key). Conflicting certificates
+    /// convict every signer present in both with a signature that verifies
+    /// in both: a lane B signer against its work-lane key, a lane A signer
+    /// against lane A or its validator's lane key.
     ///
     /// # Errors
     ///
     /// [`LaneTxError::Evidence`] naming what does not hold.
-    pub fn verify(&self, state: &AccountState) -> Result<[u8; 32], LaneTxError> {
+    pub fn verify(&self, state: &AccountState) -> Result<Vec<Offender>, LaneTxError> {
         let ldf = &state.settlement.ldf;
         let work = &state.settlement.work_lane;
+        let one = |member: [u8; 32]| {
+            vec![Offender {
+                lane: Lane::B,
+                member,
+            }]
+        };
         match self {
+            Self::ConflictingCertificates(c) => verify_conflicting(state, c),
             Self::LockEquivocation(e) => {
                 let mut set = ldf.committee.clone();
                 if set.get(&e.first.leader).is_none() {
@@ -170,7 +228,7 @@ impl LaneEvidence {
                         });
                     }
                 }
-                e.verify(&set).map_err(|err| match err {
+                e.verify(&set).map(one).map_err(|err| match err {
                     LockError::BadSignature => LaneTxError::Evidence("lock signature"),
                     LockError::UnknownLeader => LaneTxError::Evidence("unknown leader"),
                     _ => LaneTxError::Evidence("not two locks of one slot"),
@@ -199,10 +257,77 @@ impl LaneEvidence {
                 if leaf(&r.first)? != leaf(&r.second)? {
                     return Err(LaneTxError::Evidence("two different leaves"));
                 }
-                Ok(r.member)
+                Ok(one(r.member))
             }
         }
     }
+}
+
+/// The key a conflicting-certificate signer is checked against.
+fn signer_key(state: &AccountState, lane: Lane, member: &[u8; 32]) -> Option<LaneKey> {
+    let ldf = &state.settlement.ldf;
+    match lane {
+        Lane::B => ldf
+            .committee
+            .get(member)
+            .map(|m| m.key.clone())
+            .or_else(|| state.settlement.work_lane.key_of(member).cloned()),
+        Lane::A => ldf.lane_a.get(member).map(|m| m.key.clone()).or_else(|| {
+            state
+                .validators
+                .get(&Address(*member))
+                .and_then(|v| LaneKey::from_bytes(&v.lane_key).ok())
+        }),
+    }
+    .filter(|key| key.lane() == lane)
+}
+
+fn verify_conflicting(
+    state: &AccountState,
+    c: &ConflictingCertificates,
+) -> Result<Vec<Offender>, LaneTxError> {
+    let (a, b) = (&c.first.subject, &c.second.subject);
+    if a.chain_id != b.chain_id || a.height != b.height {
+        return Err(LaneTxError::Evidence("not one checkpoint"));
+    }
+    if a == b {
+        return Err(LaneTxError::Evidence("one subject twice"));
+    }
+    for cert in [&c.first, &c.second] {
+        if cert.lane_a.len() > MAX_EVIDENCE_ATTESTATIONS
+            || cert.lane_b.len() > MAX_EVIDENCE_ATTESTATIONS
+        {
+            return Err(LaneTxError::Evidence("certificate too large"));
+        }
+    }
+    let signature = |cert: &LdfCertificate, lane: Lane, member: &[u8; 32]| {
+        let list = match lane {
+            Lane::A => &cert.lane_a,
+            Lane::B => &cert.lane_b,
+        };
+        list.iter()
+            .find(|att| att.member == *member)
+            .map(|att| att.signature.clone())
+    };
+    let mut offenders = std::collections::BTreeSet::new();
+    for (lane, member) in c.first.double_signers(&c.second) {
+        let Some(key) = signer_key(state, lane, &member) else {
+            continue;
+        };
+        let signed = |cert: &LdfCertificate| {
+            signature(cert, lane, &member).is_some_and(|sig| {
+                key.verify(cert.subject.height, &cert.subject.message(lane), &sig)
+                    .is_ok()
+            })
+        };
+        if signed(&c.first) && signed(&c.second) {
+            offenders.insert(Offender { lane, member });
+        }
+    }
+    if offenders.is_empty() {
+        return Err(LaneTxError::Evidence("no signer verified in both"));
+    }
+    Ok(offenders.into_iter().collect())
 }
 
 /// What a lane transaction reads from its transaction.
@@ -216,6 +341,8 @@ pub struct LaneTxContext {
     pub epoch: u64,
     /// The height of the block.
     pub height: u64,
+    /// The chain id the transaction is signed for.
+    pub chain_id: u64,
 }
 
 /// The amount a lane transaction takes from the sender beyond its fee: the
@@ -317,24 +444,58 @@ pub fn apply(
             if state.settlement.work_lane.used_evidence.contains(&digest) {
                 return Err(LaneTxError::EvidenceReplay);
             }
-            let offender = evidence.verify(state)?;
-            let work = &mut state.settlement.work_lane;
-            let bond = match work.members.remove(&offender) {
-                Some(m) => m.bond,
-                None => work
-                    .exits
-                    .remove(&offender)
-                    .map(|e| e.bond)
-                    .ok_or(LaneTxError::Evidence("offender holds no bond"))?,
+            let offenders = evidence.verify(state)?;
+            if let LaneEvidence::ConflictingCertificates(c) = evidence.as_ref() {
+                if c.first.subject.chain_id != ctx.chain_id {
+                    return Err(LaneTxError::Evidence("another chain"));
+                }
+            }
+            let held = |state: &AccountState, o: &Offender| match o.lane {
+                Lane::B => {
+                    let work = &state.settlement.work_lane;
+                    work.members.contains_key(&o.member) || work.exits.contains_key(&o.member)
+                }
+                Lane::A => state
+                    .validators
+                    .get(&Address(o.member))
+                    .is_some_and(|v| !v.slashed),
             };
-            work.used_evidence.insert(digest);
-            work.slashes.push(WorkSlash {
-                member: offender,
-                amount: bond,
-                evidence: digest,
-                recorded_height: ctx.height,
-                execute_epoch: ctx.epoch.saturating_add(SLASH_EXECUTION_DELAY_EPOCHS),
-            });
+            if !offenders.iter().any(|o| held(state, o)) {
+                return Err(LaneTxError::Evidence("offender holds no bond"));
+            }
+            let lane_a_ratio = state
+                .registry
+                .params()
+                .slash_ratio(crate::registry::permissionless::SlashingCondition::DoubleSign);
+            for offender in &offenders {
+                match offender.lane {
+                    Lane::B => {
+                        let work = &mut state.settlement.work_lane;
+                        let bond = match work.members.remove(&offender.member) {
+                            Some(m) => m.bond,
+                            None => match work.exits.remove(&offender.member) {
+                                Some(e) => e.bond,
+                                None => continue,
+                            },
+                        };
+                        work.slashes.push(WorkSlash {
+                            member: offender.member,
+                            amount: bond,
+                            evidence: digest,
+                            recorded_height: ctx.height,
+                            execute_epoch: ctx.epoch.saturating_add(SLASH_EXECUTION_DELAY_EPOCHS),
+                        });
+                    }
+                    Lane::A => {
+                        let _ = state.slash_validator(
+                            &Address(offender.member),
+                            lane_a_ratio,
+                            "conflicting LDF certificates",
+                        );
+                    }
+                }
+            }
+            state.settlement.work_lane.used_evidence.insert(digest);
             Ok(())
         }
     }
@@ -417,6 +578,8 @@ mod tests {
     use crate::consensus::ldf::sig::LaneSigner;
     use budlum_bpqs::lms::LmsHeight;
 
+    const CHAIN: u64 = 1;
+
     fn funded(state: &mut AccountState, who: Address, amount: u64) {
         state.get_or_create(&who).balance = amount;
     }
@@ -432,6 +595,7 @@ mod tests {
                 amount: 20_000,
                 epoch: 0,
                 height: 1,
+                chain_id: CHAIN,
             },
             &LaneTx::RegisterWork {
                 key: signer.key(),
@@ -448,6 +612,7 @@ mod tests {
             amount: 0,
             epoch,
             height: 10,
+            chain_id: CHAIN,
         }
     }
 
@@ -609,7 +774,13 @@ mod tests {
             first: a,
             second: b,
         });
-        assert_eq!(reuse.verify(&state), Ok(who.0));
+        assert_eq!(
+            reuse.verify(&state),
+            Ok(vec![Offender {
+                lane: Lane::B,
+                member: who.0
+            }])
+        );
         apply(
             &mut state,
             &ctx(Address([1; 32]), 0),
@@ -617,5 +788,111 @@ mod tests {
         )
         .unwrap();
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
+    }
+
+    #[test]
+    fn conflicting_certificates_slash_the_double_signers_of_both_lanes() {
+        use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+        use crate::consensus::ldf::certificate::LaneAttestation;
+        use crate::core::account::Validator;
+
+        let mut state = AccountState::new();
+        let mut l = lanes(3);
+        for (id, _) in &l.sa {
+            let mut v = Validator::new(Address(*id), 1_000);
+            v.active = true;
+            state.validators.insert(Address(*id), v);
+        }
+        state.settlement.ldf.lane_a = l.a.clone();
+        state.settlement.ldf.committee = l.b.clone();
+        for (id, signer) in &l.sb {
+            state
+                .settlement
+                .work_lane
+                .register(*id, MIN_WORK_BOND, signer.key(), [0; 32], 0, &l.a)
+                .unwrap();
+        }
+
+        // Lane A 1 and 2, lane B 0x81 and 0x82 certify block 1.
+        let first_subject = subject(&l, 10, 1);
+        let first = certify(&mut l, first_subject, 2, 2);
+        // Lane A 2 and 3, lane B 0x82 and 0x83 certify block 2 at the same
+        // height; a forged lane A 1 attestation rides along.
+        let second_subject = subject(&l, 10, 2);
+        let ma = second_subject.message(Lane::A);
+        let mb = second_subject.message(Lane::B);
+        let mut lane_a = vec![LaneAttestation {
+            member: [1; 32],
+            signature: vec![0; 64],
+        }];
+        for i in [2u8, 3] {
+            let mut fresh = LaneSigner::bpqs_test([i; 32], 5).unwrap();
+            lane_a.push(LaneAttestation {
+                member: [i; 32],
+                signature: fresh.sign(10, &ma).unwrap(),
+            });
+        }
+        let lane_b = l.sb[1..]
+            .iter_mut()
+            .map(|(id, s)| LaneAttestation {
+                member: *id,
+                signature: s.sign(10, &mb).unwrap(),
+            })
+            .collect();
+        let second = LdfCertificate {
+            subject: second_subject,
+            lane_a,
+            lane_b,
+        };
+
+        let same = LaneEvidence::ConflictingCertificates(ConflictingCertificates {
+            first: first.clone(),
+            second: first.clone(),
+        });
+        assert_eq!(
+            same.verify(&state),
+            Err(LaneTxError::Evidence("one subject twice"))
+        );
+
+        let evidence =
+            LaneEvidence::ConflictingCertificates(ConflictingCertificates { first, second });
+        let convicted = vec![
+            Offender {
+                lane: Lane::A,
+                member: [2; 32],
+            },
+            Offender {
+                lane: Lane::B,
+                member: [0x82; 32],
+            },
+        ];
+        assert_eq!(evidence.verify(&state), Ok(convicted));
+
+        let submit = LaneTx::SubmitEvidence(Box::new(evidence));
+        let mut foreign = ctx(Address([9; 32]), 0);
+        foreign.chain_id = CHAIN + 1;
+        assert_eq!(
+            apply(&mut state, &foreign, &submit),
+            Err(LaneTxError::Evidence("another chain"))
+        );
+        apply(&mut state, &ctx(Address([9; 32]), 0), &submit).unwrap();
+
+        // Lane A: the double signer loses stake; the forged name does not.
+        assert!(state.validators[&Address([2; 32])].slashed);
+        assert!(!state.validators[&Address([1; 32])].slashed);
+        assert!(!state.validators[&Address([3; 32])].slashed);
+        // Lane B: the double signer's bond waits to be destroyed.
+        let work = &state.settlement.work_lane;
+        assert!(!work.members.contains_key(&[0x82; 32]));
+        assert!(work.members.contains_key(&[0x81; 32]));
+        assert!(work.members.contains_key(&[0x83; 32]));
+        assert_eq!(work.slashes.len(), 1);
+        assert_eq!(work.slashes[0].member, [0x82; 32]);
+        assert_eq!(work.slashes[0].amount, MIN_WORK_BOND);
+
+        assert_eq!(
+            apply(&mut state, &ctx(Address([9; 32]), 0), &submit),
+            Err(LaneTxError::EvidenceReplay)
+        );
     }
 }

@@ -216,3 +216,61 @@ fn a_block_whose_certificate_was_dropped_from_the_body_is_refused() {
     assert!(follower.validate_and_add_block(next).is_err());
     assert_eq!(follower.state.settlement.ldf.final_height, 0);
 }
+
+#[test]
+fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
+    use crate::consensus::ldf::certificate::{LaneAttestation, LdfCertificate};
+    use crate::consensus::ldf::sig::Lane;
+    use crate::core::transaction::TransactionType;
+
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        leader.produce_block(producer).unwrap();
+    }
+    let checkpoint = leader.chain[usize::try_from(interval).unwrap()].clone();
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let ours = leader.get_ldf_certificate(interval).unwrap();
+
+    // The same two members sign another block at the checkpoint height: a
+    // restored lane A key and a lane B key whose leaf counter was reset.
+    let mut subject = ours.subject.clone();
+    subject.block_hash = [0xEE; 32];
+    let mut lane_a = keys.lane_signer(DEV).unwrap();
+    let mut lane_b = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
+    let other = LdfCertificate {
+        lane_a: vec![LaneAttestation {
+            member: producer.0,
+            signature: lane_a.sign(interval, &subject.message(Lane::A)).unwrap(),
+        }],
+        lane_b: vec![LaneAttestation {
+            member: MEMBER,
+            signature: lane_b.sign(interval, &subject.message(Lane::B)).unwrap(),
+        }],
+        subject,
+    };
+    let refused = leader.import_ldf_certificate(other.clone()).unwrap_err();
+    assert!(refused.contains("recorded as evidence"), "{refused}");
+    assert_eq!(leader.pending_certificate_conflicts.len(), 1);
+    // A second sighting records nothing more.
+    assert!(leader.import_ldf_certificate(other).is_err());
+    assert_eq!(leader.pending_certificate_conflicts.len(), 1);
+
+    // The next block carries the certificate and the evidence; both lanes
+    // lose their double signer.
+    let block = leader.produce_block(producer).unwrap();
+    assert!(block
+        .transactions
+        .iter()
+        .any(|tx| matches!(tx.tx_type, TransactionType::Lane(_))));
+    assert!(leader.pending_certificate_conflicts.is_empty());
+    assert!(leader.state.validators[&producer].slashed);
+    let work = &leader.state.settlement.work_lane;
+    assert!(!work.members.contains_key(&MEMBER));
+    assert_eq!(work.slashes.len(), 1);
+    assert_eq!(work.slashes[0].member, MEMBER);
+}
