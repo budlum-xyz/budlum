@@ -148,7 +148,7 @@ impl LadderParams {
             && self.ticks <= LADDER_TICKS_MAX
             && self.checkpoints >= LADDER_CHECKPOINTS_MIN
             && self.checkpoints <= LADDER_CHECKPOINTS_MAX
-            && self.ticks % self.checkpoints == 0
+            && self.ticks.is_multiple_of(self.checkpoints)
     }
 
     const fn segment(&self) -> u64 {

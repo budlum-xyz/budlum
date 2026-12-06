@@ -49,6 +49,7 @@ impl std::fmt::Display for RoleId {
             roles::ATTESTER => write!(f, "attester"),
             roles::AI_OPERATOR => write!(f, "ai_operator"),
             roles::CONTENT_VALIDATOR => write!(f, "content_validator"),
+            roles::WORK_VALIDATOR => write!(f, "work_validator"),
             Self(id) => write!(f, "role#{id}"),
         }
     }
@@ -116,6 +117,11 @@ pub mod roles {
     /// `SocialFi` content validator - validates D-Web content authenticity
     /// For `SocialFi` NFT registry. New (`RoleId` 9).
     pub const CONTENT_VALIDATOR: RoleId = RoleId(9);
+
+    /// Work-lane validator of locked dual finality: bonded through the
+    /// ordinary role bond, signs block locks and checkpoint attestations
+    /// with LMS. An address is never in both lanes (`src/ldf/work_lane.rs`).
+    pub const WORK_VALIDATOR: RoleId = RoleId(10);
 }
 
 #[cfg(test)]
@@ -166,6 +172,12 @@ mod tests {
     fn master_verifier_and_verifier_share_role_id() {
         assert_eq!(roles::MASTER_VERIFIER, roles::VERIFIER);
         assert_eq!(roles::MASTER_VERIFIER.value(), 2);
+    }
+
+    #[test]
+    fn work_validator_role_id_value_is_10() {
+        assert_eq!(roles::WORK_VALIDATOR.value(), 10);
+        assert_eq!(format!("{}", roles::WORK_VALIDATOR), "work_validator");
     }
 
     #[test]

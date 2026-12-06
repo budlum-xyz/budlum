@@ -50,5 +50,15 @@ pub use signer::{
     MemoryStore, SignOnceStore, SignRecord, Signer, KEY_ERA_CONTEXT,
 };
 
+/// SHAKE-256 of the concatenated `parts`, 32 bytes of output: the signing
+/// lane's hash family, shared with the commitments the root package builds
+/// over BPQS-2 signatures (vote and proposal commitments, the commitment
+/// tree), so the lane has one SHAKE-256 implementation.
+#[must_use]
+pub fn shake256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut perms = 0;
+    shake::shake256_32(parts, &mut perms)
+}
+
 #[cfg(test)]
 mod tests;
