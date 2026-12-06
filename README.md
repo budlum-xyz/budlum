@@ -189,7 +189,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK-native VM: deterministic ISA, gas-metered VM, compiler, and a Plonky3 STARK prover/verifier |
 | **B.U.D.** | [`src/bud/`](src/bud) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Closed-circuit AI layer: model registry, operator compute-bond, effort tiers, Pollen-gated data access, perception declarations (V3), SocialFi output bridge. Off-chain workspace: [`crates/ai-inference/`](crates/ai-inference) |
-| **Pollen** | [`src/pollen/`](src/pollen) | Consent-gated data marketplace, grants, encryption, and the gate the AI layer must pass |
+| **Polen** | [`src/data_market/`](src/data_market) | Consent-gated data market: listings, optimistic and board-released sales, grants, encryption, and the gate the AI layer must pass |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` naming: registration, renewal, transfer, subdomains, content and storage records |
 | **Wallet Core** | [`crates/wallet-core/`](crates/wallet-core), [README](crates/wallet-core/README.md) | BIP39 + SLIP-0010 Ed25519 derivation and transaction signing. A wallet, not a relayer |
 

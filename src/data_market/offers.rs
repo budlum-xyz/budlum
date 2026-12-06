@@ -1,7 +1,7 @@
 //! AI data marketplace: the seller-offer (`DataOffer`) economy.
 //!
-//! The Data Rights and Pollen hardening adds the `DataAsset` and `AccessGrant`
-//! maps to this transitional registry. The rule: an AI cannot read a Pollen or
+//! The Data Rights and Polen hardening adds the `DataAsset` and `AccessGrant`
+//! maps to this transitional registry. The rule: an AI cannot read a Polen or
 //! B.U.D. data reference without a valid grant.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
@@ -34,7 +34,7 @@ pub struct DataOffer {
     pub created_at_block: u64,
 }
 
-/// Receipt for an authorization-backed pollen purchase. This is not a LUM/DeFi
+/// Receipt for an authorization-backed polen purchase. This is not a LUM/DeFi
 /// Settlement: `payment_commitment` binds the buyer-side payment proof for a
 /// Future adapter while the `DataAsset` ownership remains with `seller`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -282,14 +282,14 @@ pub struct MarketplaceRegistry {
     /// Access grant is sold via `AccessGrant`.
     #[serde(default)]
     pub data_assets: BTreeMap<AssetId, DataAsset>,
-    /// Pollen: owner-signed access grants. Strict AI gate consumes these.
+    /// Polen: owner-signed access grants. Strict AI gate consumes these.
     #[serde(default)]
     pub access_grants: BTreeMap<GrantId, AccessGrant>,
-    /// Pollen: seller/owner signed sale authorizations. These define the
-    /// Bounded pollen sale terms without transferring `DataAsset` ownership.
+    /// Polen: seller/owner signed sale authorizations. These define the
+    /// Bounded polen sale terms without transferring `DataAsset` ownership.
     #[serde(default)]
     pub sale_authorizations: BTreeMap<SaleAuthorizationId, SaleAuthorization>,
-    /// Pollen: purchase receipts produced from authorization-backed grant issue.
+    /// Polen: purchase receipts produced from authorization-backed grant issue.
     /// They bind a buyer payment commitment to the grant without transferring the asset.
     #[serde(default)]
     pub purchase_receipts: BTreeMap<GrantId, PollenPurchaseReceipt>,
@@ -297,16 +297,16 @@ pub struct MarketplaceRegistry {
     /// Not decrypt keys or read-grant bypasses.
     #[serde(default)]
     pub encryption_policies: BTreeMap<u32, EncryptionPolicy>,
-    /// Which stored objects are sold through Pollen.
+    /// Which stored objects are sold through Polen.
     ///
-    /// Pollen governed permission and B.U.D. governed bytes, and the two had
+    /// Polen governed permission and B.U.D. governed bytes, and the two had
     /// no connection: the same content could be sold here and fetched from
     /// storage by anyone holding the `manifest_id`, with the second path
     /// asking nothing. This binds them, so a read of listed content needs a
     /// live grant and the content can never enter the deduplicated public
     /// class where its existence could be confirmed without payment.
     #[serde(default)]
-    pub protected_content: crate::pollen::content_gate::ProtectedContent,
+    pub protected_content: crate::data_market::content_gate::ProtectedContent,
 }
 
 impl MarketplaceRegistry {
@@ -508,7 +508,7 @@ impl MarketplaceRegistry {
         Ok(())
     }
 
-    /// exposed for: pollen surface - offer/data-rights readers land with the pollen rollout.
+    /// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
     ///
     /// # Errors
     ///
@@ -905,8 +905,8 @@ impl MarketplaceRegistry {
         self.sale_authorizations.get(authorization_id)
     }
 
-    /// Strict AI gate. Returns `Ok(None)` for non-Pollen `input_ref` payloads
-    /// (legacy prompt/opaque bytes). Returns `Err` for Pollen references that
+    /// Strict AI gate. Returns `Ok(None)` for non-Polen `input_ref` payloads
+    /// (legacy prompt/opaque bytes). Returns `Err` for Polen references that
     /// Lack a valid grant. There is no DAO/admin override.
     ///
     /// # Errors
@@ -948,7 +948,7 @@ impl MarketplaceRegistry {
     }
 
     /// A request that names an asset in its perception declaration without a
-    /// Pollen reference must not point at an asset another account owns.
+    /// Polen reference must not point at an asset another account owns.
     /// Without a grant only the owner may name its own asset.
     ///
     /// # Errors
@@ -989,7 +989,7 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// A missing or inactive asset, and anything
-    /// [`crate::pollen::content_gate::ProtectedContent::bind`] refuses.
+    /// [`crate::data_market::content_gate::ProtectedContent::bind`] refuses.
     pub fn bind_content_to_asset(
         &mut self,
         manifest_id: ContentId,
@@ -1026,7 +1026,7 @@ impl MarketplaceRegistry {
 
     /// Whether `reader` may read the bytes behind `manifest_id` right now.
     ///
-    /// This is the storage layer's question, answered with Pollen's rules.
+    /// This is the storage layer's question, answered with Polen's rules.
     /// Unlisted content is free, which is the common case. Listed content
     /// needs a grant that is live *for this reader* and covers *this asset*,
     /// and both halves are checked against the same `AccessGrant` state the
@@ -1354,7 +1354,7 @@ impl MarketplaceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pollen::AccessGrantStatus;
+    use crate::data_market::AccessGrantStatus;
 
     /// A deterministic test key pair: the address is the public key, and the
     /// signature comes from this pair.
@@ -1772,7 +1772,7 @@ mod tests {
         // The DAO ceiling is 3 blocks. The seller's authorization is open until
         // block 20, so the seller's window would permit a 10-block grant.
         registry
-            .set_encryption_policy(crate::pollen::EncryptionPolicy {
+            .set_encryption_policy(crate::data_market::EncryptionPolicy {
                 version: 1,
                 hpke_suite_id: 0x20,
                 min_public_key_bytes: 32,

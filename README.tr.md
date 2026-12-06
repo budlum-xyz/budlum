@@ -190,7 +190,7 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK yerlisi sanal makine: belirlenimli ISA, gaz ölçümlü VM, derleyici ve bir Plonky3 STARK kanıtlayıcı/doğrulayıcı |
 | **B.U.D.** | [`src/bud/`](src/bud) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Kapalı devre yapay zeka katmanı: model kayıt defteri, operatör hesaplama teminatı, çaba kademeleri, Pollen ile kapılanan veri erişimi, algı beyanları (V3), SocialFi çıktı köprüsü. Zincir dışı çalışma alanı: [`crates/ai-inference/`](crates/ai-inference) |
-| **Pollen** | [`src/pollen/`](src/pollen) | Rıza ile kapılanan veri pazarı, izinler, şifreleme ve yapay zeka katmanının geçmek zorunda olduğu kapı |
+| **Polen** | [`src/data_market/`](src/data_market) | Rıza ile kapılanan veri pazarı: ilanlar, iyimser ve kurulla bırakılan satışlar, izinler, şifreleme ve yapay zekâ katmanının geçmek zorunda olduğu kapı |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` adlandırması: kayıt, alt alanlar, içerik ve depolama kayıtları |
 | **Wallet Core** | [`crates/wallet-core/`](crates/wallet-core), [README](crates/wallet-core/README.md) | BIP39 + SLIP-0010 Ed25519 türetimi ve işlem imzalama. Bir cüzdandır, aktarıcı değildir |
 

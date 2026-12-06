@@ -585,10 +585,10 @@ pub enum ChainCommand {
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
     MarketGetOffers {
-        response: oneshot::Sender<Vec<crate::pollen::DataOffer>>,
+        response: oneshot::Sender<Vec<crate::data_market::DataOffer>>,
     },
     PollenGetDataAssets {
-        response: oneshot::Sender<Vec<crate::pollen::DataAsset>>,
+        response: oneshot::Sender<Vec<crate::data_market::DataAsset>>,
     },
     /// Which Pollen asset sells the bytes behind a manifest, if any.
     ///
@@ -598,19 +598,19 @@ pub enum ChainCommand {
     /// skips the payment path.
     PollenAssetForContent {
         manifest_id: crate::bud::ContentId,
-        response: oneshot::Sender<Option<crate::pollen::AssetId>>,
+        response: oneshot::Sender<Option<crate::data_market::AssetId>>,
     },
     PollenGetAccessGrants {
-        response: oneshot::Sender<Vec<crate::pollen::AccessGrant>>,
+        response: oneshot::Sender<Vec<crate::data_market::AccessGrant>>,
     },
     PollenGetSaleAuthorizations {
-        response: oneshot::Sender<Vec<crate::pollen::SaleAuthorization>>,
+        response: oneshot::Sender<Vec<crate::data_market::SaleAuthorization>>,
     },
     PollenGetPurchaseReceipts {
-        response: oneshot::Sender<Vec<crate::pollen::PollenPurchaseReceipt>>,
+        response: oneshot::Sender<Vec<crate::data_market::PollenPurchaseReceipt>>,
     },
     PollenGetEncryptionPolicies {
-        response: oneshot::Sender<Vec<crate::pollen::EncryptionPolicy>>,
+        response: oneshot::Sender<Vec<crate::data_market::EncryptionPolicy>>,
     },
     HubGetApps {
         response: oneshot::Sender<Vec<crate::budlumxyz::types::AppRecord>>,
@@ -2686,7 +2686,7 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn market_get_offers(&self) -> Vec<crate::pollen::DataOffer> {
+    pub async fn market_get_offers(&self) -> Vec<crate::data_market::DataOffer> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2700,7 +2700,7 @@ impl ChainHandle {
     pub async fn pollen_asset_for_content(
         &self,
         manifest_id: crate::bud::ContentId,
-    ) -> Option<crate::pollen::AssetId> {
+    ) -> Option<crate::data_market::AssetId> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2714,10 +2714,10 @@ impl ChainHandle {
         // and defaulting the other way would open the paywall whenever the
         // chain task is busy.
         rx.await
-            .unwrap_or_else(|_| Some(crate::pollen::AssetId::zero()))
+            .unwrap_or_else(|_| Some(crate::data_market::AssetId::zero()))
     }
 
-    pub async fn pollen_get_data_assets(&self) -> Vec<crate::pollen::DataAsset> {
+    pub async fn pollen_get_data_assets(&self) -> Vec<crate::data_market::DataAsset> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2726,7 +2726,7 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_access_grants(&self) -> Vec<crate::pollen::AccessGrant> {
+    pub async fn pollen_get_access_grants(&self) -> Vec<crate::data_market::AccessGrant> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2735,7 +2735,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_sale_authorizations(&self) -> Vec<crate::pollen::SaleAuthorization> {
+    pub async fn pollen_get_sale_authorizations(
+        &self,
+    ) -> Vec<crate::data_market::SaleAuthorization> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2744,7 +2746,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_encryption_policies(&self) -> Vec<crate::pollen::EncryptionPolicy> {
+    pub async fn pollen_get_encryption_policies(
+        &self,
+    ) -> Vec<crate::data_market::EncryptionPolicy> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2753,7 +2757,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_purchase_receipts(&self) -> Vec<crate::pollen::PollenPurchaseReceipt> {
+    pub async fn pollen_get_purchase_receipts(
+        &self,
+    ) -> Vec<crate::data_market::PollenPurchaseReceipt> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx

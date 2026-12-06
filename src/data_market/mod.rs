@@ -6,6 +6,22 @@
 //!
 //! exposed for: Data Market `bud_dataMarket*` RPC handlers and block execution.
 
+mod assets;
+/// The read gate that keeps paid content behind the payment that bought it.
+pub mod content_gate;
+/// Data assets, access grants, sale authorizations and AI input references.
+pub mod data_rights;
+/// The seller-offer economy and the registry the chain state holds.
+pub mod offers;
+
+pub use assets::{AssetId, GrantId, Signature64};
+pub use content_gate::{ContentGateError, ProtectedContent};
+pub use data_rights::{
+    AccessGrant, AccessGrantStatus, AiDataInputRef, DataAsset, DataAssetStatus, EncryptionPolicy,
+    SaleAuthorization, SaleAuthorizationId, POLLEN_AI_INPUT_REF_PREFIX,
+};
+pub use offers::{DataOffer, MarketplaceRegistry, PollenPurchaseReceipt};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};

@@ -1830,7 +1830,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 format!("unknown perception kind tag: {}", p.kind_tag)
                             })?;
                             Some(crate::ai_inference::perception::PerceptionRequest {
-                                asset_id: crate::pollen::AssetId(aid),
+                                asset_id: crate::data_market::AssetId(aid),
                                 content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                                 kind,
                                 declared_units: p.declared_units,
@@ -2036,7 +2036,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeGrant(crate::pollen::AssetId(id))
+                TransactionType::PollenRevokeGrant(crate::data_market::AssetId(id))
             }
             pb::ProtoTransactionType::PollenRevokeDataAsset => {
                 let payload = match proto.type_payload {
@@ -2048,7 +2048,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeDataAsset(crate::pollen::AssetId(id))
+                TransactionType::PollenRevokeDataAsset(crate::data_market::AssetId(id))
             }
             pb::ProtoTransactionType::PrivateTransferSubmit => {
                 let payload = match proto.type_payload {

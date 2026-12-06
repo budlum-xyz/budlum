@@ -23,7 +23,7 @@ use crate::bud::content_ref::ContentRef;
 use crate::bud::pipeline::ObjectRecord;
 use crate::bud::ContentId;
 use crate::core::address::Address;
-use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
+use crate::data_market::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::registry::params::{MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1245,7 +1245,7 @@ mod tests {
             is_expired: false,
         };
         let mut revoked_asset = DataAsset::new(owner, cid, [9u8; 32], true);
-        revoked_asset.status = crate::pollen::DataAssetStatus::Revoked;
+        revoked_asset.status = crate::data_market::DataAssetStatus::Revoked;
         let profile = build_passport_profile(
             "doc.bud".into(),
             Some(resolved.clone()),

@@ -12,7 +12,7 @@ use crate::ai::types::{
 };
 use crate::ai::AiRegistry;
 use crate::core::address::Address;
-use crate::pollen::data_rights::{AccessGrant, AiDataInputRef};
+use crate::data_market::data_rights::{AccessGrant, AiDataInputRef};
 
 /// Register an AI inference layer model on chain (`AiModelSpec` + `register_model`).
 ///
@@ -148,7 +148,7 @@ pub fn build_ai_result(
 mod tests {
     use super::super::{operator_bond, operator_eligible, register_operator, MIN_OPERATOR_BOND};
     use super::*;
-    use crate::pollen::AssetId;
+    use crate::data_market::AssetId;
 
     fn addr(b: u8) -> Address {
         Address([b; 32])

@@ -4,8 +4,8 @@ use crate::core::address::Address;
 
 use crate::bud::ContentId;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+use crate::data_market::{AccessGrant, AiDataInputRef, DataAsset, GrantId, Signature64};
 use crate::execution::executor::Executor;
-use crate::pollen::{AccessGrant, AiDataInputRef, DataAsset, GrantId, Signature64};
 
 fn test_keypair(byte: u8) -> crate::crypto::primitives::KeyPair {
     crate::crypto::primitives::KeyPair::from_seed(&[byte; 32]).expect("deterministic test keypair")
@@ -49,7 +49,7 @@ fn request(
     // declaration carries the same asset, and the executor's acceptance gate
     // checks that the assets match; for opaque inputs a neutral text
     // declaration is carried instead.
-    let perception = match crate::pollen::data_rights::AiDataInputRef::decode(&input_ref) {
+    let perception = match crate::data_market::data_rights::AiDataInputRef::decode(&input_ref) {
         Ok(Some(r)) => Some(crate::ai_inference::perception::PerceptionRequest {
             asset_id: r.asset_id,
             content_id: crate::bud::ContentId::from_public_digest([0; 32], 0),
@@ -57,7 +57,7 @@ fn request(
             declared_units: 100,
         }),
         _ => Some(crate::ai_inference::perception::PerceptionRequest {
-            asset_id: crate::pollen::AssetId([0xEE; 32]),
+            asset_id: crate::data_market::AssetId([0xEE; 32]),
             content_id: crate::bud::ContentId::from_public_digest([0; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
@@ -203,8 +203,8 @@ fn non_pollen_ai_input_ref_still_uses_legacy_opaque_path() {
     Executor::apply_transaction_checked(&mut state, &tx).unwrap();
 }
 
-fn signed_sale_authorization(asset: &DataAsset) -> crate::pollen::SaleAuthorization {
-    let mut authorization = crate::pollen::SaleAuthorization::new_unsigned(
+fn signed_sale_authorization(asset: &DataAsset) -> crate::data_market::SaleAuthorization {
+    let mut authorization = crate::data_market::SaleAuthorization::new_unsigned(
         asset.asset_id,
         asset.owner,
         42,

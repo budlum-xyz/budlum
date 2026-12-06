@@ -716,7 +716,7 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub nft_registry: Option<crate::socialfi::NftRegistry>,
     #[serde(default)]
-    pub marketplace: Option<crate::pollen::MarketplaceRegistry>,
+    pub marketplace: Option<crate::data_market::MarketplaceRegistry>,
     #[serde(default, rename = "hub")]
     pub budlumxyz: Option<crate::budlumxyz::BudlumxyzRegistry>,
     #[serde(default)]

@@ -248,7 +248,7 @@ pub enum ProposalType {
     },
     /// DAO-managed encryption parameters for Pollen/B.U.D.
     /// This is parameter-only governance: no decrypt/key/read override exists.
-    SetEncryptionPolicy(crate::pollen::EncryptionPolicy),
+    SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     /// Constitution Engine parameter update. Hard guardrails are
     /// Validated fail-closed and cannot be weakened by governance.
     SetConstitutionParameter(ConstitutionParameter),
@@ -1158,7 +1158,7 @@ impl GovernanceState {
 pub enum GovernanceAction {
     WhitelistVerifier(Address),
     DewhitelistVerifier(Address),
-    SetEncryptionPolicy(crate::pollen::EncryptionPolicy),
+    SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     SetConstitutionParameter(ConstitutionParameter),
     VerifyHubApp {
         app_id: u64,
@@ -1544,7 +1544,7 @@ mod tests {
     fn governance_rejects_invalid_encryption_policy_proposal() {
         let mut gov = GovernanceState::default();
         let proposer = Address::from([0x01; 32]);
-        let invalid = crate::pollen::EncryptionPolicy {
+        let invalid = crate::data_market::EncryptionPolicy {
             version: 1,
             hpke_suite_id: 0x20,
             min_public_key_bytes: 32,
@@ -1562,7 +1562,7 @@ mod tests {
     fn governance_executes_encryption_policy_action() {
         let mut gov = GovernanceState::default();
         let proposer = Address::from([0x01; 32]);
-        let policy = crate::pollen::EncryptionPolicy {
+        let policy = crate::data_market::EncryptionPolicy {
             version: 1,
             hpke_suite_id: 0x20,
             min_public_key_bytes: 32,

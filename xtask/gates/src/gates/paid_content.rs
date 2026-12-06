@@ -331,8 +331,8 @@ fn check_rpc_endpoints(root: &Path) -> Result<(), String> {
 /// map from its root, an uncalled refusal, an unguarded shard-id endpoint,
 /// or an AI path reaching storage directly.
 pub fn run(root: &Path) -> Result<String, String> {
-    let gate = root.join("src/pollen/content_gate.rs");
-    let offers = root.join("src/pollen/offers.rs");
+    let gate = root.join("src/data_market/content_gate.rs");
+    let offers = root.join("src/data_market/offers.rs");
     if !gate.is_file() {
         return Err(format!("FAIL: missing {}", gate.display()));
     }

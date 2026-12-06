@@ -1,7 +1,7 @@
 use budlum_core::bns::registry::BnsRegistry;
 use budlum_core::bud::ContentId;
 use budlum_core::core::address::Address;
-use budlum_core::pollen::offers::MarketplaceRegistry;
+use budlum_core::data_market::offers::MarketplaceRegistry;
 use budlum_core::relayer::policy::{
     IntentSettlement, IntentSettlementStatus, RelayerPolicyRegistry,
     DEFAULT_SOLVER_CONCENTRATION_WARN_BPS,

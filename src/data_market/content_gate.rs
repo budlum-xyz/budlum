@@ -1,15 +1,15 @@
-//! The bridge between a Pollen data asset and the bytes behind it.
+//! The bridge between a Polen data asset and the bytes behind it.
 //!
-//! Pollen governs *permission*: a `DataAsset` is registered, an `AccessGrant`
+//! Polen governs *permission*: a `DataAsset` is registered, an `AccessGrant`
 //! is issued against a payment, and `validate_ai_read_ref` refuses an AI
 //! request whose grant is missing, expired, exhausted or held by someone
 //! else. B.U.D. governs *bytes*: an object commitment names segments, operators
 //! hold them, and a reader assembles the object from verified symbols.
 //!
 //! Those two were complete on their own and had no connection, which is the
-//! hole this module closes. Measured: nothing in `src/storage/` mentions
-//! Pollen, and nothing in `src/pollen/` mentions a manifest. So the same
-//! bytes could be sold through Pollen and simultaneously be fetched from
+//! hole this module closes. Measured: nothing in `src/storage/` mentioned
+//! Polen, and nothing in `src/polen/` mentions a manifest. So the same
+//! bytes could be sold through Polen and simultaneously be fetched from
 //! B.U.D. by anyone who knew the `manifest_id`, and the second path asked no
 //! questions. Paying was optional in the only sense that matters.
 //!
@@ -18,7 +18,7 @@
 //! One registry, `ProtectedContent`, mapping `manifest_id -> asset_id`. Once
 //! a manifest is bound to an asset:
 //!
-//! * reading it requires a live grant, checked through Pollen's own
+//! * reading it requires a live grant, checked through Polen's own
 //!   `validate_ai_read_ref` rules rather than a second copy of them;
 //! * it can never be declared public, so the deduplication path cannot see
 //!   it. That matters more than it looks: deduplication keys on content, so
@@ -48,7 +48,7 @@
 use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::pollen::AssetId;
+use crate::data_market::AssetId;
 use std::collections::BTreeMap;
 
 /// Why a read of protected content was refused.
@@ -142,7 +142,7 @@ impl std::fmt::Display for ContentGateError {
 
 impl std::error::Error for ContentGateError {}
 
-/// Which stored objects are sold through Pollen.
+/// Which stored objects are sold through Polen.
 ///
 /// Deliberately a plain map rather than a field on the storage object header. A
 /// manifest is content-addressed: its id is the hash of its own contents, so
@@ -164,7 +164,7 @@ impl ProtectedContent {
         Self::default()
     }
 
-    /// Bind stored content to a Pollen asset.
+    /// Bind stored content to a Polen asset.
     ///
     /// `asset_owner` is the owner recorded on the `DataAsset`, and
     /// `caller` is whoever signed the binding; they have to match, or one
@@ -208,7 +208,7 @@ impl ProtectedContent {
         self.bindings.get(manifest_id).copied()
     }
 
-    /// Whether this content is sold through Pollen.
+    /// Whether this content is sold through Polen.
     #[must_use]
     pub fn is_protected(&self, manifest_id: &ContentId) -> bool {
         self.bindings.contains_key(manifest_id)
@@ -229,7 +229,7 @@ impl ProtectedContent {
     /// Decide whether a read may proceed.
     ///
     /// `grant_asset` is the asset covered by whatever grant the caller
-    /// presented, already validated by Pollen. Passing `None` means no grant
+    /// presented, already validated by Polen. Passing `None` means no grant
     /// was presented at all.
     ///
     /// Unprotected content returns `Ok(())` with no grant, because content

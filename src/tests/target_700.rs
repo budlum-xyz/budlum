@@ -16,7 +16,7 @@ use crate::core::address::Address;
 
 use crate::bud::ContentId;
 use crate::cross_domain::relayer::{RelayerConfig, UniversalRelayer};
-use crate::pollen::MarketplaceRegistry;
+use crate::data_market::MarketplaceRegistry;
 use crate::socialfi::NftRegistry;
 
 fn addr(b: u8) -> Address {

@@ -614,9 +614,9 @@ mod tests {
                 include_str!("../ai/types.rs"),
             ),
             (
-                "pollen/data_rights.rs",
+                "data_market/data_rights.rs",
                 "signing_hash",
-                include_str!("../pollen/data_rights.rs"),
+                include_str!("../data_market/data_rights.rs"),
             ),
         ] {
             let definition = format!("fn {digest}");

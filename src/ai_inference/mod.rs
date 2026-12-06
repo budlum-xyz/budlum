@@ -19,7 +19,7 @@
 
 use crate::ai::AiRegistry;
 use crate::core::address::Address;
-use crate::pollen::data_rights::{AccessGrant, AccessGrantStatus};
+use crate::data_market::data_rights::{AccessGrant, AccessGrantStatus};
 
 pub mod effort;
 pub mod executor;
@@ -142,7 +142,7 @@ pub fn admit_inference_request(
     // take the same path, so a malformed reference passed with no asset
     // comparison at all.
     if let Some(data_ref) =
-        crate::pollen::data_rights::AiDataInputRef::decode(req.input_ref.as_slice())?
+        crate::data_market::data_rights::AiDataInputRef::decode(req.input_ref.as_slice())?
     {
         if data_ref.asset_id != perception.asset_id {
             return Err(
@@ -339,7 +339,7 @@ impl SocialDataRef {
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_ai_inference_grant(
-    asset_id: crate::pollen::AssetId,
+    asset_id: crate::data_market::AssetId,
     owner: Address,
     requester: Address,
     price_paid: u64,
@@ -372,7 +372,7 @@ mod tests {
 
     fn inference_grant(max_reads: u32, expires: u64) -> AccessGrant {
         build_ai_inference_grant(
-            crate::pollen::AssetId([1; 32]),
+            crate::data_market::AssetId([1; 32]),
             addr(2),
             addr(3),
             100,
@@ -503,7 +503,7 @@ mod tests {
 
         // Build the AI inference layer transaction.
         let grant = AccessGrant::new_unsigned(
-            crate::pollen::AssetId([9; 32]),
+            crate::data_market::AssetId([9; 32]),
             Address([8; 32]),
             owner,
             owner,
@@ -560,7 +560,7 @@ mod tests {
 
     fn text_perception() -> crate::ai_inference::perception::PerceptionRequest {
         crate::ai_inference::perception::PerceptionRequest {
-            asset_id: crate::pollen::AssetId([1; 32]),
+            asset_id: crate::data_market::AssetId([1; 32]),
             content_id: crate::bud::ContentId::from_public_digest([2; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
@@ -625,9 +625,9 @@ mod tests {
             super::inference::register_ai_model(&mut registry, Address([1; 32]), [9u8; 32])
                 .unwrap();
         // input_ref points at asset A; the declaration at asset B.
-        let data_ref = crate::pollen::data_rights::AiDataInputRef {
-            asset_id: crate::pollen::AssetId([7; 32]),
-            grant_id: crate::pollen::AssetId([8; 32]),
+        let data_ref = crate::data_market::data_rights::AiDataInputRef {
+            asset_id: crate::data_market::AssetId([7; 32]),
+            grant_id: crate::data_market::AssetId([8; 32]),
         };
         let mut req = text_request(model_id, Some(text_perception()));
         req.input_ref = crate::ai::types::BoundedBytes::try_new(data_ref.encode()).unwrap();
@@ -643,7 +643,7 @@ mod tests {
         let model_id =
             super::inference::register_ai_model(&mut registry, Address([1; 32]), [9u8; 32])
                 .unwrap();
-        let mut truncated = crate::pollen::data_rights::POLLEN_AI_INPUT_REF_PREFIX.to_vec();
+        let mut truncated = crate::data_market::data_rights::POLLEN_AI_INPUT_REF_PREFIX.to_vec();
         truncated.extend_from_slice(&[7u8; 16]);
         let mut req = text_request(model_id, Some(text_perception()));
         req.input_ref = crate::ai::types::BoundedBytes::try_new(truncated.clone()).unwrap();

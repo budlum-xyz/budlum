@@ -5,8 +5,8 @@ mod rpc_tests {
     use crate::consensus::pow::PoWEngine;
     use crate::core::address::Address;
     use crate::core::transaction::Transaction;
+    use crate::data_market::DataAsset;
     use crate::network::node::Node;
-    use crate::pollen::DataAsset;
     use crate::rpc::api::BudlumApiServer;
     use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
     use std::sync::Arc;
@@ -2993,7 +2993,7 @@ mod rpc_tests {
     async fn data_market_prepare_purchase_ok_and_refused() {
         use crate::bud::ContentId;
         use crate::crypto::primitives::KeyPair;
-        use crate::pollen::{MarketplaceRegistry, SaleAuthorization, Signature64};
+        use crate::data_market::{MarketplaceRegistry, SaleAuthorization, Signature64};
 
         let seller_keys = KeyPair::from_seed(&[0x41; 32]).unwrap();
         let seller = Address::from(seller_keys.public_key_bytes());

@@ -3042,7 +3042,7 @@ impl Executor {
                         // Pollen grant mechanism;
                         // no new closed-loop path is opened, the existing
                         // AiDataInputRef + validate_ai_read_ref path is used.
-                        let asset = crate::pollen::data_rights::DataAsset::new(
+                        let asset = crate::data_market::data_rights::DataAsset::new(
                             requester,
                             content_id,
                             res.output_commitment,
@@ -3167,7 +3167,7 @@ impl Executor {
                     ));
                 }
                 // Recompute canonical id from immutable fields to prevent forged ids.
-                asset.asset_id = crate::pollen::DataAsset::derive_id(
+                asset.asset_id = crate::data_market::DataAsset::derive_id(
                     &asset.owner,
                     &asset.manifest_id,
                     &asset.metadata_commitment,
@@ -6742,7 +6742,7 @@ mod tests {
         }
     }
 
-    use crate::pollen::offers;
+    use crate::data_market::offers;
 
     /// The content-listing deposit economy, end to end through the door.
     fn listing_tx(

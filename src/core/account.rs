@@ -772,7 +772,7 @@ pub struct AccountState {
     /// state nobody wired is a plain `PoS` state, and the master registry
     /// refuses writes there.
     pub execution_domain: crate::domain::ConsensusKind,
-    pub marketplace: crate::pollen::MarketplaceRegistry,
+    pub marketplace: crate::data_market::MarketplaceRegistry,
     pub budlumxyz: crate::budlumxyz::BudlumxyzRegistry,
     pub ai_registry: crate::ai::registry::AiRegistry,
     /// Parallel note subtree (privacy transfers).
@@ -1042,7 +1042,7 @@ impl AccountState {
             quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::pollen::MarketplaceRegistry::new(),
+            marketplace: crate::data_market::MarketplaceRegistry::new(),
             ai_registry: crate::ai::registry::AiRegistry::new(),
             note_registry: crate::privacy::L1NoteRegistry::new(),
             bridge_state: BridgeState::new(),
@@ -1121,7 +1121,7 @@ impl AccountState {
             quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::pollen::MarketplaceRegistry::new(),
+            marketplace: crate::data_market::MarketplaceRegistry::new(),
             budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),
@@ -1204,7 +1204,7 @@ impl AccountState {
             quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::pollen::MarketplaceRegistry::new(),
+            marketplace: crate::data_market::MarketplaceRegistry::new(),
             budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),

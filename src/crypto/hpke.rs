@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(HPKE_AEAD_ID, 0x0003);
         assert_eq!(
             HPKE_PUBLIC_KEY_LEN as u16,
-            crate::pollen::data_rights::HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES
+            crate::data_market::data_rights::HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES
         );
     }
 

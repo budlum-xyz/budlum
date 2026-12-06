@@ -637,15 +637,15 @@ pub enum TransactionType {
     /// Returns escrowed `max_fee` for refund by the executor layer.
     AiRequestCancel(crate::ai::types::AiRequestId),
     /// Register a Pollen `DataAsset` (owner-submitted).
-    PollenRegisterDataAsset(crate::pollen::DataAsset),
+    PollenRegisterDataAsset(crate::data_market::DataAsset),
     /// Register a seller/owner sale authorization for `DataAsset` pollen.
-    PollenAuthorizeSale(crate::pollen::SaleAuthorization),
+    PollenAuthorizeSale(crate::data_market::SaleAuthorization),
     /// Register an owner-submitted `AccessGrant`.
-    PollenGrantAccess(crate::pollen::AccessGrant),
+    PollenGrantAccess(crate::data_market::AccessGrant),
     /// Revoke a Pollen `AccessGrant` by id (owner-only in executor).
-    PollenRevokeGrant(crate::pollen::GrantId),
+    PollenRevokeGrant(crate::data_market::GrantId),
     /// Revoke a Pollen `DataAsset` by id (owner-only in executor).
-    PollenRevokeDataAsset(crate::pollen::AssetId),
+    PollenRevokeDataAsset(crate::data_market::AssetId),
     /// Slash a verifier for equivocation.
     AiDisputeSlash {
         request_id: crate::ai::types::AiRequestId,
@@ -3708,7 +3708,7 @@ fn encode_credential_commitment(
     }
 }
 
-fn encode_pollen_asset(asset: &crate::pollen::DataAsset, out: &mut Vec<u8>) {
+fn encode_pollen_asset(asset: &crate::data_market::DataAsset, out: &mut Vec<u8>) {
     put_fixed(out, &asset.asset_id.0);
     put_fixed(out, asset.owner.as_bytes());
     put_fixed(out, &asset.manifest_id.digest);
@@ -3717,13 +3717,13 @@ fn encode_pollen_asset(asset: &crate::pollen::DataAsset, out: &mut Vec<u8>) {
     put_u8(
         out,
         match asset.status {
-            crate::pollen::DataAssetStatus::Active => 1,
-            crate::pollen::DataAssetStatus::Revoked => 2,
+            crate::data_market::DataAssetStatus::Active => 1,
+            crate::data_market::DataAssetStatus::Revoked => 2,
         },
     );
 }
 
-fn encode_pollen_grant(grant: &crate::pollen::AccessGrant, out: &mut Vec<u8>) {
+fn encode_pollen_grant(grant: &crate::data_market::AccessGrant, out: &mut Vec<u8>) {
     put_fixed(out, &grant.grant_id.0);
     put_fixed(out, &grant.asset_id.0);
     put_fixed(out, grant.owner.as_bytes());
@@ -3738,15 +3738,15 @@ fn encode_pollen_grant(grant: &crate::pollen::AccessGrant, out: &mut Vec<u8>) {
     put_u8(
         out,
         match grant.status {
-            crate::pollen::AccessGrantStatus::Active => 1,
-            crate::pollen::AccessGrantStatus::Revoked => 2,
+            crate::data_market::AccessGrantStatus::Active => 1,
+            crate::data_market::AccessGrantStatus::Revoked => 2,
         },
     );
     put_fixed(out, grant.owner_signature.as_bytes());
 }
 
 fn encode_pollen_sale_authorization(
-    authorization: &crate::pollen::SaleAuthorization,
+    authorization: &crate::data_market::SaleAuthorization,
     out: &mut Vec<u8>,
 ) {
     put_fixed(out, &authorization.authorization_id.0);

@@ -345,13 +345,13 @@ const BUDGETS: &[Budget] = &[
         reason: "prost-build output is machine-written; nursery lints on generated doc comments (doc_markdown) are not actionable in OUT_DIR code",
     },
     Budget {
-        file: "src/pollen/data_rights.rs",
+        file: "src/data_market/data_rights.rs",
         lint: "clippy::too_many_arguments",
         count: 3,
         reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
     },
     Budget {
-        file: "src/pollen/offers.rs",
+        file: "src/data_market/offers.rs",
         lint: "clippy::too_many_arguments",
         count: 4,
         reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply; the fourth is the signed_purchase test helper mirroring the purchase preimage parameters",

@@ -119,7 +119,7 @@ fn inference_grants_bind_the_requester() {
     let owner = addr(2);
     let requester = addr(9);
     let grant = crate::ai_inference::build_ai_inference_grant(
-        crate::pollen::AssetId([1; 32]),
+        crate::data_market::AssetId([1; 32]),
         owner,
         requester,
         10,

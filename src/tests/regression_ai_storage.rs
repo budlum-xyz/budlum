@@ -48,7 +48,7 @@ fn fixture_request(requester: Address, model_id: AiModelId) -> AiInferenceReques
         deadline_block: 100,
         effort: crate::ai_inference::effort::EffortTier::default(),
         perception: Some(crate::ai_inference::perception::PerceptionRequest {
-            asset_id: crate::pollen::AssetId([0xAB; 32]),
+            asset_id: crate::data_market::AssetId([0xAB; 32]),
             content_id: crate::bud::ContentId::from_public_digest([0xBC; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
@@ -285,9 +285,9 @@ fn admission_requires_matching_perception() {
     without.perception = None;
     assert!(crate::ai_inference::admit_inference_request(&registry, &without).is_err());
 
-    let reference = crate::pollen::AiDataInputRef {
-        asset_id: crate::pollen::AssetId([0x01; 32]),
-        grant_id: crate::pollen::GrantId::from([0x02; 32]),
+    let reference = crate::data_market::AiDataInputRef {
+        asset_id: crate::data_market::AssetId([0x01; 32]),
+        grant_id: crate::data_market::GrantId::from([0x02; 32]),
     }
     .encode();
     let mut mismatched = fixture_request(owner, spec.model_id);

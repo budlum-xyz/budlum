@@ -25,8 +25,8 @@
 //! index when the index exists.
 
 use crate::core::address::Address;
+use crate::data_market::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::domain::{ConsensusKind, DomainId, Hash32};
-use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -670,7 +670,7 @@ impl AtlasQueryEngine {
 mod tests {
     use super::*;
     use crate::bud::ContentId;
-    use crate::pollen::{AccessGrant, DataAsset, Signature64};
+    use crate::data_market::{AccessGrant, DataAsset, Signature64};
 
     fn addr(byte: u8) -> Address {
         Address::from([byte; 32])

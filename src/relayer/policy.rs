@@ -95,8 +95,8 @@ pub enum RelayerActionKind {
         name: String,
     },
     PollenRead {
-        asset_id: crate::pollen::AssetId,
-        grant_id: crate::pollen::GrantId,
+        asset_id: crate::data_market::AssetId,
+        grant_id: crate::data_market::GrantId,
     },
 }
 
@@ -154,8 +154,8 @@ impl RelayerActionKind {
                 }
             }
             Self::PollenRead { asset_id, grant_id } => {
-                if *asset_id == crate::pollen::AssetId::zero()
-                    || *grant_id == crate::pollen::GrantId::zero()
+                if *asset_id == crate::data_market::AssetId::zero()
+                    || *grant_id == crate::data_market::GrantId::zero()
                 {
                     return Err("RelayerAction pollen ids cannot be zero".into());
                 }
@@ -1674,8 +1674,8 @@ mod tests {
     #[test]
     fn pollen_read_action_requires_nonzero_ids() {
         let action = RelayerActionKind::PollenRead {
-            asset_id: crate::pollen::AssetId::zero(),
-            grant_id: crate::pollen::GrantId::from([1u8; 32]),
+            asset_id: crate::data_market::AssetId::zero(),
+            grant_id: crate::data_market::GrantId::from([1u8; 32]),
         };
         assert!(action.validate().unwrap_err().contains("cannot be zero"));
     }

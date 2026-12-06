@@ -52,7 +52,6 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budlum:network", "src/network/"),
     ("budlum:object_layer", "src/object_layer/"),
     ("budlum:persistence", "src/persistence/"),
-    ("budlum:pollen", "src/pollen/"),
     ("budlum:privacy", "src/privacy/"),
     ("budlum:prover", "src/prover/"),
     ("budlum:registry", "src/registry/"),

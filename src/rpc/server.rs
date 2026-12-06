@@ -2469,8 +2469,8 @@ fn listed_content_grant_required() -> ErrorObjectOwned {
     )
 }
 
-fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::pollen::AssetId, ErrorObjectOwned> {
-    Ok(crate::pollen::AssetId(parse_hex32_field(
+fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::data_market::AssetId, ErrorObjectOwned> {
+    Ok(crate::data_market::AssetId(parse_hex32_field(
         hex_str, "AssetId",
     )?))
 }
@@ -7009,13 +7009,13 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let asset_id = parse_pollen_asset_id(&asset_id)?;
         let grant_id = parse_pollen_asset_id(&grant_id)?;
-        let input_ref = crate::pollen::AiDataInputRef { asset_id, grant_id }.encode();
+        let input_ref = crate::data_market::AiDataInputRef { asset_id, grant_id }.encode();
         Ok(serde_json::json!({
             "assetId": asset_id.to_hex(),
             "grantId": grant_id.to_hex(),
             "inputRefHex": format!("0x{}", hex::encode(&input_ref)),
             "inputRefBytes": input_ref,
-            "prefix": String::from_utf8_lossy(crate::pollen::POLLEN_AI_INPUT_REF_PREFIX),
+            "prefix": String::from_utf8_lossy(crate::data_market::POLLEN_AI_INPUT_REF_PREFIX),
         }))
     }
 
@@ -7058,7 +7058,7 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         }
-        let authorization = crate::pollen::SaleAuthorization::new_unsigned(
+        let authorization = crate::data_market::SaleAuthorization::new_unsigned(
             asset_id,
             seller_addr,
             unit_price,
@@ -7110,7 +7110,7 @@ impl BudlumApiServer for RpcServer {
         }
         let mut sig_arr = [0u8; 64];
         sig_arr.copy_from_slice(&sig_bytes);
-        let buyer_signature = crate::pollen::Signature64::from(sig_arr);
+        let buyer_signature = crate::data_market::Signature64::from(sig_arr);
         if payment_commitment == [0u8; 32] {
             return Err(ErrorObjectOwned::owned(
                 -32602,
@@ -7158,7 +7158,7 @@ impl BudlumApiServer for RpcServer {
             })?;
 
         let current_block = self.chain.get_height().await;
-        let mut registry = crate::pollen::MarketplaceRegistry::new();
+        let mut registry = crate::data_market::MarketplaceRegistry::new();
         for policy in self.chain.pollen_get_encryption_policies().await {
             registry
                 .set_encryption_policy(policy)
@@ -7803,7 +7803,7 @@ impl BudlumApiServer for RpcServer {
                     )
                 })?;
                 Some(crate::ai_inference::perception::PerceptionRequest {
-                    asset_id: crate::pollen::AssetId(aid),
+                    asset_id: crate::data_market::AssetId(aid),
                     content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                     kind,
                     declared_units: u,

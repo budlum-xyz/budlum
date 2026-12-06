@@ -1,19 +1,12 @@
-//! B.U.D. Marketplace - `AccessGrant` v2 (APPROVED RFC) section 3.1 base types (P0).
+//! The data market's base types: `AssetId`, `Signature64` and `GrantId`.
 //!
-//! Scope (the P0 pattern, one atomic piece of work): `AssetId`, `Signature64`,
-//! `GrantId`. P1 (primitives) starts once these types are green on main.
+//! * `AssetId` serializes as a hex string, so it can key a `serde_json`
+//!   object (a raw `[u8; 32]` key cannot).
+//! * `Signature64` is a bounded Ed25519 signature whose `Default` is the
+//!   zero sentinel; no verification passes with the sentinel.
+//! * `GrantId` has the format of `AssetId`.
 //!
-//! Fixed points:
-//! - **R2:** there was no `Signature` type in the code base; it is defined here
-//!   as a bounded `Signature64`. `Default` = the zero sentinel (invalid
-//!   signature); no verification passes with the sentinel (the section 5 rule).
-//! - **R3:** a `serde_json` object key can only be a string; a raw `[u8; N]` key
-//!   blows up on serialize (the `permissionless.rs:176` trap). `AssetId`
-//!   string-serializes with the Address pattern (`core/address.rs:64-73`).
-//! - **(review decision; revised - user `scope_v1)`:** this `AssetId` originally
-//!   lived under `crate::bud::marketplace`; categorization C2 moved it under
-//!   `crate::pollen`. `cross_domain::AssetId` (= the `Hash32` alias) is
-//!   untouched.
+//! `cross_domain::AssetId` (the `Hash32` alias) is a different type.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -109,10 +102,10 @@ impl From<[u8; 32]> for AssetId {
     }
 }
 
-/// An Ed25519 signature - bounded, sentinel default (the R2 resolution).
+/// An Ed25519 signature: bounded, with a sentinel default.
 ///
 /// `Default` is the zero signature (the invalid sentinel): a signature field
-/// left empty cannot behave like a valid signature; the section 5 rule always
+/// left empty cannot behave like a valid signature; verification always
 /// rejects the sentinel.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature64(pub [u8; 64]);
@@ -206,7 +199,7 @@ impl From<[u8; 64]> for Signature64 {
     }
 }
 
-/// The grant id = a deterministic key over hash(grant payload) (section 3.2).
+/// The grant id: a deterministic key over the hash of the grant payload.
 /// It is left as an alias: its format is the same as `AssetId` (a doc-lock test
 /// pins this down).
 pub type GrantId = AssetId;
@@ -231,7 +224,7 @@ mod tests {
         assert!(AssetId::from_hex("not-hex").is_err());
     }
 
-    /// The R3 lock: `BTreeMap<AssetId, _>` must round trip as a `serde_json`
+    /// `BTreeMap<AssetId, _>` must round trip as a `serde_json`
     /// object key and the keys must be strings (a raw [u8; 32] key is FORBIDDEN).
     #[test]
     fn asset_id_is_json_map_key_safe() {
@@ -262,7 +255,7 @@ mod tests {
         assert!(Signature64::from_hex(&"ab".repeat(65)).is_err());
     }
 
-    /// The R2 lock: `Default` is the sentinel and no non-zero signature is the sentinel.
+    /// `Default` is the sentinel and no non-zero signature is the sentinel.
     #[test]
     fn signature64_default_is_sentinel() {
         assert_eq!(Signature64::default(), Signature64::SENTINEL);
@@ -278,7 +271,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Signature64>(&json).unwrap(), sig);
     }
 
-    /// Doc-lock: the `GrantId` alias serializes the same as `AssetId` (section 3.2).
+    /// The `GrantId` alias serializes the same as `AssetId`.
     #[test]
     fn grant_id_alias_matches_asset_id_format() {
         let grant: GrantId = AssetId::from([5u8; 32]);
@@ -289,31 +282,3 @@ mod tests {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// (categorization, mkt_migrate) The AI DataOffer economy moved here from
-// `src/marketplace`. The physical move happens in this step; merging the models
-// (DataOffer (u64 id, seller, cid, price, active) vs. the v2
-// DataAsset/MarketplaceListing (AssetId + SaleAuthorization)) is designed in the
-// P1/P2 scope - this module does not host TWO models that CONFLICT with v2, it
-// is the transition bridge (see RFC_ACCESSGRANT_V2 section 3.2).
-// ---------------------------------------------------------------------------
-
-/// Pollen Data Rights / AccessGrant v2 primitives.
-pub mod data_rights;
-
-/// The read gate that keeps paid content behind the payment that bought it.
-pub mod content_gate;
-pub use data_rights::{
-    AccessGrant, AccessGrantStatus, AiDataInputRef, DataAsset, DataAssetStatus, EncryptionPolicy,
-    SaleAuthorization, SaleAuthorizationId, POLLEN_AI_INPUT_REF_PREFIX,
-};
-
-/// The AI Data Marketplace (seller-offer economy) - the transition module.
-pub mod data_market;
-pub mod offers;
-pub use content_gate::{ContentGateError, ProtectedContent};
-pub use data_market::{
-    DataMarketError, DataMarketListing, DataMarketRegistry, DATA_MARKET_RPC_METHODS,
-};
-pub use offers::{DataOffer, MarketplaceRegistry, PollenPurchaseReceipt};

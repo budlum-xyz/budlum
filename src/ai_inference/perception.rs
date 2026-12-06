@@ -41,7 +41,7 @@
 
 use crate::bud::ContentId;
 use crate::core::hash::hash_fields_bytes;
-use crate::pollen::AssetId;
+use crate::data_market::AssetId;
 
 /// Alias for perception data-asset identifiers.
 ///

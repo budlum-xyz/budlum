@@ -121,7 +121,7 @@ src/network/peer_manager.rs:get_score
 src/network/peer_manager.rs:set_max_peers_per_subnet
 src/network/peer_manager.rs:subnet_connection_count
 src/network/peer_manager.rs:tracked_peer_count
-src/pollen/content_gate.rs:is_protected
+src/data_market/content_gate.rs:is_protected
 src/privacy/note_registry.rs:prune_spent_nullifiers
 src/privacy/note_registry.rs:spent_nullifier_count
 src/registry/permissionless.rs:is_active_ai_verifier

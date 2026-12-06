@@ -1,10 +1,10 @@
-//! Pollen Data Rights - AccessGrant v2 primitives.
+//! Polen Data Rights - AccessGrant v2 primitives.
 //!
 //! The metaphor for the user: the data bud belongs to the user; what is sold
-//! is not the bud itself but its pollen. That is why this module defines the
+//! is not the bud itself but its polen. That is why this module defines the
 //! triple of `DataAsset` + `AccessGrant` + the AI input-ref gate.
 //!
-//! The security rule: an AI input_ref pointing at Pollen/B.U.D. data cannot be
+//! The security rule: an AI input_ref pointing at Polen/B.U.D. data cannot be
 //! admitted without a valid AccessGrant. There is no DAO or admin override.
 
 use crate::bud::ContentId;
@@ -14,28 +14,28 @@ use sha2::{Digest, Sha256};
 
 use super::{AssetId, GrantId, Signature64};
 
-/// The AI `input_ref` prefix. A payload starting with it counts as a Pollen
+/// The AI `input_ref` prefix. A payload starting with it counts as a Polen
 /// data-ref and has to pass the strict `AccessGrant` check.
 pub const POLLEN_AI_INPUT_REF_PREFIX: &[u8] = b"BDLM_POLLEN_AI_INPUT_REF_V1";
 
 /// HPKE KEM 0x647a, MLKEM768-X25519. The only
 /// suite a mainnet policy may name.
-/// exposed for: pollen surface - offer/data-rights readers land with the pollen rollout.
+/// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
 pub const HPKE_SUITE_MLKEM768_X25519: u16 = 0x647a;
 
 /// HPKE KEM 0x0020, X25519 alone. A recorded ciphertext opens once a quantum
 /// attacker exists, so it is a devnet and testnet suite only.
-/// exposed for: pollen surface - offer/data-rights readers land with the pollen rollout.
+/// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
 pub const HPKE_SUITE_X25519_ONLY: u16 = 0x0020;
 
 /// Public key size of KEM 0x647a: ML-KEM-768 encapsulation key (1,184 bytes)
 /// plus X25519 (32 bytes).
-/// exposed for: pollen surface - offer/data-rights readers land with the pollen rollout.
+/// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
 pub const HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES: u16 = 1216;
 
 /// First policy version a mainnet chain accepts. Version 1 carried the
 /// X25519-only default; the post-quantum default starts at 2.
-/// exposed for: pollen surface - offer/data-rights readers land with the pollen rollout.
+/// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
 pub const MAINNET_MIN_ENCRYPTION_POLICY_VERSION: u32 = 2;
 
 /// DAO-managed encryption policy. DAO can tune protocol parameters, but it
@@ -206,9 +206,9 @@ impl EncryptionPolicy {
 /// The `SaleAuthorization` identity = the canonical seller authorization hash.
 pub type SaleAuthorizationId = AssetId;
 
-/// Owner/seller signed authorization to sell pollen for a `DataAsset`.
+/// Owner/seller signed authorization to sell polen for a `DataAsset`.
 ///
-/// This is the bridge between "the bud is mine" and "I am selling my pollen":
+/// This is the bridge between "the bud is mine" and "I am selling my polen":
 /// The `DataAsset` remains owned by `seller`, while grants may be issued under
 /// This bounded authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,7 +392,7 @@ pub enum DataAssetStatus {
 }
 
 /// The user's sellable data asset. The asset itself is not sold; the access
-/// pollen is sold through an `AccessGrant`.
+/// polen is sold through an `AccessGrant`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataAsset {
     pub asset_id: AssetId,
@@ -487,7 +487,7 @@ pub enum AccessGrantStatus {
 }
 
 /// An owner-signed data access permission. The `grantee` is the AI agent or
-/// the user who bought the data pollen. `max_reads` is the on-chain read
+/// the user who bought the data polen. `max_reads` is the on-chain read
 /// consumption limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessGrant {
@@ -687,7 +687,7 @@ impl AccessGrant {
 }
 
 /// Canonical reference embedded in `AiInferenceRequest.input_ref` when the
-/// Request wants to read a Pollen/B.U.D. `DataAsset`.
+/// Request wants to read a Polen/B.U.D. `DataAsset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AiDataInputRef {
     pub asset_id: AssetId,
