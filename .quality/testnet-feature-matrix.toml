@@ -141,6 +141,10 @@ evidence = "pull_profiles_is_open_on_testnet"
 gates = [
     "the_evm_ldf_fixture_is_what_the_node_produces",
     "the_wasm_ldf_fixture_is_what_the_node_produces",
+    "an_external_echo_opens_from_an_evm_slot_a_bitcoin_output_or_a_cosmos_key",
+    "an_external_echo_of_another_certificate_is_not_counted_and_freezes_nothing",
+    "content_facts_leave_the_hub_only_from_final_checkpoints",
+    "a_content_record_fact_is_proven_on_request",
 ]
 
 [[feature]]

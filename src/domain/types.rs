@@ -323,14 +323,46 @@ impl HubEcho {
     }
 }
 
-/// How the hub opens an echo from the commitment's block hash: it recomputes
-/// the hash from the header and reads the echo digest out of it.
+/// How the hub opens an echo. An in-tree domain's opening is its header:
+/// the hub recomputes the certified block hash from it and reads the echo
+/// digest out of it, and the domain's own rules have checked the echo. An
+/// external chain's opening descends from a root its finality attests to a
+/// place anyone may write the echo into; the chain does not check what is
+/// written, so only an echo that matches the hub's record counts
+/// (`crate::settlement::hub_echo`). An external echo is optional and costs
+/// a fee on that chain, paid by whoever wants it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum EchoOpening {
     /// An in-tree domain on the hub's block type: its header.
     BlockHeader(Box<crate::core::block::BlockHeader>),
     /// An in-tree work domain: its target header.
     PowHeader(crate::domain::finality_adapter::PoWHeader),
+    /// An EVM chain: the echo contract's account proof against the committed
+    /// state root and the storage proof of `echoes[checkpoint_height]`, a
+    /// Solidity `mapping(uint256 => bytes32)` at slot 0.
+    EvmStorage {
+        /// The echo contract.
+        contract: [u8; 20],
+        /// The contract's state trie proof nodes.
+        account_proof: Vec<Vec<u8>>,
+        /// The slot's storage trie proof nodes.
+        storage_proof: Vec<Vec<u8>>,
+    },
+    /// A Bitcoin-like chain: a stripped transaction with an output
+    /// `OP_RETURN "BDLMECHO" digest` and its Merkle branch to the committed
+    /// transaction root.
+    BitcoinOutput {
+        /// The transaction without witness data.
+        stripped_tx: Vec<u8>,
+        /// Its position in the block.
+        tx_index: u32,
+        /// Its Merkle branch.
+        branch: Vec<[u8; 32]>,
+    },
+    /// A Cosmos chain: an ICS-23 existence proof of the module state key
+    /// `hub_echo/<checkpoint height, big-endian>` against the committed
+    /// state root; the value is the digest.
+    Ics23(crate::execution::coordinator::migration::non_evm::Ics23ExistenceProof),
 }
 
 /// A header carries no floating point: structural equality is an equivalence.
@@ -369,7 +401,15 @@ impl EchoOpening {
                 let hash = crate::domain::finality_adapter::hash_pow_header(domain, header).ok()?;
                 (header.height == height && hash == *block_hash).then_some(header.hub_echo)
             }
+            Self::EvmStorage { .. } | Self::BitcoinOutput { .. } | Self::Ics23(_) => None,
         }
+    }
+
+    /// Whether the domain's own rules checked the echo: true for an in-tree
+    /// header, false for an external chain, which takes whatever is written.
+    #[must_use]
+    pub const fn checked_by_domain(&self) -> bool {
+        matches!(self, Self::BlockHeader(_) | Self::PowHeader(_))
     }
 }
 

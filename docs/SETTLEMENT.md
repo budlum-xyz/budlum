@@ -57,6 +57,25 @@ in-tree domain. The domain producer reads the queue through its hub light
 client or `bud_getPendingDeliveries`, which also returns the root its next
 echo commits. The queue is part of the settlement root.
 
+### External echoes
+
+The echo duty belongs to the in-tree domains. An external chain may echo a
+checkpoint too, on request: writing there costs that chain's fee, and
+whoever wants the echo pays it. No pool pays for it. The commitment carries
+the echo and an opening that descends from a root the chain's finality
+attests (`settlement::hub_echo`):
+
+| Chain | Where the echo is written | Opening |
+|---|---|---|
+| EVM | `echoes[checkpoint_height]` of an echo contract, a `mapping(uint256 => bytes32)` at slot 0 | account proof against the state root, then the slot's storage proof |
+| Bitcoin-like | an output `OP_RETURN "BDLMECHO" digest` | the transaction's Merkle branch to the block's transaction root; the work rule's confirmation depth |
+| Cosmos | the module key `hub_echo/<checkpoint height>` | ICS-23 existence proof against the state root |
+
+An external chain takes whatever is written, so only an echo that matches
+the certificate the hub recorded counts; one that names another
+certificate is not counted and freezes nothing. The eligibility rules
+(family, depth, overlap, staleness) are the same as for an in-tree echo.
+
 ## Facts and binding proofs
 
 The binding layer speaks one language: the **fact**. A fact is one thing a
