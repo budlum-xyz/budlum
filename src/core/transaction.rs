@@ -891,12 +891,10 @@ pub struct Transaction {
     /// The proofs this transaction carries (a proof-carrying transaction):
     /// binding proofs it verifies and records, or ids of facts the Fact
     /// Ledger holds. The executor checks them before the action. Inside the
-    /// signing hash: a relay cannot add or drop one.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_bounded_proofs"
-    )]
+    /// signing hash: a relay cannot add or drop one. Serialized even when
+    /// empty: `bincode` is not self describing, and a skipped field shortens
+    /// the stored record so the reader runs into the next one.
+    #[serde(default, deserialize_with = "deserialize_bounded_proofs")]
     pub proofs: Vec<crate::settlement::binding_proof::ProofAttachment>,
 }
 
