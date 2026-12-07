@@ -1148,14 +1148,13 @@ pub fn open_sealed_object_with_profile(
     Ok(plaintext)
 }
 
-/// The 256-bit consent binding over every field a consent names.
-#[allow(clippy::too_many_arguments)]
+/// The 256-bit consent binding over every field a consent names. The
+/// plaintext root and key commitment are the manifest's: a consent naming
+/// others is refused before its binding is computed.
 fn consent_binding(
     chain_id: u64,
     grant_tag: &[u8; 32],
     manifest: &SealedObjectManifest,
-    plaintext_root: &[u8; 32],
-    key_commitment: &[u8; 32],
     grantee_commitment: &[u8; 32],
     scope_tag: &[u8; 32],
     expires_at_epoch: u64,
@@ -1165,8 +1164,8 @@ fn consent_binding(
         &chain_id.to_le_bytes(),
         grant_tag,
         &manifest.object_commitment,
-        plaintext_root,
-        key_commitment,
+        &manifest.plaintext_root,
+        &manifest.key_commitment,
         &manifest.owner_commitment,
         &manifest.salt,
         grantee_commitment,
@@ -1204,8 +1203,6 @@ impl ConsentProof {
             chain_id,
             &grant_tag,
             manifest,
-            &manifest.plaintext_root,
-            &manifest.key_commitment,
             &grantee_commitment,
             &scope_tag,
             expires_at_epoch,
@@ -1259,8 +1256,6 @@ impl ConsentProof {
             self.chain_id,
             &self.grant_tag,
             manifest,
-            &self.plaintext_root,
-            &self.key_commitment,
             &self.grantee_commitment,
             &self.scope_tag,
             self.expires_at_epoch,
