@@ -1,21 +1,22 @@
 //! The acceptance scenarios of dual-lane finality, one test per row.
 //!
-//! | Row | Scenario | Expected |
-//! |---|---|---|
-//! | G1 | Two thirds of lane A turn, lane B honest | A conflicting checkpoint cannot be final |
-//! | G2 | Two thirds of lane B turn, lane A honest | The same |
-//! | G3 | More than a third of both lanes turn, two certificates | Evidence; both lanes slashed |
-//! | G4 | A lane B member signs two locks for one height and round | Slashed |
-//! | C1 | An echo domain stops or contradicts | The grade falls or the domain freezes; finality goes on |
-//! | C2 | Lane B loses its quorum | No finality, the leak; the quorum returns |
-//! | D1 | Lock candidates and echo eligibility on one input | The same on every node (golden vectors) |
-//! | D2 | Algebra and grade laws | The property tests pass |
-//! | B1 | Lock record size and pruning | Inside the witness budget; after retention only the header fields stay |
+//! | Scenario | Expected |
+//! |---|---|
+//! | Two thirds of lane A turn, lane B honest | A conflicting checkpoint cannot be final |
+//! | Two thirds of lane B turn, lane A honest | The same |
+//! | More than a third of both lanes turn, two certificates | Evidence; both lanes slashed |
+//! | A lane B member signs two locks for one height and round | Slashed |
+//! | An echo domain stops or contradicts | The grade falls or the domain freezes; finality goes on |
+//! | Lane B loses its quorum | No finality, the leak; the quorum returns |
+//! | Lock candidates and echo eligibility on one input | The same on every node (golden vectors) |
+//! | Algebra and grade laws | The property tests pass |
+//! | Lock record size and pruning | Inside the witness budget; after retention only the header fields stay |
 //!
-//! G3 runs end to end in `block_lock_chain` (a node records the conflict
-//! and the next block slashes both lanes) and at the transaction door in
-//! `consensus::ldf::lane_tx`; G4 at the same door. D2 runs as the property
-//! tests of `consensus::universal_finality::co_finality` and of
+//! The scenario where both lanes turn runs end to end in `block_lock_chain`
+//! (a node records the conflict and the next block slashes both lanes) and
+//! at the transaction door in `consensus::ldf::lane_tx`; the double lock
+//! signature at the same door. The algebra and grade laws run as the
+//! property tests of `consensus::universal_finality::co_finality` and of
 //! `universal_finality_properties`.
 
 use crate::consensus::ldf::certificate::tests::{certify, lanes, subject, Lanes};
@@ -69,7 +70,7 @@ fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
 }
 
 #[test]
-fn g1_a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint() {
+fn a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
     // Every lane A member signs the attacker's block; lane B signs only the
@@ -90,7 +91,7 @@ fn g1_a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint() {
 }
 
 #[test]
-fn g2_a_turned_lane_b_cannot_finalize_a_conflicting_checkpoint() {
+fn a_turned_lane_b_cannot_finalize_a_conflicting_checkpoint() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
     let forged = cert(&mut l, 10, 0xBB, 0, 3);
@@ -107,7 +108,7 @@ fn g2_a_turned_lane_b_cannot_finalize_a_conflicting_checkpoint() {
 }
 
 #[test]
-fn g1_g2_the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() {
+fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
     let honest = cert(&mut l, 10, 1, 2, 2);
@@ -136,7 +137,7 @@ fn echo(checkpoint: u64, hash: [u8; 32], cert: [u8; 32], domain: u32) -> EchoAtt
 }
 
 #[test]
-fn c1_an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() {
+fn an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
     let c1 = cert(&mut l, 10, 1, 2, 2);
@@ -161,7 +162,7 @@ fn c1_an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on
 }
 
 #[test]
-fn c2_lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
+fn lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
     let params = LdfParams::for_chain(1);
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
@@ -189,7 +190,7 @@ fn c2_lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
 }
 
 #[test]
-fn c2_the_leak_never_lets_a_forged_signature_through() {
+fn the_leak_never_lets_a_forged_signature_through() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
     for _ in 0..(LdfParams::for_chain(1).leak_start_checkpoints + LEAK_SPAN_CHECKPOINTS) {
@@ -201,35 +202,35 @@ fn c2_the_leak_never_lets_a_forged_signature_through() {
     assert_eq!(s.final_height, 0);
 }
 
-// The D1 golden vectors. Every node computes these from the same input. They
+// The golden vectors. Every node computes these from the same input. They
 // were worked out by a second implementation of the same rules outside the
 // node (plain SHA-256 and integer arithmetic), so a change to the committee
 // draw, the lock ranking or the echo rules shows here. They are regenerated
 // before genesis when a rule changes on purpose.
 
-const D1_RANDOMNESS: [u8; 32] = [0x5a; 32];
-const D1_EPOCH: u64 = 7;
+const GOLDEN_RANDOMNESS: [u8; 32] = [0x5a; 32];
+const GOLDEN_EPOCH: u64 = 7;
 
 /// The member of each committee seat, in seat order (member `i` is `[i; 32]`).
-const D1_COMMITTEE: [u8; 32] = [
+const GOLDEN_COMMITTEE: [u8; 32] = [
     8, 20, 8, 11, 18, 15, 16, 19, 7, 14, 13, 20, 10, 7, 12, 10, 12, 17, 19, 14, 16, 11, 15, 18, 9,
     17, 6, 6, 13, 9, 5, 4,
 ];
 
 /// `(height, round, lock leaders in rank order)`.
-const D1_LOCK_LEADERS: [(u64, u32, [u8; 3]); 4] = [
+const GOLDEN_LOCK_LEADERS: [(u64, u32, [u8; 3]); 4] = [
     (100, 0, [19, 18, 15]),
     (100, 1, [18, 16, 19]),
     (101, 0, [15, 18, 6]),
     (12_345, 2, [6, 8, 17]),
 ];
 
-/// The digest of the attestation [`d1_attestation`] gives for domain 3.
-const D1_ECHO_DIGEST: &str = "9492f17fa53283aa805808e5e683ec2ff1e6785bd57a09321be639f48a11a64b";
+/// The digest of the attestation [`golden_attestation`] gives for domain 3.
+const GOLDEN_ECHO_DIGEST: &str = "9492f17fa53283aa805808e5e683ec2ff1e6785bd57a09321be639f48a11a64b";
 
 /// Lane B of the vectors: twenty members `[i; 32]`, `i = 1..=20`, with bonds
 /// `1000 i + 7 i^2`. Members 1 to 3 draw no seat; 4 and 5 draw one.
-fn d1_lane_b() -> LaneSet {
+fn golden_lane_b() -> LaneSet {
     let mut set = LaneSet::new(Lane::B);
     for i in 1..=20u8 {
         let n = u128::from(i);
@@ -246,21 +247,21 @@ fn d1_lane_b() -> LaneSet {
     set
 }
 
-fn d1_set(pairs: &[(u8, u128)]) -> BTreeMap<[u8; 32], u128> {
+fn golden_set(pairs: &[(u8, u128)]) -> BTreeMap<[u8; 32], u128> {
     pairs.iter().map(|(i, w)| ([*i; 32], *w)).collect()
 }
 
-fn d1_domain(id: u32, family: FinalityFamily, signers: &[(u8, u128)]) -> EchoDomain {
+fn golden_domain(id: u32, family: FinalityFamily, signers: &[(u8, u128)]) -> EchoDomain {
     EchoDomain {
         domain_id: id,
         family,
         adapter: "bft-quorum-commit".into(),
-        signers: d1_set(signers),
+        signers: golden_set(signers),
         shares_hub_engine: false,
     }
 }
 
-fn d1_attestation(domain: u32, checkpoint: u64, confirmations: u64) -> EchoAttestation {
+fn golden_attestation(domain: u32, checkpoint: u64, confirmations: u64) -> EchoAttestation {
     EchoAttestation {
         checkpoint,
         checkpoint_hash: [6; 32],
@@ -276,15 +277,15 @@ fn d1_attestation(domain: u32, checkpoint: u64, confirmations: u64) -> EchoAttes
 }
 
 #[test]
-fn d1_the_committee_draw_matches_its_golden_vector() {
+fn the_committee_draw_matches_its_golden_vector() {
     let seats = select_committee(
-        &d1_lane_b(),
-        &D1_RANDOMNESS,
-        D1_EPOCH,
+        &golden_lane_b(),
+        &GOLDEN_RANDOMNESS,
+        GOLDEN_EPOCH,
         &LdfParams::testnet(),
     );
     let drawn: Vec<u8> = seats.iter().map(|s| s.member[0]).collect();
-    assert_eq!(drawn, D1_COMMITTEE);
+    assert_eq!(drawn, GOLDEN_COMMITTEE);
     for (i, seat) in seats.iter().enumerate() {
         assert_eq!(usize::try_from(seat.seat).unwrap(), i);
         assert_eq!(seat.member, [seat.member[0]; 32]);
@@ -292,33 +293,33 @@ fn d1_the_committee_draw_matches_its_golden_vector() {
 }
 
 #[test]
-fn d1_lock_leaders_match_their_golden_vectors() {
+fn lock_leaders_match_their_golden_vectors() {
     let params = LdfParams::testnet();
-    let seats = select_committee(&d1_lane_b(), &D1_RANDOMNESS, D1_EPOCH, &params);
-    for (height, round, leaders) in D1_LOCK_LEADERS {
+    let seats = select_committee(&golden_lane_b(), &GOLDEN_RANDOMNESS, GOLDEN_EPOCH, &params);
+    for (height, round, leaders) in GOLDEN_LOCK_LEADERS {
         let expected: Vec<[u8; 32]> = leaders.iter().map(|i| [*i; 32]).collect();
         assert_eq!(
-            lock_order(&seats, &D1_RANDOMNESS, height, round, &params),
+            lock_order(&seats, &GOLDEN_RANDOMNESS, height, round, &params),
             expected,
             "the lock leaders of height {height}, round {round}"
         );
     }
     // The mainnet target ranks the same way: the rank count is the same.
     let mainnet = LdfParams::mainnet();
-    for (height, round, leaders) in D1_LOCK_LEADERS {
+    for (height, round, leaders) in GOLDEN_LOCK_LEADERS {
         let expected: Vec<[u8; 32]> = leaders.iter().map(|i| [*i; 32]).collect();
         assert_eq!(
-            lock_order(&seats, &D1_RANDOMNESS, height, round, &mainnet),
+            lock_order(&seats, &GOLDEN_RANDOMNESS, height, round, &mainnet),
             expected
         );
     }
 }
 
 #[test]
-fn d1_echo_overlaps_match_their_golden_vectors() {
-    let lane_a = d1_set(&[(1, 10), (2, 10), (3, 10)]);
-    let lane_b = d1_set(&[(4, 5), (5, 5)]);
-    let apart = d1_set(&[(20, 7), (21, 9)]);
+fn echo_overlaps_match_their_golden_vectors() {
+    let lane_a = golden_set(&[(1, 10), (2, 10), (3, 10)]);
+    let lane_b = golden_set(&[(4, 5), (5, 5)]);
+    let apart = golden_set(&[(20, 7), (21, 9)]);
     // (signers, bps against lane A, lane B and `apart`)
     let vectors: [(&[(u8, u128)], u16, u16, u16); 5] = [
         (&[(20, 7), (21, 9)], 0, 0, 10_000),
@@ -328,7 +329,7 @@ fn d1_echo_overlaps_match_their_golden_vectors() {
         (&[(20, 7), (23, 9)], 0, 0, 4_375),
     ];
     for (signers, a, b, c) in vectors {
-        let set = d1_set(signers);
+        let set = golden_set(signers);
         assert_eq!(
             (
                 intersection_bps(&set, &lane_a),
@@ -340,25 +341,25 @@ fn d1_echo_overlaps_match_their_golden_vectors() {
         );
     }
     assert_eq!(
-        hex::encode(d1_attestation(3, 100, 0).digest()),
-        D1_ECHO_DIGEST
+        hex::encode(golden_attestation(3, 100, 0).digest()),
+        GOLDEN_ECHO_DIGEST
     );
 }
 
 #[test]
-fn d1_echo_eligibility_matches_its_golden_vectors() {
+fn echo_eligibility_matches_its_golden_vectors() {
     use EchoRefusal as R;
     use FinalityFamily::{StakeQuorum as S, Work as W};
     let testnet = LdfParams::testnet();
     let mainnet = LdfParams::mainnet();
-    let lane_a = d1_set(&[(1, 10), (2, 10), (3, 10)]);
-    let lane_b = d1_set(&[(4, 5), (5, 5)]);
-    let apart = d1_domain(2, S, &[(20, 7), (21, 9)]);
-    let touch_a = d1_domain(3, S, &[(1, 10), (20, 20)]);
-    let heavy_a = d1_domain(4, S, &[(1, 10), (2, 10), (20, 5)]);
-    let touch_b = d1_domain(5, S, &[(4, 2), (22, 8)]);
-    let twin = d1_domain(6, S, &[(20, 7), (23, 9)]);
-    let work = d1_domain(7, W, &[]);
+    let lane_a = golden_set(&[(1, 10), (2, 10), (3, 10)]);
+    let lane_b = golden_set(&[(4, 5), (5, 5)]);
+    let apart = golden_domain(2, S, &[(20, 7), (21, 9)]);
+    let touch_a = golden_domain(3, S, &[(1, 10), (20, 20)]);
+    let heavy_a = golden_domain(4, S, &[(1, 10), (2, 10), (20, 5)]);
+    let touch_b = golden_domain(5, S, &[(4, 2), (22, 8)]);
+    let twin = golden_domain(6, S, &[(20, 7), (23, 9)]);
+    let work = golden_domain(7, W, &[]);
     let mut hub = apart.clone();
     hub.shares_hub_engine = true;
 
@@ -379,7 +380,7 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         params: &mainnet,
         ..alone
     };
-    let mut other_certificate = d1_attestation(2, 100, 0);
+    let mut other_certificate = golden_attestation(2, 100, 0);
     other_certificate.certificate_digest = [9; 32];
 
     let vectors: Vec<(
@@ -391,21 +392,21 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
     )> = vec![
         (
             "apart, counted itself",
-            d1_attestation(2, 100, 0),
+            golden_attestation(2, 100, 0),
             &apart,
             &with_apart,
             Ok(()),
         ),
         (
             "touch_a alone",
-            d1_attestation(3, 100, 0),
+            golden_attestation(3, 100, 0),
             &touch_a,
             &alone,
             Ok(()),
         ),
         (
             "touch_a next to apart",
-            d1_attestation(3, 100, 0),
+            golden_attestation(3, 100, 0),
             &touch_a,
             &with_apart,
             Err(R::Overlap {
@@ -415,7 +416,7 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         ),
         (
             "heavy_a",
-            d1_attestation(4, 100, 0),
+            golden_attestation(4, 100, 0),
             &heavy_a,
             &alone,
             Err(R::Overlap {
@@ -425,14 +426,14 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         ),
         (
             "touch_b next to apart",
-            d1_attestation(5, 100, 0),
+            golden_attestation(5, 100, 0),
             &touch_b,
             &with_apart,
             Ok(()),
         ),
         (
             "twin next to apart",
-            d1_attestation(6, 100, 0),
+            golden_attestation(6, 100, 0),
             &twin,
             &with_apart,
             Err(R::Overlap {
@@ -442,28 +443,28 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         ),
         (
             "work, five confirmations",
-            d1_attestation(7, 100, 5),
+            golden_attestation(7, 100, 5),
             &work,
             &alone,
             Err(R::NotDeepEnough { have: 5, need: 6 }),
         ),
         (
             "work, six confirmations",
-            d1_attestation(7, 100, 6),
+            golden_attestation(7, 100, 6),
             &work,
             &alone,
             Ok(()),
         ),
         (
             "forty blocks back",
-            d1_attestation(2, 60, 0),
+            golden_attestation(2, 60, 0),
             &apart,
             &alone,
             Ok(()),
         ),
         (
             "forty-one blocks back",
-            d1_attestation(2, 59, 0),
+            golden_attestation(2, 59, 0),
             &apart,
             &alone,
             Err(R::Stale {
@@ -480,21 +481,21 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         ),
         (
             "the hub's engine",
-            d1_attestation(2, 100, 0),
+            golden_attestation(2, 100, 0),
             &hub,
             &alone,
             Err(R::SharesHubEngine),
         ),
         (
             "another domain",
-            d1_attestation(3, 100, 0),
+            golden_attestation(3, 100, 0),
             &apart,
             &alone,
             Err(R::DomainMismatch),
         ),
         (
             "touch_a on mainnet",
-            d1_attestation(3, 100, 0),
+            golden_attestation(3, 100, 0),
             &touch_a,
             &on_mainnet,
             Err(R::Overlap {
@@ -504,7 +505,7 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
         ),
         (
             "touch_b on mainnet",
-            d1_attestation(5, 100, 0),
+            golden_attestation(5, 100, 0),
             &touch_b,
             &on_mainnet,
             Err(R::Overlap {
@@ -519,7 +520,7 @@ fn d1_echo_eligibility_matches_its_golden_vectors() {
 }
 
 #[test]
-fn b1_a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields() {
+fn a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields() {
     use crate::consensus::budget::{BlockBudget, Section, WITNESS_BUDGET_BYTES};
     use crate::consensus::ldf::lock::BlockLock;
     use crate::consensus::ldf::sig::LaneSigner;

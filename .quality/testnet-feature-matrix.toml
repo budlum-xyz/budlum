@@ -15,9 +15,9 @@ id = "locked_block_ldf"
 state = "open"
 evidence = "locked_block_ldf_is_open_on_testnet"
 gates = [
-    "g1_a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint",
-    "d1_lock_leaders_match_their_golden_vectors",
-    "b1_a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields",
+    "a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint",
+    "lock_leaders_match_their_golden_vectors",
+    "a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields",
 ]
 
 [[feature]]
@@ -25,8 +25,8 @@ id = "echo_grade"
 state = "open"
 evidence = "echo_grade_is_open_on_testnet"
 gates = [
-    "c1_an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on",
-    "d1_echo_eligibility_matches_its_golden_vectors",
+    "an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on",
+    "echo_eligibility_matches_its_golden_vectors",
     "echoes_raise_the_grade_once_per_family_and_a_frozen_domain_drops_out",
 ]
 
