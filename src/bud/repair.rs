@@ -98,7 +98,7 @@ pub fn assign_repairer(
 }
 
 /// Rebuild `segment` from live symbols and produce the fresh symbols
-/// `first_esi..first_esi + count` of its committed space, each with its path
+/// `fresh` of its committed space, each with its path
 /// to the segment root. The rebuilt space must hash to `segment_root`, so a
 /// repairer fed bad symbols finds out before it sends anything.
 ///
@@ -106,26 +106,26 @@ pub fn assign_repairer(
 ///
 /// [`RepairError`] when the segment does not rebuild, the range is outside
 /// the space, or the rebuilt space does not match the committed root.
-#[allow(clippy::too_many_arguments)]
 pub fn build_segment_repair<I>(
     segment: u64,
     segment_len: u64,
     profile: &Profile,
     space: u32,
     segment_root: &[u8; 32],
-    first_esi: u32,
-    count: u32,
+    fresh: std::ops::Range<u32>,
     live_symbols: I,
 ) -> Result<RenewalPackage, RepairError>
 where
     I: IntoIterator<Item = Symbol>,
 {
-    let end = first_esi
-        .checked_add(count)
-        .ok_or(RepairError::InvalidFreshEsi)?;
-    if count == 0 || end > space || space > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
+    let std::ops::Range {
+        start: first_esi,
+        end,
+    } = fresh;
+    if first_esi >= end || end > space || space > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RepairError::InvalidFreshEsi);
     }
+    let count = end - first_esi;
     if !profile.is_valid() {
         return Err(RepairError::Fountain(FountainError::InvalidProfile));
     }
@@ -336,8 +336,7 @@ mod tests {
             &SMALL,
             space,
             &root,
-            2 * k,
-            5,
+            2 * k..2 * k + 5,
             live.clone(),
         )
         .unwrap();
@@ -358,8 +357,7 @@ mod tests {
                 &SMALL,
                 space,
                 &[1; 32],
-                2 * k,
-                5,
+                2 * k..2 * k + 5,
                 live.clone()
             ),
             Err(RepairError::RootMismatch)
@@ -371,8 +369,7 @@ mod tests {
                 &SMALL,
                 space,
                 &root,
-                space - 2,
-                5,
+                space - 2..space + 3,
                 live
             ),
             Err(RepairError::InvalidFreshEsi)
@@ -384,8 +381,7 @@ mod tests {
                 &SMALL,
                 space,
                 &root,
-                2 * k,
-                5,
+                2 * k..2 * k + 5,
                 all.iter().take(2).cloned()
             ),
             Err(RepairError::SegmentUnrecoverable)

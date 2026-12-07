@@ -1110,8 +1110,7 @@ fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_
             &P,
             space(),
             &up.segment_roots[0],
-            renewal.share.first_esi,
-            renewal.share.symbols,
+            renewal.share.first_esi..renewal.share.first_esi + renewal.share.symbols,
             up.segments[0].iter().skip(3).cloned(),
         )
         .unwrap();
