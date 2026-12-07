@@ -5832,6 +5832,12 @@ impl AccountState {
         self.accounts.iter().map(|(k, v)| (*k, v.nonce)).collect()
     }
 
+    /// Mark the transaction being applied as useful carriage (see
+    /// [`Self::useful_carriage`]).
+    pub fn note_useful_carriage(&mut self) {
+        self.useful_carriage = true;
+    }
+
     /// Recompute the `PoA` admitted sets for every domain that has records.
     ///
     /// Called once per block from `apply_system_effects`. Two reasons it lives
@@ -5843,12 +5849,6 @@ impl AccountState {
     ///   who asked. At block close every node performs it at the same index
     ///   with the same state, so the compliance record is identical on all of
     ///   them. A record whose contents depend on query traffic is not a record.
-    /// Mark the transaction being applied as useful carriage (see
-    /// [`Self::useful_carriage`]).
-    pub fn note_useful_carriage(&mut self) {
-        self.useful_carriage = true;
-    }
-
     pub fn refresh_poa_admissions(&mut self, block_index: u64) {
         let domains = self.poa_onboarding.domains_with_records();
         self.poa_admitted.clear();
