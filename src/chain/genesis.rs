@@ -316,6 +316,15 @@ pub struct GenesisConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregation: Option<crate::aggregation::params::AggParams>,
 
+    /// The parameters of Locked Dual Finality: committee seats, lock ranks,
+    /// the leak and deep lock bounds, the work lane's shares and the echo
+    /// rules. `None` runs the chain's profile
+    /// (`crate::consensus::ldf::params::LdfParams::profile`), which is what
+    /// every file written before the field existed means. Building the
+    /// genesis state declares the set; every consensus path reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldf: Option<crate::consensus::ldf::params::LdfParams>,
+
     /// The B.U.D. parameters: limits, fees, audit windows, placement and the
     /// repair space. `None` is the testnet set. Either way the epoch length
     /// is this chain's own (slot duration times slots per epoch), so the
@@ -362,6 +371,7 @@ impl Default for GenesisConfig {
             poa_authorities: Vec::new(),
             reward_pool: None,
             aggregation: None,
+            ldf: None,
             bud: None,
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
@@ -694,6 +704,14 @@ impl GenesisConfig {
         self.aggregation.unwrap_or_default()
     }
 
+    /// The LDF parameters of the chain: the genesis set, or the chain's
+    /// profile when it names none.
+    #[must_use]
+    pub fn ldf_params(&self) -> crate::consensus::ldf::params::LdfParams {
+        self.ldf
+            .unwrap_or_else(|| crate::consensus::ldf::params::LdfParams::profile(self.chain_id))
+    }
+
     /// The B.U.D. parameters of the chain, on this chain's epoch length.
     #[must_use]
     pub fn bud_params(&self) -> crate::bud::params::BudParams {
@@ -722,6 +740,9 @@ impl GenesisConfig {
         self.bud_params()
             .validate()
             .map_err(|e| format!("genesis bud parameters: {e}"))?;
+        self.ldf_params()
+            .validate(self.chain_id)
+            .map_err(|e| format!("genesis ldf parameters: {e}"))?;
         self.validate_reward_pool_flag()?;
         if self.chain_id != network.chain_id().value() {
             return Err(format!(
@@ -1088,6 +1109,15 @@ impl GenesisConfig {
                 .set_params(crate::registry::RegistryParams::testnet_defaults());
         }
         state.bud.set_params(self.bud_params());
+        if let Some(params) = self.ldf {
+            // A set that does not stand is refused by
+            // `validate_consensus_ceremony`; one that reaches this point
+            // unchecked is not declared and the chain runs its profile.
+            if let Err(e) = crate::consensus::ldf::params::LdfParams::declare(self.chain_id, params)
+            {
+                tracing::warn!("genesis LDF parameters not declared: {e}");
+            }
+        }
         state.base_fee = self.base_fee;
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
@@ -1505,6 +1535,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         // `validate_reward_pool_flag` instead of quietly minting nothing.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
+        ldf: None,
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
@@ -1541,6 +1572,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         // testnet: the reward pool is on, and genesis says so.
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
+        ldf: None,
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
@@ -1587,6 +1619,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         // devnet: no distribution to fund a pool from.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
+        ldf: None,
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),

@@ -166,6 +166,14 @@ it.
    hash before starting its node. All inputs are public, so the assembly is
    reproducible.
 
+The genesis file is where the consensus parameters come from. Its `ldf`
+section holds the Locked Dual Finality set (committee seats, lock ranks and
+their timeout, the leak and deep lock bounds, the work lane's shares, the
+echo stale bound, overlap cap and work depth); its `bud` section holds the
+B.U.D. set. A file without `ldf` runs the chain's profile, the values in
+`docs/TESTNET.md`. A set whose epoch or checkpoint differs from the chain's
+block production, or whose shares are not basis points, is refused.
+
 ## 5. Run the node
 
 ```

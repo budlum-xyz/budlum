@@ -504,6 +504,7 @@ async fn async_main() {
             // was launched from (testnet item 8).
             reward_pool: network_defaults.reward_pool,
             aggregation: network_defaults.aggregation,
+            ldf: Some(network_defaults.ldf_params()),
             // The B.U.D. parameters are written out so the file states the
             // windows, fees and placement bounds the chain starts with.
             bud: Some(network_defaults.bud_params()),
