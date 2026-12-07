@@ -119,7 +119,7 @@ single-frame codes; enshrined, user-carried and pull carriage and the
 settlement registry; the key release board; Polen; the wallet catalog,
 guardian recovery and per-device keys; the reference fabric, successor
 assignment and lineage proofs; embedded links; outbound data facts and
-external echoes; live content. Private transfers open with real zero-knowledge
+external echoes; live content; shared dictionaries for public content. Private transfers open with real zero-knowledge
 masking; there is no unmasked private transfer. Cross-owner deduplication of
 sealed content is off by design. Each verdict is proved by a test named in
 `.quality/testnet-feature-matrix.toml`.

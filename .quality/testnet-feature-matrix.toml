@@ -158,8 +158,13 @@ evidence = "cairo_is_closed_on_testnet"
 
 [[feature]]
 id = "compression_context"
-state = "closed"
-evidence = "compression_context_is_closed_on_testnet"
+state = "open"
+evidence = "compression_context_is_open_on_testnet"
+gates = [
+    "a_shared_dictionary_payload_decodes_to_its_pinned_vector",
+    "a_post_codes_against_a_published_shared_dictionary_and_views_back",
+    "a_shared_dictionary_serves_public_posts_and_never_sealed_ones",
+]
 
 [[feature]]
 id = "expansion_coordinator"

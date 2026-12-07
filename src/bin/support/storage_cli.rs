@@ -95,6 +95,26 @@ pub(super) enum StorageAction {
         /// Seconds to wait for the placement and the transactions.
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
+        /// Code a public upload against this shared dictionary object (its
+        /// commitment): the object names it as its base.
+        #[arg(long, requires = "public")]
+        dictionary: Option<String>,
+    },
+    /// Train a shared dictionary for one class of small public objects from
+    /// sample files, and write it out to publish with `put --public`.
+    Dictionary {
+        /// The class the dictionary serves (for example `application/json`).
+        #[arg(long)]
+        class: String,
+        /// Where the dictionary is written.
+        #[arg(long)]
+        out: PathBuf,
+        /// The largest dictionary trained, in bytes.
+        #[arg(long, default_value_t = 64 * 1024)]
+        max_bytes: usize,
+        /// The sample files: public objects of the class.
+        #[arg(required = true)]
+        samples: Vec<PathBuf>,
     },
     /// Finish delivering an upload's shares from its file, after `put` gave
     /// up waiting; also finishes the wallet catalog's last version.
@@ -371,6 +391,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             name,
             kind,
             wait_secs,
+            dictionary,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             let name = match name {
@@ -380,8 +401,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .ok_or("give the object a --name")?,
             };
-            put(&mut s, file, *public, *days, *mint, &name, kind)
+            let dictionary = dictionary.as_deref().map(parse_key).transpose()?;
+            let how = PutHow {
+                public: *public,
+                days: *days,
+                mint: *mint,
+                dictionary,
+            };
+            put(&mut s, file, &how, &name, kind)
         }
+        StorageAction::Dictionary {
+            class,
+            out,
+            max_bytes,
+            samples,
+        } => train_dictionary(class, out, *max_bytes, samples),
         StorageAction::Deliver {
             signer,
             target,
@@ -1305,6 +1339,46 @@ impl Session {
         Ok(id)
     }
 
+    /// Public `source` coded against the shared dictionary object `dict`,
+    /// when that pays; `None` stores it alone. The dictionary is viewed and
+    /// checked first, so a commitment that names no dictionary is refused.
+    fn derive_from_dictionary(
+        &self,
+        source: &FileSource,
+        dict: &ObjectKey,
+        symbols_per_segment: u32,
+    ) -> Result<Option<PreparedUpload>, String> {
+        if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
+            return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
+        }
+        let mut dictionary = Vec::new();
+        self.view_to(dict, None, &mut dictionary)?;
+        if !bud_codec::codecs::is_shared_dictionary(&dictionary) {
+            return Err(format!("{} is not a shared dictionary", hex::encode(dict)));
+        }
+        let mut content = Vec::new();
+        source
+            .reopen()
+            .and_then(|mut r| r.read_to_end(&mut content))
+            .map_err(|e| format!("cannot read the source: {e}"))?;
+        let prepared = client::prepare_derived(
+            &content,
+            (&dictionary, *dict),
+            symbols_per_segment,
+            &self.limits,
+        )
+        .map_err(|e| format!("coding: {e}"))?;
+        match &prepared {
+            Some(p) => println!(
+                "coded against dictionary {}: {} bytes",
+                hex::encode(dict),
+                p.record.object_len
+            ),
+            None => println!("the dictionary does not pay for this file: stored alone"),
+        }
+        Ok(prepared)
+    }
+
     /// A delta of public `source` against a near copy the network already
     /// holds, when one pays: the node's own similarity index names the
     /// candidates, the client views each and keeps the first delta under
@@ -1396,15 +1470,60 @@ impl Session {
     }
 }
 
-fn put(
-    s: &mut Session,
-    file: &Path,
+/// How `put` stores a file.
+struct PutHow {
+    /// In the open.
     public: bool,
+    /// Days paid for.
     days: u64,
+    /// Mint and bind an NFT over the object.
     mint: bool,
-    name: &str,
-    kind: &str,
+    /// The shared dictionary a public upload codes against.
+    dictionary: Option<ObjectKey>,
+}
+
+/// Train a shared dictionary for `class` from `samples` and write it to
+/// `out`: each sample joins the class corpus as public content, and the
+/// first generation is trained from them.
+fn train_dictionary(
+    class: &str,
+    out: &Path,
+    max_bytes: usize,
+    samples: &[PathBuf],
 ) -> Result<(), String> {
+    use budlum_core::bud::compression_context::ContextState;
+    use budlum_core::bud::content_id::ContentId;
+    let mut state = ContextState::default();
+    for path in samples {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        state
+            .register_corpus_candidate(ContentId::public(&bytes), class, &bytes)
+            .map_err(|e| format!("{}: {e:?}", path.display()))?;
+    }
+    let manifest = state
+        .rotate_context(class, max_bytes)
+        .map_err(|e| format!("training: {e:?}"))?;
+    std::fs::write(out, &manifest.dictionary).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "trained a {}-byte dictionary for {class} from {} samples, manifest {}",
+        manifest.dictionary.len(),
+        manifest.corpus_ids.len(),
+        hex::encode(manifest.manifest_digest)
+    );
+    println!(
+        "publish it with `bud storage put --public {}`, then upload with `--dictionary <its commitment>`",
+        out.display()
+    );
+    Ok(())
+}
+
+fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Result<(), String> {
+    let PutHow {
+        public,
+        days,
+        mint,
+        dictionary,
+    } = *how;
     let source =
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
@@ -1430,11 +1549,12 @@ fn put(
         plan.symbols_per_segment,
     )?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-    // Public content close to a base already held is stored as a delta.
-    let derived = if public {
-        s.derive_from_base(&source, &record, plan.symbols_per_segment)?
-    } else {
-        None
+    // Public content coded against a named shared dictionary, or close to
+    // a base already held, is stored as a derivative.
+    let derived = match (public, dictionary) {
+        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.symbols_per_segment)?,
+        (true, None) => s.derive_from_base(&source, &record, plan.symbols_per_segment)?,
+        (false, _) => None,
     };
     let record = derived.as_ref().map_or(record, |d| d.record.clone());
     let object = record.commitment;
@@ -2631,7 +2751,13 @@ fn s3_call(s: &mut Session, bucket: &str, days: u64, mut request: S3Request) -> 
                 Err(e) => return fail(500, "InternalError", e),
             }
             let kind = request.content_type.clone();
-            if let Err(e) = put(s, &path, false, days, false, &name, &kind) {
+            let how = PutHow {
+                public: false,
+                days,
+                mint: false,
+                dictionary: None,
+            };
+            if let Err(e) = put(s, &path, &how, &name, &kind) {
                 return fail(500, "InternalError", e);
             }
             drop(guard);

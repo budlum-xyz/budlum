@@ -23,7 +23,7 @@
 //! | `fountain` | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
 //! | `live` | Live stream T-Expansion: time segments, the `prev_object` chain, the ratioless send order |
 //! | `live_broadcast` | Post-launch live gateway and bounded-subscriber RFC 6330 broadcast driver |
-//! | `compression_context` | Post-launch shared compression context, corpus rotation and access tiering |
+//! | `compression_context` | Shared dictionaries: a class dictionary trained from a public corpus, coded against with codec 12 |
 //! | `private_dedup` | Post-launch threshold-OPRF private cross-owner deduplication |
 //! | `upload` | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
 //!

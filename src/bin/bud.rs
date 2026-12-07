@@ -5692,13 +5692,6 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     let folders = budlum_core::socialfi::nft_folders::NftFolderRegistry::new();
     let _ = (nft_id, folders.folder(0));
 
-    let ctx_fee = budlum_core::bud::compression_context::committed::compute_context_savings_fee(
-        1_000, 600, false,
-    );
-    if ctx_fee == 0 {
-        return Err(String::from("context savings fee check failed"));
-    }
-
     let mut pdedup = budlum_core::bud::private_dedup::threshold::PrivateDedupEngine::new(true, 0);
     let _ = (pdedup.public_epoch_ref_total(), pdedup.flush_epoch_batch());
 

@@ -20,7 +20,7 @@
 //! | `content_digest` | `[32]` | always | SHA-256 (public) or HMAC-SHA-256 (sealed) |
 //! | `payload_len` | varint (9) | always | |
 //! | `prev_object` | `[32]` | bit1 | commitment of the previous live segment |
-//! | `context_manifest` | `[32]` | bit3 | refused at testnet launch |
+//! | `context_manifest` | `[32]` | bit3 | refused: a shared dictionary travels as a base (codec 12) |
 //! | `payload` | bytes | always | `payload_len` bytes, nothing after |
 //!
 //! The parser never panics, never allocates from an untrusted length before

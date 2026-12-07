@@ -131,7 +131,8 @@ impl From<BudQrError> for UploadError {
 /// Whether raw BOF-1 flag byte `raw_flags` is admitted on testnet.
 ///
 /// `SEALED` bit0, `LIVE` bit1 (a live segment) and `HAS_BASE` bit2 are
-/// admitted. `HAS_CONTEXT` bit3 and unknown high bits are refused.
+/// admitted. `HAS_CONTEXT` bit3 (a shared dictionary is a base, codec 12)
+/// and unknown high bits are refused.
 ///
 /// # Errors
 ///

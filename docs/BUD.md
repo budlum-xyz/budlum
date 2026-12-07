@@ -430,6 +430,33 @@ strict `content_len` bounds and zero `unsafe`:
 - `Retired` is refused while `ref_count > 0`.
 
 
+### Shared dictionaries (`src/bud/compression_context.rs`)
+
+A shared dictionary is a public object whose content is a trained zstd
+dictionary. A small public object of its kind (a post, a JSON record) codes
+against it with codec 12 and names it as its base, so the dictionary is a
+base like any other: the registry writes the dependency edge, the dictionary
+lives at least as long as the objects coded against it, takes at most 1 024
+of them and retires through a successor. It is the uploader's object, paid
+like any other; there is no pool and no separate fee. Sealed content never
+codes against a dictionary: BOF-1 and the registry refuse codec 12 on a
+sealed object, and a corpus refuses sealed content.
+
+A class's corpus is the set of public objects its dictionary is trained
+from. `ContextManifest` commits to the generation, the class, the sorted
+corpus and the trained bytes (tag `BDLM_BUD_CONTEXT_MANIFEST_V2`); the same
+corpus trains the same dictionary. When corpus objects burn or join, the
+next generation is trained and published as a new object; an object coded
+against an older generation keeps that dictionary as its base. A dictionary
+is at most 1 MiB. `bud storage dictionary` trains one from files, and
+`bud storage put --public --dictionary <object>` codes an upload against a
+published one; the derived upload keeps the shorter of the version delta and
+the dictionary coding, and stores the file alone when neither is under half
+of the standalone object.
+
+BOF-1 flag bit 3 (`HAS_CONTEXT`) stays refused: a dictionary travels as a
+base, so there is one dependency path, not two.
+
 ### Cross-Owner Convergent Private Deduplication (`ConvergentDedupStore`)
 
 - `convergent_mode = false`: bypasses deduplication completely to prevent
@@ -444,7 +471,9 @@ Public content is stored once at three levels (`src/bud/reference/`). An
 exact copy is found through the public index and deduplicated. A near copy is
 stored as a derivative of a base: codec 11 (`VERSION_DELTA`, copy and insert
 operations against the base, zstd) or codec 10 (`DERIVATION`, one byte range
-of the base), and the record names the base in `reference.base`. Everything
+of the base), and the record names the base in `reference.base`. A small
+object coded against a shared dictionary (codec 12) is a derivative of the
+dictionary object in the same way. Everything
 else is stored standalone. Every record pays at least the minimum fee.
 
 **Sketch.** A public upload carries a 24-byte sketch of its content (domain
@@ -724,9 +753,9 @@ above a 0.97 ratio under fast zstd.
 
 | Structure | Exact Byte Formula | Notes |
 | --- | --- | --- |
-| `ContextManifest` digest | `32` bytes (`SHA-256`) | Tagged with `BDLM_BUD_CONTEXT_MANIFEST_V1` |
-| `ContextEncodedPayload` header | `54` bytes (`8` magic + `8` generation + `32` manifest digest + `2` residual codec + `4` residual len) | Followed by `residual_payload` (`RAW` or `ZSTD`) |
-| Max materialized context dictionary | `16_777_216` bytes (`16 MiB`) | `MAX_CONTEXT_DICTIONARY_BYTES` |
+| `ContextManifest` digest | `32` bytes (`SHA-256`) | Tagged with `BDLM_BUD_CONTEXT_MANIFEST_V2` |
+| Codec 12 payload | `1` tag byte + one zstd frame naming the dictionary id | The base is the dictionary object |
+| Largest shared dictionary | `1_048_576` bytes (`1 MiB`) | `MAX_CONTEXT_DICTIONARY_BYTES` = `SHARED_DICTIONARY_MAX_BYTES` |
 | Minimum sealed Padme bucket | `256` bytes | `MIN_SEALED_BUCKET_BYTES`; hides exact short plaintext lengths |
 | `PublicSealedNftView` | `48` bytes (`32` blinded commitment + `8` Padme bucket + `8` uniform fee) | Identical layout on cross-owner hit and miss |
 | `OwnershipProof` | `104` bytes (`32` SHA-256 + `8` len + `32` challenge nonce + `32` sampled window MAC) | Tagged with `BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1` |
@@ -738,22 +767,21 @@ above a 0.97 ratio under fast zstd.
 | Metric | Prototype Reference Value | Verification Lock in Rust Tree |
 | --- | --- | --- |
 | QR framing overhead at `1 MiB` | `11` bytes | `src/bud/bof1.rs` & `segment.rs` |
-| Context-conditioned ratio vs standalone on same-class corpus (`26` new files) | `0.637x` standalone size | `bud_context_codec_vectors` |
-| Incremental edit of existing corpus object | `0.026x` standalone size | `bud_context_codec_vectors` |
-| `ContentId` invariance across context generation rotation | `100%` invariant (`SHA-256(plaintext)`) | `bud_context_rotation_keeps_content_id` |
-| Burned corpus eviction on next generation rotation | `0` retained bytes in next manifest | `bud_context_burned_corpus_leaves` |
-| Context savings fee routing | `100%` to `context_maintenance_pool` (`0` on exact dedup) | `bud_context_fee_goes_to_pool` |
+| A 146-byte JSON post against a 4 KiB dictionary trained on 400 posts of its kind (measured, host of section 4) | `35` bytes against `112` stored alone (`0.31x`); the version delta against the same base takes `48` | `a_trained_dictionary_shrinks_small_objects_of_its_kind` |
+| `ContentId` invariance across dictionary generations | `100%` invariant (`SHA-256(plaintext)`) | `bud_context_rotation_keeps_content_id` |
+| Burned corpus object on the next generation | Left out of the corpus and the manifest | `bud_context_burned_corpus_leaves` |
 | Cross-owner sealed deduplication | Closed on testnet `45261`. No leakage figure is claimed: the transcript shares are not a threshold OPRF | `private_dedup_is_closed_on_testnet` |
 
 #### Verification Locks
 
 - `cargo test --lib bud::compression_context::tests`
- - `compression_context_is_closed_on_testnet`
+ - `compression_context_is_open_on_testnet`
  - `bud_context_codec_vectors`
  - `bud_context_rotation_keeps_content_id`
  - `bud_context_burned_corpus_leaves`
- - `bud_context_fee_goes_to_pool`
- - `access_tiering_tracks_hot_and_cold_transitions`
+- `cargo test --manifest-path crates/bud-codec/Cargo.toml`
+ - `a_shared_dictionary_payload_decodes_to_its_pinned_vector`
+ - `a_trained_dictionary_shrinks_small_objects_of_its_kind`
 - `cargo test --lib bud::private_dedup`
  - `private_dedup_is_closed_on_testnet`
  - `private_dedup_request_and_upload_stay_closed_without_balance_or_index_changes`
@@ -861,7 +889,8 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 
 | command | what it does |
 |---|---|
-| `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |

@@ -1390,7 +1390,7 @@ mod tests {
         let samples: Vec<Vec<u8>> = (0..400u32)
             .map(|i| {
                 format!(
-                    "{{\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"text\":\"note number {} about {}\"}}",
+                    "{{\"schema\":\"budlum.social.post.v1\",\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"visibility\":\"public\",\"lang\":\"en\",\"text\":\"note number {} about {}\"}}",
                     i % 17,
                     i * 7,
                     topics[(i % 4) as usize]
@@ -1406,8 +1406,7 @@ mod tests {
             prepare_public_upload(&dictionary, &profile, &BudLimits::default(), sps).unwrap();
         let dict_key = dict_up.record.commitment;
 
-        let post =
-            br#"{"kind":"post","id":9001,"author":"user3","text":"note number 63007 about code"}"#;
+        let post = br#"{"schema":"budlum.social.post.v1","kind":"post","id":9001,"author":"user8","visibility":"public","lang":"en","text":"note number 63007 about sun"}"#;
         let derived = prepare_derived_upload(
             post,
             (&dictionary, dict_key),

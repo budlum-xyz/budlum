@@ -8466,10 +8466,10 @@ mod tests {
         let samples: Vec<Vec<u8>> = (0..400u32)
             .map(|i| {
                 format!(
-                    "{{\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"text\":\"note {} on {}\"}}",
+                    "{{\"schema\":\"budlum.social.post.v1\",\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"visibility\":\"public\",\"lang\":\"en\",\"text\":\"note number {} about {}\"}}",
                     i % 17,
                     i * 7,
-                    i % 9
+                    ["rain", "sun", "code", "music"][(i % 4) as usize]
                 )
                 .into_bytes()
             })
@@ -8481,7 +8481,7 @@ mod tests {
         placed(&mut r, alice, dict_up.record, 0, 100).unwrap();
         r.ack_all(&dict);
 
-        let post = br#"{"kind":"post","id":7001,"author":"user5","text":"note 49007 on 3"}"#;
+        let post = br#"{"schema":"budlum.social.post.v1","kind":"post","id":7001,"author":"user12","visibility":"public","lang":"en","text":"note number 49007 about sun"}"#;
         let post_up = super::super::pipeline::prepare_derived_upload(
             post,
             (&dictionary, dict),
