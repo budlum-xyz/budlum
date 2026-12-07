@@ -306,8 +306,12 @@ impl BudRpcService {
                     Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
                     None => registry.query_json(&BudQuery::Placement(live_key)),
                 };
+                // Asked for a replaced commitment, the read says so: the
+                // status is the asked commitment's, and the placement shown
+                // is the one of the commitment it resolved to.
                 if live_key != key {
                     if let Some(map) = val.as_object_mut() {
+                        map.insert("status".to_owned(), json!("replaced"));
                         map.insert(
                             "resolved_commitment".to_owned(),
                             json!(hex::encode(live_key)),

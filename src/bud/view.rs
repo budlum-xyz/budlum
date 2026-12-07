@@ -350,7 +350,7 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     resolved_key: &ObjectKey,
     network: &N,
-) -> Result<(ObjectRecord, Vec<VerifiedSymbol>, bool), ViewBudError> {
+) -> Result<(ObjectRecord, Vec<VerifiedSymbol>, Option<u64>), ViewBudError> {
     let view = registry
         .object_view(resolved_key)
         .ok_or(ViewBudError::UnknownObject)?;
@@ -422,13 +422,12 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
         ViewBudError::Pipeline(PipelineError::Fountain(FountainError::InvalidProfile)),
     )?;
     let seg_count = segmentation.count();
-    let mut verified_segments = 0u64;
+    let mut first_missing: Option<u64> = None;
     let mut collected = Vec::new();
     for seg in 0..seg_count {
-        let Some(batches) = per_segment_batches.get(&seg) else {
-            continue;
-        };
-        let Some(seg_len) = segmentation.len(seg) else {
+        let (Some(batches), Some(seg_len)) = (per_segment_batches.get(&seg), segmentation.len(seg))
+        else {
+            first_missing.get_or_insert(seg);
             continue;
         };
         let known = proven.get(&seg);
@@ -437,12 +436,13 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
                 || (roots.segments == 1 && segment_root_proven(&roots, seg, root, &[]))
         };
         let verified = isolate_verified_segment_symbols(seg, seg_len, (&record, &root_ok), batches);
-        if !verified.is_empty() {
-            verified_segments = verified_segments.saturating_add(1);
+        if verified.is_empty() {
+            first_missing.get_or_insert(seg);
+        } else {
             collected.extend(verified);
         }
     }
-    Ok((record, collected, verified_segments == seg_count))
+    Ok((record, collected, first_missing))
 }
 
 /// Collect symbols for every segment of `object` from `network`, querying
@@ -456,7 +456,9 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 ///
 /// # Errors
 ///
-/// [`ViewBudError::UnknownObject`] if `object` is not registered.
+/// [`ViewBudError::UnknownObject`] if `object` is not registered, or
+/// [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
+/// holder's reply rebuilt (after the confirmed predecessor, if any).
 pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     object: &ObjectKey,
@@ -465,18 +467,28 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     let (resolved_key, _) = registry
         .resolve_live_object(object)
         .ok_or(ViewBudError::UnknownObject)?;
-    let (record, collected, complete) =
-        collect_verified_for_live_key(registry, &resolved_key, network)?;
-    if !complete {
-        if let Some(fallback_key) = registry.pending_confirmed_fallback(&resolved_key) {
-            if let Ok((fb_record, fb_collected, true)) =
-                collect_verified_for_live_key(registry, &fallback_key, network)
-            {
-                return Ok((fb_record, fb_collected));
-            }
+    // A successor whose placement is not drawn yet has no holders to ask:
+    // like one whose holders do not serve it yet, it reads through its
+    // confirmed predecessor.
+    let missing = match collect_verified_for_live_key(registry, &resolved_key, network) {
+        Ok((record, collected, None)) => return Ok((record, collected)),
+        Ok((_, _, Some(segment))) => Some(segment),
+        Err(ViewBudError::UnknownObject) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(fallback_key) = registry.pending_confirmed_fallback(&resolved_key) {
+        if let Ok((fb_record, fb_collected, None)) =
+            collect_verified_for_live_key(registry, &fallback_key, network)
+        {
+            return Ok((fb_record, fb_collected));
         }
     }
-    Ok((record, collected))
+    // A segment no holder rebuilt cannot be decoded: say which, rather than
+    // hand on a set that only fails later.
+    Err(missing.map_or(
+        ViewBudError::UnknownObject,
+        ViewBudError::InsufficientNetworkSymbols,
+    ))
 }
 
 /// Client-side logical view (G4): reconstruct and verify public or grant-authorized
@@ -756,19 +768,21 @@ mod tests {
 
         assert_eq!(view_from_network(&reg, &key, None, &net).unwrap(), payload);
 
-        // When all shares are poisoned, collection returns no unverified
-        // symbols rather than leaking Byzantine bytes.
+        // When all shares are poisoned, collection names the segment it
+        // could not rebuild rather than leaking Byzantine bytes.
         for v in 10u8..17 {
             poison(&mut net, &reg, &key, &up, &[v; 32]);
         }
-        let (_, syms) = collect_symbols_full_then_mobile(&reg, &key, &net).unwrap();
         assert!(
-            syms.is_empty(),
+            matches!(
+                collect_symbols_full_then_mobile(&reg, &key, &net),
+                Err(ViewBudError::InsufficientNetworkSymbols(0))
+            ),
             "unverified Byzantine symbols must never leak out of collect_symbols_full_then_mobile"
         );
         assert!(matches!(
             view_from_network(&reg, &key, None, &net),
-            Err(ViewBudError::Pipeline(PipelineError::SegmentMissing(0)))
+            Err(ViewBudError::InsufficientNetworkSymbols(0))
         ));
     }
 

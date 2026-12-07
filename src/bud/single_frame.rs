@@ -175,6 +175,16 @@ pub fn object_from_single_frame(text: &str, meter: &mut Meter) -> Result<Object,
             "a non-canonical object",
         )));
     }
+    // A public object that stands alone carries the digest of its content,
+    // so a changed character decodes to bytes that no longer match it. The
+    // content is charged to the meter before it is decoded. A sealed object
+    // or a derivative is checked by whoever holds its key or its base.
+    if !object.header.is_sealed() && object.header.base.is_none() {
+        meter
+            .charge_bytes(object.header.content_len)
+            .map_err(|e| SingleFrameError::Object(Bof1Error::Budget(e)))?;
+        object.public_content().map_err(SingleFrameError::Object)?;
+    }
     Ok(object)
 }
 
@@ -242,8 +252,16 @@ mod tests {
 
     #[test]
     fn the_largest_single_frame_fills_a_version_40_symbol() {
+        // The header's length varints grow with the content, so the largest
+        // content is the frame less the header it actually gets.
         let header = Object::raw_public(b"").encode().unwrap().len();
-        let content = vec![0x5Au8; SINGLE_FRAME_MAX_BYTES - header];
+        let first = SINGLE_FRAME_MAX_BYTES - header;
+        let grown = Object::raw_public(&vec![0x5Au8; first])
+            .encode()
+            .unwrap()
+            .len()
+            - SINGLE_FRAME_MAX_BYTES;
+        let content = vec![0x5Au8; first - grown];
         let object = Object::raw_public(&content);
         assert_eq!(object.encode().unwrap().len(), SINGLE_FRAME_MAX_BYTES);
         let text = single_frame_text(&object).unwrap();
