@@ -37,6 +37,13 @@ evidence = "bud_core_is_open_on_testnet"
 gates = [
     "any_f_holders_can_disappear_and_the_object_still_decodes",
     "a_day_unseen_is_a_loss_and_the_repair_starts",
+    "a_published_object_joins_the_public_copy_of_the_same_content",
+    "half_an_hour_offline_loses_nothing",
+    "every_node_draws_the_same_placement",
+    "the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size",
+    "a_deleted_or_expired_object_can_be_uploaded_again_by_anyone",
+    "retired_sets_return_to_their_size_after_retention",
+    "the_same_file_sealed_twice_shares_no_field",
 ]
 
 [[feature]]
@@ -47,6 +54,8 @@ gates = [
     "pre_sealed_upload_rejects_public_or_truncated_bof1_and_accepts_real_sealed_bof1",
     "publish_and_reseal_change_visibility_the_way_they_say",
     "grant_rows_are_unlinkable_and_revoke_by_preimage",
+    "a_sealed_upload_shows_neither_its_kind_nor_its_name_nor_its_text",
+    "after_a_reseal_under_a_new_key_the_old_grant_holder_opens_nothing_new",
 ]
 
 [[feature]]
@@ -75,6 +84,8 @@ evidence = "key_release_board_is_open_on_testnet"
 gates = [
     "a_once_grant_is_released_by_the_board_once_and_pays_who_answered",
     "a_final_request_releases_the_key_and_one_lane_alone_does_not",
+    "selection_keeps_every_lane_below_the_threshold",
+    "a_seller_who_posts_a_wrong_key_is_slashed_and_the_buyer_refunded",
 ]
 
 [[feature]]
@@ -95,6 +106,7 @@ gates = [
     "a_catalog_seals_names_its_previous_version_and_opens_with_the_seed_alone",
     "guardians_rebuild_the_data_root_and_never_the_seed",
     "a_policy_account_spends_with_every_device_and_never_reuses_a_leaf",
+    "a_new_device_with_the_seed_finds_the_catalog_and_opens_every_object",
 ]
 
 [[feature]]
@@ -105,6 +117,10 @@ gates = [
     "a_burned_base_retires_through_a_successor_and_completes_on_its_lineage",
     "a_tampered_lineage_does_not_complete_a_retirement",
     "deleted_content_uploads_again_and_is_offered_as_a_base_again",
+    "a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back",
+    "sealed_content_is_never_offered_as_a_base",
+    "a_base_that_refuses_dependents_or_is_full_is_not_offered",
+    "a_retirement_past_its_deadline_stays_and_its_worker_hands_over",
 ]
 
 [[feature]]
