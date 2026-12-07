@@ -263,8 +263,20 @@ const BUDGETS: &[Budget] = &[
             Budget {
         file: "src/chain/blockchain.rs",
         lint: "clippy::too_many_arguments",
-        count: 4,
+        count: 2,
         reason: "the bridge lock, verified-mint and settlement evidence entry points, whose arguments are all required and none of which groups into a meaningful struct; the storage escrow wrappers that were here left when deal opening and repair acceptance became `StorageTx` transactions, and the evidence path arrived with the slashing work",
+    },
+    Budget {
+        file: "crates/budlum-types/src/ldf.rs",
+        lint: "clippy::ref_option",
+        count: 1,
+        reason: "a serde `with` helper for an optional digest: serde calls it with `&Option<T>`, so the signature is the contract, not a choice",
+    },
+    Budget {
+        file: "crates/budlum-types/src/ldf.rs",
+        lint: "clippy::trivially_copy_pass_by_ref",
+        count: 1,
+        reason: "a serde `with` helper writing a u128 as a decimal string: serde calls it with `&T`, so the signature is the contract, not a choice",
     },
     Budget {
         file: "src/cross_domain/bridge.rs",
@@ -319,12 +331,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::large_enum_variant",
         count: 1,
         reason: "the large variant is the common case; boxing it would allocate on the hot path to satisfy a size lint",
-    },
-    Budget {
-        file: "src/network/node.rs",
-        lint: "clippy::single_match",
-        count: 1,
-        reason: "a match kept single-armed on purpose because the other arms are coming and an if-let would have to be rewritten",
     },
     Budget {
         file: "src/network/proto_conversions.rs",
@@ -452,18 +458,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::type_complexity",
         count: 1,
         reason: "the test matrix row is the vector set itself; naming the tuple would hide which vector failed",
-    },
-    Budget {
-        file: "src/crypto/scheme.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the scheme registry row (id, lengths, family) mirrors the table format; an alias would add a second name for the same wire shape",
-    },
-    Budget {
-        file: "src/persistence/db.rs",
-        lint: "dead_code",
-        count: 1,
-        reason: "the cfg-gated reader exists for the on-disk format migration and no other cfg reaches it; removing it would strand rows written by the previous format",
     },
     Budget {
         file: "crates/uel-abi/tests/frames.rs",
