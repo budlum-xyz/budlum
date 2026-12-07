@@ -345,10 +345,28 @@ mod tests {
         }
     }
 
+    /// Eight operator records of fresh key sets, generated once per test
+    /// process and in parallel: a testnet lane A key is a full BPQS L5 tree,
+    /// and every test here draws from the same eight.
+    fn eight_records() -> &'static [OperatorRecord] {
+        static RECORDS: std::sync::OnceLock<Vec<OperatorRecord>> = std::sync::OnceLock::new();
+        RECORDS.get_or_init(|| {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| record(&ValidatorKeys::generate().expect("keys generate")))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a key set generates"))
+                    .collect()
+            })
+        })
+    }
+
     fn operators(n: usize) -> Vec<OperatorRecord> {
-        (0..n)
-            .map(|_| record(&ValidatorKeys::generate().expect("keys generate")))
-            .collect()
+        eight_records()[..n].to_vec()
     }
 
     #[test]
