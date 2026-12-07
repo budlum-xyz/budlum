@@ -291,7 +291,7 @@ impl TeeGates {
     }
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::primitives::WalletKeyPair;

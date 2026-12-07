@@ -335,6 +335,19 @@ mod tests {
             2,
             "the aggregation topics are scored at build time and joined on request"
         );
+        // The witness channel is scored at build time; `main.rs` joins it.
+        let witness = NODE_RS[at..]
+            .find("IdentTopic::new(crate::network::protocol::TOPIC_LDF_WITNESS).hash()")
+            .map(|offset| at + offset)
+            .expect("the witness channel must be scored");
+        assert!(
+            witness < scored,
+            "the witness channel is scored before the aggregation topics"
+        );
+        assert!(
+            include_str!("../main.rs").contains("protocol::TOPIC_LDF_WITNESS.to_string()"),
+            "the node must join the witness channel"
+        );
     }
 
     /// A sync request leaves this node over `/sync`, never over gossip.

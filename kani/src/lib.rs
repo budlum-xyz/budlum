@@ -256,57 +256,21 @@ pub fn merkle_rebuild_root_u64(
 }
 
 // ---------------------------------------------------------------------------
-// PQ signature length classification (mirrors `crypto::primitives`)
+// Locked dual finality quorum (mirrors `ldf::params::quorum`)
 // ---------------------------------------------------------------------------
 //
-// The bounded logic around signature verification is the length admissibility
-// check: a validator registration or an attestation either carries the length
-// the scheme demands or it is malformed before any signature arithmetic runs.
-// The three accepted signature lengths (Dilithium5, ML-DSA-65, ML-DSA-87) are
-// pairwise distinct, so a single length classifies a PQ signature
-// unambiguously. `budlum-core`'s `pq_signature_classification_matches_the_
-// kani_mirror` keeps the constants in step with `crypto::primitives`.
+// Both lanes finalise a checkpoint at `floor(2 total / 3) + 1` of their
+// weight, and governance decides by the same threshold. The scheme of a
+// signature is never inferred from its length (the `scheme-is-never-inferred`
+// gate), so the bounded logic worth proving on the finality path is this
+// threshold: it must be strictly more than two thirds and the smallest such
+// weight. `budlum-core`'s `ldf_quorum_matches_the_kani_mirror` keeps it in
+// step with `ldf::params::quorum`.
 
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set).
-pub const PQ_SIG_LEN_DILITHIUM5: usize = 4595;
-/// FIPS 204 ML-DSA-65 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_65: usize = 3309;
-/// FIPS 204 ML-DSA-87 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_87: usize = 4627;
-
-/// The PQ signature scheme a signature length identifies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqSigClass {
-    Dilithium5,
-    MlDsa65,
-    MlDsa87,
-    Unknown,
-}
-
-/// Classify a PQ signature length, mirroring `crypto::primitives::classify_pq_signature_len`.
+/// The quorum of a lane of `total` weight.
 #[must_use]
-pub fn classify_pq_signature_len(len: usize) -> PqSigClass {
-    if len == PQ_SIG_LEN_DILITHIUM5 {
-        PqSigClass::Dilithium5
-    } else if len == PQ_SIG_LEN_ML_DSA_65 {
-        PqSigClass::MlDsa65
-    } else if len == PQ_SIG_LEN_ML_DSA_87 {
-        PqSigClass::MlDsa87
-    } else {
-        PqSigClass::Unknown
-    }
-}
-
-/// Whether a signature length is acceptable for an expected scheme, mirroring
-/// `crypto::primitives::pq_signature_len_acceptable`.
-#[must_use]
-pub fn pq_signature_len_acceptable(len: usize, expected: PqSigClass) -> bool {
-    match expected {
-        PqSigClass::Dilithium5 => len == PQ_SIG_LEN_DILITHIUM5,
-        PqSigClass::MlDsa65 => len == PQ_SIG_LEN_ML_DSA_65,
-        PqSigClass::MlDsa87 => len == PQ_SIG_LEN_ML_DSA_87,
-        PqSigClass::Unknown => false,
-    }
+pub const fn ldf_quorum(total: u64) -> u64 {
+    (total as u128 * 2 / 3) as u64 + 1
 }
 
 // ---------------------------------------------------------------------------
@@ -559,9 +523,9 @@ pub fn split_uel_fee(base_fee_paid: u64, priority_fee_paid: u64) -> Option<(u64,
 mod proofs {
     use super::{
         allocate_capped_seats, bitmap_voted_stake, checked_add_frac_attos, checked_sub_frac_attos,
-        merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64, merkle_sibling_index,
-        penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM, FIXED_POINT_SCALE,
-        MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
+        ldf_quorum, merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64,
+        merkle_sibling_index, penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM,
+        FIXED_POINT_SCALE, MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
     };
 
     /// A slash can never take more stake than the member has.
@@ -1050,6 +1014,29 @@ mod proofs {
             voted + u128::from(stakes[pick]),
             "one more signer bit must add exactly that validator's stake"
         );
+    }
+
+    /// The LDF quorum is strictly more than two thirds of the lane and the
+    /// smallest weight that is: one unit less is at most two thirds. Two
+    /// quorums of one lane therefore always share more than a third.
+    #[kani::proof]
+    fn ldf_quorum_is_the_least_weight_above_two_thirds() {
+        let total: u64 = kani::any();
+        let q = ldf_quorum(total);
+        assert!(
+            u128::from(q) * 3 > u128::from(total) * 2,
+            "a quorum must be more than two thirds"
+        );
+        assert!(
+            u128::from(q - 1) * 3 <= u128::from(total) * 2,
+            "one unit less than a quorum must not be more than two thirds"
+        );
+        if total > 0 {
+            assert!(
+                u128::from(q) * 2 > u128::from(total) + u128::from(total) / 3,
+                "two quorums overlap in more than a third"
+            );
+        }
     }
 
     /// Fractional attoBUD addition and subtraction keep `frac_attos < 10^12`

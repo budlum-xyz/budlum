@@ -29,9 +29,82 @@ pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
     crate::consensus::merkle_tree::merkle_root(leaves, merkle_node_hash, merkle_odd_promote_hash)
 }
 
+/// The sorted-key Merkle root of a record: one leaf per `(field, key)` of
+/// every map-like top-level field and one per other top-level field, each
+/// leaf binding its field name, its key and the canonical JSON of its value,
+/// the leaves ordered by `(field, key)`. Unlike the digest of the whole
+/// encoded record, the root opens one entry with a path of logarithmic size.
+///
+/// # Errors
+///
+/// The serializer's message when the record cannot be encoded, or when it is
+/// not a record.
+pub fn sorted_key_root<T: serde::Serialize>(tag: &[u8], record: &T) -> Result<Hash32, String> {
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(record).map_err(|e| e.to_string())?
+    else {
+        return Err("a sorted-key root is taken over a record".into());
+    };
+    let leaf = |field: &str, key: &str, value: &serde_json::Value| -> Result<Hash32, String> {
+        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        let field_len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        let key_len = u64::try_from(key.len()).unwrap_or(u64::MAX);
+        Ok(hash_fields_bytes(&[
+            tag,
+            &field_len.to_le_bytes(),
+            field.as_bytes(),
+            &key_len.to_le_bytes(),
+            key.as_bytes(),
+            &bytes,
+        ]))
+    };
+    let mut leaves: std::collections::BTreeMap<(String, String), Hash32> =
+        std::collections::BTreeMap::new();
+    for (field, value) in fields {
+        match value {
+            serde_json::Value::Object(entries) if !entries.is_empty() => {
+                for (key, entry) in entries {
+                    let digest = leaf(&field, &key, &entry)?;
+                    leaves.insert((field.clone(), key), digest);
+                }
+            }
+            other => {
+                let digest = leaf(&field, "", &other)?;
+                leaves.insert((field, String::new()), digest);
+            }
+        }
+    }
+    Ok(merkle_root(&leaves.into_values().collect::<Vec<_>>()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(serde::Serialize)]
+    struct Record {
+        entries: std::collections::BTreeMap<String, u64>,
+        flag: bool,
+    }
+
+    #[test]
+    fn the_sorted_key_root_binds_every_entry_and_its_key() {
+        let mut record = Record {
+            entries: [("a".to_string(), 1), ("b".to_string(), 2)].into(),
+            flag: false,
+        };
+        let base = sorted_key_root(b"T", &record).expect("root");
+        assert_eq!(base, sorted_key_root(b"T", &record).expect("root"));
+        assert_ne!(base, sorted_key_root(b"U", &record).expect("root"));
+        record.entries.insert("b".into(), 3);
+        let changed = sorted_key_root(b"T", &record).expect("root");
+        assert_ne!(base, changed);
+        record.entries.remove("b");
+        record.entries.insert("c".into(), 3);
+        assert_ne!(changed, sorted_key_root(b"T", &record).expect("root"));
+        record.flag = true;
+        assert!(sorted_key_root(b"T", &7u64).is_err());
+    }
 
     #[test]
     fn root_is_deterministic() {

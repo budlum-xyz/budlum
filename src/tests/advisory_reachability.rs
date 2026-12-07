@@ -651,14 +651,13 @@ mod tests {
     fn waiver_must_name_a_crate_that_is_still_locked() {
         // advisory id -> the crate the entry exists for. Update both the toml
         // and this table when a waiver is added or retired.
-        const WAIVERS: [(&str, &str); 7] = [
+        const WAIVERS: [(&str, &str); 6] = [
             ("RUSTSEC-2025-0141", "bincode"),
             ("RUSTSEC-2025-0057", "fxhash"),
             ("RUSTSEC-2024-0384", "instant"),
             ("RUSTSEC-2024-0436", "paste"),
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
-            ("RUSTSEC-2026-0620", "curve25519-dalek"),
         ];
         let locks: [(&str, &str); 18] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
@@ -671,8 +670,8 @@ mod tests {
                 include_str!("../../crates/ai-inference/Cargo.lock"),
             ),
             (
-                "crates/bpqs/Cargo.lock",
-                include_str!("../../crates/bpqs/Cargo.lock"),
+                "crates/budl/Cargo.lock",
+                include_str!("../../crates/budl/Cargo.lock"),
             ),
             (
                 "crates/bud-codec/Cargo.lock",
@@ -762,14 +761,13 @@ mod tests {
                 include_str!("../../fuzz/osv-scanner.toml"),
             ),
         ];
-        const KNOWN: [&str; 7] = [
+        const KNOWN: [&str; 6] = [
             "RUSTSEC-2025-0141",
             "RUSTSEC-2025-0057",
             "RUSTSEC-2024-0384",
             "RUSTSEC-2024-0436",
             "RUSTSEC-2026-0173",
             "RUSTSEC-2026-0374",
-            "RUSTSEC-2026-0620",
         ];
         let mut ignored: Vec<String> = Vec::new();
         for (_, toml) in TOMLS {

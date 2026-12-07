@@ -26,13 +26,13 @@ pub struct PqSignatureEntry {
     pub pq_signature: Vec<u8>,
 }
 
-/// The disputed attestation an `InvalidDilithiumV1` proof carries.
+/// The disputed attestation an `InvalidPqSignatureV1` proof carries.
 ///
 /// Named rather than passed as three loose constructor fields, so
-/// `QcFaultProof::new_invalid_dilithium` stays under the argument limit
+/// `QcFaultProof::new_invalid_pq_signature` stays under the argument limit
 /// without a lint waiver.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct InvalidDilithiumEvidence {
+struct InvalidPqSignatureEvidence {
     pub pq_signature: Vec<u8>,
     pub merkle_proof: Vec<Vec<u8>>,
     pub leaf_index: u32,
@@ -51,7 +51,7 @@ pub struct QcFaultProof {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum QcProofKind {
-    InvalidDilithiumV1 {
+    InvalidPqSignatureV1 {
         pq_signature: Vec<u8>,
         merkle_proof: Vec<Vec<u8>>,
         leaf_index: u32,
@@ -507,7 +507,7 @@ impl QcBlob {
 
             if validator.pq_public_key.is_empty() {
                 return Err(format!(
-                    "Validator {} has no Dilithium public key",
+                    "Validator {} has no post-quantum public key",
                     validator.address
                 ));
             }
@@ -534,7 +534,7 @@ impl QcBlob {
             )
             .map_err(|e| {
                 format!(
-                    "Invalid Dilithium signature for validator {}: {}",
+                    "Invalid post-quantum signature for validator {}: {}",
                     validator.address, e
                 )
             })?;
@@ -605,13 +605,13 @@ impl QcBlob {
             .is_err()
             {
                 if let Ok(merkle_proof) = self.merkle_proof(leaf_index) {
-                    proofs.push(QcFaultProof::new_invalid_dilithium(
+                    proofs.push(QcFaultProof::new_invalid_pq_signature(
                         self.epoch,
                         self.checkpoint_height,
                         self.checkpoint_hash.clone(),
                         entry.validator_index,
                         entry.validator_address.clone(),
-                        InvalidDilithiumEvidence {
+                        InvalidPqSignatureEvidence {
                             pq_signature: entry.pq_signature.clone(),
                             merkle_proof,
                             leaf_index: leaf_index as u32,
@@ -635,16 +635,16 @@ impl QcFaultProof {
     /// by version instead of failing with a confusing root mismatch.
     pub const CURRENT_VERSION: u8 = 2;
 
-    /// Build an `InvalidDilithiumV1` fault proof around a disputed
+    /// Build an `InvalidPqSignatureV1` fault proof around a disputed
     /// attestation (the payload is one named value, not three
     /// loose arguments).
-    fn new_invalid_dilithium(
+    fn new_invalid_pq_signature(
         epoch: u64,
         checkpoint_height: u64,
         checkpoint_hash: String,
         validator_index: u32,
         validator_address: String,
-        evidence: InvalidDilithiumEvidence,
+        evidence: InvalidPqSignatureEvidence,
     ) -> Self {
         Self {
             version: Self::CURRENT_VERSION,
@@ -653,7 +653,7 @@ impl QcFaultProof {
             checkpoint_hash,
             validator_index,
             validator_address,
-            kind: QcProofKind::InvalidDilithiumV1 {
+            kind: QcProofKind::InvalidPqSignatureV1 {
                 pq_signature: evidence.pq_signature,
                 merkle_proof: evidence.merkle_proof,
                 leaf_index: evidence.leaf_index,
@@ -695,7 +695,7 @@ impl QcFaultProof {
     /// also carries the domain-tagged node combine, matching the
     /// tree the root was built with.
     pub fn verify_inclusion(&self, merkle_root: &str) -> Result<(), String> {
-        let QcProofKind::InvalidDilithiumV1 {
+        let QcProofKind::InvalidPqSignatureV1 {
             pq_signature,
             merkle_proof,
             leaf_index,
@@ -775,16 +775,16 @@ impl QcFaultProof {
             return Err("Empty checkpoint hash".into());
         }
         match &self.kind {
-            QcProofKind::InvalidDilithiumV1 {
+            QcProofKind::InvalidPqSignatureV1 {
                 pq_signature,
                 merkle_proof,
                 leaf_index,
             } => {
                 if pq_signature.is_empty() {
-                    return Err("Empty Dilithium signature".into());
+                    return Err("Empty post-quantum signature".into());
                 }
                 if pq_signature.len() > QC_WIRE_MAX_SIGNATURE {
-                    return Err("Dilithium signature exceeds maximum wire size".into());
+                    return Err("Post-quantum signature exceeds maximum wire size".into());
                 }
                 if merkle_proof.is_empty() && *leaf_index != 0 {
                     return Err("Empty merkle proof".into());
@@ -856,7 +856,7 @@ impl QcFaultProof {
         }
 
         match &self.kind {
-            QcProofKind::InvalidDilithiumV1 {
+            QcProofKind::InvalidPqSignatureV1 {
                 pq_signature,
                 leaf_index,
                 ..
@@ -882,7 +882,7 @@ impl QcFaultProof {
                     return Err("Fault proof validator address mismatch".into());
                 }
                 if validator.pq_public_key.is_empty() {
-                    return Err("Validator has no Dilithium public key".into());
+                    return Err("Validator has no post-quantum public key".into());
                 }
 
                 let message = pq_signing_message(
@@ -900,7 +900,7 @@ impl QcFaultProof {
                 )
                 .is_ok()
                 {
-                    return Err("Fault proof targets a valid Dilithium signature".into());
+                    return Err("Fault proof targets a valid post-quantum signature".into());
                 }
                 // A signature that does NOT verify is not evidence
                 // against the named validator. It is equally consistent with a
@@ -1069,6 +1069,104 @@ pub const fn qc_blob_max_bytes(validators: usize) -> usize {
     QC_HEADER_MAX_BYTES + validators * QC_ENTRY_MAX_BYTES
 }
 
+/// Slashing evidence of locked dual finality: the double signatures of the
+/// two hash-based lanes. Each variant carries the pair the LDF library checks
+/// and maps to one [`crate::ldf::slashing::OffenceKind`]; the unbacked and
+/// wrong-kind attestations are found by a challenge and by re-execution, not
+/// by a signature pair, and have no variant here.
+///
+/// WIRING: the evidence door of the node lands with the two lanes as the live
+/// finality path; until then [`LdfSlashEvidence::verify_and_record`] is the
+/// one entry, and it feeds the delayed slash queue of the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LdfSlashEvidence {
+    /// Two proposal signatures under one proposal leaf of the signing lane.
+    DoubleProposal(crate::ldf::vote::DoubleProposalEvidence),
+    /// Two vote openings under one vote leaf of the signing lane.
+    DoubleVote(crate::ldf::vote::DoubleVoteEvidence),
+    /// Two block locks for one `(height, round)` of the work lane.
+    DoubleLock(crate::ldf::lock::DoubleLockEvidence),
+    /// Two work-lane attestations for one checkpoint height.
+    DoubleAttestation(crate::ldf::attest::DoubleAttestationEvidence),
+    /// Two LMS signatures under one key and counter.
+    LmsCounterReuse(crate::crypto::lms::counter::DoubleUseEvidence),
+}
+
+/// The key an [`LdfSlashEvidence`] is checked against: the voter key of a
+/// signing-lane validator or the LMS key of a work-lane validator.
+#[derive(Debug, Clone, Copy)]
+pub enum LdfOffenderKey<'a> {
+    /// A signing-lane voter key.
+    Signing(&'a crate::ldf::vote::VoterKey),
+    /// A work-lane LMS key.
+    Work(&'a crate::crypto::lms::tree::PublicKey),
+}
+
+impl LdfSlashEvidence {
+    /// The offence the evidence proves.
+    #[must_use]
+    pub const fn offence(&self) -> crate::ldf::slashing::OffenceKind {
+        use crate::ldf::slashing::OffenceKind;
+        match self {
+            Self::DoubleProposal(_) => OffenceKind::DoubleProposal,
+            Self::DoubleVote(_) => OffenceKind::DoubleVote,
+            Self::DoubleLock(_) => OffenceKind::DoubleLock,
+            Self::DoubleAttestation(_) => OffenceKind::DoubleAttestation,
+            Self::LmsCounterReuse(_) => OffenceKind::LmsCounterReuse,
+        }
+    }
+
+    /// Check the evidence against the offender's key and return the slot it
+    /// was doubled in (a height, or the reused LMS counter), so one offence
+    /// is recorded once.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ldf::LdfError::NotEvidence`] when the pair does not conflict
+    /// or the key belongs to the other lane, and the signature errors.
+    pub fn verify(&self, key: LdfOffenderKey<'_>) -> Result<u64, crate::ldf::LdfError> {
+        use crate::ldf::LdfError;
+        match (self, key) {
+            (Self::DoubleProposal(e), LdfOffenderKey::Signing(k)) => e.check(k).map(|()| e.height),
+            (Self::DoubleVote(e), LdfOffenderKey::Signing(k)) => {
+                e.check(k).map(|_| e.opening_a.checkpoint_height)
+            }
+            (Self::DoubleLock(e), LdfOffenderKey::Work(k)) => e.check(k).map(|_| e.a.height),
+            (Self::DoubleAttestation(e), LdfOffenderKey::Work(k)) => {
+                e.check(k).map(|_| e.a.message.checkpoint_height)
+            }
+            (Self::LmsCounterReuse(e), LdfOffenderKey::Work(k)) => {
+                if e.public_key.as_slice() != k.to_bytes().as_slice() {
+                    return Err(LdfError::NotEvidence("the evidence names another LMS key"));
+                }
+                e.check().map(u64::from).map_err(LdfError::Lms)
+            }
+            _ => Err(LdfError::NotEvidence(
+                "the evidence is checked against the other lane's key",
+            )),
+        }
+    }
+
+    /// Check the evidence and record the slash in `queue`, to execute
+    /// `delay_epochs` after `epoch` (and not while a hash-signature alarm is
+    /// active). Returns whether the offence was new.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::verify`]; nothing is recorded then.
+    pub fn verify_and_record(
+        &self,
+        key: LdfOffenderKey<'_>,
+        offender: [u8; 32],
+        queue: &mut crate::ldf::slashing::SlashQueue,
+        epoch: u64,
+        delay_epochs: u64,
+    ) -> Result<bool, crate::ldf::LdfError> {
+        let slot = self.verify(key)?;
+        Ok(queue.record(offender, self.offence(), slot, epoch, delay_epochs))
+    }
+}
+
 /// Test-only attestation helper (production blobs come from the
 /// validators' own PQ signing paths).
 #[cfg(test)]
@@ -1089,6 +1187,51 @@ pub fn sign_attestation(
         validator_address,
         pq_signature: signature,
     })
+}
+
+#[cfg(test)]
+mod ldf_evidence_tests {
+    use super::*;
+    use crate::consensus::poh::ladder_seed;
+    use crate::ldf::lock::DoubleLockEvidence;
+    use crate::ldf::slashing::{OffenceKind, SlashQueue};
+    use crate::ldf::tests::{lock_for, work_member, CHAIN};
+
+    #[test]
+    fn a_double_lock_is_recorded_once_and_only_against_the_work_key() {
+        let mut leader = work_member(2);
+        let parent = ladder_seed(CHAIN, &[0; 32]);
+        let a = lock_for(&mut leader, 2, 0, b"header one", parent);
+        let b = lock_for(&mut leader, 2, 0, b"header two", parent);
+        let evidence = LdfSlashEvidence::DoubleLock(DoubleLockEvidence { a: a.clone(), b });
+        assert_eq!(evidence.offence(), OffenceKind::DoubleLock);
+        assert!(evidence.offence().is_hash_double_signature());
+
+        let mut queue = SlashQueue::default();
+        let key = LdfOffenderKey::Work(&leader.pk);
+        assert_eq!(
+            evidence.verify_and_record(key, [7; 32], &mut queue, 10, 2),
+            Ok(true)
+        );
+        assert_eq!(
+            evidence.verify_and_record(key, [7; 32], &mut queue, 11, 2),
+            Ok(false),
+            "one offence is recorded once"
+        );
+        assert!(queue.take_due(11, false).is_empty(), "the delay holds");
+        assert!(
+            queue.take_due(12, true).is_empty(),
+            "a hash alarm suspends it"
+        );
+        assert_eq!(queue.take_due(12, false).len(), 1);
+
+        let not_evidence = LdfSlashEvidence::DoubleLock(DoubleLockEvidence { a: a.clone(), b: a });
+        let mut queue = SlashQueue::default();
+        assert!(not_evidence
+            .verify_and_record(key, [7; 32], &mut queue, 10, 2)
+            .is_err());
+        assert!(queue.is_empty(), "a refused pair records nothing");
+    }
 }
 
 #[cfg(test)]
@@ -1517,13 +1660,13 @@ mod tests {
         let (snapshot, keys) = make_snapshot_with_pq_keys(1);
         let entries = make_signed_entries(&snapshot, &keys, "cp");
         let blob = QcBlob::new(snapshot.epoch, 100, "cp".into(), entries);
-        let proof = QcFaultProof::new_invalid_dilithium(
+        let proof = QcFaultProof::new_invalid_pq_signature(
             snapshot.epoch,
             100,
             "cp".into(),
             0,
             snapshot.validators[0].address.to_string(),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: blob.pq_signatures[0].pq_signature.clone(),
                 merkle_proof: blob.merkle_proof(0).unwrap(),
                 leaf_index: 0,
@@ -1643,7 +1786,7 @@ mod tests {
     fn qc_fault_proof_construction_and_verification_e2e() {
         let (snapshot, keys) = make_snapshot_with_pq_keys(2);
         let mut entries = make_signed_entries(&snapshot, &keys, "cp");
-        // Corrupt validator 1's dilithium signature so the blob
+        // Corrupt validator 1's post-quantum signature so the blob
         // Has a detectable broken entry.
         entries[1].pq_signature[0] ^= 0xAA;
         let blob = QcBlob::new(snapshot.epoch, 100, "cp".into(), entries);
@@ -1665,13 +1808,13 @@ mod tests {
 
     #[test]
     fn an_overlong_merkle_proof_is_refused_before_hashing() {
-        let proof = QcFaultProof::new_invalid_dilithium(
+        let proof = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "cp".into(),
             0,
             "addr".into(),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![1],
                 merkle_proof: vec![vec![0u8; 32]; MAX_MERKLE_PROOF_ELEMENTS + 1],
                 leaf_index: 0,
@@ -1964,13 +2107,13 @@ mod tests {
 
     #[test]
     fn qc_fault_proof_rejects_short_siblings_zero_root_and_high_index() {
-        let short_sibling = QcFaultProof::new_invalid_dilithium(
+        let short_sibling = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![vec![0xAA]],
                 leaf_index: 0,
@@ -1981,13 +2124,13 @@ mod tests {
             "1-byte Merkle sibling must be refused at validate()"
         );
 
-        let high_index = QcFaultProof::new_invalid_dilithium(
+        let high_index = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![vec![0x22; 32]],
                 leaf_index: 2,
@@ -1998,13 +2141,13 @@ mod tests {
             "leaf_index=2 with 1-step proof must be refused at validate()"
         );
 
-        let valid_shape = QcFaultProof::new_invalid_dilithium(
+        let valid_shape = QcFaultProof::new_invalid_pq_signature(
             1,
             100,
             "ab".repeat(32),
             0,
             "00".repeat(32),
-            InvalidDilithiumEvidence {
+            InvalidPqSignatureEvidence {
                 pq_signature: vec![0x11; 64],
                 merkle_proof: vec![],
                 leaf_index: 0,

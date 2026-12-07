@@ -1,12 +1,12 @@
-//! Dedicated Plonky3 STARK coprocessor chips for post-quantum signature
-//! aggregation (`BoundKeccakAir`, `NttButterflyAir`, and batch sponge proofs).
+//! Dedicated Plonky3 STARK coprocessor chips (`BoundKeccakAir`, the fold
+//! AIR and batch sponge proofs).
 //!
-//! WIRING: `budlum_core::aggregation::programs::chip_offload` drives these
-//! chips to offload `Keccak-f[1600]` and `ML-DSA-87` NTT butterflies out of
-//! the `BudZKVM` CPU trace.
+//! WIRING: `budlum_core::aggregation::programs::agg_merge_proof` and the
+//! `StarkBackend` of the node drive the Keccak and fold chips. No lattice
+//! arithmetic chip is kept: verifying a lattice signature inside the machine
+//! took about twelve million steps a signature and stopped being a target.
 
 pub mod batch;
 pub mod fib;
 pub mod fold;
 pub mod keccak;
-pub mod mldsa_ntt;

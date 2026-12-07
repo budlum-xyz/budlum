@@ -183,12 +183,18 @@ pub enum NetworkMessage {
     },
     /// `agg/frame`: a claim frame in its canonical encoding.
     AggFrame(Vec<u8>),
+    /// `ldf/witness`: an LDF sidecar (`crate::ldf::sidecar`) in its
+    /// canonical encoding: a vote opening, an epoch-end open blob or a deep
+    /// lock.
+    LdfSidecar(Vec<u8>),
 }
 
 /// Topic of the heavy objects on their way to the aggregators.
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
 /// Topic of the claim frames the aggregators publish.
 pub const TOPIC_AGG_FRAME: &str = "agg/frame";
+/// Topic of the LDF sidecars: the witness channel.
+pub const TOPIC_LDF_WITNESS: &str = "ldf/witness";
 /// Most bytes of the envelope in an `agg/object` message: the header and
 /// the largest payload the wire decodes.
 pub const MAX_AGG_OBJECT_BYTES: usize = 64 + crate::aggregation::chain::WIRE_OBJECT_BYTES;
@@ -1411,6 +1417,27 @@ mod tests {
         assert!(!NetworkMessage::wire_is_handshake(&frame));
         assert!(!NetworkMessage::wire_is_handshake(&[]));
         assert!(!NetworkMessage::wire_is_handshake(&[0xff, 0xff]));
+    }
+
+    #[test]
+    fn an_ldf_sidecar_travels_canonically_and_an_empty_one_is_refused() {
+        let opening = crate::ldf::vote::VoteOpening {
+            epoch: 1,
+            checkpoint_height: 10,
+            voter: 3,
+            phase: crate::ldf::vote::VotePhase::Prevote,
+            signature: vec![9; 16],
+        };
+        let sidecar = crate::ldf::sidecar::Sidecar::opening(45261, opening)
+            .encode()
+            .expect("sidecar");
+        let bytes = NetworkMessage::LdfSidecar(sidecar.clone()).to_bytes();
+        match NetworkMessage::from_bytes_validated(&bytes).expect("validated") {
+            NetworkMessage::LdfSidecar(back) => assert_eq!(back, sidecar),
+            other => panic!("unexpected message {other:?}"),
+        }
+        let empty = NetworkMessage::LdfSidecar(Vec::new()).to_bytes();
+        assert!(NetworkMessage::from_bytes_validated(&empty).is_err());
     }
 
     #[test]

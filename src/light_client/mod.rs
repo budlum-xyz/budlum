@@ -294,8 +294,9 @@ pub enum TrustMode {
     /// The validator majority: the trusted set's finality certificates (BLS
     /// and ML-DSA-65 QC) and, across set changes, the handoff chain.
     Committee,
-    /// The Budlum anchor key ledger: the last PQ anchor and the root seal.
-    Anchor,
+    /// The deep lock chain: the hourly deep lock followed through the
+    /// bridge rule (`crate::ldf::deep_lock::LightClient`).
+    DeepLock,
 }
 
 impl TrustMode {
@@ -304,7 +305,9 @@ impl TrustMode {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::Committee => "committee mode: trusts a two-thirds majority of the validator set",
-            Self::Anchor => "anchor mode: trusts the Budlum anchor key ledger",
+            Self::DeepLock => {
+                "deep lock mode: trusts the chain of deep locks from its first record"
+            }
         }
     }
 }
@@ -2246,7 +2249,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2258,6 +2260,16 @@ mod tests {
             proven_height: 10,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
@@ -2318,7 +2330,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: height,
@@ -2330,6 +2341,16 @@ mod tests {
             proven_height: 0,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
@@ -2462,7 +2483,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2474,6 +2494,16 @@ mod tests {
             proven_height: 10,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
@@ -2662,7 +2692,6 @@ mod tests {
             replay_nonce_root: [0x50; 32],
             proposer: None,
             settlement_finality_root: [0x60; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 25,
@@ -2674,6 +2703,16 @@ mod tests {
             proven_height: 25,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         let hub_root = global_header.calculate_hash_bytes();
         state.global_header_summary = hub_root;
@@ -3271,7 +3310,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -3283,6 +3321,16 @@ mod tests {
             proven_height: 0,
             ulp_domains_root: state.settlement.ulp_domains_root(),
             finality_certificate_root: Some(cert.certificate_digest),
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();

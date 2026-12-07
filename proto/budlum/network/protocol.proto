@@ -308,8 +308,10 @@ message ProtoValidatorCommission {
 
 message ProtoConsensusKeyRegistration {
     string scheme_id = 1;
-    // Retired: this carried an sr25519 VRF key. Leader election is the hash
-    // chain; a registration that still fills this field is refused.
+    // Burned: this carried the slot VRF key of the removed sr25519 VRF
+    // election. The field stays in the schema so the wire form does not
+    // move; leader election is the hash chain, and a registration that
+    // still fills this field is refused.
     bytes vrf_public_key = 2 [deprecated = true];
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
@@ -524,6 +526,8 @@ message ProtoBlockHeader {
     uint64 nonce = 10;
     uint64 epoch = 11;
     uint64 slot = 12;
+    // The leader-chain eligibility output and proof (the reveal). The wire
+    // names predate the leader chain and stay so the schema does not move.
     bytes vrf_output = 13;
     bytes vrf_proof = 14;
     string validator_set_hash = 15;
@@ -543,6 +547,9 @@ message ProtoBlockHeader {
     // Hash of the claim frame of the block. Empty when the block carries no
     // frame.
     bytes frame_hash = 22;
+    // The LDF fields of the header (proposal commitment, parent-lock digest,
+    // ladder tip, lane flags, next lane sets), bincode. Empty when absent.
+    bytes ldf_fields = 23;
 }
 
 // The seats whose precommits for `checkpoint` the proposer collected. The
@@ -569,6 +576,8 @@ message ProtoBlock {
     string tx_root = 13;
     uint64 epoch = 14;
     uint64 slot = 15;
+    // The leader-chain eligibility output and proof, under the wire names
+    // they had before the leader chain (see ProtoBlockHeader).
     bytes vrf_output = 16;
     bytes vrf_proof = 17;
     string validator_set_hash = 18;
@@ -591,6 +600,11 @@ message ProtoBlock {
     // The claim frame in its canonical encoding. Empty when the block
     // carries none.
     bytes claim_frame = 26;
+    // The LDF fields of the header, bincode. Empty when absent.
+    bytes ldf_fields = 27;
+    // The parent block's lock (the body side of the lock rule), bincode.
+    // Empty for a provisional block or before the lanes run.
+    bytes parent_lock = 28;
 }
 
 
@@ -750,7 +764,13 @@ message ProtoNetworkMessage {
         ProtoFinalityCertResponse finality_cert_response = 27;
         ProtoAggObject agg_object = 28;
         ProtoAggFrame agg_frame = 29;
+        ProtoLdfSidecar ldf_sidecar = 30;
     }
+}
+
+// ldf/witness: an LDF sidecar in its canonical encoding.
+message ProtoLdfSidecar {
+    bytes sidecar = 1;
 }
 
 // agg/object: a heavy object on its way to the aggregators with the

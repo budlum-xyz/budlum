@@ -30,7 +30,7 @@ fn window<'a>(src: &'a str, anchor: &str, len: usize) -> &'a str {
 }
 
 /// A slot whose round-0 election is empty must be able to re-roll.
-/// The round is part of the VRF seed (a fresh draw per round), and the round
+/// The round is part of the leader seed (a fresh draw per round), and the round
 /// ladder is priced by the parent's timestamp and capped.
 #[test]
 fn leader_round_rerolls_seed_and_ladder_is_capped() {
@@ -211,10 +211,7 @@ fn role_bond_is_additive_and_rpc_doors_are_refused() {
 
 /// Closed proposals are dropped after a
 /// retention window, so `GovernanceState::proposals` and the governance root
-/// stay bounded. (The `bpqs::EpochWindow` half is `u32::try_from` in
-/// `crates/bpqs/src/epoch.rs::epoch_of`, outside this crate's test target.)
-/// One proposer cannot hold more than 8
-/// active proposals.
+/// stay bounded. One proposer cannot hold more than 8 active proposals.
 #[test]
 fn closed_proposals_are_pruned_and_slots_are_capped() {
     use crate::core::governance::{GovernanceState, ProposalType};
@@ -223,7 +220,7 @@ fn closed_proposals_are_pruned_and_slots_are_capped() {
 
     let mut gov = GovernanceState::default();
     let first = gov.create_proposal(proposer, param(), 0, 10).unwrap();
-    gov.find_proposal_mut(first).unwrap().finalize(100, 67, 10);
+    gov.find_proposal_mut(first).unwrap().finalize(100, 0, 10);
     assert_eq!(
         gov.proposals.len(),
         1,

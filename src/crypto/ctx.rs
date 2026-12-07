@@ -32,12 +32,6 @@ pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
 pub const QC_V2: &[u8] = b"BDLM/QC/V2";
 /// Handoff Certificate.
 pub const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
-/// Anchor.
-pub const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
-/// Root Seal.
-pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
-/// Cold committee.
-pub const COLD_V1: &[u8] = b"BDLM/COLD/V1";
 /// Evidence.
 pub const EVIDENCE_V2: &[u8] = b"BDLM/EVIDENCE/V2";
 /// Snapshot manifest.
@@ -47,7 +41,7 @@ pub const POA_V2: &[u8] = b"BDLM/POA/V2";
 /// Storage deal and channel.
 pub const STORAGE_V2: &[u8] = b"BDLM/STORAGE/V2";
 /// Pollen.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 /// Identity registry.
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
@@ -56,14 +50,12 @@ pub const PEER_V1: &[u8] = b"BDLM/PEER/V1";
 /// Recovery key (SLH-DSA).
 pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// Election commitment record.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
-/// Reseal certificate.
-pub const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
 /// Release signature.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
 
 /// V5 user transaction (ML-DSA-87 alone). Devnet only: `TxV7` replaces it.
@@ -112,6 +104,34 @@ pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
 
+/// Locked dual finality: a signing-lane proposal signature (BUDL).
+pub const LDF_PROPOSAL_V1: &[u8] = b"BDLM/LDF_PROPOSAL/V1";
+/// Locked dual finality: a signing-lane prevote or precommit (BUDL).
+pub const LDF_VOTE_V1: &[u8] = b"BDLM/LDF_VOTE/V1";
+/// Locked dual finality: a work-lane block lock (LMS).
+pub const LDF_LOCK_V1: &[u8] = b"BDLM/LDF_LOCK/V1";
+/// Locked dual finality: a work-lane checkpoint attestation (LMS).
+pub const LDF_ATTEST_V1: &[u8] = b"BDLM/LDF_ATTEST/V1";
+/// A hash-based key era handover message.
+/// WIRING: the signing-lane key era handover signs under it once keys rotate on chain.
+pub const KEY_ERA_V1: &[u8] = b"BDLM/KEY_ERA/V1";
+/// Account transaction under an `AuthPolicy` (`TxV9`).
+pub const TX_V9: &[u8] = b"BDLM/TX/V9";
+
+/// The context strings of locked dual finality and the account policy path.
+/// They ride inside hash-based signatures (BUDL, LMS) and the policy
+/// message, not inside FIPS 204 or FIPS 205 signatures, and are registered
+/// here so the whole separation surface reads in one place.
+/// WIRING: the LDF certificate context; the node signs under it once it runs both lanes.
+pub const LDF: &[&[u8]] = &[
+    LDF_PROPOSAL_V1,
+    LDF_VOTE_V1,
+    LDF_LOCK_V1,
+    LDF_ATTEST_V1,
+    KEY_ERA_V1,
+    TX_V9,
+];
+
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
     TX_V7,
@@ -119,9 +139,6 @@ pub const TABLE: &[&[u8]] = &[
     BLOCK_V6,
     QC_V2,
     HANDOFF_V1,
-    ANCHOR_V2,
-    SEAL_V1,
-    COLD_V1,
     EVIDENCE_V2,
     SNAPSHOT_V2,
     POA_V2,
@@ -132,13 +149,12 @@ pub const TABLE: &[&[u8]] = &[
     RECOVERY_V1,
     HCLE_V1,
     CANARY_V1,
-    RESEAL_V1,
     RELEASE_V1,
 ];
 
 /// Registered extras for signing surfaces that exist today and have no row in
 /// table.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const EXTRAS: &[&[u8]] = &[
     TX_V5,
     TX_V6,
@@ -160,7 +176,7 @@ pub const EXTRAS: &[&[u8]] = &[
 /// Whether `ctx` is a registered context string.
 #[must_use]
 pub fn is_registered(ctx: &[u8]) -> bool {
-    TABLE.contains(&ctx) || EXTRAS.contains(&ctx)
+    TABLE.contains(&ctx) || EXTRAS.contains(&ctx) || LDF.contains(&ctx)
 }
 
 #[cfg(test)]
@@ -170,7 +186,7 @@ mod tests {
     #[test]
     fn ctx_strings_are_unique_ascii_and_short() {
         let mut seen: Vec<&[u8]> = Vec::new();
-        for ctx in TABLE.iter().chain(EXTRAS.iter()) {
+        for ctx in TABLE.iter().chain(EXTRAS.iter()).chain(LDF.iter()) {
             assert!(!ctx.is_empty(), "an empty context is never registered");
             assert!(ctx.len() <= MAX_CONTEXT_LEN);
             assert!(ctx.starts_with(b"BDLM/"));
@@ -180,7 +196,11 @@ mod tests {
             assert!(!seen.contains(ctx), "duplicate context string");
             seen.push(ctx);
         }
-        assert_eq!(TABLE.len(), 20, "section 6.5 lists twenty contexts");
+        assert_eq!(
+            TABLE.len(),
+            16,
+            "section 6.5 keeps sixteen contexts: the anchor, Root Seal, cold committee and reseal rows are retired"
+        );
     }
 
     #[test]
@@ -188,6 +208,8 @@ mod tests {
         assert!(is_registered(TX_V7));
         assert!(is_registered(TX_V5));
         assert!(!is_registered(b""));
-        assert!(!is_registered(b"BDLM/TX/V9"));
+        assert!(is_registered(TX_V9));
+        assert!(is_registered(LDF_LOCK_V1));
+        assert!(!is_registered(b"BDLM/TX/V10"));
     }
 }

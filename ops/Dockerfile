@@ -55,9 +55,9 @@ COPY crates/note-packing/ ./crates/note-packing/
 COPY crates/uel-abi/ ./crates/uel-abi/
 COPY crates/budlum-types/ ./crates/budlum-types/
 COPY crates/bud-codec/ ./crates/bud-codec/
-# Optional feature-gated research crate (`bpqs-research`); path dependencies
-# must exist in the build context even when their feature is off.
-COPY crates/bpqs/ ./crates/bpqs/
+# BUDL, the hash-based signature of the signing lane and of account device
+# keys: a path dependency of the node.
+COPY crates/budl/ ./crates/budl/
 # The BIP-39 wordlist is compiled straight into the wallet crate
 # (`mod bip39_wordlist` in `crates/wallet-core/src/lib.rs`), so a context
 # without the crate cannot build the node's wallet feature at all: the

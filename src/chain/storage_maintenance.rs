@@ -57,7 +57,7 @@ pub(crate) fn apply(state: &mut AccountState, block: &Block) -> Result<(), Strin
     }
     let epoch = epoch_for(block.chain_id, block.index);
     accrue_operator_rewards(state, epoch);
-    issue_challenges(state, block.chain_id, epoch, &block.vrf_output);
+    issue_challenges(state, block.chain_id, epoch, &block.eligibility_output);
     finalize_missed_challenges(state, epoch)?;
     let swept_challenges = state.storage_registry.prune_settled_challenges(epoch);
     if swept_challenges > 0 {
@@ -147,21 +147,21 @@ pub(crate) fn accrue_operator_rewards(state: &mut AccountState, epoch: u64) -> (
 }
 
 /// Open a retrieval challenge for every active deal whose interval elapsed
-/// this epoch. The byte range comes from the block's VRF output, folded with
-/// the deal and shard identity; a block without VRF entropy (a `PoW` or `PoA`
+/// this epoch. The byte range comes from the block's eligibility output, folded with
+/// the deal and shard identity; a block without eligibility entropy (a `PoW` or `PoA`
 /// block) issues none rather than fall back to arithmetic a prover could
 /// precompute. Returns the number of challenges opened.
 pub(crate) fn issue_challenges(
     state: &mut AccountState,
     chain_id: u64,
     epoch: u64,
-    vrf_output: &[u8],
+    eligibility_output: &[u8],
 ) -> u32 {
     // Sample the full small shard, then one sixty-fourth of a larger one,
     // between 4 KiB and 64 KiB.
     const MIN_CHALLENGE_RANGE_BYTES: u64 = 4 * 1024;
     const MAX_CHALLENGE_RANGE_BYTES: u64 = 64 * 1024;
-    if vrf_output.is_empty() {
+    if eligibility_output.is_empty() {
         return 0;
     }
     let active: Vec<(
@@ -251,7 +251,7 @@ pub(crate) fn issue_challenges(
             manifest_id.as_bytes(),
             shard_id.as_bytes(),
             &epoch.to_le_bytes(),
-            vrf_output,
+            eligibility_output,
         ]);
         let [e0, e1, e2, e3, e4, e5, e6, e7, ..] = entropy;
         let byte_start = u64::from_le_bytes([e0, e1, e2, e3, e4, e5, e6, e7]) % range_count;

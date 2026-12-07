@@ -67,6 +67,9 @@ const CALLS: &[(&str, Class)] = &[
     ("consensus_domains_with_garden", Read),
     ("credit_development_account", DevnetOnly),
     ("decode_bud3_paid_content", Read),
+    // The deep-lock archive is node-local: it keeps sidecars the LDF ledger
+    // already bound and changes nothing in the state.
+    ("deep_lock_object", Read),
     ("domain_commitments_with_garden", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
@@ -105,6 +108,7 @@ const CALLS: &[(&str, Class)] = &[
     ("last_block", Read),
     ("produce_block", BlockPath),
     ("receive_frame", NodeLocal),
+    ("receive_ldf_sidecar", NodeLocal),
     ("receive_object", NodeLocal),
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),

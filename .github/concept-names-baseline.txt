@@ -6,7 +6,7 @@ Anaç|0|0
 Atlas|6|49
 Budscan|0|0
 D-Web Passport|9|78
-DeEd|0|0
+DeEd|1|1
 Developer OS|0|0
 Filiz (faucet)|0|0
 Filiz (leader election)|0|0
@@ -21,8 +21,8 @@ Living Threshold|6|16
 Mikoriza|19|65
 Mobile Self|10|69
 PUL|11|74
-Pollen|62|672
-Regeneration|26|106
+Pollen|62|667
+Regeneration|24|103
 Sera|0|0
 Tarif|51|1408
 Universal Gateway|4|7

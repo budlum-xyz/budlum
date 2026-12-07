@@ -54,7 +54,7 @@ value moves between domains without trusting an intermediary.
 | --- | --- |
 | **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A settlement layer that verifies *any* domain's finality proof and records the result in one global header. |
 | **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | Value does not travel as an opaque payload that a relayer vouches for. An object stays under the rule of the chain it was born on and moves with the evidence of that chain's finality; the receiving side verifies the evidence, holds the route to its domain's value ceiling, and refuses all cross-domain value while a hash break is proven. |
-| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures alongside a post-quantum scheme (ML-DSA-65 by default - FIPS 204 NIST final; legacy Dilithium5 available only for migration). <!-- claim:L-FINALITY-01 --> |
+| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Locked dual finality (LDF), in the tree as a library: a checkpoint is final only with two thirds plus one of the weight of each of two validator lanes, a classical BLS12-381 aggregate together with hash-based signatures (BUDL on the signing lane, LMS on the work lane). No lattice signature sits in finality and proof compression is off. It is not yet the finality path of a running network. <!-- claim:L-LDF-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
 | **Unverifiable off-chain compute.** AI output presented as fact with nothing behind it. | An in-tree zkVM (BudZero) that produces and verifies Plonky3 STARK proofs for registered proof-required models bound to chain, model architecture, weights digest, and sender context ([status details](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -124,7 +124,7 @@ signs both.
 Locked dual finality asks for more: a second lane with its own validators and its own
 mechanism, each lane locked to the other, and a header that is final only when both agree. Its
 decision rules are in the tree as checked functions
-([`src/settlement/locked_dual_finality.rs`](src/settlement/locked_dual_finality.rs)) and the
+([`src/ldf/`](src/ldf)) and the
 certificate that carries its record is specified in
 [`docs/standards/03-finality-certificate-and-inclusion-proof.md`](docs/standards/03-finality-certificate-and-inclusion-proof.md).
 No block carries a second lane yet, so no header is final under those rules. Until launch gate
@@ -196,7 +196,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | [`src/core/`](src/core) | Accounts, blocks, transactions, chain config, genesis |
 | [`src/mempool/`](src/mempool) | Admission control and cheap pre-signature rejection |
 | [`src/network/`](src/network) | libp2p stack, wire protocol, peer scoring and bans |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, Dilithium / ML-DSA, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (account component only), SLH-DSA (root key), BUDL ([`crates/budl`](crates/budl)), LMS, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: split public/operator listeners, auth, per-IP quota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` supply, burn schedule, vesting, validator rewards |
 
@@ -288,13 +288,13 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push   # fmt + clippy, p
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `pq-ml-dsa` | OK | FIPS 204 ML-DSA (NIST final) - ML-DSA-65 validator signatures (`ml-dsa`). Scheme is written into genesis; a node whose build disagrees with the chain refuses to start |
 | `p2p-mdns` | - | Devnet-only local peer discovery. Deliberately excluded from release builds so mDNS advisories stay unreachable |
 
-`cargo build --all-features` is **expected to build**: pq-dilithium took the mutually
-exclusive pair with it (304cfe8), so the remaining backends coexist. CI's feature canary
-(`cargo check --all-features`) fails the build when a feature combination breaks, so the
-guard cannot silently rot.
+No feature selects a signature backend. Every scheme the chain reads is always compiled,
+and the scheme table written into genesis decides which of them are live, so two builds
+of one chain cannot disagree about a signature. `cargo build --all-features` is
+**expected to build**; CI's feature canary (`cargo check --all-features`) fails the build
+when a feature combination breaks, so the guard cannot silently rot.
 
 ---
 
@@ -334,7 +334,12 @@ must first complete the launch gate (its evidence ledger is [docs/audit/LAUNCH_G
 ceremony and public endpoint deployment. For a local rehearsal:
 
 - **Create a wallet:** `bud wallet create --key-file ./secrets/wallet.json`
-  (ML-DSA-87, 24 words; choose a password).
+  (24 words; choose a password). The command line wallet holds an ML-DSA-87 key under
+  that seed. The account policy ([`src/crypto/auth_policy.rs`](src/crypto/auth_policy.rs))
+  defines the default profile, a classical key, a hash-based device key and an
+  ML-DSA-87 component, with an SLH-DSA root key that can be kept apart from the daily
+  seed; the command line wallet does not write a policy account yet. **One seed does
+  not protect against theft:** whoever holds the words holds every key derived from them.
 - **Request BUD only after the faucet challenge client is built and
   tested against a running node:** the configured grant is 100 BUD. The source
   implements `budlum-faucet request --url http://127.0.0.1:28600 --address
@@ -369,9 +374,11 @@ in-node cross-chain relay worker (validators run it too), keeps full storage and
 public listener.
 
 > [!IMPORTANT]
-> **Mainnet validators must sign through PKCS#11.** Disk-backed `ValidatorKeys`, BLS and
-> ML-DSA key material sitting in a file, are rejected on the mainnet profile. This is not
-> advisory; the node refuses to start.
+> **Validator keys under locked dual finality:** a signing-lane validator registers a BLS
+> key and a BUDL key; a work-lane validator registers an LMS key. Whether mainnet
+> requires hardware for them is decided at the external audit, and nothing here claims
+> it does. The mainnet profile refuses disk-backed `ValidatorKeys` today; the node
+> refuses to start.
 
 ### Operating
 
@@ -506,10 +513,13 @@ claim is made anywhere in this repository.
 ## Project status
 
 **Quantum security, current rung (I-0):** Budlum approaches the quantum threat with a complete plan. Every layer has a defined solution, a metric and a completion gate. The Budlum wallet core signs today with NIST FIPS 204 ML-DSA-87. <!-- claim:S-I0 -->
+Budlum finality is designed to rest on the hash-based signatures of two separate validator lanes. Their security is designed to reduce to the second-preimage resistance of two different hash families. The reduction has not been written or audited. <!-- claim:L-LDF-02 -->
+Budlum does not claim to be secure against quantum computers. It states which part rests on which assumption and which part is still unproven. <!-- claim:L-CLAIMS-01 -->
+Locked dual finality has no public testnet or mainnet evidence and no external audit; its design record is [`docs/pq/LDF_DESIGN.md`](docs/pq/LDF_DESIGN.md). <!-- claim:L-LDF-01 -->
 The register of claims, the evidence behind each and the rung each one needs is [`docs/pq/CLAIMS.md`](docs/pq/CLAIMS.md); only the sentence of the rung that has been reached is used.
 
 **In-tree implementation and tests, not public-testnet certification:** Consensus
-engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, domain adapters,
+engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, the locked dual finality library <!-- claim:L-LDF-01 -->, domain adapters,
 bridge code, stake registry, BudZero prover, B.U.D. storage modules, BNS names,
 marketplace and SocialFi modules, EVM chain adapter, tokenomics, snapshots and
 relayer intents exist in the repository. Their presence is **not** proof that

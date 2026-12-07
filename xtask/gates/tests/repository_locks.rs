@@ -30,7 +30,7 @@ fn standalone_workspaces_pin_release_hardening() {
         "xtask/gates/Cargo.toml",
         "xtask/release/Cargo.toml",
         "xtask/tools/Cargo.toml",
-        "crates/bpqs/Cargo.toml",
+        "crates/budl/Cargo.toml",
         "crates/note-packing/Cargo.toml",
     ] {
         let text = read(manifest);
@@ -103,7 +103,7 @@ fn workflows_and_dependabot_are_current() {
         "/budzero",
         "/fuzz",
         "/crates/ai-inference",
-        "/crates/bpqs",
+        "/crates/budl",
         "/crates/budlum-explorer",
         "/crates/note-packing",
         "/crates/wallet-core",

@@ -68,6 +68,7 @@ pub fn encode_batch(statements: &[BatchStatement]) -> Vec<u8> {
 }
 
 /// Pads `bytes` with Keccak `pad10*1` into 136-byte (17-lane) rate blocks.
+/// exposed for: provers that pad a batch before the bound Keccak chip.
 #[must_use]
 pub fn pad_rate_blocks(bytes: &[u8]) -> Vec<[u64; 17]> {
     let mut padded = bytes.to_vec();

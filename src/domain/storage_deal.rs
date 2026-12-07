@@ -5957,7 +5957,6 @@ mod tests {
     /// has seen Alice's key can register a commit under her address - and by
     /// registering first, lock her out of her own object, since a second
     /// commit under a different body is refused.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_confidential_commit_is_refused_when_nothing_signed_it() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -6087,7 +6086,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_signed_grant_opens_only_the_object_it_names() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -6194,7 +6192,6 @@ mod tests {
     /// Measured with a real ML-DSA-87 signature, because a grant the registry
     /// refused must not move the root either: the assertion below is about the
     /// accepted row, and the refusal case has its own test.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn an_issued_view_grant_reaches_the_registry_root() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -6241,7 +6238,6 @@ mod tests {
 
     /// A captured issue authorisation cannot be replayed after the
     /// grant is revoked, and a signature made for another chain is refused.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_captured_grant_authorisation_cannot_be_replayed() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -6324,7 +6320,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_grant_is_revoked_only_by_a_signed_revocation() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -7144,7 +7139,6 @@ mod tests {
     /// Both registries are filled by a key that actually signs, because the
     /// owner recorded is the one derived from the signing key; two different
     /// speakers means two different keys, not two typed addresses.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_confidential_commit_changes_the_registry_root() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -7199,42 +7193,6 @@ mod tests {
             after,
             other_registry.root(),
             "the recorded owner must reach the root"
-        );
-    }
-
-    /// Without a verifier nothing can prove an owner, so nothing is recorded
-    /// and the root holds. Fail-closed is the point: a build that cannot check
-    /// signatures must not write an owner nobody proved into the state root.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    #[test]
-    fn a_confidential_commit_is_refused_so_the_root_holds() {
-        use crate::storage::{
-            ConfidentialBodyCommit, ConfidentialProofKind, ContentCipher, ContentEncryption,
-        };
-
-        let mut reg = StorageRegistry::new();
-        let m = ContentManifest::from_bytes_sliced(b"classic private body bytes!!", 8).unwrap();
-        reg.register_manifest(&m);
-        let before = reg.root();
-        let commit = ConfidentialBodyCommit::new(
-            m.manifest_id,
-            ContentEncryption::ClientSide(ContentCipher::Aes256Gcm),
-            [4u8; 32],
-            ConfidentialProofKind::HybridZkTee,
-        )
-        .unwrap();
-        let auth = crate::storage::GrantAuthorization {
-            owner_key: [9u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
-            signature: vec![1, 2, 3, 4],
-        };
-        assert!(
-            reg.register_confidential_commit(commit, &auth).is_err(),
-            "a commit whose owner signed nothing must be refused"
-        );
-        assert_eq!(
-            before,
-            reg.root(),
-            "a refused commit must not move the state root"
         );
     }
 
@@ -11231,7 +11189,6 @@ mod demand_driven_replication_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn confidential_commit_refuses_three_edition_manifest() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -11278,7 +11235,6 @@ mod demand_driven_replication_tests {
         assert!(err.contains("Three") || err.contains("recipe"), "got {err}");
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn confidential_commit_accepts_classic_encrypted_body() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -11355,40 +11311,6 @@ mod demand_driven_replication_tests {
             reg.confidential_owners.get(&m.manifest_id).copied(),
             Some(owner)
         );
-    }
-
-    /// Without the ML-DSA verifier nothing can prove an authorisation, so a
-    /// commit is refused rather than registered on trust. The gate must fail
-    /// closed: a build that cannot check signatures must not accept any.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    #[test]
-    fn confidential_commit_fails_closed_without_a_verifier() {
-        use crate::storage::{
-            ConfidentialBodyCommit, ConfidentialProofKind, ContentCipher, ContentEncryption,
-        };
-
-        let m = ContentManifest::from_bytes_sliced(b"classic private body bytes!!", 8).unwrap();
-        let mut reg = StorageRegistry::new();
-        reg.register_manifest(&m);
-        let commit = ConfidentialBodyCommit::new(
-            m.manifest_id,
-            ContentEncryption::ClientSide(ContentCipher::Aes256Gcm),
-            [4u8; 32],
-            ConfidentialProofKind::HybridZkTee,
-        )
-        .unwrap();
-        let auth = crate::storage::GrantAuthorization {
-            owner_key: [9u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
-            signature: vec![1, 2, 3, 4],
-        };
-        let err = reg
-            .register_confidential_commit(commit, &auth)
-            .expect_err("a build without a verifier must register nothing");
-        assert!(
-            err.contains("authorization"),
-            "the refusal must name the authorisation, got {err}"
-        );
-        assert!(reg.get_confidential_commit(&m.manifest_id).is_none());
     }
 
     /// A slot the object lost, not a slot it never had.

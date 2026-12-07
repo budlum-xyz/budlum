@@ -3,8 +3,8 @@
 //! `PoSpace` requires miners to commit balanced Merkle storage plots and answer
 //! deterministic slot challenges by opening the challenged leaf against the
 //! registered `plot_id` (Merkle root). Every produced block carries a
-//! hash-covered Merkle opening witness in `vrf_proof` and a challenge-bound
-//! response digest in `vrf_output`. Both `validate_block` and
+//! hash-covered Merkle opening witness in `eligibility_proof` and a challenge-bound
+//! response digest in `eligibility_output`. Both `validate_block` and
 //! `fork_choice_score` fail closed: any unregistered producer, unregistered
 //! `plot_id`, mismatched `size_bytes`, wrong challenged leaf index, or invalid
 //! Merkle opening is rejected (`score = 0`).
@@ -342,34 +342,36 @@ struct DecodedSpaceWitness {
 }
 
 fn decode_pospace_witness(block: &Block) -> Result<DecodedSpaceWitness, ConsensusError> {
-    if block.vrf_proof.len() < POSPACE_WITNESS_HEADER_LEN || block.vrf_output.len() != 32 {
+    if block.eligibility_proof.len() < POSPACE_WITNESS_HEADER_LEN
+        || block.eligibility_output.len() != 32
+    {
         return Err(ConsensusError(
             "PoSpace block missing challenge-bound Merkle space proof".into(),
         ));
     }
-    let Some(magic) = block.vrf_proof.get(0..8) else {
+    let Some(magic) = block.eligibility_proof.get(0..8) else {
         return Err(ConsensusError("PoSpace proof header truncated".into()));
     };
     if magic != POSPACE_WITNESS_MAGIC {
         return Err(ConsensusError("PoSpace proof magic mismatch".into()));
     }
     let plot_id: [u8; 32] = block
-        .vrf_proof
+        .eligibility_proof
         .get(8..40)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoSpace proof plot_id truncated".into()))?;
     let challenge: [u8; 32] = block
-        .vrf_proof
+        .eligibility_proof
         .get(40..72)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoSpace proof challenge truncated".into()))?;
     let size_bytes_arr: [u8; 8] = block
-        .vrf_proof
+        .eligibility_proof
         .get(72..80)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoSpace proof size_bytes truncated".into()))?;
     let tree_depth = block
-        .vrf_proof
+        .eligibility_proof
         .get(80)
         .copied()
         .ok_or_else(|| ConsensusError("PoSpace proof tree_depth missing".into()))?;
@@ -379,17 +381,17 @@ fn decode_pospace_witness(block: &Block) -> Result<DecodedSpaceWitness, Consensu
         ));
     }
     let leaf_index_arr: [u8; 8] = block
-        .vrf_proof
+        .eligibility_proof
         .get(81..89)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoSpace proof leaf_index truncated".into()))?;
     let leaf_value: [u8; 32] = block
-        .vrf_proof
+        .eligibility_proof
         .get(89..121)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoSpace proof leaf_value truncated".into()))?;
     let expected_len = POSPACE_WITNESS_HEADER_LEN + usize::from(tree_depth) * 32;
-    if block.vrf_proof.len() != expected_len {
+    if block.eligibility_proof.len() != expected_len {
         return Err(ConsensusError(
             "PoSpace proof Merkle sibling list length mismatch".into(),
         ));
@@ -398,14 +400,14 @@ fn decode_pospace_witness(block: &Block) -> Result<DecodedSpaceWitness, Consensu
     for idx in 0..usize::from(tree_depth) {
         let start = POSPACE_WITNESS_HEADER_LEN + idx * 32;
         let sib: [u8; 32] = block
-            .vrf_proof
+            .eligibility_proof
             .get(start..start + 32)
             .and_then(|s| s.try_into().ok())
             .ok_or_else(|| ConsensusError("PoSpace sibling truncated".into()))?;
         siblings.push(sib);
     }
     let response: [u8; 32] = block
-        .vrf_output
+        .eligibility_output
         .as_slice()
         .try_into()
         .map_err(|_| ConsensusError("PoSpace proof response must be 32 bytes".into()))?;
@@ -667,8 +669,8 @@ impl ConsensusEngine for PoSpaceEngine {
         let leaf_idx = challenged_leaf_index(&plot.plot_id, &challenge, plot.tree_depth);
         let proof = open_plot_merkle_leaf(leaves, leaf_idx)?;
         let response = compute_leaf_bound_response(&plot.plot_id, &challenge, &proof);
-        block.vrf_output = response.to_vec();
-        block.vrf_proof = encode_pospace_witness(
+        block.eligibility_output = response.to_vec();
+        block.eligibility_proof = encode_pospace_witness(
             &plot.plot_id,
             &challenge,
             plot.size_bytes,
@@ -979,9 +981,9 @@ mod tests {
             .validate_block(&block, &[], &AccountState::new())
             .is_err());
 
-        // Corrupting a single bit of the Merkle leaf in vrf_proof MUST fail.
+        // Corrupting a single bit of the Merkle leaf in eligibility_proof MUST fail.
         let mut forged = block.clone();
-        forged.vrf_proof[90] ^= 0x01;
+        forged.eligibility_proof[90] ^= 0x01;
         forged.hash = forged.calculate_hash();
         assert!(verifier
             .validate_block(&forged, &[], &AccountState::new())
@@ -1048,7 +1050,7 @@ mod tests {
 
         // Registered plot lying about its size_bytes scores 0.
         let mut inflated = chain_small[0].clone();
-        inflated.vrf_proof[72..80].copy_from_slice(&999_000_000_u64.to_le_bytes());
+        inflated.eligibility_proof[72..80].copy_from_slice(&999_000_000_u64.to_le_bytes());
         inflated.hash = inflated.calculate_hash();
         assert_eq!(observer.fork_choice_score(&[inflated]), 0);
 

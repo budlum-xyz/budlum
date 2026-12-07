@@ -60,7 +60,7 @@ pub const SIGNATURE_VERSION_V7: u32 = 7;
 /// First byte of a V7 recovery witness. A composite key blob starts with
 /// its encoding version (1); the recovery witness starts with 2, so the two
 /// forms are told apart by an explicit byte, never by a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const V7_WITNESS_RECOVERY: u8 = 2;
 /// The composite multi-signature form.
 ///
@@ -71,16 +71,16 @@ pub const V7_WITNESS_RECOVERY: u8 = 2;
 /// and each revealed key must hash to a leaf of the set. `from` commits to the
 /// suite, the threshold, the sorted leaves and the recovery key digest, which
 /// travels in `signer_public_key` (32 bytes).
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const SIGNATURE_VERSION_V8: u32 = 8;
 /// The explicit profile id of V8 authorizations. Missing or different ids are
 /// refused; the verifier never infers the profile from a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const COMPOSITE_MULTISIG_SCHEME_ID: &str = "composite-0001-multisig-v1";
 /// The most owner signatures one V8 transaction carries. Each entry is about
 /// 7.3 KB (composite key and signature), which keeps the transaction under
 /// `MAX_TX_SIZE`.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const MAX_V8_SIGNERS: usize = 16;
 /// Explicit wire/profile identifier for V6 authorizations. The feature gate
 /// selects whether this verifier exists; this identifier selects the exact
@@ -92,11 +92,9 @@ pub const MAX_V8_SIGNERS: usize = 16;
 /// door lands; until then the account-identity absorb in this file pins it.
 pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 
-/// Wire-level owner/signature cap for V6 threshold authorizations, kept
-/// available even when the `wallet-ml-dsa` verifier backend is disabled.
+/// Wire-level owner/signature cap for V6 threshold authorizations.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
 
-#[cfg(feature = "wallet-ml-dsa")]
 const _: [(); MAX_V6_THRESHOLD_OWNERS] =
     [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
 
@@ -498,6 +496,31 @@ pub struct ConsensusKeyRegistration {
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     pub pq_public_key: Vec<u8>,
+}
+
+impl ConsensusKeyRegistration {
+    pub fn validate(&self, validator: Address, chain_id: u64) -> Result<(), String> {
+        if self.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1 {
+            return Err(format!(
+                "Expected BLS scheme {}, got {}",
+                crate::chain::finality::BLS_SCHEME_RFC9380_V1,
+                self.scheme_id
+            ));
+        }
+        let entry = crate::chain::finality::ValidatorEntry {
+            address: validator,
+            stake: 0,
+            bls_public_key: self.bls_public_key.clone(),
+            pop_signature: self.pop_signature.clone(),
+            pq_public_key: self.pq_public_key.clone(),
+        };
+        if !crate::chain::finality::verify_pop(&entry, chain_id) {
+            return Err("BLS public key or RFC 9380 proof of possession is invalid".into());
+        }
+        crate::crypto::primitives::PqKeyPair::validate_public_key(&self.pq_public_key)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -986,7 +1009,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 
 /// The domain tag of a witness hash.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
 
 impl TxWitness {
@@ -1278,7 +1301,7 @@ impl Transaction {
     /// The zero-recipient constructor remains the compatibility form for
     /// bytecode-only calls. A non-zero `to` is an explicit application identity
     /// and enables the testnet application revenue split at block settlement.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     #[must_use]
     pub fn new_contract_call_to(
         from: Address,
@@ -1485,7 +1508,6 @@ impl Transaction {
     /// post-quantum transaction. The 2592-byte public key is attached so the
     /// verifier can check both the ML-DSA-87 signature and that `from` is the
     /// V2 address derived from the key.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
         let pubkey = keypair.public_key_bytes();
         let expected_from = keypair.address();
@@ -1519,7 +1541,6 @@ impl Transaction {
     ///
     /// If the caller supplies fewer signatures than the threshold the transaction is produced but
     /// does not verify; silently filling the gap would make the threshold meaningless.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v6(
         &mut self,
         owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
@@ -2239,25 +2260,6 @@ impl Transaction {
         }
     }
 
-    /// V6 verification: the owner set must hold the address and the threshold must be met.
-    ///
-    /// There are two separate gates and both are required. The first is **binding**:
-    /// `from` must be the address derived from the supplied set and threshold. Without it
-    /// an attacker who collects valid signatures could associate their own set
-    /// with somebody else's address. The second is **authority**:
-    /// the signatures are verified one by one through `MultisigPolicy`, a repeated owner
-    /// does not count twice, and a transaction below the threshold is refused.
-    /// Without `wallet-ml-dsa` the ML-DSA-87 verifier is not compiled.
-    ///
-    /// In that configuration V6 **fails closed**: a signature that cannot be verified cannot be
-    /// accepted. Letting a version pass silently would mean spending without a signature.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    fn verify_v6(&self, _registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        debug!("V6 requires the wallet-ml-dsa backend; refusing fail-closed");
-        false
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
     fn verify_v6(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
         use crate::account_abstraction::threshold_mldsa::{
             MultisigPolicy, OwnerSignature, MAX_THRESHOLD_OWNERS,
@@ -3037,9 +3039,6 @@ mod tests {
     /// A V4 (Ed25519) signature verifies only against `from` read as an
     /// Ed25519 public key; a V5 account's `from` is a key hash, so no V4
     /// signature spends it.
-    // `WalletKeyPair` only exists with the (default-on) `wallet-ml-dsa`
-    // feature; without it this test does not compile.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_v4_signature_cannot_spend_a_v5_account() {
         let wallet = crate::crypto::primitives::WalletKeyPair::generate();
@@ -7902,7 +7901,6 @@ mod v29_signing_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     mod v6 {
         use super::*;
         use crate::crypto::primitives::{WalletKeyPair, ML_DSA_87_PUBLIC_KEY_LEN};

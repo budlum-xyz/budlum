@@ -434,7 +434,7 @@ pub fn register_relayed_cross_domain_on_state(
             .observed(message.source_domain)
             .quantum_class()
             .unwrap_or_else(|| {
-                crate::settlement::pq_anchor::domain_quantum_class(&source_domain.kind)
+                crate::settlement::domains::domain_quantum_class(&source_domain.kind)
             }),
     );
     if message.source_quantum_class != derived {

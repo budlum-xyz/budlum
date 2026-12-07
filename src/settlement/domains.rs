@@ -195,7 +195,7 @@ fn deliver_message(
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind))
+                .unwrap_or_else(|| domain_quantum_class(&domain.kind))
         });
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
@@ -308,6 +308,23 @@ pub enum CommitmentOutcome {
     /// The commitment contradicted the domain's committed history and the
     /// domain was frozen. The reason names the conflict.
     Frozen(String),
+}
+
+/// The quantum class of one domain by its consensus kind: the composite
+/// classical plus post-quantum blocks of `PoS`, BFT and `PoA` are lattice based,
+/// proof of work and zk proofs are hash based, and a kind the node cannot
+/// assess counts as classical (the weakest reading, never the strongest).
+#[must_use]
+pub const fn domain_quantum_class(
+    kind: &crate::domain::ConsensusKind,
+) -> crate::crypto::facts::QuantumClass {
+    use crate::crypto::facts::QuantumClass;
+    use crate::domain::ConsensusKind;
+    match kind {
+        ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::PoA => QuantumClass::Lattice,
+        ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
+        _ => QuantumClass::Classical,
+    }
 }
 
 /// The shape rules every domain registration passes, genesis bootstrap

@@ -544,12 +544,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "budlum-bpqs"
-version = "0.1.0"
+name = "budlum-budl"
+version = "0.2.0"
 dependencies = [
- "cmov",
  "keccak",
- "sha3 0.12.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -564,7 +563,7 @@ dependencies = [
  "bud-node",
  "bud-proof",
  "bud-vm",
- "budlum-bpqs",
+ "budlum-budl",
  "budlum-note-packing",
  "budlum-types",
  "budlum-uel-abi",

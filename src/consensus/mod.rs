@@ -35,7 +35,7 @@ pub const MAX_PAST_BLOCK_TIME_MS: u128 = 2 * 60 * 60 * 1000;
 pub const MIN_BLOCK_INTERVAL_MS: u128 = 1000;
 /// How many leader-election rounds one slot may run.
 ///
-/// A slot with no elected leader used to stall forever: the VRF seed had no
+/// A slot with no elected leader used to stall forever: the leader seed had no
 /// retry term, so every retry tick drew the same (empty) result. A round term
 /// in the seed re-rolls the election, and the round threshold multiplier
 /// widens eligibility geometrically, so a slot fills after a bounded number

@@ -28,7 +28,7 @@ mod consensus_round_tests {
     use crate::core::block::Block;
     use crate::crypto::primitives::ValidatorKeys;
 
-    /// A state holding exactly one fully consensus-ready validator (real VRF,
+    /// A state holding exactly one fully consensus-ready validator (real leader chain,
     /// BLS + `PoP` and PQ keys), so validation reaches the round logic instead of
     /// failing at the key checks.
     fn ready_validator_state(keys: &ValidatorKeys) -> (AccountState, Address) {
@@ -403,7 +403,7 @@ mod consensus_round_tests {
             .expect("leader chain")
             .reveal_for_remaining(remaining)
             .expect("reveal");
-        block.vrf_output = crate::consensus::hash_chain_election::eligibility_output(
+        block.eligibility_output = crate::consensus::hash_chain_election::eligibility_output(
             &address.0,
             &reveal,
             &seed,
@@ -411,7 +411,7 @@ mod consensus_round_tests {
             block.slot,
         )
         .to_vec();
-        block.vrf_proof = reveal.to_vec();
+        block.eligibility_proof = reveal.to_vec();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -496,10 +496,10 @@ mod consensus_round_tests {
         genesis.hash = genesis.calculate_hash();
         let mut first = Block::new(1, genesis.hash.clone(), vec![]);
         // Epoch 1 is the randomness window epoch 3 reads, and a source block
-        // above genesis must carry the VRF transcript of its producer.
+        // above genesis must carry the eligibility transcript of its producer.
         first.producer = Some(address);
-        first.vrf_output = [0x11; 32].to_vec();
-        first.vrf_proof = vec![0x22];
+        first.eligibility_output = [0x11; 32].to_vec();
+        first.eligibility_proof = vec![0x22];
         first.hash = first.calculate_hash();
         let parents = vec![genesis, first];
         let parent = parents[1].clone();
@@ -514,9 +514,9 @@ mod consensus_round_tests {
             let seed = engine
                 .calculate_seed_with_chain(block.chain_id, 3, 3, 0, &parents)
                 .expect("seed derivation succeeds");
-            block.vrf_output =
+            block.eligibility_output =
                 eligibility_output(&address.0, &reveal, &seed, block.chain_id, 3).to_vec();
-            block.vrf_proof = reveal.to_vec();
+            block.eligibility_proof = reveal.to_vec();
             block.sign(&keys.sig_key);
             block
         };

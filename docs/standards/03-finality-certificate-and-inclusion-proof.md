@@ -162,7 +162,7 @@ in group 0 with their own guarantees, echoes in strictly increasing `domain_id`,
 groups numbered in order of first appearance, a grade that follows from the
 groups, both break counts equal to 2, and a population equal to the number of
 distinct groups. The production source is
-`src/settlement/locked_dual_finality.rs`.
+`src/ldf/grade.rs` (`CoFinality::for_checkpoint`).
 
 `established_count`, `pending_count`, `refuted_count` are the **bucket sizes**, not a
 total. The folded guarantee is the `meet` (weakest link) of every `Established` row, in
@@ -319,11 +319,12 @@ weakest-link reversibility, `quantum_posture` and fault tolerance.
 
 ### 10.5 Where the rules live
 
-`src/settlement/locked_dual_finality.rs` holds every rule of this part that can be
-decided from values: `check_ldf_certificate` (10.1), `check_lane_independence` (10.1
-item 4 and one address per lane), `check_header_succession` (10.2 for `ldf_root`,
-`prev_ldf_root`, `final_height` and `finality_policy_id`), the genesis policy table and
-`check_policy` (10.3), and `CoFinality::derive`, which groups echoes by intersecting
+`src/ldf/` holds every rule of this part that can be decided from values:
+`src/ldf/grade.rs` (lane independence, `CoFinality::for_checkpoint`, the genesis
+policy table), and `src/settlement/global_block.rs` (`HeaderChainError` for
+`ldf_root`, `prev_ldf_root`, `final_height` and `finality_policy_id` succession).
+A merge-level policy check in `src/settlement/merge_rule.rs` is marked
+`WIRING: unwired`. `CoFinality::for_checkpoint` groups echoes by intersecting
 registered members, derives the grade from those groups and counts collateral once per
 group. The epoch-transition fields, `echo_root` and `sidecar_hash` are not yet in the
 header, and no lane produces a tally yet; until both exist, no header in the tree is

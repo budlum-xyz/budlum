@@ -10,7 +10,15 @@ pub fn histogram_seconds_from_u64(seconds: u64) -> f64 {
 }
 
 /// The `kind` label of every quantum alarm kind, in the order the alarm lists them.
-const QUANTUM_ALARM_KIND_LABELS: [&str; 3] = ["lattice_break", "hash_sig_break", "hash_break"];
+const QUANTUM_ALARM_KIND_LABELS: [&str; 7] = [
+    "lattice_break",
+    "slh_dsa_break",
+    "budl_break",
+    "lms_break",
+    "shake_keccak_break",
+    "sha2_break",
+    "proof_break",
+];
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -1339,8 +1347,12 @@ impl Metrics {
             .set(i64::try_from(alarm.solved_count()).unwrap_or(i64::MAX));
         for (label, kind) in QUANTUM_ALARM_KIND_LABELS.into_iter().zip([
             AlarmKind::LatticeBreak,
-            AlarmKind::HashSigBreak,
-            AlarmKind::HashBreak,
+            AlarmKind::SlhDsaBreak,
+            AlarmKind::BudlBreak,
+            AlarmKind::LmsBreak,
+            AlarmKind::ShakeKeccakBreak,
+            AlarmKind::Sha2Break,
+            AlarmKind::ProofBreak,
         ]) {
             self.quantum_alarm_kinds
                 .with_label_values(&[label])

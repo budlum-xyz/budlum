@@ -37,16 +37,16 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// The domain tag at the front of every message representative.
 ///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const COMPOSITE_TAG: &[u8] = b"BDLM_COMPOSITE_SIG_V1";
 /// The version byte of the key and signature encodings.
 ///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const ENCODING_VERSION: u8 = 1;
 /// Ed25519 public key length.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 /// Ed25519 signature length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 /// Ed25519 seed length.
 pub const ED25519_SEED_LEN: usize = 32;
@@ -782,43 +782,5 @@ mod tests {
             0x80, 0xf8, 0x43, 0x4a,
         ]);
         assert_eq!(m, expected);
-    }
-
-    #[test]
-    fn composite_slh_dsa_emergency_suite_round_trips_once_activated() {
-        let keys =
-            CompositeKeypair::from_seeds(SuiteId::EMERGENCY_VALIDATOR, &[12u8; 48], &[13u8; 32])
-                .unwrap();
-        let pk = keys.public_key().unwrap();
-        let mut registry = SchemeStatusRegistry::genesis();
-        assert_eq!(
-            keys.sign_in(&registry, ctx::BLOCK_V6, PAYLOAD, &RND).err(),
-            Some(CompositeError::SuiteNotSignable(
-                SuiteId::EMERGENCY_VALIDATOR
-            ))
-        );
-        registry
-            .transition_scheme(
-                SchemeId::SLH_DSA_SHAKE_128S,
-                SchemeStatus::Active,
-                TransitionSource::CanaryAlarm,
-            )
-            .unwrap();
-        registry
-            .transition_suite(
-                SuiteId::EMERGENCY_VALIDATOR,
-                SchemeStatus::Active,
-                TransitionSource::CanaryAlarm,
-            )
-            .unwrap();
-        let sig = keys
-            .sign_in(&registry, ctx::BLOCK_V6, PAYLOAD, &RND)
-            .unwrap();
-        assert_eq!(sig.encode().len(), 3 + 7856 + 64);
-        assert_eq!(
-            verify_in(&registry, &pk, ctx::BLOCK_V6, PAYLOAD, &sig),
-            Ok(())
-        );
-        assert!(verify_in(&registry, &pk, ctx::BLOCK_V6, b"other", &sig).is_err());
     }
 }

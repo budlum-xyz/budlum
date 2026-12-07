@@ -117,6 +117,14 @@ pub enum ChainCommand {
     ),
     /// A frame from `agg/frame`.
     AggFrame(Vec<u8>, oneshot::Sender<Result<bool, String>>),
+    /// A sidecar from the witness channel (`ldf/witness`).
+    LdfSidecar(Vec<u8>, oneshot::Sender<Result<bool, String>>),
+    /// The archived deep lock at a height: the content id and the bytes of
+    /// its open B.U.D. object.
+    DeepLockObject(
+        u64,
+        oneshot::Sender<Option<(crate::storage::bud3::content_id::ContentId, Vec<u8>)>>,
+    ),
     /// One tick of the aggregator; the answer is the frames to publish.
     AggTick(oneshot::Sender<Vec<Vec<u8>>>),
     AddTransactionBundle(
@@ -839,6 +847,30 @@ impl ChainHandle {
         let _ = self.tx.send(ChainCommand::AggFrame(frame, tx)).await;
         rx.await
             .unwrap_or_else(|_| Err("chain actor is not running".into()))
+    }
+
+    /// Hand a sidecar from the witness channel to the chain. Returns
+    /// whether it was kept.
+    ///
+    /// # Errors
+    ///
+    /// Why the sidecar was never valid.
+    pub async fn submit_ldf_sidecar(&self, sidecar: Vec<u8>) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::LdfSidecar(sidecar, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| Err("chain actor is not running".into()))
+    }
+
+    /// The archived deep lock at `height`: the content id and the bytes of
+    /// its open B.U.D. object.
+    pub async fn deep_lock_object(
+        &self,
+        height: u64,
+    ) -> Option<(crate::storage::bud3::content_id::ContentId, Vec<u8>)> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::DeepLockObject(height, tx)).await;
+        rx.await.ok().flatten()
     }
 
     /// One tick of the aggregator: the encoded frames to publish on
@@ -1739,8 +1771,8 @@ impl ChainHandle {
         rx.await.unwrap_or(serde_json::Value::Null)
     }
 
-    /// The latest Root Seal height and the latest verified anchor at or below
-    /// `live`.
+    /// The latest deep lock height and the latest verified LDF certificate at
+    /// or below `live`.
     pub async fn pq_sealed_heights(&self, live: u64) -> (Option<u64>, Option<u64>) {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -3213,6 +3245,12 @@ impl ChainActor {
                 }
                 ChainCommand::AggFrame(frame, res_tx) => {
                     let _ = res_tx.send(self.blockchain.receive_frame(&frame));
+                }
+                ChainCommand::LdfSidecar(sidecar, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.receive_ldf_sidecar(&sidecar));
+                }
+                ChainCommand::DeepLockObject(height, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.deep_lock_object(height));
                 }
                 ChainCommand::AggTick(res_tx) => {
                     let _ = res_tx.send(self.blockchain.aggregation_tick());

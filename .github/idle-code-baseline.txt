@@ -133,7 +133,6 @@ crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RestRequest
 crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RetryPolicy
 crates/ai-inference/crates/ai-integrations/src/ws.rs	enum	ConnState
 crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	is_killed
-crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	trigger
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	KillSignal
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	SessionTracker
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	WsConfig
@@ -196,7 +195,6 @@ crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_hash_failure
 crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_rejected_closed_loop
 crates/ai-inference/crates/ai-serve/src/health.rs	struct	HealthSnapshot
 crates/ai-inference/crates/ai-tune/src/lock.rs	fn	lock_output
-crates/ai-inference/crates/ai-tune/src/lock.rs	fn	verify_lock
 crates/ai-inference/crates/ai-tune/src/lock.rs	struct	OutputLock
 crates/ai-inference/crates/ai-tune/src/plan.rs	enum	TuneMethod
 crates/ai-inference/crates/ai-tune/src/plan.rs	fn	assert_example_range
@@ -444,7 +442,6 @@ src/consensus/poa.rs	fn	with_authorities
 src/consensus/pos.rs	fn	add_checkpoint
 src/consensus/pos.rs	fn	calculate_seed_with_chain
 src/consensus/pos.rs	fn	chain_honours_checkpoint
-src/consensus/pos.rs	fn	check_vrf_threshold
 src/consensus/pos.rs	fn	epoch_randomness_from_chain
 src/consensus/pos.rs	fn	last_checkpoint
 src/consensus/pos.rs	fn	verify_evidence
@@ -571,7 +568,6 @@ src/crypto/pkcs11.rs	fn	validate_mechanism_id
 src/crypto/pkcs11.rs	fn	validate_vendor_mechanism
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapabilities
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapability
-src/crypto/primitives.rs	const	PQ_DILITHIUM5_SIGNATURE_LEN
 src/crypto/primitives.rs	const	PQ_ML_DSA_65_SIGNATURE_LEN
 src/crypto/primitives.rs	enum	KeyBackend
 src/crypto/primitives.rs	fn	devnet_default
@@ -915,7 +911,6 @@ src/storage/generated.rs	fn	generator_commitment_tag
 src/storage/lifecycle.rs	enum	StorageLifecycleError
 src/storage/lifecycle.rs	fn	can_transition_to
 src/storage/lifecycle.rs	fn	is_terminal
-src/storage/lifecycle.rs	fn	transition
 src/storage/living_threshold.rs	const	ACCESS_HALF_LIFE_EPOCHS
 src/storage/living_threshold.rs	const	HYSTERESIS_SIXTEENTHS
 src/storage/living_threshold.rs	const	MAX_CPU_NANOS_PER_BYTE

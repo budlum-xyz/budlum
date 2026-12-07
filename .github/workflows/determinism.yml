@@ -177,7 +177,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
+          # `--lib`: the digest test lives in the library's test target, the
+          # binary the step above already built. Without it cargo also builds
+          # every other test target and the doctests under the release
+          # profile (fat LTO, one codegen unit), which on a macOS runner ran
+          # past the job timeout before the digest was printed.
+          cargo test --release --lib -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
           grep -E "^CONSENSUS_DIGEST=[0-9a-f]{64}$" digest-${{ matrix.os }}.txt \
             | tail -1 | cut -d= -f2 > digest-${{ matrix.os }}.hex
           test -s digest-${{ matrix.os }}.hex

@@ -77,24 +77,70 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
 /// protocol decision that replaces the hash does.
 #[must_use]
 pub fn cross_domain_value_open(alarm: &QuantumAlarmState) -> bool {
-    !alarm.has(AlarmKind::HashBreak)
+    !alarm.hash_alarm()
 }
 
-/// The signature schemes a broken family takes with it.
+/// The signature schemes a broken family takes with it. The LDF domain
+/// itself is never among them: an alarm lowers the guarantee record, it
+/// never opens finality to one lane.
 #[must_use]
 pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
     if alarm.has(AlarmKind::LatticeBreak) {
+        schemes.extend([SchemeId::ML_DSA_65, SchemeId::ML_DSA_87]);
+    }
+    if alarm.has(AlarmKind::SlhDsaBreak) {
+        schemes.extend([SchemeId::SLH_DSA_SHAKE_256S, SchemeId::SLH_DSA_SHAKE_256F]);
+    }
+    if alarm.has(AlarmKind::BudlBreak) {
         schemes.extend([
-            SchemeId::ML_DSA_44,
-            SchemeId::ML_DSA_65,
-            SchemeId::ML_DSA_87,
+            SchemeId::BUDL_L5_H24,
+            SchemeId::BUDL_L5_H20,
+            SchemeId::BUDL_L5_H16,
+            SchemeId::BUDL_L5_H12,
         ]);
     }
-    if alarm.has(AlarmKind::HashSigBreak) {
-        schemes.extend([SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]);
+    if alarm.has(AlarmKind::LmsBreak) {
+        schemes.push(SchemeId::LMS_SHA256_M32_H20_W8);
     }
     schemes
+}
+
+/// Whether double-signature slashes are suspended. While a hash-based
+/// signature is broken a second opening may be a forgery, so the evidence
+/// is recorded and not executed; it does not expire.
+#[must_use]
+pub fn double_signature_slashing_suspended(alarm: &QuantumAlarmState) -> bool {
+    alarm.hash_signature_alarm()
+}
+
+/// Whether the signing lane's guarantee is lowered: its hash family
+/// (SHAKE and Keccak) or its signature (BUDL) is broken.
+#[must_use]
+pub fn signing_lane_untrusted(alarm: &QuantumAlarmState) -> bool {
+    alarm.has(AlarmKind::ShakeKeccakBreak) || alarm.has(AlarmKind::BudlBreak)
+}
+
+/// Whether the work lane's guarantee is lowered: its hash family (SHA-2)
+/// or its signature (LMS) is broken.
+#[must_use]
+pub fn work_lane_untrusted(alarm: &QuantumAlarmState) -> bool {
+    alarm.has(AlarmKind::Sha2Break) || alarm.has(AlarmKind::LmsBreak)
+}
+
+/// Whether exits that need finality stop. The header digests and state
+/// roots are SHA-2, so a SHA-2 break leaves nothing to exit against; there
+/// is no automatic way out, a hash change needs a version upgrade.
+#[must_use]
+pub fn finality_exits_halted(alarm: &QuantumAlarmState) -> bool {
+    alarm.has(AlarmKind::Sha2Break)
+}
+
+/// Whether the epoch-evidence mode falls back from `Proven` to `Open`: the
+/// proof system broke, or the hash family its Merkle tree uses did.
+#[must_use]
+pub fn evidence_mode_falls_back(alarm: &QuantumAlarmState) -> bool {
+    alarm.has(AlarmKind::ProofBreak) || alarm.has(AlarmKind::ShakeKeccakBreak)
 }
 
 /// What [`apply_to_state`] changed.
@@ -106,6 +152,8 @@ pub struct AlarmEffectReport {
     pub domains_frozen: Vec<u32>,
     /// External domains isolated.
     pub external_isolated: usize,
+    /// Whether the evidence mode fell back from `Proven` to `Open`.
+    pub evidence_mode_reset: bool,
 }
 
 /// Apply the effects of the alarm the state is in, idempotently. A scheme that
@@ -115,10 +163,29 @@ pub struct AlarmEffectReport {
 /// and the classical external domains isolate.
 pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
     let mut report = AlarmEffectReport::default();
-    let (schemes, isolate) = {
+    let (schemes, isolate, evidence_falls_back) = {
         let alarm = state.settlement.quantum.alarm();
-        (dropped_schemes(alarm), alarm.level() >= AlarmLevel::Isolate)
+        (
+            dropped_schemes(alarm),
+            alarm.level() >= AlarmLevel::Isolate,
+            evidence_mode_falls_back(alarm),
+        )
     };
+    if evidence_falls_back
+        && state.governance.ldf.evidence.mode == crate::ldf::evidence_mode::LdfEvidenceMode::Proven
+    {
+        report.evidence_mode_reset = state
+            .governance
+            .ldf
+            .evidence
+            .transition(
+                crate::ldf::evidence_mode::LdfEvidenceMode::Open,
+                crate::ldf::evidence_mode::ModeTrigger::ProofAlarm,
+                false,
+                &crate::ldf::evidence_mode::ProvenConditions::default(),
+            )
+            .is_ok();
+    }
     for scheme in schemes {
         let mut moved = false;
         while let Some(status) = state.scheme_registry.scheme_status(scheme) {
@@ -211,17 +278,67 @@ mod tests {
         assert!(dropped_schemes(&alarm_with(&[CanaryId::EccK1])).is_empty());
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
-            vec![
-                SchemeId::ML_DSA_44,
-                SchemeId::ML_DSA_65,
-                SchemeId::ML_DSA_87
-            ]
+            vec![SchemeId::ML_DSA_65, SchemeId::ML_DSA_87]
         );
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Slh256s])),
-            vec![SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]
+            vec![SchemeId::SLH_DSA_SHAKE_256S, SchemeId::SLH_DSA_SHAKE_256F]
         );
+        assert_eq!(
+            dropped_schemes(&alarm_with(&[CanaryId::Lms])),
+            vec![SchemeId::LMS_SHA256_M32_H20_W8]
+        );
+        assert_eq!(dropped_schemes(&alarm_with(&[CanaryId::Budl])).len(), 4);
         assert!(dropped_schemes(&alarm_with(&[CanaryId::HashSha3])).is_empty());
+        assert!(!dropped_schemes(&alarm_with(&CanaryId::ALL)).contains(&SchemeId::LDF_V1));
+    }
+
+    #[test]
+    fn each_alarm_has_the_behaviour_of_its_row() {
+        let clear = alarm_with(&[]);
+        assert!(!double_signature_slashing_suspended(&clear));
+        assert!(!signing_lane_untrusted(&clear));
+        assert!(!work_lane_untrusted(&clear));
+        assert!(!finality_exits_halted(&clear));
+        assert!(!evidence_mode_falls_back(&clear));
+
+        for id in [
+            CanaryId::Slh256s,
+            CanaryId::Budl,
+            CanaryId::BudlUsedLeaf,
+            CanaryId::Lms,
+        ] {
+            assert!(
+                double_signature_slashing_suspended(&alarm_with(&[id])),
+                "{id:?}"
+            );
+        }
+        let shake = alarm_with(&[CanaryId::HashSha3]);
+        assert!(signing_lane_untrusted(&shake));
+        assert!(!work_lane_untrusted(&shake));
+        assert!(evidence_mode_falls_back(&shake));
+        assert!(!finality_exits_halted(&shake));
+
+        let sha2 = alarm_with(&[CanaryId::HashSha256]);
+        assert!(work_lane_untrusted(&sha2));
+        assert!(!signing_lane_untrusted(&sha2));
+        assert!(finality_exits_halted(&sha2));
+
+        let proof = alarm_with(&[CanaryId::ProofFalse]);
+        assert!(evidence_mode_falls_back(&proof));
+        assert!(!signing_lane_untrusted(&proof) && !work_lane_untrusted(&proof));
+    }
+
+    #[test]
+    fn a_proof_alarm_returns_proven_to_open() {
+        use crate::ldf::evidence_mode::LdfEvidenceMode;
+        let mut state = state_with_alarm(&[CanaryId::ProofFalse]);
+        state.governance.ldf.evidence.mode = LdfEvidenceMode::Proven;
+        state.governance.ldf.evidence.native_archive = false;
+        let report = apply_to_state(&mut state);
+        assert!(report.evidence_mode_reset);
+        assert_eq!(state.governance.ldf.evidence.mode, LdfEvidenceMode::Open);
+        assert!(state.governance.ldf.evidence.native_archive);
     }
 
     fn state_with_alarm(ids: &[CanaryId]) -> AccountState {

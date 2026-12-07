@@ -1,42 +1,43 @@
 # Post-quantum threat model
 
-This is the attacker model of the post-quantum program. It ties each assumption to the decision
-and the claim (`CLAIMS.md`) that answers it. Nothing here is a claim by itself.
+This is the attacker model of the post-quantum program. It restates sections 1.2 to 1.4 of the
+ and ties each assumption to the decision and the claim
+(`CLAIMS.md`) that answers it. Nothing here is a claim by itself.
 
 ## 1. The attacker
 
-The attacker has five capabilities. The design is judged against all of them at once.
+The attacker has eleven capabilities. The design is judged against all of them at once. The
+first five are the original model; the locked dual finality design (`LDF_DESIGN.md`) adds six.
 
-| # | Capability | Consequence for Budlum | Answer |
+| # | Capability | What it sees | Answer |
 |---|---|---|---|
-| A1 | Runs Shor's algorithm. | Elliptic-curve, pairing and RSA schemes fall: Ed25519, sr25519, BLS12-381, secp256k1, P-256, X25519. | No signature stands on a classical scheme alone. The five permitted classical components are named, and each is paired or marked. |
-| A2 | Runs Grover's algorithm. | Symmetric key search and hash preimage search speed up by a square root. | Symmetric keys are 256 bits, no AES-128. Every hash output that binds security is at least 256 bits. Grover reductions of the proof system are written next to its parameters. |
-| A3 | Records today's traffic and decrypts it later. | Anything encrypted under a classical key exchange is already lost. | Transport key exchange is X25519MLKEM768 only. Data sharing is HPKE with the hybrid KEM 0x647a, and the X25519-only KEM 0x0020 is refused on mainnet. |
-| A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the Frost Alarm (the quantum canary) turns a proven break into an automatic state change in the same block. |
-| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | The composite user signature is ML-DSA-87 and Ed25519. A composite user account (V7, V8) also commits its address to a hash-based SLH-DSA-SHAKE-256s recovery key, so it keeps a second assumption family; the recovery path opens only when the ML-DSA family is `Disabled`. Not every account is bound this way: the table below lists which are. |
+| A1 | Runs Shor's algorithm: breaks every discrete-logarithm scheme, BLS12-381 and Ed25519 included. | Every public key and classical signature in the ledger. | No finality or history decision stands on a classical signature: both LDF lanes sign with hash-based signatures. BLS stays as extra assurance and leaves finality at `Isolate`. |
+| A2 | Runs Grover's algorithm: square-root speed-up of hash preimage search. | All public data. | Every hash output that binds security is at least 256 bits. Grover readings of the proof system are written next to its parameters. |
+| A3 | Records today's ledger, gossip and witness channel, and forges later. | Every byte it can capture. | Signatures are one-time per leaf and their seeds are erased by the ratchet; the deep-lock chain is verified with the keys each deep lock recorded. |
+| A4 | Holds A1 without the public knowing. | As A1. | Defence does not wait for an announcement: the canary turns a proven break into a state change in the same block, and no lane depends on a classical curve. |
+| A5 | Breaks the lattice family (classically or with a quantum computer). | Public keys and signatures. | Finality carries no lattice signature. ML-DSA-87 is one component of an account policy; the minimum stays met through the hash family. |
+| A6 | Uses AI-assisted cryptanalysis: unexpected progress in any family (curves, lattices, less likely hashes). | Public data. | The two lanes rest on two different hash families (SHAKE-256 and SHA-256); a single family's break lowers one lane, it does not open finality. |
+| A7 | Attacks the proof system: a soundness gap in the circuit, the verifier or a parameter yields an accepted proof of a false statement. | Proofs, the verifier key, the source. | Proofs never decide at genesis (`Open` mode). `Proven` needs eight conditions and falls back on a proof alarm. Work-lane signatures never enter a proof. |
+| A8 | Takes keys or colludes: controls a share of weight in one lane or both, steals hot keys, buys old keys. | Everything its nodes see, the witness channel included. | Conflicting finality needs at least one third slashable double signatures in each lane. Old keys are erased by the ratchet; deep locks bridge on the keys they recorded. |
+| A9 | Attacks the network: delays, partitions, targets the known leader. | Traffic timing. | Backup lock ranks, provisional blocks and a catch-up lock keep the chain moving; the absent weight leaks after a bounded number of checkpoints. |
+| A10 | Attacks operations and state: a restored backup, a doubled process or fault injection makes one leaf sign twice. | Two signatures under one leaf. | The sign-once store records before release and refuses a store behind the chain; the LMS counter rule and double-use evidence slash the operator. |
+| A11 | Attacks governance: captures voting weight. | The proposal and vote stream. | A decision needs two thirds of both lanes; nine hard guardrails cannot be passed by any decision. |
 
-### 1.1 Which accounts are bound to a recovery key
+**Visibility rule (prudent assumption).** For the security analysis the openings on the witness
+channel are taken as visible to the attacker for the whole retention window. No claim of the form
+"secure because the signature stays hidden" is made. Hiding is extra friction only.
 
-A recovery key is a second line of defence only for an account whose address commits to it.
-Today that holds for the composite user forms and for nothing else.
+## 1a. The goals
 
-| Account or transaction form | Address is | Recovery key bound | Where it is decided |
-|---|---|---|---|
-| V7 composite user account | Address V3: the suite and the digests of the ML-DSA-87 key, the Ed25519 key and the SLH-DSA recovery key | Yes. The recovery digest travels in the witness and must re-derive the address | `src/core/transaction.rs` (`SIGNATURE_VERSION_V7`), `src/crypto/address_v3.rs` |
-| V8 composite multisig account | The suite, the threshold, the sorted owner leaves and the recovery key digest | Yes | `src/core/transaction.rs` (`SIGNATURE_VERSION_V8`) |
-| V7 validator transaction | The validator's Ed25519 public key itself | No. The witness must carry an all-zero recovery digest | `src/core/transaction.rs` (V7 validator branch), `src/crypto/primitives.rs` (`address`), `src/consensus/registration.rs` |
-| V6 multisig (classical owner set) | The hash of the owner set | No | `src/core/transaction.rs` (`SIGNATURE_VERSION_V6`) |
-| V5 single key | The hash of one key | No | `src/core/transaction.rs` (`SIGNATURE_VERSION_V5`) |
-| V4 single key | The Ed25519 public key itself | No. Refused on mainnet (`legacy_versions_are_refused_on_mainnet_and_v7_is_not`) | `src/core/transaction.rs` (`SIGNATURE_VERSION_V4`) |
-
-The validator account is the open case. Its Ed25519 key is public from the first block and the
-account has no recovery key, so a Shor attacker who forges the Ed25519 half can act for it on any
-path that reads the address rather than the registered ML-DSA-65 key. The answer is the policy
-address (the first policy digest of the account's authorization policy) applied to validator
-accounts as well, with block signatures checked against the registered key instead of the
-address; that change lands with the key registration, before the testnet genesis. The legacy
-forms V5 and V6 carry no recovery digest at all and are retired on the same path. Until then this
-table is the record, and a row changes in the same change as the code it describes.
+| # | Goal |
+|---|---|
+| G1 | Two conflicting checkpoints are never both final. |
+| G2 | An invalid state is never final. |
+| G3 | Account authority cannot be forged. |
+| G4 | A node that joins later verifies history without trusting any single key or small committee. |
+| G5 | Liveness holds while less than one third of the weight is faulty in each lane. |
+| G6 | When a cryptographic family falls the system drops to a defined lower mode, it does not collapse. |
+| G7 | No security decision depends on one proof system. |
 
 ## 2. What "complete" means
 
@@ -67,29 +68,33 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| User signature | ML-DSA-87 and Ed25519 (composite), SLH-DSA-SHAKE-256s recovery | module lattices and a classical group; hash-based for recovery | Category 5 |
-| Validator signature | ML-DSA-65 and Ed25519 (composite), BLS12-381 finality peer | module lattices; classical pairing for the peer only | Category 3 |
-| Anchor and seal | 2-of-3 ML-DSA-87 anchor, SLH-DSA-SHAKE-256s root seal, 3-of-6 SLH-DSA cold committee | module lattices and hashes; hashes only for the seals | Category 5 |
+| Account authorisation | `AuthPolicy`: a classical key, a live hash key (BUDL or SLH-DSA), ML-DSA-87 and an SLH-DSA-SHAKE-256s root key, combined by an AND rule | hash family required; lattice and classical as extra components | Category 5 |
+| Finality, signing lane | BLS12-381 aggregate and BUDL vote openings (SHAKE-256) | hash assumption; the pairing is extra assurance only | Category 5 |
+| Finality, work lane | LMS attestations and block locks (SHA-256), delay ladder | hash assumption | Category 5 |
+| Deep lock | the LDF certificate kept with its native signatures, bridge rule | hash assumption, two families | Category 5 |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |
-| Hashes | SHA-256, SHA3-256, Keccak-256 outside the VM | hash assumption | 256 bit output |
+| Hashes | SHA-256, SHA3-256, SHAKE-256, Keccak-256 outside the VM | hash assumption | 256 bit output |
 | In-VM hash | Poseidon over Goldilocks, width 12, 8 full and 22 partial rounds, capacity 4, output 4 elements | algebraic hash assumption, short lived only | 256 bit output |
 | Proofs | BudZero STARK, Keccak-256 Merkle commitments, FRI | hash assumption, no pairing | at least 128 bit provable |
-| Long-lived few-time signature (research) | BPQS, canonical hash SHAKE-256 | hash assumption | reserved slot, fail closed |
 
-An algebraic hash such as Poseidon is never the hash of a long-lived signature or commitment. It lives
-inside the VM, where the proof system needs a hash that is cheap to arithmetise, and its output
+The validator composite block signature (ML-DSA-65 with Ed25519) and the ML-DSA-65 quorum
+certificate blob are still on the live path until the LDF lanes replace them (`LDF_DESIGN.md`,
+section 18); ML-DSA-65 is listed as retiring in the scheme registry.
+
+An algebraic hash such as Poseidon is never the hash of a long-lived signature or commitment (section 11 of the
+). It lives inside the VM, where the proof system needs a hash that is cheap to arithmetise, and its output
 binds only within one proof.
 
 ## 5. Out of scope and where it stands
 
-- $LUM, the education domain, DeArt, SocialFi, Budlum Go, and the bridge and swap modules are not developed here. They inherit the
+- $LUM, DeEd, DeArt, SocialFi, Budlum Go, and the bridge and swap modules are not developed here. They inherit the
   account layer's cryptography.
 - Budlum Network (mesh), Budweb and Lubot follow one rule from the first line: to apply.
 - TEE attestation is not on the security path. It carries the label "classical vendor signature" in the profile,
   and TEE shortcuts close on a Kiragi (Watch) alarm.
-- FN-DSA has a reserved scheme id and is closed. It opens only when four conditions hold, and it is never described as a
-  final standard before then.
+- FN-DSA, ML-DSA-44, SLH-DSA-SHAKE-128s, the first BPQS slot and the sr25519 VRF field are burned scheme ids:
+  never registered again, so an old object can never be read under a new scheme.
 - No pairing-based SNARK (Groth16, KZG-based PLONK, anything over BN254) is on a verification path. Those names stay
   only as labels for external networks.
 
@@ -102,3 +107,7 @@ binds only within one proof.
 - It does not claim an independent audit before rung I-4.
 - The BudZero proof system does not support recursion today. The size gains that depend on it are tracked in the
   recursion plan and no claim depends on them.
+- It does not claim the LDF composition is proven. The proof obligations (one-time unforgeability of BUDL under
+  the leaf map, binding vote commitments, LMS with the chain counter, conflicting finality needing a third of each
+  lane, bounded-time recovery under the leak rule, bounded selection bias, forward security under the ratchet) are
+  unwritten and listed as debt in `LDF_DESIGN.md`.

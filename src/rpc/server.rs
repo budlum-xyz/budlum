@@ -1535,9 +1535,6 @@ impl RpcServer {
                    "replayNonceRoot": Self::bytes32_to_0x(h.replay_nonce_root),
                    "proposer": h.proposer.map(|p| p.to_string()),
                    "settlementFinalityRoot": Self::bytes32_to_0x(h.settlement_finality_root),
-        // B.U.D.: storage_root anchoring - null when no
-        // Storage proofs in this block, 0x-prefixed hex when present.
-                   "storageRoot": h.storage_root.map(Self::bytes32_to_0x),
         // The two roots the fold gained after this list was written.
         // A view that hides a field the consensus hash commits is a
         // view callers reason on with half the truth; the header is
@@ -1556,6 +1553,21 @@ impl RpcServer {
                    "provenHeight": Self::to_hex(h.proven_height),
                    "ulpDomainsRoot": h.ulp_domains_root.map(Self::bytes32_to_0x),
                    "finalityCertificateRoot": h.finality_certificate_root.map(Self::bytes32_to_0x),
+                   "budRoot": Self::bytes32_to_0x(h.bud_root),
+                   "moduleTreeRoot": Self::bytes32_to_0x(h.module_tree_root),
+                   "ldfRoot": h.ldf_root.map(Self::bytes32_to_0x),
+                   "prevLdfRoot": h.prev_ldf_root.map(Self::bytes32_to_0x),
+                   "finalHeight": Self::to_hex(h.final_height),
+                   "finalityPolicyId": Self::to_hex(u64::from(h.finality_policy_id)),
+                   "laneSetRoots": h.lane_set_roots.map(|(signing, work)| {
+                       serde_json::json!({
+                           "signing": Self::bytes32_to_0x(signing),
+                           "work": Self::bytes32_to_0x(work),
+                       })
+                   }),
+                   "deepLockDigest": h.deep_lock_digest.map(Self::bytes32_to_0x),
+                   "echoRoot": h.echo_root.map(Self::bytes32_to_0x),
+                   "sidecarHash": h.sidecar_hash.map(Self::bytes32_to_0x),
                })
     }
 
@@ -1571,7 +1583,6 @@ impl RpcServer {
             "bridgeStateRoot" => Some(h.bridge_state_root),
             "replayNonceRoot" => Some(h.replay_nonce_root),
             "settlementFinalityRoot" => Some(h.settlement_finality_root),
-            "storageRoot" => h.storage_root,
             "aiRoot" => h.ai_root,
             "identityRoot" => h.identity_root,
             "externalIntakeRoot" => h.external_intake_root,
@@ -1581,6 +1592,13 @@ impl RpcServer {
             "proofRoot" => h.proof_root,
             "ulpDomainsRoot" => h.ulp_domains_root,
             "finalityCertificateRoot" => h.finality_certificate_root,
+            "budRoot" => Some(h.bud_root),
+            "moduleTreeRoot" => Some(h.module_tree_root),
+            "ldfRoot" => h.ldf_root,
+            "prevLdfRoot" => h.prev_ldf_root,
+            "deepLockDigest" => h.deep_lock_digest,
+            "echoRoot" => h.echo_root,
+            "sidecarHash" => h.sidecar_hash,
             _ => return None,
         })
     }
@@ -3047,6 +3065,18 @@ impl BudlumApiServer for RpcServer {
             Some(header) => Ok(Self::global_header_to_json(header)),
             None => Ok(serde_json::Value::Null),
         }
+    }
+
+    async fn get_deep_lock(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let Some((id, object)) = self.chain.deep_lock_object(height).await else {
+            return Ok(serde_json::Value::Null);
+        };
+        Ok(serde_json::json!({
+            "height": height,
+            "contentDigest": format!("0x{}", hex::encode(id.digest)),
+            "contentLen": id.len,
+            "object": format!("0x{}", hex::encode(object)),
+        }))
     }
 
     async fn get_global_header_proof(
@@ -5014,7 +5044,7 @@ impl BudlumApiServer for RpcServer {
         // (security audit) permissionless entry-point.
         // The proof's correctness is enforced by
         // `handle_qc_fault_proof` (merkle inclusion +
-        // Cryptographic dilithium verification), which is the
+        // Cryptographic post-quantum signature verification), which is the
         // Only acceptable gate - it costs ~millions of dollars
         // Of compute to forge a valid proof, so a fee gate is
         // Not required. On a successful proof the underlying
@@ -8137,16 +8167,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -8209,16 +8229,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -12053,7 +12063,6 @@ mod view_claim_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     fn signed_claim(
         kp: &crate::crypto::primitives::WalletKeyPair,
         content: &ContentId,
@@ -12078,7 +12087,6 @@ mod view_claim_tests {
     }
 
     /// The viewer is the address the signing key derives to, and nothing else.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn the_viewer_is_whoever_signed() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12091,7 +12099,6 @@ mod view_claim_tests {
     }
 
     /// A claim signed for one object, key, owner or payload opens no other.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_is_bound_to_the_request_it_was_signed_for() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12115,7 +12122,6 @@ mod view_claim_tests {
 
     /// A stranger's key cannot speak for a grantee: the address is derived,
     /// so the only way to be the grantee is to hold the grantee's key.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_stranger_cannot_name_the_grantee() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12143,7 +12149,6 @@ mod view_claim_tests {
     }
 
     /// A captured claim dies with the session window, and future claims are invalid.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_outside_the_window_is_refused() {
         use crate::crypto::primitives::WalletKeyPair;

@@ -14,7 +14,7 @@ mod tests {
     /// FIXED: the PQ backend is compile-time, but the key it emits is
     /// consensus data, so the chain records which one it was launched with.
     ///
-    /// Dilithium5 public keys are 2592 bytes and ML-DSA-65 keys are 1952.
+    /// Two post-quantum backends with different key lengths disagree.
     /// `validate_public_key` is called on the validation path
     /// (`core/account.rs`, `core/transaction.rs`), so a node built with the
     /// wrong feature rejects every validator registration on the chain as a

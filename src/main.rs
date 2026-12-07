@@ -503,7 +503,6 @@ async fn async_main() {
             pq_scheme: network_defaults.pq_scheme.clone(),
             bootstrap_domains: network_defaults.bootstrap_domains.clone(),
             poa_authorities: Vec::new(),
-            anchor_ledger: network_defaults.anchor_ledger.clone(),
             // The generated file states the flag instead of inheriting it from
             // the template, so what the chain pays is readable in the file it
             // was launched from (testnet item 8).
@@ -1319,110 +1318,6 @@ async fn async_main() {
     )
     .with_metrics(metrics.clone())
     .with_sharding(sharding_config);
-
-    // PQ anchor emission: off unless the node says otherwise.
-    match config.anchor.mode.as_deref().unwrap_or("off") {
-        "off" => {}
-        "devnet" => {
-            let log_path = std::path::PathBuf::from(
-                config
-                    .anchor
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let emission = budlum_core::settlement::AnchorEmission::devnet(chain_id, log_path)
-                .unwrap_or_else(|e| {
-                    eprintln!("CRITICAL: anchor devnet mode: {e}");
-                    std::process::exit(1);
-                });
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                eprintln!("CRITICAL: anchor emission: {e}");
-                std::process::exit(1);
-            }
-            tracing::warn!("PQ anchor emission runs with public development keys (devnet)");
-        }
-        "production" => {
-            let fail = |what: &str| -> ! {
-                eprintln!("CRITICAL: anchor production mode: {what}");
-                std::process::exit(1);
-            };
-            let section = &config.anchor;
-            let Some(ledger) = blockchain.genesis_anchor_ledger().cloned() else {
-                fail("the genesis file carries no anchor_ledger");
-            };
-            let Some(pkcs11) = section.pkcs11.as_ref() else {
-                fail("[anchor.pkcs11] is required (HSM keys only)");
-            };
-            let (Some(module_path), Some(slot_id), Some(pin_env), Some(seal_label)) = (
-                pkcs11.module_path.as_deref(),
-                pkcs11.slot_id,
-                pkcs11.token_pin_env.as_deref(),
-                pkcs11.seal_key_label.as_deref(),
-            ) else {
-                fail(
-                    "[anchor.pkcs11] needs module_path, slot_id, token_pin_env and seal_key_label",
-                );
-            };
-            if budlum_core::crypto::mainnet_policy::is_software_token_path(module_path) {
-                fail("a software token is not allowed for anchor keys");
-            }
-            // The anchor keys are the chain's post-quantum root of trust, and
-            // vendor labels plus a name denylist cannot establish that the
-            // module holding them is hardware. The release pins the module's
-            // bytes; anything else is unknown, and unknown is refused.
-            if !budlum_core::crypto::mainnet_policy::is_sanctioned_module_path(module_path) {
-                fail("anchor keys require a PKCS#11 module the release sanctions");
-            }
-            let anchor_keys: Vec<(u8, String)> = pkcs11
-                .anchor_keys
-                .iter()
-                .flatten()
-                .map(|k| (k.slot, k.label.clone()))
-                .collect();
-            let read_json = |path: Option<&str>, what: &str| -> String {
-                let Some(path) = path else {
-                    fail(&format!("{what} is not configured"));
-                };
-                std::fs::read_to_string(path)
-                    .unwrap_or_else(|e| fail(&format!("cannot read {what} {path}: {e}")))
-            };
-            let ceremony: budlum_core::settlement::CeremonyRecord = serde_json::from_str(
-                &read_json(section.ceremony_file.as_deref(), "ceremony_file"),
-            )
-            .unwrap_or_else(|e| fail(&format!("ceremony file is not a ceremony record: {e}")));
-            let cold: budlum_core::settlement::ColdWalletState = serde_json::from_str(&read_json(
-                section.cold_committee_file.as_deref(),
-                "cold_committee_file",
-            ))
-            .unwrap_or_else(|e| fail(&format!("cold committee file is not a wallet state: {e}")));
-            let log_path = std::path::PathBuf::from(
-                section
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let custody = budlum_core::settlement::anchor_production::HsmCustody {
-                module_path,
-                slot_id,
-                token_pin_env: pin_env,
-                anchor_keys: &anchor_keys,
-                seal_key_label: seal_label,
-            };
-            let emission = budlum_core::settlement::anchor_production::production_emission(
-                log_path, ledger, &custody, &ceremony, &cold, None,
-            )
-            .unwrap_or_else(|e| fail(&e.to_string()));
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                fail(&e);
-            }
-            tracing::info!("PQ anchor emission runs in production mode (HSM keys)");
-        }
-        other => {
-            eprintln!("CRITICAL: anchor mode `{other}` is not available in this build");
-            std::process::exit(1);
-        }
-    }
 
     if let Some((backup_storage, backup_dir, backup_interval, retention_count)) = backup_schedule {
         tokio::spawn(async move {
@@ -2413,6 +2308,9 @@ async fn async_main() {
                let mut line = String::new();
                client.subscribe("blocks".to_string()).await;
                client.subscribe("transactions".to_string()).await;
+               client
+                   .subscribe(budlum_core::network::protocol::TOPIC_LDF_WITNESS.to_string())
+                   .await;
                loop {
                    line.clear();
                    use tokio::io::AsyncBufReadExt;

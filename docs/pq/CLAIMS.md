@@ -42,13 +42,18 @@ time, and they do not stand in for a rung.
 | ID | Layer | Rung | Status | Evidence | Statement |
 |---|---|---|---|---|---|
 | L-WALLET-01 | wallet | I-0 | I-0 | `test:sign_and_verify_roundtrip`, `test:verify_rejects_wrong_message` | The wallet core derives its key and signs with NIST FIPS 204 ML-DSA-87 (security Category 5). ML-DSA rests on module lattices, not on factoring or discrete logarithms, so Shor's algorithm does not apply to the wallet key. |
-| L-FINALITY-01 | finality | I-0 | I-0 | `test:test_qc_blob_verify_against_snapshot`, `test:a_validator_with_leader_commitment_and_bls_still_needs_pq` | Finality is attested with BLS12-381 aggregate signatures together with a quorum certificate blob of ML-DSA-65 signatures, verified against the validator-set snapshot. A validator registration needs a post-quantum key. |
+| L-FINALITY-01 | finality | I-0 | I-0 | `test:test_qc_blob_verify_against_snapshot`, ``test:a_validator_with_leader_commitment_and_bls_still_needs_pq` | Finality is attested with BLS12-381 aggregate signatures together with a quorum certificate blob of ML-DSA-65 signatures, verified against the validator-set snapshot. A validator registration needs a post-quantum key. |
 | L-PROOF-01 | proofs | I-0 | I-0 | `tool:stark-soundness` | BudZero STARK proofs reach at least 128 bits of provable security, with no assumption, under the parameters in `MEASUREMENTS.md`. The assumed and the quantum readings are stated there too; the quantum reading of the provable value is lower. |
 | L-PROOF-02 | proofs | I-0 | I-0 | `gate:no-pairing-snark-in-verification-path` | No pairing-based SNARK (Groth16, KZG-based PLONK, anything over BN254) sits on a Budlum verification path. |
-| L-HASH-01 | signatures | I-0 | I-0 | `test:the_canonical_backend_is_shake256_and_not_poseidon2`, `test:kat_rows_are_frozen` | The canonical hash of the BPQS research signature is SHAKE-256. Poseidon2 is a research backend only. The production anchor slot for BPQS stays reserved and fails closed. |
+| L-HASH-01 | signatures | I-0 | I-0 | `test:kat_signature_digest_is_frozen`, `test:sign_and_verify_round_trip_at_the_mapped_leaf` | BUDL hashes with SHAKE-256 only, on the FIPS 205 XMSS layer. It has no algebraic hash backend. |
 | L-MERKLE-01 | proofs | I-3 | none | `test:proves_verify_merkle_over_256_bit_nodes`, `test:verify_merkle_compares_every_word_of_the_root`, `test:rejects_verify_merkle_with_a_forged_result`, `test:the_shared_permutation_matches_plonky3_on_pseudorandom_states` | The VerifyMerkle opcode compresses 256-bit nodes with the Poseidon parameter set, and the VM and the AIR agree on the result. |
 | L-PRIVACY-01 | proofs | I-3 | none | `planned: ` | Privacy note commitments are 256 bits wide, and the wallet computes them with the same function as the VM. |
 | L-CODE-01 | code | I-0 | I-0 | `gate:no-constant-security-verdicts` | No function named like a security verdict returns a constant. |
+| L-LDF-01 | finality | I-0 | I-0 | `test:a_checkpoint_is_final_with_both_lanes_at_quorum`, `test:neither_lane_alone_finalises_and_both_quorums_bind` | In the locked dual finality library a checkpoint is final only with two thirds plus one of the weight of each of two lanes, and a certificate carrying one lane is refused. It is not yet the finality path of a running network. |
+| L-LDF-02 | finality | I-0 | I-0 | `test:the_scheme_table_matches_the_lane_implementations` | Budlum finality is designed to rest on the hash-based signatures of two separate validator lanes. Their security is designed to reduce to the second-preimage resistance of two different hash families. The reduction has not been written or audited. |
+| L-CLAIMS-01 | claims | I-0 | I-0 | `gate:pq-claims-are-backed` | Budlum does not claim to be secure against quantum computers. It states which part rests on which assumption and which part is still unproven. |
+| L-LMS-01 | signatures | I-0 | I-0 | `test:the_counter_rule_refuses_reuse_on_one_fork`, `test:double_use_is_evidence_and_honest_pairs_are_not` | The work lane signs with LMS over SHA-256 and refuses a counter below the next one the chain recorded. |
+| L-GOV-01 | governance | I-0 | I-0 | `test:early_close_needs_two_thirds_of_each_lane` | A proposal passes only with two thirds of the total weight in each of the two lanes. |
 
 ## Invariants
 
@@ -57,7 +62,7 @@ yet carries `planned:` and status `none`.
 
 | ID | Layer | Rung | Status | Evidence | Statement |
 |---|---|---|---|---|---|
-| INV-01 | signatures | I-1 | none | `planned: ` | No transaction, block, vote, evidence, anchor, certificate or snapshot is accepted on a classical signature alone on mainnet. |
+| INV-01 | signatures | I-1 | none | `planned: ` | No transaction, block, vote, evidence, certificate, deep lock or snapshot is accepted on a classical signature alone on mainnet. |
 | INV-02 | signatures | I-1 | none | `planned: ` | Every signed payload signs its scheme id, its suite and its domain tag. |
 | INV-03 | signatures | I-1 | none | `planned: ` | A scheme is never inferred from a length. |
 | INV-04 | hashes | I-1 | none | `planned: ` | Every hash output that binds security is at least 256 bits wide. |
@@ -66,8 +71,15 @@ yet carries `planned:` and status `none`.
 | INV-07 | signatures | I-1 | none | `planned: ` | The recovery path is open only while the ML-DSA family is `Disabled`. |
 | INV-08 | transport | I-2 | none | `planned: ` | No TLS or Noise session on mainnet is established with X25519 alone. |
 | INV-09 | consensus | I-3 | none | `planned: ` | A verified canary proof changes the state in the same block on every node. |
-| INV-10 | consensus | I-1 | none | `planned: ` | An anchor and a handover certificate are never accepted with fewer signatures than the threshold. |
+| INV-10 | consensus | I-1 | none | `planned: ` | A deep lock and a handover certificate are never accepted with fewer signatures than the threshold. |
 | INV-11 | claims | I-0 | I-0 | `gate:pq-claims-are-backed` | No quantum claim stands in the repository without a claim id. |
 | INV-12 | code | I-0 | I-0 | `gate:no-constant-security-verdicts` | No security verdict function returns a constant result. |
-| INV-13 | regeneration | I-3 | none | `planned: ` | A regeneration target is only a stage that matches a post-quantum seal valid under the current alarm state. |
+| INV-13 | regeneration | I-3 | none | `planned: ` | A regeneration target is only a stage that matches a hash-based LDF seal (deep lock, LDF certificate or block lock) valid under the current alarm state. |
 | INV-14 | regeneration | I-3 | none | `planned: ` | Regeneration never deletes a canonical block, a sealable block or a valid mempool transaction. |
+| INV-15 | consensus | I-0 | I-0 | `test:neither_lane_alone_finalises_and_both_quorums_bind` | A certificate without the quorum of either lane is refused. |
+| INV-16 | signatures | I-0 | I-0 | `test:file_store_survives_a_crash_drops_a_torn_tail_and_detects_a_restored_backup`, `test:sign_once_returns_the_stored_signature_and_refuses_a_second_message` | A BUDL leaf never signs two messages, across a crash and a restored backup. |
+| INV-17 | consensus | I-0 | I-0 | `test:hash_double_signatures_wait_out_the_delay_and_any_alarm` | A double-signature slash waits out its delay and is not executed while a hash-signature alarm is active. |
+| INV-18 | governance | I-0 | I-0 | `test:every_hard_guardrail_is_present_and_true_by_default`, `gate:governance-invariants` | No decision weakens a hard guardrail. |
+| INV-19 | proofs | I-0 | I-0 | `test:proofs_decide_only_after_every_condition_and_fall_back_on_their_own` | Epoch proofs decide only after every proof condition holds, and fall back to the open blob on their own. |
+| INV-20 | history | I-0 | I-0 | `test:deep_locks_bridge_on_a_third_of_the_previous_sets_and_fall_back_otherwise` | A deep lock is accepted from its predecessor only when more than a third of each previous set signed it. |
+| INV-21 | consensus | I-1 | none | `planned: lane wiring` | The finality of the running chain is locked dual finality and nothing else. |

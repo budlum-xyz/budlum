@@ -1,4 +1,5 @@
 pub mod address_v3;
+pub mod auth_policy;
 pub mod composite;
 pub mod ctx;
 pub mod domain_tags;
@@ -7,6 +8,8 @@ pub mod hpke;
 pub mod key_derivation;
 pub mod key_file;
 pub mod key_set_preimage;
+pub mod lane_key_policy;
+pub mod lms;
 pub mod mainnet_policy;
 pub mod password_seal;
 pub mod pkcs11;

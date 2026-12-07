@@ -4,10 +4,9 @@ Budlum is the consensus of consensuses. Every network keeps its own rules.
 Budlum unifies their finality into a single proof.
 
 This guide covers the Budlum settlement chain's own validators: proof of
-stake with leader election and BLS finality votes. Every validator is elected
-through the hash chain it registered (hash chain leader election) on every
-network; a validator with no active chain is not eligible to propose. Every
-value marked
+stake with hash chain leader election (HCLE) and BLS finality votes. Every
+validator is elected through the hash chain it registered on every network; a
+validator with no active chain is not eligible to propose. Every value marked
 TESTNET-DEFAULT is a testnet parameter; mainnet values are decided separately.
 
 ## 1. What a validator does
@@ -120,15 +119,19 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
      validator join --key-file ./secrets/testnet-validator.key --stake-bud 1000
    ```
 
-   This sends a `Stake` transaction and then a `RegisterConsensusKeys`
-   transaction, both signed with the validator's signing key. The replay
+   This sends a `Stake` transaction, a `RegisterConsensusKeys` transaction
+   and the registration of the leader chain the key file derives, each once
+   the one before it is in a block. The replay
    domain is the one `--signing-chain-id` names (45261 on testnet); `bud`
    refuses to sign without it and refuses to sign if the node answers with a
    different chain id. The keys are
    checked in block, including the proof of possession for the node's chain
    id.
-3. The validator is active from the next epoch and starts producing and
-   voting once its node runs with the same key file.
+3. The validator is active from the next epoch and votes once its node runs
+   with the same key file. Leader election is the leader chain alone: the
+   validator is elected from the third epoch boundary after that
+   registration lands. A node started with a separate leader-chain seed file
+   must register the chain of that seed instead (see `bud validator --help`).
 
 ## 7. Leave
 
@@ -170,17 +173,17 @@ measurement has been taken yet, so no figure is given. The method:
 ## 11. Mainnet gap: storage of the finality keys
 
 Leader election does not use a VRF on any network. A PoS validator elects
-itself with a hash chain, so no election key has to live in an HSM. On
+itself with a hash chain (HCLE), so no election key has to live in an HSM. On
 mainnet the node refuses to start unless `BUDLUM_ELECTION_SEED_FILE` names
 the chain's seed file; on testnet the chain is derived from the key file.
 
-The gap that remains is the finality keys (BLS, ML-DSA). On testnet they are
-read from a key file protected only by its file permissions: no passphrase,
-no key derivation, no encryption, so anyone who can read the file can cast a
-finality vote. The mainnet profile refuses that key file and offers no
-replacement yet, so a mainnet validator cannot load a finality key today.
-The testnet answer is a single encrypted key file (authenticated encryption
-under a key derived from a passphrase or the operating system's key store;
-the platform key store on mobile) that also holds the stateful signature's
-leaf counter, written before each signature. Whether mainnet requires a
-hardware module is decided at the external audit.
+The gap that remains is the finality keys (BLS, BUDL, LMS). On testnet they
+are read from a key file protected only by its file permissions: no
+passphrase, no key derivation, no encryption, so anyone who can read the file
+can cast a finality vote. The mainnet profile refuses that key file and
+offers no replacement yet, so a mainnet validator cannot load a finality key
+today. The testnet answer is a single encrypted key file (authenticated
+encryption under a key derived from a passphrase or the operating system's
+key store; the platform key store on mobile) that also holds the stateful
+signature's leaf counter, written before each signature. Whether mainnet
+requires a hardware module is decided at the external audit.

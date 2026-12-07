@@ -61,12 +61,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-pq-build
-      - name: "Feature matrix: pq-ml-dsa solo"
+      - name: "Feature matrix: no default features"
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo check --no-default-features --features "pq-ml-dsa wallet-ml-dsa"
-          cargo clippy --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets -- -D warnings
+          cargo check --no-default-features
+          cargo clippy --no-default-features --all-targets -- -D warnings
   budlum-pq-crypto:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -106,17 +106,15 @@ jobs:
         run: |
           set -euo pipefail
           # `check` and `clippy` prove it compiles. They do not run a single
-          # signature. `pq-ml-dsa` is a consensus choice - `PQ_SCHEME_ID` is
-          # written into genesis and `validate_pq_scheme` refuses to start on a
-          # mismatch, so an operator can select it for mainnet, and until now
-          # no test had ever generated a key or verified a signature under it.
-          # The crypto module's own tests are the minimum bar for a signature
-          # scheme that gates validator registration.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
+          # signature. The validator key scheme is written into genesis and
+          # `validate_pq_scheme` refuses to start on a mismatch. The crypto
+          # module's own tests are the minimum bar for a signature scheme that
+          # gates validator registration.
+          cargo test --no-default-features --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
           # Guard against the filter silently matching nothing: a `cargo test`
           # that runs zero tests exits 0 and looks identical to a pass.
           if grep -qE 'running 0 tests' /tmp/mldsa-tests.log; then
-            echo "ERROR: 0 tests ran under pq-ml-dsa -> the filter did not match (vacuous)"
+            echo "ERROR: 0 crypto tests ran -> the filter did not match (vacuous)"
             exit 1
           fi
           # And that the ones that matter are among them. `crypto::` also
@@ -124,7 +122,7 @@ jobs:
           # a single signature being produced.
           for t in test_keypair_generation test_sign_and_verify test_deterministic_signature; do
             grep -qE "primitives::tests::$t \.\.\. ok" /tmp/mldsa-tests.log \
-              || { echo "ERROR: $t did not run/pass under pq-ml-dsa"; exit 1; }
+              || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/mldsa-tests.log
   budlum-pq-aa:
@@ -165,13 +163,12 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          # `account_abstraction` is compiled only under `wallet-ml-dsa`.
-          # The directory sat unreachable from lib.rs and never compiled at
+          # The `account_abstraction` directory sat unreachable from lib.rs and never compiled at
           # all: invalid Rust was written into it and `cargo check --lib` still
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" \
+          cargo test --no-default-features \
             --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
           if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
@@ -313,7 +310,7 @@ jobs:
           done
           cargo test --locked "${targets[@]}" 2>&1 | tee /tmp/integration-tests.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/integration-tests.log
-  budlum-bpqs:
+  budlum-budl:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
     # two full builds, a Miri sweep, coverage and a fuzz round is what filled
@@ -325,11 +322,11 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # Crates/bpqs was a package no workflow tested - the
-    # fuzz target and a cargo-hack check were not a test gate. The research
-    # line's KAT freeze, its quota counter and its verifier refusals all live
-    # here, and a silent break in them is exactly what a gate exists for.
-    name: Budlum-BPQS (research crate gate)
+    # crates/budl carries BUDL: the cross test against SLH-DSA, the KAT
+    # freeze, the leaf map, the sign-once store scenarios and the verifier
+    # refusals all live here, and a silent break in them is exactly what a
+    # gate exists for.
+    name: BUDL (signature crate gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -346,21 +343,21 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: budlum-bpqs
+          shared-key: budlum-budl
       - name: Format
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Clippy
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Test
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo test --manifest-path crates/bpqs/Cargo.toml --verbose 2>&1 | tee /tmp/bpqstests.log
-      - name: Ceremony-scale keygen (release, ignored test)
+          cargo test --manifest-path crates/budl/Cargo.toml --verbose 2>&1 | tee /tmp/budltests.log
+      - name: Account profile full-size keygen (release, ignored test)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored full_size_ceremony_l5
+        run: cargo test --release --manifest-path crates/budl/Cargo.toml -- --ignored account_profile_h12_full_keygen
   budlum-quality:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -395,10 +392,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-quality
-      # pq-dilithium took the mutually-exclusive pair with it (304cfe8): the
-      # remaining backends coexist, so --all-features MUST BUILD. A refusal
-      # here now means a feature broke, and a guard that no longer exists
-      # cannot be what refused it.
+      # No feature selects a signature backend: every scheme the chain reads is
+      # always compiled and the genesis scheme table decides which are live. The
+      # remaining features coexist, so --all-features MUST BUILD; a refusal here
+      # means a feature combination broke.
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
@@ -410,12 +407,12 @@ jobs:
             tail -n 30 /tmp/all-features.log | sed -e 's/^/::error::/'
             exit 1
           fi
-          echo "Canary OK: --all-features builds (all validator backends coexist)."
+          echo "Canary OK: --all-features builds (every feature combination coexists)."
       - name: cargo doc (public API documentation)
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features pq-ml-dsa 2>&1 | tee /tmp/doc.log
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps 2>&1 | tee /tmp/doc.log
           echo "cargo doc: warnings as errors - passed"
   # The gate suite used to sit at the tail of `budlum`, after Format, Clippy and Test.
   # GitHub Actions skips every step after the first failure of a job, and run 50
@@ -557,7 +554,7 @@ jobs:
       - budlum-pq-crypto
       - budlum-pq-aa
       - budlum-lib-test
-      - budlum-bpqs
+      - budlum-budl
       - budlum-quality
       - gates
       - budzero
@@ -1324,7 +1321,7 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- explorer-patchset
 
-  # ============================ Standalone crates: bpqs and note-packing ============================
+  # ============================ Standalone crates: budl and note-packing ============================
   standalone-crates:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -1339,8 +1336,8 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Both crates carry their own lock file and are not members of the root
     # package, so `cargo test --lib` at the root never runs their tests. Without this
-    # job a break in the note packing code or in the BPQS research line stays green.
-    name: Standalone crates (bpqs, note-packing)
+    # job a break in the note packing code or in the BUDL signature crate stays green.
+    name: Standalone crates (budl, note-packing)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1357,7 +1354,7 @@ jobs:
         with:
           shared-key: standalone-crates
           workspaces: |
-            crates/bpqs
+            crates/budl
             crates/bud-codec
             crates/budlum-nipopow
             crates/note-packing
@@ -1379,9 +1376,9 @@ jobs:
         name: Install protoc
         if: always() && steps.rust.outcome == 'success'
         run: python3 .github/scripts/install_protoc.py
-      - name: Format (bpqs)
+      - name: Format (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Format (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-codec/Cargo.toml --all -- --check
@@ -1430,9 +1427,9 @@ jobs:
       - name: Format (ee-wasm)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path execution/wasm/Cargo.toml --all -- --check
-      - name: Clippy (bpqs)
+      - name: Clippy (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-codec/Cargo.toml --all-targets -- -D warnings
@@ -1481,9 +1478,9 @@ jobs:
       - name: Clippy (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
         run: cargo clippy --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
-      - name: Tests (bpqs)
+      - name: Tests (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --manifest-path crates/bpqs/Cargo.toml
+        run: cargo test --manifest-path crates/budl/Cargo.toml
       - name: Tests (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-codec/Cargo.toml
@@ -1675,7 +1672,7 @@ jobs:
             "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1759,7 +1756,7 @@ jobs:
             "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1796,7 +1793,7 @@ jobs:
             "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1896,10 +1893,10 @@ jobs:
             zk_verifier
             budl_compile
             vm_execute
-            # BPQS WOTS chain-walk refusal safety (crates/bpqs, M2 fuzz
+            # BUDL WOTS chain-walk refusal safety (crates/budl, M2 fuzz
             # harness): two chain-set builds per iteration, far inside the
             # 60 second budget; long coverage in fuzz-nightly.
-            bpqs_wots_reject
+            budl_wots_reject
             # Light-client header segment linking: one hash per header and at
             # most 32 headers per input.
             light_client_header_chain
@@ -2054,12 +2051,6 @@ jobs:
       # length differs from the scheme table.
       - name: Aggregation baseline (witness share of a block)
         run: cargo bench --bench agg_baseline
-      # Aggregation Phase 2 measurement: the reference programs (verify_sig,
-      # AggTick) run on the virtual machine; steps per stage and per tick of
-      # 1 and 16 objects. The harness exits 2 without numbers when a run
-      # stops or publishes another tick_pi than the node computes.
-      - name: Aggregation tick steps (reference programs on the VM)
-        run: cargo bench --bench agg_tick_steps
 
   docker-security:
     # Not on a dependency-bot pull request. A bot PR changes a version string

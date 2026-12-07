@@ -2440,7 +2440,7 @@ impl Node {
     /// One state recovery tick against the finalized checkpoints.
     ///
     /// The canonical commitment of each stage comes from the post-quantum
-    /// source (Root Seal, verified anchor, finality checkpoint with its QC);
+    /// source (deep lock, LDF certificate, block lock);
     /// the held one is this node's own. [`StateRecoveryTick::observe`] decides
     /// and moves the reversion ledger. This method gathers the view and acts on the
     /// outcome: repair and revert open a sync round, alarms are logged as
@@ -2891,7 +2891,10 @@ impl Node {
         let supported_schemes = vec![
             "ED25519".to_string(),
             crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            "DILITHIUM".to_string(),
+            crate::crypto::scheme::SchemeId::ML_DSA_65
+                .short_name()
+                .unwrap_or("ml-dsa-65")
+                .to_string(),
         ];
         if ack {
             NetworkMessage::HandshakeAck {
@@ -3193,6 +3196,12 @@ impl Node {
                 budlum_topic_score_params(),
             );
         }
+        // The witness channel (LDF sidecars), which every node joins, scored
+        // like the others.
+        score_params.topics.insert(
+            gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LDF_WITNESS).hash(),
+            budlum_topic_score_params(),
+        );
         // The two topics of the aggregation layer, scored like the others.
         for topic in AGGREGATION_TOPICS {
             score_params.topics.insert(
@@ -6155,6 +6164,31 @@ impl Node {
                                                 {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_invalid_block(&peer_id);
+                                                }
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    NetworkMessage::LdfSidecar(sidecar) => {
+                                        // A sidecar is checked against the LDF ledger: one the
+                                        // ledger does not bind (yet) is ignored, never forwarded;
+                                        // one that does not decode or breaks the deep-lock chain
+                                        // was never valid for anyone.
+                                        match self.chain.submit_ldf_sidecar(sidecar).await {
+                                            Ok(true) => {
+                                                let mut pm = self.peer_manager_lock();
+                                                pm.report_good_behavior(&peer_id);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                warn!(peer = %peer_id, "Sidecar refused: {e}");
+                                                if gossip_authored {
+                                                    let mut pm = self.peer_manager_lock();
+                                                    pm.report_bad_behavior(&peer_id);
                                                 }
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;

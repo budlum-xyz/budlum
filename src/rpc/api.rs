@@ -96,6 +96,12 @@ pub trait BudlumApi {
     #[method(name = "bud_getGlobalHeader")]
     async fn get_global_header(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The archived deep lock at `height`: the open B.U.D. object (BOF-1)
+    /// whose content is the deep lock's sidecar, with its content id, or
+    /// null when this node holds none.
+    #[method(name = "bud_getDeepLock")]
+    async fn get_deep_lock(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// One named root of the committed global header at global height `key`
     ///, with what ties it to a finalized block: the checkpoint block
     /// hash and state root, and the state root opening. A light client

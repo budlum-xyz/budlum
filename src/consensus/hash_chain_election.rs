@@ -5,7 +5,7 @@
 //! `H(link, p) = c`. After a canonical block the commitment becomes `p`.
 //!
 //! Eligibility for slot `t` is `y = H(elig, p, epoch_randomness, chain_id,
-//! slot)`, compared against the stake threshold by the same function the VRF
+//! slot)`, compared against the stake threshold by the same function the eligibility output
 //! path used. Only the owner knows `p` before the reveal, so nobody else can
 //! compute `y`. The proof is the 32-byte reveal. There is no VRF.
 //!
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn eligibility_output_is_uniform_enough_for_the_threshold() {
         // A quarter threshold on the first eight bytes of the output must
-        // elect about a quarter of the slots, the distribution the VRF
+        // elect about a quarter of the slots, the distribution the eligibility output
         // output had.
         let p = [3u8; 32];
         let r = [4u8; 32];

@@ -172,14 +172,15 @@ mod tests {
             slashing_reports: None,
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            eligibility_output: Vec::new(),
+            eligibility_proof: Vec::new(),
             validator_set_hash: String::new(),
             storage_root: None,
             shards_root: None,
             witness_root: None,
             seat_participation: None,
             frame_hash: None,
+            ldf: None,
         };
         let enc = encode_block_header(&header);
         assert!(!enc.is_empty());

@@ -82,10 +82,10 @@ fn update_with_length_sha2(hasher: &mut impl sha2::Digest, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Hash a validator's three consensus key fields, length-prefixed: the BLS
-/// key, its proof of possession and the PQ key. Leader election has no key of
-/// its own; its hash-chain commitment moves with every block and lives in the
-/// validator's own record, not in the key set.
+/// Hash a validator's consensus key fields (BLS, `PoP`, PQ), length-prefixed.
+/// The slot VRF key these preimages once carried is gone: a proposer elects
+/// itself with its leader chain (HCLE), which the state root hashes on its
+/// own, not the key set.
 pub fn update_consensus_keys_sha3(
     hasher: &mut impl sha3::Digest,
     bls: &[u8],

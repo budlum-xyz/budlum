@@ -118,9 +118,10 @@ pub mod roles {
     /// For `SocialFi` NFT registry. New (`RoleId` 9).
     pub const CONTENT_VALIDATOR: RoleId = RoleId(9);
 
-    /// Work lane validator: holds a bonded seat in lane B of locked dual
-    /// finality, locks every block and attests every checkpoint with a
-    /// hash-based key. An address seated here cannot also hold a lane A seat.
+    /// Work-lane validator of locked dual finality: bonded through the
+    /// ordinary role bond, signs block locks and checkpoint attestations
+    /// with LMS. An address is never in both lanes (`src/ldf/work_lane.rs`).
+    /// WIRING: the work-lane membership door bonds under this role once the node runs the work lane.
     pub const WORK_VALIDATOR: RoleId = RoleId(10);
 }
 
@@ -172,6 +173,12 @@ mod tests {
     fn master_verifier_and_verifier_share_role_id() {
         assert_eq!(roles::MASTER_VERIFIER, roles::VERIFIER);
         assert_eq!(roles::MASTER_VERIFIER.value(), 2);
+    }
+
+    #[test]
+    fn work_validator_role_id_value_is_10() {
+        assert_eq!(roles::WORK_VALIDATOR.value(), 10);
+        assert_eq!(format!("{}", roles::WORK_VALIDATOR), "work_validator");
     }
 
     #[test]

@@ -55,7 +55,7 @@ alanlar arasında hareket eder.
 | --- | --- |
 | **Parçalanma.** Binlerce yalıtılmış zincir; her birinin kendi kesinliği var, hiçbiri diğerininkini doğrulayamıyor. | *Herhangi* bir alanın kesinlik kanıtını doğrulayan ve sonucu tek bir küresel başlığa kaydeden bir uzlaşma katmanı. |
 | **Köprü riski.** Emanetçi ve çoklu imza köprüleri milyarlarca dolar kaybettirdi; arızalar neredeyse her zaman eksik doğrulamadan kaynaklandı, kırık kriptografiden değil. | Değer, bir aktarıcının kefil olduğu opak bir yük olarak taşınmaz. Bir nesne doğduğu zincirin kuralı altında kalır ve o zincirin kesinlik kanıtıyla birlikte hareket eder; alan taraf kanıtı doğrular, yolu alanının değer tavanında tutar ve bir hash kırılması kanıtlandığı sürece alanlar arası her değeri reddeder. |
-| **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Melez kesinlik: BLS12-381 toplu imzaların yanında kuantum sonrası bir şema (varsayılan ML-DSA-65 - FIPS 204 NIST nihai; eski Dilithium5 yalnızca göç için mevcut). <!-- claim:L-FINALITY-01 --> |
+| **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Kilitli çift kesinlik (LDF), ağaçta bir kütüphane olarak: bir kontrol noktası ancak iki validatör şeridinin her birinin ağırlığının üçte iki artı biriyle kesinleşir; klasik BLS12-381 toplamı ve hash tabanlı imzalar birlikte (imza şeridinde BUDL, iş şeridinde LMS). Kesinlikte kafes imzası yoktur ve ispat sıkıştırması kapalıdır. Henüz çalışan bir ağın kesinlik yolu değildir. <!-- claim:L-LDF-01 --> |
 | **Kullanıcı verisinin operatör emanetinde olması.** Depolaması, RPC'si ve çıkarımı tek bir şirkette sonlanan "merkeziyetsiz" ağlar. | Yönetici anahtarı yok, duraklatma kancası yok, beyaz liste yok. Depolama, RPC ve yapay zeka uç noktaları herhangi bir düğümde çalışır; katılım izinle değil, teminatla kapılanır. |
 | **Doğrulanamayan zincir dışı hesaplama.** Arkasında hiçbir şey olmadan olgu diye sunulan yapay zeka çıktısı. | Kayıtlı `require_execution_proof` modelleri için zincir, model mimarisi, ağırlık özeti ve gönderici bağlamına bağlı Plonky3 STARK yürütme kanıtları üreten ve doğrulayan ağaç içi zkVM (BudZero) ([durum ayrıntıları](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -125,7 +125,7 @@ ikisini de imzalar.
 Kilitli çift kesinlik daha fazlasını ister: kendi doğrulayıcıları ve kendi mekanizması olan
 ikinci bir şerit, her şeridin diğerine kilitlenmesi ve yalnızca ikisi uyuştuğunda kesinleşen bir
 başlık. Karar kuralları ağaçta denetlenmiş işlevler olarak bulunur
-([`src/settlement/locked_dual_finality.rs`](src/settlement/locked_dual_finality.rs)) ve kaydını
+([`src/ldf/`](src/ldf)) ve kaydını
 taşıyan sertifika
 [`docs/standards/03-finality-certificate-and-inclusion-proof.md`](docs/standards/03-finality-certificate-and-inclusion-proof.md)
 belgesinde tanımlanır. Henüz hiçbir blok ikinci bir şerit taşımıyor; bu yüzden hiçbir başlık bu
@@ -198,7 +198,7 @@ dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve da
 | [`src/core/`](src/core) | Hesaplar, bloklar, işlemler, zincir yapılandırması, genesis |
 | [`src/mempool/`](src/mempool) | Kabul denetimi ve imza öncesi ucuz reddetme |
 | [`src/network/`](src/network) | libp2p yığını, tel protokolü, eş puanlama ve yasaklar |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, Dilithium / ML-DSA, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (yalnızca hesap bileşeni), SLH-DSA (kök anahtar), BUDL ([`crates/budl`](crates/budl)), LMS, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: ayrık genel/operatör dinleyicileri, kimlik doğrulama, IP başına kota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` arzı, yakım takvimi, hak ediş, doğrulayıcı ödülleri |
 
@@ -291,13 +291,13 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push   # fmt + clippy, s
 
 | Özellik | Varsayılan | Etki |
 | --- | --- | --- |
-| `pq-ml-dsa` | Açık | FIPS 204 ML-DSA (NIST nihai) - ML-DSA-65 doğrulayıcı imzaları (`ml-dsa`). Şema genesis içine yazılır; derlemesi zincirle çelişen bir düğüm başlamayı reddeder |
 | `p2p-mdns` | - | Yalnızca devnet için yerel eş keşfi. mDNS uyarıları erişilemez kalsın diye sürüm derlemelerinden bilerek çıkarılmıştır |
 
-`cargo build --all-features` komutunun **başarılması beklenir**: pq-dilithium, birbirini
-dışlayan ikiliyle birlikte çıktı (304cfe8); kalan arka uçlar birlikte yaşar. CI'nın özellik
-kanaryası (`cargo check --all-features`) bir özellik kombinasyonu bozulduğunda derlemeyi
-düşürür; böylece koruma sessizce çürüyemez.
+Hiçbir özellik bir imza arka ucu seçmez. Zincirin okuduğu her şema her zaman derlenir;
+hangilerinin canlı olduğuna genesis içine yazılan şema tablosu karar verir, böylece aynı
+zincirin iki derlemesi bir imza hakkında anlaşmazlığa düşemez. `cargo build --all-features`
+komutunun **başarılması beklenir**; CI'nın özellik kanaryası (`cargo check --all-features`)
+bir özellik kombinasyonu bozulduğunda derlemeyi düşürür; böylece koruma sessizce çürüyemez.
 
 ---
 
@@ -337,7 +337,12 @@ açılış kapısını (kanıt kaydı: [docs/audit/LAUNCH_GATES.md](docs/audit/L
 kurulumunu tamamlaması gerekir. Yerel prova için:
 
 - **Cüzdan oluşturun:** `bud wallet create --key-file ./secrets/wallet.json`
-  (ML-DSA-87, 24 kelime; bir parola seçin).
+  (24 kelime; bir parola seçin). Komut satırı cüzdanı bu tohumun altında bir ML-DSA-87
+  anahtarı tutar. Hesap politikası ([`src/crypto/auth_policy.rs`](src/crypto/auth_policy.rs))
+  varsayılan profili tanımlar: bir klasik anahtar, hash tabanlı bir cihaz anahtarı ve bir
+  ML-DSA-87 bileşeni; SLH-DSA kök anahtarı günlük tohumdan ayrı tutulabilir. Komut satırı
+  cüzdanı henüz bir politika hesabı yazmaz. **Tek bir tohum hırsızlığa karşı koruma
+  sağlamaz:** kelimeleri elinde tutan, onlardan türetilen her anahtarı elinde tutar.
 - **BUD istemeden önce musluk istemcisini derleyip çalışan düğümde sınayın:**
   yapılandırılmış aktarım 100 BUD'dur. Kaynak kodda yer alan yerel komut:
   `budlum-faucet request --url http://127.0.0.1:28600 --address
@@ -371,9 +376,11 @@ zincirler arası aktarım işçisini çalıştırır (doğrulayıcılar da çal�
 tutar ve hiçbir açık dinleyici açmaz.
 
 > [!IMPORTANT]
-> **Ana ağ doğrulayıcıları PKCS#11 üzerinden imzalamak zorundadır.** Diske dayalı
-> `ValidatorKeys`, yani bir dosyada duran BLS ve ML-DSA anahtar malzemesi, ana ağ
-> profilinde reddedilir. Bu bir tavsiye değildir; düğüm başlamayı reddeder.
+> **Kilitli çift kesinlikte doğrulayıcı anahtarları:** imza şeridindeki bir doğrulayıcı
+> bir BLS anahtarı ve bir BUDL anahtarı, iş şeridindeki bir doğrulayıcı bir LMS anahtarı
+> kaydeder. Ana ağın bunlar için donanım isteyip istemeyeceğine dış denetimde karar
+> verilir ve burada böyle bir iddia yoktur. Ana ağ profili bugün diske dayalı
+> `ValidatorKeys` kabul etmez; düğüm başlamayı reddeder.
 
 ### İşletme
 
@@ -508,10 +515,13 @@ depoda hiçbir yerde "denetlenmiş" iddiası yapılmaz.
 ## Proje durumu
 
 **Kuantum güvenliği, güncel basamak (İ-0):** Budlum kuantum tehdidine eksiksiz bir planla yaklaşır. Her katmanın tanımlı bir çözümü, ölçütü ve tamamlanma kapısı vardır. Budlum cüzdan çekirdeği bugün NIST FIPS 204 ML-DSA-87 ile imza atar. <!-- claim:S-I0 -->
+Budlum kesinliği, iki ayrı doğrulayıcı şeridinin hash tabanlı imzalarına dayanacak biçimde tasarlanmıştır. Bu imzaların güvenliği, iki farklı hash ailesinin ikinci ön görüntü direncine indirgenmek üzere tasarlanmıştır. İndirgeme henüz yazılmamış ve denetlenmemiştir. <!-- claim:L-LDF-02 -->
+Budlum, kuantum bilgisayarlara karşı güvenli olduğunu iddia etmez. Hangi parçanın hangi varsayıma dayandığını ve hangisinin henüz kanıtsız olduğunu açıkça yazar. <!-- claim:L-CLAIMS-01 -->
+Kilitli çift kesinliğin herkese açık testnet ya da ana ağ kanıtı ve dış denetimi yoktur; tasarım kaydı [`docs/pq/LDF_DESIGN.md`](docs/pq/LDF_DESIGN.md) dosyasındadır. <!-- claim:L-LDF-01 -->
 İddiaların kaydı, her birinin kanıtı ve hangi basamağı gerektirdiği [`docs/pq/CLAIMS.md`](docs/pq/CLAIMS.md) dosyasındadır; yalnızca ulaşılan basamağın cümlesi kullanılır.
 
 **Depoda bulunan uygulamalar ve testler, herkese açık testnet onayı değil:**
-PoW/PoS/PoA/BFT motorları, melez kesinlik <!-- claim:L-FINALITY-01 -->, domain
+PoW/PoS/PoA/BFT motorları, melez kesinlik <!-- claim:L-FINALITY-01 -->, kilitli çift kesinlik kütüphanesi <!-- claim:L-LDF-01 -->, domain
 bağdaştırıcıları, köprü kodu, teminat kaydı, BudZero kanıtlayıcısı, B.U.D.
 depolama modülleri, BNS, pazar ve SocialFi modülleri, EVM zincir bağdaştırıcısı,
 tokenomi ve anlık görüntüler depoda bulunur. Kodun varlığı; köprünün, birleşik
