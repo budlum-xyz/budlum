@@ -123,3 +123,15 @@ path = "src/registry/presence.rs"
 function = "*"
 pq_companion = "ML-DSA-65 proposer block signature and validator key-set preimage binding BLS beside ML-DSA-65 (crypto/key_set_preimage.rs)"
 category = "b"
+
+[[entry]]
+path = "src/light_client/export_profile.rs"
+function = "*"
+pq_companion = "LMS lane B signatures over the same checkpoint subject; the export proof is final only with both lanes"
+category = "b"
+
+[[entry]]
+path = "src/registry/account_binding.rs"
+function = "verify_control"
+pq_companion = "none: a Solana account signs with its own Ed25519 key; the binding proves control of an external account and moves nothing on the hub"
+category = "d"
