@@ -528,7 +528,7 @@ impl LaneKeyWire {
 #[must_use]
 pub fn keyed_root(domain: &[u8], leaves: &[([u8; 32], [u8; 32])]) -> [u8; 32] {
     let mut sorted: Vec<&([u8; 32], [u8; 32])> = leaves.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.sort_by_key(|leaf| leaf.0);
     let mut level: Vec<[u8; 32]> = sorted
         .iter()
         .map(|(k, v)| hash_fields(&[domain, &[0x00], k, v]))
@@ -749,7 +749,7 @@ pub fn follow_deep_lock(
         .as_ref()
         .ok_or(LdfVerifyError::NotDeepLock)?;
     let h = subject.height;
-    if trust.deep_lock_interval == 0 || h == 0 || h % trust.deep_lock_interval != 0 {
+    if trust.deep_lock_interval == 0 || h == 0 || !h.is_multiple_of(trust.deep_lock_interval) {
         return Err(LdfVerifyError::NotDeepLock);
     }
     if h <= trust.height {

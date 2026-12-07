@@ -349,7 +349,7 @@ pub fn bls_signers(n: usize, bitmap: &[u8]) -> Result<Vec<usize>, ExportError> {
     if bitmap.len() != n.div_ceil(8) {
         return Err(ExportError::Bitmap);
     }
-    if n % 8 != 0 {
+    if !n.is_multiple_of(8) {
         if let Some(last) = bitmap.last() {
             if last >> (n % 8) != 0 {
                 return Err(ExportError::Bitmap);

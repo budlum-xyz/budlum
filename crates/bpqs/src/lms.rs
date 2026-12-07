@@ -186,7 +186,12 @@ fn prf(identifier: &[u8; 16], q: u32, i: u16, seed: &[u8; 32]) -> [u8; N] {
 /// Winternitz digit `i` of `s` (`w = 4`: one nibble).
 fn coef(s: &[u8], i: usize) -> u32 {
     let byte = s[i / 2];
-    u32::from(if i % 2 == 0 { byte >> 4 } else { byte & 0x0F })
+    let nibble = if i.is_multiple_of(2) {
+        byte >> 4
+    } else {
+        byte & 0x0F
+    };
+    u32::from(nibble)
 }
 
 /// The `p` digits a message hash `Q` is signed with: `Q || Cksm(Q)`.

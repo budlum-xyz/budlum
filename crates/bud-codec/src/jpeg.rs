@@ -332,12 +332,16 @@ fn be16(data: &[u8], at: usize) -> Result<usize, CodecError> {
 }
 
 /// Parse the markers up to the end of the first SOS segment.
+/// A frame header: width, height and each component's id, horizontal and
+/// vertical sampling and quantisation table.
+type FrameHeader = (usize, usize, Vec<(u8, usize, usize, usize)>);
+
 fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
     if data.get(..2) != Some(&[0xFF, 0xD8]) {
         return Err(malformed("no SOI"));
     }
     let mut pos = 2usize;
-    let mut frame: Option<(usize, usize, Vec<(u8, usize, usize, usize)>)> = None;
+    let mut frame: Option<FrameHeader> = None;
     let mut quant: [Option<[i64; 64]>; 4] = [None; 4];
     let mut dc_tables: [Option<Huffman>; 4] = [None, None, None, None];
     let mut ac_tables: [Option<Huffman>; 4] = [None, None, None, None];
@@ -1508,12 +1512,12 @@ pub(crate) mod tests {
             let (bx, by) = (b % bw, b / bw);
             let mut coefs = [0i16; 64];
             coefs[0] = i16::try_from((bx * 7 + by * 5) % 200).unwrap() - 100;
-            for k in 1..64 {
+            for (k, coef) in (2u64..).zip(coefs.iter_mut().skip(1)) {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                if x % (k as u64 + 2) == 0 {
-                    coefs[k] = i16::try_from(x % 31).unwrap() - 15;
+                if x.is_multiple_of(k) {
+                    *coef = i16::try_from(x % 31).unwrap() - 15;
                 }
             }
             huffman_encode_block(&mut writer, &dc, &ac, &mut pred, &coefs).unwrap();
