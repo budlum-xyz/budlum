@@ -131,6 +131,11 @@ fn frame_block() -> (Blockchain, Blockchain, Block, Transaction) {
 fn reseal(block: &mut Block) {
     block.witness_root = Some(block.calculate_witness_root());
     block.tx_root = block.calculate_tx_root();
+    // A block that committed its content commits the new content too, so
+    // the refusal under test is the rule the test names.
+    if block.proposal_commit != [0u8; 32] {
+        block.proposal_commit = block.proposal_commitment();
+    }
     block.hash = block.calculate_hash();
 }
 

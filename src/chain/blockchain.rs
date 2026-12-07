@@ -15150,13 +15150,22 @@ mod bond_and_reorg_tests {
         v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
+        // A validator without a lane key is not consensus ready and never
+        // enters the snapshot the replayed vote is counted against.
+        v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x71; 32], 5)
+            .unwrap()
+            .key()
+            .to_bytes();
+        assert!(v.is_consensus_ready());
         bc.current_epoch_snapshot_cache = None;
 
         // Node is still at epoch 0 (chain len 1); checkpoint 50 is epoch 1.
         let cp_hash = "cc".repeat(32);
         let msg = crate::chain::finality::checkpoint_signing_message(45261, 1, 50, &cp_hash);
         let sig_bls = crate::chain::finality::sign_bls(&bls_kp.secret_key, &msg);
-        let lane_sig = Vec::new();
+        // The voter holds a lane key, so its vote carries a lane signature;
+        // it holds no lane A seat, so the signature is not checked here.
+        let lane_sig = vec![0x22; 64];
         let mut early = crate::chain::finality::Precommit {
             chain_id: 45261,
             epoch: 1,
@@ -15197,12 +15206,11 @@ mod bond_and_reorg_tests {
         bc.finality_aggregator = Some(agg);
 
         bc.replay_early_precommits();
-        assert!(
-            bc.finality_aggregator
-                .as_ref()
-                .unwrap()
-                .precommit_quorum_reached
-        );
+        // The replayed vote completes the precommit quorum, the round
+        // produces its certificate and closes: no aggregator is left and
+        // no vote is still kept.
+        assert!(bc.finality_aggregator.is_none());
+        assert!(bc.early_finality_votes.precommits.is_empty());
     }
 
     #[test]
