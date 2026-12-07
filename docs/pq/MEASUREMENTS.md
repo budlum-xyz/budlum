@@ -135,7 +135,8 @@ At the testnet slot (3 s) a day has 28800 blocks. A checkpoint every 5 blocks ca
 | Lane A attestation (BPQS L5, per signer) | 5760 | 2676 | 15413760 |
 | Lane B attestation (LMS H10, 32 seats) | 5760 | 80256 | 462274560 |
 | Deep lock bridge (LMS H10, 32 seats) | 24 | 80256 | 1926144 |
+| Block lock (LMS H10, one per block) | 28800 | 2508 | 72230400 |
 
-Signature bytes only: the subjects, signer sets and headers of each record are not counted.
+Signature bytes only: the subjects, signer sets and headers of each record are not counted. A block lock rides in the witness section and is pruned after the retention window; only its header fields stay.
 
 <!-- pq-measure:end -->

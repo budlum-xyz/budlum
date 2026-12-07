@@ -161,7 +161,12 @@ fn daily_table(out: &mut String) {
         seats * lane_b,
         deep_locks * (seats * lane_b) as u64
     );
-    out.push_str("\nSignature bytes only: the subjects, signer sets and headers of each record are not counted.\n\n");
+    let _ = writeln!(
+        out,
+        "| Block lock (LMS H10, one per block) | {blocks_per_day} | {lane_b} | {} |",
+        blocks_per_day * lane_b as u64
+    );
+    out.push_str("\nSignature bytes only: the subjects, signer sets and headers of each record are not counted. A block lock rides in the witness section and is pruned after the retention window; only its header fields stay.\n\n");
 }
 
 fn median(mut samples: Vec<f64>) -> f64 {
