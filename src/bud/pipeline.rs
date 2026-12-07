@@ -1150,8 +1150,18 @@ mod tests {
         k_max: 16,
     };
 
+    /// Bytes no codec shortens (a linear congruential stream), so the object
+    /// keeps the length these tests count segments and symbols by.
     fn content(n: usize) -> Vec<u8> {
-        (0..n).map(|i| (i * 7 % 251) as u8).collect()
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state.to_be_bytes()[0]
+            })
+            .collect()
     }
 
     #[test]
@@ -1646,11 +1656,15 @@ mod tests {
 
         assert_eq!(view_public_optical(&up.record, &seconds).unwrap(), payload);
 
+        // The optical path reads frames against the record's commitment, so
+        // a spoofed commitment is refused while the frames are read.
         let mut bad_commit = up.record.clone();
         bad_commit.commitment[0] ^= 0xFF;
         assert_eq!(
             view_public_optical(&bad_commit, &seconds),
-            Err(PipelineError::CommitmentMismatch)
+            Err(PipelineError::TwoPath(
+                super::super::two_path::TwoPathError::CommitmentMismatch
+            ))
         );
 
         let mut bad_len = up.record.clone();
@@ -1679,11 +1693,13 @@ mod tests {
             4,
         )
         .unwrap();
+        // The symbols are checked against the record's symbol root before
+        // any byte is decoded, so a tampered root refuses them there.
         let mut tampered = prepared.record;
         tampered.symbol_root[0] ^= 0xAA;
         assert_eq!(
-            view_volume_bytes(&tampered, checked_volume(&tampered, prepared.symbols)),
-            Err(PipelineError::CommitmentMismatch)
+            verify_volume_symbols(&tampered, prepared.symbols),
+            Err(PipelineError::Unverified)
         );
     }
 }

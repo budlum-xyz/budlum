@@ -565,7 +565,12 @@ mod tests {
     };
 
     fn register_tx() -> (BudTx, ObjectKey) {
-        let up = prepare_public_upload(b"via the door", &P, &BudLimits::default(), 8).unwrap();
+        let space = super::super::pipeline::committed_symbols(
+            &P,
+            &super::super::params::BudParams::default(),
+        )
+        .unwrap();
+        let up = prepare_public_upload(b"via the door", &P, &BudLimits::default(), space).unwrap();
         let key = up.record.commitment;
         (
             BudTx::RegisterObject {

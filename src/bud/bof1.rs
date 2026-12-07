@@ -757,7 +757,10 @@ mod tests {
     fn sealed_object_must_hide_the_content_length() {
         let mut obj = Object::raw_public(b"abc");
         obj.header.flags = Flags::from_byte(Flags::SEALED).unwrap();
-        let b = obj.encode().unwrap();
+        // The encoder refuses to write a sealed header with a length, so
+        // the bytes a hostile writer would send are built unchecked.
+        assert_eq!(obj.encode(), Err(Bof1Error::Inconsistent("content_len")));
+        let b = obj.encode_checked();
         assert_eq!(
             Object::decode(&b, &mut meter()),
             Err(Bof1Error::SealedContentLen)
@@ -815,13 +818,19 @@ mod tests {
     #[test]
     fn testnet_codec_set() {
         assert!(codec_is_open_on_testnet(CODEC_RAW));
-        assert!(!codec_is_registered(9));
-        assert!(!codec_is_open_on_testnet(9));
-        for id in [6, 7, 8, 13, 23, 24, 25, 26] {
+        // Reserved ids are not codecs at all.
+        for id in [9, 23, 24, 25, 26] {
+            assert!(!codec_is_registered(id));
+            assert!(!codec_is_open_on_testnet(id));
+        }
+        // Registered and decodable, but not admitted on the public testnet:
+        // the closed rows and the two rows behind their activation gate.
+        for id in [6, 7, 8, 13] {
             assert!(codec_is_registered(id));
             assert!(!codec_is_open_on_testnet(id));
         }
-        assert!(!codec_is_registered(27));
+        // The block frame and the shared dictionary are open.
+        assert!(codec_is_open_on_testnet(27));
         assert!(codec_is_open_on_testnet(
             bud_codec::codecs::SHARED_DICTIONARY
         ));

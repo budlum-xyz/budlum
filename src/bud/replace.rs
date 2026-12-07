@@ -418,7 +418,8 @@ mod tests {
         let pg: BTreeSet<Address> = [[1u8; 32], [2u8; 32], [3u8; 32]].into();
         let keys = key_map(&[1, 2, 3]);
 
-        for closed in [9u16, 27u16] {
+        // A reserved id and a registered row that is closed.
+        for closed in [9u16, 13u16] {
             let bad = sample_record([2u8; 32], cid, closed);
             let atts: Vec<ReplaceAttestation> = [1u8, 2, 3]
                 .into_iter()

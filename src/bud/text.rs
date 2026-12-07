@@ -429,11 +429,10 @@ mod tests {
             "{} text bytes for {bin} object bytes",
             text.len()
         );
-        // One line per symbol: P0 symbols are 2 911 bytes.
-        let symbol_lines = text
-            .lines()
-            .filter(|l| l.len() == 2911usize.div_ceil(3) * 4 - 1)
-            .count();
+        // One line per symbol: P0 symbols are 2 911 bytes, written as
+        // unpadded base64url.
+        let line = base64url_encode(&[0u8; 2911]).len();
+        let symbol_lines = text.lines().filter(|l| l.len() == line).count();
         assert!(symbol_lines >= 360);
         assert_eq!(
             Object::decode_text(&text, &mut Meter::for_object(4 << 20))

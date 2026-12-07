@@ -6137,9 +6137,10 @@ mod tests {
         assert_eq!(r.public_object(&up.record.content_id.digest), Some(key));
         let root = r.state_root();
         // A second upload of the same confirmed public content stores
-        // nothing: same bytes carry the same commitment.
+        // nothing: same bytes carry the same commitment. (Registered alone:
+        // an epoch's placement pass is a write of its own.)
         assert_eq!(
-            placed(&mut r, addr(2), up.record.clone(), 1, 10),
+            r.register_object(addr(2), up.record.clone(), 1, 10),
             Ok(Registered::Deduplicated(key))
         );
         assert_eq!(r.state_root(), root, "a dedup writes nothing");
@@ -6156,6 +6157,8 @@ mod tests {
         let mut sealed = up.record;
         sealed.content_id.kind = ContentIdKind::Sealed;
         sealed.commitment = [0xDD; 32];
+        // Sealed content never carries the public sketch a base is found by.
+        sealed.reference.sketch = None;
         assert_eq!(
             placed(&mut r, addr(3), sealed, 1, 10),
             Ok(Registered::New([0xDD; 32]))
@@ -6406,7 +6409,9 @@ mod tests {
         r.issue_view_grant(&[0x77; 32], &nonce, &owner, (row, &capsule), 1)
             .unwrap();
 
-        // Already-confirmed public_index entry is not hijacked when a second upload confirms.
+        // An already-confirmed public_index entry is not evicted when a
+        // second upload confirms: both stand as candidates and a reader
+        // takes the one whose commitment opens over the bytes.
         let pub_up = upload(b"canonical public bytes");
         let first_key = pub_up.record.commitment;
         placed(&mut r, addr(1), pub_up.record.clone(), 0, 10).unwrap();
@@ -6423,11 +6428,12 @@ mod tests {
         for h in 10..=13u8 {
             r.ack(&[0x9A; 32], &addr(h)).unwrap();
         }
-        assert_eq!(
-            r.public_object(&pub_up.record.content_id.digest),
-            Some(first_key),
-            "existing confirmed public_index entry must not be overwritten"
+        let candidates = r.public_candidates(&pub_up.record.content_id.digest);
+        assert!(
+            candidates.contains(&first_key),
+            "an existing confirmed public_index candidate must not be evicted"
         );
+        assert!(candidates.contains(&[0x9A; 32]));
     }
 
     #[test]
@@ -7359,9 +7365,10 @@ mod tests {
             .into_iter()
             .map(|v| sign_replace_attestation(addr(v), &[v; 32], &base_old, &base_new_rec).unwrap())
             .collect();
+        // A sealed object's replacement is its owner's to propose.
         let base_new = r
             .replace_object(
-                (addr(10), 10_000),
+                (owner, 10_000),
                 &base_old,
                 base_new_rec,
                 &atts,
@@ -7455,9 +7462,10 @@ mod tests {
             .into_iter()
             .map(|v| sign_replace_attestation(addr(v), &[v; 32], &dep_old, &dep_new_rec).unwrap())
             .collect();
+        // A sealed object's replacement is its owner's to propose.
         let _dep_new = r
             .replace_object(
-                (addr(10), 10_000),
+                (owner, 10_000),
                 &dep_old,
                 dep_new_rec,
                 &atts,
@@ -8169,8 +8177,21 @@ mod tests {
         // Per object, a healthy placement keeps the fixed fields and one bit
         // per snapshot holder; the size of the object does not enter it.
         let mut r = BudRegistry::with_full_custodians(4);
-        let small: Vec<u8> = (0u16..300).map(|i| (i.wrapping_mul(7)) as u8).collect();
-        let large: Vec<u8> = (0u32..20_000).map(|i| (i.wrapping_mul(13)) as u8).collect();
+        // Bytes no codec shortens (a linear congruential stream), so the
+        // large object really spans more segments than the small one.
+        let noise = |n: usize| -> Vec<u8> {
+            let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+            (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    state.to_be_bytes()[0]
+                })
+                .collect()
+        };
+        let small = noise(300);
+        let large = noise(20_000);
         let mut keys = Vec::new();
         for content in [&small, &large] {
             let up = upload(content);

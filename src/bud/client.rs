@@ -645,13 +645,27 @@ mod tests {
     fn a_public_object_opens_without_a_key_and_a_forged_symbol_is_dropped() {
         let content = b"public text that anyone may read".repeat(100);
         let prepared = prepare_upload(&content, None, space(), &BudLimits::default()).unwrap();
-        let mut symbols: Vec<Symbol> = prepared.segments.iter().flatten().cloned().collect();
-        if let Some(first) = symbols.first_mut() {
-            if let Some(byte) = first.data.first_mut() {
+        let all: Vec<Symbol> = prepared.segments.iter().flatten().cloned().collect();
+        let forge = |at: usize| {
+            let mut symbols = all.clone();
+            if let Some(byte) = symbols.get_mut(at).and_then(|s| s.data.first_mut()) {
                 *byte ^= 0xFF;
             }
-        }
-        assert_eq!(open_view(&prepared.record, symbols, None).unwrap(), content);
+            symbols
+        };
+        // A forged symbol the decoder does not need is dropped by the check
+        // against the committed space.
+        let last = all.len() - 1;
+        assert_eq!(
+            open_view(&prepared.record, forge(last), None).unwrap(),
+            content
+        );
+        // A forged symbol the decoder takes makes bytes that do not fold to
+        // the record, and the view fails closed.
+        assert_eq!(
+            open_view(&prepared.record, forge(0), None),
+            Err(ClientError::Pipeline(PipelineError::Unverified))
+        );
         let past = Share {
             mobile: false,
             segment: 0,

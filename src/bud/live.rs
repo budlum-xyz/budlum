@@ -792,8 +792,10 @@ mod tests {
         stream.push_segment(0, b"segment zero").unwrap();
         stream.push_segment(2_000, b"segment one").unwrap();
         let mut objects: Vec<Object> = stream.segments().iter().map(|s| s.object.clone()).collect();
-        // Tamper with the first segment's payload.
+        // Tamper with the first segment's payload (a well-formed object
+        // whose bytes, and so whose commitment, changed).
         objects[0].payload.push(0x00);
+        objects[0].header.payload_len += 1;
         // The chain breaks at index 0: its commitment no longer matches.
         assert_eq!(
             verify_chain(stream.stream_id(), &objects),
