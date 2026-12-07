@@ -175,7 +175,7 @@ pub enum NetworkMessage {
 
     DomainCommitment(crate::domain::DomainCommitment),
     VerifiedDomainCommitment(crate::domain::VerifiedDomainCommitment),
-    SlashingEvidence(crate::consensus::pos::SlashingEvidence),
+    SlashingEvidence(Box<crate::consensus::pos::SlashingEvidence>),
     GlobalHeader(crate::consensus::global_block::GlobalBlockHeader),
     CrossDomainMessage(crate::cross_domain::CrossDomainMessage),
     /// `agg/object`: an object on its way to the aggregators (the encoded

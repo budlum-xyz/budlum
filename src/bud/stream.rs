@@ -1108,7 +1108,7 @@ impl<'k> ObjectParser<'k> {
     }
 
     fn finish(mut self, out: &mut dyn Write) -> Result<u64, PipelineError> {
-        let header = self.header.clone().ok_or(PipelineError::ContentMismatch)?;
+        let header = self.header.ok_or(PipelineError::ContentMismatch)?;
         if self.payload_seen != header.payload_len {
             return Err(PipelineError::CommitmentMismatch);
         }

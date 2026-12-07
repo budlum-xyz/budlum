@@ -113,7 +113,7 @@ impl DeepLock {
         previous: Option<PreviousDeepLock<'_>>,
     ) -> Result<super::certificate::VerifiedCertificate, DeepLockError> {
         let h = self.height();
-        if interval == 0 || h == 0 || h % interval != 0 {
+        if interval == 0 || h == 0 || !h.is_multiple_of(interval) {
             return Err(DeepLockError::NotDeepLockHeight(h));
         }
         let verified = self

@@ -4133,16 +4133,8 @@ impl Blockchain {
         height: u64,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
         let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
-        if self
-            .state
-            .settlement
-            .ldf
-            .committee
-            .get(&att.member)
-            .is_none()
-        {
-            return None;
-        }
+        // Only a seated committee member attests.
+        self.state.settlement.ldf.committee.get(&att.member)?;
         if let Err(e) = self.handle_ldf_attestation(att.clone()) {
             warn!(height, "own lane B attestation was not taken: {e}");
         }
@@ -6628,7 +6620,7 @@ impl Blockchain {
         let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
             .epoch_blocks()
             .max(1);
-        if block.index > 0 && block.index % epoch_blocks == 0 {
+        if block.index > 0 && block.index.is_multiple_of(epoch_blocks) {
             crate::consensus::ldf::lane_tx::execute_matured_slashes(
                 state,
                 block.index / epoch_blocks,
@@ -10968,7 +10960,7 @@ impl Blockchain {
             .bud_symbols
             .insert_verified(&self.state.bud, holder, &live_key, segment, items)
             .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
-        if let Some(ref store) = self.storage.as_ref().filter(|_| persist) {
+        if let Some(store) = self.storage.as_ref().filter(|_| persist) {
             store
                 .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
                 .map_err(|e| format!("failed to persist verified symbols: {e}"))?;

@@ -98,7 +98,7 @@ impl Directory {
     #[must_use]
     pub fn new(mut holders: Vec<Holder>) -> Self {
         holders.retain(|h| h.quota_bytes > 0);
-        holders.sort_by(|a, b| a.address.cmp(&b.address));
+        holders.sort_by_key(|h| h.address);
         holders.dedup_by(|a, b| a.address == b.address);
         Self { holders }
     }
@@ -369,7 +369,7 @@ pub fn place_segment(
     }
     // Domain diversity: a domain keeps fewer than k symbols while the
     // population allows; the rest fill in rank order.
-    let per_domain = if s == 0 { u32::MAX } else { (k - 1) / s };
+    let per_domain = (k - 1).checked_div(s).unwrap_or(u32::MAX);
     let mut chosen: Vec<usize> = Vec::with_capacity(n as usize);
     let mut deferred: Vec<usize> = Vec::new();
     let mut members: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();

@@ -87,7 +87,7 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), crate::mempool::pool::BundleRefusal>>,
     ),
     ProduceBlock(Address, oneshot::Sender<Option<Block>>),
-    ValidateAndAddBlock(Block, oneshot::Sender<Result<(), String>>),
+    ValidateAndAddBlock(Box<Block>, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
     GetFinalityStatus(u64, oneshot::Sender<serde_json::Value>),
@@ -145,7 +145,7 @@ pub enum ChainCommand {
     /// This node's lane B lock over the tip, if it is a ranked leader.
     ProduceBlockLock(oneshot::Sender<Option<crate::consensus::ldf::lock::BlockLock>>),
     SubmitSlashingEvidence(
-        crate::consensus::pos::SlashingEvidence,
+        Box<crate::consensus::pos::SlashingEvidence>,
         oneshot::Sender<Result<(), String>>,
     ),
     GetRegistryMember(
@@ -825,7 +825,7 @@ impl ChainHandle {
         let (res_tx, res_rx) = oneshot::channel();
         if let Err(e) = self
             .tx
-            .send(ChainCommand::ValidateAndAddBlock(block, res_tx))
+            .send(ChainCommand::ValidateAndAddBlock(Box::new(block), res_tx))
             .await
         {
             return Err(format!("Actor dropped: {e}"));
@@ -1156,7 +1156,10 @@ impl ChainHandle {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::SubmitSlashingEvidence(evidence, res_tx))
+            .send(ChainCommand::SubmitSlashingEvidence(
+                Box::new(evidence),
+                res_tx,
+            ))
             .await;
         res_rx
             .await
@@ -3008,7 +3011,7 @@ impl ChainActor {
                     let _ = tx.send(result);
                 }
                 ChainCommand::ValidateAndAddBlock(block, res_tx) => {
-                    let res = self.blockchain.validate_and_add_block(block);
+                    let res = self.blockchain.validate_and_add_block(*block);
                     if res.is_ok() {
                         self.blockchain.start_pending_finality_round();
                     }
@@ -3172,7 +3175,7 @@ impl ChainActor {
                     let _ = res_tx.send(self.blockchain.produce_block_lock());
                 }
                 ChainCommand::SubmitSlashingEvidence(evidence, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.submit_slashing_evidence(evidence));
+                    let _ = res_tx.send(self.blockchain.submit_slashing_evidence(*evidence));
                 }
                 ChainCommand::GetRegistryMember(account, role, res_tx) => {
                     let _ =

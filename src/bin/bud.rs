@@ -2818,8 +2818,7 @@ fn run_genesis_assemble(
     operators: &std::path::Path,
     destinations: [&str; 5],
     timestamp_ms: Option<u128>,
-    fund: &[String],
-    bns_primary_seller: &[String],
+    grants: &GenesisGrantInputs<'_>,
     lanes: &GenesisLaneInputs<'_>,
     out: &std::path::Path,
 ) -> Result<(), String> {
@@ -2855,11 +2854,13 @@ fn run_genesis_assemble(
             burn_reserve: parse_address(burn_reserve)?,
         },
         timestamp_ms,
-        allocations: fund
+        allocations: grants
+            .fund
             .iter()
             .map(|entry| parse_fund(entry))
             .collect::<Result<_, _>>()?,
-        bns_primary_sellers: bns_primary_seller
+        bns_primary_sellers: grants
+            .bns_primary_seller
             .iter()
             .map(|entry| parse_address(entry))
             .collect::<Result<_, _>>()?,
@@ -2890,6 +2891,13 @@ fn run_genesis_assemble(
         serde_json::to_string(&audit).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// The `--fund` allocations and `--bns-primary-seller` entries of
+/// `bud genesis assemble`, as given on the command line.
+struct GenesisGrantInputs<'a> {
+    fund: &'a [String],
+    bns_primary_seller: &'a [String],
 }
 
 /// The lane and echo-domain inputs of `bud genesis assemble`.
@@ -5375,8 +5383,10 @@ fn main() {
                 operators,
                 [community, liquidity, ecosystem, team, burn_reserve],
                 *timestamp_ms,
-                fund,
-                bns_primary_seller,
+                &GenesisGrantInputs {
+                    fund,
+                    bns_primary_seller,
+                },
                 &GenesisLaneInputs {
                     work_members: work_members.as_deref(),
                     poa_authorities: poa_authority,

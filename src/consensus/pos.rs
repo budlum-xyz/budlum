@@ -93,6 +93,10 @@ use tracing::{info, warn};
 type SeenBlocks = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 
+/// The lane B signer of a node that is also a work-lane member, with its
+/// member id; `None` on a node outside the work lane.
+type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
+
 pub struct PoSEngine {
     pub config: PoSConfig,
     seen_blocks: RwLock<SeenBlocks>,
@@ -121,7 +125,7 @@ pub struct PoSEngine {
     lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
     /// The lane B signer (LMS) of a node that is also a work-lane member,
     /// with its member id.
-    lane_b: Arc<std::sync::Mutex<Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>>>,
+    lane_b: Arc<std::sync::Mutex<LaneBSeat>>,
     /// The work-lane HCLE chain of that member: each lock it leads opens one
     /// link.
     lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,

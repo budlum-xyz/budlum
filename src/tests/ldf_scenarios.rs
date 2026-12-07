@@ -321,7 +321,8 @@ fn echo_overlaps_match_their_golden_vectors() {
     let lane_b = golden_set(&[(4, 5), (5, 5)]);
     let apart = golden_set(&[(20, 7), (21, 9)]);
     // (signers, bps against lane A, lane B and `apart`)
-    let vectors: [(&[(u8, u128)], u16, u16, u16); 5] = [
+    type OverlapVector = (&'static [(u8, u128)], u16, u16, u16);
+    let vectors: [OverlapVector; 5] = [
         (&[(20, 7), (21, 9)], 0, 0, 10_000),
         (&[(1, 10), (20, 20)], 3_333, 0, 4_375),
         (&[(1, 10), (2, 10), (20, 5)], 8_000, 0, 3_125),
@@ -383,13 +384,15 @@ fn echo_eligibility_matches_its_golden_vectors() {
     let mut other_certificate = golden_attestation(2, 100, 0);
     other_certificate.certificate_digest = [9; 32];
 
-    let vectors: Vec<(
-        &str,
+    // (case, attestation, domain, context, verdict)
+    type EligibilityVector<'a> = (
+        &'a str,
         EchoAttestation,
-        &EchoDomain,
-        &EchoContext<'_>,
-        Result<(), R>,
-    )> = vec![
+        &'a EchoDomain,
+        &'a EchoContext<'a>,
+        Result<(), EchoRefusal>,
+    );
+    let vectors: Vec<EligibilityVector<'_>> = vec![
         (
             "apart, counted itself",
             golden_attestation(2, 100, 0),

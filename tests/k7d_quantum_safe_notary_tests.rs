@@ -123,9 +123,10 @@ fn fixture(count: u8, pick: usize, a: usize, b: usize) -> Fixture {
             .anchor(batch.root, u64::from(count), 7),
         "the batch root anchors",
     );
-    let (anchor, registry_proof, module, opening) = state
-        .prove_notary_root(&batch.root)
-        .expect("the anchored root proves");
+    let (anchor, registry_proof, module, opening) = must(
+        state.prove_notary_root(&batch.root).ok_or("no proof"),
+        "the anchored root proves",
+    );
     let height = INTERVAL * 2;
     let subject = CheckpointSubject {
         chain_id: 1,

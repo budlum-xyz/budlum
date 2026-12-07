@@ -2871,7 +2871,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
             }
             NetworkMessage::SlashingEvidence(evidence) => {
                 pb::proto_network_message::Payload::SlashingEvidence(
-                    pb::ProtoSlashingEvidence::from(evidence),
+                    pb::ProtoSlashingEvidence::from(evidence.as_ref()),
                 )
             }
             NetworkMessage::AggObject {
@@ -3146,9 +3146,9 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 let payload = decode_bounded_json(&c.data, "verified domain commitment payload")?;
                 Ok(Self::VerifiedDomainCommitment(payload))
             }
-            pb::proto_network_message::Payload::SlashingEvidence(e) => {
-                Ok(Self::SlashingEvidence(SlashingEvidence::try_from(e)?))
-            }
+            pb::proto_network_message::Payload::SlashingEvidence(e) => Ok(Self::SlashingEvidence(
+                Box::new(SlashingEvidence::try_from(e)?),
+            )),
             pb::proto_network_message::Payload::AggObject(object) => {
                 if object.envelope.is_empty()
                     || object.envelope.len() > crate::network::protocol::MAX_AGG_OBJECT_BYTES

@@ -50,7 +50,7 @@ pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
 pub fn echo_live(state: &AccountState, stale: u64) -> bool {
     let ldf = &state.settlement.ldf;
     let window = usize::try_from(stale.max(1)).unwrap_or(usize::MAX);
-    let Some(oldest) = ldf.checkpoint_hashes.keys().rev().take(window).last() else {
+    let Some(oldest) = ldf.checkpoint_hashes.keys().rev().take(window).next_back() else {
         return false;
     };
     ldf.echoes

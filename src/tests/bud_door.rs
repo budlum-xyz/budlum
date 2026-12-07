@@ -499,7 +499,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
         .grant_row(&grant_tag)
         .expect("active grant must be served");
     assert_eq!(served.to_bytes().len(), GRANT_ROW_BYTES);
-    assert!(GRANT_ROW_BYTES < 128);
+    const { assert!(GRANT_ROW_BYTES < 128) };
     // The grantee checks the capsule it was handed against the row and opens it.
     let (opened_obj, opened_key) = check_capsule(served, &capsule_bytes)
         .and_then(|c| c.open_direct(&grantee_hpke, &grant_tag))

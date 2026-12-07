@@ -3211,7 +3211,7 @@ mod rpc_tests {
         blockchain
             .state
             .auth_policies
-            .authorize(&account, &keys, 0, 45262)
+            .authorize(&account, keys, 0, 45262)
             .expect("open the policy");
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 

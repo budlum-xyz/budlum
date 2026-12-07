@@ -950,6 +950,6 @@ mod tests {
         );
         assert_eq!(read_mark(&[0u8; 100], 10, 10), Err(LinkError::Size(10, 10)));
         assert_eq!(read_mark(&[0u8; 100], 256, 256), Err(LinkError::Geometry));
-        assert!(MARK_OPEN, "the mark is open: its read rate is measured");
+        const { assert!(MARK_OPEN, "the mark is open: its read rate is measured") };
     }
 }

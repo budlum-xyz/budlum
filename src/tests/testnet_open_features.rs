@@ -220,7 +220,7 @@ fn reference_fabric_is_open_on_testnet() {
 #[test]
 fn embedded_link_is_open_on_testnet() {
     use crate::bud::embed::{embed_mark, read_mark, EmbeddedLink, MARK_OPEN, MIN_MARK_SIDE};
-    assert!(MARK_OPEN, "previews carry the mark on testnet");
+    const { assert!(MARK_OPEN, "previews carry the mark on testnet") };
     let link = EmbeddedLink::for_object(&[0x5a; 32]);
     let (w, h) = (640, 480);
     assert!(w.min(h) >= MIN_MARK_SIDE);

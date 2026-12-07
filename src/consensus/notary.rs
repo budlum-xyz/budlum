@@ -408,7 +408,7 @@ pub fn verify_notary_proof_offline(
     if proof.lane_a.root() != trusted.lane_a || proof.committee.root() != trusted.lane_b {
         return Err(NotaryError::UntrustedLaneSets);
     }
-    if interval == 0 || subject.height == 0 || subject.height % interval != 0 {
+    if interval == 0 || subject.height == 0 || !subject.height.is_multiple_of(interval) {
         return Err(NotaryError::NotDeepLockHeight(subject.height));
     }
     proof

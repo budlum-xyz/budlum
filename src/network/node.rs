@@ -842,7 +842,7 @@ impl NodeClient {
     ) {
         let _ = self.sender.try_send(NodeCommand::Broadcast(
             "blocks".into(),
-            NetworkMessage::SlashingEvidence(evidence),
+            NetworkMessage::SlashingEvidence(Box::new(evidence)),
         ));
     }
 
@@ -4849,7 +4849,7 @@ impl Node {
                 _ = slashing_gossip_interval.tick() => {
                     for evidence in self.chain.drain_slashing_evidence().await {
                         let topic = gossipsub::IdentTopic::new("blocks");
-                        let msg = NetworkMessage::SlashingEvidence(evidence);
+                        let msg = NetworkMessage::SlashingEvidence(Box::new(evidence));
                         if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
                             warn!("Failed to gossip slashing evidence: {e}");
                         }
@@ -5873,7 +5873,7 @@ impl Node {
                                         }
                                     }
                                     NetworkMessage::SlashingEvidence(evidence) => {
-                                        match self.chain.submit_slashing_evidence(evidence.clone()).await {
+                                        match self.chain.submit_slashing_evidence((*evidence).clone()).await {
                                             Ok(_) => {
                                                 info!("Accepted slashing evidence from {peer_id}");
                                                 {

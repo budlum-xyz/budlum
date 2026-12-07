@@ -383,7 +383,7 @@ mod tests {
             ecosystem - 16 * stake - pool
         );
         for authority in super::fixtures::poa_authorities() {
-            assert!(state.validators.get(&authority).is_none());
+            assert!(!state.validators.contains_key(&authority));
         }
         // Both lanes are seated from genesis: the first block is locked.
         let ldf = &state.settlement.ldf;

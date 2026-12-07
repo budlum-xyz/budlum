@@ -1173,7 +1173,8 @@ mod tests {
     fn every_lock_field_enters_the_block_hash() {
         let base = Block::new(1, "0".repeat(64), vec![]);
         let h0 = base.calculate_hash();
-        let changes: Vec<Box<dyn Fn(&mut Block)>> = vec![
+        type Change = Box<dyn Fn(&mut Block)>;
+        let changes: Vec<Change> = vec![
             Box::new(|b| b.proposal_commit = [1; 32]),
             Box::new(|b| b.parent_lock_hash = [1; 32]),
             Box::new(|b| b.ladder_index = 1),

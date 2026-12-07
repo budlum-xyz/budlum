@@ -3179,7 +3179,7 @@ impl BudRegistry {
         super::visibility::step(Visibility::Sealed, VisibilityMove::List)
             .map_err(|_| RegistryError::BadRecord("the object does not take a listing"))?;
         if let Some(preview) = &terms.preview {
-            let public = self.tombstones.get(preview).is_none()
+            let public = !self.tombstones.contains_key(preview)
                 && self
                     .objects
                     .get(preview)
@@ -5254,7 +5254,7 @@ impl BudRegistry {
                     })
                     .unwrap_or_default();
                 let renewals: Vec<serde_json::Value> =
-                    o.custody.renewals.iter().map(|r| renewal_json(r)).collect();
+                    o.custody.renewals.iter().map(renewal_json).collect();
                 serde_json::json!({
                     "commitment": hex::encode(key),
                     "status": "live",
@@ -5700,9 +5700,10 @@ impl BudRegistry {
     /// A registry whose directory holds `n` Full custodians
     /// ([`Self::full_directory`]).
     pub(crate) fn with_full_custodians(n: u8) -> Self {
-        let mut r = Self::default();
-        r.directory = Self::full_directory(n);
-        r
+        Self {
+            directory: Self::full_directory(n),
+            ..Self::default()
+        }
     }
 
     /// Run the epoch step at the seed epoch of a record registered at
@@ -7008,7 +7009,7 @@ mod tests {
         // A capsule for other members is refused at the door.
         let mut wrong = with_keys.clone();
         wrong[0].0 = addr(0x7F);
-        wrong.sort_by(|a, b| a.0.cmp(&b.0));
+        wrong.sort_by_key(|member| member.0);
         let stray = seal_board_capsule(&wrong, &tag, (&key, &content_key), &mut fill).unwrap();
         let stray_terms = GrantTerms {
             capsule: &stray,

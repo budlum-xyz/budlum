@@ -203,7 +203,7 @@ fn base58_encode(bytes: &[u8]) -> String {
         }
     }
     let mut out = String::with_capacity(zeros + digits.len());
-    out.extend(std::iter::repeat('1').take(zeros));
+    out.extend(std::iter::repeat_n('1', zeros));
     out.extend(digits.iter().rev().filter_map(|d| {
         BASE58_ALPHABET
             .get(usize::from(*d))

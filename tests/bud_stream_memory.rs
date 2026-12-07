@@ -125,7 +125,7 @@ struct GenReader {
 impl GenReader {
     fn refill(&mut self) {
         let block = self.pos / BLOCK;
-        if self.pos % BLOCK == 0 {
+        if self.pos.is_multiple_of(BLOCK) {
             self.rng = block.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5EED;
         }
         let end = (self.pos + PIECE).min((block + 1) * BLOCK).min(self.len);

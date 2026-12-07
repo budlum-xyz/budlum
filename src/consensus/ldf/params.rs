@@ -191,7 +191,9 @@ impl LdfParams {
             return Err("a block has at least one lock rank and one locked round".into());
         }
         if self.deep_lock_interval == 0
-            || self.deep_lock_interval % self.checkpoint_blocks.max(1) != 0
+            || !self
+                .deep_lock_interval
+                .is_multiple_of(self.checkpoint_blocks.max(1))
         {
             return Err(format!(
                 "the deep lock interval ({}) is a positive multiple of the checkpoint ({})",
@@ -281,13 +283,13 @@ impl LdfParams {
     /// Whether `height` is a checkpoint height.
     #[must_use]
     pub const fn is_checkpoint(&self, height: u64) -> bool {
-        self.checkpoint_blocks > 0 && height % self.checkpoint_blocks == 0
+        self.checkpoint_blocks > 0 && height.is_multiple_of(self.checkpoint_blocks)
     }
 
     /// Whether `height` is a deep lock height.
     #[must_use]
     pub const fn is_deep_lock(&self, height: u64) -> bool {
-        self.deep_lock_interval > 0 && height > 0 && height % self.deep_lock_interval == 0
+        self.deep_lock_interval > 0 && height > 0 && height.is_multiple_of(self.deep_lock_interval)
     }
 
     /// Blocks per epoch.

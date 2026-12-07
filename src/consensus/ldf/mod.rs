@@ -419,7 +419,7 @@ impl LdfState {
         self.record_certificate(cert.subject.height, verified.digest)?;
         self.lane_a_leaves = leaf_map;
         let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
-        if interval > 0 && cert.subject.height % interval == 0 {
+        if interval > 0 && cert.subject.height.is_multiple_of(interval) {
             self.pending_deep_lock = Some(PendingDeepLock {
                 height: cert.subject.height,
                 certificate: verified.digest,
@@ -1283,9 +1283,11 @@ mod tests {
             let params = params::LdfParams::for_chain(DEV);
             let lane_b = work.lane_set();
             let seats = select_committee(&lane_b, &[1; 32], 0, &params);
-            let mut ldf = LdfState::default();
-            ldf.committee = committee_set(&lane_b, &seats);
-            ldf.committee_seats = seats;
+            let ldf = LdfState {
+                committee: committee_set(&lane_b, &seats),
+                committee_seats: seats,
+                ..LdfState::default()
+            };
             Lanes { ldf, work, keys }
         }
 
