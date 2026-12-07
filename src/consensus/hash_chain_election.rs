@@ -4,8 +4,8 @@
 //! and registers `c = x_L`. Each proposal opens one link: the reveal `p` with
 //! `H(link, p) = c`. After a canonical block the commitment becomes `p`.
 //!
-//! Eligibility for slot `t` is `y = H(elig, p, epoch_randomness, chain_id,
-//! slot)`, compared against the stake threshold by the same function the VRF
+//! Eligibility for slot `t` is `y = H(elig, validator, p, epoch_randomness,
+//! chain_id, slot)`, compared against the stake threshold by the same function the VRF
 //! path used. Only the owner knows `p` before the reveal, so nobody else can
 //! compute `y`. The proof is the 32-byte reveal. There is no VRF.
 //!
@@ -547,7 +547,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(eligibility_output(&A, &link, &[2; 32], 7, 5)),
-            "9e44c86c8b9cf0d32a344b6aa63f9e7cc0610a45aee34996b2d16df86f037ccc"
+            "42bb5fbc965965e898f5be8f63fa37138674eec8aff429df3342c3fcf264d0b2"
         );
     }
 

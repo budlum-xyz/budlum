@@ -382,12 +382,19 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn lanes(n: u8) -> Lanes {
+        lanes_with_window(n, 5)
+    }
+
+    /// Lanes whose lane A keys advance one leaf every `window` blocks. A test
+    /// key has 16 leaves, so a test that signs past height `16 * window`
+    /// needs a wider window.
+    pub(crate) fn lanes_with_window(n: u8, window: u64) -> Lanes {
         let mut a = LaneSet::new(Lane::A);
         let mut b = LaneSet::new(Lane::B);
         let mut sa = Vec::new();
         let mut sb = Vec::new();
         for i in 1..=n {
-            let s = LaneSigner::bpqs_test([i; 32], 5).unwrap();
+            let s = LaneSigner::bpqs_test([i; 32], window).unwrap();
             a.insert(LaneMember {
                 id: [i; 32],
                 weight: 10,

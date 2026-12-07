@@ -1239,7 +1239,7 @@ impl LdfState {
 mod tests {
     use super::*;
     use crate::consensus::global_block::FINALITY_POLICY_ID as P;
-    use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+    use crate::consensus::ldf::certificate::tests::{certify, lanes, lanes_with_window, subject};
     use crate::consensus::ldf::lanes::WorkMember;
     use crate::consensus::universal_finality::FinalityFamily;
 
@@ -1537,8 +1537,10 @@ mod tests {
             // Height 8 is the last checkpoint of the devnet epoch.
             let v8 = view(&l, 8, 10, None);
             assert!(v8.lane_flags.has(F::EPOCH_LAST));
+            // The next committee is drawn from the epoch seed, so the header
+            // commits the prospective sets, not the current ones.
             assert_eq!((v8.next_validator_set_hash, v8.next_lane_set_root), {
-                let (a, b) = l.ldf.next_set_commitments();
+                let (a, b) = next(&l, 8).unwrap().commitments();
                 (Some(a), Some(b))
             });
             let mut missing = v8;
@@ -1873,7 +1875,9 @@ mod tests {
     #[test]
     fn a_deep_lock_verifies_against_the_sets_that_certified_it_and_bridges_to_the_next() {
         let interval = params::LdfParams::for_chain(1).deep_lock_interval;
-        let mut l = lanes(3);
+        // Lane A keys must reach height `2 * interval` within their era.
+        let window = interval / 4;
+        let mut l = lanes_with_window(3, window);
         let (mut s, mut w) = state_with(&l);
         let c1 = {
             let subject = subject(&l, interval, 1);
@@ -1887,7 +1891,7 @@ mod tests {
         assert!(s.deep_lock_bridge().is_none());
 
         // The lanes rotate before the record arrives.
-        let mut next = lanes(4);
+        let mut next = lanes_with_window(4, window);
         s.rotate_lanes(next.a.clone(), next.b.clone(), Vec::new());
         for m in next.b.members.values() {
             w.members.entry(m.id).or_insert_with(|| WorkMember {
