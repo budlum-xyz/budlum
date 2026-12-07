@@ -62,11 +62,11 @@ ignored = [
     # cargo-machete scans the crate directory only, so it cannot see the
     # `use` statements that read these - the dependencies are used, by files
     # it never opens.
+    "budlum-bpqs",
     "ed25519-dalek",
     "libcrux-ml-dsa",
     "shake",
     "slh-dsa",
-    "unicode-normalization",
 ]
 
 [features]
