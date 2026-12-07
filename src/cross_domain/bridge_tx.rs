@@ -1747,8 +1747,10 @@ mod tests {
         use crate::settlement::domains::accept_verified_commitment;
 
         let mut state = AccountState::new();
-        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 1);
-        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 1);
+        // Six confirmations: below that a work domain's finality admits no
+        // cross-domain value and its installed ceiling reads zero.
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
         crate::settlement::domains::register_domain(&mut state, d10).unwrap();
         crate::settlement::domains::register_domain(&mut state, d11).unwrap();
         register_asset(&mut state, ASSET, 10).unwrap();

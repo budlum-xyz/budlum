@@ -450,7 +450,7 @@ mod tests {
             ETHEREUM,
             crate::domain::types::ConsensusKind::PoS,
             DEV,
-            "pos-committee-v1",
+            "pos-qc-finality",
             1,
         );
         domain.last_committed_height = 1_000;

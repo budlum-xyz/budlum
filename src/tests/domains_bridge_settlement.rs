@@ -490,16 +490,21 @@ fn app_binding_is_open_on_devnet() {
 /// committed `DomainEventTree` proofs and exact supply conservation.
 #[test]
 fn bridge_e2e_lock_mint_burn_unlock() {
+    const SOURCE: u32 = 11;
+    const TARGET: u32 = 12;
     let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, TESTNET_CHAIN_ID, None);
     let op1 = addr(0x41);
     let op2 = addr(0x42);
-    for (id, op) in [(1u32, op1), (2u32, op2)] {
+    // Testnet genesis already holds its bootstrap domains, so the bridged
+    // pair takes ids of its own. Six confirmations: below that a work
+    // domain's finality admits no cross-domain value.
+    for (id, op) in [(SOURCE, op1), (TARGET, op2)] {
         let mut d = default_domain(
             id,
             ConsensusKind::PoW,
             TESTNET_CHAIN_ID,
             POW_HEADER_CHAIN_ADAPTER,
-            1,
+            6,
         );
         d.operator = Some(op);
         d.bridge_enabled = true;
@@ -528,8 +533,10 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             ))
             .expect("insert committed tip");
     }
+    // Lock-and-mint opens for the source once its ceiling is installed.
+    crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, SOURCE);
 
-    let asset = AssetId::for_domain(1, &[0x77; 32]);
+    let asset = AssetId::for_domain(SOURCE, &[0x77; 32]);
     let relayer = addr(0x43);
     let owner = addr(0x44);
     let recipient = addr(0x45);
@@ -562,7 +569,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         },
         &BridgeTx::RegisterAsset {
             asset_id: asset,
-            domain: 1,
+            domain: SOURCE,
         },
     )
     .expect("register bridge asset on testnet");
@@ -572,8 +579,8 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         &mut bc.state,
         owner,
         &LockRequest {
-            source_domain: 1,
-            target_domain: 2,
+            source_domain: SOURCE,
+            target_domain: TARGET,
             source_height: 20,
             event_index: 0,
             asset_id: asset,
@@ -588,14 +595,14 @@ fn bridge_e2e_lock_mint_burn_unlock() {
     assert_eq!(bc.state.get_balance(&owner), 9_000);
     let lock_msg_id = lock_event.message.as_ref().expect("lock msg").message_id;
 
-    // Anchor source commitment at (domain 1, height 20, seq 1).
+    // Anchor source commitment at (source domain, height 20, seq 1).
     let (lock_root, lock_proof) = single_event_tree(&lock_event);
     let src_block_hash = [0xA1; 32];
     bc.state
         .settlement
         .commitments
         .insert(make_commitment(
-            1,
+            SOURCE,
             20,
             1,
             src_block_hash,
@@ -614,7 +621,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             chain_id: 45_262,
         },
         &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
-            domain: 1,
+            domain: SOURCE,
             height: 20,
             sequence: 1,
             expected_block_hash: src_block_hash,
@@ -642,7 +649,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         &mut bc.state,
         &BurnRequest {
             message_id: lock_msg_id,
-            domain: 2,
+            domain: TARGET,
             domain_height: 30,
             event_index: 0,
             expiry_height: 600,
@@ -654,14 +661,14 @@ fn bridge_e2e_lock_mint_burn_unlock() {
     .expect("burn with event");
     assert_eq!(bc.state.get_balance(&recipient), 100);
 
-    // Anchor target commitment at (domain 2, height 30, seq 1).
+    // Anchor target commitment at (target domain, height 30, seq 1).
     let (burn_root, burn_proof) = single_event_tree(&burn_event);
     let dst_block_hash = [0xA2; 32];
     bc.state
         .settlement
         .commitments
         .insert(make_commitment(
-            2,
+            TARGET,
             30,
             1,
             dst_block_hash,
@@ -674,7 +681,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
     unlock_from_verified_event(
         &mut bc.state,
         &ProvenBridgeEvent {
-            domain: 2,
+            domain: TARGET,
             height: 30,
             sequence: 1,
             expected_block_hash: dst_block_hash,

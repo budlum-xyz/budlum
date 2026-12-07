@@ -686,7 +686,16 @@ mod chaos_tests {
         let consensus_settlement = Arc::new(PoWEngine::new(0));
         let mut settlement_node = Blockchain::new(consensus_settlement, None, 45262, None);
 
-        let source_domain = default_domain(2, ConsensusKind::PoA, 1338, "poa-authority-quorum", 0);
+        // The source is a work domain six confirmations deep with its
+        // ceiling installed: an authority domain's finality admits no
+        // cross-domain value, so lock-and-mint never opens from one.
+        let source_domain = default_domain(
+            2,
+            ConsensusKind::PoW,
+            1338,
+            crate::domain::POW_HEADER_CHAIN_ADAPTER,
+            6,
+        );
         let poa_domain = default_domain(3, ConsensusKind::PoA, 1339, "poa-authority-quorum", 0);
 
         settlement_node
@@ -695,6 +704,10 @@ mod chaos_tests {
         settlement_node
             .register_consensus_domain(poa_domain.clone())
             .unwrap();
+        crate::cross_domain::bridge_tx::install_test_ceiling(
+            &mut settlement_node.state,
+            source_domain.id,
+        );
         let num_transfers = 100;
         let mut source_event_tree = DomainEventTree::new();
         let mut transfers_data = Vec::new();
