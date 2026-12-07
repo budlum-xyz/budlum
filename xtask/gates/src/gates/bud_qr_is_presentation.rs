@@ -5,8 +5,9 @@
 //!    from logical frames via `fold_frame_digests` and `chain_segment_video_digests`
 //!    and never touch PNG, BDLV, or H.264 bytes.
 //! 2. Identity, commitment, and chain-state modules (`content_id.rs`,
-//!    `segment.rs`, `bof1.rs`, `video.rs`, `registry.rs`) never import or
-//!    reference `qr_png`, `qr_video`, `QrMatrix`, `OpticalSecond`, or `BDLV`.
+//!    `segment.rs`, `bof1.rs`, `text.rs`, `video.rs`, `registry.rs`) never
+//!    import or reference `qr_png`, `qr_video`, `QrMatrix`, `OpticalSecond`,
+//!    or `BDLV`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -43,6 +44,7 @@ const AUTHORITATIVE_MODULES: &[&str] = &[
     "src/bud/content_id.rs",
     "src/bud/segment.rs",
     "src/bud/bof1.rs",
+    "src/bud/text.rs",
     "src/bud/video.rs",
     "src/bud/registry.rs",
 ];
@@ -147,6 +149,7 @@ pub fn render_optical_seconds() {}
         put("src/bud/content_id.rs", "pub struct ContentId;\n")?;
         put("src/bud/segment.rs", "pub struct Segmentation;\n")?;
         put("src/bud/bof1.rs", "pub struct Object;\n")?;
+        put("src/bud/text.rs", "pub const TEXT_MAGIC: &str = \"\";\n")?;
         put("src/bud/video.rs", clean_video)?;
         put("src/bud/registry.rs", "pub struct BudRegistry;\n")?;
         put("src/bud/qr/mod.rs", clean_qr)?;

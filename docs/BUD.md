@@ -53,6 +53,7 @@ whole of it.
 | Stage | Where | What it produces |
 |---|---|---|
 | BOF-1 object | `src/bud/bof1.rs` | The canonical binary object: header and payload |
+| Text form | `src/bud/text.rs` | The canonical text of an object, for showing and copying |
 | Segmentation | `src/bud/segment.rs` | Segment layout, segment digest, object commitment |
 | Fountain code | `src/bud/fountain.rs` | RFC 6330 source and repair symbols per segment |
 | Upload and view | `src/bud/pipeline.rs` | `ObjectRecord`, symbols, checked content |

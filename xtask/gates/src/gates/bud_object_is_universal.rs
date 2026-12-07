@@ -1,11 +1,12 @@
 //! B.U.D. universal object gate (`bud-object-is-universal`).
 //!
 //! Enforces that:
-//! 1. `src/bud/bof1.rs` implements both canonical binary (`encode`,
-//!    `decode`) and canonical text (`encode_text`, `decode_text`) BOF-1
-//!    representations, refuses testnet-closed flags (`Flags::LIVE`,
-//!    `Flags::HAS_CONTEXT`), and admits 0-byte content (`max_content_bytes`
-//!    only caps the upper bound, never rejecting `len == 0`).
+//! 1. `src/bud/bof1.rs` implements the canonical binary BOF-1
+//!    representation and refuses testnet-closed flags (`Flags::LIVE`,
+//!    `Flags::HAS_CONTEXT`), `src/bud/text.rs` implements the canonical
+//!    text (`encode_text`, `decode_text`), and 0-byte content is admitted
+//!    (`max_content_bytes` only caps the upper bound, never rejecting
+//!    `len == 0`).
 //! 2. `src/bud/two_path.rs` implements Y10-Y12 (`verify_upload_two_path_and_round_trip`)
 //!    so every content class round-trips identically through the encoder and
 //!    optical QR paths.
@@ -51,22 +52,24 @@ pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
 
     let bof1_raw = read_rel(root, "src/bud/bof1.rs")?;
+    let text_raw = read_rel(root, "src/bud/text.rs")?;
     let two_path_raw = read_rel(root, "src/bud/two_path.rs")?;
     let limits_raw = read_rel(root, "src/bud/limits.rs")?;
 
     let bof1_prod = strip_line_comments(strip_cfg_test(&bof1_raw));
+    let text_prod = strip_line_comments(strip_cfg_test(&text_raw));
     let two_path_prod = strip_line_comments(strip_cfg_test(&two_path_raw));
     let limits_prod = strip_line_comments(strip_cfg_test(&limits_raw));
 
-    for token in [
-        "BUD-OBJECT 1",
-        "end commitment=",
-        "encode_text",
-        "decode_text",
-        "validate_testnet",
-        "Flags::LIVE",
-        "Flags::HAS_CONTEXT",
-    ] {
+    for token in ["BUD-OBJECT 1", "end commitment=", "encode_text", "decode_text"] {
+        if !text_prod.contains(token) {
+            problems.push(format!(
+                "`src/bud/text.rs` is missing required BOF-1 text symbol `{token}`."
+            ));
+        }
+    }
+
+    for token in ["validate_testnet", "Flags::LIVE", "Flags::HAS_CONTEXT"] {
         if !bof1_prod.contains(token) {
             problems.push(format!(
                 "`src/bud/bof1.rs` is missing required BOF-1 symbol `{token}`."
@@ -149,9 +152,11 @@ pub fn self_test() -> Result<String, String> {
         let clean_bof1 = "\
 pub struct Flags;
 impl Flags { pub const LIVE: u8 = 2; pub const HAS_CONTEXT: u8 = 8; }
+pub fn validate_testnet() { let _ = (Flags::LIVE, Flags::HAS_CONTEXT); }
+";
+        let clean_text = "\
 pub fn encode_text() -> &'static str { \"BUD-OBJECT 1\\nend commitment=\" }
 pub fn decode_text() {}
-pub fn validate_testnet() { let _ = (Flags::LIVE, Flags::HAS_CONTEXT); }
 ";
         let clean_two_path = "\
 pub fn verify_upload_two_path_and_round_trip() {}
@@ -162,6 +167,7 @@ pub fn decode_optical_path() {}
         let clean_limits = "pub fn admit_content(len: u64, max: u64) -> bool { len <= max }\n";
 
         put("src/bud/bof1.rs", clean_bof1)?;
+        put("src/bud/text.rs", clean_text)?;
         put("src/bud/two_path.rs", clean_two_path)?;
         put("src/bud/limits.rs", clean_limits)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
@@ -181,8 +187,8 @@ pub fn decode_optical_path() {}
 
         // Canary 2: missing BOF-1 text format must fail.
         put(
-            "src/bud/bof1.rs",
-            &clean_bof1.replace("decode_text", "missing_fn"),
+            "src/bud/text.rs",
+            &clean_text.replace("decode_text", "missing_fn"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: missing decode_text passed"));

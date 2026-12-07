@@ -76,6 +76,7 @@ pub mod segment;
 pub mod single_frame;
 pub mod stream;
 pub mod symbol_protocol;
+pub mod text;
 pub mod two_path;
 pub mod tx;
 pub mod upload;
