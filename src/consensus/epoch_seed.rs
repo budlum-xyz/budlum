@@ -68,7 +68,7 @@ impl EpochSeeds {
     /// Drop the digests no seed of `epoch` or later reads.
     pub fn prune(&mut self, epoch: u64) {
         self.reveals
-            .retain(|e, _| e.saturating_add(SEED_LOOKBACK_EPOCHS) > epoch);
+            .retain(|e, _| e.saturating_add(SEED_LOOKBACK_EPOCHS) >= epoch);
     }
 
     /// Whether no digest is held.
