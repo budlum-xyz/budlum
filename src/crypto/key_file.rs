@@ -194,7 +194,7 @@ pub fn seal(secret: &[u8], password: &str, iterations: u32) -> Result<String, St
     let mut rng = rand::rng();
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
-    let key = zeroize::Zeroizing::new(crate::wallet::pbkdf2_sha256(
+    let key = zeroize::Zeroizing::new(crate::crypto::hmac::pbkdf2_sha256(
         password.as_bytes(),
         &salt,
         iterations,
@@ -261,7 +261,7 @@ pub fn open(text: &str, password: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, S
             "the sealed key salt or nonce has the wrong length",
         ));
     }
-    let key = zeroize::Zeroizing::new(crate::wallet::pbkdf2_sha256(
+    let key = zeroize::Zeroizing::new(crate::crypto::hmac::pbkdf2_sha256(
         password.as_bytes(),
         &salt,
         iterations,

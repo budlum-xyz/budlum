@@ -209,7 +209,7 @@ impl EventHook {
 
 /// The HMAC-SHA256 of `"<timestamp>.<body>"` under `secret`.
 fn mac(secret: &[u8], timestamp: u64, body: &str) -> [u8; 32] {
-    crate::wallet::hmac_sha256(
+    crate::crypto::hmac::hmac_sha256(
         secret,
         &[timestamp.to_string().as_bytes(), b".", body.as_bytes()],
     )
