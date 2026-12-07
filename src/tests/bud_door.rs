@@ -269,8 +269,9 @@ fn closed_codecs_refuse_on_testnet() {
     let root = state.calculate_state_root();
     let content = b"closed codecs carry no content".repeat(20);
     let up = prepare_public_upload(&content, &P, &BudLimits::default(), space()).unwrap();
-    // Reserved (9) and unregistered (27+) codec ids are refused with CodecNotOpen.
-    for closed in [9u16, 27, 99] {
+    // Closed (9, 13), reserved (23) and unregistered (99) codec ids are
+    // refused with CodecNotOpen.
+    for closed in [9u16, 13, 23, 99] {
         let mut record = up.record.clone();
         record.codec = closed;
         let tx = Transaction::new_with_chain_id(
@@ -1055,6 +1056,11 @@ fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_
     let holder_a = Address::from(holders[0]);
     let holder_b = Address::from(holders[1]);
     state.bud.set_validator_quota(holders[1], 100_000);
+    // Every custodian holds a share of every segment, so the renewal goes
+    // to one that joined after the placement.
+    let late = Address::from([97u8; 32]);
+    state.add_balance(&late, 20_000);
+    bond_custodians(&mut state, &[97u8]);
 
     // Holder A declines the content: no penalty beyond the tx fee; its
     // shares are lost and renewed on other holders with fresh ESIs.
@@ -1195,6 +1201,10 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
     )
     .unwrap();
     let obj_key = up.record.commitment;
+    // The audit window is two hours of 150-second epochs (48), so the
+    // object lives past the missed deadline. A short lifetime keeps each
+    // epoch's endowment unlock large enough that a holder's share does not
+    // round to zero.
     apply(
         &mut state,
         &storage_tx(
@@ -1204,7 +1214,7 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
             0,
             BudTx::RegisterObject {
                 record: up.record.clone(),
-                lifetime_epochs: 40,
+                lifetime_epochs: 60,
                 gateway: None,
             },
         ),
@@ -1379,7 +1389,6 @@ fn bud_e2e_upload_register_view() {
 
     let payer_before = state.get_balance(&payer);
     let endow_before = state.get_balance(&custody_endowment_account());
-    let pool_before = state.get_balance(&reward_pool_account());
     apply(
         &mut state,
         &storage_tx(
@@ -1399,8 +1408,12 @@ fn bud_e2e_upload_register_view() {
         state.get_balance(&payer),
         payer_before - 1 - MIN_PAID_VIEW_FEE_ATOMS
     );
-    assert!(state.get_balance(&custody_endowment_account()) > endow_before);
-    assert!(state.get_balance(&reward_pool_account()) > pool_before);
+    // The whole view fee funds the custody endowment the holders are paid
+    // from; with no gateway named, none of it goes anywhere else.
+    assert_eq!(
+        state.get_balance(&custody_endowment_account()),
+        endow_before + MIN_PAID_VIEW_FEE_ATOMS
+    );
 
     let paid_resp = rpc
         .handle(
@@ -1447,7 +1460,6 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         .collect();
     let old_up = prepare_public_upload(&body, &P, &BudLimits::default(), space()).unwrap();
     let old_key = old_up.record.commitment;
-    let nft = mint_bud_nft(&mut state, alice, old_key);
     apply(
         &mut state,
         &storage_tx(
@@ -1463,6 +1475,8 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         ),
     )
     .unwrap();
+    // The NFT names a registered object, so it is minted after the upload.
+    let nft = mint_bud_nft(&mut state, alice, old_key);
     apply(
         &mut state,
         &storage_tx(
@@ -1523,15 +1537,16 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
     )
     .unwrap();
     // ReplaceObject must debit the full replacement storage fee + tx fee from
-    // proposer and credit the Custody Endowment share (no unbacked endowment mint).
+    // proposer and credit the Custody Endowment with it (no unbacked
+    // endowment mint). With no gateway named, the gateway share stays in
+    // the endowment too.
     assert_eq!(
         state.get_balance(&proposer),
         proposer_bal_before - 1 - expected_replace_fee
     );
-    let replace_split = crate::bud::fees::split_storage_fee(expected_replace_fee);
     assert_eq!(
         state.get_balance(&endowment_acct),
-        endowment_bal_before + replace_split.endowment_share
+        endowment_bal_before + expected_replace_fee
     );
     assert!(
         state.bud.object(&old_key).is_some(),
@@ -2044,7 +2059,7 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
 
 #[test]
 fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
-    use crate::bud::fees::{renewal_fee_epochs, split_storage_fee};
+    use crate::bud::fees::renewal_fee_epochs;
     use crate::bud::replace::sign_replace_attestation;
     use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
     use crate::crypto::pq::ml_dsa_public_key;
@@ -2178,9 +2193,10 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
         state.get_balance(&viewer),
         viewer_bal_0 - 1 - expected_renew_fee
     );
+    // No gateway is named, so the whole fee stays in the endowment.
     assert_eq!(
         state.get_balance(&custody_endowment_account()),
-        end_bal_0 + split_storage_fee(expected_renew_fee).endowment_share
+        end_bal_0 + expected_renew_fee
     );
     assert_eq!(
         state.bud.object(&new_key).unwrap().expires_at,
@@ -2209,6 +2225,6 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
     assert_eq!(state.get_balance(&viewer), viewer_bal_1 - 1 - paid_amt);
     assert_eq!(
         state.get_balance(&custody_endowment_account()),
-        end_bal_1 + split_storage_fee(paid_amt).endowment_share
+        end_bal_1 + paid_amt
     );
 }

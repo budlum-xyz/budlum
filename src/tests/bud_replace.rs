@@ -422,6 +422,8 @@ fn bud_object_replacement_of_sealed_content_is_the_owners() {
     let mut record = upload(content);
     record.content_id = content_id;
     record.commitment = [0xE1; 32];
+    // Sealed content never carries the public sketch a base is found by.
+    record.reference.sketch = None;
     let old = record.commitment;
     let mut r = BudRegistry::with_full_custodians(4);
     register_placed(&mut r, OWNER, &record);
@@ -508,6 +510,8 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
         let mut record = upload(content);
         record.content_id = content_id;
         record.commitment = [0x31; 32];
+        // Sealed content never carries the public sketch a base is found by.
+        record.reference.sketch = None;
         let mut r = BudRegistry::with_full_custodians(4);
         register_placed(&mut r, OWNER, &record);
         (r, record.commitment, record)
