@@ -43,7 +43,9 @@ use tracing::{error, info, warn};
 pub enum RelayerKey {
     /// The legacy Ed25519 key (V4).
     Legacy(Arc<KeyPair>),
-    /// One device of a policy account (version 9).
+    /// One device of a policy account (version 9). The policy key is a
+    /// wallet key, so a build without the wallet has only the legacy form.
+    #[cfg(feature = "wallet-ml-dsa")]
     Policy(Arc<crate::wallet::PolicyKey>),
 }
 
@@ -56,6 +58,7 @@ impl RelayerKey {
                 tx.sign(kp);
                 Ok(())
             }
+            #[cfg(feature = "wallet-ml-dsa")]
             Self::Policy(key) => key.sign(tx),
         }
     }
@@ -272,6 +275,7 @@ impl RelayerWorker {
     /// with so the nonce and the sender agree.
     #[must_use]
     /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    #[cfg(feature = "wallet-ml-dsa")]
     pub fn with_account(mut self, account: Arc<crate::wallet::PolicyKey>) -> Self {
         self.relayer_address = account.address();
         self.relayer_keypair = Some(RelayerKey::Policy(account));
