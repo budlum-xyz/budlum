@@ -209,6 +209,14 @@ fn sled_open_with_retry<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<D
 /// Attestations a stored LDF certificate may carry across both lanes.
 const LDF_STORAGE_MAX_MEMBERS: usize = 4_096;
 
+/// The key prefix of a persisted verified B.U.D. symbol: then the object,
+/// the holder, the segment (big endian) and the symbol index (big endian).
+const BUD_SYMBOL_PREFIX: &[u8; 8] = b"BUD_SYM:";
+/// Where the object ends in a verified symbol key.
+const BUD_SYMBOL_OBJECT_END: usize = BUD_SYMBOL_PREFIX.len() + 32;
+/// The length of a verified symbol key.
+const BUD_SYMBOL_KEY_LEN: usize = BUD_SYMBOL_OBJECT_END + 32 + 8 + 4;
+
 impl Storage {
     /// # Errors
     ///
@@ -1987,20 +1995,34 @@ impl Storage {
         Ok(bytes)
     }
 
-    fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; 41] {
-        let mut prefix = [0u8; 41];
-        prefix[..9].copy_from_slice(b"BUD_SYM:");
-        prefix[9..41].copy_from_slice(object);
+    fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
+        let mut prefix = [0u8; BUD_SYMBOL_OBJECT_END];
+        let (tag, rest) = prefix.split_at_mut(BUD_SYMBOL_PREFIX.len());
+        tag.copy_from_slice(BUD_SYMBOL_PREFIX);
+        rest.copy_from_slice(object);
         prefix
     }
 
-    fn bud_symbol_key(object: &[u8; 32], holder: &[u8; 32], segment: u64, esi: u32) -> [u8; 85] {
-        let mut key = [0u8; 85];
-        key[..9].copy_from_slice(b"BUD_SYM:");
-        key[9..41].copy_from_slice(object);
-        key[41..73].copy_from_slice(holder);
-        key[73..81].copy_from_slice(&segment.to_be_bytes());
-        key[81..85].copy_from_slice(&esi.to_be_bytes());
+    fn bud_symbol_key(
+        object: &[u8; 32],
+        holder: &[u8; 32],
+        segment: u64,
+        esi: u32,
+    ) -> [u8; BUD_SYMBOL_KEY_LEN] {
+        let mut key = [0u8; BUD_SYMBOL_KEY_LEN];
+        let parts: [&[u8]; 5] = [
+            BUD_SYMBOL_PREFIX,
+            object,
+            holder,
+            &segment.to_be_bytes(),
+            &esi.to_be_bytes(),
+        ];
+        let mut at = 0;
+        for part in parts {
+            let end = at + part.len();
+            key[at..end].copy_from_slice(part);
+            at = end;
+        }
         key
     }
 
@@ -2091,17 +2113,19 @@ impl Storage {
     ///
     /// Propagates `sled` I/O errors.
     pub fn list_bud_symbol_objects(&self) -> std::io::Result<Vec<[u8; 32]>> {
-        let mut next_start = b"BUD_SYM:".to_vec();
+        let mut next_start = BUD_SYMBOL_PREFIX.to_vec();
         let mut out = Vec::new();
         while let Some((k, _)) = self.db.get_gt(&next_start)? {
-            if !k.starts_with(b"BUD_SYM:") || k.len() < 41 {
+            let Some(object) = k
+                .strip_prefix(BUD_SYMBOL_PREFIX.as_slice())
+                .and_then(|rest| rest.first_chunk::<32>())
+            else {
                 break;
-            }
-            let mut obj = [0u8; 32];
-            obj.copy_from_slice(&k[9..41]);
+            };
+            let obj = *object;
             out.push(obj);
             let mut end_prefix = Self::bud_symbol_object_prefix(&obj).to_vec();
-            end_prefix.extend_from_slice(&[0xffu8; 44]);
+            end_prefix.extend_from_slice(&[0xffu8; BUD_SYMBOL_KEY_LEN - BUD_SYMBOL_OBJECT_END]);
             next_start = end_prefix;
         }
         Ok(out)
