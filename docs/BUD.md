@@ -639,8 +639,8 @@ the exceptions.
 `crates/bud-codec/src/registry.rs` is the source of the registered identifiers
 and their current states; the table under "Codec Openness and Gate Status"
 below lists them. Open on testnet: raw (0), zstd (1), dictionary zstd (3),
-line columnar (4), JPEG (5), the two derivations (10, 11) and the block
-frame (27). The register describes speed classes, not measured performance.
+line columnar (4), JPEG (5), the two derivations (10, 11), the shared
+dictionary (12) and the block frame (27). The register describes speed classes, not measured performance.
 Opening another codec requires its actual decoder, bounded decoding,
 reproducible round-trip tests, and the applicable measurement and review
 gates.
@@ -706,7 +706,7 @@ algorithm its name says and vectors from an independent implementation.
 | `8` | order-1 adaptive binary range coder | Open, closed on testnet | Reference single-core floor (`>= 0.5 MB/s`) |
 | `10` | derivation: a byte range of the base | Open | Decoded with a base (`decode_with_base`) |
 | `11` | version delta against the base | Open | Decoded with a base (`decode_with_base`) |
-| `12` | `LZ and context` (`compression_context`) | Closed (`ACTIVATION.height = None`) | Governance activation height after corpus snapshot benchmark |
+| `12` | LZ and context: zstd against a shared dictionary | Open | Decoded with a base (`decode_with_base`): the base is a zstd dictionary published as a public object; never sealed content; pinned vector `a_shared_dictionary_payload_decodes_to_its_pinned_vector` |
 | `13` | `context machine` | Closed | Cold-tier slow floor (`>= 0.5 MB/s`) |
 | `14..26` | Format-specific codecs | Reserved | A specification, vectors from an independent implementation and a round-trip fuzz target each |
 | `27` | block frame | Open | Independent blocks of at most 8 MiB, each with its own codec |

@@ -9,7 +9,9 @@ description = "B.U.D. A0 codec registry: the frozen decoders and the candidate e
 [dependencies]
 # Encoder only. Compressor output may differ between versions; the decoder
 # below is the frozen side.
-zstd = { version = "=0.13.4", default-features = false }
+# The dictionary trainer (`zdict_builder`) is encoder side as well: a
+# shared dictionary is published as a public object and read back as bytes.
+zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"] }
 # Pure-Rust decoder: it runs on the viewer's phone, so no C and no unsafe in
 # our tree.
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }

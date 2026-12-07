@@ -207,7 +207,10 @@ pub fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'
         pos += len;
         if codec == BLOCK_FRAME
             || !is_open(codec)
-            || matches!(codec, codecs::DERIVATION | codecs::VERSION_DELTA)
+            || matches!(
+                codec,
+                codecs::DERIVATION | codecs::VERSION_DELTA | codecs::SHARED_DICTIONARY
+            )
         {
             return Err(bad("block codec"));
         }
@@ -239,7 +242,10 @@ pub fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'
 pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Vec<u8>, CodecError> {
     if codec == BLOCK_FRAME
         || !is_open(codec)
-        || matches!(codec, codecs::DERIVATION | codecs::VERSION_DELTA)
+        || matches!(
+            codec,
+            codecs::DERIVATION | codecs::VERSION_DELTA | codecs::SHARED_DICTIONARY
+        )
         || len == 0
         || len > MAX_BLOCK_BYTES
     {

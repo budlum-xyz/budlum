@@ -236,6 +236,11 @@ impl Header {
             .ok()
             .filter(|d| dictionary_is_registered(*d))
             .ok_or(Bof1Error::UnknownDictionary(dict_raw))?;
+        if codec == bud_codec::codecs::SHARED_DICTIONARY
+            && (flags.has(Flags::SEALED) || !flags.has(Flags::HAS_BASE))
+        {
+            return Err(Bof1Error::Inconsistent("codec 12 needs a public base"));
+        }
         let base = if flags.has(Flags::HAS_BASE) {
             Some(r.array32("base")?)
         } else {
@@ -500,6 +505,13 @@ impl Object {
         }
         if h.flags.has(Flags::SEALED) && h.content_len != 0 {
             return Err(Bof1Error::Inconsistent("content_len"));
+        }
+        // A shared dictionary is a public base: codec 12 codes public
+        // content against the base the header names, and nothing else.
+        if h.codec == bud_codec::codecs::SHARED_DICTIONARY
+            && (h.flags.has(Flags::SEALED) || !h.flags.has(Flags::HAS_BASE))
+        {
+            return Err(Bof1Error::Inconsistent("codec 12 needs a public base"));
         }
         if h.payload_len != self.payload.len() as u64 {
             return Err(Bof1Error::Inconsistent("payload_len"));
@@ -805,11 +817,14 @@ mod tests {
         assert!(codec_is_open_on_testnet(CODEC_RAW));
         assert!(!codec_is_registered(9));
         assert!(!codec_is_open_on_testnet(9));
-        for id in [6, 7, 8, 12, 13, 23, 24, 25, 26] {
+        for id in [6, 7, 8, 13, 23, 24, 25, 26] {
             assert!(codec_is_registered(id));
             assert!(!codec_is_open_on_testnet(id));
         }
         assert!(!codec_is_registered(27));
+        assert!(codec_is_open_on_testnet(
+            bud_codec::codecs::SHARED_DICTIONARY
+        ));
     }
 
     #[test]

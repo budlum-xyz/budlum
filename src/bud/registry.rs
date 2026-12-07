@@ -973,15 +973,18 @@ fn sketch_index_of(objects: &BTreeMap<ObjectKey, ObjectEntry>) -> SketchIndex {
     index
 }
 
-/// The reference fields agree with the record: a base codec (10, 11) names
-/// a base and only a base codec does; a derivative carries no sketch and
-/// no `no_base` (it is never a base itself); sealed content carries no
-/// sketch, since only public content is indexed.
+/// The reference fields agree with the record: a base codec (10, 11, 12)
+/// names a base and only a base codec does; a derivative carries no sketch
+/// and no `no_base` (it is never a base itself); sealed content carries no
+/// sketch, since only public content is indexed, and never codes against a
+/// shared dictionary, which serves public content only.
 fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
     let refs = &record.reference;
     let base_codec = matches!(
         record.codec,
-        bud_codec::codecs::DERIVATION | bud_codec::codecs::VERSION_DELTA
+        bud_codec::codecs::DERIVATION
+            | bud_codec::codecs::VERSION_DELTA
+            | bud_codec::codecs::SHARED_DICTIONARY
     );
     if base_codec != refs.base.is_some() {
         return Err(RegistryError::BadBase(
@@ -993,6 +996,13 @@ fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
     }
     if record.content_id.kind == ContentIdKind::Sealed && refs.sketch.is_some() {
         return Err(RegistryError::BadBase("sealed content carries no sketch"));
+    }
+    if record.content_id.kind == ContentIdKind::Sealed
+        && record.codec == bud_codec::codecs::SHARED_DICTIONARY
+    {
+        return Err(RegistryError::BadBase(
+            "a shared dictionary serves public content only",
+        ));
     }
     if refs.base == Some(record.commitment) {
         return Err(RegistryError::BadBase("an object is not its own base"));
@@ -8444,6 +8454,60 @@ mod tests {
         )
         .unwrap()
         .expect("a near copy pays as a delta")
+    }
+
+    /// A shared dictionary is a public base: a public post codes against
+    /// it and registers as its dependent, while a sealed record naming the
+    /// dictionary codec is refused before anything is written.
+    #[test]
+    fn a_shared_dictionary_serves_public_posts_and_never_sealed_ones() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (alice, bob) = (addr(1), addr(2));
+        let samples: Vec<Vec<u8>> = (0..400u32)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"text\":\"note {} on {}\"}}",
+                    i % 17,
+                    i * 7,
+                    i % 9
+                )
+                .into_bytes()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        let dictionary = bud_codec::codecs::train_shared_dictionary(&refs, 4096).unwrap();
+        let dict_up = upload(&dictionary);
+        let dict = dict_up.record.commitment;
+        placed(&mut r, alice, dict_up.record, 0, 100).unwrap();
+        r.ack_all(&dict);
+
+        let post = br#"{"kind":"post","id":7001,"author":"user5","text":"note 49007 on 3"}"#;
+        let post_up = super::super::pipeline::prepare_derived_upload(
+            post,
+            (&dictionary, dict),
+            &P,
+            &BudLimits::default(),
+            space(),
+        )
+        .unwrap()
+        .expect("a post of the dictionary's kind pays against it");
+        assert_eq!(post_up.record.codec, bud_codec::codecs::SHARED_DICTIONARY);
+
+        let mut sealed = post_up.record.clone();
+        sealed.content_id = ContentId::sealed(&super::super::content_id::ContentKey([5; 32]), post);
+        assert_eq!(
+            check_reference_fields(&sealed),
+            Err(RegistryError::BadBase(
+                "a shared dictionary serves public content only"
+            ))
+        );
+        let mut alone = post_up.record.clone();
+        alone.reference.base = None;
+        assert!(check_reference_fields(&alone).is_err());
+
+        let post_key = post_up.record.commitment;
+        placed(&mut r, bob, post_up.record, 0, 60).unwrap();
+        assert_eq!(r.dependents_of(&dict), vec![post_key]);
     }
 
     fn replace_keys() -> BTreeMap<Address, Vec<u8>> {

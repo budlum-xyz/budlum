@@ -5,8 +5,10 @@
 //! enforces the caller's `content_len` before it allocates, never decodes
 //! more than [`MAX_BLOCK_BYTES`], and checks the exact length at the end.
 //!
-//! Ids 10 and 11 take a base: they are decoded with [`decode_with_base`], and
-//! [`decode_codec`] refuses them with [`CodecError::NeedsBase`].
+//! Ids 10, 11 and 12 take a base: they are decoded with [`decode_with_base`],
+//! and [`decode_codec`] refuses them with [`CodecError::NeedsBase`]. For id
+//! 12 the base is a shared dictionary: a trained zstd dictionary published
+//! as a public object, which many small objects of one kind code against.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -25,6 +27,10 @@ const CONTEXT_MIX: CodecId = 8;
 pub const DERIVATION: CodecId = 10;
 /// Copy and insert operations against the base, zstd.
 pub const VERSION_DELTA: CodecId = 11;
+/// zstd against a shared dictionary: the base is a zstd dictionary.
+pub const SHARED_DICTIONARY: CodecId = 12;
+/// The largest shared dictionary codec 12 codes against.
+pub const SHARED_DICTIONARY_MAX_BYTES: usize = 1 << 20;
 
 /// The frozen small-text class dictionary of codec 3 (a zstd dictionary,
 /// 16 KiB). Trained once on text, JSON, TOML and markdown; it never changes,
@@ -432,7 +438,17 @@ fn columnar_lines_decode(encoded: &[u8], sep: u8, content_len: u64) -> Result<Ve
 }
 
 fn dict_zstd_encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::with_dictionary(Vec::new(), STORE_LEVEL, SMALL_TEXT_DICT)
+    zstd_with_dictionary(DICT_ZSTD, content, SMALL_TEXT_DICT)
+}
+
+/// zstd of `content` against the zstd dictionary `dictionary`, the frame
+/// naming the dictionary's id, behind the tag byte of `codec`.
+fn zstd_with_dictionary(
+    codec: CodecId,
+    content: &[u8],
+    dictionary: &[u8],
+) -> Result<Vec<u8>, CodecError> {
+    let mut enc = zstd::stream::Encoder::with_dictionary(Vec::new(), STORE_LEVEL, dictionary)
         .map_err(|e| CodecError::Encode(e.to_string()))?;
     enc.include_checksum(false)
         .map_err(|e| CodecError::Encode(e.to_string()))?;
@@ -444,7 +460,7 @@ fn dict_zstd_encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
         .finish()
         .map_err(|e| CodecError::Encode(e.to_string()))?;
     let mut out = Vec::with_capacity(frame.len() + 1);
-    out.push(tag_byte(DICT_ZSTD));
+    out.push(tag_byte(codec));
     out.extend_from_slice(&frame);
     Ok(out)
 }
@@ -453,7 +469,17 @@ fn dict_zstd_decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecEr
     if payload.first().copied() != Some(tag_byte(DICT_ZSTD)) {
         return Err(CodecError::Malformed(String::from("codec 3 tag mismatch")));
     }
-    let dict = ruzstd::decoding::Dictionary::decode_dict(SMALL_TEXT_DICT)
+    zstd_decode_with_dictionary(payload, SMALL_TEXT_DICT, content_len)
+}
+
+/// Decode the zstd frame after the tag byte of `payload` against the zstd
+/// dictionary `dictionary`, to at most `content_len` bytes.
+fn zstd_decode_with_dictionary(
+    payload: &[u8],
+    dictionary: &[u8],
+    content_len: u64,
+) -> Result<Vec<u8>, CodecError> {
+    let dict = ruzstd::decoding::Dictionary::decode_dict(dictionary)
         .map_err(|e| CodecError::Malformed(e.to_string()))?;
     let mut frames = ruzstd::decoding::FrameDecoder::new();
     frames
@@ -612,12 +638,42 @@ fn apply_delta_ops(ops: &[u8], base: &[u8], content_len: u64) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Encode `content` under a base codec (10 or 11) against `base`.
+/// Whether `bytes` can serve as a shared dictionary for codec 12: a zstd
+/// dictionary (its magic, a nonzero id and entropy tables that parse) no
+/// larger than [`SHARED_DICTIONARY_MAX_BYTES`].
+#[must_use]
+pub fn is_shared_dictionary(bytes: &[u8]) -> bool {
+    bytes.len() <= SHARED_DICTIONARY_MAX_BYTES
+        && ruzstd::decoding::Dictionary::decode_dict(bytes).is_ok_and(|d| d.id != 0)
+}
+
+/// Train a shared dictionary of at most `max_bytes` (capped at
+/// [`SHARED_DICTIONARY_MAX_BYTES`]) from sample objects of one kind. The
+/// trainer is encoder side: its output is published as a public object, and
+/// a reader only ever needs the published bytes.
 ///
 /// # Errors
 ///
-/// [`CodecError::Encode`] when `content` is not a range of `base` (codec 10),
-/// or [`CodecError::Unknown`] for any other id.
+/// [`CodecError::Encode`] when the samples are too few or too small to
+/// train on.
+pub fn train_shared_dictionary(samples: &[&[u8]], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    let dictionary = zstd::dict::from_samples(samples, max_bytes.min(SHARED_DICTIONARY_MAX_BYTES))
+        .map_err(|e| CodecError::Encode(e.to_string()))?;
+    if !is_shared_dictionary(&dictionary) {
+        return Err(CodecError::Encode(String::from(
+            "the trainer wrote no shared dictionary",
+        )));
+    }
+    Ok(dictionary)
+}
+
+/// Encode `content` under a base codec (10, 11 or 12) against `base`.
+///
+/// # Errors
+///
+/// [`CodecError::Encode`] when `content` is not a range of `base` (codec 10)
+/// or `base` is not a shared dictionary (codec 12), or
+/// [`CodecError::Unknown`] for any other id.
 pub fn encode_with_base(
     codec: CodecId,
     content: &[u8],
@@ -638,11 +694,19 @@ pub fn encode_with_base(
             let ops = delta_ops(content, base);
             wrap_tagged_zstd(VERSION_DELTA, 1, &ops, STORE_LEVEL, true)
         }
+        SHARED_DICTIONARY => {
+            if !is_shared_dictionary(base) {
+                return Err(CodecError::Encode(String::from(
+                    "the base is not a shared dictionary",
+                )));
+            }
+            zstd_with_dictionary(SHARED_DICTIONARY, content, base)
+        }
         other => Err(CodecError::Unknown(other)),
     }
 }
 
-/// Decode a base codec payload (10 or 11) against `base` to exactly
+/// Decode a base codec payload (10, 11 or 12) against `base` to exactly
 /// `content_len` bytes.
 ///
 /// # Errors
@@ -692,6 +756,17 @@ pub fn decode_with_base(
                 unwrap_tagged_zstd(VERSION_DELTA, payload, content_len.saturating_mul(2))?;
             apply_delta_ops(&ops, base, content_len)?
         }
+        SHARED_DICTIONARY => {
+            if payload.first().copied() != Some(tag_byte(SHARED_DICTIONARY)) {
+                return Err(CodecError::Malformed(String::from("codec 12 tag mismatch")));
+            }
+            if !is_shared_dictionary(base) {
+                return Err(CodecError::Malformed(String::from(
+                    "the base is not a shared dictionary",
+                )));
+            }
+            zstd_decode_with_dictionary(payload, base, content_len)?
+        }
         other => return Err(CodecError::Unknown(other)),
     };
     crate::exact_len(out, content_len)
@@ -722,7 +797,7 @@ pub fn encode_codec(codec: CodecId, content: &[u8]) -> Result<Vec<u8>, CodecErro
             wrap_tagged_zstd(PCM_DELTA, 1, &delta, STORE_LEVEL, false)
         }
         CONTEXT_MIX => range_coder::encode(content),
-        DERIVATION | VERSION_DELTA => Err(CodecError::NeedsBase(codec)),
+        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY => Err(CodecError::NeedsBase(codec)),
         other => Err(CodecError::Unknown(other)),
     }
 }
@@ -760,7 +835,7 @@ pub fn decode_codec(
             Ok(stride_delta_decode(&inner, 2))
         }
         CONTEXT_MIX => range_coder::decode(payload, content_len),
-        DERIVATION | VERSION_DELTA => Err(CodecError::NeedsBase(codec)),
+        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY => Err(CodecError::NeedsBase(codec)),
         other => Err(CodecError::Unknown(other)),
     }
 }
@@ -819,6 +894,109 @@ mod tests {
             decode_codec(DERIVATION, &payload, 4444),
             Err(CodecError::NeedsBase(DERIVATION))
         );
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn post_samples() -> Vec<Vec<u8>> {
+        let topics = ["rain", "sun", "code", "music"];
+        (0..400u32)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"text\":\"note number {} about {}\",\"tags\":[\"t{}\",\"bud\"]}}",
+                    i % 17,
+                    i * 7,
+                    topics[(i % 4) as usize],
+                    i % 5
+                )
+                .into_bytes()
+            })
+            .collect()
+    }
+
+    /// The pinned vector of codec 12: a post coded against the frozen class
+    /// dictionary, a zstd dictionary like any shared one. Decoding is the
+    /// frozen side, so the vector holds whatever encoder wrote it.
+    #[test]
+    fn a_shared_dictionary_payload_decodes_to_its_pinned_vector() {
+        let content: &[u8] = br#"{"kind":"post","author":"budlum","text":"a small post coded against a shared dictionary","tags":["bud","dictionary"]}"#;
+        let payload = from_hex(
+            "0c28b52ffd036871813516550200f3c2085ce468316170ca5bd7a7ec8ced87dbb3cbe76bbd1c3a6683c9d882181346d6a9c26c110df01e0c4120991eb311309117b41871c516757a1caf04e7ea3f4039689f43950176dd04",
+        );
+        let len = content.len() as u64;
+        assert!(is_shared_dictionary(SMALL_TEXT_DICT));
+        assert_eq!(
+            decode_with_base(SHARED_DICTIONARY, &payload, SMALL_TEXT_DICT, len).unwrap(),
+            content
+        );
+        // The encoder's own output opens the same way.
+        let fresh = encode_with_base(SHARED_DICTIONARY, content, SMALL_TEXT_DICT).unwrap();
+        assert_eq!(
+            decode_with_base(SHARED_DICTIONARY, &fresh, SMALL_TEXT_DICT, len).unwrap(),
+            content
+        );
+        // Another dictionary does not open it, bytes that are no dictionary
+        // are refused on both sides, and codec 12 never decodes alone.
+        let samples = post_samples();
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        let other = train_shared_dictionary(&refs, 4096).unwrap();
+        assert!(decode_with_base(SHARED_DICTIONARY, &payload, &other, len).is_err());
+        assert!(!is_shared_dictionary(b"plain bytes, not a dictionary"));
+        assert!(decode_with_base(
+            SHARED_DICTIONARY,
+            &payload,
+            b"plain bytes, not a dictionary",
+            len
+        )
+        .is_err());
+        assert!(encode_with_base(SHARED_DICTIONARY, content, b"plain bytes").is_err());
+        assert_eq!(
+            decode_codec(SHARED_DICTIONARY, &payload, len),
+            Err(CodecError::NeedsBase(SHARED_DICTIONARY))
+        );
+        assert!(crate::decode(SHARED_DICTIONARY, &payload, len).is_err());
+        // A stream longer or shorter than declared is refused.
+        assert!(decode_with_base(SHARED_DICTIONARY, &payload, SMALL_TEXT_DICT, len - 1).is_err());
+        assert!(decode_with_base(SHARED_DICTIONARY, &payload, SMALL_TEXT_DICT, len + 1).is_err());
+        assert!(decode_with_base(
+            SHARED_DICTIONARY,
+            &payload[..payload.len() - 4],
+            SMALL_TEXT_DICT,
+            len
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_trained_dictionary_shrinks_small_objects_of_its_kind() {
+        let samples = post_samples();
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        let dictionary = train_shared_dictionary(&refs, 4096).unwrap();
+        assert!(dictionary.len() <= 4096);
+        assert!(is_shared_dictionary(&dictionary));
+        let post: &[u8] = br#"{"kind":"post","id":9001,"author":"user3","text":"note number 63007 about code","tags":["t1","bud"]}"#;
+        let coded = encode_with_base(SHARED_DICTIONARY, post, &dictionary).unwrap();
+        let alone = crate::select(post).payload.len();
+        assert!(
+            coded.len() * 2 < alone,
+            "{} bytes against the dictionary, {alone} alone",
+            coded.len()
+        );
+        assert_eq!(
+            decode_with_base(SHARED_DICTIONARY, &coded, &dictionary, post.len() as u64).unwrap(),
+            post
+        );
+        // Too few samples train nothing, and a dictionary is capped.
+        assert!(train_shared_dictionary(&[b"one".as_slice()], 4096).is_err());
+        assert!(!is_shared_dictionary(&vec![
+            0u8;
+            SHARED_DICTIONARY_MAX_BYTES + 1
+        ]));
     }
 
     #[test]

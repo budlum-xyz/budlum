@@ -273,10 +273,12 @@ fn prepare_public_upload_selected(
 }
 
 /// Prepare public content as a derivative of a base: the object carries
-/// only the delta of `content` against `base_content` (codec 11) and the
-/// record names the base by `base_key`. `None` when no delta pays: the
-/// content is too long for a base codec, or the delta is not under half of
-/// the content stored alone ([`super::reference::delta_pays`]).
+/// only `content` coded against `base_content` and the record names the
+/// base by `base_key`. The shorter of the version delta (codec 11) and, when
+/// the base is a shared dictionary, the dictionary coding (codec 12) is
+/// kept. `None` when neither pays: the content is too long for a base codec,
+/// or the coding is not under half of the content stored alone
+/// ([`super::reference::delta_pays`]).
 ///
 /// # Errors
 ///
@@ -294,8 +296,19 @@ pub fn prepare_derived_upload(
     if len > bud_codec::MAX_BLOCK_BYTES || base_content.is_empty() {
         return Ok(None);
     }
-    let codec = bud_codec::codecs::VERSION_DELTA;
-    let Ok(payload) = bud_codec::encode_with_base(codec, content, base_content) else {
+    let mut codecs = vec![bud_codec::codecs::VERSION_DELTA];
+    if bud_codec::codecs::is_shared_dictionary(base_content) {
+        codecs.push(bud_codec::codecs::SHARED_DICTIONARY);
+    }
+    let Some((codec, payload)) = codecs
+        .into_iter()
+        .filter_map(|codec| {
+            bud_codec::encode_with_base(codec, content, base_content)
+                .ok()
+                .map(|payload| (codec, payload))
+        })
+        .min_by_key(|(_, payload)| payload.len())
+    else {
         return Ok(None);
     };
     let standalone = bud_codec::select(content).payload.len();
@@ -1365,6 +1378,55 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    /// A shared dictionary is a public object like any other; a small post
+    /// of its kind codes against it (codec 12) as a derivative and views
+    /// back through the base path. Plain content is no dictionary, so a
+    /// near copy still takes the version delta.
+    #[test]
+    fn a_post_codes_against_a_published_shared_dictionary_and_views_back() {
+        let topics = ["rain", "sun", "code", "music"];
+        let samples: Vec<Vec<u8>> = (0..400u32)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"post\",\"id\":{i},\"author\":\"user{}\",\"text\":\"note number {} about {}\"}}",
+                    i % 17,
+                    i * 7,
+                    topics[(i % 4) as usize]
+                )
+                .into_bytes()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        let dictionary = bud_codec::codecs::train_shared_dictionary(&refs, 4096).unwrap();
+        let profile = Profile::P0;
+        let sps = committed_symbols(&profile, &super::super::params::BudParams::default()).unwrap();
+        let dict_up =
+            prepare_public_upload(&dictionary, &profile, &BudLimits::default(), sps).unwrap();
+        let dict_key = dict_up.record.commitment;
+
+        let post =
+            br#"{"kind":"post","id":9001,"author":"user3","text":"note number 63007 about code"}"#;
+        let derived = prepare_derived_upload(
+            post,
+            (&dictionary, dict_key),
+            &profile,
+            &BudLimits::default(),
+            sps,
+        )
+        .unwrap()
+        .expect("a post of the dictionary's kind pays against it");
+        assert_eq!(derived.record.codec, bud_codec::codecs::SHARED_DICTIONARY);
+        assert_eq!(derived.record.reference.base, Some(dict_key));
+        let symbols = || checked(&derived.record, derived.segments.concat());
+        assert_eq!(
+            view_derived(&derived.record, symbols(), &dictionary).unwrap(),
+            post
+        );
+        // Another dictionary never yields the post.
+        let other = bud_codec::codecs::train_shared_dictionary(&refs[..200], 2048).unwrap();
+        assert!(view_derived(&derived.record, symbols(), &other).is_err());
     }
 
     use super::super::volume::{Visibility, VolumeError};

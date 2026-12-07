@@ -146,10 +146,10 @@ const ROWS: [CodecEntry; 28] = [
     },
     CodecEntry {
         id: 12,
-        name: "LZ and context",
-        applies_to: "general content against a committed corpus context; decoded by the compression context, closed until its activation height",
-        speed: Some(Speed::Medium),
-        state: CodecState::Closed,
+        name: "LZ and context: zstd against a shared dictionary, a trained zstd dictionary published as the public base object",
+        applies_to: "small public objects of one kind (posts, JSON records) against their shared dictionary; never sealed content",
+        speed: Some(Speed::High),
+        state: CodecState::Open,
     },
     CodecEntry {
         id: 13,
@@ -356,7 +356,7 @@ mod tests {
                 "expansion codec {id} must be closed at testnet launch"
             );
         }
-        for id in [0, 1, 3, 4, 5, 10, 11, 27] {
+        for id in [0, 1, 3, 4, 5, 10, 11, 12, 27] {
             assert!(crate::is_open_on_testnet(id), "launch codec {id}");
         }
     }
@@ -371,7 +371,7 @@ mod tests {
             assert!(!is_registered(id), "id {id}");
             assert!(!is_open(id), "id {id}");
         }
-        for id in [6, 12, 13] {
+        for id in [6, 13] {
             assert_eq!(state_of(id), Some(CodecState::Closed), "id {id}");
             assert!(is_registered(id));
             assert!(
