@@ -1872,7 +1872,7 @@ pub fn compose(
                 // the set actually derived from the proof, `attestation` is the
                 // claim. All of the claim must be covered by the set.
                 let claimed = attestation_bits(entry.guarantee.attestation);
-                if entry.guarantee.attestation != FINALITY_BINDS_ALL
+                if !entry.guarantee.attestation.binds_every_commitment()
                     || entry.guarantee.fault_tolerance_bps == 0
                     || !entry.binds.covers(claimed)
                 {
@@ -2902,7 +2902,7 @@ mod tests {
         let hub = FinalityGuarantee::settlement_hub();
         assert_eq!(
             hub.label(),
-            "deterministic-quorum|lattice|slashable|ft=3333bps"
+            "deterministic-quorum|hash|slashable|ft=3333bps"
         );
     }
 

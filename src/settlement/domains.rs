@@ -1009,6 +1009,15 @@ pub struct CommitmentAttestation {
 }
 
 impl CommitmentAttestation {
+    /// The proof binds every commitment a verdict needs before it may enter
+    /// a global certificate: the state, transaction and event roots and the
+    /// parent. A hub echo is an extra binding on top of these: it neither
+    /// stands in for one nor keeps a fully bound proof from counting.
+    #[must_use]
+    pub const fn binds_every_commitment(self) -> bool {
+        self.state_root && self.tx_root && self.event_root && self.parent
+    }
+
     /// What the proof family registered for `kind` binds.
     #[must_use]
     pub const fn for_kind(kind: &ConsensusKind) -> Self {

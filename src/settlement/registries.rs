@@ -499,8 +499,7 @@ impl SettlementRegistries {
         checkpoint_height: u64,
     ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
         use crate::consensus::universal_finality::{
-            compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
-            FinalityVerdict, FINALITY_BINDS_ALL,
+            compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason, FinalityVerdict,
         };
         use crate::crypto::facts::QuantumClass;
         use crate::domain::types::DomainStatus;
@@ -542,7 +541,7 @@ impl SettlementRegistries {
                 },
                 DomainStatus::Active => match latest_commitment {
                     Some(c) if c.state_root != [0u8; 32] => {
-                        if guarantee.attestation != FINALITY_BINDS_ALL {
+                        if !guarantee.attestation.binds_every_commitment() {
                             FinalityVerdict::Pending {
                                 reason: FinalityPendingReason::AttestationUnbound,
                             }
