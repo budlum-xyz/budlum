@@ -810,7 +810,7 @@ mod tests {
             .filter(|row| row.state == registry::CodecState::Open)
             .map(|row| row.id)
             .collect();
-        assert_eq!(open, vec![0, 1, 3, 4, 5, 7, 8, 10, 11, 27]);
+        assert_eq!(open, vec![0, 1, 3, 4, 5, 7, 8, 10, 11, 12, 27]);
         let sample = text(1_024);
         for &cid in &[0, 1, 3, 4, 7, 8] {
             let encoded = codecs::encode_codec(cid, &sample).expect("encode open codec");

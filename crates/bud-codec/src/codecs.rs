@@ -533,6 +533,9 @@ pub fn derivation_payload(offset: u64, len: u64) -> Vec<u8> {
 const MIN_COPY: usize = 16;
 /// The stride at which base positions are indexed.
 const INDEX_STRIDE: usize = 8;
+/// Base positions kept for one key. Windows repeat in structured content, and
+/// the first one seen is often not where the content continues.
+const CANDIDATES_PER_KEY: usize = 16;
 
 fn key_at(bytes: &[u8], at: usize) -> Option<u128> {
     let slice = bytes.get(at..at.checked_add(MIN_COPY)?)?;
@@ -541,17 +544,56 @@ fn key_at(bytes: &[u8], at: usize) -> Option<u128> {
     Some(u128::from_le_bytes(arr))
 }
 
+/// The copy that `content[p..]` makes from `base[b..]`: extended backwards
+/// down to `floor` and then forwards, as `(content start, base start, len)`.
+fn extend_copy(
+    content: &[u8],
+    base: &[u8],
+    p: usize,
+    b: usize,
+    floor: usize,
+) -> (usize, usize, usize) {
+    let mut start = p;
+    let mut from = b;
+    while start > floor
+        && from > 0
+        && content
+            .get(start - 1)
+            .is_some_and(|c| base.get(from - 1) == Some(c))
+    {
+        start -= 1;
+        from -= 1;
+    }
+    let len = content
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .zip(base.get(from..).unwrap_or_default())
+        .take_while(|(c, b)| c == b)
+        .count();
+    (start, from, len)
+}
+
 /// The operation stream of `content` against `base`: `0, offset, len` copies
 /// a base range, `1, len, bytes` inserts literal bytes.
+///
+/// A copy is drawn from the longest of the candidates: where the last copy
+/// would continue after a replacement or an insertion, and every indexed base
+/// position whose window equals the content's at this point.
 fn delta_ops(content: &[u8], base: &[u8]) -> Vec<u8> {
-    let mut index: HashMap<u128, usize> = HashMap::new();
+    let mut index: HashMap<u128, Vec<usize>> = HashMap::new();
     let mut at = 0usize;
     while let Some(key) = key_at(base, at) {
-        index.entry(key).or_insert(at);
+        let seen = index.entry(key).or_default();
+        if seen.len() < CANDIDATES_PER_KEY {
+            seen.push(at);
+        }
         at += INDEX_STRIDE;
     }
     let mut ops = Vec::new();
     let mut literal_start = 0usize;
+    // Where the last copy ended, in the base.
+    let mut base_end = 0usize;
     let mut p = 0usize;
     let flush = |ops: &mut Vec<u8>, lit: &[u8]| {
         if !lit.is_empty() {
@@ -561,36 +603,31 @@ fn delta_ops(content: &[u8], base: &[u8]) -> Vec<u8> {
         }
     };
     while p < content.len() {
-        let hit = key_at(content, p).and_then(|k| index.get(&k).copied());
-        let Some(mut b) = hit else {
+        let gap = p - literal_start;
+        let indexed = key_at(content, p).and_then(|k| index.get(&k));
+        let best = [base_end.checked_add(gap), Some(base_end)]
+            .into_iter()
+            .flatten()
+            .filter(|&b| b < base.len())
+            .chain(indexed.into_iter().flatten().copied())
+            .map(|b| extend_copy(content, base, p, b, literal_start))
+            .max_by_key(|&(_, _, len)| len);
+        let Some((start, from, len)) = best.filter(|&(_, _, len)| len >= MIN_COPY) else {
             p += 1;
             continue;
         };
-        let mut start = p;
-        // Extend backwards into the pending literal, then forwards.
-        while start > literal_start && b > 0 && content[start - 1] == base[b - 1] {
-            start -= 1;
-            b -= 1;
-        }
-        let mut len = 0usize;
-        while start + len < content.len()
-            && b + len < base.len()
-            && content[start + len] == base[b + len]
-        {
-            len += 1;
-        }
-        if len < MIN_COPY {
-            p += 1;
-            continue;
-        }
-        flush(&mut ops, &content[literal_start..start]);
+        flush(
+            &mut ops,
+            content.get(literal_start..start).unwrap_or_default(),
+        );
         ops.push(0);
-        put_varint(&mut ops, b as u64);
+        put_varint(&mut ops, from as u64);
         put_varint(&mut ops, len as u64);
         p = start + len;
         literal_start = p;
+        base_end = from + len;
     }
-    flush(&mut ops, &content[literal_start..]);
+    flush(&mut ops, content.get(literal_start..).unwrap_or_default());
     ops
 }
 
