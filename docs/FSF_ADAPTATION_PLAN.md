@@ -23,7 +23,8 @@ Commit: `f6d94a3`.
 - Useful projects were mapped to Budlum modules.
 - Import boundaries were classified: permissive, boundary-only, design-only,
   review-first.
-- `tools/fsf_project_fit.py --self-test --check` pins the curation file.
+- `cargo run --manifest-path xtask/tools/Cargo.toml -- fsf-project-fit --check`
+  pins the curation file.
 
 ### Phase 1: design briefs, no product code
 
@@ -48,7 +49,7 @@ will prove the Budlum-native implementation.
    - Output: proxy/egress boundary tests and leak model.
 6. **Privacy research**: Monero/Zcash-style research inspiration.
    - Modules: note-packing, wallet privacy, settlement privacy research.
-   - Output: research memo only; no new cryptographic primitive without a BPQS-like bar.
+   - Output: research memo only; no new cryptographic primitive without a BUDL-like bar.
 
 ### Phase 2: first safe Budlum-native code
 
@@ -59,8 +60,8 @@ the briefs are meant to avoid: turning research into an unreviewed source import
 - `xtask/gates` import-boundary gate:
   - reads `docs/FSF_PROJECT_FIT.md` and `docs/FSF_ADAPTATION_PLAN.md`;
   - rejects controlled FSF project names in product code and vendored-looking
-    GPL/AGPL/LGPL/MPL source bundles unless an explicit `BUDLUM_IMPORT_BOUNDARY.md`
-    note records the boundary;
+    GPL/AGPL/LGPL/MPL source bundles unless an explicit boundary note in the
+    curation file records the import;
   - has self-tests proving it catches an unreviewed copyleft import and accepts a
     documented design-only reference.
 

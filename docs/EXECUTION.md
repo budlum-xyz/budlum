@@ -155,7 +155,7 @@ STARK proving on every call.
 - Conformance runner: `budlum-ee-conformance` (`execution/conformance/`), exercising
  `uel_conformance_{budzero,evm,wasm,svm,move}`, `uel_gas_calibration_bound`
  (`1 BGU <= 16 ns` p95 in `--release`), and `uel_cross_arch_roots_equal`.
-- Nightly cross-arch gate: `.github/workflows/conformance-nightly.yml` compares
+- Weekly cross-arch gate: `.github/workflows/conformance-weekly.yml` compares
  `UEL_EXECUTION_ROOT` byte-for-byte between `ubuntu-24.04` (`x86_64`) and
  `ubuntu-24.04-arm` (`aarch64`).
 
@@ -184,7 +184,7 @@ STARK proving on every call.
  passing state-root equality verification (`intra_ee_parallelism_active`). The
  public-testnet launch policy sets neither flag.
 - Calibration timing report (`PARALLEL_BLOCK_TIMING_JSON`) is emitted and uploaded by
- `conformance-nightly.yml` alongside `parallel_schedule_equals_sequential_root` and
+ `conformance-weekly.yml` alongside `parallel_schedule_equals_sequential_root` and
  `parallel_scheduler_is_deterministic_across_arch`.
 
 ## 15. Move (Sui Dialect) Execution Environment (`the implementation track`, `EeId::MOVE_SUI = 0x05`)

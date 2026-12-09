@@ -127,3 +127,17 @@ submitter cannot choose independently:
 equation proves the field is a plot commitment the block answers a challenge
 for, not that it is the domain's state root, and that flag gates external-root
 anchoring.
+
+## 6. Network or family model
+
+An external adapter that verifies its family's rules is not thereby proven to accept a live
+network's bytes. `wire_compatibility` in `src/cross_domain/external/wire_compatibility.rs`
+gives every `AdapterSpec` one of two classes, with no wildcard arm, so a new family states its
+class when it is added.
+
+| Class | Adapters | What it means |
+|---|---|---|
+| network | `EthereumSync`, `TendermintCommit` | The adapter is checked against three real vectors of that network, each with its provenance, under `tests/vectors/external/` (`every_network_class_family_carries_three_real_vectors_and_their_provenance`) |
+| family model | every other `AdapterSpec`: `BitcoinSpv`, `BitcoinSpvTimestamped`, `ZkVm`, `DataAvailability`, `HotStuffQc`, `DagCertificate`, `CasperFfg`, `MysticetiDag`, `BitVmCovenant`, `BabylonEots`, `NipopowSuperblock`, `Ghostdag`, `HoneyBadgerBft`, `SolanaTowerBft`, `PoSpaceVdf`, `AptosJolteonBft`, `NearDoomslugBft`, `ChainKeyNiDkg`, `HeterogeneousMultiProver`, `StarkValidityRollup` | The adapter verifies the consensus rules of its family on constructed data. It makes no claim about a live network's wire format, and its label says so (`a_family_model_is_labelled_so`) |
+
+A family model moves to the network class only together with its three real vectors.

@@ -9,7 +9,7 @@ parameters are in `docs/TESTNET.md`; validator duties in
 
 | Key | Created by | Lives in | Secret |
 |---|---|---|---|
-| Validator key set (signing, VRF, BLS, PQ) | `bud validator init` | `./secrets/testnet-validator.key` (0600) | yes |
+| Validator key set (signing, BLS, PQ; leader chain derived from it) | `bud validator init` | `./secrets/testnet-validator.key` (0600) | yes |
 | Validator ceremony record | `bud validator init` | anywhere | no |
 | P2P identity | `bud node identity` or the first node start | `./secrets/testnet-node-id.key` | yes (it is the peer id) |
 | Faucet key (ML-DSA-87 seed) | `budlum-faucet keygen` | `./secrets/faucet.seed` (0600) | yes |
@@ -127,6 +127,11 @@ key stops the node at start.
 | `BudlumBud3MobileCustodyMissing` | `budlum_bud3_custody_bytes` by class, and the objects placed on this node | This is required network-wide placement, not a remote-disk measurement. A flat zero with live objects is a placement problem, not churn. |
 | `BudlumRelayReservationsStuck` | The pending file beside the relayer cursor (`relayer-pending.json`; `PENDING_FILE_NAME` in `src/relayer/worker.rs`) and the age of each entry | A depth that does not fall means result transactions are not reaching finality; check the fee and the nonce of one entry. |
 | `BudlumRelayReservationNeedsOperator` | The one logged line per pass naming the entry | A person must look the external transaction up by nonce and clear or complete the entry. There is no automatic resolution. |
+| `BudlumQuantumCanaryTriggered` | `budlum_quantum_canaries_solved`, and the `CanaryReveal` transaction in the block that raised it | Treat it as real: the solver holds a working break for that puzzle. Check which canary it was and which level or kind it moved; tell every operator before anything else. |
+| `BudlumQuantumAlarmRaised` | `budlum_quantum_alarm_level` and `budlum_quantum_degradation_mode` | Nothing to undo: the level only rises. Expect classical-class messages to wait or stop and TEE shortcuts to stay closed; answer users from that, not from a node restart. |
+| `BudlumQuantumFamilyBroken` | `budlum_quantum_alarm_kinds` by `kind`, and `budlum_scheme_status` for the family's schemes | The family's schemes are disabled on chain; accounts that sign with them move through the recovery path. A hash break also closes cross-domain value. |
+| `BudlumCrossDomainClosedByHashBreak` | `budlum_quantum_degradation_mode` at 3 | No cryptographic remedy reopens it. Hold every bridge and relayer operation and wait for the protocol decision that replaces the hash. |
+| `BudlumSignatureSchemeDisabled` | `budlum_scheme_status` by `scheme` | Signatures under the scheme are refused. Move keys to an active scheme; a node cannot re-enable it. |
 | A validator key may have leaked | - | Stop the validator at once (double-sign risk), unbond with the old key from a clean host, generate new keys, rejoin. |
 
 For each incident write: time line, alerts, actions, cause, and what changes

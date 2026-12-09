@@ -1,11 +1,28 @@
 # UEL Execution Limits and Launch Refusal Matrix
 
-This table records every intentional T-Launch execution boundary and upstream
-feature exclusion specified in section 8.15 of the Budlum architecture (`the implementation track`).
-Every row names the module that enforces the refusal and the automated test that
-locks it.
+This table records every intentional launch execution boundary and upstream
+feature exclusion. Every row names the module that enforces the refusal and the
+automated test that locks it.
 
-| Environment | Excluded or Bounded Feature | Rationale (Section 8.15) | Enforcing Module | Verification Test |
+## Engine or model
+
+A boundary means something different for an environment that executes deployed
+code and for one that only stores it. An *engine* executes the code a user
+deploys; a *model* validates and stores it and runs only built-in handlers. The
+refusals below hold for both, but a model refuses nothing a deployed program
+could do, because no deployed program runs.
+
+| Environment | Engine or model | What runs today | Module |
+|---|---|---|---|
+| EVM (`0x01`) | Engine | An in-tree interpreter of a subset of the Prague opcode set executes deployed bytecode | `src/execution/coordinator/evm_ee.rs` |
+| WASM (`0x02`) | Model | Modules are validated and stored; built-in CosmWasm-style handlers (CW20, CW721, universal calls) run, deployed contract code does not | `src/execution/coordinator/wasm_ee.rs` |
+| SVM (`0x03`) | Model | ELF programs are validated and stored; built-in programs run, and a call to a deployed program returns without executing it: there is no SBPF interpreter | `src/execution/coordinator/svm_ee.rs` |
+| Move (`0x04`) | Model | A framework subset (`aptos_account`, `coin`, `fungible_asset`, `randomness`) runs natively; deployed module bytecode is not executed | `src/execution/coordinator/move_ee.rs` |
+| BudZero (`0x00`) | Engine | The BudZKVM executes deployed programs and proves them | `src/execution/budzero_ee/mod.rs` |
+
+## Refusal matrix
+
+| Environment | Excluded or Bounded Feature | Rationale | Enforcing Module | Verification Test |
 |---|---|---|---|---|
 | EVM (`0x01`) | EIP-4844 type-3 blob transactions (`BLOBHASH`, `BLOBBASEFEE`) | Object storage lives in B.U.D. 3.0 rather than ephemeral EVM blobs | `src/execution/coordinator/foreign/ethereum.rs` | `evm_blob_tx_refused` |
 | EVM (`0x01`) | `SELFDESTRUCT` full account deletion | Prague EIP-6780 semantics apply; full code deletion outside same-tx creation is disabled | `src/execution/coordinator/evm_ee.rs` | `uel_conformance_evm` |
@@ -16,7 +33,7 @@ locks it.
 | WASM (`0x02`) | IBC entry points (`ibc_*`) and `StakingMsg` / `DistributionMsg` / `GovMsg` / `IbcMsg` | Cross-domain settlement and staking belong to Budlum native consensus | `src/execution/coordinator/wasm_ee.rs` | `wasm_ibc_entry_points_refused` |
 | SVM (`0x03`) | SBPF JIT compilation (`jit_enabled = false`) | Guarantees cross-architecture interpreter determinism and eliminates JIT gadget surface | `src/execution/coordinator/svm_ee.rs` | `svm_jit_is_disabled` |
 | SVM (`0x03`) | Solana Vote and Stake built-in programs | Consensus voting and validator staking belong exclusively to Budlum native validator seats | `src/execution/coordinator/svm_ee.rs` | `uel_conformance_svm` |
-| Move (`0x04`) | Block-STM parallel execution (`block_stm_parallel = false`) | Sequential deterministic execution at T-Launch (parallel scheduling deferred to `the implementation track`) | `src/execution/coordinator/move_ee.rs` | `move_sequential_randomness_staking_refusal_and_universal_call` |
+| Move (`0x04`) | Block-STM parallel execution (`block_stm_parallel = false`) | Sequential deterministic execution at T-Launch (parallel scheduling is not enabled) | `src/execution/coordinator/move_ee.rs` | `move_sequential_randomness_staking_refusal_and_universal_call` |
 | Move (`0x04`) | Aptos staking and governance framework modules (`0x1::stake`, `0x1::aptos_governance`, `0x1::voting`, `0x1::delegation_pool`) | Staking and governance belong to Budlum native protocol | `src/execution/coordinator/move_ee.rs` | `uel_conformance_move` |
 | Move (`0x04`) | Aptos OIDC keyless accounts | Classical/OIDC witness complexity excluded at T-Launch | `src/execution/coordinator/foreign/aptos.rs` | `uel_foreign_tx_replay_refused` |
 | BudZero (`0x00`) | `VerifyMerkle` closed in the default production profile; `VerifyInference` independently active | The path proof does not bind a challenged shard, so no storage credit or slashing follows from it; testnet `45261` cannot opt into `full()` | `budzero/bud-isa/src/lib.rs`, `budzero/bud-cli/src/main.rs`, `src/execution/budzero_ee/mod.rs` | `verify_merkle_is_closed_on_testnet`, `verify_inference_is_active_on_testnet`, `testnet_rejects_noncanonical_activation` |

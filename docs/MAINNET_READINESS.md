@@ -35,7 +35,7 @@ repository), `external` (a third party has to deliver it).
 
 | Item | Evidence | Owner | Status |
 |---|---|---|---|
-| HSM vendor support for BLS, ML-DSA and the VRF in hardware, per vendor | vendor statements and a `pkcs11-pq` run against real hardware | external | open |
+| HSM vendor support for BLS and ML-DSA in hardware, per vendor | vendor statements and a `pkcs11-pq` run against real hardware | external | open |
 | PQ anchor production mode approved (the anchor currently runs in its non-production mode) | an owner decision recorded in this file | owner | decision |
 | `VerifyMerkle` production gate opened, after the external opcode audit | the audit report and the gate change | external | decision |
 | Wallet and validator key ceremony documented and rehearsed (generate, back up, restore) | `docs/OPERATIONS.md` plus a restore drill run | agent | code |
