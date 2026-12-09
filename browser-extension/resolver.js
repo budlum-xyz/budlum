@@ -7,7 +7,7 @@
 // (`BrowserHeaderBook`, `resolve_bns`, `verify_bns_proof`).
 //
 // Security invariant: unverified RPC responses are NEVER rendered, and
-// decryption keys for Sealed B.U.D. 3.0 objects NEVER leave the browser.
+// decryption keys for Sealed B.U.D. objects NEVER leave the browser.
 
 import { parseBnsHost } from "./bns_host.js";
 
