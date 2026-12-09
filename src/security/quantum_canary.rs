@@ -324,7 +324,7 @@ const BUDL_PUZZLE_PROFILE: budlum_budl::Profile = budlum_budl::Profile::H24;
 /// signature at leaf [`USED_LEAF_INDEX`], era 0, profile `H12`, context
 /// `BDLM/CANARY/V1`. The era master was drawn from the operating system's
 /// random source, used for this one signature and erased; nobody holds it.
-/// Minted again on 2026-12-06 for the BPQS-2 -> BUDL rename (new domain
+/// Minted again on 2026-12-06 for the rename to BUDL (new domain
 /// tags), the same way: a fresh random master and message, one signature.
 const USED_LEAF_RECORD: &[u8] = include_bytes!("canary_used_leaf.bin");
 
@@ -1740,7 +1740,7 @@ mod tests {
         // families could be made to share a key.
         // The set digest moved again when the BUDL, LMS, proof and
         // used-leaf canaries joined the genesis set, and once more with the
-        // BPQS-2 -> BUDL rename (2026-12-06): the labels became `C-BUDL` and
+        // rename to BUDL (2026-12-06): the labels became `C-BUDL` and
         // `C-BUDL-LEAF`, and the used-leaf record was minted again under the
         // new domain tags.
         assert_eq!(
