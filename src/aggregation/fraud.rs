@@ -125,7 +125,7 @@ pub struct SegmentFraudReport {
 fn required_aggregator_floor(state: &AccountState, chain_id: u64, aggregator: &Address) -> u64 {
     let is_full = state
         .get_validator(aggregator)
-        .is_some_and(|v| v.filiz.is_some());
+        .is_some_and(|v| v.hcle.is_some());
     if is_full {
         state.full_validator_stake_floor(chain_id)
     } else {

@@ -1,10 +1,10 @@
-// The B.U.D. 3.0 symbol protocol and upload stream.
+// The B.U.D. symbol protocol and upload stream.
 //
 // Directive section 6.4 (Y1 to Y16) is the upload, section 6.5 (G1 to G8) is the
 // view, and section 6.13 is the repair exchange. This file is the wire contract
 // between a client, a gateway and a custody holder. It is deliberately smaller
 // than the object it describes: an object travels as symbols, and the object's
-// own header is BOF-1 in `src/storage/bud3/bof1.rs`, not a protobuf message.
+// own header is BOF-1 in `src/bud/bof1.rs`, not a protobuf message.
 //
 // # Why no message here repeats a BOF-1 field
 //
@@ -30,7 +30,7 @@
 // re-enabled by a client that ignores a flag.
 syntax = "proto3";
 
-package budlum.storage.v3;
+package budlum.bud.v1;
 
 // The protocol version of every message in this file. A peer speaking another
 // version is refused, because a field added in v2 has no meaning to a v1 reader.

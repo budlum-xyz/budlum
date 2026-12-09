@@ -123,7 +123,6 @@ pub struct QuantumAccount {
     #[serde(with = "big_array")]
     pub pq_public_key: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
     pub storage_root: [u8; 32],
-    pub pact_root: [u8; 32],
     pub guardian_root: [u8; 32],
     #[serde(with = "big_array_vec")]
     pub guardians: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
@@ -274,17 +273,6 @@ impl QuantumAccount {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Errors if `pact_root` is non-zero while `storage_root` is zero.
-    pub fn verify_storage_bound(&self) -> Result<(), &'static str> {
-        // storage_root zero but pact_root non-zero -> inconsistent
-        if self.storage_root == [0u8; 32] && self.pact_root != [0u8; 32] {
-            return Err("storage bound: storage_root zero but pact_root non-zero");
-        }
-        Ok(())
-    }
-
     /// Calls all guards from a single entry point.
     ///
     /// `verify_multisig_threshold`, `verify_recovery_policy` and `verify_storage_bound`.
@@ -322,7 +310,6 @@ impl QuantumAccount {
         self.verify_no_duplicate_guardians()?;
         self.verify_multisig_threshold()?;
         self.verify_recovery_policy()?;
-        self.verify_storage_bound()?;
         if self.guardian_root != Self::guardian_root(&self.guardians) {
             return Err("wallet guardian set: root does not match guardians");
         }
@@ -404,22 +391,6 @@ impl RecoveryProposal {
         current >= self.executable_after
     }
 }
-
-#[cfg(test)]
-pub(crate) use crate::storage::pact_binding::Pact;
-/// The PACT binding type lives in `src/storage/pact_binding.rs`.
-///
-/// There used to be a duplicate five-field PACT binding struct here with the same 128-byte
-/// budget check and the same `verify_commitment`. `storage::Pact` is a superset of it -
-/// it also carries `id` and `mod_flag`, and binds to a root through
-/// `PactRegistry`.
-///
-/// Two definitions of the same concept diverge silently when one of them changes.
-/// The copy here knew nothing of `mod_flag`: the distinction between `is_pure_production` and
-/// `is_residual_only` did not exist on this side, so it could not tell a pure-production PACT
-/// from a residual-only one. The copy was removed; the single definition
-/// is used from outside.
-pub use crate::storage::pact_binding::PactRegistry;
 
 /// One guardian's vote on a recovery proposal: the guardian's ML-DSA-87
 /// public key, the digest of the proposal it approves, and its signature
@@ -575,7 +546,6 @@ mod tests {
             address: [0u8; 32],
             pq_public_key: [0u8; ML_DSA_87_PUBLIC_KEY_LEN],
             storage_root: [0u8; 32],
-            pact_root: [0u8; 32],
             guardian_root: QuantumAccount::guardian_root(&guardians),
             guardians,
             multisig_threshold,
@@ -618,7 +588,6 @@ mod tests {
             address: [0u8; 32],
             pq_public_key: a,
             storage_root: [0u8; 32],
-            pact_root: [0u8; 32],
             guardian_root: QuantumAccount::guardian_root(&g),
             guardians: g,
             multisig_threshold: 2,
@@ -703,14 +672,6 @@ mod tests {
         assert!(zero.validate_all().is_err());
     }
 
-    #[test]
-    fn a_pact_root_without_a_storage_root_is_refused() {
-        let mut acc = account(vec![PK], 1, 1);
-        acc.pact_root = [1u8; 32];
-        assert!(acc.verify_storage_bound().is_err());
-        assert!(acc.validate_all().is_err());
-    }
-
     /// The guardian root must be order independent: the same set in a different order must give the same
     /// root, otherwise the same policy looks like two different accounts.
     #[test]
@@ -737,27 +698,6 @@ mod tests {
         assert!(p.is_timelock_satisfied(110));
         assert!(RecoveryProposal::new(current, current, 100, 10, 45_262, 0).is_err());
         assert!(RecoveryProposal::new(current, next, u64::MAX, 10, 45_262, 0).is_err());
-    }
-
-    #[test]
-    fn the_pact_commitment_is_checked_against_the_payload() {
-        let payload = b"hello";
-        let mut h = Sha3_256::new();
-        h.update(payload);
-        let comm: [u8; 32] = h.finalize().into();
-        let pact = Pact::new([0u8; 32], [0u8; 32], [0u8; 32], comm, [0u8; 32], 10, 0)
-            .expect("budget of 10 is under the 128 byte limit");
-        assert!(pact.verify_commitment(payload).is_ok());
-        assert!(pact.verify_commitment(b"other").is_err());
-        assert!(Pact::new([0u8; 32], [0u8; 32], [0u8; 32], comm, [0u8; 32], 129, 0).is_err());
-        // The distinction the single definition carries: the copy knew nothing of `mod_flag`.
-        assert!(pact.is_pure_production());
-        assert!(
-            Pact::new([0u8; 32], [0u8; 32], [0u8; 32], comm, [1u8; 32], 10, 2)
-                .expect("residual-only pact")
-                .is_residual_only()
-        );
-        assert!(Pact::new([0u8; 32], [0u8; 32], [0u8; 32], comm, [0u8; 32], 10, 3).is_err());
     }
 
     /// Vote records filled with bytes reach neither the threshold nor the
@@ -964,7 +904,6 @@ mod tests {
             address: QuantumAccount::address_from_public_key(&owner),
             pq_public_key: owner,
             storage_root: [0u8; 32],
-            pact_root: [0u8; 32],
             guardian_root: QuantumAccount::guardian_root(&valid_guardians),
             guardians: valid_guardians,
             multisig_threshold: 2,

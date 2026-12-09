@@ -76,7 +76,7 @@ fn a_signed_transaction_goes_through_the_pool_into_a_block() {
     // The mempool never sees it: it waits with its object.
     assert_eq!(left.mempool.len(), 0);
     // Nothing is proven yet, so the next block has nothing to carry.
-    let (empty, _) = left.produce_block(producer()).expect("block");
+    let empty = left.produce_block(producer()).expect("block");
     assert!(empty.claim_frame.is_none() && empty.transactions.is_empty());
     right.validate_and_add_block(empty).expect("valid");
 
@@ -86,7 +86,7 @@ fn a_signed_transaction_goes_through_the_pool_into_a_block() {
     assert_eq!(frame.claims.len(), 1);
     assert_eq!(frame.segments[0].aggregator, aggregator());
 
-    let (block, _) = left.produce_block(producer()).expect("block");
+    let block = left.produce_block(producer()).expect("block");
     assert_eq!(block.claim_frame.as_ref(), Some(&frame));
     assert_eq!(block.transactions.len(), 1);
     let carried = &block.transactions[0];
@@ -117,7 +117,7 @@ fn a_signed_transaction_goes_through_the_pool_into_a_block() {
     // The frame is spent: a later tick has nothing to publish and the next
     // block carries no frame.
     assert!(left.aggregation_tick().is_empty());
-    let (after, _) = left.produce_block(producer()).expect("block");
+    let after = left.produce_block(producer()).expect("block");
     assert!(after.claim_frame.is_none() && after.transactions.is_empty());
 }
 
@@ -226,7 +226,7 @@ fn a_producer_carries_the_frame_of_another_aggregator() {
     assert_eq!(orphan_frames.len(), 1);
     assert_eq!(builder.receive_frame(&orphan_frames[0]), Ok(false));
 
-    let (block, _) = builder.produce_block(producer()).expect("block");
+    let block = builder.produce_block(producer()).expect("block");
     let frame = block.claim_frame.as_ref().expect("frame");
     assert_eq!(frame.segments.len(), 1);
     assert_eq!(frame.segments[0].aggregator, first);
@@ -240,7 +240,7 @@ fn a_producer_carries_the_frame_of_another_aggregator() {
     // The prover saw its frame go into a block: nothing is left to publish
     // or to carry.
     assert!(prover.aggregation_tick().is_empty());
-    let (after, _) = prover.produce_block(first).expect("block");
+    let after = prover.produce_block(first).expect("block");
     assert!(after.claim_frame.is_none());
 }
 
@@ -272,7 +272,7 @@ fn transactions_of_one_sender_wait_in_nonce_order_and_a_held_nonce_is_refused() 
         .is_err());
 
     assert_eq!(node.aggregation_tick().len(), 1);
-    let (block, _) = node.produce_block(producer()).expect("block");
+    let block = node.produce_block(producer()).expect("block");
     assert_eq!(block.claim_frame.as_ref().map(|f| f.claims.len()), Some(3));
     let order: Vec<(Address, u64)> = block
         .transactions
@@ -314,7 +314,7 @@ fn a_transaction_that_can_no_longer_run_is_dropped_and_the_chain_goes_on() {
         .add_transaction(transfer(&sender, 0, drained))
         .expect("rival");
     assert_eq!(rival.aggregation_tick().len(), 1);
-    let (block, _) = rival.produce_block(producer()).expect("block");
+    let block = rival.produce_block(producer()).expect("block");
     assert!(block.claim_frame.is_some());
     node.validate_and_add_block(block).expect("valid");
 
@@ -322,7 +322,7 @@ fn a_transaction_that_can_no_longer_run_is_dropped_and_the_chain_goes_on() {
     // in line and its frame is whole, but the sender cannot pay for it any
     // more: the producer drops it instead of building a block nobody
     // accepts, and builds the block without a frame.
-    let (plain, _) = node.produce_block(producer()).expect("block");
+    let plain = node.produce_block(producer()).expect("block");
     assert!(plain.claim_frame.is_none() && plain.transactions.is_empty());
     rival.validate_and_add_block(plain).expect("valid");
 
@@ -334,7 +334,7 @@ fn a_transaction_that_can_no_longer_run_is_dropped_and_the_chain_goes_on() {
     node.add_transaction(transfer(&other, 0, 7))
         .expect("other sender");
     assert!(!node.aggregation_tick().is_empty());
-    let (block, _) = node.produce_block(producer()).expect("block");
+    let block = node.produce_block(producer()).expect("block");
     assert_eq!(block.claim_frame.as_ref().map(|f| f.claims.len()), Some(2));
     assert_eq!(block.transactions.len(), 2);
     rival.validate_and_add_block(block).expect("valid");
@@ -363,13 +363,13 @@ fn dropped_transaction_clears_stale_claim_and_allows_resubmission() {
         .add_transaction(transfer(&sender, 0, drained))
         .expect("rival nonce 0");
     assert_eq!(rival.aggregation_tick().len(), 1);
-    let (drain_block, _) = rival.produce_block(producer()).expect("drain block");
+    let drain_block = rival.produce_block(producer()).expect("drain block");
     node.validate_and_add_block(drain_block)
         .expect("node accepts drain block");
 
     // `node` cannot run `original_nonce_1` now and drops it along with its
     // proven claim and zombie frame.
-    let (plain, _) = node.produce_block(producer()).expect("empty block");
+    let plain = node.produce_block(producer()).expect("empty block");
     assert!(plain.claim_frame.is_none() && plain.transactions.is_empty());
 
     // Top up `sender` from `funder` so `original_nonce_1` is affordable again.
@@ -387,7 +387,7 @@ fn dropped_transaction_clears_stale_claim_and_allows_resubmission() {
     top_up.sign_v5(&funder);
     node.add_transaction(top_up).expect("top up");
     assert_eq!(node.aggregation_tick().len(), 1);
-    let (fund_block, _) = node.produce_block(producer()).expect("fund block");
+    let fund_block = node.produce_block(producer()).expect("fund block");
     assert_eq!(fund_block.transactions.len(), 1);
 
     // Resubmitting the exact same signed `original_nonce_1` must not remain
@@ -397,7 +397,7 @@ fn dropped_transaction_clears_stale_claim_and_allows_resubmission() {
         .expect("resubmission of dropped tx");
     let frames = node.aggregation_tick();
     assert_eq!(frames.len(), 1);
-    let (block, _) = node.produce_block(producer()).expect("final block");
+    let block = node.produce_block(producer()).expect("final block");
     assert_eq!(block.transactions.len(), 1);
     assert_eq!(node.state.get_nonce(&sender.address()), 2);
 }
@@ -472,7 +472,7 @@ fn frames_stay_within_the_proof_limit_and_every_transaction_gets_its_block() {
     let mut carried = 0;
     for _ in 0..6 {
         left.aggregation_tick();
-        let (block, _) = left.produce_block(producer()).expect("a block every round");
+        let block = left.produce_block(producer()).expect("a block every round");
         if let Some(frame) = block.claim_frame.as_ref() {
             assert!(frame.proof.len() <= tight.max_proof_bytes);
         }
@@ -510,7 +510,7 @@ fn the_frame_counts_toward_the_block_size() {
         left.mempool.add_transaction(tx).expect("pool");
     }
 
-    let (block, _) = left.produce_block(producer()).expect("block");
+    let block = left.produce_block(producer()).expect("block");
     let frame = block.claim_frame.as_ref().expect("the frame is carried");
     assert_eq!(frame.claims.len(), 36);
     let size = serde_json::to_vec(&block).expect("json").len();

@@ -665,10 +665,10 @@ impl ClaimedDomainFinalityAdapter {
         &self,
         domain: &ConsensusDomain,
         commitment: Option<&DomainCommitment>,
-        mut base: crate::settlement::universal_finality::FinalityGuarantee,
-    ) -> crate::settlement::universal_finality::FinalityGuarantee {
+        mut base: crate::consensus::universal_finality::FinalityGuarantee,
+    ) -> crate::consensus::universal_finality::FinalityGuarantee {
+        use crate::consensus::universal_finality::{FinalityReversibility, FINALITY_BINDS_ALL};
         use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{FinalityReversibility, FINALITY_BINDS_ALL};
 
         if let Some(c) = commitment {
             if self.has_certified_claim(domain.id, c.domain_height, c.state_root) {
