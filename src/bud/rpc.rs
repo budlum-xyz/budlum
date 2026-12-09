@@ -1,0 +1,1352 @@
+//! The B.U.D. JSON-RPC service (`bud_storage*`), served by the node.
+//!
+//! The chain actor owns one [`BudRpcService`] and answers every
+//! `bud_storage*` method the server declares through
+//! [`BudRpcService::handle_in`], against the live [`BudRegistry`], the NFT
+//! registry and the node's [`NetworkSymbolSource`]. There is no second copy
+//! of these reads in the server.
+//!
+//! * Chain reads: `bud_storageGetObject`, `bud_storageGetPlacement`,
+//!   `bud_storageGetCustody`, `bud_storageGetGrant` (the 112-byte row and its
+//!   status), `bud_storageGetLineage` (an NFT's lineage chain, checked),
+//!   `bud_storageGetNftObject` (the record an NFT names),
+//!   `bud_storageGetCatalog` (where a wallet's catalog stands).
+//! * Planning: `bud_storagePlan` (the canonical layout, fault base,
+//!   placement epoch and fee for a length, standalone and as a delta).
+//! * Symbols and paid public decode: `bud_storageGetSymbols`,
+//!   `bud_storageGetContent`, `bud_storageGetText` (a line range of public
+//!   text).
+//! * Unsigned transaction bodies: `bud_storagePrepareBurn`,
+//!   `bud_storagePrepareRenew`. Every write is an ordinary signed
+//!   transaction.
+//! * Node-local doors, not served on the public RPC: the upload sessions of
+//!   an upload gateway (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
+//!   `bud_storageUploadFinish`), `bud_storageFetchBundle` and
+//!   `bud_storageAuditRepairSymbol`.
+//!
+//! Coding and sealing happen on the client. The node never assembles frames
+//! of an object for a viewer and never holds a sealed object's plaintext.
+
+use super::access_tiering::AccessTierTracker;
+use super::content_gateway::BudContentGateway;
+use super::content_ref::ContentRef;
+use super::fountain::Symbol;
+use super::limits::{BudLimits, Profile};
+use super::maintenance::BudStorageMetrics;
+use super::registry::{Address, BudQuery, BudRegistry, NftId, ObjectKey};
+use super::repair::verify_repaired_symbol;
+
+use super::symbol_protocol::SymbolPeerLimiter;
+use super::tx::BudTx;
+use super::upload::UploadSessionManager;
+use super::view::{fallback_decode_public, NetworkSymbolSource, PaidViewReceipt};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// The `bud_storage*` methods the public RPC serves, every one answered by
+/// [`BudRpcService::handle_in`].
+pub const BUD_RPC_METHODS: &[&str] = &[
+    "bud_storageGetObject",
+    "bud_storageGetPlacement",
+    "bud_storageGetCustody",
+    "bud_storageGetGrant",
+    "bud_storageGetLineage",
+    "bud_storageGetNftObject",
+    "bud_storageGetCatalog",
+    "bud_storageGetBoard",
+    "bud_storageFindBase",
+    "bud_storageGetRetirement",
+    "bud_storageResolveLink",
+    "bud_storageGetSale",
+    "bud_storagePlan",
+    "bud_storageGetSymbols",
+    "bud_storageGetContent",
+    "bud_storageGetText",
+    "bud_storagePrepareBurn",
+    "bud_storagePrepareRenew",
+];
+
+/// Node-local methods of the same service, for an upload gateway and the
+/// custody streams; the public RPC does not serve them.
+pub const BUD_LOCAL_METHODS: &[&str] = &[
+    "bud_storageUploadOpen",
+    "bud_storageUploadAppend",
+    "bud_storageUploadFinish",
+    "bud_storageFetchBundle",
+    "bud_storageAuditRepairSymbol",
+];
+
+/// The most lines one `bud_storageGetText` answer carries.
+/// WIRING: exposed for a client paging through a long text.
+pub const MAX_TEXT_LINES: u64 = 10_000;
+
+/// What a request is answered against.
+#[derive(Clone, Copy)]
+pub struct BudRpcView<'a> {
+    /// The live B.U.D. registry.
+    pub registry: &'a BudRegistry,
+    /// The NFT registry, for lineage reads; absent in a store-only context.
+    pub nfts: Option<&'a crate::socialfi::NftRegistry>,
+    /// The chain's current epoch.
+    pub epoch: u64,
+}
+
+fn parse_hex32(val: Option<&Value>, field: &str) -> Result<[u8; 32], String> {
+    let raw = val
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing hex string `{field}`"))?;
+    let trimmed = raw.strip_prefix("0x").unwrap_or(raw);
+    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex `{field}`: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("`{field}` must be 32 bytes, got {}", bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn parse_hex_bytes(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> {
+    let raw = val
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing hex string `{field}`"))?;
+    let trimmed = raw.strip_prefix("0x").unwrap_or(raw);
+    hex::decode(trimmed).map_err(|e| format!("invalid hex `{field}`: {e}"))
+}
+
+/// The per-client bucket [`UploadSessionManager`] caps concurrent sessions on.
+///
+/// The upload door used to pass `[0u8; 16]` for every caller, so the cap the
+/// manager keeps per client was really one global cap: `MAX_CONCURRENT_SESSIONS_PER_IP`
+/// uploads, from anybody, and the next honest uploader was refused. A caller
+/// that states its address now gets its own bucket; a caller that does not is
+/// bucketed by its own account, which keeps one account from spending another
+/// account's allowance and cannot be shared by a crowd.
+fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], String> {
+    if let Some(raw) = params.get("client_ip").and_then(Value::as_str) {
+        let text = raw.trim();
+        let parsed = text
+            .parse::<std::net::IpAddr>()
+            .or_else(|_| text.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
+            .map_err(|_| String::from("invalid `client_ip`"))?;
+        // An IPv4 caller is bucketed by its IPv4-mapped IPv6 form, so both
+        // families land in one 16-byte key without a partial copy.
+        return Ok(match parsed {
+            std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            std::net::IpAddr::V6(v6) => v6.octets(),
+        });
+    }
+    let mut bucket = [0u8; 16];
+    if let Some(head) = account.first_chunk::<16>() {
+        bucket.copy_from_slice(head);
+    }
+    Ok(bucket)
+}
+
+/// Stateful node-local B.U.D. RPC endpoint holding upload sessions, the
+/// paid-view replay cache and the symbol request limiter.
+pub struct BudRpcService {
+    uploads: UploadSessionManager,
+    tiers: AccessTierTracker,
+    limiter: SymbolPeerLimiter,
+    metrics: BudStorageMetrics,
+    consumed_paid_views: BTreeSet<[u8; 32]>,
+}
+
+impl Default for BudRpcService {
+    fn default() -> Self {
+        Self {
+            uploads: UploadSessionManager::new(BudLimits::default()),
+            tiers: AccessTierTracker::default(),
+            limiter: SymbolPeerLimiter::default(),
+            metrics: BudStorageMetrics::default(),
+            consumed_paid_views: BTreeSet::new(),
+        }
+    }
+}
+
+impl BudRpcService {
+    /// [`Self::handle_in`] against `registry` alone, at the paid-view epoch
+    /// the registry last observed; lineage reads need the NFT registry and
+    /// are refused here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::handle_in`].
+    pub fn handle<N: NetworkSymbolSource>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        registry: &BudRegistry,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        let view = BudRpcView {
+            registry,
+            nfts: None,
+            epoch: registry.observed_paid_view_epoch(),
+        };
+        self.handle_in(method, params, view, network, now_sec)
+    }
+
+    /// Answer one `bud_storage*` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string if parameters are malformed, session
+    /// limits trigger, or the paid-view rules refuse the request.
+    pub fn handle_in<N: NetworkSymbolSource>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        view: BudRpcView<'_>,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        let registry = view.registry;
+        match method {
+            "bud_storageUploadOpen" => {
+                self.uploads.set_limits(registry.params().limits);
+                let account: Address = parse_hex32(params.get("account"), "account")?;
+                let declared_len = params
+                    .get("declared_len")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `declared_len`"))?;
+                let raw_flags =
+                    u8::try_from(params.get("flags").and_then(Value::as_u64).unwrap_or(0))
+                        .map_err(|_| String::from("invalid `flags`"))?;
+                let lifetime_epochs = params
+                    .get("lifetime_epochs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100);
+                let pre_sealed = params
+                    .get("pre_sealed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ip_bucket = upload_client_bucket(params, &account)?;
+                let sid =
+                    if let Some(days_u64) = params.get("lifetime_days").and_then(Value::as_u64) {
+                        let days = u32::try_from(days_u64)
+                            .map_err(|_| String::from("invalid `lifetime_days`"))?;
+                        self.uploads
+                            .open_session_for_days(
+                                (account, ip_bucket),
+                                declared_len,
+                                raw_flags,
+                                days,
+                                pre_sealed,
+                                (now_sec, registry.params()),
+                            )
+                            .map_err(|e| format!("{e:?}"))?
+                    } else {
+                        self.uploads
+                            .open_session(
+                                (account, ip_bucket),
+                                declared_len,
+                                raw_flags,
+                                lifetime_epochs,
+                                pre_sealed,
+                                now_sec,
+                            )
+                            .map_err(|e| format!("{e:?}"))?
+                    };
+                Ok(json!({ "session_id": sid }))
+            }
+            "bud_storageUploadAppend" => {
+                let sid = params
+                    .get("session_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `session_id`"))?;
+                let chunk = parse_hex_bytes(params.get("chunk_hex"), "chunk_hex")?;
+                let received = self
+                    .uploads
+                    .append_chunk(sid, &chunk, now_sec)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(json!({ "session_id": sid, "received_len": received }))
+            }
+            "bud_storageUploadFinish" => {
+                let sid = params
+                    .get("session_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `session_id`"))?;
+                let done = self
+                    .uploads
+                    .finish_session(sid, &Profile::P0, registry, now_sec)
+                    .map_err(|e| format!("{e:?}"))?;
+                // The current symbol protocol defines custody push messages but
+                // has no network send/receipt implementation. Until every new
+                // share is durably delivered, returning a successful commitment
+                // would discard `done.segments` and advertise unavailable data.
+                if done.deduplicated_existing.is_none() || !done.segments.is_empty() {
+                    return Err(String::from(
+                        "custody delivery unavailable: upload produced symbols but no verified holder receipts",
+                    ));
+                }
+                Ok(json!({
+                    "object_commitment": hex::encode(done.record.commitment),
+                    "content_digest": hex::encode(done.record.content_id.digest),
+                    "object_len": done.record.object_len,
+                    "deduplicated_existing": done.deduplicated_existing.map(hex::encode),
+                }))
+            }
+            "bud_storageGetObject" => {
+                let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                Ok(registry.query_json(&BudQuery::Object(key)))
+            }
+            "bud_storageGetPlacement" => {
+                // The placement is drawn by rule; the read names its holders,
+                // their health and the renewals in flight.
+                let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                let Some((live_key, _)) = registry.resolve_live_object(&key) else {
+                    return Ok(registry.query_json(&BudQuery::Object(key)));
+                };
+                // With `segment`, the shares of that segment: each holder's
+                // first ESI and count, and the object's roots, which is what
+                // an uploader cuts shares by and a reader fetches by.
+                let mut val = match params.get("segment").and_then(Value::as_u64) {
+                    Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
+                    None => registry.query_json(&BudQuery::Placement(live_key)),
+                };
+                // Asked for a replaced commitment, the read says so: the
+                // status is the asked commitment's, and the placement shown
+                // is the one of the commitment it resolved to.
+                if live_key != key {
+                    if let Some(map) = val.as_object_mut() {
+                        map.insert("status".to_owned(), json!("replaced"));
+                        map.insert(
+                            "resolved_commitment".to_owned(),
+                            json!(hex::encode(live_key)),
+                        );
+                    }
+                }
+                Ok(val)
+            }
+            "bud_storageGetCustody" => {
+                let validator: Address = parse_hex32(params.get("validator"), "validator")?;
+                Ok(registry.query_json(&BudQuery::Custody(validator)))
+            }
+            "bud_storageGetSymbols" => {
+                let holder: Address = parse_hex32(params.get("holder"), "holder")?;
+                let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                let segment = params.get("segment").and_then(Value::as_u64).unwrap_or(0);
+                let first_esi =
+                    u32::try_from(params.get("first_esi").and_then(Value::as_u64).unwrap_or(0))
+                        .map_err(|_| String::from("invalid `first_esi`"))?;
+                let count = u32::try_from(params.get("count").and_then(Value::as_u64).unwrap_or(1))
+                    .map_err(|_| String::from("invalid `count`"))?;
+                if count == 0 || count > super::symbol_protocol::MAX_SYMBOLS_PER_REQUEST {
+                    return Err(String::from("invalid `count`: outside 1..=64"));
+                }
+                let range_req = super::symbol_protocol::SymbolRangeRequest {
+                    object,
+                    segment,
+                    first_esi,
+                    count,
+                };
+                self.limiter
+                    .check_symbol_request(&holder, &range_req, now_sec)
+                    .map_err(|e| format!("symbol request rate limit: {e:?}"))?;
+                // Symbols with their custody proofs when the source keeps
+                // them: the reader checks each against the segment root and
+                // the root against the record's segments root.
+                let proven =
+                    network.fetch_proven_symbols(&holder, &object, segment, first_esi, count);
+                let syms: Vec<Symbol> = if proven.is_empty() {
+                    network.fetch_holder_symbols(&holder, &object, segment, first_esi, count)
+                } else {
+                    proven.iter().map(|item| item.symbol.clone()).collect()
+                };
+                let items: Vec<Value> = proven
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "symbol": item.symbol,
+                            "proof": item.proof,
+                            "symbol_hex": hex::encode(&item.symbol.data),
+                        })
+                    })
+                    .collect();
+                let live = registry.resolve_live_object(&object);
+                let roots = live
+                    .and_then(|(key, _)| registry.object_roots(&key))
+                    .map(|r| super::registry::roots_json(&r));
+                let symbol_size = live.map(|(_, entry)| entry.record.profile.symbol_size);
+                let encoded: Vec<Value> = syms
+                    .into_iter()
+                    .map(|s| json!({ "segment": s.segment, "esi": s.esi, "data_hex": hex::encode(s.data) }))
+                    .collect();
+                // The segment root and its path to the record's segments
+                // root, when the holder kept them: the reader checks the
+                // symbols against the root and the root against the chain,
+                // so the answer needs no trust in this node.
+                let path =
+                    network
+                        .fetch_segment_path(&holder, &object, segment)
+                        .map(|(root, steps)| {
+                            json!({
+                                "segment_root": hex::encode(root),
+                                "steps": serde_json::to_value(steps).unwrap_or(Value::Null),
+                            })
+                        });
+                Ok(json!({
+                    "holder": hex::encode(holder),
+                    "object": hex::encode(object),
+                    "segment": segment,
+                    "first_esi": first_esi,
+                    "count": count,
+                    "symbol_size": symbol_size,
+                    "roots": roots,
+                    "items": items,
+                    "symbols": encoded,
+                    "segment_path": path,
+                }))
+            }
+            "bud_storageGetContent" => {
+                let (object, content) =
+                    self.paid_public_content(params, registry, network, now_sec)?;
+                Ok(json!({
+                    "object": hex::encode(object),
+                    "content_hex": hex::encode(&content),
+                    "content_len": content.len(),
+                }))
+            }
+            "bud_storageGetText" => {
+                let first_line = params
+                    .get("first_line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let line_count = params
+                    .get("line_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(MAX_TEXT_LINES)
+                    .min(MAX_TEXT_LINES);
+                let (object, content) =
+                    self.paid_public_content(params, registry, network, now_sec)?;
+                let text = core::str::from_utf8(&content)
+                    .map_err(|_| String::from("the object is not UTF-8 text"))?;
+                let total = text.lines().count() as u64;
+                let lines: Vec<&str> = text
+                    .lines()
+                    .skip(usize::try_from(first_line).unwrap_or(usize::MAX))
+                    .take(usize::try_from(line_count).unwrap_or(usize::MAX))
+                    .collect();
+                Ok(json!({
+                    "object": hex::encode(object),
+                    "first_line": first_line,
+                    "total_lines": total,
+                    "lines": lines,
+                }))
+            }
+            "bud_storagePlan" => {
+                let object_len = params
+                    .get("object_len")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `object_len`"))?;
+                let lifetime_epochs = match params.get("lifetime_days").and_then(Value::as_u64) {
+                    Some(days) => days.saturating_mul(registry.params().epochs_per_day()),
+                    None => params
+                        .get("lifetime_epochs")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            String::from("missing `lifetime_days` or `lifetime_epochs`")
+                        })?,
+                };
+                let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
+                let plan = registry
+                    .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
+                    .map_err(|e| format!("{e:?}"))?;
+                serde_json::to_value(plan).map_err(|e| e.to_string())
+            }
+            "bud_storageGetLineage" => {
+                let nfts = view
+                    .nfts
+                    .ok_or_else(|| String::from("lineage reads need the NFT registry"))?;
+                let id = params
+                    .get("nft")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `nft` (the NFT id)"))?;
+                let Some(nft) = nfts.get_nft(id) else {
+                    return Ok(Value::Null);
+                };
+                let links = nfts.lineage(id).unwrap_or_default();
+                let verified = super::lineage::verify_chain(links, &nft.lineage_head)
+                    .map_err(|e| e.to_string());
+                let encoded: Vec<Value> = links
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "kind": t.kind.label(),
+                            "old_object": hex::encode(t.old_object),
+                            "new_object": hex::encode(t.new_object),
+                            "content_id": hex::encode(t.content_id.canonical_bytes()),
+                            "epoch": t.epoch,
+                            "generation": t.generation,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "nft": id,
+                    "object": hex::encode(nft.object),
+                    "lineage_head": hex::encode(nft.lineage_head),
+                    "generation": nft.generation,
+                    "links": encoded,
+                    "verified": verified.is_ok(),
+                    "error": verified.err(),
+                }))
+            }
+            "bud_storageGetNftObject" => Self::nft_object(params, view),
+            "bud_storageGetCatalog" => {
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                Ok(registry.query_json(&BudQuery::Catalog(tag)))
+            }
+            "bud_storageGetBoard" => {
+                // The members a board capsule for this tag must name under
+                // the current epoch seed, with the keys a wallet seals the
+                // shares to; and, once consumed, what members release to.
+                let grant_tag: [u8; 32] = parse_hex32(params.get("grant_tag"), "grant_tag")?;
+                let members = match registry.board_selection(&grant_tag) {
+                    Ok(members) => members
+                        .iter()
+                        .filter_map(|m| {
+                            registry.board_key(m).map(|k| {
+                                json!({
+                                    "member": hex::encode(m),
+                                    "lane": format!("{:?}", k.lane),
+                                    "kem_public": hex::encode(&k.kem_public),
+                                })
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let consumption = registry.consumption(&grant_tag).map(|c| {
+                    json!({
+                        "ephemeral_public": hex::encode(&c.ephemeral_public),
+                        "height": c.height,
+                        "fee_atoms": c.fee_atoms,
+                        "reported": c.reported.iter().map(hex::encode).collect::<Vec<_>>(),
+                    })
+                });
+                Ok(json!({
+                    "grant_tag": hex::encode(grant_tag),
+                    "epoch": registry.epoch(),
+                    "threshold": super::key_release::BOARD_THRESHOLD,
+                    "members": members,
+                    "consumption": consumption,
+                }))
+            }
+            "bud_storageFindBase" => {
+                // Bases for a near copy: public, standalone, live objects
+                // sharing a super-feature with the sketch. The index is
+                // this node's own, rebuilt from the records.
+                let sketch = params
+                    .get("sketch")
+                    .and_then(Value::as_str)
+                    .and_then(super::reference::Sketch::from_hex)
+                    .ok_or_else(|| "sketch: 48 hex digits".to_string())?;
+                let candidates: Vec<Value> = registry
+                    .find_base(&sketch)
+                    .into_iter()
+                    .filter_map(|(key, shared)| {
+                        registry.object(&key).map(|e| {
+                            json!({
+                                "object": hex::encode(key),
+                                "shared": shared,
+                                "content_len": e.record.content_id.len,
+                                "object_len": e.record.object_len,
+                                "expires_at": e.expires_at,
+                                "dependents": registry.dependents(&key),
+                            })
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageGetSale" => {
+                // A Polen listing or sale by id, or the listing and sale
+                // lock of an object: what a wallet buys, answers, disputes
+                // or closes against.
+                use crate::data_market::sale::{SaleMode, Stage};
+                let book = registry.sales();
+                let listing_json = |id: &[u8; 32], l: &crate::data_market::sale::Listing| {
+                    let (mode, receive_key, grant_tag) = match &l.mode {
+                        SaleMode::Online { receive_key } => {
+                            ("online", Some(hex::encode(receive_key)), None)
+                        }
+                        SaleMode::Board { grant_tag } => {
+                            ("board", None, Some(hex::encode(grant_tag)))
+                        }
+                    };
+                    json!({
+                        "listing": hex::encode(id),
+                        "seller": hex::encode(l.seller),
+                        "object": hex::encode(l.object),
+                        "price_atoms": l.price_atoms,
+                        "key_digest": hex::encode(l.key_digest),
+                        "mode": mode,
+                        "receive_key": receive_key,
+                        "grant_tag": grant_tag,
+                        "bond_atoms": l.bond_atoms,
+                        "reserved_atoms": l.reserved_atoms,
+                        "preview": l.preview.map(hex::encode),
+                        "sales": book
+                            .sales_of(id)
+                            .into_iter()
+                            .map(|(sale, s)| json!({
+                                "sale": hex::encode(sale),
+                                "buyer": hex::encode(s.buyer),
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                };
+                if let Some(object) = params.get("object") {
+                    let object: [u8; 32] = parse_hex32(Some(object), "object")?;
+                    return Ok(json!({
+                        "object": hex::encode(object),
+                        "listing": book.listing_of(&object).map(|(id, l)| listing_json(&id, l)),
+                        "sale_lock_until": book.sale_lock_until(&object),
+                    }));
+                }
+                if let Some(id) = params.get("listing") {
+                    let id: [u8; 32] = parse_hex32(Some(id), "listing")?;
+                    return Ok(book
+                        .listing(&id)
+                        .map_or(Value::Null, |l| listing_json(&id, l)));
+                }
+                let id: [u8; 32] = parse_hex32(params.get("sale"), "sale")?;
+                let Some(sale) = book.sale(&id) else {
+                    return Ok(Value::Null);
+                };
+                let (stage, deadline, masked_key) = match &sale.stage {
+                    Stage::AwaitingKey { answer_by } => ("awaiting_key", Some(*answer_by), None),
+                    Stage::KeyPosted {
+                        masked_key,
+                        dispute_until,
+                    } => (
+                        "key_posted",
+                        Some(*dispute_until),
+                        Some(hex::encode(masked_key)),
+                    ),
+                    Stage::AwaitingBoard => ("awaiting_board", None, None),
+                };
+                Ok(json!({
+                    "sale": hex::encode(id),
+                    "listing": hex::encode(sale.listing),
+                    "buyer": hex::encode(sale.buyer),
+                    "price_atoms": sale.price_atoms,
+                    "encapsulated": hex::encode(&sale.encapsulated),
+                    "stage": stage,
+                    "deadline_epoch": deadline,
+                    "masked_key": masked_key,
+                }))
+            }
+            "bud_storageResolveLink" => {
+                // An Embedded Link read off a picture or a corner symbol:
+                // the commitment prefix is a range of the chain's objects.
+                let link = params
+                    .get("link")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "link: 32 hex digits or 24 Base45 characters".to_string())
+                    .and_then(|t| {
+                        super::embed::EmbeddedLink::parse(t).map_err(|e| format!("link: {e}"))
+                    })?;
+                let Some(key) = registry.resolve_link(&link) else {
+                    return Ok(Value::Null);
+                };
+                Ok(registry.object(&key).map_or(Value::Null, |e| {
+                    json!({
+                        "object": hex::encode(key),
+                        "link": hex::encode(link.to_bytes()),
+                        "content_digest": hex::encode(e.record.content_id.digest),
+                        "content_len": e.record.content_id.len,
+                        "object_len": e.record.object_len,
+                        "codec": e.record.codec,
+                        "single_frame": super::single_frame::fits_single_frame(e.record.object_len),
+                    })
+                }))
+            }
+            "bud_storageGetRetirement" => {
+                // A retiring base: its successor, the dependents still to
+                // move with the worker each has now, the rebases so far and
+                // the moves `CompleteRetire` must prove.
+                let object: [u8; 32] = parse_hex32(params.get("object"), "object")?;
+                let elapsed = params
+                    .get("elapsed_blocks")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let Some(ret) = registry.retirement(&object) else {
+                    return Ok(Value::Null);
+                };
+                let pending: Vec<Value> = registry
+                    .dependents_of(&object)
+                    .into_iter()
+                    .map(|d| {
+                        json!({
+                            "dependent": hex::encode(d),
+                            "worker": registry.retire_worker(&d, elapsed).map(hex::encode),
+                        })
+                    })
+                    .collect();
+                let moves: Vec<Value> = registry
+                    .retire_moves(&object)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "nft": hex::encode(m.nft),
+                            "old": hex::encode(m.old),
+                            "new": hex::encode(m.new),
+                            "kind": m.kind.label(),
+                            "epoch": m.epoch,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "object": hex::encode(object),
+                    "state": "retiring",
+                    "kind": format!("{:?}", ret.kind),
+                    "began_at": ret.began_at,
+                    "burning": ret.burning.map(|(n, _)| hex::encode(n)),
+                    "successor": ret.successor.map(|(s, _)| hex::encode(s)),
+                    "drawn_at": ret.successor.map(|(_, at)| at),
+                    "overdue": registry.retire_overdue(&object, registry.epoch()),
+                    "pending": pending,
+                    "rebases": ret.rebases.iter().map(|rb| json!({
+                        "old": hex::encode(rb.old),
+                        "new": hex::encode(rb.new),
+                        "settled_at": rb.settled_at,
+                    })).collect::<Vec<_>>(),
+                    "moves": moves,
+                    "checkpoint_epochs": registry.checkpoint_epochs(),
+                }))
+            }
+            "bud_storagePrepareBurn"
+            | "bud_storagePrepareRenew"
+            | "bud_storageGetGrant"
+            | "bud_storageFetchBundle"
+            | "bud_storageAuditRepairSymbol" => {
+                self.handle_builders_and_local(method, params, view, network)
+            }
+            other => Err(format!("unknown B.U.D. RPC method `{other}`")),
+        }
+    }
+
+    /// The paid fallback decode of a public object: the receipt must be paid
+    /// on chain and not yet consumed here, and a sealed object is refused.
+    fn paid_public_content<N: NetworkSymbolSource>(
+        &mut self,
+        params: &Value,
+        registry: &BudRegistry,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<(ObjectKey, Vec<u8>), String> {
+        const MAX_CONSUMED_PAID_VIEWS: usize = 65_536;
+        let payer: Address = parse_hex32(params.get("payer"), "payer")?;
+        let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+        let receipt_id: [u8; 32] = parse_hex32(params.get("receipt_id"), "receipt_id")?;
+        self.consumed_paid_views
+            .retain(|id| registry.has_paid_view(id));
+        if self.consumed_paid_views.contains(&receipt_id) {
+            return Err(String::from("paid view receipt already consumed"));
+        }
+        if self.consumed_paid_views.len() >= MAX_CONSUMED_PAID_VIEWS {
+            return Err(String::from("paid view replay cache full"));
+        }
+        let fee_paid_atoms = params
+            .get("fee_paid_atoms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let receipt = PaidViewReceipt {
+            payer,
+            object,
+            receipt_id,
+            fee_paid_atoms,
+        };
+        let caller_epoch = params
+            .get("current_epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let effective_epoch = caller_epoch.max(registry.observed_paid_view_epoch());
+        if !registry.verify_paid_view_at(&receipt, effective_epoch) {
+            return Err(String::from("paid view receipt expired or unpaid"));
+        }
+        let content = fallback_decode_public(registry, &object, &receipt, network)
+            .map_err(|e| format!("{e:?}"))?;
+        self.consumed_paid_views.insert(receipt_id);
+        let _ = self.tiers.record_access(object, false, now_sec);
+        Ok((object, content))
+    }
+
+    /// The record an NFT names. `nft` is the `SocialFi` id (a number, or its
+    /// decimal string) or the 32-byte B.U.D. NFT id in hex; for a `SocialFi`
+    /// id the answer adds the NFT itself.
+    fn nft_object(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
+        // With `owner` and `object`, the NFTs that owner holds over the
+        // object and whether each is bound to it: what a client reads back
+        // after it mints.
+        if let (Some(owner), Some(object)) = (params.get("owner"), params.get("object")) {
+            let owner: Address = parse_hex32(Some(owner), "owner")?;
+            let object: ObjectKey = parse_hex32(Some(object), "object")?;
+            let nfts = view
+                .nfts
+                .ok_or_else(|| String::from("NFT reads need the NFT registry"))?;
+            let held: Vec<Value> = nfts
+                .ids_over_object(&crate::core::address::Address(owner), &object)
+                .into_iter()
+                .map(|id| {
+                    let bud_nft = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                    json!({
+                        "socialfi_id": id,
+                        "nft_id": hex::encode(bud_nft),
+                        "bound": view.registry.nft_object(&bud_nft) == Some(object),
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "owner": hex::encode(owner),
+                "object": hex::encode(object),
+                "nfts": held,
+            }));
+        }
+        let raw = params
+            .get("nft")
+            .ok_or_else(|| String::from("missing `nft` (a SocialFi id or a 32-byte NFT id)"))?;
+        let (bud_nft, social_id) = match raw {
+            Value::Number(n) => {
+                let id = n
+                    .as_u64()
+                    .ok_or_else(|| String::from("invalid `nft`: not a u64"))?;
+                (
+                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
+                    Some(id),
+                )
+            }
+            Value::String(text) if text.starts_with("0x") || text.len() == 64 => {
+                (parse_hex32(Some(raw), "nft")?, None)
+            }
+            Value::String(text) => {
+                let id = text
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid `nft` (a u64 or 32-byte hex): {e}"))?;
+                (
+                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
+                    Some(id),
+                )
+            }
+            _ => return Err(String::from("invalid `nft`: a number or a string")),
+        };
+        let mut val = view
+            .registry
+            .query_json(&super::registry::BudQuery::Nft(bud_nft));
+        let Some(id) = social_id else {
+            return Ok(val);
+        };
+        let Some(nft) = view.nfts.and_then(|reg| reg.get_nft(id)) else {
+            if let Some(map) = val.as_object_mut() {
+                map.insert("socialfi_id".to_owned(), json!(id));
+            }
+            return Ok(val);
+        };
+        let social = json!({
+            "id": nft.id,
+            "owner": format!("0x{}", hex::encode(nft.owner.0)),
+            "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
+            "minted_at": nft.minted_at_epoch,
+            "author": nft.author_name(),
+            "object": format!("0x{}", hex::encode(nft.object)),
+            "visibility": nft.visibility.label(),
+            "lineage_head": hex::encode(nft.lineage_head),
+            "generation": nft.generation,
+        });
+        if let Some(map) = val.as_object_mut() {
+            map.insert("socialfi_id".to_owned(), json!(id));
+            map.insert("socialfi_nft".to_owned(), social);
+            return Ok(val);
+        }
+        let mut only = social;
+        if let Some(map) = only.as_object_mut() {
+            map.insert("status".to_owned(), json!("socialfi_only"));
+            map.insert("nft_id".to_owned(), json!(hex::encode(bud_nft)));
+            map.insert("socialfi_id".to_owned(), json!(id));
+        }
+        Ok(only)
+    }
+
+    fn handle_builders_and_local<N: NetworkSymbolSource>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        view: BudRpcView<'_>,
+        network: &N,
+    ) -> Result<Value, String> {
+        let registry = view.registry;
+        match method {
+            "bud_storagePrepareBurn" => {
+                let nft: NftId = parse_hex32(params.get("nft"), "nft")?;
+                let tx = BudTx::BurnReference { nft };
+                Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
+            }
+            "bud_storagePrepareRenew" => {
+                let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                let extra_epochs = params
+                    .get("extra_epochs")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| String::from("missing `extra_epochs`"))?;
+                let tx = BudTx::RenewObject {
+                    object,
+                    extra_epochs,
+                };
+                Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
+            }
+            "bud_storageGetGrant" => {
+                // The row and its status at the caller's epoch: `active`,
+                // `expired` or `revoked`, or null. A grantee checks the
+                // capsule it was handed against the row's `capsule`.
+                let grant_tag = parse_hex32(params.get("grant_tag"), "grant_tag")?;
+                let epoch = params
+                    .get("current_epoch")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(view.epoch);
+                Ok(registry.query_json(&BudQuery::GrantAt(grant_tag, epoch)))
+            }
+            "bud_storageFetchBundle" => {
+                let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                let (_, entry) = registry
+                    .resolve_live_object(&object)
+                    .ok_or_else(|| String::from("unknown object"))?;
+                let cref = ContentRef::new(entry.record.content_id, object, None)
+                    .map_err(|e| format!("{e:?}"))?;
+                let bundle = BudContentGateway::fetch_symbol_bundle(registry, &cref, network)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(json!({
+                    "object": hex::encode(bundle.record.commitment),
+                    "symbol_count": bundle.symbols.len(),
+                }))
+            }
+            "bud_storageAuditRepairSymbol" => {
+                // Every parameter is parsed before the custody stream opens. The
+                // stream slot is a bounded per-peer resource the limiter reclaims
+                // only through `close_custody_stream`, and a malformed call used
+                // to return between the open and the close, so a peer could spend
+                // its whole allowance on calls that never reached the verifier
+                // and then be refused when it sent a real symbol.
+                let peer: Address = parse_hex32(params.get("peer"), "peer")?;
+                let segment = params.get("segment").and_then(Value::as_u64).unwrap_or(0);
+                let esi = u32::try_from(params.get("esi").and_then(Value::as_u64).unwrap_or(0))
+                    .map_err(|_| String::from("invalid `esi`"))?;
+                let segment_bytes = parse_hex_bytes(params.get("segment_hex"), "segment_hex")?;
+                let symbol_bytes = parse_hex_bytes(params.get("symbol_hex"), "symbol_hex")?;
+                self.limiter
+                    .open_custody_stream(&peer)
+                    .map_err(|e| format!("{e:?}"))?;
+                let claimed = Symbol {
+                    segment,
+                    esi,
+                    data: symbol_bytes,
+                };
+                let res = verify_repaired_symbol(segment, &segment_bytes, &Profile::P0, &claimed);
+                self.limiter.close_custody_stream(&peer);
+                let valid = res.map_err(|e| format!("{e:?}"))?;
+                Ok(json!({
+                    "valid": valid,
+                    "metrics": self.metrics.render_prometheus(),
+                }))
+            }
+            other => Err(format!("unknown B.U.D. RPC method `{other}`")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_delivery_tests {
+    use super::super::pipeline::prepare_public_upload;
+    use super::super::registry::Registered;
+    use super::super::view::MemorySymbolNetwork;
+    use super::*;
+
+    fn upload_from_rpc(
+        service: &mut BudRpcService,
+        registry: &BudRegistry,
+        content: &[u8],
+    ) -> Result<Value, String> {
+        let network = MemorySymbolNetwork::default();
+        let open = service.handle(
+            "bud_storageUploadOpen",
+            &json!({ "account": hex::encode([2u8; 32]), "declared_len": content.len() }),
+            registry,
+            &network,
+            100,
+        )?;
+        let sid = open["session_id"].as_u64().unwrap();
+        service.handle(
+            "bud_storageUploadAppend",
+            &json!({ "session_id": sid, "chunk_hex": hex::encode(content) }),
+            registry,
+            &network,
+            101,
+        )?;
+        service.handle(
+            "bud_storageUploadFinish",
+            &json!({ "session_id": sid }),
+            registry,
+            &network,
+            102,
+        )
+    }
+
+    #[test]
+    fn upload_finish_refuses_new_object_without_custody_delivery_receipts() {
+        let err = upload_from_rpc(
+            &mut BudRpcService::default(),
+            &BudRegistry::default(),
+            b"new object needs custody",
+        )
+        .unwrap_err();
+        assert!(err.contains("custody delivery unavailable"), "{err}");
+    }
+
+    #[test]
+    fn upload_finish_can_reuse_already_custodied_public_object() {
+        let content = b"same public bytes";
+        let prepared = prepare_public_upload(
+            content,
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
+        let key = prepared.record.commitment;
+        let mut registry = BudRegistry::with_full_custodians(4);
+        assert_eq!(
+            registry.register_placed([1; 32], prepared.record, 0, 20),
+            Ok(Registered::New(key))
+        );
+        let reply = upload_from_rpc(&mut BudRpcService::default(), &registry, content).unwrap();
+        assert_eq!(reply["deduplicated_existing"], hex::encode(key));
+        assert_eq!(reply["object_commitment"], hex::encode(key));
+    }
+
+    #[test]
+    fn bud_storage_get_content_blocks_paid_view_receipt_replay() {
+        use super::super::view::{MemorySymbolNetwork, MIN_PAID_VIEW_FEE_ATOMS};
+
+        let content = b"one time paid view content".repeat(4);
+        let prepared = prepare_public_upload(
+            &content,
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
+        let key = prepared.record.commitment;
+        let mut registry = BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed(
+                [1; 32],
+                prepared.record,
+                0,
+                crate::bud::params::BudParams::default().paid_view_retention_epochs() * 3,
+            )
+            .unwrap();
+
+        let mut net = MemorySymbolNetwork::default();
+        net.push_object(&registry, &key, &prepared.segments, &prepared.segment_roots);
+
+        let receipt_id = [0xD3; 32];
+        let payer = [2u8; 32];
+        registry
+            .record_paid_view(payer, key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
+            .unwrap();
+
+        let mut rpc = BudRpcService::default();
+        let req = json!({
+            "payer": hex::encode(payer),
+            "object": hex::encode(key),
+            "receipt_id": hex::encode(receipt_id),
+            "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS,
+            "current_epoch": 1,
+        });
+        let first = rpc
+            .handle("bud_storageGetContent", &req, &registry, &net, 10)
+            .unwrap();
+        assert_eq!(first["content_hex"], hex::encode(&content));
+
+        let replay = rpc
+            .handle("bud_storageGetContent", &req, &registry, &net, 11)
+            .unwrap_err();
+        assert!(replay.contains("already consumed"), "{replay}");
+
+        // Omitting or backdating `current_epoch` cannot bypass paid-view TTL once
+        // the registry has recorded activity past the retention horizon.
+        let expired_receipt = [0xD4; 32];
+        let fresh_receipt = [0xD5; 32];
+        let post_ttl_epoch =
+            crate::bud::params::BudParams::default().paid_view_retention_epochs() + 2;
+        registry
+            .record_paid_view(payer, key, expired_receipt, MIN_PAID_VIEW_FEE_ATOMS, 1)
+            .unwrap();
+        registry
+            .record_paid_view(
+                payer,
+                key,
+                fresh_receipt,
+                MIN_PAID_VIEW_FEE_ATOMS,
+                post_ttl_epoch,
+            )
+            .unwrap();
+        let omitted_epoch_err = rpc
+            .handle(
+                "bud_storageGetContent",
+                &json!({
+                    "payer": hex::encode(payer),
+                    "object": hex::encode(key),
+                    "receipt_id": hex::encode(expired_receipt),
+                    "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS,
+                }),
+                &registry,
+                &net,
+                12,
+            )
+            .unwrap_err();
+        assert!(omitted_epoch_err.contains("expired"), "{omitted_epoch_err}");
+
+        // Once paid_views expire out of the registry, the next paid-view lookup
+        // prunes stale consumed receipt IDs so node memory stays bounded.
+        let sweep_epoch = post_ttl_epoch
+            + crate::bud::params::BudParams::default().paid_view_retention_epochs()
+            + 2;
+        let _ = registry.expire(sweep_epoch);
+        let stale_probe = rpc.handle(
+            "bud_storageGetContent",
+            &json!({
+                "payer": hex::encode(payer),
+                "object": hex::encode(key),
+                "receipt_id": hex::encode([0xEE; 32]),
+                "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS,
+                "current_epoch": sweep_epoch,
+            }),
+            &registry,
+            &net,
+            13,
+        );
+        assert!(stale_probe.is_err());
+        assert!(
+            rpc.consumed_paid_views.is_empty(),
+            "expired paid-view receipt id leaked in BudRpcService"
+        );
+    }
+
+    #[test]
+    fn rpc_get_symbols_rejects_burst_above_symbol_peer_rate_limit() {
+        let registry = BudRegistry::default();
+        let net = MemorySymbolNetwork::default();
+        let mut rpc = BudRpcService::default();
+        let req = json!({
+            "holder": hex::encode([0x42; 32]),
+            "object": hex::encode([0x24; 32]),
+            "segment": 0,
+            "first_esi": 0,
+            "count": 1,
+        });
+        for _ in 0..crate::bud::symbol_protocol::MAX_SYMBOL_REQUESTS_PER_SEC {
+            rpc.handle("bud_storageGetSymbols", &req, &registry, &net, 77)
+                .expect("within per-second symbol budget");
+        }
+        let burst_err = rpc
+            .handle("bud_storageGetSymbols", &req, &registry, &net, 77)
+            .expect_err("burst past MAX_SYMBOL_REQUESTS_PER_SEC must be refused");
+        assert!(
+            burst_err.contains("RateLimited") || burst_err.contains("rate"),
+            "{burst_err}"
+        );
+    }
+
+    #[test]
+    fn bud_storage_get_placement_and_fetch_bundle_follow_replace_redirect() {
+        use super::super::bof1::Object;
+        use super::super::custody::{symbol_leaf, symbol_root};
+        use super::super::fountain::SegmentEncoder;
+        use super::super::pipeline::ObjectRecord;
+        use super::super::replace::sign_replace_attestation;
+        use super::super::segment::commit_object;
+        use crate::crypto::pq::ml_dsa_public_key;
+        use crate::crypto::scheme::SchemeId;
+        use std::collections::BTreeMap;
+
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let payload = b"rpc redirect test payload for placement and fetch ".repeat(4);
+        let up_old = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
+        let old_key = up_old.record.commitment;
+
+        let raw_obj = Object::raw_public(&payload);
+        let raw_bytes = raw_obj.encode().unwrap();
+        let new_commit = commit_object(&raw_bytes, &profile).unwrap();
+        let enc_raw = SegmentEncoder::new(0, &raw_bytes, &profile).unwrap();
+        let k_raw = enc_raw.k();
+        let mut syms_new = enc_raw.source_symbols();
+        syms_new.extend(
+            enc_raw
+                .repair_symbols(0, crate::bud::pipeline::test_space(&profile) - k_raw)
+                .unwrap(),
+        );
+        let leaves_new: Vec<(u32, [u8; 32])> = syms_new
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let new_record = ObjectRecord {
+            content_id: up_old.record.content_id,
+            object_len: raw_bytes.len() as u64,
+            commitment: new_commit,
+            profile,
+            codec: raw_obj.header.codec,
+            symbols_per_segment: crate::bud::pipeline::test_space(&profile),
+            segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
+            reference: Default::default(),
+        };
+
+        let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];
+
+        let mut registry = BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([1; 32], up_old.record, 0, 40)
+            .unwrap();
+        let validator_keys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| {
+                (
+                    [v; 32],
+                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                )
+            })
+            .collect();
+        let attestations: Vec<_> = [10u8, 11, 12]
+            .into_iter()
+            .map(|v| sign_replace_attestation([v; 32], &[v; 32], &old_key, &new_record).unwrap())
+            .collect();
+        let new_key = registry
+            .replace_object(
+                (validators[0], 10_000),
+                &old_key,
+                new_record,
+                &attestations,
+                (
+                    crate::core::transaction::DEFAULT_CHAIN_ID,
+                    1,
+                    &validator_keys,
+                ),
+            )
+            .unwrap();
+        registry.ack_all(&new_key);
+
+        let mut net = MemorySymbolNetwork::default();
+        let root_new = symbol_root(&leaves_new);
+        net.push_object(&registry, &new_key, &[syms_new], &[root_new]);
+
+        let mut rpc = BudRpcService::default();
+        let placement_reply = rpc
+            .handle(
+                "bud_storageGetPlacement",
+                &json!({ "object": hex::encode(old_key) }),
+                &registry,
+                &net,
+                20,
+            )
+            .unwrap();
+        assert_eq!(placement_reply["status"], "replaced");
+        assert_eq!(placement_reply["resolved_commitment"], hex::encode(new_key));
+        assert!(placement_reply["total_physical_bytes"].as_u64().unwrap() > 0);
+
+        let bundle_reply = rpc
+            .handle(
+                "bud_storageFetchBundle",
+                &json!({ "object": hex::encode(old_key) }),
+                &registry,
+                &net,
+                21,
+            )
+            .unwrap();
+        assert_eq!(bundle_reply["object"], hex::encode(new_key));
+        assert!(bundle_reply["symbol_count"].as_u64().unwrap() >= u64::from(k_raw));
+    }
+
+    #[test]
+    fn upload_open_isolates_distinct_accounts_and_audit_repair_closes_stream_on_bad_params() {
+        let mut rpc = BudRpcService::default();
+        let registry = BudRegistry::default();
+        let net = MemorySymbolNetwork::default();
+
+        for acct_byte in [1u8, 2u8, 3u8] {
+            let reply = rpc
+                .handle(
+                    "bud_storageUploadOpen",
+                    &json!({ "account": hex::encode([acct_byte; 32]), "declared_len": 128 }),
+                    &registry,
+                    &net,
+                    100,
+                )
+                .expect("distinct accounts must not share a single [0u8; 16] IP cap");
+            assert!(reply["session_id"].as_u64().is_some());
+        }
+
+        let peer = hex::encode([0x77u8; 32]);
+        for _ in 0..8 {
+            let err = rpc
+                .handle(
+                    "bud_storageAuditRepairSymbol",
+                    &json!({
+                        "peer": peer,
+                        "segment": 0,
+                        "esi": 0,
+                        "segment_hex": "not-valid-hex",
+                        "symbol_hex": "00"
+                    }),
+                    &registry,
+                    &net,
+                    101,
+                )
+                .unwrap_err();
+            assert!(err.contains("invalid hex"), "unexpected error: {err}");
+        }
+        // A well-formed call right after: one real P0 segment and a fresh
+        // symbol the encoder itself produced, so the door answers instead of
+        // refusing a peer that spent its allowance on malformed calls.
+        use super::super::fountain::SegmentEncoder;
+        let segment_bytes = vec![0x42u8; 5_822];
+        let encoder =
+            SegmentEncoder::new(0, &segment_bytes, &Profile::P0).expect("a P0 segment encodes");
+        let fresh = encoder
+            .repair_symbols(0, 1)
+            .expect("one fresh repair symbol")
+            .remove(0);
+        let valid_reply = rpc
+            .handle(
+                "bud_storageAuditRepairSymbol",
+                &json!({
+                    "peer": peer,
+                    "segment": 0,
+                    "esi": fresh.esi,
+                    "segment_hex": hex::encode(&segment_bytes),
+                    "symbol_hex": hex::encode(&fresh.data)
+                }),
+                &registry,
+                &net,
+                102,
+            )
+            .expect("malformed calls must not leak custody stream slots");
+        assert_eq!(
+            valid_reply["valid"], true,
+            "the honest repair symbol must be accepted: {valid_reply}"
+        );
+    }
+}
