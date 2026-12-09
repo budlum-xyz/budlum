@@ -17,6 +17,7 @@
 config/naming/concept_map.toml	1
 crates/ai-inference/crates/ai-core/src/manifest.rs	1
 crates/ai-inference/crates/ai-tune/src/plan.rs	1
+crates/budl/src/wots.rs	1
 crates/budlum-types/Cargo.toml	1
 crates/budlum-types/src/checkpoint.rs	1
 crates/budlum-types/src/class.rs	13
@@ -115,6 +116,7 @@ src/execution/coordinator/wasm_ee.rs	2
 src/execution/coordinator/worker.rs	3
 src/execution/executor.rs	1
 src/execution/zkvm.rs	3
+src/ldf/sidecar.rs	1
 src/light_client/mod.rs	1
 src/mempool/duty_lane.rs	8
 src/mempool/lanes.rs	3
