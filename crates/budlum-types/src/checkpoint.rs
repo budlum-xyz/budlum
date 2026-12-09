@@ -596,7 +596,7 @@ impl QcBlob {
             }
             if validator.pq_public_key.is_empty() {
                 return Err(format!(
-                    "Validator {} has no Dilithium public key",
+                    "Validator {} has no post-quantum public key",
                     validator.address
                 ));
             }
@@ -614,7 +614,7 @@ impl QcBlob {
             );
             verify_sig(&validator.pq_public_key, &message, &entry.pq_signature).map_err(|e| {
                 format!(
-                    "Invalid Dilithium signature for validator {}: {}",
+                    "Invalid post-quantum signature for validator {}: {}",
                     validator.address, e
                 )
             })?;

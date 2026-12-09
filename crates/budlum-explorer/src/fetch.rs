@@ -458,7 +458,7 @@ mod tests {
             self.bytes
                 .get(&key)
                 .cloned()
-                .ok_or_else(|| format!("{key} bulunamadi"))
+                .ok_or_else(|| format!("{key} not found"))
         }
 
         fn fetch_bud_manifest(&self, id: &ContentId) -> Result<BudManifest, String> {

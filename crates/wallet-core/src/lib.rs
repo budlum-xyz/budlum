@@ -3,10 +3,9 @@
 #![forbid(unsafe_code)]
 //! Budlum Wallet Core - BIP39 mnemonic + FIPS 204 ML-DSA-87 post-quantum key derivation + signing.
 //!
-//! The signing scheme is ML-DSA-87 (NIST FIPS 204, Category 5, formerly
-//! CRYSTALS-Dilithium5). It is the same parameter set validators use for the
-//! post-quantum leg of hybrid finality, so user and validator signatures sit
-//! at one security level. The 32-byte seed is hashed through a domain-separated
+//! The signing scheme is ML-DSA-87 (NIST FIPS 204, Category 5), the lattice
+//! component of an account policy. Finality carries no lattice signature: it
+//! rests on the hash-based signatures of the two validator lanes. The 32-byte seed is hashed through a domain-separated
 //! SHA3-256 and then expanded by ML-DSA's `KeyGen_internal`; this is a
 //! hardened-only derivation (non-hardened public derivation is not defined for
 //! ML-DSA and is intentionally absent).
@@ -73,7 +72,8 @@ pub mod wallet_v3;
 
 pub use privacy_crypto::{
     address_to_recipient_tag, field_from_hash, hash_from_field, is_packed, poseidon4_hash,
-    poseidon4_hash3, privacy_commit, privacy_nullifier, DOMAIN_NULLIFIER,
+    poseidon4_hash3, privacy_commit, privacy_digest_bytes, privacy_nullifier, PrivacyDigest,
+    DOMAIN_NULLIFIER,
 };
 pub use privacy_transfer::{
     derive_blinding, derive_spend_secret, PrivateNoteInput, PrivateNoteOutput,
@@ -619,7 +619,7 @@ pub struct Wallet {
     /// circular whenever the caller also builds the witness via
     /// `note_input_from_receive`, so `build_private_transfer` only signs for a
     /// commitment recorded here.
-    received_note_commitments: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    received_note_commitments: std::sync::Mutex<std::collections::BTreeSet<PrivacyDigest>>,
 }
 
 // Zeroize sensitive material on drop.
@@ -1258,7 +1258,7 @@ impl Wallet {
             buf
         };
 
-        // Production feature olmadan generate fail-closed
+        // Without the production feature, generation fails closed.
         #[cfg(not(feature = "production"))]
         let _ = entropy_len; // touch entropy_len (avoid a compile warning)
 
@@ -1673,7 +1673,8 @@ impl Wallet {
             ));
         }
         let input_commitment = req.input.commitment();
-        let expected_secret_bytes = derive_spend_secret(&self.seed, input_commitment).to_le_bytes();
+        let expected_secret_bytes =
+            derive_spend_secret(&self.seed, &input_commitment).to_le_bytes();
         let caller_secret_bytes = req.input.spend_secret.to_le_bytes();
         let mut secret_diff = 0u8;
         for (&lhs, &rhs) in caller_secret_bytes.iter().zip(expected_secret_bytes.iter()) {
@@ -1716,11 +1717,10 @@ impl Wallet {
                 ));
             }
         }
-        let nullifier_fe = req.input.nullifier();
-        let nullifiers = vec![hash_from_field(nullifier_fe)];
+        let nullifiers = vec![privacy_digest_bytes(&req.input.nullifier())];
         let output_commitments: Vec<[u8; 32]> = outputs
             .iter()
-            .map(|o| hash_from_field(o.commitment()))
+            .map(|o| privacy_digest_bytes(&o.commitment()))
             .collect();
         let sum_in = req.input.amount;
         let sum_out = outputs.iter().try_fold(0u64, |sum, output| {
@@ -1792,12 +1792,13 @@ impl Wallet {
     }
 
     /// Convenience: create a fresh output note commitment for receiving funds
-    /// (wallet is recipient). Returns (blinding, commitment_fe, commitment_hash).
+    /// (wallet is recipient). Returns the blinding, the four-lane commitment and
+    /// its 32-byte public form.
     pub fn prepare_receive_note(
         &mut self,
         amount: u64,
         blinding_counter: u64,
-    ) -> Result<(u64, u64, [u8; 32]), WalletError> {
+    ) -> Result<(u64, PrivacyDigest, [u8; 32]), WalletError> {
         if !self.privacy.note_privacy_enabled {
             return Err(WalletError::NotePrivacyDisabled);
         }
@@ -1833,7 +1834,7 @@ impl Wallet {
                 WalletError::InvalidPrivateTransfer("wallet note tracker lock poisoned".into())
             })?
             .insert(commitment);
-        Ok((blinding, commitment, hash_from_field(commitment)))
+        Ok((blinding, commitment, privacy_digest_bytes(&commitment)))
     }
 
     /// Build an input witness for a note this wallet previously received
@@ -1861,7 +1862,7 @@ impl Wallet {
                 "note commitment was never prepared or received by this wallet".into(),
             ));
         }
-        let spend_secret = derive_spend_secret(&self.seed, commitment);
+        let spend_secret = derive_spend_secret(&self.seed, &commitment);
         Ok(PrivateNoteInput {
             amount,
             recipient_tag: tag,
@@ -3107,7 +3108,7 @@ mod tests {
             blinding: 777,
             spend_secret: derive_spend_secret(
                 &w.seed,
-                privacy_commit(100, 777, input.recipient_tag),
+                &privacy_commit(100, 777, input.recipient_tag),
             ),
         };
         let forged_err = w

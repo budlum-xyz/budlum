@@ -4,7 +4,10 @@
 //! Assemble PrivacyCommit / NullifierCheck / SumConservation VM programs.
 //! Does **not** submit on-chain (wallet is not a relayer - see README).
 
-use crate::privacy_crypto::{address_to_recipient_tag, privacy_commit, privacy_nullifier};
+use crate::privacy_crypto::{
+    address_to_recipient_tag, privacy_commit, privacy_digest_bytes, privacy_nullifier,
+    PrivacyDigest,
+};
 use crate::{BudlumAddress, WalletError};
 
 /// One spent input note (wallet-side witness).
@@ -48,13 +51,12 @@ impl PrivateNoteInput {
     }
 
     #[must_use]
-    pub fn commitment(&self) -> u64 {
-        // privacy_commit(amount, blinding, recipient_tag)
+    pub fn commitment(&self) -> PrivacyDigest {
         privacy_commit(self.amount, self.blinding, self.recipient_tag)
     }
 
     #[must_use]
-    pub fn nullifier(&self) -> u64 {
+    pub fn nullifier(&self) -> PrivacyDigest {
         privacy_nullifier(self.spend_secret)
     }
 }
@@ -92,8 +94,7 @@ impl std::fmt::Debug for PrivateNoteOutput {
 
 impl PrivateNoteOutput {
     #[must_use]
-    pub fn commitment(&self) -> u64 {
-        // privacy_commit(amount, blinding, recipient_tag)
+    pub fn commitment(&self) -> PrivacyDigest {
         privacy_commit(self.amount, self.blinding, self.recipient_tag)
     }
 }
@@ -300,14 +301,15 @@ fn reduce_nonzero_goldilocks(raw: u64) -> u64 {
     }
 }
 
-/// Derive a field-element spend secret from wallet seed + note commitment.
+/// Derive a field-element spend secret from wallet seed + note commitment
+/// (all four lanes, in their public byte form).
 #[must_use]
-pub fn derive_spend_secret(wallet_seed: &[u8; 32], note_commitment: u64) -> u64 {
+pub fn derive_spend_secret(wallet_seed: &[u8; 32], note_commitment: &PrivacyDigest) -> u64 {
     use sha3::{Digest, Sha3_256};
     let mut h = Sha3_256::new();
-    h.update(b"BUDLUM_NOTE_SPEND_SECRET_V1");
+    h.update(b"BUDLUM_NOTE_SPEND_SECRET_V2");
     h.update(wallet_seed);
-    h.update(note_commitment.to_le_bytes());
+    h.update(privacy_digest_bytes(note_commitment));
     let out: [u8; 32] = h.finalize().into();
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = out;
     reduce_nonzero_goldilocks(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))

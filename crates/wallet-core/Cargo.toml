@@ -10,11 +10,10 @@ name = "budlum_wallet_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# FIPS 204 ML-DSA-87 (NIST Category 5, formerly CRYSTALS-Dilithium5).
+# FIPS 204 ML-DSA-87 (NIST Category 5).
 # Pure Rust (RustCrypto), replaces Ed25519/SLIP-0010 as the user-facing
-# signature scheme. The node already links the same family via the
-# `pq-ml-dsa` validator feature; the wallet pins Category 5 (256-bit
-# quantum security) rather than inheriting Category 3.
+# signature scheme. The wallet pins Category 5 (256-bit quantum security)
+# rather than the retiring Category 3 validator key.
 ml-dsa = { version = "=0.1.2", features = ["alloc", "zeroize", "rand_core"] }
 # The shared cryptographic core (`src/crypto.rs` mounts the node own files by
 # path): ML-DSA is verified by a second library, SLH-DSA backs the recovery key
@@ -36,7 +35,7 @@ unicode-normalization = { version = "=0.1.26", default-features = false }
 # it from one place rather than each carrying a copy.
 budlum-note-packing = { path = "../note-packing" }
 # The `bud_bnsProof` answer is JSON; `verify_bns_proof` reads it.
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 # BIP39 mnemonic generation (minimal in-tree impl - no external dep for entropy→mnemonic)
 # Key derivation is ML-DSA-87 seed-based (FIPS 204) hardened only.

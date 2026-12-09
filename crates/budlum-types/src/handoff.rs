@@ -4,7 +4,7 @@
 //! validator set has more than [`COMMITTEE_SIZE`] members, its post-quantum
 //! part is signed by a committee of at most [`COMMITTEE_SIZE`] members instead
 //! of the whole set. The committee is a pure function of the validator set and
-//! the Filiz epoch randomness, so the node and the mobile core derive the
+//! the election epoch randomness, so the node and the mobile core derive the
 //! exact same seats and neither side carries a copy that could drift.
 //!
 //! [`HandoffCertificate`] hands the chain from the set of epoch `e` to the set
@@ -199,7 +199,7 @@ pub struct HandoffCertificate {
     pub outgoing_set: [u8; 32],
     pub incoming_set: [u8; 32],
     /// The epoch randomness that seats the committee
-    /// (`consensus::filiz::epoch_randomness`).
+    /// (`consensus::hash_chain_election::epoch_randomness`).
     pub randomness: [u8; 32],
     /// Ascending by index; only committee members.
     pub signatures: Vec<HandoffSignature>,

@@ -43,9 +43,9 @@
 - [33. Validator lifecycle: multi-role architecture](#33-validator-lifecycle-multi-role-architecture)
 - [34. Pollen data rights lifecycle](#34-pollen-data-rights-lifecycle)
 - [35. Relayer policy layer](#35-relayer-policy-layer)
-- [36. Fee market (EIP-1559)](#36-fee-market-eip-1559)
+- [36. Fee settlement](#36-fee-settlement)
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
-- [38. DeEd content manifest architecture](#38-deed-content-manifest-architecture)
+- [38. Education domain artifacts](#38-education-domain-artifacts)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
 - [40. SocialFi NFT lifecycle](#40-socialfi-nft-lifecycle)
 - [41. budlumxyz app registry](#41-budlumxyz-app-registry)
@@ -548,7 +548,7 @@ flowchart TD
     PosVerify[verify: cert.verify BLS aggregate signature]
     PosVerify --> SignerCheck["signers subset of validator_set"]
     SignerCheck --> Threshold["2/3+ stake threshold"]
-    PosVRF[VRF: calculate_seed -> validator selection]
+    PosVRF[Hash chain election: calculate_seed -> validator selection]
     PosVRF --> SeedRisk[C2: poison fallback -> predictable seed]
   end
 
@@ -882,13 +882,11 @@ flowchart TD
     TotalBud --> CapCheck
   end
 
-  subgraph sg46[Fee market -EIP-1559]
+  subgraph sg46[Flat fee]
 
-    BaseFee[block base_fee] --> Adjust[±12.5% based on gas usage]
-    Adjust --> NewBase[block N base_fee]
-    Tx2[Transaction] --> Effective["effective_fee = min max_fee base_fee+priority"]
-    Effective --> Burn2[base_fee portion burned]
-    Effective --> Tip[priority_fee -> proposer]
+    Tx2[Transaction] --> Flat["fee >= required fee"]
+    Flat --> Burn2[1% burned]
+    Flat --> Producer2[remainder to the block producer]
   end
 ```
 
@@ -1208,7 +1206,7 @@ flowchart TD
   Stake[Stake tx] --> Active[Active validator]
 
   subgraph sg1["Role 1: Consensus Validation"]
-    Active --> Propose[Block proposal via VRF]
+    Active --> Propose[Block proposal via hash chain election]
     Active --> Finality[BLS finality signing]
     Active --> Witness[Epoch witness + vote]
     Propose --> ConsensusReward[Block reward + fee tip]
@@ -1282,21 +1280,20 @@ flowchart LR
   Slashing --> WrongRelay[Wrong-relay -> 100%]
 ```
 
-## 36. Fee market (EIP-1559)
+## 36. Fee settlement
 
 ```mermaid
 flowchart LR
-  Block[Block base_fee] --> Calc[next_base_fee calculation]
-  Calc --> Adjustment[±12.5% adjustment based on gas usage]
-  Adjustment --> BaseFee[Block N base_fee]
-  Tx[Transaction] --> Bid["FeeBid: max_fee + max_priority_fee"]
-  Bid --> Effective["effective_fee = min(max_fee, base_fee + priority)"]
-  Effective --> Check["effective_fee >= base_fee?"]
-  Check -->|yes| Accept[Accepted]
-  Check -->|no| Reject["Rejected, underpriced"]
-  Accept --> Burn[base_fee burned]
-  Accept --> Tip[priority_fee -> proposer]
+  Tx[Transaction] --> Fee["fee: flat, max_fee == fee"]
+  Fee --> Check["fee >= required fee (base fee + transfer cut)?"]
+  Check -->|no| Reject[Rejected]
+  Check -->|yes| Apply["Executor::apply_block_checked"]
+  Apply --> Burn["1% burned"]
+  Apply --> App["application share, for app-bound transactions"]
+  Apply --> Producer["remainder to the block producer"]
 ```
+
+The flat fee is the only fee mechanism. There is no base-fee auction and no priority tip.
 
 ## 37. AI execution proof pipeline
 
@@ -1316,21 +1313,14 @@ flowchart TD
   STARK --> Finalize[try_finalize_with_proofs]
 ```
 
-## 38. DeEd content manifest architecture
+## 38. Education domain artifacts
 
 ```mermaid
 flowchart LR
-  Content[Raw content bytes] --> Hash[ContentId = SHA3-256 domain-tagged]
-  Content --> Shards[Off-chain sharding]
-  Shards --> ShardRef["ShardRef: shard_id + size"]
-  Hash --> Manifest["ContentManifest: shards + metadata + owner"]
-  Manifest --> ManifestId["Manifest::id() = deterministic hash"]
-  ManifestId --> Chain[On-chain registration]
-  Chain --> Deal[Storage deal per shard]
-  Deal --> Operator[Storage operator bonds]
-  Deal --> Challenge[Retrieval challenge]
-  Challenge --> Proof[VerifyMerkle 64-depth proof]
-  Roles["Permissionless roles: STORAGE_OPERATOR, ATTESTER"] -. no whitelist .-> Deal
+  Content[Artifact bytes] --> Object["B.U.D. object: RegisterObject"]
+  Object --> Record["Artifact record: kind, visibility, content id, commitment"]
+  Record --> Tag["Committed under BDLM_BUD3_EDUCATION_ARTIFACT_V1"]
+  Roles["Permissionless seats: industry sponsor (12), research contributor (11)"] -. stake floor, no whitelist .-> Record
 ```
 
 ## 39. BNS (Budlum Name Service) lifecycle
@@ -1439,10 +1429,12 @@ flowchart TD
   Roots --> Bridge[bridge_root]
   Roots --> Replay[replay_root]
   Roots --> Settlement[settlement_root]
-  Roots --> Storage[storage_root]
+  Roots --> Bud[bud_root]
   Roots --> AI[ai_root]
-  Roots --> Pollen[pollen_root]
-  DomainSep[BDLM_GLOBAL_BLOCK_V2 domain separation] --> Hash[GlobalBlockHeader hash]
+  Roots --> Ldf["ldf_root, prev_ldf_root, final_height"]
+  Roots --> Lanes["lane_set_roots, deep_lock_digest, sidecar_hash"]
+  Roots --> ModuleTree["module_tree_root over every module root"]
+  DomainSep[BDLM_GLOBAL_BLOCK_V12 domain separation] --> Hash[GlobalBlockHeader hash]
   Proof[SettlementProofVerifier] --> Merkle["Merkle proof + domain/height/index check"]
   Merkle --> Forge[expected_block_hash forgery gate]
 ```
