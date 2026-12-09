@@ -855,9 +855,13 @@ fn consensus_key_registration(
     address: &Address,
 ) -> crate::core::transaction::ConsensusKeyRegistration {
     let bls = keys.bls_key.as_ref().expect("BLS key");
+    let chain = keys.leader_chain(chain_id).expect("leader chain");
     crate::core::transaction::ConsensusKeyRegistration {
         scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-        vrf_public_key: keys.vrf_key.public.to_bytes().to_vec(),
+        leader_commitment: crate::validators::LeaderCommitment {
+            commitment: chain.commitment(),
+            length: chain.length(),
+        },
         bls_public_key: bls.public_key.clone(),
         pop_signature: bls.generate_pop(chain_id, address),
         pq_public_key: keys
@@ -902,15 +906,33 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     let registered = state.get_validator(&validator).unwrap();
     assert!(registered.active);
     assert!(registered.verify_pop_is_valid(Network::Devnet.chain_id().value()));
+    // The leader commitment is scheduled, not live: it opens after the
+    // activation delay, so a fresh key set cannot elect itself at once.
+    let expected = keys
+        .leader_chain(Network::Devnet.chain_id().value())
+        .unwrap()
+        .commitment();
+    let leader = registered
+        .leader_election
+        .as_ref()
+        .expect("leader commitment");
+    assert!(leader.at_epoch(0).is_none());
     assert_eq!(
-        registered.vrf_public_key.as_slice(),
-        keys.vrf_key.public.to_bytes().as_slice(),
+        leader
+            .at_epoch(crate::consensus::hash_chain_election::ELECTION_ACTIVATION_DELAY_EPOCHS)
+            .map(|c| *c.commitment()),
+        Some(expected)
     );
     assert_eq!(state.get_nonce(&validator), 1);
 
     let hash_before = state.consensus_validator_set_hash(45262).unwrap();
-    let alternate_vrf = ValidatorKeys::generate().unwrap().vrf_key.public.to_bytes();
-    state.get_validator_mut(&validator).unwrap().vrf_public_key = alternate_vrf.to_vec();
+    let alternate_pq = ValidatorKeys::generate()
+        .unwrap()
+        .pq_key
+        .expect("PQ key")
+        .public_key_bytes()
+        .to_vec();
+    state.get_validator_mut(&validator).unwrap().pq_public_key = alternate_pq;
     let hash_after = state.consensus_validator_set_hash(45262).unwrap();
     assert_ne!(hash_before, hash_after);
 }

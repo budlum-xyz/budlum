@@ -1,6 +1,4 @@
 #[cfg(test)]
-pub mod audit_lane_a;
-#[cfg(test)]
 pub mod bench_performance;
 #[cfg(test)]
 pub mod block_door_harness;
@@ -12,6 +10,8 @@ pub mod bridge_lifecycle;
 pub mod conformance_locks;
 #[cfg(test)]
 pub mod global_header_sequence;
+#[cfg(test)]
+pub mod leader_round_timing;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
 // production/validation and atomic cross-shard transfers.
@@ -26,7 +26,6 @@ pub mod ai_inference_runtime;
 #[cfg(test)]
 pub mod ai_verification_status_locks;
 #[cfg(test)]
-pub mod anchor_window_honesty;
 #[cfg(test)]
 pub mod block_clock;
 pub mod blockchair_fixture_locks;
@@ -59,12 +58,12 @@ pub mod consensus_safety;
 #[cfg(test)]
 pub mod constitution_engine;
 #[cfg(test)]
-pub mod deed;
-#[cfg(test)]
 pub mod disaster_recovery;
 #[cfg(test)]
 pub mod distributed_settlement;
 pub mod domain_edge_cases;
+#[cfg(test)]
+pub mod education_roles;
 #[cfg(test)]
 pub mod encryption_dao;
 #[cfg(test)]
@@ -84,21 +83,19 @@ pub mod hard_prune;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
-pub mod hardening_h2_locks;
-#[cfg(test)]
-pub mod hardening_h4_locks;
-#[cfg(test)]
-pub mod hardening_h5_h7_locks;
-#[cfg(test)]
 pub mod hardening_locks;
 #[cfg(test)]
 pub mod hash_input_serialize_locks;
+#[cfg(test)]
+pub mod identity_adversarial_probes;
 #[cfg(test)]
 pub mod identity_tx_door;
 #[cfg(test)]
 pub mod intake_root_honesty;
 #[cfg(test)]
 pub mod integration;
+#[cfg(test)]
+pub mod key_policy_and_domain_tag_locks;
 #[cfg(test)]
 pub mod liveness_consensus;
 #[cfg(test)]
@@ -124,11 +121,8 @@ pub mod poisoned_lock_locks;
 #[cfg(test)]
 pub mod pollen_ai_data_rights;
 #[cfg(test)]
-pub mod ported_slice_redteam;
-#[cfg(test)]
 pub mod pow_light_client;
 pub mod privacy_ai_execution;
-pub mod private_transfer_fee_market;
 #[cfg(test)]
 pub mod proptest_core;
 #[cfg(test)]
@@ -139,6 +133,8 @@ pub mod prover;
 pub mod qcblob_quorum;
 #[cfg(test)]
 pub mod real_chain_fixtures;
+#[cfg(test)]
+pub mod registry_governance_peer_locks;
 #[cfg(test)]
 pub mod regression_lock;
 #[cfg(test)]
@@ -160,6 +156,8 @@ pub mod settlement_prod;
 pub mod sharding_e2e;
 pub mod slashing_matrix;
 #[cfg(test)]
+pub mod snapshot_and_protocol_locks;
+#[cfg(test)]
 pub mod snapshot_chaos;
 #[cfg(test)]
 pub mod socialfi;
@@ -173,6 +171,8 @@ pub mod target_700;
 pub mod tendermint_bisection_door;
 #[cfg(test)]
 pub mod testnet_closed_features;
+#[cfg(test)]
+pub mod testnet_transaction_matrix;
 #[cfg(test)]
 pub mod tokenomics;
 pub mod tokenomics_proptest;
@@ -256,7 +256,7 @@ pub mod bud3_replace;
 
 // Lane-D configuration, backup-drill and vote-domain regression locks.
 #[cfg(test)]
-pub mod audit_lane_d_locks;
+pub mod security_invariant_locks;
 
 #[cfg(test)]
 pub mod bridge_safety;

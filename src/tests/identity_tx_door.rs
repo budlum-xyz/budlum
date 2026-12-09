@@ -246,7 +246,6 @@ fn a_refused_recovery_changes_nothing_through_the_arm() {
     assert_eq!(state.get_balance(&subject), 999, "only the register paid");
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 #[test]
 fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
     use crate::crypto::primitives::WalletKeyPair;

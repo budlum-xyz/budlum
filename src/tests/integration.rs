@@ -34,14 +34,15 @@ mod integration_tests {
         bls_public: Vec<u8>,
         pq_public: Vec<u8>,
     ) {
-        let support_keys = ValidatorKeys::generate().unwrap();
         let pop_message = crate::chain::finality::pop_signing_message(
             crate::core::transaction::DEFAULT_CHAIN_ID,
             &address,
             &bls_public,
         );
         let validator = state.validators.get_mut(&address).unwrap();
-        validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
+        validator.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            address.0,
+        ));
         validator.bls_public_key = bls_public;
         validator.pop_signature = crate::chain::finality::sign_bls_pop(bls_secret, &pop_message);
         validator.pq_public_key = pq_public;
@@ -149,17 +150,15 @@ mod integration_tests {
 
         Executor::apply_transaction(&mut state, &vote_tx).unwrap();
 
-        // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
-        // check before incrementing, so 11 calls reach the close of voting
-        // (epoch 0→10, the 11th sees 10>=10 and finalises the tally).
-        for _ in 0..11 {
-            state.advance_epoch(1000, crate::core::transaction::DEFAULT_CHAIN_ID);
-        }
+        // Under the dual-lane rule a proposal closes as soon as yes holds two
+        // thirds of both lanes. The one validator's vote is the whole signing
+        // lane and no work lane is bonded, so the next epoch boundary closes
+        // the vote early and starts the activation delay from there.
+        state.advance_epoch(1000, crate::core::transaction::DEFAULT_CHAIN_ID);
 
         // Voting is over and the proposal carried, but it is not applied yet.
-        // Every proposal type now waits out an activation delay, so there is a
-        // window in which a passed vote is visible before it binds. This used
-        // to be `Executed` here because `ChangeBaseFee` had no delay at all.
+        // Every proposal type waits out an activation delay, so there is a
+        // window in which a passed vote is visible before it binds.
         assert_eq!(
             state.governance.proposals[0].status,
             crate::core::governance::ProposalStatus::Passed,
@@ -453,7 +452,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -471,7 +470,7 @@ mod integration_tests {
         let bls_pk_point = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk);
         let bls_pk = bls_pk_point.to_compressed().to_vec();
 
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         validator.bls_public_key = bls_pk.clone();
         // Produce a real BLS PoP. A fake zero vector used to be used here, which
         // was open to the rogue-key attack closed under item 3 of the security
@@ -575,7 +574,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -588,12 +587,12 @@ mod integration_tests {
         validator.active = true;
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
         // Block production needs a fully consensus-ready validator. Without the
-        // VRF key PoS rejects the producer outright, and without a real BLS key
+        // leader chain PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -644,7 +643,7 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -657,12 +656,12 @@ mod integration_tests {
         validator.active = true;
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
         // Block production needs a fully consensus-ready validator. Without the
-        // VRF key PoS rejects the producer outright, and without a real BLS key
+        // leader chain PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -709,7 +708,7 @@ mod integration_tests {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let sig_key = keys.sig_key.clone();
         let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let leader = keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID);
         let pubkey = Address::from(sig_key.public_key_bytes());
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
@@ -721,7 +720,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.vrf_public_key = vrf_public_key;
+        validator.leader_election = Some(leader);
         validator.pq_public_key = pq_key.public_key_bytes().to_vec();
 
         let mut sk_bytes = [0u8; 64];
