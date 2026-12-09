@@ -7,7 +7,7 @@
 //! does not re-encode to the same bytes is a finding (one object, one
 //! encoding).
 
-use budlum_core::storage::bud3::{Meter, Object};
+use budlum_core::bud::{Meter, Object};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
