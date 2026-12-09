@@ -168,53 +168,53 @@ groups:
           summary: "State-root mismatch on {{ $labels.node }}"
           description: "This node refused a committed state root; isolate it until the determinism divergence is diagnosed."
 
-  - name: budlum-bud3
+  - name: budlum-bud
     rules:
-      - alert: BudlumBud3SegmentsAtRisk
+      - alert: BudlumBudSegmentsAtRisk
         # A segment with a
         # lost share is still decodable - that is what the tolerance is for -
         # so this is a warning that the margin is shrinking, not an outage.
-        expr: budlum_bud3_segments_at_risk > 0
+        expr: budlum_bud_segments_at_risk > 0
         for: 15m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} B.U.D. 3.0 segments have a lost share on {{ $labels.node }}"
+          summary: "{{ $value }} B.U.D. segments have a lost share on {{ $labels.node }}"
 
-      - alert: BudlumBud3RepairBacklog
+      - alert: BudlumBudRepairBacklog
         # The work half of the same reading: these segments are past the lazy
         # threshold and wait for a Full repairer to take them.
-        expr: budlum_bud3_repair_backlog > 0
+        expr: budlum_bud_repair_backlog > 0
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} B.U.D. 3.0 repairs are waiting on {{ $labels.node }}"
+          summary: "{{ $value }} B.U.D. repairs are waiting on {{ $labels.node }}"
 
-      - alert: BudlumBud3AuditLatencyHigh
+      - alert: BudlumBudAuditLatencyHigh
         # An audit that stays open is a holder
         # that is not answering; the Full window is 2 epochs (about 100 s at
         # testnet's slot) and the Mobile window 24 epochs, so a p90 above ten
         # minutes means holders are drifting out of their window long before
         # the window closes and the miss is recorded.
-        expr: histogram_quantile(0.9, sum by (le, node) (rate(budlum_bud3_audit_latency_seconds_bucket[15m]))) > 600
+        expr: histogram_quantile(0.9, sum by (le, node) (rate(budlum_bud_audit_latency_seconds_bucket[15m]))) > 600
         for: 15m
         labels:
           severity: warning
         annotations:
-          summary: "B.U.D. 3.0 custody audits wait {{ $value }}s at p90 on {{ $labels.node }}"
+          summary: "B.U.D. custody audits wait {{ $value }}s at p90 on {{ $labels.node }}"
           description: "An open audit is approaching or past its window; missed windows can lead to repair."
 
-      - alert: BudlumBud3MobileCustodyMissing
+      - alert: BudlumBudMobileCustodyMissing
         # The mobile floor is a promise about where the network's custody sits.
         # The rooted placement has live objects but requires no mobile custody;
         # every node reports this same network-level reading.
-        expr: budlum_bud3_objects > 0 and budlum_bud3_custody_bytes{class="mobile"} == 0
+        expr: budlum_bud_objects > 0 and budlum_bud_custody_bytes{class="mobile"} == 0
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: "No mobile custody required by live B.U.D. 3.0 placement"
+          summary: "No mobile custody required by live B.U.D. placement"
 
   - name: budlum-relayer
     rules:
