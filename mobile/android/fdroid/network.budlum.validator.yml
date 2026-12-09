@@ -16,8 +16,8 @@ Description: |-
   validator and erasure-coded encrypted storage custodian on the Budlum network:
 
   * Wi-Fi-only by default with strict daily cellular caps and thermal pause.
-  * Hardware-backed Android Keystore wrapping for the ML-DSA-65 duty key; the
-    ML-DSA-87 owner key requires biometric or device PIN confirmation.
+  * Hardware-backed Android Keystore wrapping for the BLS presence key; owner
+    signing remains unavailable and requires a separately approved account policy.
   * Zero third-party analytics, crash-reporting, or advertising SDKs.
 
 RepoType: git
