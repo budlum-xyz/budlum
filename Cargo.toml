@@ -35,7 +35,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # G1 payload AEAD (T11): content bytes encrypted before A1 pack.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 # HPKE RFC 9180 with KEM 0x647a (X-Wing), HKDF-SHA256, ChaCha20-Poly1305.
-hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
 # ISO QR encode for Three optical frames (EC=L, mask pin). MIT/Apache.
 qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
@@ -403,6 +403,15 @@ expect_used = "deny"
 [profile.test]
 opt-level = 1
 debug = false
+# The library test binary links ~340 crates; debuginfo for all of them pushed
+# the link step past 2 GB RSS on a small CI runner and the kernel OOM-killed
+# rustc. The tests never read debuginfo (backtraces are symbolised from the
+# release build), so the test profile drops it.
+strip = "debuginfo"
+# 16 codegen units instead of the dev default of 256 keeps the rustc peak
+# memory of the one 46k-line lib crate bounded (256 CGUs hold 256 copies of
+# the monomorphisation state at peak).
+codegen-units = 16
 
 # `test` inherits `dev`'s `debug-assertions = true`. raptorq 2.0.0's hot paths
 # (GF(256) table setup, RNG) carry debug assertions that turn the k=4096
