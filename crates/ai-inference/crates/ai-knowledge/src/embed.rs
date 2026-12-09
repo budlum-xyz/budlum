@@ -3,10 +3,9 @@
 //! closed-circuit principle: embedding runs locally and no data leaves the
 //! machine.
 //!
-//! The stopword list below keeps Turkish words on purpose: the corpus this
-//! index reads is bilingual, and dropping the Turkish function words is what
-//! the list is for. The same goes for the Turkish fixtures in the tests, which
-//! measure that the tokenizer handles them.
+//! The corpus this index reads is bilingual. The English stopwords are listed
+//! below; the Turkish ones are a localisation resource
+//! (`l10n/tr-TR/stopwords.txt`), loaded at compile time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,21 +28,22 @@ fn fold_to_ascii(c: char) -> Option<char> {
 /// A vector is a dimensioned array of `f64`.
 pub type EmbeddingVector = Vec<f64>;
 
-/// Frequent English and Turkish words (they reduce the embedding noise).
-///
-/// The Turkish entries are data, not prose: they are the tokens this embedder
-/// must recognise in order to serve Turkish documents, so translating them
-/// would break the feature the list exists for. They are written without
-/// diacritics because the tokeniser folds to ASCII before lookup, and the
-/// `tree-is-english` baseline carries this file for that reason rather than as
-/// an untranslated comment.
+/// Frequent English words (they reduce the embedding noise).
 const STOPWORDS: &[&str] = &[
     "the", "is", "in", "it", "of", "and", "or", "to", "a", "an", "for", "on", "with", "as", "at",
     "be", "this", "that", "are", "was", "were", "by", "from", "not", "but", "if", "so", "do", "we",
     "he", "she", "they", "you", "i", "my", "its", "our", "has", "have", "had", "will", "would",
-    "can", "could", "may", "should", "all", "no", "than", "when", "then", "bir", "bu", "ve",
-    "veya", "icin", "ile", "degil", "ama", "sonra", "gibi", "cok", "daha",
+    "can", "could", "may", "should", "all", "no", "than", "when", "then",
 ];
+
+/// Frequent Turkish function words, one per line, written without diacritics
+/// because the tokeniser folds to ASCII before lookup.
+const TURKISH_STOPWORDS: &str = include_str!("../l10n/tr-TR/stopwords.txt");
+
+/// True when `token` is a stopword in either language of the corpus.
+fn is_stopword(token: &str) -> bool {
+    STOPWORDS.contains(&token) || TURKISH_STOPWORDS.lines().any(|w| w.trim() == token)
+}
 
 /// The default embedding dimension.
 pub const DEFAULT_DIMENSIONS: usize = 256;
@@ -85,7 +85,7 @@ impl TfIdfEmbedder {
             .collect();
         folded
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| t.len() >= 2 && !STOPWORDS.contains(t))
+            .filter(|t| t.len() >= 2 && !is_stopword(t))
             .map(ToString::to_string)
             .collect()
     }

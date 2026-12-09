@@ -9,5 +9,7 @@ budlum = "_"
 
 [dependencies.AptosFramework]
 git = "https://github.com/aptos-labs/aptos-core.git"
-rev = "mainnet"
+# The `mainnet` branch head on the day it was pinned, so the bytecode a run
+# builds does not move with the branch.
+rev = "c7f8af62af80bedbf5b4824095fab0be29f9587c"
 subdir = "aptos-move/framework/aptos-framework"
