@@ -2,47 +2,21 @@ name: CI
 
 on:
   push:
-    # The stacked branches (testnet-quantum, testnet) are validated by the
-    # pull_request event below. A push trigger on them ran every job twice per
-    # commit under two concurrency groups (`refs/heads/<branch>` and
-    # `refs/pull/<n>/merge`), which doubled the queue and starved the runners.
+    # Pull requests are validated by the pull_request event below; a push
+    # trigger on their heads would run every job twice per commit.
     branches: [main]
   pull_request:
-    # Run on the normal protected bases and on stacked continuation bases.
-    branches: [main, consensus-of-consensuses, testnet-50, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims, agg-phase-2, agg/phase-2-sig-claims, agg/phase-3-recursion-stark, agg/phase-4-program-claims, audit-2026-11-16, audit-testnet-2026-11, budlum, budlum-4-you, budlum-osv-coverage-agent, budlum-unification, budlum-universal, diag-rehearsal-a, diag-rehearsal-b, ortak-teslim]
-  # A manual run on a snapshot ref (a branch or a tag that names one commit).
-  # Its concurrency group is the snapshot ref, so a push to a stacked branch
-  # cannot cancel it, and a head gets one complete result.
+    # The trigger list has one source: `.github/ci-trigger-branches.txt`.
+    branches: [main]
+  # A manual run on a ref (a branch or a tag that names one commit).
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # A new run of the group supersedes the one in progress; a re-run does not.
-  # Re-running an older head's run used to land in the same group and cancel
-  # the current head's run before its library test finished (measured
-  # 2026-11-23: a re-run queued at 08:20 cancelled nine jobs of the head's run,
-  # then the run). A re-run (attempt 2 and later) now waits for the group.
-  #
-  # The integration line is exempt. A pull request into `testnet` or
-  # `ortak-teslim` is the one place a complete verdict is required, and a push
-  # to its head arrives faster than the suite runs: measured on
-  # `arena/ajan-teslim` on 2026-11-24, six pushes landed between 08:22 and
-  # 08:38 (one every 2.7 minutes) and 72 of the 74 check runs on the head ended
-  # `cancelled`. Cancelling a working branch's run costs nothing that is not
-  # re-measured by the next push; cancelling the integration head's run costs
-  # the verdict the branch exists to produce.
-  #
-  # `testnet-50` and `consensus-of-consensuses` are exempt for the same reason,
-  # measured on the Garden branch on 2026-11-27: of the last 100 runs on it, 59
-  # ended `cancelled`, and the last 40 CI runs carried only 4 distinct heads in
-  # 51 minutes (one every 13 minutes). On the head sampled at 22:50 the counters
-  # read 86 queued, 6 in progress, 2 skipped and 1 success, so the suite never
-  # produced a table to read. A queued run costs wall clock; a cancelled one
-  # costs the measurement, and these two branches exist to produce one.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.run_attempt == '1' &&
-    github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' &&
-    github.base_ref != 'testnet-50' &&
-    github.base_ref != 'consensus-of-consensuses' }}
+  # A new run of the group supersedes the one in progress; a re-run (attempt 2
+  # and later) waits for the group, so re-running an older head cannot cancel
+  # the current head's run. Runs on the default branch are never cancelled.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.run_attempt == '1' }}
 
 permissions:
   contents: read
@@ -87,12 +61,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-pq-build
-      - name: "Feature matrix: pq-ml-dsa solo"
+      - name: "Feature matrix: no default features"
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo check --no-default-features --features "pq-ml-dsa wallet-ml-dsa"
-          cargo clippy --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets -- -D warnings
+          cargo check --no-default-features
+          cargo clippy --no-default-features --all-targets -- -D warnings
   budlum-pq-crypto:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -132,17 +106,15 @@ jobs:
         run: |
           set -euo pipefail
           # `check` and `clippy` prove it compiles. They do not run a single
-          # signature. `pq-ml-dsa` is a consensus choice - `PQ_SCHEME_ID` is
-          # written into genesis and `validate_pq_scheme` refuses to start on a
-          # mismatch, so an operator can select it for mainnet, and until now
-          # no test had ever generated a key or verified a signature under it.
-          # The crypto module's own tests are the minimum bar for a signature
-          # scheme that gates validator registration.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
+          # signature. The validator key scheme is written into genesis and
+          # `validate_pq_scheme` refuses to start on a mismatch. The crypto
+          # module's own tests are the minimum bar for a signature scheme that
+          # gates validator registration.
+          cargo test --no-default-features --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
           # Guard against the filter silently matching nothing: a `cargo test`
           # that runs zero tests exits 0 and looks identical to a pass.
           if grep -qE 'running 0 tests' /tmp/mldsa-tests.log; then
-            echo "ERROR: 0 tests ran under pq-ml-dsa -> the filter did not match (vacuous)"
+            echo "ERROR: 0 crypto tests ran -> the filter did not match (vacuous)"
             exit 1
           fi
           # And that the ones that matter are among them. `crypto::` also
@@ -150,7 +122,7 @@ jobs:
           # a single signature being produced.
           for t in test_keypair_generation test_sign_and_verify test_deterministic_signature; do
             grep -qE "primitives::tests::$t \.\.\. ok" /tmp/mldsa-tests.log \
-              || { echo "ERROR: $t did not run/pass under pq-ml-dsa"; exit 1; }
+              || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/mldsa-tests.log
   budlum-pq-aa:
@@ -191,13 +163,12 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          # `account_abstraction` is compiled only under `wallet-ml-dsa`.
-          # The directory sat unreachable from lib.rs and never compiled at
+          # The `account_abstraction` directory sat unreachable from lib.rs and never compiled at
           # all: invalid Rust was written into it and `cargo check --lib` still
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" \
+          cargo test --no-default-features \
             --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
           if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
@@ -325,7 +296,21 @@ jobs:
           set -euo pipefail
           cargo test --locked --features agg-native-backend --test agg_devnet -- --nocapture 2>&1 | tee /tmp/agg-devnet.log
           grep -Eq 'a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes \.\.\. ok' /tmp/agg-devnet.log
-  budlum-bpqs:
+      # Every integration test file directly under `tests/`, in one build. The
+      # list is read from the tree, so a new file runs the day it lands. The
+      # directory targets (`churn`, `rehearsal`, `agg_devnet`) carry their own
+      # jobs and features. The grep refuses a run that executed no test.
+      - name: Integration test targets
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          targets=()
+          for f in tests/*.rs; do
+            targets+=(--test "$(basename "$f" .rs)")
+          done
+          cargo test --locked "${targets[@]}" 2>&1 | tee /tmp/integration-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/integration-tests.log
+  budlum-budl:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
     # two full builds, a Miri sweep, coverage and a fuzz round is what filled
@@ -337,11 +322,11 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # Crates/bpqs was a package no workflow tested - the
-    # fuzz target and a cargo-hack check were not a test gate. The research
-    # line's KAT freeze, its quota counter and its verifier refusals all live
-    # here, and a silent break in them is exactly what a gate exists for.
-    name: Budlum-BPQS (research crate gate)
+    # crates/budl carries BUDL: the cross test against SLH-DSA, the KAT
+    # freeze, the leaf map, the sign-once store scenarios and the verifier
+    # refusals all live here, and a silent break in them is exactly what a
+    # gate exists for.
+    name: BUDL (signature crate gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -358,21 +343,21 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: budlum-bpqs
+          shared-key: budlum-budl
       - name: Format
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Clippy
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Test
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo test --manifest-path crates/bpqs/Cargo.toml --verbose 2>&1 | tee /tmp/bpqstests.log
-      - name: Ceremony-scale keygen (release, ignored test)
+          cargo test --manifest-path crates/budl/Cargo.toml --verbose 2>&1 | tee /tmp/budltests.log
+      - name: Account profile full-size keygen (release, ignored test)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored full_size_ceremony_l5
+        run: cargo test --release --manifest-path crates/budl/Cargo.toml -- --ignored account_profile_h12_full_keygen
   budlum-quality:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -407,10 +392,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-quality
-      # pq-dilithium took the mutually-exclusive pair with it (304cfe8): the
-      # remaining backends coexist, so --all-features MUST BUILD. A refusal
-      # here now means a feature broke, and a guard that no longer exists
-      # cannot be what refused it.
+      # No feature selects a signature backend: every scheme the chain reads is
+      # always compiled and the genesis scheme table decides which are live. The
+      # remaining features coexist, so --all-features MUST BUILD; a refusal here
+      # means a feature combination broke.
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
@@ -422,12 +407,12 @@ jobs:
             tail -n 30 /tmp/all-features.log | sed -e 's/^/::error::/'
             exit 1
           fi
-          echo "Canary OK: --all-features builds (all validator backends coexist)."
-      - name: cargo doc (Item 6 - public API documentation)
+          echo "Canary OK: --all-features builds (every feature combination coexists)."
+      - name: cargo doc (public API documentation)
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features pq-ml-dsa 2>&1 | tee /tmp/doc.log
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps 2>&1 | tee /tmp/doc.log
           echo "cargo doc: warnings as errors - passed"
   # The gate suite used to sit at the tail of `budlum`, after Format, Clippy and Test.
   # GitHub Actions skips every step after the first failure of a job, and run 50
@@ -551,37 +536,68 @@ jobs:
         # step stayed green. Measured 2026-08-28 and pinned here so the gap
         # cannot reopen.
         run: cargo fmt --manifest-path kani/Cargo.toml --all -- --check
-  budlum:
-    name: Budlum Core
+  ci-required:
+    # The one context branch protection requires. It needs every other job in
+    # this workflow, so a red, cancelled or missing job anywhere in the battery
+    # keeps the merge closed; a new job joins by being added to `needs`, and the
+    # gate `ci-required-covers-every-job` refuses a job left out.
+    #
+    # `!cancelled()` runs it after a failure, so the failure is reported here,
+    # and lets a cancelled run end. The gate `ci-jobs-end-on-cancel` holds the
+    # rule.
+    name: CI required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # `always()` also holds after a cancel. A push that cancelled the run of the
-    # commit before it left this job queued behind a full pool, the old run
-    # stayed open, and the run for the new commit waited as `pending` with no
-    # jobs. `!cancelled()` still runs the job after a failure and lets a
-    # cancelled run end. The gate `ci-jobs-end-on-cancel` holds the rule.
     if: ${{ !cancelled() }}
     needs:
       - budlum-pq-build
       - budlum-pq-crypto
       - budlum-pq-aa
       - budlum-lib-test
+      - budlum-budl
       - budlum-quality
+      - gates
+      - budzero
+      - pq-core
+      - wallet-core-gate
+      - mobile-core
+      - mobile-core-targets
+      - mobile-ffi
+      - budlum-explorer
+      - standalone-crates
+      - poa-isolation
+      - dependency-audit
+      - cargo-deny
+      - license-compliance
+      - fuzz-quick
+      - secret-scan
+      - timing-safe
+      - docker-security
+      - coverage
+      - repo-lint
+      - budlum-types
     steps:
-      - name: Require every core split
+      - name: Require every job
         env:
-          PQ_BUILD: ${{ needs.budlum-pq-build.result }}
-          PQ_CRYPTO: ${{ needs.budlum-pq-crypto.result }}
-          PQ_AA: ${{ needs.budlum-pq-aa.result }}
-          LIB_TEST: ${{ needs.budlum-lib-test.result }}
-          QUALITY: ${{ needs.budlum-quality.result }}
+          RESULTS: ${{ toJSON(needs) }}
+          BOT: ${{ github.actor == 'dependabot[bot]' }}
         run: |
-          for result in "$PQ_BUILD" "$PQ_CRYPTO" "$PQ_AA" "$LIB_TEST" "$QUALITY"; do
-            if [ "$result" != success ]; then
-              echo "::error::Budlum Core split result: $result"
-              exit 1
-            fi
-          done
+          set -euo pipefail
+          # A dependency-bot pull request skips the heavy jobs by their own
+          # condition; every other run must see every job succeed.
+          count=$(printf '%s' "$RESULTS" | jq 'length')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no job results reached the aggregator"
+            exit 1
+          fi
+          failed=0
+          while read -r job result; do
+            if [ "$result" = success ]; then continue; fi
+            if [ "$result" = skipped ] && [ "$BOT" = true ]; then continue; fi
+            echo "::error::$job: $result"
+            failed=1
+          done < <(printf '%s' "$RESULTS" | jq -r 'to_entries[] | "\(.key) \(.value.result)"')
+          exit "$failed"
   gates:
     name: Gates (a suite that cannot run is not a protection)
     runs-on: ubuntu-latest
@@ -714,7 +730,7 @@ jobs:
           printf '::notice::gates-workspace clippy: %s warning/error headline line(s), first 8 shown with their locations\n' "$(grep -cE '^(warning|error)(\[|:)' "$tmp")"
           rm -f "$tmp"
 
-      - name: Test log for the badge gate (the verdict lives in budlum)
+      - name: Test log for the badge gate (the verdict lives in budlum-lib-test)
         # A log producer, so it must run whatever else is red: the badge gate reads
         # this file, and if a neighbouring failure skipped it the badge gate would
         # report "no log" - a tooling artefact dressed up as a content finding.
@@ -724,7 +740,7 @@ jobs:
         # Two different things were hiding behind one flag, so they are now
         # separated by hand.
         #
-        #   * The suite's VERDICT genuinely belongs to the `budlum` job. A red
+        #   * The suite's VERDICT genuinely belongs to the `budlum-lib-test` job. A red
         #     copy of another job's red teaches nothing, so a non-zero exit from
         #     `cargo test` is recorded as an annotation here, not as a failure.
         #   * The LOG is this step's own product, and its absence is a tooling
@@ -742,7 +758,7 @@ jobs:
             exit 1
           fi
           if [ "$status" -ne 0 ]; then
-            echo "::notice::cargo test --lib exited $status here; the verdict on the suite belongs to the budlum job, this copy only produces the log the badge gate reads."
+            echo "::notice::cargo test --lib exited $status here; the verdict on the suite belongs to the budlum-lib-test job, this copy only produces the log the badge gate reads."
           fi
           exit 0
       - name: Badge canary (independent of the log)
@@ -798,7 +814,8 @@ jobs:
             poa-compliance \
             governance-invariants \
             bns-gate \
-            gateway-gate; do
+            gateway-gate \
+            workflow-integrity; do
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           for g in \
@@ -842,7 +859,8 @@ jobs:
             poa-compliance \
             governance-invariants \
             bns-gate \
-            gateway-gate; do
+            gateway-gate \
+            workflow-integrity; do
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" /tmp/libtests.log 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           exit "$rc"
@@ -1282,7 +1300,7 @@ jobs:
       - name: Clippy (pedantic, -D warnings)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/budlum-explorer/Cargo.toml --all-targets -- -D warnings
-      - name: budlum-explorer testleri
+      - name: budlum-explorer tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budlum-explorer/Cargo.toml
       - name: budlum-explorer own canaries
@@ -1303,7 +1321,7 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- explorer-patchset
 
-  # ============================ Standalone crates: bpqs and note-packing ============================
+  # ============================ Standalone crates: budl and note-packing ============================
   standalone-crates:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -1318,8 +1336,8 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Both crates carry their own lock file and are not members of the root
     # package, so `cargo test --lib` at the root never runs their tests. Without this
-    # job a break in the note packing code or in the BPQS research line stays green.
-    name: Standalone crates (bpqs, note-packing)
+    # job a break in the note packing code or in the BUDL signature crate stays green.
+    name: Standalone crates (budl, note-packing)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1336,7 +1354,7 @@ jobs:
         with:
           shared-key: standalone-crates
           workspaces: |
-            crates/bpqs
+            crates/budl
             crates/bud-codec
             crates/budlum-nipopow
             crates/note-packing
@@ -1358,9 +1376,9 @@ jobs:
         name: Install protoc
         if: always() && steps.rust.outcome == 'success'
         run: python3 .github/scripts/install_protoc.py
-      - name: Format (bpqs)
+      - name: Format (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Format (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-codec/Cargo.toml --all -- --check
@@ -1409,9 +1427,9 @@ jobs:
       - name: Format (ee-wasm)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path execution/wasm/Cargo.toml --all -- --check
-      - name: Clippy (bpqs)
+      - name: Clippy (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-codec/Cargo.toml --all-targets -- -D warnings
@@ -1460,9 +1478,9 @@ jobs:
       - name: Clippy (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
         run: cargo clippy --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
-      - name: Tests (bpqs)
+      - name: Tests (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --manifest-path crates/bpqs/Cargo.toml
+        run: cargo test --manifest-path crates/budl/Cargo.toml
       - name: Tests (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-codec/Cargo.toml
@@ -1540,7 +1558,7 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # CI Extension Item 9: PoA/permissionless isolation test set.
     # 5 distinct leak scenarios + 2 extra invariant tests.
-    name: PoA Isolation (7/7 leak-locked) (CI Item 9)
+    name: PoA Isolation (7/7 leak-locked)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1651,10 +1669,10 @@ jobs:
           set -euo pipefail
           entries=(
             "root|Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1735,10 +1753,10 @@ jobs:
           set -euo pipefail
           entries=(
             "root|./Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1772,10 +1790,10 @@ jobs:
           set -uo pipefail
           entries=(
             "root|./Cargo.toml|--config .quality/deny.toml"
-            "budzero|budzero/Cargo.toml|"
+            "budzero|budzero/Cargo.toml|--config .quality/deny.toml"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1875,10 +1893,10 @@ jobs:
             zk_verifier
             budl_compile
             vm_execute
-            # BPQS WOTS chain-walk refusal safety (crates/bpqs, M2 fuzz
+            # BUDL WOTS chain-walk refusal safety (crates/budl, M2 fuzz
             # harness): two chain-set builds per iteration, far inside the
             # 60 second budget; long coverage in fuzz-nightly.
-            bpqs_wots_reject
+            budl_wots_reject
             # Light-client header segment linking: one hash per header and at
             # most 32 headers per input.
             light_client_header_chain
@@ -1904,7 +1922,7 @@ jobs:
             cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
-      - name: Crash artifact (varsa)
+      - name: Crash artifact (if any)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1973,7 +1991,7 @@ jobs:
             --report-format sarif --report-path gitleaks.sarif --exit-code 0
       - name: Upload gitleaks SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: gitleaks.sarif
           category: gitleaks
@@ -2033,12 +2051,6 @@ jobs:
       # length differs from the scheme table.
       - name: Aggregation baseline (witness share of a block)
         run: cargo bench --bench agg_baseline
-      # Aggregation Phase 2 measurement: the reference programs (verify_sig,
-      # AggTick) run on the virtual machine; steps per stage and per tick of
-      # 1 and 16 objects. The harness exits 2 without numbers when a run
-      # stops or publishes another tick_pi than the node computes.
-      - name: Aggregation tick steps (reference programs on the VM)
-        run: cargo bench --bench agg_tick_steps
 
   docker-security:
     # Not on a dependency-bot pull request. A bot PR changes a version string
@@ -2102,9 +2114,9 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy SARIF yukle (Security sekmesi)
+      - name: Upload Trivy SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs
@@ -2163,7 +2175,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
-      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 kur (sha256 pinli)
+      - name: Install cargo-llvm-cov v0.8.7 + nextest 0.9.140 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/clcov.tar.gz \
@@ -2241,7 +2253,7 @@ jobs:
       - name: Build repository gates
         id: build
         run: cargo build --release --manifest-path xtask/gates/Cargo.toml
-      - name: actionlint v1.7.12 kur (sha256 pinli)
+      - name: Install actionlint v1.7.12 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/actionlint.tar.gz \
@@ -2332,9 +2344,8 @@ jobs:
         run: cargo test --release --manifest-path xtask/gates/Cargo.toml
       # xtask/tools is its own workspace and runs five CI tools (audit-guard,
       # step-reachability, audit-deps, generate-sbom, the smoke tools). Its
-      # lints are pedantic-deny and its unit tests (the committed FSF document
-      # equals the generated one, the real workflows have no dangling step
-      # references) were never executed, so a regression in a tool was found
+      # lints are pedantic-deny and its unit tests (the real workflows have no
+      # dangling step references) were never executed, so a regression in a tool was found
       # only when the tool itself broke.
       - name: Tools clippy (pedantic, no allow)
         run: cargo clippy --release --manifest-path xtask/tools/Cargo.toml --all-targets -- -D warnings
@@ -2385,6 +2396,13 @@ jobs:
       # off .github/turkish-baseline.txt: counts only go down, and a count that
       # is higher than what is actually in the file also fails, so finishing
       # the work is the only way to keep this green.
+      # The published standards are byte-level contracts. Every number in their
+      # vector files must fall out of the document's rules, recomputed with the
+      # Python standard library alone, and the check must be able to fail.
+      - name: published standard vectors + self-test
+        run: |
+          python3 docs/standards/check_vectors.py
+          python3 docs/standards/check_vectors.py --self-test
       - name: tree is English gate + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- tree-is-english --self-test
@@ -2412,6 +2430,19 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-internal-ids --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- no-internal-ids
+      # A gate whose scan root is missing reads nothing and reports success,
+      # and a comment that narrates a change or points at an outline section
+      # explains nothing. A verification path that builds the genesis scheme
+      # table does not see a scheme the chain disabled. The roots must exist;
+      # the silent-skip, history comment, section reference and genesis scheme
+      # table counts only go down.
+      - name: scan roots, history comments, section references and live scheme state + canary
+        run: |
+          set -euo pipefail
+          for g in scan-roots-exist history-comments-are-ratcheted section-references-are-ratcheted scheme-state-is-live; do
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" --self-test
+            cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g"
+          done
       # BudZero proofs are STARKs and rest on a hash only. A Groth16, KZG or
       # BN254 crate in any manifest, or a verifier arm for the external labels,
       # would put a pairing assumption on a verification path.
@@ -2805,19 +2836,19 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin
-      # The nextest step was named "(sha256 pinli)" and fetched the .sha256
-      # from the same release as the tarball. Whoever can replace one can
-      # replace the other, so it verified transit and not provenance.
+      # A pin fetched from the same release as the file it checks is no pin:
+      # whoever can replace one can replace the other, so it verifies transit
+      # and not provenance.
       - name: are download pins actually pins + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pinned-downloads-are-really-pinned --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pinned-downloads-are-really-pinned
       # A git dependency's version field is whatever the manifest says at that commit,
-      # is that, and it does not move when the code changes. In the pinned rust-libp2p tree,
-      # uc commit de `libp2p-gossipsub 0.50.0` der: 8541b83b'de backoff.rs'te
+      # and it does not move when the code changes. In the pinned rust-libp2p tree,
+      # three commits all say `libp2p-gossipsub 0.50.0`: at 8541b83b backoff.rs has
       # no checked_add (both overflow paths open), a7d59cbf closes the addition side,
       # 5d47d9d5 closes the heartbeat side. One version string, three distinct security
-      # postures. 0.50.0 was never published to crates.io, so nothing
+      # postures. 0.50.0 was never published to crates.io, so
       # no advisory range covers it either. cargo-vet treats a git dependency as
       # "unauditable" and counts none of the 23 packages; Cargo writes no
       # checksum into the lock for a git source. The only remaining method: read
@@ -2892,7 +2923,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults
-      - name: buf v1.71.0 kur (sha256 pinli)
+      - name: Install buf v1.71.0 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/buf \
@@ -2905,10 +2936,10 @@ jobs:
           set -o pipefail
           buf build
           buf lint
-      - name: "buf breaking: baseline varsa aktif"
+      - name: "buf breaking: active when main has a baseline"
         run: |
           set -euo pipefail
-          # Main'de buf.yaml yoksa against-resolve "file deleted" yanilgisina duser;
+          # Without buf.yaml on main, resolving the baseline reports a false "file deleted";
           # The baseline is established by this push -> an honest SKIP marker.
           # On non-main branches there is no 'branch=main' ref -> Repo Lint goes red.
           # The correct form is 'origin/main' (GitHub docs: .git#branch=<remote>/<branch>).

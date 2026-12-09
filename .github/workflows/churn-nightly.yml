@@ -27,15 +27,14 @@ on:
 
 concurrency:
   group: churn-nightly-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   churn:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
+    # Heavy battery: kept off the pull-request path; see the triggers above.
     name: Churn simulation (tests/churn)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

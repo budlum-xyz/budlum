@@ -7,7 +7,7 @@ name: Audit Guard
 
 on:
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
+    branches: [main]
   pull_request_review:
     types: [submitted, edited, dismissed]
   push:
@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: audit-guard-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   audit-guard:
@@ -50,13 +50,9 @@ jobs:
 
   # The check the protected branch requires.
   #
-  # Branch protection on `consensus-of-consensuses` required the status context
-  # `merge-block-default-branch`. Until this job existed nothing in the
-  # repository produced a check with that name - measured 2026-11-27 across
-  # every branch: 39 workflow files, 0 jobs named `merge-block-default-branch`.
-  # A required context nothing reports does not block a bad merge; it blocks
-  # every merge. Pull request #215 sat at `mergeable_state: blocked` with 79
-  # successful checks and one context GitHub was still waiting for.
+  # Branch protection on the default branch requires the status context
+  # `merge-block-default-branch`; a required context nothing reports does not
+  # block a bad merge, it blocks every merge, so this job must always report.
   #
   # It lives in this workflow rather than in a file of its own because the
   # pull-request fan-out is a budget (`.github/ci-fanout-baseline.txt`), and the
@@ -96,6 +92,8 @@ jobs:
           set -euo pipefail
           cargo run -q --release --manifest-path xtask/tools/Cargo.toml -- merge-gate --self-test
       - name: Decide the merge
+        # A push carries no pull request; there is no merge to decide.
+        if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
           cargo run -q --release --manifest-path xtask/tools/Cargo.toml -- merge-gate
