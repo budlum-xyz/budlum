@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-const DOC: &str = "docs/STORAGE_REDUCTION.md";
+const DOC: &str = "docs/BUD.md";
 
 fn mentions_object_unit(text: &str) -> bool {
     let lower = text.to_lowercase();

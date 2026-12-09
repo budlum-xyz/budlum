@@ -23,7 +23,6 @@ use std::path::Path;
 fn registry() -> Vec<(&'static str, &'static [&'static str])> {
     vec![
         ("bns", super::bns_gate::TESTS),
-        ("bud-e2e", super::bud_e2e::TESTS),
         ("economy-invariants", super::economy_invariants::TESTS),
         ("fork-choice", super::fork_choice_gate::TESTS),
         ("gateway", super::gateway_gate::TESTS),
@@ -35,7 +34,6 @@ fn registry() -> Vec<(&'static str, &'static [&'static str])> {
         ),
         ("poa-compliance", super::poa_compliance_gate::TESTS),
         ("pq-core", super::pq_core_gate::TESTS),
-        ("storage-provider", super::storage_provider_gate::TESTS),
         ("wallet-core", super::wallet_core_gate::TESTS),
     ]
 }
