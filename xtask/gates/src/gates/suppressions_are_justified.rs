@@ -263,8 +263,20 @@ const BUDGETS: &[Budget] = &[
             Budget {
         file: "src/chain/blockchain.rs",
         lint: "clippy::too_many_arguments",
-        count: 4,
+        count: 2,
         reason: "the bridge lock, verified-mint and settlement evidence entry points, whose arguments are all required and none of which groups into a meaningful struct; the storage escrow wrappers that were here left when deal opening and repair acceptance became `StorageTx` transactions, and the evidence path arrived with the slashing work",
+    },
+    Budget {
+        file: "crates/budlum-types/src/ldf.rs",
+        lint: "clippy::ref_option",
+        count: 1,
+        reason: "a serde `with` helper for an optional digest: serde calls it with `&Option<T>`, so the signature is the contract, not a choice",
+    },
+    Budget {
+        file: "crates/budlum-types/src/ldf.rs",
+        lint: "clippy::trivially_copy_pass_by_ref",
+        count: 1,
+        reason: "a serde `with` helper writing a u128 as a decimal string: serde calls it with `&T`, so the signature is the contract, not a choice",
     },
     Budget {
         file: "src/cross_domain/bridge.rs",
@@ -303,12 +315,6 @@ const BUDGETS: &[Budget] = &[
         reason: "fields or helpers read only under a feature or by a subset of tests; kept beside their siblings rather than deleted and rewritten",
     },
     Budget {
-        file: "src/domain/storage_deal.rs",
-        lint: "clippy::too_many_arguments",
-        count: 5,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply. The fifth is `answer_coding_audit`: the answer, the audit it answers and the clock reading are three different things, and the column, the byte and the inclusion path have to stay three slices a caller cannot confuse",
-    },
-    Budget {
         file: "src/ai_inference/executor.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
@@ -325,12 +331,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::large_enum_variant",
         count: 1,
         reason: "the large variant is the common case; boxing it would allocate on the hot path to satisfy a size lint",
-    },
-    Budget {
-        file: "src/network/node.rs",
-        lint: "clippy::single_match",
-        count: 1,
-        reason: "a match kept single-armed on purpose because the other arms are coming and an if-let would have to be rewritten",
     },
     Budget {
         file: "src/network/proto_conversions.rs",
@@ -351,13 +351,13 @@ const BUDGETS: &[Budget] = &[
         reason: "prost-build output is machine-written; nursery lints on generated doc comments (doc_markdown) are not actionable in OUT_DIR code",
     },
     Budget {
-        file: "src/pollen/data_rights.rs",
+        file: "src/data_market/data_rights.rs",
         lint: "clippy::too_many_arguments",
         count: 3,
         reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
     },
     Budget {
-        file: "src/pollen/offers.rs",
+        file: "src/data_market/offers.rs",
         lint: "clippy::too_many_arguments",
         count: 4,
         reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply; the fourth is the signed_purchase test helper mirroring the purchase preimage parameters",
@@ -391,12 +391,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::missing_const_for_fn",
         count: 1,
         reason: "next_checkpoint_height cannot be const: the nightly jobs (udeps, determinism) reject trait calls inside const fns with E0658, and this fn was reverted from const in c72b911 for exactly that reason",
-    },
-    Budget {
-        file: "src/storage/pact_binding.rs",
-        lint: "clippy::missing_const_for_fn",
-        count: 3,
-        reason: "Pact::new, is_residual_only and PactRegistry::new cannot be const: the nightly jobs (udeps, determinism) reject trait calls inside const fns with E0658, and these fns were reverted from const in c72b911 for exactly that reason",
     },
     Budget {
         file: "budzero/bud-proof/benches/canonical_programs.rs",
@@ -464,54 +458,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::type_complexity",
         count: 1,
         reason: "the test matrix row is the vector set itself; naming the tuple would hide which vector failed",
-    },
-    Budget {
-        file: "src/crypto/scheme.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the scheme registry row (id, lengths, family) mirrors the table format; an alias would add a second name for the same wire shape",
-    },
-    Budget {
-        file: "src/domain/pq_canonical.rs",
-        lint: "clippy::expect_used",
-        count: 2,
-        reason: "canonical fixtures are fixed constants written at authoring time; every adversary-facing read in this module still returns Result, and a fixture that fails to parse is a repository bug the panic should name loudly",
-    },
-    Budget {
-        file: "src/settlement/anchor_ledger.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the embedded anchor ledger parses at construction where there is no Result channel yet; the runtime entries all arrive through the verified emission path that returns errors",
-    },
-    Budget {
-        file: "src/settlement/anchor_production.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the production envelope tuple is fixed by the ceremony format; an alias would name the same shape twice and drift from the format table",
-    },
-    Budget {
-        file: "src/settlement/cold_quorum.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the cold-quorum roster shape (signers, keys, threshold) is fixed by the protocol table; a local alias would be a second definition",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the reseal fixture constants parse at authoring time; the adversarial path through this module returns Result",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the reseal envelope tuple mirrors the wire format field for field",
-    },
-    Budget {
-        file: "src/persistence/db.rs",
-        lint: "dead_code",
-        count: 1,
-        reason: "the cfg-gated reader exists for the on-disk format migration and no other cfg reaches it; removing it would strand rows written by the previous format",
     },
     Budget {
         file: "crates/uel-abi/tests/frames.rs",
