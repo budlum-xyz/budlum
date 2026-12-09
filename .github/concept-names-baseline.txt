@@ -10,7 +10,7 @@ DeEd|1|1
 Developer OS|0|0
 Filiz (faucet)|0|0
 Filiz (leader election)|0|0
-Fotosentez|3|11
+Fotosentez|3|3
 GT-1|0|0
 Gonca|0|0
 Graft|2|5
@@ -18,7 +18,7 @@ Gövde|1|1
 Kiragi|6|16
 Liquid storage|0|0
 Living Threshold|6|16
-Mikoriza|19|65
+Mikoriza|1|2
 Mobile Self|10|69
 PUL|11|74
 Pollen|62|667
