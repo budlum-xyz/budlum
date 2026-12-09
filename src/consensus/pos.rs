@@ -633,7 +633,7 @@ impl PoSEngine {
         block.slot = slot;
 
         let active_validators = state.get_active_validators();
-        // Stake plus Mikoriza restaked weight; equal to the stake on
+        // Stake plus shared security restaked weight; equal to the stake on
         // a chain without allocations.
         let total_stake = state.get_total_voting_weight();
 
@@ -1117,9 +1117,10 @@ impl ConsensusEngine for PoSEngine {
                         "Producer has no leader election chain active in this epoch".into(),
                     )
                 })?;
-            let reveal = <[u8; 32]>::try_from(block.eligibility_proof.as_slice()).map_err(|_| {
-                ConsensusError("A Election block must carry a 32-byte reveal".into())
-            })?;
+            let reveal =
+                <[u8; 32]>::try_from(block.eligibility_proof.as_slice()).map_err(|_| {
+                    ConsensusError("A Election block must carry a 32-byte reveal".into())
+                })?;
             if !commitment.accepts(&reveal) {
                 return Err(ConsensusError(
                     "Election reveal does not open the producer's registered commitment".into(),
