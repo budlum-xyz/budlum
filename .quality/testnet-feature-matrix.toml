@@ -2,7 +2,150 @@
 # `xtask/gates launch-matrix-tests-exist` requires a one-to-one match between
 # these rows and `#[test] fn <id>_is_{open,closed}_on_testnet` in the tree.
 # Changing a state therefore requires changing and running its behavioral test.
+#
+# Everything is open on the first day. An open row names its launch gates:
+# the acceptance tests the feature passed before it opened (`gates`), each a
+# test the gate finds in the tree. A closed row is a feature whose exit test
+# does not pass yet; it holds the launch rather than open unsafely. Private
+# sealed deduplication is closed by design and is no launch feature.
 version = 1
+
+[[feature]]
+id = "locked_block_ldf"
+state = "open"
+evidence = "locked_block_ldf_is_open_on_testnet"
+gates = [
+    "a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint",
+    "lock_leaders_match_their_golden_vectors",
+    "a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields",
+]
+
+[[feature]]
+id = "echo_grade"
+state = "open"
+evidence = "echo_grade_is_open_on_testnet"
+gates = [
+    "an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on",
+    "echo_eligibility_matches_its_golden_vectors",
+    "echoes_raise_the_grade_once_per_family_and_a_frozen_domain_drops_out",
+]
+
+[[feature]]
+id = "bud_core"
+state = "open"
+evidence = "bud_core_is_open_on_testnet"
+gates = [
+    "any_f_holders_can_disappear_and_the_object_still_decodes",
+    "a_day_unseen_is_a_loss_and_the_repair_starts",
+    "a_published_object_joins_the_public_copy_of_the_same_content",
+    "half_an_hour_offline_loses_nothing",
+    "every_node_draws_the_same_placement",
+    "the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size",
+    "a_deleted_or_expired_object_can_be_uploaded_again_by_anyone",
+    "retired_sets_return_to_their_size_after_retention",
+    "the_same_file_sealed_twice_shares_no_field",
+]
+
+[[feature]]
+id = "direct_grants"
+state = "open"
+evidence = "direct_grants_is_open_on_testnet"
+gates = [
+    "pre_sealed_upload_rejects_public_or_truncated_bof1_and_accepts_real_sealed_bof1",
+    "publish_and_reseal_change_visibility_the_way_they_say",
+    "grant_rows_are_unlinkable_and_revoke_by_preimage",
+    "a_sealed_upload_shows_neither_its_kind_nor_its_name_nor_its_text",
+    "after_a_reseal_under_a_new_key_the_old_grant_holder_opens_nothing_new",
+]
+
+[[feature]]
+id = "text_qr_single_frame"
+state = "open"
+evidence = "text_qr_single_frame_is_open_on_testnet"
+gates = [
+    "bud_text_format_round_trips",
+    "alphanumeric_symbols_hold_base45_text_up_to_version_40",
+    "a_small_object_is_one_symbol_and_reads_back",
+]
+
+[[feature]]
+id = "carriage_fact_ledger"
+state = "open"
+evidence = "carriage_fact_ledger_is_open_on_testnet"
+gates = [
+    "a_fact_is_recorded_once_used_by_id_and_pays_its_prover",
+    "a_commitment_carrier_needs_no_bond_and_the_proof_still_decides",
+]
+
+[[feature]]
+id = "key_release_board"
+state = "open"
+evidence = "key_release_board_is_open_on_testnet"
+gates = [
+    "a_once_grant_is_released_by_the_board_once_and_pays_who_answered",
+    "a_final_request_releases_the_key_and_one_lane_alone_does_not",
+    "selection_keeps_every_lane_below_the_threshold",
+    "a_seller_who_posts_a_wrong_key_is_slashed_and_the_buyer_refunded",
+]
+
+[[feature]]
+id = "polen"
+state = "open"
+evidence = "polen_is_open_on_testnet"
+gates = [
+    "an_optimistic_sale_settles_and_its_object_stays_until_the_lock_ends",
+    "a_seller_who_posts_a_wrong_key_is_slashed_and_the_buyer_refunded",
+    "a_board_sale_opens_only_for_its_buyer_and_pays_on_release",
+]
+
+[[feature]]
+id = "wallet_catalog"
+state = "open"
+evidence = "wallet_catalog_is_open_on_testnet"
+gates = [
+    "a_catalog_seals_names_its_previous_version_and_opens_with_the_seed_alone",
+    "guardians_rebuild_the_data_root_and_never_the_seed",
+    "a_policy_account_spends_with_every_device_and_never_reuses_a_leaf",
+    "a_new_device_with_the_seed_finds_the_catalog_and_opens_every_object",
+]
+
+[[feature]]
+id = "reference_fabric"
+state = "open"
+evidence = "reference_fabric_is_open_on_testnet"
+gates = [
+    "a_burned_base_retires_through_a_successor_and_completes_on_its_lineage",
+    "a_tampered_lineage_does_not_complete_a_retirement",
+    "deleted_content_uploads_again_and_is_offered_as_a_base_again",
+    "a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back",
+    "sealed_content_is_never_offered_as_a_base",
+    "a_base_that_refuses_dependents_or_is_full_is_not_offered",
+    "a_retirement_past_its_deadline_stays_and_its_worker_hands_over",
+]
+
+[[feature]]
+id = "embedded_link"
+state = "open"
+evidence = "embedded_link_is_open_on_testnet"
+gates = [
+    "an_embedded_link_resolves_to_its_public_object_only",
+    "a_marked_preview_reads_back_its_link_and_an_unmarked_one_none",
+    "a_busy_picture_carries_its_link_as_well_as_a_plain_one",
+    "a_screenshot_cut_by_hand_still_reads_its_link",
+]
+
+[[feature]]
+id = "pull_profiles"
+state = "open"
+evidence = "pull_profiles_is_open_on_testnet"
+gates = [
+    "the_evm_ldf_fixture_is_what_the_node_produces",
+    "the_wasm_ldf_fixture_is_what_the_node_produces",
+    "an_external_echo_opens_from_an_evm_slot_a_bitcoin_output_or_a_cosmos_key",
+    "an_external_echo_of_another_certificate_is_not_counted_and_freezes_nothing",
+    "content_facts_leave_the_hub_only_from_final_checkpoints",
+    "a_content_record_fact_is_proven_on_request",
+]
 
 [[feature]]
 id = "ai_execution_proof"
@@ -20,9 +163,13 @@ state = "closed"
 evidence = "app_binding_is_closed_on_testnet"
 
 [[feature]]
-id = "bud3_live"
-state = "closed"
-evidence = "bud3_live_is_closed_on_testnet"
+id = "bud_live"
+state = "open"
+evidence = "bud_live_is_open_on_testnet"
+gates = [
+    "bud_live_stream_segments_chain_in_order",
+    "a_live_segment_is_admitted_with_its_link",
+]
 
 [[feature]]
 id = "cairo"
@@ -31,8 +178,13 @@ evidence = "cairo_is_closed_on_testnet"
 
 [[feature]]
 id = "compression_context"
-state = "closed"
-evidence = "compression_context_is_closed_on_testnet"
+state = "open"
+evidence = "compression_context_is_open_on_testnet"
+gates = [
+    "a_shared_dictionary_payload_decodes_to_its_pinned_vector",
+    "a_post_codes_against_a_published_shared_dictionary_and_views_back",
+    "a_shared_dictionary_serves_public_posts_and_never_sealed_ones",
+]
 
 [[feature]]
 id = "expansion_coordinator"
@@ -51,8 +203,12 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "closed"
-evidence = "live_stream_is_closed_on_testnet"
+state = "open"
+evidence = "live_stream_is_open_on_testnet"
+gates = [
+    "bud_live_viewer_join_goes_through_the_gateway",
+    "bud_live_broadcast_emits_sources_before_repairs",
+]
 
 [[feature]]
 id = "move_sui"
