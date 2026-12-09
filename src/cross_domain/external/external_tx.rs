@@ -1507,7 +1507,7 @@ mod tests {
 
     #[test]
     fn submit_fault_proof_freezes_hotstuff_casper_mysticeti_bitvm_and_rejects_replay() {
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
         let mut state = AccountState::new();
         state.settlement.external_intake.on_block_committed(50);
@@ -1519,7 +1519,7 @@ mod tests {
         non_slash.require_slashable = false;
         let econ = IntakeState::conservative_economics(1_000);
         let ed = KeyPair::from_seed(&[0x51; 32]).expect("ed");
-        let pq = PqKeyPair::generate();
+        let pq = DisabledSignatureProfile::generate();
 
         let (hs_key, hs_proof) =
             check_hotstuff_fault_tx(&mut state, poster, challenger, &non_slash, econ);
@@ -1691,7 +1691,7 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
+        pq: &crate::crypto::primitives::DisabledSignatureProfile,
         hs_proof: crate::cross_domain::external::hotstuff::HotStuffEquivocationProof,
     ) {
         use crate::cross_domain::external::casper_ffg::{
@@ -1787,7 +1787,7 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
+        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) {
         use crate::cross_domain::external::mysticeti_dag::{
             encode_mysticeti_evidence, MysticetiAnchorCommitment, MysticetiEquivocationProof,
@@ -1884,7 +1884,7 @@ mod tests {
         chunk: crate::cross_domain::external::bitvm_covenant::TraceChunkStep,
         sib: [u8; 32],
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
+        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) -> ObjectiveFaultProof {
         use crate::cross_domain::external::bitvm_covenant::{
             hash_trace_merkle_node, BitVmPegClaim, DisproveScriptProof, MerkleStep, TraceChunkStep,
@@ -1919,7 +1919,7 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
+        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) {
         use crate::cross_domain::external::bitvm_covenant::{
             encode_bitvm_evidence, evaluate_chunk_transition, hash_trace_merkle_node,
@@ -2145,7 +2145,7 @@ mod tests {
             TendermintCommitEvidence, TendermintLightParams, TendermintMisbehaviour,
             TendermintSignature, TendermintValidator, TrustedTendermintState,
         };
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
         let poster = addr(0x31);
         let challenger = addr(0x32);
@@ -2158,11 +2158,11 @@ mod tests {
 
         // --- 1. Bullshark DAG-BFT double-certification equivocation ---
         let dag_net = "bullshark-fault-testnet";
-        let keys: Vec<(KeyPair, PqKeyPair)> = (0..4)
+        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..4)
             .map(|_| {
                 (
                     KeyPair::generate().expect("ed25519 key"),
-                    PqKeyPair::generate(),
+                    DisabledSignatureProfile::generate(),
                 )
             })
             .collect();

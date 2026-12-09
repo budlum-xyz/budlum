@@ -106,9 +106,7 @@
 //! with their units attached. The judgement is the reader's, and the numbers it
 //! needs are in [`profile`].
 
-pub mod algorand_stateproof;
 pub mod aptos_jolteon_bft;
-pub mod arweave_spora;
 pub mod auxpow_pop;
 pub mod babylon_eots;
 pub mod based_preconf;
@@ -121,7 +119,6 @@ pub mod dag_bft;
 pub mod domain_bridge;
 pub mod ethereum;
 pub mod ethereum_ssz;
-pub mod evm_hybrid;
 pub mod external_tx;
 pub mod falsity;
 pub mod ghostdag;
@@ -150,23 +147,17 @@ pub mod solana_tower_bft;
 pub mod spec;
 pub mod stark_validity_rollup;
 pub mod stellar_fba;
-pub mod symbiotic_vault;
 pub mod tendermint;
 pub mod ton_catchain;
 pub mod versioning;
 pub mod zkvm_proof;
 
-pub use algorand_stateproof::{
-    advance_algorand_verifier, verify_algorand_equivocation, AlgorandStateProofAdapter,
-    AlgorandStateProofMessage, PinnedAlgorandVerifier,
-};
 pub use aptos_jolteon_bft::{
     encode_jolteon_evidence, jolteon_tc_sign_bytes, jolteon_vote_sign_bytes,
     verify_jolteon_equivocation, AptosJolteonAdapter, JolteonBlock, JolteonEquivocationProof,
     JolteonQuorumCert, JolteonTimeoutCert, JolteonTwoChainEvidence, JolteonValidator,
     JolteonValidatorSig, PinnedJolteonEpochState, APTOS_JOLTEON_ADAPTER_NAME,
 };
-pub use arweave_spora::{ArweaveSpOraAdapter, ArweaveSpOraEvidence};
 pub use auxpow_pop::{
     AuxPowPopAdapter, PinnedAuxPowAnchor, PopAnchorSigner, PopEquivocationProof, U256Bytes,
 };
@@ -210,13 +201,6 @@ pub use ethereum::{
     SyncCommitteeUpdate, BITVECTOR_BYTES, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, SLOTS_PER_EPOCH,
     SYNC_COMMITTEE_SIZE,
 };
-pub use evm_hybrid::{
-    plan_from_observations, plan_verification, EvmGasSchedule, EvmHybridProof, EvmPlanError,
-    EvmPrecompiles, EvmVerificationMode, EvmVerificationPlan, MessageBinding, MlDsaVariant,
-    PrecompileObservation, BLS_G1_ADD_ADDRESS, BLS_G1_MSM_ADDRESS, BLS_G2_ADD_ADDRESS,
-    BLS_G2_MSM_ADDRESS, BLS_MAP_FP2_TO_G2_ADDRESS, BLS_MAP_FP_TO_G1_ADDRESS, BLS_PAIRING_ADDRESS,
-    MAX_ML_DSA_FIELD_BYTES, ML_DSA_ETH_ADDRESS, ML_DSA_FIPS_ADDRESS,
-};
 pub use external_tx::{
     execute_external_domain_tx, CommitteeRotationProof, ExternalDomainTx, ExternalDomainTxContext,
     ExternalDomainTxError, ObjectiveFaultProof,
@@ -232,9 +216,8 @@ pub use heterogeneous_multiprover::{
     RollupBatchClaim, StarkProverLeg,
 };
 pub use honeybadger_bft::{
-    acs_certificate_digest, derive_acs_roots, encode_honeybadger_evidence, required_acs_count,
-    verify_rbc_equivocation, AcsValidatorVote, HoneyBadgerBftAdapter, HoneyBadgerEvidence,
-    HoneyBadgerValidator, PinnedHoneyBadgerCommittee, RbcBatchContribution, RbcEquivocationProof,
+    verify_rbc_equivocation, HoneyBadgerBftAdapter, HoneyBadgerValidator,
+    PinnedHoneyBadgerCommittee, RbcEquivocationProof,
 };
 pub use hotstuff::{
     verify_hotstuff_equivocation, verify_hotstuff_timeout_certificate, HotStuffEquivocationProof,
@@ -316,7 +299,6 @@ pub use stark_validity_rollup::{
     StarkRollupEvidence, StarkValidityRollupAdapter,
 };
 pub use stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode, StellarScpAdapter};
-pub use symbiotic_vault::{SymbioticVaultAdapter, SymbioticVaultEvidence};
 pub use tendermint::{
     quorum_threshold, validator_address_of, validator_set_commitment, validator_set_hash,
     vote_sign_bytes, PinnedTendermintAnchor, TendermintCommitEvidence, TendermintFinalityAdapter,

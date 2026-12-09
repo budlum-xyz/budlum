@@ -14,7 +14,7 @@
 //!    l2_sequence, proposer, timestamp_secs, pre_state_root, state_root,
 //!    tx_root, event_root, il_root, l1_anchor_root)`, and `proposer` is an
 //!    active bonded committee member carrying a valid signature (plus mandatory
-//!    ML-DSA-65 co-signature when `pq_pubkey` is registered).
+//!    disabled signature profile co-signature when `pq_pubkey` is registered).
 //! 2. **Shared-sequencer preconfer quorum**: distinct committee validators
 //!    with combined stake strictly greater than `2/3 * S` sign the canonical
 //!    preconfirmation certificate binding `batch.digest` to `(l1_slot,
@@ -30,7 +30,7 @@
 //!    than `2/3 * S` committee stake certifies that `batch.digest` settled in
 //!    `l1_anchor_root` at `l1_anchor_slot`.
 //! 5. **Hybrid post-quantum non-downgrade**: every validator carrying a
-//!    non-empty ML-DSA-65 public key MUST attach a valid ML-DSA-65 signature
+//!    non-empty disabled signature profile public key MUST attach a valid disabled signature profile signature
 //!    under [`crate::crypto::ctx::CROSS_DOMAIN_V1`]; stripping the PQ half is
 //!    unconditionally refused.
 //!
@@ -76,9 +76,9 @@ pub struct BasedPreconfValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable voting weight denominated in L1 restaked / bonded units.
     pub voting_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, every proposal,
+    /// Optional disabled signature profile public key; when non-empty, every proposal,
     /// preconfirmation, FOCIL vote, and L1 settlement signature MUST carry a
-    /// valid ML-DSA-65 co-signature.
+    /// valid disabled signature profile co-signature.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -126,7 +126,7 @@ impl PinnedBasedPreconfCommittee {
         acc
     }
 
-    /// Return the slashable voting weight and whether an ML-DSA-65 co-signing
+    /// Return the slashable voting weight and whether an disabled signature profile co-signing
     /// key is bound for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -149,7 +149,7 @@ pub struct BasedSig {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is configured.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -432,17 +432,19 @@ fn verify_validator_sig(
     } else {
         if pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("missing mandatory ML-DSA-65 co-signature on {what}"),
+                what: format!(
+                    "missing mandatory disabled signature profile co-signature on {what}"
+                ),
             });
         }
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &member.pq_pubkey,
             crate::crypto::ctx::CROSS_DOMAIN_V1,
             msg,
             pq_sig,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature on {what}"),
+            what: format!("invalid disabled signature profile co-signature on {what}"),
         })?;
         Ok(true)
     }
@@ -584,7 +586,7 @@ fn verify_based_slash_side(
 ///
 /// Returns [`AdapterError`] when the pinned committee is invalid, the epoch
 /// mismatches, the slot or sequence is zero, the batch digests match or are
-/// zero, any signature fails Ed25519 or mandatory ML-DSA-65 verification, or
+/// zero, any signature fails Ed25519 or mandatory disabled signature profile verification, or
 /// no committee member signed both conflicting preconfirmations.
 pub fn verify_based_preconf_equivocation(
     network: &str,
@@ -612,9 +614,11 @@ pub fn verify_based_preconf_equivocation(
             });
         }
         if !member.pq_pubkey.is_empty() {
-            crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &member.pq_pubkey)
+            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &member.pq_pubkey)
                 .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in based-preconf committee".into(),
+                    rule:
+                        "invalid disabled signature profile public key in based-preconf committee"
+                            .into(),
                 })?;
         }
         if committee.insert(member.ed25519_pubkey, member).is_some() {
@@ -769,9 +773,9 @@ impl BasedPreconfAdapter {
                 });
             }
             if !member.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &member.pq_pubkey)
+                crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &member.pq_pubkey)
                     .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "invalid pinned ML-DSA-65 public key in based-preconf committee"
+                        rule: "invalid pinned disabled signature profile public key in based-preconf committee"
                             .into(),
                     })?;
             }
@@ -1013,7 +1017,7 @@ impl BasedPreconfAdapter {
         );
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1072,7 +1076,7 @@ impl ExternalFinalityAdapter for BasedPreconfAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1148,18 +1152,18 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     struct TestSigner {
         ed: KeyPair,
-        pq: Option<PqKeyPair>,
+        pq: Option<DisabledSignatureProfile>,
         weight: u64,
     }
 
     impl TestSigner {
         fn new(seed: u8, weight: u64, with_pq: bool) -> Self {
             let ed = KeyPair::from_seed(&[seed; 32]).unwrap();
-            let pq = with_pq.then(PqKeyPair::generate);
+            let pq = with_pq.then(DisabledSignatureProfile::generate);
             Self { ed, pq, weight }
         }
 
@@ -1301,7 +1305,10 @@ mod tests {
         assert_eq!(att.state_root, [0xBB; 32]);
         assert_eq!(att.attested_event_root, Some([0xCC; 32]));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         let report = admit(&adapter, &policy);
         assert!(
@@ -1328,7 +1335,7 @@ mod tests {
         ));
         bundle.focil_proofs[1].siblings[0] = saved_sib;
 
-        // 2. Stripping mandatory ML-DSA-65 co-signature from any signer fails closed.
+        // 2. Stripping mandatory disabled signature profile co-signature from any signer fails closed.
         let saved_pq = std::mem::take(&mut bundle.preconf_sigs[0].pq_sig);
         ev.payload = encode_based_evidence(&bundle).unwrap();
         assert!(matches!(
@@ -1449,7 +1456,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
             1
         );
 

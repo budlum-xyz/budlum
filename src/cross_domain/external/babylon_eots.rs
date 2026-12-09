@@ -34,7 +34,7 @@
 //!    the anchored tip**. The anchor is the operator's statement of how much
 //!    Bitcoin work exists; a checkpoint inside the confirmation window is not
 //!    buried by it, and is refused rather than graded.
-//! 5. A post-quantum half (ML-DSA-65 over the same message, under the FIPS 204
+//! 5. A post-quantum half (disabled signature profile over the same message, under the FIPS 204
 //!    context [`crate::crypto::ctx::CROSS_DOMAIN_V1`]) is verified whenever it
 //!    is carried, and a caller that requires it
 //!    ([`VerificationPolicy::require_slashable`]) is refused evidence without
@@ -154,7 +154,7 @@ impl EotsPublicKey {
     }
 }
 
-/// The optional post-quantum half of an epoch vote: ML-DSA-65 over the same
+/// The optional post-quantum half of an epoch vote: disabled signature profile over the same
 /// message bytes the EOTS half signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostQuantumHalf {
@@ -182,7 +182,7 @@ pub struct EotsVote {
     pub eots_key: EotsPublicKey,
     /// The 64-byte BIP340 signature over [`epoch_vote_message`].
     pub signature: Vec<u8>,
-    /// The optional ML-DSA-65 half over the same message.
+    /// The optional disabled signature profile half over the same message.
     #[serde(default)]
     pub post_quantum: Option<PostQuantumHalf>,
 }
@@ -597,24 +597,28 @@ impl EotsEvidence {
             }
             if let Some(pq) = &vote.post_quantum {
                 let public_key_len =
-                    crate::crypto::pq::public_key_len(crate::crypto::scheme::SchemeId::ML_DSA_65)
+                    crate::crypto::pq::public_key_len(crate::crypto::scheme::SchemeId::BURNED_0102)
                         .map_err(|e| AdapterError::Unavailable {
-                        reason: format!("the ML-DSA-65 lengths are not available: {e}"),
-                    })?;
+                            reason: format!(
+                                "the disabled signature profile lengths are not available: {e}"
+                            ),
+                        })?;
                 let signature_len =
-                    crate::crypto::pq::signature_len(crate::crypto::scheme::SchemeId::ML_DSA_65)
+                    crate::crypto::pq::signature_len(crate::crypto::scheme::SchemeId::BURNED_0102)
                         .map_err(|e| AdapterError::Unavailable {
-                            reason: format!("the ML-DSA-65 lengths are not available: {e}"),
+                            reason: format!(
+                                "the disabled signature profile lengths are not available: {e}"
+                            ),
                         })?;
                 if pq.public_key.len() != public_key_len {
                     return Err(rule(format!(
-                        "vote {index} carries a {}-byte post-quantum public key, not the {public_key_len} bytes of ML-DSA-65",
+                        "vote {index} carries a {}-byte post-quantum public key, not the {public_key_len} bytes of disabled signature profile",
                         pq.public_key.len()
                     )));
                 }
                 if pq.signature.len() != signature_len {
                     return Err(rule(format!(
-                        "vote {index} carries a {}-byte post-quantum signature, not the {signature_len} bytes of ML-DSA-65",
+                        "vote {index} carries a {}-byte post-quantum signature, not the {signature_len} bytes of disabled signature profile",
                         pq.signature.len()
                     )));
                 }
@@ -658,7 +662,7 @@ pub struct BabylonEotsAdapter {
     /// The EOTS key announced for each epoch, as the pinned registration
     /// recorded it. An epoch nobody announced a key for has no provider.
     epoch_keys: Vec<(u64, EotsPublicKey)>,
-    /// The post-quantum ML-DSA-65 public key announced for each epoch, when
+    /// The post-quantum disabled signature profile public key announced for each epoch, when
     /// the registration pins one.
     epoch_pq_keys: Vec<(u64, Vec<u8>)>,
     /// The anchor, when the operator supplied one.
@@ -703,7 +707,7 @@ impl BabylonEotsAdapter {
         self
     }
 
-    /// Convenience: pin the post-quantum ML-DSA-65 public key announced for `epoch`.
+    /// Convenience: pin the post-quantum disabled signature profile public key announced for `epoch`.
     ///
     /// WIRING: the registration pins the post-quantum announcement table from
     /// the domain record alongside `with_epoch_key`.
@@ -874,18 +878,18 @@ impl BabylonEotsAdapter {
             if let Some(pq) = &vote.post_quantum {
                 let Some(pinned_pq) = self.announced_pq_key(vote.epoch) else {
                     return Err(rule(format!(
-                        "vote {index} carries a post-quantum signature in epoch {}, which has no pinned ML-DSA-65 key",
+                        "vote {index} carries a post-quantum signature in epoch {}, which has no pinned disabled signature profile key",
                         vote.epoch
                     )));
                 };
                 if pq.public_key.as_slice() != pinned_pq {
                     return Err(rule(format!(
-                        "vote {index} carries a post-quantum public key that does not match the pinned epoch {} ML-DSA-65 key",
+                        "vote {index} carries a post-quantum public key that does not match the pinned epoch {} disabled signature profile key",
                         vote.epoch
                     )));
                 }
                 crate::crypto::pq::verify(
-                    crate::crypto::scheme::SchemeId::ML_DSA_65,
+                    crate::crypto::scheme::SchemeId::BURNED_0102,
                     &pq.public_key,
                     &message,
                     crate::crypto::ctx::CROSS_DOMAIN_V1,
@@ -893,7 +897,7 @@ impl BabylonEotsAdapter {
                 )
                 .map_err(|e| AdapterError::Crypto {
                     what: format!(
-                        "vote {index}: the ML-DSA-65 half does not sign the same epoch-vote message as the EOTS half: {e}"
+                        "vote {index}: the disabled signature profile half does not sign the same epoch-vote message as the EOTS half: {e}"
                     ),
                 })?;
             } else {
@@ -1204,7 +1208,7 @@ pub struct PinnedBabylonEots {
     pub anchor: BtcWeakSubjectivityAnchor,
     /// The `(epoch, EOTS key)` table the provider announced.
     pub epoch_keys: Vec<(u64, EotsPublicKey)>,
-    /// The `(epoch, ML-DSA-65 public key)` table, when the provider announced
+    /// The `(epoch, disabled signature profile public key)` table, when the provider announced
     /// post-quantum keys. An epoch may carry an EOTS key without a PQ key; the
     /// reverse is rejected.
     #[serde(default)]
@@ -1551,15 +1555,16 @@ mod tests {
             signing.sign(&message)
         };
         let seed = [0x7Bu8; 32];
-        let public_key = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).expect("ml-dsa-65 key");
+        let public_key = ml_dsa_public_key(SchemeId::BURNED_0102, &seed)
+            .expect("disabled signature profile key");
         let pq_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
+            SchemeId::BURNED_0102,
             &seed,
             &message,
             crate::crypto::ctx::CROSS_DOMAIN_V1,
             &[0x11; 32],
         )
-        .expect("ml-dsa-65 sign");
+        .expect("disabled signature profile sign");
         EotsVote {
             provider,
             chain_id: CHAIN_ID,
@@ -1608,7 +1613,8 @@ mod tests {
     }
 
     fn adapter() -> BabylonEotsAdapter {
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
+        let pq_pk = ml_dsa_public_key(SchemeId::BURNED_0102, &[0x7B; 32])
+            .expect("disabled signature profile key");
         BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
             .with_epoch_key(EPOCH, eots_public_key())
             .with_epoch_pq_key(EPOCH, pq_pk)
@@ -1766,12 +1772,12 @@ mod tests {
                 ..
             }
         ));
-        // An ephemeral unpinned ML-DSA-65 public key on the wire must also be refused.
+        // An ephemeral unpinned disabled signature profile public key on the wire must also be refused.
         let mut unpinned_pq_vote = golden_vote();
         let rogue_seed = [0xFEu8; 32];
-        let rogue_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &rogue_seed).expect("rogue key");
+        let rogue_pk = ml_dsa_public_key(SchemeId::BURNED_0102, &rogue_seed).expect("rogue key");
         let rogue_sig = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
+            SchemeId::BURNED_0102,
             &rogue_seed,
             &vote_message(&unpinned_pq_vote),
             crate::crypto::ctx::CROSS_DOMAIN_V1,
@@ -1792,9 +1798,9 @@ mod tests {
     fn a_post_quantum_half_over_other_bytes_is_refused() {
         let mut vote = golden_vote();
         let seed = [0x7Bu8; 32];
-        let public_key = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).expect("key");
+        let public_key = ml_dsa_public_key(SchemeId::BURNED_0102, &seed).expect("key");
         let other = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
+            SchemeId::BURNED_0102,
             &seed,
             b"a different finality claim",
             crate::crypto::ctx::CROSS_DOMAIN_V1,
@@ -1867,7 +1873,8 @@ mod tests {
     /// pinned, matching `BabylonEotsAdapter::new`'s documented starting state.
     #[test]
     fn an_unanchored_domain_reports_no_bitcoin_weight() {
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
+        let pq_pk = ml_dsa_public_key(SchemeId::BURNED_0102, &[0x7B; 32])
+            .expect("disabled signature profile key");
         let adapter = BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
             .with_epoch_key(EPOCH, eots_public_key())
             .with_epoch_pq_key(EPOCH, pq_pk);
@@ -1996,7 +2003,8 @@ mod tests {
         let mut moved = vote;
         moved.epoch = EPOCH + 1;
         let evidence = envelope(vec![moved]);
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
+        let pq_pk = ml_dsa_public_key(SchemeId::BURNED_0102, &[0x7B; 32])
+            .expect("disabled signature profile key");
         let refused = BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
             .with_epoch_key(EPOCH, eots_public_key())
             .with_epoch_key(EPOCH + 1, eots_public_key())

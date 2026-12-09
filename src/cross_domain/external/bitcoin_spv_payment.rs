@@ -1,5 +1,6 @@
-//! WIRING: unwired - standalone Bitcoin SPV raw-transaction and confirmed-payment
-//! Merkle verifiers await the BTC bridge redemption transaction door.
+//! WIRING: [`verify_spv_raw_tx_inclusion`] opens a Bitcoin echo output
+//! (`crate::settlement::hub_echo`); the confirmed-payment Merkle verifier
+//! awaits the BTC bridge redemption transaction door.
 
 use super::{
     compute_next_work_required_with_limit, median_time_past_floor, meets_target, sha256d,

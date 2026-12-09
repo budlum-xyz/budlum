@@ -11,7 +11,7 @@
 //! proofs are verified exclusively as transparent hash-based STARKs
 //! ([`ProofSystem::Stark`], [`crate::crypto::facts::AssumptionClass::Hash`])
 //! through `bud_proof::DefaultAdapter::verify`, paired with a mandatory
-//! ML-DSA-65 aggregator attestation under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
+//! disabled signature profile aggregator attestation under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! No trusted setup and no elliptic-curve pairing proof system enters the
 //! verification path.
 //!
@@ -37,7 +37,7 @@
 //!    `block_height == tip.blockchain_length`, `final_state_root ==
 //!    tip.snarked_ledger_root`, and `state_writes_digest ==
 //!    tip.protocol_state_hash`.
-//! 6. **Post-quantum ML-DSA-65 binding**: `pinned.aggregator_pq_pubkey` signs
+//! 6. **Post-quantum disabled signature profile binding**: `pinned.aggregator_pq_pubkey` signs
 //!    the canonical binding of `(network, protocol_state_hash,
 //!    public_inputs_hash)` under `CROSS_DOMAIN_V1`.
 //!
@@ -91,14 +91,14 @@ pub struct PinnedSuccinctGenesis {
     pub slots_per_epoch: u64,
     /// Minimum exact-integer Samasika window density required for acceptance.
     pub min_window_density_slots: u64,
-    /// Mandatory ML-DSA-65 public key binding recursive proof relay envelopes.
+    /// Mandatory disabled signature profile public key binding recursive proof relay envelopes.
     pub aggregator_pq_pubkey: Vec<u8>,
 }
 
 impl PinnedSuccinctGenesis {
     /// Canonical length-prefixed SHA3-256 commitment over the pinned genesis
     /// protocol state hash, initial staking ledger root, verified recursive
-    /// step-program hash, Samasika window density parameters, and ML-DSA-65
+    /// step-program hash, Samasika window density parameters, and disabled signature profile
     /// aggregator public key.
     ///
     /// WIRING: checked in constant time by `crate::cross_domain::economic_guard`
@@ -331,7 +331,7 @@ fn decode_recursive_evidence(payload: &[u8]) -> Result<SuccinctRecursiveEvidence
 
 /// External finality adapter verifying constant-size genesis-to-tip recursive
 /// transparent hash-STARK proofs with Ouroboros Samasika window density and
-/// ML-DSA-65 post-quantum binding.
+/// disabled signature profile post-quantum binding.
 pub struct SuccinctRecursiveAdapter {
     network: String,
     pinned: Option<PinnedSuccinctGenesis>,
@@ -388,10 +388,10 @@ impl SuccinctRecursiveAdapter {
                 rule: "pinned Samasika slot geometry is degenerate".into(),
             });
         }
-        crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &pinned.aggregator_pq_pubkey)
+        crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &pinned.aggregator_pq_pubkey)
             .map_err(|_| AdapterError::ConsensusRule {
-            rule: "pinned succinct aggregator_pq_pubkey is not a valid ML-DSA-65 key".into(),
-        })?;
+                rule: "pinned succinct aggregator_pq_pubkey is not a valid disabled signature profile key".into(),
+            })?;
         Ok(())
     }
 
@@ -623,10 +623,12 @@ impl SuccinctRecursiveAdapter {
             what: format!("recursive transparent STARK verification failed: {e:?}"),
         })?;
 
-        // Mandatory ML-DSA-65 post-quantum attestation binding proof to network and genesis.
+        // Mandatory disabled signature profile post-quantum attestation binding proof to network and genesis.
         if decoded.aggregator_pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: "missing mandatory ML-DSA-65 recursive attestation signature".into(),
+                what:
+                    "missing mandatory disabled signature profile recursive attestation signature"
+                        .into(),
             });
         }
         let pq_msg = recursive_attest_sign_bytes(
@@ -635,14 +637,15 @@ impl SuccinctRecursiveAdapter {
             &tip.protocol_state_hash,
             &decoded.envelope.public_inputs_hash,
         );
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &pinned.aggregator_pq_pubkey,
             crate::crypto::ctx::CROSS_DOMAIN_V1,
             &pq_msg,
             &decoded.aggregator_pq_sig,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: "invalid ML-DSA-65 signature on recursive STARK attestation".into(),
+            what: "invalid disabled signature profile signature on recursive STARK attestation"
+                .into(),
         })?;
 
         Ok(FinalityAttestation {
@@ -696,7 +699,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let att = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
-        observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         Ok(att)
     }
 
@@ -745,7 +748,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
                 expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
             },
             FaultProbe {
-                name: "refuses corrupted ML-DSA-65 aggregator attestation".into(),
+                name: "refuses corrupted disabled signature profile aggregator attestation".into(),
                 patch: BytePatch::InPayload {
                     offset: sig_tail,
                     bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
@@ -771,7 +774,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::PqKeyPair;
+    use crate::crypto::primitives::DisabledSignatureProfile;
     use bud_proof::ProverAdapter;
 
     fn recursive_step_program() -> Vec<u64> {
@@ -781,15 +784,15 @@ mod tests {
 
     fn build_succinct_fixture(
         snarked_root: Hash32,
-        existing_pq: Option<PqKeyPair>,
+        existing_pq: Option<DisabledSignatureProfile>,
     ) -> (
         PinnedSuccinctGenesis,
-        PqKeyPair,
+        DisabledSignatureProfile,
         SuccinctRecursiveEvidence,
         RawConsensusEvidence,
     ) {
         let net = "mina-stark-1";
-        let pq = existing_pq.unwrap_or_else(PqKeyPair::generate);
+        let pq = existing_pq.unwrap_or_else(DisabledSignatureProfile::generate);
         let program = recursive_step_program();
         let prog_hash = bud_proof::canonical_set::program_hash_of(&program);
         let genesis_hash = [0x11; 32];
@@ -942,10 +945,13 @@ mod tests {
                 ..
             }
         ));
-        // Pure post-quantum path: only Hash-STARK + ML-DSA-65 observed, zero classical curves.
+        // Pure post-quantum path: only Hash-STARK + disabled signature profile observed, zero classical curves.
         assert_eq!(facts.observed().len(), 2);
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         let report = admit(&adapter, &policy);
         assert!(

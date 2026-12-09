@@ -28,8 +28,8 @@
 //!    validator keys.
 //! 4. **Supermajority & mandatory PQ co-signing.** Distinct committee stakes
 //!    are summed in `u128` (`signed * 3 > total * 2`), duplicate voters are
-//!    refused, and any validator with a pinned FIPS 204 `ML-DSA-65` public key
-//!    must supply a valid `CROSS_DOMAIN_V1`-bound co-signature; `ML-DSA-65` is
+//!    refused, and any validator with a pinned FIPS 204 `disabled signature profile` public key
+//!    must supply a valid `CROSS_DOMAIN_V1`-bound co-signature; `disabled signature profile` is
 //!    reported as the observed scheme only when **both** the source and target
 //!    quorums are 100% PQ-co-signed.
 //!
@@ -78,7 +78,7 @@ pub struct FfgValidator {
     pub pubkey: [u8; 32],
     /// Active stake in the remote chain's smallest unit (`> 0`).
     pub stake: u64,
-    /// Enrolled FIPS 204 `ML-DSA-65` public key (`1952` bytes when non-empty).
+    /// Enrolled public key for the disabled signature profile, when present.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -99,7 +99,7 @@ impl PinnedFfgCommittee {
     ///
     /// Returns [`AdapterError::ConsensusRule`] for `epoch == 0`, an empty or
     /// oversized set, a zero key, zero stake, a duplicate key, or a malformed
-    /// `ML-DSA-65` public key.
+    /// `disabled signature profile` public key.
     pub fn new(epoch: u64, mut validators: Vec<FfgValidator>) -> Result<Self, AdapterError> {
         if epoch == 0 {
             return Err(AdapterError::ConsensusRule {
@@ -128,11 +128,14 @@ impl PinnedFfgCommittee {
                 });
             }
             if !member.pq_pubkey.is_empty() {
-                crate::crypto::primitives::PqKeyPair::validate_public_key(&member.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "a pinned member carries a malformed ML-DSA-65 public key"
+                crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                    &member.pq_pubkey,
+                )
+                .map_err(|_| AdapterError::ConsensusRule {
+                    rule:
+                        "a pinned member carries a malformed disabled signature profile public key"
                             .to_string(),
-                    })?;
+                })?;
             }
         }
         Ok(Self { epoch, validators })
@@ -180,7 +183,7 @@ pub struct FfgVote {
     pub target_root: [u8; 32],
     /// Ed25519 signature over [`Self::digest`].
     pub signature: Vec<u8>,
-    /// Optional `ML-DSA-65` co-signature over [`Self::digest`].
+    /// Optional `disabled signature profile` co-signature over [`Self::digest`].
     #[serde(default)]
     pub pq_signature: Vec<u8>,
 }
@@ -238,17 +241,19 @@ fn verify_single_vote_crypto(
     } else {
         if vote.pq_signature.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("a {label} vote is missing its ML-DSA-65 co-signature"),
+                what: format!(
+                    "a {label} vote is missing its disabled signature profile co-signature"
+                ),
             });
         }
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &member.pq_pubkey,
             ctx::CROSS_DOMAIN_V1,
             &digest,
             &vote.pq_signature,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature in a {label} vote"),
+            what: format!("invalid disabled signature profile co-signature in a {label} vote"),
         })?;
         Ok(true)
     }
@@ -757,7 +762,7 @@ impl CasperFfgAdapter {
             min_signers_for_quorum(committee.validators.iter().map(|v| v.stake), total_stake);
         let both_quorums_pq = source_all_pq && target_all_pq;
         let scheme = if both_quorums_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -812,7 +817,7 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
         let (attestation, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(attestation)
     }
@@ -920,7 +925,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     const NETWORK: &str = "budlum-ffg";
     const SOURCE_EPOCH: u64 = 10;
@@ -932,7 +937,7 @@ mod tests {
     struct Signer {
         key: KeyPair,
         pubkey: [u8; 32],
-        pq: Option<PqKeyPair>,
+        pq: Option<DisabledSignatureProfile>,
     }
 
     fn signers() -> (Vec<Signer>, PinnedFfgCommittee) {
@@ -1453,7 +1458,7 @@ mod tests {
         for seed in 1u8..=4 {
             let key = KeyPair::from_seed(&[seed; 32]).expect("ed25519");
             let pubkey = key.public_key_bytes();
-            let pq = PqKeyPair::generate();
+            let pq = DisabledSignatureProfile::generate();
             members.push(FfgValidator {
                 pubkey,
                 stake: 100,
@@ -1474,7 +1479,7 @@ mod tests {
             .expect("hybrid verify");
         assert_eq!(
             att.security.observed_scheme(),
-            Some(ObservedScheme::Scheme(SchemeId::ML_DSA_65))
+            Some(ObservedScheme::Scheme(SchemeId::BURNED_0102))
         );
 
         let mut parsed = parse_payload(&ev.payload).expect("parse");

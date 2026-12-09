@@ -24,7 +24,7 @@
 //!
 //! Any view gap (`v_1 != v_0 + 1` or `v_2 != v_1 + 1`), broken parent link,
 //! mismatched epoch, non-canonical self-derived block digest, duplicate signer,
-//! non-member signer, sub-supermajority stake, or stripped ML-DSA-65
+//! non-member signer, sub-supermajority stake, or stripped disabled signature profile
 //! co-signature on a PQ-enrolled validator causes fail-closed rejection.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
@@ -61,8 +61,8 @@ pub struct HotStuffValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero bonded voting weight.
     pub voting_weight: u64,
-    /// Optional ML-DSA-65 post-quantum public key; when non-empty, every QC
-    /// signature from this validator MUST include a valid ML-DSA-65
+    /// Optional disabled signature profile post-quantum public key; when non-empty, every QC
+    /// signature from this validator MUST include a valid disabled signature profile
     /// co-signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -258,18 +258,20 @@ fn verify_single_qc(
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
                     what: format!(
-                        "missing mandatory ML-DSA-65 co-signature in HotStuff {phase} QC"
+                        "missing mandatory disabled signature profile co-signature in HotStuff {phase} QC"
                     ),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &vote_digest,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in HotStuff {phase} QC"),
+                what: format!(
+                    "invalid disabled signature profile co-signature in HotStuff {phase} QC"
+                ),
             })?;
         }
         signed_stake = signed_stake
@@ -322,7 +324,7 @@ pub struct HotStuffTimeoutVote {
     pub high_qc_view: u64,
     /// Ed25519 signature over `hotstuff_timeout_sign_bytes`.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when the validator enrolled a PQ key.
+    /// Mandatory disabled signature profile co-signature when the validator enrolled a PQ key.
     pub pq_sig: Vec<u8>,
 }
 
@@ -358,11 +360,13 @@ pub(super) fn validate_pinned_committee(
             });
         }
         if !member.pq_pubkey.is_empty() {
-            crate::crypto::primitives::PqKeyPair::validate_public_key(&member.pq_pubkey).map_err(
-                |_| AdapterError::Crypto {
-                    what: "invalid ML-DSA-65 public key in pinned HotStuff committee".into(),
-                },
-            )?;
+            crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                &member.pq_pubkey,
+            )
+            .map_err(|_| AdapterError::Crypto {
+                what: "invalid disabled signature profile public key in pinned HotStuff committee"
+                    .into(),
+            })?;
         }
         if member_map.insert(member.ed25519_pubkey, member).is_some() {
             return Err(AdapterError::ConsensusRule {
@@ -612,7 +616,7 @@ impl HotStuffThreeChainAdapter {
         let required_signers =
             min_signers_for_quorum(pinned.members.iter().map(|m| m.voting_weight), total_stake);
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -667,7 +671,7 @@ impl ExternalFinalityAdapter for HotStuffThreeChainAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -743,7 +747,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     fn make_block(
         network: &str,
@@ -772,7 +776,7 @@ mod tests {
     fn sign_qc(
         network: &str,
         blk: &HotStuffBlock,
-        keys: &[(KeyPair, PqKeyPair)],
+        keys: &[(KeyPair, DisabledSignatureProfile)],
         count: usize,
     ) -> HotStuffQc {
         let msg = hotstuff_vote_sign_bytes(network, blk.epoch, blk.view, &blk.block_hash);
@@ -797,7 +801,7 @@ mod tests {
 
     fn hotstuff_fixture() -> (
         PinnedHotStuffCommittee,
-        Vec<(KeyPair, PqKeyPair)>,
+        Vec<(KeyPair, DisabledSignatureProfile)>,
         HotStuffThreeChainEvidence,
         RawConsensusEvidence,
     ) {
@@ -810,7 +814,7 @@ mod tests {
         submitter: Address,
     ) -> (
         PinnedHotStuffCommittee,
-        Vec<(KeyPair, PqKeyPair)>,
+        Vec<(KeyPair, DisabledSignatureProfile)>,
         RawConsensusEvidence,
     ) {
         let (committee, keys, _bundle, ev) = hotstuff_fixture_for(network, epoch, submitter);
@@ -823,7 +827,7 @@ mod tests {
         submitter: Address,
     ) -> (
         PinnedHotStuffCommittee,
-        Vec<(KeyPair, PqKeyPair)>,
+        Vec<(KeyPair, DisabledSignatureProfile)>,
         HotStuffThreeChainEvidence,
         RawConsensusEvidence,
     ) {
@@ -831,7 +835,7 @@ mod tests {
         let mut members = Vec::new();
         for _ in 0..4 {
             let ek = KeyPair::generate().expect("ed25519 keypair");
-            let pk = PqKeyPair::generate();
+            let pk = DisabledSignatureProfile::generate();
             members.push(HotStuffValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
@@ -890,7 +894,7 @@ mod tests {
         block_hash_a: Hash32,
         block_hash_b: Hash32,
         culprit_ed: &KeyPair,
-        culprit_pq: &PqKeyPair,
+        culprit_pq: &DisabledSignatureProfile,
     ) -> HotStuffEquivocationProof {
         let ma = hotstuff_vote_sign_bytes(network, epoch, view, &block_hash_a);
         let mb = hotstuff_vote_sign_bytes(network, epoch, view, &block_hash_b);
@@ -942,7 +946,10 @@ mod tests {
             att.attested_block_hash,
             Some(bundle.prepare_block.block_hash)
         );
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         // 1. Forgery: non-consecutive view gap (40, 41, 43) breaks the 3-chain lock rule.
         let mut gapped = bundle.clone();
@@ -994,7 +1001,7 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // 4. Forgery: stripping ML-DSA-65 co-signature on a PQ-enrolled validator.
+        // 4. Forgery: stripping disabled signature profile co-signature on a PQ-enrolled validator.
         let mut stripped_pq = bundle;
         stripped_pq.commit_qc.signatures[0].pq_sig.clear();
         let mut stripped_ev = golden;
@@ -1007,8 +1014,13 @@ mod tests {
 
     #[test]
     fn hotstuff_verifies_pacemaker_timeout_certificate_and_double_vote_equivocation() {
-        let keys: Vec<(KeyPair, PqKeyPair)> = (0..4)
-            .map(|_| (KeyPair::generate().unwrap(), PqKeyPair::generate()))
+        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..4)
+            .map(|_| {
+                (
+                    KeyPair::generate().unwrap(),
+                    DisabledSignatureProfile::generate(),
+                )
+            })
             .collect();
         let pinned = PinnedHotStuffCommittee {
             epoch: 7,
@@ -1059,7 +1071,7 @@ mod tests {
         ));
 
         // 2. Slashable same-view double-vote equivocation extracts exact culprit & weight,
-        //    and refuses classical-only framing lacking ML-DSA-65 co-signature.
+        //    and refuses classical-only framing lacking disabled signature profile co-signature.
         let (culprit_ed, culprit_pq) = &keys[1];
         let ha = [0xA1; 32];
         let hb = [0xB2; 32];
@@ -1094,7 +1106,7 @@ mod tests {
         framed.vote_b.pq_sig.clear();
         assert!(matches!(
             verify_hotstuff_equivocation("aptos-jolteon-1", &pinned, &framed),
-            Err(AdapterError::Crypto { ref what }) if what.contains("ML-DSA-65")
+            Err(AdapterError::Crypto { ref what }) if what.contains("disabled signature profile")
         ));
     }
 

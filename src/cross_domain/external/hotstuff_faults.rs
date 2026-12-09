@@ -20,7 +20,7 @@ use crate::cross_domain::external::spec::AdapterError;
 /// # Errors
 ///
 /// Returns [`AdapterError`] if `network` is blank, epoch, view, committee bounds,
-/// signer uniqueness, Ed25519 or ML-DSA-65 signatures, `max_high_qc_view`, or
+/// signer uniqueness, Ed25519 or disabled signature profile signatures, `max_high_qc_view`, or
 /// the strict 2/3 stake threshold fail.
 ///
 /// Convenience: exposed for `HotStuff` view-change safety auditing and bridges.
@@ -84,17 +84,19 @@ pub fn verify_hotstuff_timeout_certificate(
         } else {
             if v.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 co-signature in HotStuff TC".into(),
+                    what:
+                        "missing mandatory disabled signature profile co-signature in HotStuff TC"
+                            .into(),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &digest,
                 &v.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in HotStuff TC".into(),
+                what: "invalid disabled signature profile co-signature in HotStuff TC".into(),
             })?;
         }
         observed_max_high_qc = observed_max_high_qc.max(v.high_qc_view);
@@ -138,7 +140,7 @@ pub struct HotStuffEquivocationProof {
     pub vote_b: HotStuffVoteSig,
 }
 
-/// Verify a `HotStuffEquivocationProof` (including mandatory ML-DSA-65 co-sigs
+/// Verify a `HotStuffEquivocationProof` (including mandatory disabled signature profile co-sigs
 /// so a classical forgery cannot frame a PQ-enrolled validator) and return the
 /// slashable `(validator_pubkey, voting_weight)`.
 ///
@@ -147,7 +149,7 @@ pub struct HotStuffEquivocationProof {
 /// Returns [`AdapterError`] if `network` is blank, the committee violates
 /// bounds/uniqueness, the proof epoch mismatches `pinned`, block hashes are
 /// zero or equal, votes are from different or unknown signers, or any Ed25519
-/// or ML-DSA-65 signature check fails.
+/// or disabled signature profile signature check fails.
 ///
 /// Convenience: exposed for `HotStuff` slashing and `ConsensusSentry` freeze hooks.
 pub fn verify_hotstuff_equivocation(
@@ -209,18 +211,19 @@ pub fn verify_hotstuff_equivocation(
         if !member.pq_pubkey.is_empty() {
             if vote.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 co-signature in HotStuff equivocation"
+                    what: "missing mandatory disabled signature profile co-signature in HotStuff equivocation"
                         .into(),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &msg,
                 &vote.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in HotStuff equivocation".into(),
+                what: "invalid disabled signature profile co-signature in HotStuff equivocation"
+                    .into(),
             })?;
         }
     }
@@ -233,12 +236,12 @@ mod tests {
     use super::super::{HotStuffTimeoutVote, HotStuffValidator, MAX_HOTSTUFF_COMMITTEE};
     use super::*;
     use crate::crypto::ctx;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     #[test]
     fn hotstuff_faults_reject_duplicate_committee_pubkeys_and_empty_network() {
         let ed = KeyPair::from_seed(&[0x41; 32]).expect("ed");
-        let pq = PqKeyPair::generate();
+        let pq = DisabledSignatureProfile::generate();
         let pub_ed = ed.public_key_bytes();
         let pub_pq = pq.public_key_bytes().to_vec();
 
@@ -368,7 +371,7 @@ mod tests {
 
     fn assert_blank_network_and_bad_pq_rejected(
         ed: &KeyPair,
-        pq: &PqKeyPair,
+        pq: &DisabledSignatureProfile,
         pub_ed: [u8; 32],
         pub_pq: Vec<u8>,
     ) {
