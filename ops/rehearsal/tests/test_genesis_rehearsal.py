@@ -84,7 +84,7 @@ FAKE_BUD = textwrap.dedent(
     elif mutation == "key":
         genesis["validator_consensus_keys"][0]["registration"]["bls_public_key"][0] ^= 1
     elif mutation == "bool-byte":
-        genesis["validator_consensus_keys"][0]["registration"]["vrf_public_key"][0] = True
+        genesis["validator_consensus_keys"][0]["registration"]["leader_commitment"]["commitment"][0] = True
     elif mutation == "reorder":
         genesis["validators"].reverse()
         genesis["validator_consensus_keys"].reverse()
@@ -100,7 +100,7 @@ def public_record(index):
         "validator": f"{index + 1:064x}",
         "registration": {
             "scheme_id": BLS_SCHEME,
-            "vrf_public_key": [byte] * 32,
+            "leader_commitment": {"commitment": [byte] * 32, "length": 64},
             "bls_public_key": [byte] * 96,
             "pop_signature": [byte] * 48,
             "pq_public_key": [byte] * 1952,
