@@ -85,8 +85,7 @@ async fn test_p2p_topology_latency_drift_simulation() {
     // (deterministic genesis, no txs), so their states and header summaries
     // Are identical.
     let mut shadow = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-    let Some((mut future_block, _)) = shadow.produce_block(crate::core::address::Address::zero())
-    else {
+    let Some(mut future_block) = shadow.produce_block(crate::core::address::Address::zero()) else {
         panic!("shadow block production failed");
     };
     future_block.timestamp = now + 5000;
@@ -112,8 +111,7 @@ async fn test_p2p_topology_latency_drift_simulation() {
     // Timestamp is a deterministic constant (GENESIS_TIMESTAMP == 0), so
     // "older than genesis" is not representable; regressing against the tip
     // Exercises the same monotonicity guard.
-    let Some((mut past_block, _)) = shadow.produce_block(crate::core::address::Address::zero())
-    else {
+    let Some(mut past_block) = shadow.produce_block(crate::core::address::Address::zero()) else {
         panic!("shadow block production failed");
     };
     past_block.timestamp = future_ts - 1000;

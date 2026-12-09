@@ -42,8 +42,8 @@ fn model_and_request(requester: Address) -> (AiModelSpec, AiInferenceRequest) {
         deadline_block: 100,
         effort: crate::ai_inference::effort::EffortTier::default(),
         perception: Some(crate::ai_inference::perception::PerceptionRequest {
-            asset_id: crate::pollen::AssetId([0xAB; 32]),
-            content_id: crate::storage::content_id::ContentId([0xBC; 32]),
+            asset_id: crate::data_market::AssetId([0xAB; 32]),
+            content_id: crate::bud::ContentId::from_public_digest([0xBC; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }),
@@ -611,7 +611,7 @@ fn finalized_ai_output_is_bridged_to_socialfi_nft() {
 
     // Proof of the bridge: the ContentId of the output is registered as an NFT
     // belonging to the requester (WIRING: wired).
-    let cid = crate::storage::content_id::ContentId::of(&output);
+    let cid = crate::bud::ContentId::public(&output);
     let bridged = state
         .nft_registry
         .nfts
@@ -625,7 +625,8 @@ fn finalized_ai_output_is_bridged_to_socialfi_nft() {
     // Proof of the reverse direction (the Pollen bridge): the same output is
     // registered as a DataAsset, the manifest of its owner, readable through the
     // grant mechanism.
-    let asset_id = crate::pollen::data_rights::DataAsset::derive_id(&requester, &cid, &commitment);
+    let asset_id =
+        crate::data_market::data_rights::DataAsset::derive_id(&requester, &cid, &commitment);
     assert!(
         state.marketplace.data_assets.contains_key(&asset_id),
         "finalized output must be registered as a Pollen DataAsset"

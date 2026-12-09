@@ -190,10 +190,6 @@ mod tests {
     fn every_libp2p_dependency_is_published_and_patched() {
         for (name, manifest) in [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
-            (
-                "budzero/bud-node/Cargo.toml",
-                include_str!("../../budzero/bud-node/Cargo.toml"),
-            ),
             ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
         ] {
             let dep = manifest
@@ -618,9 +614,9 @@ mod tests {
                 include_str!("../ai/types.rs"),
             ),
             (
-                "pollen/data_rights.rs",
+                "data_market/data_rights.rs",
                 "signing_hash",
-                include_str!("../pollen/data_rights.rs"),
+                include_str!("../data_market/data_rights.rs"),
             ),
         ] {
             let definition = format!("fn {digest}");
