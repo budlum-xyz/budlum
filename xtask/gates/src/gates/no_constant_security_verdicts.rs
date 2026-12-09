@@ -52,7 +52,7 @@ const VERDICT_TOKENS: &[&str] = &[
 const ALLOWED: &[(&str, &str, &str)] = &[];
 
 /// Source trees whose non-test code is scanned.
-const ROOTS: &[&str] = &["src", "bud/src"];
+const ROOTS: &[&str] = &["src"];
 
 /// Workspace members that carry a `src` tree: `crates/*/src` and `budzero/*/src`.
 const MEMBER_PARENTS: &[&str] = &["crates", "budzero"];
@@ -189,34 +189,51 @@ fn scan_source(rel: &str, text: &str) -> Result<(usize, Vec<String>), String> {
     Ok((finder.functions, finder.findings))
 }
 
-fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(read) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let read = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut entries = Vec::new();
+    for entry in read {
+        entries.push(entry.map_err(|e| format!("cannot read an entry of {}: {e}", dir.display()))?);
+    }
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if kind.is_dir() {
             if name != "tests" && name != "target" {
-                collect_rs(&path, out);
+                collect_rs(&path, out)?;
             }
         } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
-fn source_roots(root: &Path) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = ROOTS.iter().map(|r| root.join(r)).collect();
+/// The source trees to scan.
+///
+/// # Errors
+///
+/// A named root or member parent that does not exist or cannot be read: a
+/// scan over a missing tree finds nothing and would report success.
+fn source_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for r in ROOTS {
+        let dir = root.join(r);
+        if !dir.is_dir() {
+            return Err(format!(
+                "the scan root {r} does not exist under {}",
+                root.display()
+            ));
+        }
+        roots.push(dir);
+    }
     for parent in MEMBER_PARENTS {
-        let Ok(read) = fs::read_dir(root.join(parent)) else {
-            continue;
-        };
+        let read = fs::read_dir(root.join(parent))
+            .map_err(|e| format!("cannot read the member parent {parent}: {e}"))?;
         let mut members: Vec<_> = read.filter_map(Result::ok).collect();
         members.sort_by_key(fs::DirEntry::file_name);
         for member in members {
@@ -226,7 +243,7 @@ fn source_roots(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    roots
+    Ok(roots)
 }
 
 /// # Errors
@@ -235,8 +252,8 @@ fn source_roots(root: &Path) -> Vec<PathBuf> {
 /// parse, or a scan that saw too few functions to mean anything.
 pub fn run(root: &Path) -> Result<String, String> {
     let mut files = Vec::new();
-    for src in source_roots(root) {
-        collect_rs(&src, &mut files);
+    for src in source_roots(root)? {
+        collect_rs(&src, &mut files)?;
     }
     let mut functions = 0usize;
     let mut findings = Vec::new();
@@ -325,8 +342,21 @@ pub fn self_test() -> Result<String, String> {
     if count != 2 {
         return Err(format!("canary: counted {count} functions, expected 2"));
     }
+    // A tree without one of the scan roots is refused, not reported clean.
+    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-verdict-roots")?;
+    let missing = run(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    match missing {
+        Err(e) if e.contains("scan root") || e.contains("member parent") => {}
+        Err(e) => {
+            return Err(format!(
+                "canary: a missing root failed for another reason: {e}"
+            ))
+        }
+        Ok(_) => return Err(String::from("canary: a tree with no scan root passed")),
+    }
     Ok(format!(
         "no-constant-security-verdicts self-test ok: {} cases",
-        cases.len() + 1
+        cases.len() + 2
     ))
 }

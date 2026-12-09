@@ -18,7 +18,7 @@ const REQUIRED_NIGHTLY: &[&str] = &[
     ".github/workflows/kani-slow.yml",
     ".github/workflows/air-mutants-nightly.yml",
     ".github/workflows/miri.yml",
-    ".github/workflows/conformance-nightly.yml",
+    ".github/workflows/conformance-weekly.yml",
     ".github/workflows/churn-nightly.yml",
 ];
 

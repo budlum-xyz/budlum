@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 const METRICS_PATH: &str = "src/core/metrics.rs";
 
 /// Roots that hold production code.
-const PROD_ROOTS: &[&str] = &["src", "bud", "crates", "budzero"];
+const PROD_ROOTS: &[&str] = &["src", "crates", "budzero"];
 
 /// Directories that are never production, wherever they appear.
 const SKIP_DIRS: &[&str] = &[
