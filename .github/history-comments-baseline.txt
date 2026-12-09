@@ -12,7 +12,7 @@
 # Format: <path>\t<lines>
 .github/codeql/codeql-config.yml	1
 .github/workflows/binary-size-nightly.yml	1
-.github/workflows/ci.yml	10
+.github/workflows/ci.yml	8
 .github/workflows/code-scanning-sarif.yml	2
 .github/workflows/determinism.yml	1
 .github/workflows/extra-tooling.yml	9
@@ -69,9 +69,9 @@ crates/ai-inference/crates/ai-ops/src/main.rs	1
 crates/ai-inference/crates/ai-serve/src/config.rs	1
 crates/ai-inference/crates/ai-serve/src/fee_scenario.rs	2
 crates/ai-inference/crates/ai-tune/src/eval.rs	2
-crates/bpqs/examples/dudect_poseidon2.rs	1
-crates/bpqs/src/poseidon2.rs	1
 crates/bud-codec/src/lib.rs	2
+crates/budl/src/error.rs	1
+crates/budl/src/seed.rs	1
 crates/budlum-explorer/src/arweave.rs	1
 crates/budlum-explorer/src/evm_audit.rs	1
 crates/budlum-explorer/src/fetch.rs	1
@@ -82,9 +82,9 @@ crates/budlum-nipopow/tests/adversarial.rs	1
 crates/budlum-types/src/lib.rs	1
 crates/note-packing/src/lib.rs	1
 crates/uel-abi/tests/transport_host_guards.rs	1
-crates/wallet-core/Cargo.toml	1
-crates/wallet-core/src/lib.rs	3
+crates/wallet-core/src/lib.rs	2
 crates/wallet-core/src/privacy_transfer.rs	2
+docs/pq/classical_allowlist.toml	1
 execution/move-sui/src/lib.rs	4
 execution/near/src/lib.rs	1
 execution/plutus/src/lib.rs	1
@@ -128,7 +128,6 @@ src/chain/blockchain.rs	28
 src/chain/chain_actor.rs	5
 src/chain/finality.rs	5
 src/chain/genesis.rs	1
-src/chain/local_anchor_root_tests.rs	1
 src/chain/snapshot.rs	13
 src/chain/state_recovery/health.rs	1
 src/chain/state_recovery/stage.rs	2
@@ -141,6 +140,7 @@ src/consensus/merkle_tree.rs	1
 src/consensus/mod.rs	5
 src/consensus/poa.rs	6
 src/consensus/pos.rs	14
+src/consensus/pospace/space_time_delay.rs	1
 src/consensus/pow.rs	2
 src/consensus/qc.rs	4
 src/core/account.rs	12
@@ -157,11 +157,13 @@ src/cross_domain/economic_guard.rs	3
 src/cross_domain/evm/adapter.rs	7
 src/cross_domain/evm/sync_committee.rs	2
 src/cross_domain/external/babylon_eots.rs	1
+src/cross_domain/external/da_sampling/fraud.rs	1
 src/cross_domain/external/ethereum.rs	2
 src/cross_domain/external/external_tx.rs	2
 src/cross_domain/external/intake.rs	4
 src/cross_domain/external/intake_guard.rs	2
 src/cross_domain/external/intake_quorum.rs	1
+src/cross_domain/external/intake_root.rs	1
 src/cross_domain/external/mod.rs	1
 src/cross_domain/external/profile.rs	1
 src/cross_domain/external/sentry.rs	1
@@ -172,14 +174,15 @@ src/cross_domain/message.rs	1
 src/cross_domain/nonce.rs	1
 src/cross_domain/relayer.rs	3
 src/crypto/composite.rs	1
+src/crypto/key_set_preimage.rs	1
 src/crypto/mainnet_policy.rs	1
 src/crypto/pkcs11.rs	3
-src/crypto/primitives.rs	3
+src/crypto/primitives.rs	2
 src/crypto/signer.rs	1
+src/domain/capability.rs	1
 src/domain/commitment_registry.rs	1
 src/domain/finality_adapter.rs	16
 src/domain/plugin_registry.rs	3
-src/domain/pq_canonical.rs	1
 src/domain/registry.rs	2
 src/domain/storage_deal.rs	38
 src/domain/storage_params.rs	2
@@ -192,6 +195,7 @@ src/execution/coordinator/svm_move_tests.rs	1
 src/execution/executor.rs	14
 src/execution/proof_verifier.rs	1
 src/execution/zkvm.rs	3
+src/ldf/policy.rs	2
 src/light_client/mod.rs	2
 src/main.rs	8
 src/mempool/lanes.rs	1
@@ -235,15 +239,11 @@ src/sdk/mod.rs	5
 src/security/alarm_effects.rs	1
 src/security/quantum_canary.rs	1
 src/settlement/app_binding.rs	4
-src/settlement/cold_quorum.rs	1
-src/settlement/cold_wallet.rs	1
 src/settlement/domains.rs	5
 src/settlement/global_block.rs	1
-src/settlement/pq_anchor.rs	1
 src/settlement/proof_market.rs	5
 src/settlement/proof_verifier.rs	1
 src/settlement/registries.rs	1
-src/settlement/reseal.rs	2
 src/settlement/shared_security.rs	1
 src/settlement/universal_finality.rs	1
 src/socialfi/mod.rs	1
@@ -402,7 +402,7 @@ xtask/tools/src/audit_guard.rs	2
 xtask/tools/src/lib.rs	4
 xtask/tools/src/merge_gate.rs	1
 xtask/tools/src/multinode_smoke.rs	2
-xtask/tools/src/prepush.rs	2
+xtask/tools/src/prepush.rs	1
 xtask/tools/src/sbom.rs	1
 xtask/tools/src/smoke_rpc.rs	1
 
