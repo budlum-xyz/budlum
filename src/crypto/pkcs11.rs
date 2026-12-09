@@ -13,9 +13,9 @@ const PQ_DATA_LABEL: &str = "BUD_PQ_KEY";
 /// HSM belongs to the public key that was read.
 const ED25519_BINDING_TEST_MESSAGE: &[u8] = b"BUDLUM_PKCS11_ED25519_BINDING_V1";
 
-/// A post-quantum signing key that lives in an HSM and never leaves it
-///. The anchor and Root Seal signers of `settlement::anchor_production`
-/// sit on this trait; the PKCS#11 3.2 implementation is `Pkcs11PqKey`.
+/// A post-quantum signing key that lives in an HSM and never leaves it. The
+/// validator's standard PKCS#11 3.2 key sits on this trait; the
+/// implementation is `Pkcs11PqKey`.
 pub trait HsmPqKey: Send + Sync {
     /// The raw public key of the token object (ML-DSA-87 or
     /// SLH-DSA-SHAKE-256s, as the key was generated).
@@ -795,7 +795,7 @@ impl Pkcs11Signer {
 
 /// Vendor-native BLS/PQ capability snapshot (audit / mainnet advertisement).
 ///
-/// PKCS#11 standard has no portable BLS/Dilithium mechanism. Vendors expose
+/// PKCS#11 standard has no portable BLS or post-quantum mechanism. Vendors expose
 /// `CKM_VENDOR_DEFINED + offset` IDs. This struct records whether the operator
 /// Configured those IDs and whether software fallback material is present -
 /// It does **not** claim non-extractable hardware keys without vendor audit.
@@ -803,7 +803,7 @@ impl Pkcs11Signer {
 pub struct Pkcs11VendorCapabilities {
     /// Vendor BLS mechanism id configured (`with_vendor_mechanisms`).
     pub bls_vendor_mechanism: Option<u64>,
-    /// Vendor PQ/Dilithium mechanism id configured.
+    /// Vendor post-quantum mechanism id configured.
     pub pq_vendor_mechanism: Option<u64>,
     /// Software BLS key material loaded from HSM data object (fallback path).
     pub bls_software_fallback_present: bool,
@@ -1155,7 +1155,7 @@ pub const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
 
 /// Known `YubiHSM` 2 vendor mechanism IDs for BLS signing.
 pub const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
-/// Known `YubiHSM` 2 vendor mechanism IDs for PQ (Dilithium) signing.
+/// Known `YubiHSM` 2 vendor mechanism IDs for post-quantum signing.
 pub const YUBIHSM2_CKM_PQ_SIGN: u64 = 0x8000_0002;
 
 impl Pkcs11VendorCapability {
@@ -1586,9 +1586,9 @@ use std::sync::Arc;
 
 use crate::crypto::scheme::SchemeId;
 
-/// The post-quantum families a token key can belong to. Only the three the
-/// needs for signing: ML-DSA-65 (validator), ML-DSA-87 (anchor) and
-/// SLH-DSA-SHAKE-256s (Root Seal).
+/// The post-quantum families a token key can belong to: ML-DSA-65 (the
+/// retiring validator key), ML-DSA-87 (account component) and
+/// SLH-DSA-SHAKE-256s (account root key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HsmPqAlgorithm {
     /// `CKK_ML_DSA` with `CKP_ML_DSA_65`: the validator key.
@@ -1833,7 +1833,7 @@ impl Pkcs11PqToken {
         // The pairing proof: a probe signed in the token verifies under the
         // public key that was read.
         let probe = b"BDLM_PKCS11_PQ_BINDING_V1";
-        key.sign(crate::crypto::ctx::ANCHOR_V2, probe)?;
+        key.sign(crate::crypto::ctx::KEY_BINDING_V1, probe)?;
         Ok(key)
     }
 }
@@ -1841,7 +1841,7 @@ impl Pkcs11PqToken {
 /// A post-quantum signing key held in a PKCS#11 3.2 token. The private key
 /// never leaves the token; the signature is checked against the public key
 /// before it is returned.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub struct Pkcs11PqKey {
     algorithm: HsmPqAlgorithm,
     public_key: Vec<u8>,
@@ -1938,16 +1938,16 @@ mod pkcs11_pq_tests {
                 crate::crypto::ctx::KEY_BINDING_V1,
             ),
             (
-                "anchor-0",
+                "account-0",
                 HsmPqAlgorithm::MlDsa87,
                 SchemeId::ML_DSA_87,
-                crate::crypto::ctx::ANCHOR_V2,
+                crate::crypto::ctx::TX_V5,
             ),
             (
-                "seal-0",
+                "root-0",
                 HsmPqAlgorithm::SlhDsaShake256s,
                 SchemeId::SLH_DSA_SHAKE_256S,
-                crate::crypto::ctx::SEAL_V1,
+                crate::crypto::ctx::RECOVERY_V1,
             ),
         ] {
             let key = token
@@ -1962,7 +1962,7 @@ mod pkcs11_pq_tests {
                 scheme,
                 &key.public_key(),
                 payload,
-                crate::crypto::ctx::COLD_V1,
+                crate::crypto::ctx::GUARDIAN_V1,
                 &signature
             )
             .is_err());

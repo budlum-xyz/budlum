@@ -76,7 +76,7 @@ pub trait ConsensusSigner: Send + Sync {
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    /// Public Dilithium/PQ key advertised by this signer, if the backend owns one.
+    /// Public post-quantum key advertised by this signer, if the backend owns one.
     fn pq_public_key(&self) -> Option<Vec<u8>> {
         None
     }
@@ -105,6 +105,7 @@ impl KeyPairSigner {
         }
     }
 
+    /// WIRING: the node builds its signer with a BLS key once the signing lane runs.
     #[must_use]
     pub fn with_bls(mut self, bls: BlsKeypair) -> Self {
         self.bls_key = Some(bls);

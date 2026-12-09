@@ -1,8 +1,7 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-#[cfg(feature = "pq-ml-dsa")]
 use super::ctx;
-#[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
+use super::password_seal::{CIPHER_NAME as SEAL_CIPHER, KDF_NAME as SEAL_KDF};
 use super::{pq, scheme::SchemeId};
 use bls12_381::{G1Affine, G2Affine, G2Projective, Scalar};
 use ed25519_dalek::{
@@ -25,6 +24,67 @@ use zeroize::Zeroizing;
 fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
     super::key_file::write_atomic_owner_only(path, bytes)
         .map_err(|e| CryptoError::Io(e.to_string()))
+}
+
+/// The environment variable naming the file that holds a sealed validator
+/// key file's password. The file must be owner-only; a password never travels
+/// on the command line or in the configuration.
+pub const VALIDATOR_KEY_PASSWORD_FILE_ENV: &str = "BUDLUM_VALIDATOR_KEY_PASSWORD_FILE";
+
+/// The `format` field of a sealed validator key file.
+const SEALED_VALIDATOR_KEY_FORMAT: &str = "budlum-sealed-validator-keys";
+
+/// The sealed validator key file version this build writes and reads.
+const SEALED_VALIDATOR_KEY_VERSION: u32 = 1;
+
+/// The form a validator key file was read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFileForm {
+    /// The key bytes are in the clear, protected only by the file mode.
+    Plaintext,
+    /// The key bytes are sealed under a password.
+    Sealed,
+}
+
+/// A validator key set sealed under a password, as stored on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedValidatorKeyFile {
+    format: String,
+    version: u32,
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    cipher: String,
+    nonce: String,
+    ciphertext: String,
+    /// The validator the sealed keys belong to; checked on every open.
+    address: String,
+}
+
+/// Whether `bytes` are a sealed validator key file. The format tag is ASCII
+/// that the binary plaintext layout does not carry, so a file that names it
+/// is read as sealed and refused if it does not parse as one, never read as
+/// plaintext key bytes.
+fn is_sealed_validator_key_file(bytes: &[u8]) -> bool {
+    let tag = SEALED_VALIDATOR_KEY_FORMAT.as_bytes();
+    bytes.first() == Some(&b'{') && bytes.windows(tag.len()).any(|window| window == tag)
+}
+
+/// The sealing password in the file [`VALIDATOR_KEY_PASSWORD_FILE_ENV`]
+/// names, or `None` when the variable is unset or empty.
+///
+/// # Errors
+///
+/// The variable names a file others can read, that cannot be read, or whose
+/// password is too short.
+pub fn validator_key_password_from_env() -> Result<Option<Zeroizing<String>>, String> {
+    match std::env::var(VALIDATOR_KEY_PASSWORD_FILE_ENV) {
+        Ok(path) if !path.is_empty() => {
+            super::password_seal::read_password_file(Path::new(&path)).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,8 +147,6 @@ impl std::error::Error for CryptoError {}
 pub struct KeyPair {
     signing_key: SigningKey,
 }
-
-use schnorrkel::Keypair as SchnorrkelKeypair;
 
 #[derive(Clone)]
 pub struct BlsKeypair {
@@ -273,10 +331,30 @@ impl BlsKeypair {
     }
 }
 
+#[cfg(test)]
+impl ValidatorKeys {
+    /// The election registration a genesis seat of this key set receives on
+    /// `chain_id`: its own chain, active from the first epoch.
+    pub(crate) fn genesis_leader_registration(
+        &self,
+        chain_id: u64,
+    ) -> crate::consensus::hash_chain_election::ElectionRegistration {
+        let chain = self.leader_chain(chain_id).expect("leader chain");
+        crate::consensus::hash_chain_election::ElectionRegistration::active_from_genesis(
+            self.address().0,
+            chain.commitment(),
+            chain.length(),
+        )
+        .expect("leader registration")
+    }
+}
+
+/// Domain tag of [`ValidatorKeys::leader_seed`].
+const LEADER_SEED_TAG: &[u8] = b"BDLM_HCLE_KEYSET_SEED_V1";
+
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    pub vrf_key: SchnorrkelKeypair,
     pub pq_key: Option<PqKeyPair>,
     pub bls_key: Option<BlsKeypair>,
 }
@@ -319,7 +397,6 @@ pub const fn pq_public_key_len() -> usize {
     }
 }
 
-#[cfg(feature = "pq-ml-dsa")]
 impl PqKeyPair {
     #[must_use]
     pub fn generate() -> Self {
@@ -454,71 +531,6 @@ impl PqKeyPair {
     }
 }
 
-/// Stub implementation for when the `pq-ml-dsa` feature is off.
-/// `cargo-hack` tests all feature combinations including `--no-default-features`.
-/// These stubs prevent compilation errors; real validator PQ operations
-/// require the `pq-ml-dsa` feature.
-#[cfg(not(feature = "pq-ml-dsa"))]
-impl PqKeyPair {
-    pub fn generate() -> Self {
-        panic!("PQ backend not available: enable the `pq-ml-dsa` feature")
-    }
-
-    pub fn from_bytes(_public_key: &[u8], _secret_key: &[u8]) -> Result<Self, CryptoError> {
-        // Fail closed, like every other method on this stub. Returning `Ok`
-        // here used to hand back a `PqKeyPair` whose bytes had never been
-        // checked against any scheme, so a caller compiled without a PQ
-        // backend could hold what looks like a validated PQ key and only
-        // discover otherwise when it tried to sign or verify.
-        Err(CryptoError::InvalidKey(
-            "PQ key loading not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn public_key_bytes(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    pub fn sign(&self, _ctx: &[u8], _message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::Signing(
-            "PQ signing not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn validate_public_key(_public_key: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::InvalidKey(
-            "PQ validation not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    pub fn verify(
-        _public_key: &[u8],
-        _ctx: &[u8],
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::Verification(
-            "PQ verification not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-
-    /// The registry-aware verifier the consensus paths call. Present here for
-    /// the same reason the others are: `cargo-hack` builds every feature
-    /// combination, and a chain path that compiles with the feature on must
-    /// still compile - and fail closed - with it off.
-    pub fn verify_in(
-        _registry: &super::scheme::SchemeStatusRegistry,
-        _public_key: &[u8],
-        _ctx: &[u8],
-        _message: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        Err(CryptoError::Verification(
-            "PQ verification not available: enable the `pq-ml-dsa` feature".to_string(),
-        ))
-    }
-}
-
 impl ValidatorKeys {
     /// Performs the requested operation.
     ///
@@ -527,13 +539,10 @@ impl ValidatorKeys {
     /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
-        let mut csprng = rand_core::OsRng;
-        let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
         let pq_key = Some(PqKeyPair::generate());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
-            vrf_key,
             pq_key,
             bls_key,
         })
@@ -566,11 +575,57 @@ impl ValidatorKeys {
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))
     }
 
+    /// The seed of this key set's leader election chain, derived one way from
+    /// the signing seed under its own domain tag. A node given no separate
+    /// seed file opens the chain built from it; mainnet requires the file.
+    #[must_use]
+    pub fn leader_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(crate::core::hash::hash_fields_bytes(&[
+            LEADER_SEED_TAG,
+            self.sig_key.signing_key.as_bytes(),
+        ]))
+    }
+
+    /// The leader election chain of this key set on `chain_id`, built from
+    /// [`Self::leader_seed`] with the length `chain_id`'s network uses.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] if the chain cannot be built.
+    pub fn leader_chain(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::consensus::hash_chain_election::ElectionChain, CryptoError> {
+        crate::consensus::hash_chain_election::chain_for_network(
+            self.address().0,
+            *self.leader_seed(),
+            chain_id,
+        )
+        .map_err(|e| CryptoError::InvalidKey(format!("leader chain: {e:?}")))
+    }
+
+    /// The head of these keys' leader chain on `chain_id`, as a genesis
+    /// record or a seat registration carries it.
+    ///
+    /// # Errors
+    ///
+    /// Never for the fixed chain parameters.
+    pub fn leader_commitment(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::validators::LeaderCommitment, CryptoError> {
+        let chain = self.leader_chain(chain_id)?;
+        Ok(crate::validators::LeaderCommitment {
+            commitment: chain.commitment(),
+            length: chain.length(),
+        })
+    }
+
     /// The public consensus-key registration of these keys on `chain_id`:
-    /// the VRF key, the BLS key with its proof of possession bound to the
-    /// chain and the validator's address, and the PQ key. It is what an
-    /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
-    /// carries; it holds no secret.
+    /// the leader election commitment of [`Self::leader_chain`], the BLS key
+    /// with its proof of possession bound to the chain and the validator's
+    /// address, and the PQ key. It is what an operator hands the genesis
+    /// ceremony and what `RegisterConsensusKeys` carries; it holds no secret.
     ///
     /// # Errors
     ///
@@ -578,6 +633,27 @@ impl ValidatorKeys {
     pub fn consensus_key_registration(
         &self,
         chain_id: u64,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        let chain = self.leader_chain(chain_id)?;
+        self.consensus_key_registration_with_leader(
+            chain_id,
+            crate::validators::LeaderCommitment {
+                commitment: chain.commitment(),
+                length: chain.length(),
+            },
+        )
+    }
+
+    /// The same registration with a leader commitment built elsewhere, from
+    /// the seed file a mainnet node opens.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set has no BLS or no PQ key.
+    pub fn consensus_key_registration_with_leader(
+        &self,
+        chain_id: u64,
+        leader_commitment: crate::validators::LeaderCommitment,
     ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
         let bls = self
             .bls_key
@@ -590,18 +666,35 @@ impl ValidatorKeys {
         let address = self.address();
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: self.vrf_key.public.to_bytes().to_vec(),
+            leader_commitment,
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             pq_public_key: pq.public_key_bytes().to_vec(),
         })
     }
 
-    /// Persist validator key material to disk.
+    /// The plaintext layout of a key set: the Ed25519 seed, then the optional
+    /// PQ public key and seed, then the optional BLS keypair. A plaintext file
+    /// holds these bytes; a sealed file holds them sealed.
+    fn plain_file_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
+        if let Some(pq_key) = &self.pq_key {
+            bytes.extend_from_slice(pq_key.public_key_bytes());
+            bytes.extend_from_slice(&pq_key.secret_key);
+        }
+        if let Some(bls_key) = &self.bls_key {
+            bytes.extend_from_slice(&bls_key.to_bytes());
+        }
+        bytes
+    }
+
+    /// Persist validator key material to disk in the clear.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional PQ + BLS).
+    /// Contents are **plaintext** (sig + optional PQ + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
+    /// A testnet node refuses such a file when it holds finality keys
+    /// ([`Self::admit_key_file`]); use [`Self::save_sealed`] there.
     /// **Do not use on mainnet** - `validate_strict_rules` rejects this path.
     ///
     /// # Errors
@@ -612,25 +705,89 @@ impl ValidatorKeys {
             "ValidatorKeys::save writes plaintext key material to {}; mainnet forbids this path",
             path.as_ref().display()
         );
-        let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        bytes.extend_from_slice(&self.vrf_key.to_bytes());
-        if let Some(pq_key) = &self.pq_key {
-            bytes.extend_from_slice(pq_key.public_key_bytes());
-            bytes.extend_from_slice(&pq_key.secret_key);
-        }
-        if let Some(bls_key) = &self.bls_key {
-            bytes.extend_from_slice(&bls_key.to_bytes());
-        }
         // The plaintext key buffer is wiped on both success and error.
-        write_key_file(path.as_ref(), &bytes)?;
+        write_key_file(path.as_ref(), &self.plain_file_bytes())?;
         Ok(())
     }
-    /// Performs the requested operation.
+
+    /// Persist the key set sealed under `password`: the key file format a
+    /// testnet validator uses. The file is JSON naming its format, the
+    /// key-derivation parameters, the sealed key bytes and the validator
+    /// address, so a reader can show which validator it is without the
+    /// password. It is written atomically with mode `0o600`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// A password shorter than the sealing minimum, or a failed write.
+    pub fn save_sealed<P: AsRef<Path>>(&self, path: P, password: &str) -> Result<(), CryptoError> {
+        self.save_sealed_with_iterations(
+            path.as_ref(),
+            password,
+            super::password_seal::DEFAULT_KDF_ITERATIONS,
+        )
+    }
+
+    /// [`Self::save_sealed`] with an explicit PBKDF2 iteration count.
+    pub(crate) fn save_sealed_with_iterations(
+        &self,
+        path: &Path,
+        password: &str,
+        iterations: u32,
+    ) -> Result<(), CryptoError> {
+        super::password_seal::check_password(password).map_err(CryptoError::InvalidKey)?;
+        let sealed = super::password_seal::seal(&self.plain_file_bytes(), password, iterations)
+            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let file = SealedValidatorKeyFile {
+            format: SEALED_VALIDATOR_KEY_FORMAT.to_string(),
+            version: SEALED_VALIDATOR_KEY_VERSION,
+            kdf: super::password_seal::KDF_NAME.to_string(),
+            iterations: sealed.iterations,
+            salt: hex::encode(sealed.salt),
+            cipher: super::password_seal::CIPHER_NAME.to_string(),
+            nonce: hex::encode(sealed.nonce),
+            ciphertext: hex::encode(&sealed.ciphertext),
+            address: self.address().to_hex(),
+        };
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|e| CryptoError::InvalidKey(format!("sealed key file: {e}")))?;
+        write_key_file(path, &json)
+    }
+
+    /// Load a key set from disk, opening a sealed file with the password in
+    /// the file [`VALIDATOR_KEY_PASSWORD_FILE_ENV`] names.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::load_from_file`].
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CryptoError> {
+        Self::load_from_file(path).map(|(keys, _)| keys)
+    }
+
+    /// Load a key set from disk and say which form the file had. A sealed
+    /// file is opened with the password in the file
+    /// [`VALIDATOR_KEY_PASSWORD_FILE_ENV`] names; a plaintext file needs none.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable password file, or the errors of
+    /// [`Self::load_with_password`].
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<(Self, KeyFileForm), CryptoError> {
+        let password = validator_key_password_from_env().map_err(CryptoError::InvalidKey)?;
+        Self::load_with_password(path, password.as_deref().map(String::as_str))
+    }
+
+    /// Load a key set from a plaintext file, or from a sealed file with
+    /// `password`.
+    ///
+    /// # Errors
+    ///
+    /// A file group or others can read; a sealed file without a password,
+    /// with a wrong one, or whose key does not derive the address it names;
+    /// a plaintext file of the wrong length.
+    pub fn load_with_password<P: AsRef<Path>>(
+        path: P,
+        password: Option<&str>,
+    ) -> Result<(Self, KeyFileForm), CryptoError> {
         // the write side is owner-only, so the read side refuses a file
         // that is not. Without this the narrow mode only protects keys this
         // build wrote; a key copied in with `cp` kept the umask's `0o644` and
@@ -640,20 +797,88 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
-        if bytes.len() < 128 {
+        if !is_sealed_validator_key_file(&bytes) {
+            return Ok((Self::from_plain_file_bytes(&bytes)?, KeyFileForm::Plaintext));
+        }
+        let password = password.ok_or_else(|| {
+            CryptoError::InvalidKey(format!(
+                "{} is sealed; name its password file in {VALIDATOR_KEY_PASSWORD_FILE_ENV}",
+                path.as_ref().display()
+            ))
+        })?;
+        let file: SealedValidatorKeyFile = serde_json::from_slice(&bytes)
+            .map_err(|e| CryptoError::InvalidKey(format!("sealed key file: {e}")))?;
+        if file.format != SEALED_VALIDATOR_KEY_FORMAT
+            || file.version != SEALED_VALIDATOR_KEY_VERSION
+            || file.kdf != SEAL_KDF
+            || file.cipher != SEAL_CIPHER
+        {
+            return Err(CryptoError::InvalidKey(format!(
+                "sealed key file is {} version {} {}/{}",
+                file.format, file.version, file.kdf, file.cipher
+            )));
+        }
+        let decode = |field: &str, text: &str| {
+            hex::decode(text).map_err(|_| {
+                CryptoError::InvalidKey(format!("sealed key file: {field} is not hex"))
+            })
+        };
+        let plain = super::password_seal::open(
+            file.iterations,
+            &decode("salt", &file.salt)?,
+            &decode("nonce", &file.nonce)?,
+            &decode("ciphertext", &file.ciphertext)?,
+            password,
+        )
+        .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let keys = Self::from_plain_file_bytes(&plain)?;
+        if crate::core::address::Address::from_hex(&file.address).ok() != Some(keys.address()) {
+            return Err(CryptoError::InvalidKey(format!(
+                "sealed key file names {}, but its key derives another address",
+                file.address
+            )));
+        }
+        Ok((keys, KeyFileForm::Sealed))
+    }
+
+    /// Whether `network` admits this key set read from a file of `form`.
+    ///
+    /// A testnet validator's finality keys (BLS and PQ) live in a sealed
+    /// file: a plaintext file holding them is refused, so anyone who can read
+    /// the disk cannot cast finality votes. A key set with only its signing
+    /// key, and every key file on devnet, is admitted. Mainnet refuses every
+    /// key on disk through its own policy before this is asked.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] naming the remedy.
+    pub fn admit_key_file(
+        &self,
+        network: crate::core::chain_config::Network,
+        form: KeyFileForm,
+    ) -> Result<(), CryptoError> {
+        use crate::core::chain_config::Network;
+        let holds_finality_keys = self.pq_key.is_some() || self.bls_key.is_some();
+        match (network, form) {
+            (Network::Mainnet, _) => Err(CryptoError::PlaintextDiskKeysForbiddenOnMainnet),
+            (Network::Testnet, KeyFileForm::Plaintext) if holds_finality_keys => {
+                Err(CryptoError::InvalidKey(format!(
+                    "a testnet validator's finality keys are sealed; write the key file with \
+                     {VALIDATOR_KEY_PASSWORD_FILE_ENV} set (`bud validator init`)"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Parse the plaintext layout [`Self::plain_file_bytes`] writes.
+    fn from_plain_file_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() < 32 {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
         }
         let sig_key = KeyPair::from_bytes(&bytes[0..32])?;
-        let vrf_key = SchnorrkelKeypair::from_bytes(&bytes[32..128])
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        // `cursor` is only advanced by the PQ branch below; with the PQ
-        // feature off nothing writes to it, so the `mut` is conditional too.
-        #[cfg(feature = "pq-ml-dsa")]
-        let mut cursor = 128;
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let cursor = 128;
-        #[cfg(feature = "pq-ml-dsa")]
+        let mut cursor = 32;
         let pq_key = {
             let pq_pk_len = pq_public_key_len();
             let pq_sk_len = pq::ML_DSA_SEED_LEN;
@@ -668,9 +893,6 @@ impl ValidatorKeys {
                 None
             }
         };
-
-        #[cfg(not(feature = "pq-ml-dsa"))]
-        let pq_key: Option<PqKeyPair> = None;
 
         // The tail after the optional PQ block is either absent or
         // exactly one BLS keypair. A 1..127-byte tail used to be dropped
@@ -687,12 +909,10 @@ impl ValidatorKeys {
 
         Ok(Self {
             sig_key,
-            vrf_key,
             pq_key,
             bls_key,
         })
     }
-
     /// (`tur15-pr-6`) Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk
     /// MUST NOT contain plaintext `bls_key` or `pq_key` secret key material unless an external HSM
     /// Backend is explicitly bound or `allow_plaintext_bls_pq_for_testing` is set.
@@ -844,11 +1064,8 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length (wallet/user signatures).
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set,
-/// the validator PQ backend behind the `pq-dilithium` feature).
-pub const PQ_DILITHIUM5_SIGNATURE_LEN: usize = 4595;
-/// FIPS 204 ML-DSA-65 signature length in bytes (validator PQ backend behind
-/// the `pq-ml-dsa` feature).
+/// FIPS 204 ML-DSA-65 signature length in bytes (the retiring validator key,
+/// part of every build).
 pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 
 /// V5 user keypair backed by FIPS 204 ML-DSA-87.
@@ -856,7 +1073,6 @@ pub const PQ_ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 /// This type is for user-visible transaction signing. It is intentionally
 /// separate from validator [`KeyPair`]: validators use ML-DSA-65, while user
 /// wallets are pinned to ML-DSA-87 (NIST Category 5).
-#[cfg(feature = "wallet-ml-dsa")]
 #[derive(Clone)]
 pub struct WalletKeyPair {
     signing_key: ml_dsa::SigningKey<ml_dsa::MlDsa87>,
@@ -864,18 +1080,15 @@ pub struct WalletKeyPair {
 
 // The drop below replaces the key, and the inner `ml_dsa::SigningKey` wipes
 // itself on drop (the `zeroize` feature of `ml-dsa`).
-#[cfg(feature = "wallet-ml-dsa")]
 impl zeroize::ZeroizeOnDrop for WalletKeyPair {}
 
 /// Overwrite the wallet signing key when the pair is dropped.
-#[cfg(feature = "wallet-ml-dsa")]
 impl Drop for WalletKeyPair {
     fn drop(&mut self) {
         self.signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed((&[0u8; 32]).into());
     }
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 impl WalletKeyPair {
     pub fn generate() -> Self {
         use ml_dsa::signature::Keypair;
@@ -987,7 +1200,6 @@ impl WalletKeyPair {
 /// share the single canonical constant with `account_abstraction::quantum_account`.
 pub const ADDRESS_DOMAIN_V2: &[u8] = b"BUDLUM_ADDRESS_V2";
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// Compute the 32-byte user address from an ML-DSA-87 public key.
 ///
 /// This must match `budlum_wallet_core::Wallet::address_from_public_key`:
@@ -1008,7 +1220,6 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
     Ok(crate::core::address::Address::from(digest))
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// Verify an ML-DSA-87 signature under the FIPS 204 context `ctx`.
 ///
 /// The signature must be exactly 4627 bytes and the public key exactly 2592
@@ -1035,7 +1246,6 @@ pub fn verify_ml_dsa_87_signature(
     )
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
 /// [`verify_ml_dsa_87_signature`] under the scheme statuses of a chain.
 /// A family the registry marks
 /// `Disabled` or not yet `Active` is refused before any key is decoded.
@@ -1064,28 +1274,6 @@ pub fn hash_message(message: &[u8]) -> [u8; 32] {
     let mut digest = Sha3_256::new();
     digest.update(message);
     digest.finalize().into()
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn wallet_address_from_ml_dsa_87_public_key(
-    _public_key: &[u8],
-) -> Result<crate::core::address::Address, CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn verify_ml_dsa_87_signature_in(
-    _registry: &super::scheme::SchemeStatusRegistry,
-    _ctx: &[u8],
-    _message: &[u8],
-    _signature: &[u8],
-    _public_key: &[u8],
-) -> Result<(), CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -1186,6 +1374,91 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_validator_key_file_opens_with_its_password_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vk.sealed");
+        let keys = ValidatorKeys::generate().unwrap();
+        keys.save_sealed_with_iterations(&path, "correct horse", 2)
+            .expect("seals");
+        crate::crypto::key_file::require_owner_only(&path).expect("a sealed file is owner-only");
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw
+            .windows(32)
+            .any(|w| w == keys.sig_key.signing_key.as_bytes()));
+
+        let (opened, form) =
+            ValidatorKeys::load_with_password(&path, Some("correct horse")).expect("opens");
+        assert_eq!(form, KeyFileForm::Sealed);
+        assert_eq!(opened.address(), keys.address());
+        assert_eq!(opened.plain_file_bytes(), keys.plain_file_bytes());
+
+        let wrong = ValidatorKeys::load_with_password(&path, Some("wrong horse"));
+        assert!(wrong.is_err());
+        let missing = ValidatorKeys::load_with_password(&path, None)
+            .err()
+            .expect("a sealed file needs its password");
+        assert!(
+            missing
+                .to_string()
+                .contains(VALIDATOR_KEY_PASSWORD_FILE_ENV),
+            "{missing}"
+        );
+        assert!(ValidatorKeys::save_sealed(&keys, dir.path().join("short"), "1234567").is_err());
+    }
+
+    #[test]
+    fn a_sealed_file_whose_address_was_changed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vk.sealed");
+        let keys = ValidatorKeys::generate().unwrap();
+        keys.save_sealed_with_iterations(&path, "correct horse", 2)
+            .expect("seals");
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["address"] = serde_json::Value::String("11".repeat(32));
+        write_key_file(&path, &serde_json::to_vec(&file).unwrap()).unwrap();
+        let err = ValidatorKeys::load_with_password(&path, Some("correct horse"))
+            .err()
+            .expect("a changed address is refused");
+        assert!(err.to_string().contains("derives another address"), "{err}");
+
+        // A file that names the sealed format but does not parse as one is
+        // refused, never read as plaintext key bytes.
+        let mut broken = b"{\"format\":\"".to_vec();
+        broken.extend_from_slice(SEALED_VALIDATOR_KEY_FORMAT.as_bytes());
+        broken.extend_from_slice(&[0u8; 200]);
+        write_key_file(&path, &broken).unwrap();
+        assert!(ValidatorKeys::load_with_password(&path, Some("correct horse")).is_err());
+    }
+
+    #[test]
+    fn a_testnet_node_refuses_plaintext_finality_keys() {
+        use crate::core::chain_config::Network;
+        let keys = ValidatorKeys::generate().unwrap();
+        assert!(keys.bls_key.is_some());
+        assert!(keys
+            .admit_key_file(Network::Testnet, KeyFileForm::Plaintext)
+            .is_err());
+        keys.admit_key_file(Network::Testnet, KeyFileForm::Sealed)
+            .expect("a sealed testnet key file is admitted");
+        keys.admit_key_file(Network::Devnet, KeyFileForm::Plaintext)
+            .expect("devnet admits a plaintext key file");
+        assert_eq!(
+            keys.admit_key_file(Network::Mainnet, KeyFileForm::Sealed),
+            Err(CryptoError::PlaintextDiskKeysForbiddenOnMainnet)
+        );
+        // A key set holding only its signing key carries no finality key.
+        let bare = ValidatorKeys {
+            sig_key: keys.sig_key.clone(),
+            pq_key: None,
+            bls_key: None,
+        };
+        bare.admit_key_file(Network::Testnet, KeyFileForm::Plaintext)
+            .expect("no finality key, nothing to seal");
+    }
+
+    #[test]
     fn validator_key_file_partial_bls_tail_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vk.bin");
@@ -1210,7 +1483,6 @@ mod tests {
         assert!(ValidatorKeys::load(&path).is_err());
     }
 
-    #[cfg(feature = "pq-ml-dsa")]
     #[test]
     fn pq_from_bytes_refuses_mismatched_halves() {
         let a = PqKeyPair::generate();
@@ -1676,7 +1948,7 @@ fn bls_rejects_zero_scalar_and_identity_points() {
 ///
 /// Canary: pass `ctx::BLOCK_V6` where `ctx::TX_V7` is expected, or accept an
 /// empty context, and the corresponding assertion below fails.
-#[cfg(all(test, feature = "pq-ml-dsa"))]
+#[cfg(test)]
 mod pq_identity_tests {
     use crate::crypto::{ctx, pq, primitives::PqKeyPair, scheme::SchemeId};
 
