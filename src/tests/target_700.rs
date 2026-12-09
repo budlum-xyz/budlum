@@ -14,17 +14,17 @@ use crate::bns::{BnsError, BnsRegistry};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 
+use crate::bud::ContentId;
 use crate::cross_domain::relayer::{RelayerConfig, UniversalRelayer};
-use crate::pollen::MarketplaceRegistry;
+use crate::data_market::MarketplaceRegistry;
 use crate::socialfi::NftRegistry;
-use crate::storage::content_id::ContentId;
 
 fn addr(b: u8) -> Address {
     Address::from([b; 32])
 }
 
 fn cid(b: u8) -> ContentId {
-    ContentId([b; 32])
+    ContentId::from_public_digest([b; 32], 0)
 }
 
 /// Ten distinct mints must yield ten distinct, retrievable token ids
@@ -35,7 +35,11 @@ fn nft_mint_table_distinct_ids() {
     let mut ids = Vec::new();
     for i in 1..=10u8 {
         let id = r
-            .mint(addr(i), cid(i), u64::from(i), None)
+            .mint(
+                addr(i),
+                crate::socialfi::NftMint::public([0x0Bu8; 32], cid(i), None),
+                u64::from(i),
+            )
             .expect("an incrementing counter cannot collide");
         ids.push(id);
     }

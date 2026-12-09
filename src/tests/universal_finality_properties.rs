@@ -14,15 +14,15 @@
 //! - Admin-keyless invariant on the on-chain external finality verifier
 //!   contracts under `contracts/`.
 
+use crate::consensus::universal_finality::{
+    compose, DomainFinalityEntry, EconomicSecurityBound, FinalityBucket, FinalityGuarantee,
+    FinalityPendingReason, FinalityReversibility, FinalityVerdict,
+};
 use crate::cross_domain::external::prover::{
     honesty_is_cheaper, ChallengeReward, DomainEconomics, ProverFee,
 };
 use crate::crypto::facts::QuantumClass;
 use crate::settlement::domains::CommitmentAttestation;
-use crate::settlement::universal_finality::{
-    compose, DomainFinalityEntry, EconomicSecurityBound, FinalityBucket, FinalityGuarantee,
-    FinalityPendingReason, FinalityReversibility, FinalityVerdict,
-};
 
 fn sample_entry(
     domain_id: u32,
@@ -41,7 +41,7 @@ fn sample_entry(
         finality_proof_hash: [tag.wrapping_add(1); 32],
         guarantee_backing_hash: [tag.wrapping_add(2); 32],
         bond_atoms: 1_000_000_000,
-        binds: crate::settlement::universal_finality::FinalityBinds::ALL,
+        binds: crate::consensus::universal_finality::FinalityBinds::ALL,
         guarantee,
         verdict,
     }
@@ -146,6 +146,7 @@ fn global_finality_certificate_is_non_blocking_across_pending_and_refuted_domain
         tx_root: true,
         event_root: true,
         parent: true,
+        hub_echo: false,
     };
     let bad_attestation = sample_entry(55, 777, unbound, FinalityVerdict::Established);
     assert!(compose(&[bad_attestation]).is_err());
@@ -168,8 +169,10 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             tx_root: true,
             event_root: false,
             parent: true,
+            hub_echo: false,
         },
         slashable_backing: false,
+        data_availability: false,
         fault_tolerance_bps: 2_500,
     };
     let da_hash = FinalityGuarantee {
@@ -180,8 +183,10 @@ fn weakest_link_guarantee_meet_is_commutative_associative_and_monotonic() {
             tx_root: false,
             event_root: true,
             parent: true,
+            hub_echo: false,
         },
         slashable_backing: true,
+        data_availability: false,
         fault_tolerance_bps: 3_333,
     };
 
@@ -795,23 +800,26 @@ fn payment_status_report_enforces_three_tier_monotonicity_and_merchant_threshold
 }
 
 #[test]
-fn preauthorized_spend_account_verifies_pq_hybrid_offline_vouchers_and_blocks_replay_or_overcap() {
-    use crate::crypto::composite::CompositeKeypair;
-    use crate::crypto::pq::ML_DSA_SEED_LEN;
-    use crate::crypto::scheme::SuiteId;
+fn preauthorized_spend_account_verifies_policy_signed_offline_vouchers_and_blocks_replay_or_overcap(
+) {
+    use crate::crypto::auth_policy::DeviceRow;
+    use crate::crypto::key_derivation::RootSecret;
     use crate::unification::payment_router::{
         PreauthorizedSpendAccount, SignedOfflineVoucher, OFFLINE_VOUCHER_CTX,
     };
     use std::collections::BTreeSet;
 
-    let payer_kp =
-        CompositeKeypair::from_seeds(SuiteId::VALIDATOR, &[0x31; ML_DSA_SEED_LEN], &[0x42; 32])
-            .expect("composite keypair");
-    let payer_pk = payer_kp.public_key().expect("public key").encode();
+    let payer = RootSecret::derive(&[0x31; 32], "")
+        .expect("root")
+        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .expect("policy account");
+    let payer_keys = payer.signer.keys().encode();
+    let payer_signer = std::cell::RefCell::new(payer.signer);
+    let next_leaf = std::cell::Cell::new(0u32);
 
     let mut account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
-        payer_composite_pubkey: payer_pk,
+        payer_policy_keys: payer_keys,
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
         spent_atoms: 0,
@@ -829,8 +837,11 @@ fn preauthorized_spend_account_verifies_pq_hybrid_offline_vouchers_and_blocks_re
             signature: Vec::new(),
         };
         let digest = v.signing_payload();
-        let sig = payer_kp
-            .sign(OFFLINE_VOUCHER_CTX, &digest, &[0x55; 32])
+        let leaf = next_leaf.get();
+        next_leaf.set(leaf + 1);
+        let sig = payer_signer
+            .borrow_mut()
+            .sign(OFFLINE_VOUCHER_CTX, &digest, leaf, &[0x55; 32])
             .expect("sign voucher");
         v.signature = sig.encode();
         v
@@ -843,7 +854,7 @@ fn preauthorized_spend_account_verifies_pq_hybrid_offline_vouchers_and_blocks_re
     v2.verify_offline(&account, 1_500)
         .expect("second offline voucher verifies");
 
-    // Tampered amount must invalidate the PQ-hybrid signature.
+    // Tampered amount must invalidate the policy signature.
     let mut forged = v1.clone();
     forged.amount_atoms = 401;
     assert!(forged.verify_offline(&account, 1_500).is_err());
@@ -1066,10 +1077,10 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
         )
         .expect("exact IPFS payload preimage accepted");
 
-    // 4. B.U.D. 3.0 custody proof yields ErasureVerified and rejects non-Bud3 networks.
-    let bud3_replica = StorageReplica {
-        network: StorageNetworkKind::Bud3,
-        domain_id: StorageNetworkKind::Bud3.default_domain_id(),
+    // 4. B.U.D. custody proof yields ErasureVerified and rejects non-Bud networks.
+    let bud_replica = StorageReplica {
+        network: StorageNetworkKind::Bud,
+        domain_id: StorageNetworkKind::Bud.default_domain_id(),
         native_locator: String::from("chunk-manifest-0001"),
         verification: VerificationStrength::ErasureVerified,
         available: true,
@@ -1078,14 +1089,14 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
     fabric
         .verify_and_attach_replica(
             &digest,
-            bud3_replica,
-            &StorageReplicaProof::Bud3Custody {
+            bud_replica,
+            &StorageReplicaProof::BudCustody {
                 data_shards: 4,
                 parity_shards: 2,
                 custody_merkle_root: [0x99; 32],
             },
         )
-        .expect("valid B.U.D. 3.0 custody proof accepted");
+        .expect("valid B.U.D. custody proof accepted");
 }
 
 #[test]
@@ -1260,20 +1271,20 @@ fn oracle_free_proof_carrying_liquidation_enforces_state_root_proofs_close_facto
 #[test]
 fn identity_profile_linked_account_requires_ownership_signature_or_external_domain_proof() {
     use crate::core::address::Address;
-    use crate::crypto::composite::CompositeKeypair;
-    use crate::crypto::pq::ML_DSA_SEED_LEN;
-    use crate::crypto::scheme::SuiteId;
+    use crate::crypto::auth_policy::DeviceRow;
+    use crate::crypto::key_derivation::RootSecret;
     use crate::wallet::identity_profile::{
         build_external_attestation_proof, build_external_attestation_root,
         evaluate_linked_account_evidence, external_attestation_leaf, AccountOwnershipProof,
         EvidenceStatus, LinkedAccountClaim, IDENTITY_ADDR_LINK_CTX,
     };
 
-    let kp =
-        CompositeKeypair::from_seeds(SuiteId::VALIDATOR, &[0x61; ML_DSA_SEED_LEN], &[0x72; 32])
-            .expect("keypair");
-    let pk = kp.public_key().expect("pk");
-    let owned_addr = Address::from(pk.ed);
+    let mut owner = RootSecret::derive(&[0x61; 32], "")
+        .expect("root")
+        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .expect("policy account");
+    let keys = owner.signer.keys().encode();
+    let owned_addr = Address::from(owner.address);
 
     let claim = LinkedAccountClaim {
         subject_name: String::from("alice.bud"),
@@ -1288,15 +1299,16 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     assert_eq!(raw_card.status, EvidenceStatus::Unverified);
     raw_card.validate().expect("unverified card validates");
 
-    // 2. Valid PQ-hybrid signature from the address owner yields Verified.
+    // 2. A valid policy signature from the address owner yields Verified.
     let digest = claim.binding_digest();
-    let sig = kp
-        .sign(IDENTITY_ADDR_LINK_CTX, &digest, &[0x88; 32])
+    let sig = owner
+        .signer
+        .sign(IDENTITY_ADDR_LINK_CTX, &digest, 0, &[0x88; 32])
         .expect("sign");
     let verified_card = evaluate_linked_account_evidence(
         &claim,
-        &AccountOwnershipProof::BudlumCompositeSignature {
-            composite_pubkey: pk.encode(),
+        &AccountOwnershipProof::BudlumPolicySignature {
+            policy_keys: keys.clone(),
             signature: sig.encode(),
         },
     );
@@ -1308,8 +1320,8 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     stolen_claim.subject_name = String::from("mallory.bud");
     let rejected_card = evaluate_linked_account_evidence(
         &stolen_claim,
-        &AccountOwnershipProof::BudlumCompositeSignature {
-            composite_pubkey: pk.encode(),
+        &AccountOwnershipProof::BudlumPolicySignature {
+            policy_keys: keys,
             signature: sig.encode(),
         },
     );

@@ -7,6 +7,7 @@
 //! fees without noticing, and the free, rate limited lane is what makes a
 //! phone's duty work affordable.
 
+use crate::bud::tx::BudTx;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
@@ -15,7 +16,6 @@ use crate::crypto::scheme::SchemeId;
 use crate::execution::executor::Executor;
 use crate::mempool::duty_lane::{block_bytes, block_share_bytes, is_duty, window_at, DutyRefusal};
 use crate::mempool::pool::{Mempool, MempoolConfig, MempoolError, DEFAULT_DUTY_BLOCK_BYTES};
-use crate::storage::bud3::tx::StorageTxV3;
 use crate::validators::{
     quota_update_message, LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
     ValidatorTx,
@@ -28,12 +28,12 @@ fn operator_seed(n: u8) -> [u8; 32] {
 }
 
 fn operator_key(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &operator_seed(n)).unwrap()
+    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &operator_seed(n)).unwrap()
 }
 
 fn operator_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
     crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_65,
+        SchemeId::ML_DSA_87,
         &operator_seed(n),
         &quota_update_message(chain_id, owner, quota, seq),
         crate::crypto::ctx::VALIDATOR_V1,
@@ -62,7 +62,9 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
             vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
-            pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
+            lane_key: keys
+                .lane_key_bytes(chain_id)
+                .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],
                 length: 1024,
@@ -746,7 +748,7 @@ fn duty_ack(keypair: &KeyPair, nonce: u64, object: [u8; 32]) -> Transaction {
         nonce,
         Vec::new(),
         DEFAULT_CHAIN_ID,
-        TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object })),
+        TransactionType::Bud(Box::new(BudTx::CustodyAck { object })),
     );
     tx.hash = tx.calculate_hash();
     tx.sign(keypair);
@@ -1017,7 +1019,7 @@ fn chain_admission_door_gives_the_free_duty_lane_only_to_bonded_validators() {
             nonce,
             Vec::new(),
             DEFAULT_CHAIN_ID,
-            TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object: [9u8; 32] })),
+            TransactionType::Bud(Box::new(BudTx::CustodyAck { object: [9u8; 32] })),
         );
         tx.hash = tx.calculate_hash();
         tx.sign(key);
