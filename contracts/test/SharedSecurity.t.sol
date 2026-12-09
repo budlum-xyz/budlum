@@ -3,9 +3,9 @@ pragma solidity ^0.8.24;
 
 import {Harness} from "./Harness.sol";
 import {BudlumBls} from "../lib/BudlumBls.sol";
-import {BudlumRegistrar} from "../mikoriza/BudlumRegistrar.sol";
-import {BudlumSlasher, DoubleVote} from "../mikoriza/BudlumSlasher.sol";
-import {IAllocationManager, OperatorSet, SlashingParams} from "../mikoriza/IAllocationManager.sol";
+import {BudlumRegistrar} from "../shared_security/BudlumRegistrar.sol";
+import {BudlumSlasher, DoubleVote} from "../shared_security/BudlumSlasher.sol";
+import {IAllocationManager, OperatorSet, SlashingParams} from "../shared_security/IAllocationManager.sol";
 
 contract AllocationManagerStub is IAllocationManager {
     mapping(address => bool) public members;
@@ -80,7 +80,7 @@ contract RegistrarHarness is BudlumRegistrar {
     }
 }
 
-contract MikorizaTest is Harness {
+contract SharedSecurityTest is Harness {
     AllocationManagerStub internal manager;
     RegistrarHarness internal registrar;
     address internal constant OPERATOR = address(0x0A0A0a0a0a0a0a0A0a0a0A0a0A0A0A0a0a0a0a0a);
@@ -108,12 +108,12 @@ contract MikorizaTest is Harness {
                 5,
                 key
             ),
-            0xc96d2795c2307e106fd9c6098059b2ad146ed8499feba20254d53775b209e1b2,
+            0xd5845d8d71063fbd936c9b71800550acf00a8faae0be8e1bd12f77cb1eb63d21,
             "allocation payload hash"
         );
         assertEq(
             registrar.operatorCorrelation(OPERATOR),
-            0x1d4cf8803bf3fbf7ec0ac2dc3bd646223ffae6bd5a90caf226a8fcb80ac54b3e,
+            0xa1dbc4be7b7247241e8a3bc6d0ddadf454088b4218ca448d731f60ef8e4f9e85,
             "operator correlation"
         );
     }

@@ -1,9 +1,6 @@
 //! Differential bench (research bar item 2, pre-registration SS7.6): BPQS
-//! under all three hash backends against the two reference PQ crates:
+//! under all three hash backends against a stateless-hash baseline:
 //!
-//! - `ml-dsa` 0.1.1 - THE SAME VERSION THE ROOT PACKAGE LINKS in production
-//!   (validator ML-DSA-65), so this table compares like for like against the
-//!   operator-visible incumbent, not a strawman.
 //! - `slh-dsa` 0.1.0 (SLH-DSA-Sha2-128s) - the conservative stateless-hash
 //!   family baseline the research doc's size model cites.
 //!
@@ -30,8 +27,6 @@ use budlum_bpqs::{
     keygen_root, verify_at_height, BpqsParams, EpochWindow, Poseidon2GoldilocksHash, Sha3_256Hash,
     Shake256Hash,
 };
-use ml_dsa::signature::{Signer as MlSigner, Verifier as MlVerifier};
-use ml_dsa::Keypair as _;
 use sha3::{Digest, Sha3_256};
 use slh_dsa::signature::Verifier as SlhVerifier;
 use slh_dsa::{Sha2_128s, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey};
@@ -151,37 +146,6 @@ fn bench_bpqs_row<H: budlum_bpqs::BpqsHash>(label: &str) {
     row(label, keygen_us, sign_us, verify_us, 2660);
 }
 
-fn bench_ml_dsa() {
-    let seed = ml_dsa::Seed::try_from([9u8; 32].as_slice()).unwrap_or_else(|_| panic!("seed"));
-    let t0 = Instant::now();
-    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
-    let keygen_us = t0.elapsed().as_micros() as f64;
-
-    let iters = 50u32;
-    let t1 = Instant::now();
-    for _ in 0..iters {
-        let _ = MlSigner::sign(&sk, MSG);
-    }
-    let sign_us = t1.elapsed().as_micros() as f64 / iters as f64;
-
-    let sig = MlSigner::sign(&sk, MSG);
-    let vk = sk.verifying_key();
-    let t2 = Instant::now();
-    for _ in 0..iters {
-        if MlVerifier::verify(&vk, MSG, &sig).is_err() {
-            panic!("ml-dsa verify failed");
-        }
-    }
-    let verify_us = t2.elapsed().as_micros() as f64 / iters as f64;
-    row(
-        "ml-dsa-65 (root-linked 0.1.1)",
-        keygen_us,
-        sign_us,
-        verify_us,
-        3309,
-    );
-}
-
 fn bench_slh_dsa() {
     let mut rng = BenchRng::new([3u8; 32]);
     let t0 = Instant::now();
@@ -234,7 +198,6 @@ fn main() {
     bench_bpqs_row::<Poseidon2GoldilocksHash>("bpqs-l5 canonical backend: Poseidon2-GL16");
     bench_bpqs_row::<Sha3_256Hash>("bpqs-l5 cross-check 1: SHA3-256");
     bench_bpqs_row::<Shake256Hash>("bpqs-l5 cross-check 2: SHAKE-256");
-    bench_ml_dsa();
     bench_slh_dsa();
     println!();
     println!("BPQS keygen cell is the T_LOG2=6 fast lane; the canonical 2^16 ceremony");
