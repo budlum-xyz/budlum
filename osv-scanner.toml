@@ -116,7 +116,13 @@ reason = "GHSA-qwgh-2vcv-g2f7 requires a panicking caller-supplied compress call
 id = "RUSTSEC-2026-0173"
 reason = "proc-macro-error2 unmaintained (a maintenance warning, not a vulnerability); a proc-macro helper reached only through a third-party macro crate at compile time, no runtime surface."
 
+# Reinstated 2026-12-08 with fresh evidence: `cargo update -p basic-toml` in
+# mobile/ffi selects 0.1.10 again, which is the latest release, so there is no
+# fixed version to move to. The crate is reached only through askama_macros
+# inside uniffi_bindgen's host binding generator at build time; no node, mobile
+# runtime or wallet path links it. An ignore with no fixed version is the only
+# option that is not a lie: removing it turns the scan red on a record nobody
+# can patch, and leaving it undocumented would hide why.
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0374"
-reason = "basic-toml unmaintained (a maintenance warning, not a vulnerability); reached only through askama_macros inside uniffi_bindgen's host binding generator at build time, no node or mobile runtime surface."
-
+reason = "basic-toml unmaintained (a maintenance warning, not a vulnerability); 0.1.10 is the newest release, reached only through askama_macros inside uniffi_bindgen's host binding generator at build time, no node or mobile runtime surface."
