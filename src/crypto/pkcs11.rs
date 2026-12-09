@@ -1294,19 +1294,18 @@ mod vendor_tests {
 use cryptoki::mechanism::dsa::{HedgeType, SignAdditionalContext};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{
-    Attribute, AttributeType, KeyType, MlDsaParameterSetType, ObjectClass, ObjectHandle,
-    ParameterSetType, SlhDsaParameterSetType,
+    Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle, ParameterSetType,
+    SlhDsaParameterSetType,
 };
 use std::sync::Arc;
 
 use crate::crypto::scheme::SchemeId;
 
-/// The post-quantum families a token key can belong to: ML-DSA-87 (account
-/// and operator keys) and SLH-DSA-SHAKE-256s (the policy root key).
+/// The post-quantum profile approved for a token key: SLH-DSA-SHAKE-256s
+/// for the AuthPolicy root key. ML-DSA-87 token keys are not a general signing
+/// capability and are deliberately absent from this surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HsmPqAlgorithm {
-    /// `CKK_ML_DSA` with `CKP_ML_DSA_87`.
-    MlDsa87,
     /// `CKK_SLH_DSA` with `CKP_SLH_DSA_SHAKE_256S`.
     SlhDsaShake256s,
 }
@@ -1314,28 +1313,24 @@ pub enum HsmPqAlgorithm {
 impl HsmPqAlgorithm {
     const fn scheme(self) -> SchemeId {
         match self {
-            Self::MlDsa87 => SchemeId::ML_DSA_87,
             Self::SlhDsaShake256s => SchemeId::SLH_DSA_SHAKE_256S,
         }
     }
 
     const fn key_type(self) -> KeyType {
         match self {
-            Self::MlDsa87 => KeyType::ML_DSA,
             Self::SlhDsaShake256s => KeyType::SLH_DSA,
         }
     }
 
     fn parameter_set(self) -> ParameterSetType {
         match self {
-            Self::MlDsa87 => MlDsaParameterSetType::ML_DSA_87.into(),
             Self::SlhDsaShake256s => SlhDsaParameterSetType::SHAKE_256S.into(),
         }
     }
 
     const fn keygen_mechanism(self) -> Mechanism<'static> {
         match self {
-            Self::MlDsa87 => Mechanism::MlDsaKeyPairGen,
             Self::SlhDsaShake256s => Mechanism::SlhDsaKeyPairGen,
         }
     }
@@ -1345,7 +1340,6 @@ impl HsmPqAlgorithm {
     fn sign_mechanism(self, ctx: &[u8]) -> Mechanism<'_> {
         let params = SignAdditionalContext::new(HedgeType::Preferred, Some(ctx));
         match self {
-            Self::MlDsa87 => Mechanism::MlDsa(params),
             Self::SlhDsaShake256s => Mechanism::SlhDsa(params),
         }
     }
@@ -1631,7 +1625,7 @@ mod pkcs11_pq_tests {
     }
 
     #[test]
-    fn a_pkcs11_3_2_token_signs_ml_dsa_87_and_slh_dsa_with_the_fips_context() {
+    fn a_pkcs11_3_2_token_signs_only_the_slh_dsa_policy_root_profile() {
         let Ok(module) = std::env::var(MODULE_ENV) else {
             eprintln!("{MODULE_ENV} is not set: the PKCS#11 3.2 token test did not run");
             return;
@@ -1639,52 +1633,40 @@ mod pkcs11_pq_tests {
         let slot = initialise_token(&module);
         std::env::set_var(PIN_ENV, USER_PIN);
         let token = Pkcs11PqToken::open(&module, slot, PIN_ENV).expect("token opens");
-
-        for (label, algorithm, scheme, ctx) in [
-            (
-                "account-0",
-                HsmPqAlgorithm::MlDsa87,
-                SchemeId::ML_DSA_87,
-                crate::crypto::ctx::TX_V9,
-            ),
-            (
-                "recovery-0",
-                HsmPqAlgorithm::SlhDsaShake256s,
-                SchemeId::SLH_DSA_SHAKE_256S,
-                crate::crypto::ctx::AUTH_POLICY_V1,
-            ),
-        ] {
-            let key = token
-                .generate_key(label, algorithm)
-                .expect("generate in token");
-            let payload = b"payload signed inside the token";
-            let signature = key.sign(ctx, payload).expect("token signs");
-            crate::crypto::pq::verify(scheme, &key.public_key(), payload, ctx, &signature)
-                .expect("the signature verifies through the dual verifier facade");
-            // The FIPS context is bound: another context does not verify.
-            assert!(crate::crypto::pq::verify(
-                scheme,
-                &key.public_key(),
-                payload,
-                crate::crypto::ctx::EVIDENCE_V2,
-                &signature
-            )
-            .is_err());
-            // The private key is not extractable.
-            {
-                let guard = token.lock().expect("lock");
-                let value = guard
-                    .session
-                    .get_attributes(key.private_key, &[AttributeType::Value]);
-                assert!(
-                    value.map_or(true, |attrs| attrs.is_empty()),
-                    "the private key value must not be readable"
-                );
-            }
-            // A second handle binds to the same pair and a missing label fails.
-            let again = token.open_key(label, algorithm).expect("reopen");
-            assert_eq!(again.public_key(), key.public_key());
-            assert!(token.open_key("no-such-label", algorithm).is_err());
+        let algorithm = HsmPqAlgorithm::SlhDsaShake256s;
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let ctx = crate::crypto::ctx::AUTH_POLICY_V1;
+        let label = "recovery-0";
+        let key = token
+            .generate_key(label, algorithm)
+            .expect("generate in token");
+        let payload = b"payload signed inside the token";
+        let signature = key.sign(ctx, payload).expect("token signs");
+        crate::crypto::pq::verify(scheme, &key.public_key(), payload, ctx, &signature)
+            .expect("the signature verifies through the approved facade");
+        // The FIPS context is bound: another context does not verify.
+        assert!(crate::crypto::pq::verify(
+            scheme,
+            &key.public_key(),
+            payload,
+            crate::crypto::ctx::EVIDENCE_V2,
+            &signature
+        )
+        .is_err());
+        // The private key is not extractable.
+        {
+            let guard = token.lock().expect("lock");
+            let value = guard
+                .session
+                .get_attributes(key.private_key, &[AttributeType::Value]);
+            assert!(
+                value.map_or(true, |attrs| attrs.is_empty()),
+                "the private key value must not be readable"
+            );
         }
+        // A second handle binds to the same pair and a missing label fails.
+        let again = token.open_key(label, algorithm).expect("reopen");
+        assert_eq!(again.public_key(), key.public_key());
+        assert!(token.open_key("no-such-label", algorithm).is_err());
     }
 }
