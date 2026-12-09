@@ -12,27 +12,34 @@
 //! it by verifying finality certificates against that set, without ever
 //! downloading or replaying transaction bodies.
 //!
-//! Two certificate kinds are verified:
-//!
-//! * [`FinalityCert`] - the BLS aggregate certificate over a stake-weighted
-//!   quorum (`LightClient::verify_checkpoint`). This is the whitepaper's
-//!   "BLS finality certificates as proofs".
-//! * [`QcBlob`] - the post-quantum quorum blob (`LightClient::verify_pq_
-//! checkpoint`), the same attestation layer full nodes import.
+//! A checkpoint advances the client only with its LDF certificate: two thirds
+//! of lane A weight signing with BPQS (SHAKE-256) and two thirds of the
+//! work-lane committee signing with LMS (SHA-256), over the subject the
+//! checkpoint header names, against the lane sets whose roots the client
+//! pinned (`LightClient::verify_checkpoint`). The BLS aggregate certificate
+//! of the same checkpoint is checked beside it. There is no BLS-only mode:
+//! the BLS half alone never moves the trust anchor.
 //!
 //! The verification is transport-agnostic: `LightClient::sync_plan` spells
 //! out the wire requests a transport must issue (the existing `GetHeaders`
-//! locator and the per-checkpoint QC blob fetch), and the `budlum-light`
+//! locator and the per-checkpoint LDF certificate fetch), and the `budlum-light`
 //! binary drives it over a chain export. The trust rule is deliberately
 //! conservative: the validator set is fixed at bootstrap, so a certificate
 //! whose `set_hash` differs from the trusted one is rejected, not silently
 //! followed. A set change needs a new trust anchor out-of-band.
 
+/// Export proof profiles (`evm-ldf`, `wasm-ldf`): the hub verified by another chain.
+pub mod export_profile;
+/// Checkpoint proofs and trust anchors for clients that run no node.
+pub mod ldf_proof;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::chain::finality::{FinalityCert, ValidatorSetSnapshot};
-use crate::consensus::qc::QcBlob;
+use crate::consensus::global_block::LaneSetRoots;
+use crate::consensus::ldf::certificate::LdfCertificate;
+use crate::consensus::ldf::lanes::LaneSet;
 use crate::core::block::BlockHeader;
 use crate::network::protocol::is_canonical_hash;
 
@@ -61,7 +68,7 @@ pub struct UniversalRoutePolicy {
     /// Optional caller-pinned `ULP-1` domain-set Merkle root.
     ///
     /// [`LightClient::verify_multi_hop_light_route`] anchors first to the
-    /// consensus-committed [`crate::settlement::GlobalBlockHeader::ulp_domains_root`];
+    /// consensus-committed [`crate::consensus::global_block::GlobalBlockHeader::ulp_domains_root`];
     /// if both `global_header.ulp_domains_root` and `trusted_domains_root` are
     /// `Some` and differ, verification fails closed. If both are `None`, value
     /// routes remain fail-closed.
@@ -138,16 +145,16 @@ pub struct UniversalLightPacket {
 }
 
 /// Verified single-domain finality outcome extracted from a trusted
-/// [`crate::settlement::GlobalBlockHeader::finality_certificate_root`].
+/// [`crate::consensus::global_block::GlobalBlockHeader::finality_certificate_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDomainFinality {
     pub domain_id: u32,
-    pub bucket: crate::settlement::FinalityBucket,
+    pub bucket: crate::consensus::universal_finality::FinalityBucket,
     pub height: u64,
     pub state_root: crate::domain::types::Hash32,
-    pub verdict: crate::settlement::FinalityVerdict,
-    pub guarantee: crate::settlement::FinalityGuarantee,
-    pub hub_composed_guarantee: crate::settlement::FinalityGuarantee,
+    pub verdict: crate::consensus::universal_finality::FinalityVerdict,
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
+    pub hub_composed_guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     pub guarantee_label: String,
 }
 
@@ -249,22 +256,12 @@ pub struct LightClient {
     /// trust anchor. A checkpoint is only accepted for a header in this map,
     /// so a finalized header from an unrelated fork cannot move the anchor.
     linked: BTreeMap<u64, String>,
-    /// Refuse a BLS-only checkpoint. Set for a mainnet client:
-    /// there, finality needs the BLS certificate and the ML-DSA-65 QC of the
-    /// same signers.
-    require_pq: bool,
-    /// The scheme statuses this client verifies post-quantum signatures under.
-    ///
-    /// Genesis statuses are the default, which is right for a client built
-    /// against a fresh chain and wrong for one following a live chain: the
-    /// Frost Alarm demotes a broken lattice family to `Disabled` in consensus
-    /// state, and every node then refuses signatures under it in the same
-    /// block. A client that kept judging by genesis statuses would verify a
-    /// checkpoint the network itself rejects and advance its trust anchor on
-    /// it. The wire carries no registry, so a client tracking a live chain pins
-    /// the chain's registry with [`Self::with_scheme_registry`], exactly as it
-    /// pins the trust anchor.
-    registry: crate::crypto::scheme::SchemeStatusRegistry,
+    /// The lane set roots LDF certificates must verify against: lane A and
+    /// the work-lane committee. Pinned out of band with the trust anchor
+    /// ([`Self::with_lane_roots`]); a client without them verifies nothing.
+    lane_roots: Option<LaneSetRoots>,
+    /// The finality policy the client's chain runs.
+    policy_id: u32,
 }
 
 /// What a light client's verified checkpoints rest on (Section 6.2 of the PQ
@@ -272,11 +269,9 @@ pub struct LightClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// WIRING: light-client surface - the sync doors that read it land with their wiring.
 pub enum TrustMode {
-    /// The validator majority: the trusted set's finality certificates (BLS
-    /// and ML-DSA-65 QC) and, across set changes, the handoff chain.
+    /// The two lane majorities: the trusted lane sets' LDF certificates and,
+    /// across set changes, the deep lock bridge chain.
     Committee,
-    /// The Budlum anchor key ledger: the last PQ anchor and the root seal.
-    Anchor,
 }
 
 impl TrustMode {
@@ -284,8 +279,9 @@ impl TrustMode {
     #[must_use]
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::Committee => "committee mode: trusts a two-thirds majority of the validator set",
-            Self::Anchor => "anchor mode: trusts the Budlum anchor key ledger",
+            Self::Committee => {
+                "committee mode: trusts a two-thirds majority of both lanes of the validator set"
+            }
         }
     }
 }
@@ -316,77 +312,43 @@ impl LightClient {
         Ok(Self {
             trusted,
             linked: BTreeMap::new(),
-            require_pq: false,
-            registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            lane_roots: None,
+            policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
         })
     }
 
-    /// Bootstrap for the network of `chain_id`. A mainnet client refuses
-    /// BLS-only checkpoints: only [`Self::verify_hybrid_checkpoint`]
-    /// and [`Self::verify_pq_checkpoint`] advance it.
+    /// Bootstrap for the network of `chain_id`, under the finality policy
+    /// that network runs.
     ///
     /// # Errors
     ///
     /// See [`Self::new`].
     pub fn for_chain(trusted: TrustedCheckpoint, chain_id: u64) -> Result<Self, LightClientError> {
         let mut client = Self::new(trusted)?;
-        client.require_pq = chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value();
+        client.policy_id =
+            crate::consensus::ldf::params::LdfParams::for_chain(chain_id).finality_policy_id;
         Ok(client)
     }
 
-    /// Pin the chain policy this client verifies under: the scheme statuses
-    /// the chain holds in consensus state.
-    ///
-    /// The registry is not on the wire, so the caller pins it out of band like
-    /// the trust anchor. Without it the client verifies under genesis statuses,
-    /// and a family the chain has disabled keeps verifying here.
+    /// Pin the lane set roots the trust anchor's checkpoint names: lane A and
+    /// the work-lane committee. LDF certificates verify against exactly
+    /// these sets.
     #[must_use]
-    pub fn with_scheme_registry(
-        mut self,
-        registry: crate::crypto::scheme::SchemeStatusRegistry,
-    ) -> Self {
-        self.registry = registry;
+    pub const fn with_lane_roots(mut self, roots: LaneSetRoots) -> Self {
+        self.lane_roots = Some(roots);
         self
+    }
+
+    /// The pinned lane set roots, if any.
+    #[must_use]
+    pub const fn lane_roots(&self) -> Option<&LaneSetRoots> {
+        self.lane_roots.as_ref()
     }
 
     /// The trust this client's checkpoints rest on: the validator committee.
     #[must_use]
     pub const fn trust_mode(&self) -> TrustMode {
         TrustMode::Committee
-    }
-
-    /// Whether this client refuses BLS-only checkpoints.
-    #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub const fn requires_pq(&self) -> bool {
-        self.require_pq
-    }
-
-    /// Verify a checkpoint with both halves: the BLS certificate as
-    /// [`Self::verify_checkpoint`] checks it, and the ML-DSA-65 QC blob of
-    /// the same signers over the same checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Any refusal of the BLS half, or a QC that does not bind to the
-    /// certificate or misses a BLS signer.
-    pub fn verify_hybrid_checkpoint(
-        &self,
-        header: &BlockHeader,
-        cert: &FinalityCert,
-        blob: &QcBlob,
-        snapshot: &ValidatorSetSnapshot,
-    ) -> Result<VerifiedCheckpoint, LightClientError> {
-        let verified = self.verify_bls_half(header, cert, snapshot)?;
-        // The client's pinned registry, not a fresh genesis one: a family the
-        // chain has demoted to `Disabled` must stop verifying here in the same
-        // block it stops verifying on every node.
-        crate::domain::finality_adapter::verify_pq_quorum(&self.registry, cert, snapshot, blob)
-            .map_err(LightClientError::VerificationFailed)?;
-        Ok(verified)
     }
 
     /// The current trust anchor.
@@ -408,33 +370,77 @@ impl LightClient {
             .map_err(LightClientError::TrustBinding)
     }
 
-    /// Verify a BLS finality certificate checkpoint against the trusted set.
+    /// Verify a checkpoint: its LDF certificate and its BLS certificate.
     ///
     /// The checks run in order, each binding the next layer to the previous
     /// one: the header must hash to itself and be linked to the trust anchor
-    /// by an earlier `verify_header_chain` call, the certificate must name exactly
-    /// that header, the certificate and the snapshot must carry the trusted
-    /// validator-set hash, and finally the BLS aggregate signature must carry
-    /// the stake and signer quorum (`FinalityCert::verify`).
+    /// by an earlier `verify_header_chain` call; the BLS certificate must name
+    /// exactly that header and carry the trusted validator-set hash and its
+    /// stake quorum; the LDF certificate's subject must name the same height,
+    /// block hash and state root; the lane sets must be the pinned ones; and
+    /// both lanes must carry two thirds (`LdfCertificate::verify`).
     ///
     /// # Errors
     ///
-    /// Returns a [`LightClientError`] variant for each failed binding and for
-    /// a certificate whose BLS signature fails `FinalityCert::verify`.
+    /// Returns a [`LightClientError`] variant for each failed binding, for a
+    /// client without pinned lane roots, and for a certificate that does not
+    /// verify.
     pub fn verify_checkpoint(
         &self,
         header: &BlockHeader,
         cert: &FinalityCert,
         snapshot: &ValidatorSetSnapshot,
+        ldf: &LdfCertificate,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
     ) -> Result<VerifiedCheckpoint, LightClientError> {
-        if self.require_pq {
-            return Err(LightClientError::VerificationFailed(
-                "a BLS-only checkpoint is refused on mainnet; verify the QC blob too".into(),
-            ));
-        }
-        self.verify_bls_half(header, cert, snapshot)
+        let verified = self.verify_bls_half(header, cert, snapshot)?;
+        self.verify_ldf_half(header, ldf, lane_a, committee)?;
+        Ok(verified)
     }
 
+    /// The LDF half of [`Self::verify_checkpoint`].
+    fn verify_ldf_half(
+        &self,
+        header: &BlockHeader,
+        ldf: &LdfCertificate,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+    ) -> Result<(), LightClientError> {
+        let roots = self
+            .lane_roots
+            .as_ref()
+            .ok_or_else(|| LightClientError::TrustBinding("no lane set roots are pinned".into()))?;
+        if lane_a.root() != roots.lane_a || committee.root() != roots.lane_b {
+            return Err(LightClientError::TrustBinding(
+                "the lane sets are not the pinned ones".into(),
+            ));
+        }
+        if ldf.subject.height != header.index {
+            return Err(LightClientError::CertificateBinding(format!(
+                "header height {} != LDF certificate height {}",
+                header.index, ldf.subject.height
+            )));
+        }
+        if ldf.block_hash_hex() != header.hash {
+            return Err(LightClientError::CertificateBinding(format!(
+                "header hash {} != LDF certificate block hash {}",
+                header.hash,
+                ldf.block_hash_hex()
+            )));
+        }
+        if hex::encode(ldf.subject.state_root) != header.state_root {
+            return Err(LightClientError::CertificateBinding(
+                "the LDF certificate names another state root".into(),
+            ));
+        }
+        ldf.verify(lane_a, committee, self.policy_id)
+            .map_err(|e| LightClientError::VerificationFailed(format!("LDF certificate: {e:?}")))?;
+        Ok(())
+    }
+
+    /// The BLS half of [`Self::verify_checkpoint`]. It never advances the
+    /// trust anchor on its own.
     fn verify_bls_half(
         &self,
         header: &BlockHeader,
@@ -490,100 +496,6 @@ impl LightClient {
         })
     }
 
-    /// Verify a post-quantum quorum blob checkpoint against the trusted set.
-    ///
-    /// The same binding chain as [`Self::verify_checkpoint`], with the BLS
-    /// aggregate replaced by the PQ quorum: every signature verifies against
-    /// the snapshot's PQ public keys, no validator signs twice, and the
-    /// unique signers must clear the legacy stake/count threshold. This
-    /// snapshot-only fallback cannot replay Instant Seat Handover without
-    /// finalized block records. The chain's PQ-alarm path uses the seat table;
-    /// migrating this light client requires that history and remains the work package work.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`LightClientError`] variant for each failed binding and for
-    /// a PQ blob whose signatures, stake quorum or signer count do not clear
-    /// `QcBlob::verify_against_snapshot`.
-    pub fn verify_pq_checkpoint(
-        &self,
-        header: &BlockHeader,
-        blob: &QcBlob,
-        snapshot: &ValidatorSetSnapshot,
-    ) -> Result<VerifiedCheckpoint, LightClientError> {
-        Self::validate_snapshot_metadata(snapshot)?;
-        if !is_canonical_hash(&header.hash) || header.hash != header.calculate_hash() {
-            return Err(LightClientError::InvalidHeader(format!(
-                "header hash {} is not self-consistent",
-                header.hash
-            )));
-        }
-        if self.linked.get(&header.index) != Some(&header.hash) {
-            return Err(LightClientError::HeaderChain(format!(
-                "header {} at height {} is not linked to the trust anchor; run verify_header_chain first",
-                header.hash, header.index
-            )));
-        }
-        if header.index != blob.checkpoint_height {
-            return Err(LightClientError::CertificateBinding(format!(
-                "header height {} != blob height {}",
-                header.index, blob.checkpoint_height
-            )));
-        }
-        if header.hash != blob.checkpoint_hash {
-            return Err(LightClientError::CertificateBinding(format!(
-                "header hash {} != blob hash {}",
-                header.hash, blob.checkpoint_hash
-            )));
-        }
-        if snapshot.set_hash != self.trusted.set_hash {
-            return Err(LightClientError::TrustBinding(format!(
-                "snapshot set hash {} != trusted set hash {}",
-                snapshot.set_hash, self.trusted.set_hash
-            )));
-        }
-        if blob.epoch != snapshot.epoch {
-            return Err(LightClientError::CertificateBinding(format!(
-                "blob epoch {} != snapshot epoch {}",
-                blob.epoch, snapshot.epoch
-            )));
-        }
-
-        let verified = blob
-            .verify_against_snapshot_in(&self.registry, snapshot, None, None)
-            .map_err(LightClientError::VerificationFailed)?;
-
-        // Summed exactly, like the threshold: a saturated partial sum met a
-        // saturated threshold once the stakes passed the `u64` range.
-        let voted_stake: u128 = verified
-            .iter()
-            .filter_map(|idx| snapshot.validators.get(*idx))
-            .map(|v| u128::from(v.stake))
-            .sum();
-        if voted_stake < snapshot.quorum_stake() {
-            return Err(LightClientError::VerificationFailed(format!(
-                "PQ quorum stake {} < required {}",
-                voted_stake,
-                snapshot.quorum_stake()
-            )));
-        }
-        if verified.len() < snapshot.quorum_count() {
-            return Err(LightClientError::VerificationFailed(format!(
-                "PQ quorum signers {} < required {}",
-                verified.len(),
-                snapshot.quorum_count()
-            )));
-        }
-
-        Ok(VerifiedCheckpoint {
-            height: header.index,
-            block_hash: header.hash.clone(),
-            set_hash: snapshot.set_hash.clone(),
-            epoch: blob.epoch,
-            state_root: header.state_root.clone(),
-        })
-    }
-
     /// Verify a headers-only chain segment without any block bodies.
     ///
     /// Every header must hash to itself, consecutive headers must be
@@ -594,8 +506,8 @@ impl LightClient {
     /// segment from an unrelated fork that reuses the same validator set
     /// (CWE-345).
     ///
-    /// A segment that passes is remembered: `verify_checkpoint` and
-    /// `verify_pq_checkpoint` accept only a header from a linked segment.
+    /// A segment that passes is remembered: `verify_checkpoint` accepts only
+    /// a header from a linked segment.
     ///
     /// # Errors
     ///
@@ -706,90 +618,6 @@ impl LightClient {
         Ok(())
     }
 
-    /// Move the trusted validator set across set changes by following the
-    /// Handoff Certificate chain. `outgoing` must be the set
-    /// the client trusts; each step is a certificate and the snapshot it
-    /// hands to. Only ML-DSA-65 signatures are checked, so the move holds
-    /// without trusting BLS. The anchor height stays; the next checkpoint
-    /// verified over the new set advances it.
-    ///
-    /// # Errors
-    ///
-    /// `epoch_randomness` is the epoch randomness the caller independently
-    /// obtained for each epoch on the way; the certificate's own `randomness`
-    /// field seats the handoff committee, so a certificate cannot be allowed to
-    /// name it (see [`crate::consensus::handoff::verify_in`]).
-    ///
-    /// # Errors
-    ///
-    /// [`LightClientError::TrustBinding`] when `outgoing` is not the trusted
-    /// set or a snapshot is not self-consistent, and
-    /// [`LightClientError::VerificationFailed`] when the chain does not verify.
-    /// WIRING: light-client surface - the sync doors that read it land with their wiring.
-    pub fn follow_handoffs(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        chain_id: u64,
-        outgoing: &ValidatorSetSnapshot,
-        steps: &[(
-            crate::consensus::handoff::HandoffCertificate,
-            ValidatorSetSnapshot,
-        )],
-        epoch_randomness: &dyn Fn(u64) -> [u8; 32],
-    ) -> Result<u64, LightClientError> {
-        use crate::consensus::handoff::{follow_handoffs, from_snapshot};
-        if outgoing.set_hash != self.trusted.set_hash {
-            return Err(LightClientError::TrustBinding(
-                "the outgoing set is not the trusted set".into(),
-            ));
-        }
-        outgoing
-            .validate_metadata()
-            .map_err(LightClientError::TrustBinding)?;
-        let Some((_, last)) = steps.last() else {
-            return Ok(outgoing.epoch);
-        };
-        let mut member_steps = Vec::with_capacity(steps.len());
-        for (idx, (cert, snapshot)) in steps.iter().enumerate() {
-            snapshot
-                .validate_metadata()
-                .map_err(LightClientError::TrustBinding)?;
-            let expected_next_epoch = outgoing
-                .epoch
-                .checked_add((idx as u64).saturating_add(1))
-                .ok_or_else(|| LightClientError::TrustBinding("handoff epoch overflow".into()))?;
-            if snapshot.epoch != expected_next_epoch {
-                return Err(LightClientError::TrustBinding(format!(
-                    "handoff snapshot epoch {} does not match expected {}",
-                    snapshot.epoch, expected_next_epoch
-                )));
-            }
-            for entry in &snapshot.validators {
-                if !entry.bls_public_key.is_empty()
-                    && !crate::chain::finality::verify_pop(entry, chain_id)
-                {
-                    return Err(LightClientError::TrustBinding(
-                        "incoming validator failed BLS proof-of-possession".into(),
-                    ));
-                }
-            }
-            member_steps.push((cert.clone(), from_snapshot(snapshot)));
-        }
-        let trusted_members = from_snapshot(outgoing);
-        let (epoch, _) = follow_handoffs(
-            registry,
-            chain_id,
-            outgoing.epoch,
-            &trusted_members,
-            &member_steps,
-            epoch_randomness,
-        )
-        .map_err(|e| LightClientError::VerificationFailed(e.to_string()))?;
-        self.trusted.set_hash.clone_from(&last.set_hash);
-        self.require_pq = true;
-        Ok(epoch)
-    }
-
     /// The next checkpoint height strictly above the anchor, given the chain's
     /// checkpoint interval. `None` when the anchor already sits at a
     /// checkpoint at or beyond `target_height` (i.e. nothing left to fetch).
@@ -828,7 +656,7 @@ impl LightClient {
     pub fn verify_global_header(
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        header: &crate::settlement::GlobalBlockHeader,
+        header: &crate::consensus::global_block::GlobalBlockHeader,
     ) -> Result<(), LightClientError> {
         if header.checkpoint_height != checkpoint.height {
             return Err(LightClientError::GlobalHeaderBinding(format!(
@@ -966,7 +794,7 @@ impl LightClient {
     }
 
     /// Verify a single domain's finality row and Merkle inclusion proof against
-    /// a consensus-committed [`crate::settlement::GlobalBlockHeader`].
+    /// a consensus-committed [`crate::consensus::global_block::GlobalBlockHeader`].
     ///
     /// Re-verifies checkpoint trust, global-header state-root binding,
     /// `finality_certificate_root == Some(certificate.certificate_digest)`,
@@ -984,9 +812,9 @@ impl LightClient {
         &self,
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        global_header: &crate::settlement::GlobalBlockHeader,
-        certificate: &crate::settlement::GlobalFinalityCertificate,
-        proof: &crate::settlement::DomainFinalityInclusionProof,
+        global_header: &crate::consensus::global_block::GlobalBlockHeader,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
+        proof: &crate::consensus::universal_finality::DomainFinalityInclusionProof,
     ) -> Result<VerifiedDomainFinality, LightClientError> {
         self.ensure_checkpoint_bound_to_trust(checkpoint)?;
         Self::verify_global_header(checkpoint, state_root_body, global_header)?;
@@ -1008,7 +836,7 @@ impl LightClient {
             ));
         }
         certificate.verify_integrity().map_err(
-            |err: crate::settlement::FinalityComposeError| {
+            |err: crate::consensus::universal_finality::FinalityComposeError| {
                 LightClientError::VerificationFailed(format!(
                     "global finality certificate integrity failed: {err:?}"
                 ))
@@ -1042,7 +870,7 @@ impl LightClient {
             hub_composed_guarantee: proof
                 .entry
                 .guarantee
-                .meet(&crate::settlement::FinalityGuarantee::settlement_hub()),
+                .meet(&crate::consensus::universal_finality::FinalityGuarantee::settlement_hub()),
             guarantee_label: proof.entry.guarantee.label(),
         })
     }
@@ -1070,7 +898,7 @@ impl LightClient {
         &self,
         checkpoint: &VerifiedCheckpoint,
         state_root_body: &crate::domain::types::Hash32,
-        global_header: &crate::settlement::GlobalBlockHeader,
+        global_header: &crate::consensus::global_block::GlobalBlockHeader,
         packet: &UniversalLightPacket,
         policy: &UniversalRoutePolicy,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -1329,12 +1157,12 @@ impl LightClient {
     /// Returns a `ValueGateRefusal` when the certificate rejects the route or
     /// when `ProofRequirement::ProvenRequired` waits for `proven_height`.
     pub fn check_value_gate_liveness(
-        cert: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        cert: &crate::consensus::universal_finality::GlobalFinalityCertificate,
         sentry: &crate::cross_domain::external::sentry::ConsensusSentry,
         gate: crate::settlement::finality_gate::ValueGate,
         source_domain: u32,
         target_domain: Option<u32>,
-        required_binds: crate::settlement::universal_finality::FinalityBinds,
+        required_binds: crate::consensus::universal_finality::FinalityBinds,
         liveness: crate::settlement::finality_gate::ProofLivenessCheck,
     ) -> Result<
         crate::settlement::finality_gate::ValueGateVerdict,
@@ -1375,7 +1203,7 @@ pub struct RemoteMerkleStep {
 /// Verified cross-domain remote state view (`RemoteStateView`).
 ///
 /// Binds an external domain's finalized `remote_state_root` to a checkpointed
-/// [`crate::settlement::GlobalBlockHeader`], verifies Merkle inclusion of
+/// [`crate::consensus::global_block::GlobalBlockHeader`], verifies Merkle inclusion of
 /// `(state_key, state_value)`. Attached ownership/capability predicates stay
 /// closed until their public statement is bound to this exact leaf and domain;
 /// verifying an unrelated valid STARK is not ownership evidence.
@@ -1386,7 +1214,7 @@ pub struct RemoteStateView {
     /// Committed state root of the remote domain at `header.checkpoint_height`.
     pub remote_state_root: [u8; 32],
     /// Global block header anchored at the trusted checkpoint.
-    pub header: crate::settlement::GlobalBlockHeader,
+    pub header: crate::consensus::global_block::GlobalBlockHeader,
     /// Key inside the remote domain state tree.
     pub state_key: Vec<u8>,
     /// Claimed state value bytes stored under `state_key`.
@@ -1499,10 +1327,9 @@ mod tests {
         pop_signing_message, sign_bls, sign_bls_pop, FinalityAggregator, Precommit, Prevote,
         ValidatorEntry,
     };
-    use crate::consensus::qc::{pq_signing_message, PqSignatureEntry};
     use crate::core::address::Address;
     use crate::core::block::Block;
-    use crate::crypto::primitives::{BlsKeypair, PqKeyPair};
+    use crate::crypto::primitives::BlsKeypair;
     use bls12_381::{G1Affine, G1Projective, Scalar};
 
     const TEST_CHAIN_ID: u64 = crate::core::transaction::DEFAULT_CHAIN_ID;
@@ -1586,7 +1413,7 @@ mod tests {
                     stake: stake_each,
                     bls_public_key: key.public_key.clone(),
                     pop_signature: pop_sig,
-                    pq_public_key: Vec::new(),
+                    lane_key: Vec::new(),
                 }
             })
             .collect();
@@ -1641,7 +1468,7 @@ mod tests {
                 voter_id: snapshot.validators[i].address,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
-                pq_sig: Vec::new(),
+                lane_sig: Vec::new(),
             };
             let sig = sign_bls(sk, &pc.signing_message());
             let mut signed = pc;
@@ -1657,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mainnet_client_refuses_a_bls_only_checkpoint() {
+    fn a_client_without_pinned_lane_roots_verifies_no_checkpoint() {
         let trusted = TrustedCheckpoint {
             height: 0,
             block_hash: "0".repeat(64),
@@ -1666,28 +1493,29 @@ mod tests {
         let mainnet = crate::core::chain_config::Network::Mainnet
             .chain_id()
             .value();
-        let client = LightClient::for_chain(trusted.clone(), mainnet).expect("anchor");
-        assert!(client.requires_pq());
+        let client = LightClient::for_chain(trusted, mainnet).expect("anchor");
         assert_eq!(client.trust_mode(), TrustMode::Committee);
-        let (snapshot, _) = make_bls_snapshot(1, 100);
+        assert!(client.lane_roots().is_none());
         let header = make_block_header_at(1, mainnet);
-        let cert = FinalityCert {
-            epoch: 1,
-            checkpoint_height: 1,
-            checkpoint_hash: header.hash.clone(),
-            chain_id: mainnet,
-            agg_sig_bls: Vec::new(),
-            bitmap: vec![1],
-            set_hash: snapshot.set_hash.clone(),
-            seat_table_version: 0,
+        let lanes = crate::consensus::ldf::lanes::LaneSet::new(crate::consensus::ldf::sig::Lane::A);
+        let ldf = LdfCertificate {
+            subject: crate::consensus::ldf::certificate::CheckpointSubject {
+                chain_id: mainnet,
+                height: 1,
+                block_hash: [0; 32],
+                lock_hash: [0; 32],
+                state_root: [0; 32],
+                prev_certificate: [0; 32],
+                lane_set_roots: LaneSetRoots::default(),
+                policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            },
+            lane_a: Vec::new(),
+            lane_b: Vec::new(),
         };
         let err = client
-            .verify_checkpoint(&header, &cert, &snapshot)
-            .expect_err("BLS-only is refused before any binding check");
-        assert!(matches!(err, LightClientError::VerificationFailed(_)));
-        assert!(!LightClient::for_chain(trusted, TEST_CHAIN_ID)
-            .expect("anchor")
-            .requires_pq());
+            .verify_ldf_half(&header, &ldf, &lanes, &lanes)
+            .expect_err("no pinned lane roots");
+        assert!(matches!(err, LightClientError::TrustBinding(_)));
     }
 
     #[test]
@@ -1727,7 +1555,7 @@ mod tests {
         client.linked.insert(header.index, header.hash.clone());
 
         let verified = client
-            .verify_checkpoint(&header, &cert, &snapshot)
+            .verify_bls_half(&header, &cert, &snapshot)
             .expect("honest checkpoint verifies");
         assert_eq!(verified.height, 10);
         assert_eq!(verified.block_hash, header.hash);
@@ -1754,7 +1582,7 @@ mod tests {
         client.linked.insert(header.index, header.hash.clone());
 
         assert!(matches!(
-            client.verify_checkpoint(&header, &cert, &snapshot),
+            client.verify_bls_half(&header, &cert, &snapshot),
             Err(LightClientError::CertificateBinding(_))
         ));
     }
@@ -1775,7 +1603,7 @@ mod tests {
         client.linked.insert(header.index, header.hash.clone());
 
         assert!(matches!(
-            client.verify_checkpoint(&header, &cert, &snapshot),
+            client.verify_bls_half(&header, &cert, &snapshot),
             Err(LightClientError::TrustBinding(_))
         ));
     }
@@ -1800,7 +1628,7 @@ mod tests {
         client.linked.insert(header.index, header.hash.clone());
 
         assert!(matches!(
-            client.verify_checkpoint(&header, &cert, &snapshot),
+            client.verify_bls_half(&header, &cert, &snapshot),
             Err(LightClientError::VerificationFailed(_))
         ));
     }
@@ -1852,7 +1680,7 @@ mod tests {
         client.linked.insert(header.index, header.hash.clone());
 
         let verified = client
-            .verify_checkpoint(&header, &cert, &snapshot)
+            .verify_bls_half(&header, &cert, &snapshot)
             .expect("honest checkpoint verifies");
 
         // Same height is not forward.
@@ -1882,105 +1710,6 @@ mod tests {
         ));
 
         client.advance(&verified).expect("forward advance");
-    }
-
-    #[test]
-    fn verifies_a_real_pq_checkpoint_and_advances() {
-        let (snapshot, keys) = make_pq_snapshot(3, 1000);
-        let header = make_block_header_at(10, TEST_CHAIN_ID);
-        let blob = make_pq_blob(&snapshot, &keys, &header);
-
-        let mut client = LightClient::new(TrustedCheckpoint {
-            height: 0,
-            block_hash: "0".repeat(64),
-            set_hash: snapshot.set_hash.clone(),
-        })
-        .unwrap();
-        client.linked.insert(header.index, header.hash.clone());
-
-        let verified = client
-            .verify_pq_checkpoint(&header, &blob, &snapshot)
-            .expect("honest PQ checkpoint verifies");
-        assert_eq!(verified.height, 10);
-
-        client.advance(&verified).expect("advance");
-        assert_eq!(client.trusted().height, 10);
-    }
-
-    /// The client verifies PQ signatures under the registry it was pinned to,
-    /// not a fresh genesis registry.
-    ///
-    /// The Frost Alarm demotes a lattice family to `Disabled` in consensus
-    /// state and every node refuses signatures under it in the same block. A
-    /// client that verified under `SchemeStatusRegistry::genesis()` kept
-    /// accepting them, printed `CHECKPOINT VERIFIED`, and advanced its trust
-    /// anchor on a checkpoint the network itself rejects.
-    #[test]
-    fn a_pinned_registry_decides_whether_the_pq_half_verifies() {
-        use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry};
-
-        let (snapshot, keys) = make_pq_snapshot(3, 1000);
-        let header = make_block_header_at(10, TEST_CHAIN_ID);
-        let blob = make_pq_blob(&snapshot, &keys, &header);
-        let trusted = TrustedCheckpoint {
-            height: 0,
-            block_hash: "0".repeat(64),
-            set_hash: snapshot.set_hash.clone(),
-        };
-        let mut linked = LightClient::new(trusted.clone()).expect("bootstrap");
-        linked.linked.insert(header.index, header.hash.clone());
-        linked
-            .verify_pq_checkpoint(&header, &blob, &snapshot)
-            .expect("the genesis statuses accept the blob");
-
-        // The same blob, judged by a chain that has disabled the family the
-        // validators signed with.
-        let (mut schemes, suites) = SchemeStatusRegistry::genesis().entries();
-        for (id, status) in &mut schemes {
-            if *id == SchemeId::ML_DSA_65.0 {
-                *status = SchemeStatus::Disabled.to_byte();
-            }
-        }
-        let disabled =
-            SchemeStatusRegistry::from_entries(&schemes, &suites).expect("a full registry");
-        assert!(!disabled.scheme_verifies(SchemeId::ML_DSA_65));
-
-        let mut pinned = LightClient::new(trusted)
-            .expect("bootstrap")
-            .with_scheme_registry(disabled);
-        pinned.linked.insert(header.index, header.hash.clone());
-        assert!(
-            matches!(
-                pinned.verify_pq_checkpoint(&header, &blob, &snapshot),
-                Err(LightClientError::VerificationFailed(_))
-            ),
-            "a family the chain disabled must not verify here"
-        );
-    }
-
-    #[test]
-    fn pq_path_rejects_a_duplicate_signer_blob() {
-        let (snapshot, keys) = make_pq_snapshot(3, 1000);
-        let header = make_block_header_at(10, TEST_CHAIN_ID);
-        let mut blob = make_pq_blob(&snapshot, &keys, &header);
-        // Duplicate the first signature: the same validator signing twice is
-        // one attestation, not two (canary, qcblob_quorum).
-        let dup = blob.pq_signatures[0].clone();
-        blob.pq_signatures.push(dup);
-        blob.merkle_root = QcBlob::compute_merkle_root(&blob.pq_signatures);
-
-        let mut client = LightClient::new(TrustedCheckpoint {
-            height: 0,
-            block_hash: "0".repeat(64),
-            set_hash: snapshot.set_hash.clone(),
-        })
-        .unwrap();
-        client.linked.insert(header.index, header.hash.clone());
-
-        assert!(matches!(
-            client.verify_pq_checkpoint(&header, &blob, &snapshot),
-            Err(LightClientError::VerificationFailed(_))
-        ));
     }
 
     #[test]
@@ -2040,16 +1769,16 @@ mod tests {
 
         // Nothing is linked yet.
         assert!(matches!(
-            client.verify_checkpoint(&h2, &cert, &snapshot),
+            client.verify_bls_half(&h2, &cert, &snapshot),
             Err(LightClientError::HeaderChain(_))
         ));
 
         client
             .verify_header_chain(&[h1, h2.clone()])
             .expect("segment continues the anchor");
-        assert!(client.verify_checkpoint(&h2, &cert, &snapshot).is_ok());
+        assert!(client.verify_bls_half(&h2, &cert, &snapshot).is_ok());
         assert!(matches!(
-            client.verify_checkpoint(&fork, &fork_cert, &snapshot),
+            client.verify_bls_half(&fork, &fork_cert, &snapshot),
             Err(LightClientError::HeaderChain(_))
         ));
     }
@@ -2110,62 +1839,10 @@ mod tests {
 
     // ---- PQ helpers ----
 
-    fn make_pq_snapshot(n: usize, stake_each: u64) -> (ValidatorSetSnapshot, Vec<PqKeyPair>) {
-        let mut keys = Vec::new();
-        let validators: Vec<ValidatorEntry> = (0..n)
-            .map(|i| {
-                let key = PqKeyPair::generate();
-                keys.push(key);
-                let mut addr_bytes = [0u8; 32];
-                addr_bytes[0] = u8::try_from(i + 1).expect("test index fits u8");
-                ValidatorEntry {
-                    address: Address::from(addr_bytes),
-                    stake: stake_each,
-                    bls_public_key: Vec::new(),
-                    pop_signature: Vec::new(),
-                    pq_public_key: keys.last().unwrap().public_key_bytes().to_vec(),
-                }
-            })
-            .collect();
-        (ValidatorSetSnapshot::new(1, validators), keys)
-    }
-
-    fn make_pq_blob(
-        snapshot: &ValidatorSetSnapshot,
-        keys: &[PqKeyPair],
-        header: &BlockHeader,
-    ) -> QcBlob {
-        let entries: Vec<PqSignatureEntry> = snapshot
-            .validators
-            .iter()
-            .enumerate()
-            .map(|(idx, validator)| {
-                let message = pq_signing_message(
-                    snapshot.epoch,
-                    header.index,
-                    &header.hash,
-                    u32::try_from(idx).expect("test validator count is small"),
-                );
-                let sig = keys[idx]
-                    .sign(crate::crypto::ctx::QC_V2, &message)
-                    .expect("sign");
-                PqSignatureEntry {
-                    validator_index: u32::try_from(idx).expect("test validator count is small"),
-                    validator_address: validator.address.to_string(),
-                    pq_signature: sig,
-                }
-            })
-            .collect();
-        QcBlob::new(snapshot.epoch, header.index, header.hash.clone(), entries)
-    }
-
-    /// a global header binds to a verified checkpoint through the state
-    /// root opening; a header from another checkpoint, a tampered header or
-    /// a wrong opening is refused.
     #[test]
     fn a_global_header_binds_to_its_checkpoint_through_the_state_root() {
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::settlement::GlobalBlockHeader;
 
         let mut state = AccountState::new();
         let header = GlobalBlockHeader {
@@ -2181,7 +1858,16 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2227,8 +1913,8 @@ mod tests {
 
     #[test]
     fn remote_state_view_verifies_inclusion_and_refuses_unbound_predicates() {
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::settlement::GlobalBlockHeader;
         use bud_proof::predicates::{
             prove_predicate, verify_predicate, PredicateKind, PredicateStatement,
         };
@@ -2278,7 +1964,16 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2455,9 +2150,9 @@ mod tests {
             compile_ulp_program, prove_ulp_domain_inclusion, prove_universal_light_proof,
             UlpDomainKind, UlpDomainSnapshot,
         };
+        use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
         use crate::crypto::scheme::SchemeStatusRegistry;
-        use crate::settlement::GlobalBlockHeader;
 
         let registry = SchemeStatusRegistry::genesis();
         let hub_chain_id: u32 = 45_262;
@@ -2478,7 +2173,16 @@ mod tests {
             replay_nonce_root: [0x50; 32],
             proposer: None,
             settlement_finality_root: [0x60; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: 25,
@@ -3006,13 +2710,14 @@ mod tests {
 
     #[test]
     fn verify_finality_certificate_domain_accepts_certified_row_and_rejects_tampering() {
+        use crate::consensus::global_block::GlobalBlockHeader;
+        use crate::consensus::universal_finality::FinalityBucket;
         use crate::core::account::AccountState;
         use crate::core::address::Address;
         use crate::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme};
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
         };
-        use crate::settlement::{FinalityBucket, GlobalBlockHeader};
 
         let mut state = AccountState::new();
         // An attestation-complete kind: a bare BFT registration binds no
@@ -3065,6 +2770,9 @@ mod tests {
                 sequence: 1,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
             })
             .expect("insert commitment");
 
@@ -3087,7 +2795,16 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -3139,131 +2856,5 @@ mod tests {
         assert!(lc
             .verify_finality_certificate_domain(&checkpoint, &body, &header, &cert, &bad_proof)
             .is_err());
-    }
-
-    #[test]
-    fn node_light_client_matches_shared_mobile_golden_vectors() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/vectors/light_client/v1");
-        let meta_raw = std::fs::read_to_string(dir.join("metadata.json")).expect("metadata.json");
-        let meta: serde_json::Value = serde_json::from_str(&meta_raw).expect("parse metadata");
-        let qc4_wire = std::fs::read(dir.join("qc_epoch4_h200.bin")).expect("qc_epoch4_h200.bin");
-
-        let mut e4 = Vec::new();
-        let mut e5 = Vec::new();
-        let mut s4 = Vec::new();
-        for i in 0u8..4 {
-            let mut seed4 = [0x40u8; 32];
-            seed4[0] = i + 1;
-            let pk4 = crate::crypto::pq::ml_dsa_public_key(
-                crate::crypto::scheme::SchemeId::ML_DSA_65,
-                &seed4,
-            )
-            .expect("pk4");
-            let mut addr4 = [0u8; 32];
-            addr4[0] = 0x10 + i;
-            addr4[31] = 0x04;
-            s4.push(seed4);
-            e4.push(crate::chain::finality::ValidatorEntry {
-                address: crate::core::address::Address::from(addr4),
-                stake: if i < 3 { 1_000 } else { 7_000 },
-                bls_public_key: vec![0xB4 ^ i; 96],
-                pop_signature: vec![0xC4 ^ i; 48],
-                pq_public_key: pk4,
-            });
-
-            let mut seed5 = [0x50u8; 32];
-            seed5[0] = i + 1;
-            let pk5 = crate::crypto::pq::ml_dsa_public_key(
-                crate::crypto::scheme::SchemeId::ML_DSA_65,
-                &seed5,
-            )
-            .expect("pk5");
-            let mut addr5 = [0u8; 32];
-            addr5[0] = 0x20 + i;
-            addr5[31] = 0x05;
-            e5.push(crate::chain::finality::ValidatorEntry {
-                address: crate::core::address::Address::from(addr5),
-                stake: 1_500 * u64::from(i + 1),
-                bls_public_key: vec![0xB5 ^ i; 96],
-                pop_signature: vec![0xC5 ^ i; 48],
-                pq_public_key: pk5,
-            });
-        }
-        let snap4 = ValidatorSetSnapshot::new(4, e4);
-        let snap5 = ValidatorSetSnapshot::new(5, e5);
-        assert_eq!(meta["epoch4_set_hash"].as_str().unwrap(), snap4.set_hash);
-        assert_eq!(meta["epoch5_set_hash"].as_str().unwrap(), snap5.set_hash);
-
-        let node_qc4 = QcBlob::from_bytes(&qc4_wire, snap4.validators.len()).expect("node decode");
-        assert_eq!(
-            meta["qc4_merkle_root"].as_str().unwrap(),
-            node_qc4.merkle_root
-        );
-        let verified_signers = node_qc4
-            .verify_against_snapshot(&snap4, None, Some(4))
-            .expect("node verifies mobile QC wire");
-        assert_eq!(verified_signers.len(), 3);
-
-        let mut lc = LightClient::new(TrustedCheckpoint {
-            height: 100,
-            block_hash: "10".repeat(32),
-            set_hash: snap4.set_hash.clone(),
-        })
-        .expect("node light client");
-        // The shared vector pins an opaque checkpoint hash, so the node
-        // asserts the QC's binding fields directly and advances its anchor
-        // with the wire-verified checkpoint: a node BlockHeader cannot carry
-        // an arbitrary pinned hash past its self-consistency rule.
-        assert_eq!(node_qc4.checkpoint_height, 200);
-        assert_eq!(node_qc4.checkpoint_hash, "20".repeat(32));
-        let verified200 = VerifiedCheckpoint {
-            height: 200,
-            block_hash: node_qc4.checkpoint_hash.clone(),
-            set_hash: snap4.set_hash.clone(),
-            epoch: 4,
-            state_root: "30".repeat(32),
-        };
-        lc.advance(&verified200).expect("advance");
-
-        let randomness = [0xA5u8; 32];
-        let out4 = crate::consensus::handoff::from_snapshot(&snap4);
-        let in5 = crate::consensus::handoff::from_snapshot(&snap5);
-        let mut handoff = crate::consensus::handoff::HandoffCertificate::unsigned(
-            45_261, 4, &out4, &in5, randomness,
-        );
-        let ho_msg = handoff.signing_message();
-        assert_eq!(
-            meta["handoff_signing_message_hex"].as_str().unwrap(),
-            hex::encode(&ho_msg)
-        );
-        for (idx, seed) in s4.iter().enumerate() {
-            let sig = crate::crypto::pq::ml_dsa_sign(
-                crate::crypto::scheme::SchemeId::ML_DSA_65,
-                seed,
-                &ho_msg,
-                crate::crypto::ctx::HANDOFF_V1,
-                &[0u8; 32],
-            )
-            .expect("ho sig");
-            handoff.insert_signature(u32::try_from(idx).expect("index fits"), sig);
-        }
-        // The shared surface is the PQ handoff certificate; the LightClient
-        // method additionally layers BLS proof-of-possession, which the
-        // vector's placeholder BLS keys cannot satisfy and whose refusals
-        // have their own tests. The walk below is the same core the method
-        // delegates to after that node-only layer.
-        let steps = [(handoff, in5.clone())];
-        let (reached, final_members) = crate::consensus::handoff::follow_handoffs(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            45_261,
-            snap4.epoch,
-            &out4,
-            &steps,
-            &|_| randomness,
-        )
-        .expect("node follows shared handoff");
-        assert_eq!(reached, 5);
-        assert_eq!(final_members, in5.as_slice());
     }
 }

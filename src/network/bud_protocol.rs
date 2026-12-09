@@ -1,6 +1,6 @@
-//! Wire codecs and cryptographic response verification for B.U.D. 3.0 P2P
-//! symbol transfer (`/budlum/bud3/symbols/1`) and custody share delivery
-//! (`/budlum/bud3/custody/1`).
+//! Wire codecs and cryptographic response verification for B.U.D. P2P
+//! symbol transfer (`/budlum/bud/symbols/1`) and custody share delivery
+//! (`/budlum/bud/custody/1`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -9,44 +9,43 @@ use futures::prelude::*;
 use libp2p::{identity, request_response, PeerId, StreamProtocol};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::bud::registry::{Address, ObjectKey, ObjectRoots};
+use crate::bud::symbol_protocol::{
+    SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
+};
 use crate::core::hash::hash_fields_bytes;
 use crate::network::bounded_bincode::decode_bounded_bincode;
-use crate::storage::bud3::registry::{Address, ObjectKey, SymbolRoot};
-use crate::storage::bud3::symbol_protocol::{
-    verify_symbol_range_response, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
-    MAX_SYMBOLS_PER_REQUEST,
-};
 
-/// Maximum serialized byte size of one `/budlum/bud3/symbols/1` request.
-const MAX_BUD3_SYMBOL_REQUEST_BYTES: usize = 1_024;
-/// Maximum serialized byte size of one `/budlum/bud3/symbols/1` response (up to 64 P0 symbols + proofs).
-const MAX_BUD3_SYMBOL_RESPONSE_BYTES: usize = 512 * 1024;
-/// Maximum serialized byte size of one `/budlum/bud3/custody/1` share push request.
-const MAX_BUD3_CUSTODY_REQUEST_BYTES: usize = 512 * 1024;
-/// Maximum serialized byte size of one `/budlum/bud3/custody/1` receipt response.
-const MAX_BUD3_CUSTODY_RESPONSE_BYTES: usize = 1_024;
+/// Maximum serialized byte size of one `/budlum/bud/symbols/1` request.
+const MAX_BUD_SYMBOL_REQUEST_BYTES: usize = 1_024;
+/// Maximum serialized byte size of one `/budlum/bud/symbols/1` response (up to 64 P0 symbols + proofs).
+const MAX_BUD_SYMBOL_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum serialized byte size of one `/budlum/bud/custody/1` share push request.
+const MAX_BUD_CUSTODY_REQUEST_BYTES: usize = 512 * 1024;
+/// Maximum serialized byte size of one `/budlum/bud/custody/1` receipt response.
+const MAX_BUD_CUSTODY_RESPONSE_BYTES: usize = 1_024;
 
-/// Request payload on `/budlum/bud3/symbols/1`.
+/// Request payload on `/budlum/bud/symbols/1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bud3SymbolsRequest {
+pub struct BudSymbolsRequest {
     /// Validator address expected to hold the requested share.
     pub holder: Address,
     /// Object, segment, and bounded ESI range (`1..=64`).
     pub range: SymbolRangeRequest,
 }
 
-/// Response payload on `/budlum/bud3/symbols/1`.
+/// Response payload on `/budlum/bud/symbols/1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Bud3SymbolsResponse {
+pub enum BudSymbolsResponse {
     /// Merkle-authenticated symbols held for the requested range.
     Symbols(SymbolRangeResponse),
     /// Peer refused, was rate-limited, or does not hold the requested symbols.
     Unavailable(String),
 }
 
-/// Request payload on `/budlum/bud3/custody/1`.
+/// Request payload on `/budlum/bud/custody/1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bud3CustodyRequest {
+pub struct BudCustodyRequest {
     /// Target validator holder whose custody slot receives the symbols.
     pub holder: Address,
     /// Object commitment registered on-chain.
@@ -57,9 +56,9 @@ pub struct Bud3CustodyRequest {
     pub items: Vec<VerifiedSymbolItem>,
 }
 
-/// Response payload on `/budlum/bud3/custody/1`.
+/// Response payload on `/budlum/bud/custody/1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Bud3CustodyResponse {
+pub enum BudCustodyResponse {
     /// Holder verified the symbols against consensus roots and persisted them locally.
     Accepted {
         /// Number of verified symbol items admitted.
@@ -81,7 +80,7 @@ pub fn custody_receipt_digest(
 ) -> [u8; 32] {
     let stored_u64 = u64::try_from(stored).unwrap_or(u64::MAX);
     hash_fields_bytes(&[
-        b"BDLM_BUD3_CUSTODY_RECEIPT_V1",
+        b"BDLM_BUD_CUSTODY_RECEIPT_V1",
         holder,
         object,
         &segment.to_le_bytes(),
@@ -104,28 +103,30 @@ pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
     Ok(PeerId::from(identity::PublicKey::from(pk)))
 }
 
-/// Verify a `/budlum/bud3/symbols/1` response against the original request and
-/// consensus-registered `(symbol_size, roots)` before accepting any symbol bytes.
+/// Verify a `/budlum/bud/symbols/1` response against the original request and
+/// the object's consensus roots (`symbol_size`, [`ObjectRoots`]) before
+/// accepting any symbol bytes: each proof carries its segment root and the
+/// path to the record's segments root.
 ///
 /// # Errors
 ///
 /// Returns an error string if the peer reported unavailability, exceeded the
 /// requested ESI window or symbol cap, duplicated ESIs, returned wrong symbol
 /// lengths, or failed Merkle/sub-block verification against consensus roots.
-pub fn verify_bud3_symbols_response(
-    req: &Bud3SymbolsRequest,
-    resp: &Bud3SymbolsResponse,
+pub fn verify_bud_symbols_response(
+    req: &BudSymbolsRequest,
+    resp: &BudSymbolsResponse,
     symbol_size: u16,
-    roots: &[SymbolRoot],
+    roots: &ObjectRoots,
 ) -> Result<Vec<VerifiedSymbolItem>, String> {
-    let Bud3SymbolsResponse::Symbols(range_resp) = resp else {
-        let Bud3SymbolsResponse::Unavailable(reason) = resp else {
-            return Err(String::from("B.U.D. 3.0 symbols unavailable"));
+    let BudSymbolsResponse::Symbols(range_resp) = resp else {
+        let BudSymbolsResponse::Unavailable(reason) = resp else {
+            return Err(String::from("B.U.D. symbols unavailable"));
         };
-        return Err(format!("peer refused B.U.D. 3.0 symbols: {reason}"));
+        return Err(format!("peer refused B.U.D. symbols: {reason}"));
     };
     if symbol_size == 0 || req.range.count == 0 || req.range.count > MAX_SYMBOLS_PER_REQUEST {
-        return Err(String::from("invalid B.U.D. 3.0 symbol request metadata"));
+        return Err(String::from("invalid B.U.D. symbol request metadata"));
     }
     let max_requested = usize::try_from(req.range.count).unwrap_or(64);
     if range_resp.items.len() > max_requested {
@@ -136,7 +137,7 @@ pub fn verify_bud3_symbols_response(
         ));
     }
     let Some(end_esi) = req.range.first_esi.checked_add(req.range.count) else {
-        return Err(String::from("B.U.D. 3.0 symbol request ESI range overflow"));
+        return Err(String::from("B.U.D. symbol request ESI range overflow"));
     };
     let mut seen_esis = BTreeSet::new();
     for item in &range_resp.items {
@@ -146,52 +147,27 @@ pub fn verify_bud3_symbols_response(
             || !seen_esis.insert(item.symbol.esi)
         {
             return Err(String::from(
-                "peer returned out-of-range or duplicate B.U.D. 3.0 ESI",
+                "peer returned out-of-range or duplicate B.U.D. ESI",
             ));
         }
-        let Some(sym_root) = roots.iter().find(|r| {
-            r.segment == req.range.segment
-                && r.count > 0
-                && item.symbol.esi >= r.first_esi
-                && item.symbol.esi < r.first_esi.saturating_add(r.count)
-        }) else {
-            return Err(String::from(
-                "missing consensus SymbolRoot covering returned ESI",
-            ));
-        };
-        let expected_pos = u64::from(item.symbol.esi - sym_root.first_esi);
-        if item.proof.position != expected_pos {
-            return Err(String::from(
-                "B.U.D. 3.0 custody proof position mismatches consensus root",
-            ));
-        }
-        let single = SymbolRangeResponse {
-            items: vec![item.clone()],
-        };
-        verify_symbol_range_response(
-            req.range.segment,
-            sym_root.root,
-            u64::from(sym_root.count),
-            symbol_size,
-            &single,
-        )
-        .map_err(|e| format!("B.U.D. 3.0 symbol Merkle proof rejected: {e:?}"))?;
+        crate::bud::symbol_protocol::verify_item(roots, symbol_size, req.range.segment, item)
+            .map_err(|e| format!("B.U.D. symbol rejected against consensus roots: {e:?}"))?;
     }
     Ok(range_resp.items.clone())
 }
 
-/// Verify a `/budlum/bud3/custody/1` response against the original custody push request.
+/// Verify a `/budlum/bud/custody/1` response against the original custody push request.
 ///
 /// # Errors
 ///
 /// Returns an error if the remote holder rejected the push, stored fewer items
 /// than pushed, or returned a mismatched receipt digest.
-pub fn verify_bud3_custody_response(
-    req: &Bud3CustodyRequest,
-    resp: &Bud3CustodyResponse,
+pub fn verify_bud_custody_response(
+    req: &BudCustodyRequest,
+    resp: &BudCustodyResponse,
 ) -> Result<usize, String> {
     match resp {
-        Bud3CustodyResponse::Accepted {
+        BudCustodyResponse::Accepted {
             stored,
             receipt_digest,
         } => {
@@ -209,8 +185,8 @@ pub fn verify_bud3_custody_response(
             }
             Ok(*stored)
         }
-        Bud3CustodyResponse::Rejected(reason) => Err(format!(
-            "remote holder rejected B.U.D. 3.0 custody push: {reason}"
+        BudCustodyResponse::Rejected(reason) => Err(format!(
+            "remote holder rejected B.U.D. custody push: {reason}"
         )),
     }
 }
@@ -226,7 +202,7 @@ where
     if buf.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("B.U.D. 3.0 frame exceeds {limit} bytes"),
+            format!("B.U.D. frame exceeds {limit} bytes"),
         ));
     }
     Ok(buf)
@@ -242,20 +218,20 @@ fn encode_bounded_frame<T: Serialize>(value: &T, limit: usize) -> io::Result<Vec
     if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("B.U.D. 3.0 outbound frame exceeds {limit} bytes"),
+            format!("B.U.D. outbound frame exceeds {limit} bytes"),
         ));
     }
     Ok(bytes)
 }
 
-/// libp2p codec for `/budlum/bud3/symbols/1`.
+/// libp2p codec for `/budlum/bud/symbols/1`.
 #[derive(Debug, Clone, Default)]
-pub struct Bud3SymbolsCodec;
+pub struct BudSymbolsCodec;
 
-impl request_response::Codec for Bud3SymbolsCodec {
+impl request_response::Codec for BudSymbolsCodec {
     type Protocol = StreamProtocol;
-    type Request = Bud3SymbolsRequest;
-    type Response = Bud3SymbolsResponse;
+    type Request = BudSymbolsRequest;
+    type Response = BudSymbolsResponse;
 
     async fn read_request<T>(
         &mut self,
@@ -265,15 +241,15 @@ impl request_response::Codec for Bud3SymbolsCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let bytes = read_bounded_bytes(io, MAX_BUD3_SYMBOL_REQUEST_BYTES).await?;
-        let req: Bud3SymbolsRequest = decode_bounded_frame(&bytes, MAX_BUD3_SYMBOL_REQUEST_BYTES)?;
+        let bytes = read_bounded_bytes(io, MAX_BUD_SYMBOL_REQUEST_BYTES).await?;
+        let req: BudSymbolsRequest = decode_bounded_frame(&bytes, MAX_BUD_SYMBOL_REQUEST_BYTES)?;
         if req.range.count == 0
             || req.range.count > MAX_SYMBOLS_PER_REQUEST
             || req.range.first_esi.checked_add(req.range.count).is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid B.U.D. 3.0 symbol request count or ESI range",
+                "invalid B.U.D. symbol request count or ESI range",
             ));
         }
         Ok(req)
@@ -287,14 +263,13 @@ impl request_response::Codec for Bud3SymbolsCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let bytes = read_bounded_bytes(io, MAX_BUD3_SYMBOL_RESPONSE_BYTES).await?;
-        let resp: Bud3SymbolsResponse =
-            decode_bounded_frame(&bytes, MAX_BUD3_SYMBOL_RESPONSE_BYTES)?;
-        if let Bud3SymbolsResponse::Symbols(ref r) = resp {
+        let bytes = read_bounded_bytes(io, MAX_BUD_SYMBOL_RESPONSE_BYTES).await?;
+        let resp: BudSymbolsResponse = decode_bounded_frame(&bytes, MAX_BUD_SYMBOL_RESPONSE_BYTES)?;
+        if let BudSymbolsResponse::Symbols(ref r) = resp {
             if usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| r.items.len() > max) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "B.U.D. 3.0 symbol response exceeds 64 symbols",
+                    "B.U.D. symbol response exceeds 64 symbols",
                 ));
             }
         }
@@ -310,7 +285,7 @@ impl request_response::Codec for Bud3SymbolsCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let bytes = encode_bounded_frame(&req, MAX_BUD3_SYMBOL_REQUEST_BYTES)?;
+        let bytes = encode_bounded_frame(&req, MAX_BUD_SYMBOL_REQUEST_BYTES)?;
         io.write_all(&bytes).await?;
         io.close().await?;
         Ok(())
@@ -325,21 +300,21 @@ impl request_response::Codec for Bud3SymbolsCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let bytes = encode_bounded_frame(&resp, MAX_BUD3_SYMBOL_RESPONSE_BYTES)?;
+        let bytes = encode_bounded_frame(&resp, MAX_BUD_SYMBOL_RESPONSE_BYTES)?;
         io.write_all(&bytes).await?;
         io.close().await?;
         Ok(())
     }
 }
 
-/// libp2p codec for `/budlum/bud3/custody/1`.
+/// libp2p codec for `/budlum/bud/custody/1`.
 #[derive(Debug, Clone, Default)]
-pub struct Bud3CustodyCodec;
+pub struct BudCustodyCodec;
 
-impl request_response::Codec for Bud3CustodyCodec {
+impl request_response::Codec for BudCustodyCodec {
     type Protocol = StreamProtocol;
-    type Request = Bud3CustodyRequest;
-    type Response = Bud3CustodyResponse;
+    type Request = BudCustodyRequest;
+    type Response = BudCustodyResponse;
 
     async fn read_request<T>(
         &mut self,
@@ -349,13 +324,13 @@ impl request_response::Codec for Bud3CustodyCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let bytes = read_bounded_bytes(io, MAX_BUD3_CUSTODY_REQUEST_BYTES).await?;
-        let req: Bud3CustodyRequest = decode_bounded_frame(&bytes, MAX_BUD3_CUSTODY_REQUEST_BYTES)?;
+        let bytes = read_bounded_bytes(io, MAX_BUD_CUSTODY_REQUEST_BYTES).await?;
+        let req: BudCustodyRequest = decode_bounded_frame(&bytes, MAX_BUD_CUSTODY_REQUEST_BYTES)?;
         let max_items = usize::try_from(MAX_SYMBOLS_PER_REQUEST).unwrap_or(64);
         if req.items.is_empty() || req.items.len() > max_items {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "B.U.D. 3.0 custody push item count outside 1..=64",
+                "B.U.D. custody push item count outside 1..=64",
             ));
         }
         Ok(req)
@@ -369,8 +344,8 @@ impl request_response::Codec for Bud3CustodyCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let bytes = read_bounded_bytes(io, MAX_BUD3_CUSTODY_RESPONSE_BYTES).await?;
-        decode_bounded_frame(&bytes, MAX_BUD3_CUSTODY_RESPONSE_BYTES)
+        let bytes = read_bounded_bytes(io, MAX_BUD_CUSTODY_RESPONSE_BYTES).await?;
+        decode_bounded_frame(&bytes, MAX_BUD_CUSTODY_RESPONSE_BYTES)
     }
 
     async fn write_request<T>(
@@ -382,7 +357,7 @@ impl request_response::Codec for Bud3CustodyCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let bytes = encode_bounded_frame(&req, MAX_BUD3_CUSTODY_REQUEST_BYTES)?;
+        let bytes = encode_bounded_frame(&req, MAX_BUD_CUSTODY_REQUEST_BYTES)?;
         io.write_all(&bytes).await?;
         io.close().await?;
         Ok(())
@@ -397,7 +372,7 @@ impl request_response::Codec for Bud3CustodyCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let bytes = encode_bounded_frame(&resp, MAX_BUD3_CUSTODY_RESPONSE_BYTES)?;
+        let bytes = encode_bounded_frame(&resp, MAX_BUD_CUSTODY_RESPONSE_BYTES)?;
         io.write_all(&bytes).await?;
         io.close().await?;
         Ok(())
@@ -410,13 +385,26 @@ mod tests {
     use libp2p::request_response::Codec;
 
     use super::*;
-    use crate::storage::bud3::custody::{symbol_leaf, symbol_root};
-    use crate::storage::bud3::fountain::Symbol;
-    use crate::storage::bud3::symbol_protocol::{
-        build_symbol_range_response, CUSTODY_PROTOCOL_ID, SYMBOLS_PROTOCOL_ID,
+    use crate::bud::custody::{prove_segment_root, segments_root, symbol_leaf, symbol_root};
+    use crate::bud::fountain::Symbol;
+    use crate::bud::registry::SegmentSpace;
+    use crate::bud::symbol_protocol::{
+        build_symbol_range_response, build_symbol_range_response_with_path, CUSTODY_PROTOCOL_ID,
+        SYMBOLS_PROTOCOL_ID,
     };
 
-    type SampleSymbols = (Vec<Symbol>, Vec<(u32, [u8; 32])>, SymbolRoot);
+    type SampleSymbols = (Vec<Symbol>, Vec<(u32, [u8; 32])>, ObjectRoots);
+
+    /// A one-segment object's response for `range`, with the segment root's
+    /// path to the segments root in every proof.
+    fn respond(
+        range: &SymbolRangeRequest,
+        leaves: &[(u32, [u8; 32])],
+        syms: &[Symbol],
+    ) -> SymbolRangeResponse {
+        let path = prove_segment_root(&[symbol_root(leaves)], 0).unwrap();
+        build_symbol_range_response_with_path(range, leaves, &path, syms).unwrap()
+    }
 
     fn sample_symbols() -> SampleSymbols {
         let syms: Vec<Symbol> = (0..4u32)
@@ -428,20 +416,19 @@ mod tests {
             .collect();
         let leaves: Vec<(u32, [u8; 32])> =
             syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-        let root = SymbolRoot {
-            segment: 0,
-            root: symbol_root(&leaves),
-            first_esi: 0,
-            count: 4,
-            settled: false,
+        let roots = ObjectRoots {
+            segments_root: segments_root(&[symbol_root(&leaves)]),
+            segments: 1,
+            symbols_per_segment: 4,
+            spaces: Vec::new(),
         };
-        (syms, leaves, root)
+        (syms, leaves, roots)
     }
 
     #[tokio::test]
-    async fn bud3_symbols_codec_roundtrips_and_rejects_oversize_or_malformed_frames() {
+    async fn bud_symbols_codec_roundtrips_and_rejects_oversize_or_malformed_frames() {
         let (syms, leaves, root) = sample_symbols();
-        let req = Bud3SymbolsRequest {
+        let req = BudSymbolsRequest {
             holder: [11; 32],
             range: SymbolRangeRequest {
                 object: [22; 32],
@@ -450,7 +437,7 @@ mod tests {
                 count: 2,
             },
         };
-        let mut codec = Bud3SymbolsCodec;
+        let mut codec = BudSymbolsCodec;
         let proto = StreamProtocol::new(SYMBOLS_PROTOCOL_ID);
         let mut wire = Vec::new();
         codec
@@ -464,7 +451,7 @@ mod tests {
         assert_eq!(decoded_req, req);
 
         // Zero-count request must be rejected on read.
-        let bad_req = Bud3SymbolsRequest {
+        let bad_req = BudSymbolsRequest {
             holder: [11; 32],
             range: SymbolRangeRequest {
                 object: [22; 32],
@@ -483,8 +470,8 @@ mod tests {
             .await
             .is_err());
 
-        let range_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
-        let resp = Bud3SymbolsResponse::Symbols(range_resp);
+        let range_resp = respond(&req.range, &leaves, &syms);
+        let resp = BudSymbolsResponse::Symbols(range_resp);
         let mut resp_wire = Vec::new();
         codec
             .write_response(&proto, &mut resp_wire, resp.clone())
@@ -494,7 +481,7 @@ mod tests {
             .read_response(&proto, &mut Cursor::new(resp_wire))
             .await
             .unwrap();
-        let verified = verify_bud3_symbols_response(&req, &decoded_resp, 128, &[root]).unwrap();
+        let verified = verify_bud_symbols_response(&req, &decoded_resp, 128, &root).unwrap();
         assert_eq!(verified.len(), 2);
 
         // Forged bincode count header must fail without allocating.
@@ -507,9 +494,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bud3_symbols_verifier_rejects_tampered_bytes_and_custody_receipt_verifies() {
+    async fn bud_symbols_verifier_rejects_tampered_bytes_and_custody_receipt_verifies() {
         let (syms, leaves, root) = sample_symbols();
-        let req = Bud3SymbolsRequest {
+        let req = BudSymbolsRequest {
             holder: [5; 32],
             range: SymbolRangeRequest {
                 object: [6; 32],
@@ -518,26 +505,26 @@ mod tests {
                 count: 2,
             },
         };
-        let mut range_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
+        let mut range_resp = respond(&req.range, &leaves, &syms);
         range_resp.items[0].symbol.data[90] ^= 0xFF;
-        let err = verify_bud3_symbols_response(
+        let err = verify_bud_symbols_response(
             &req,
-            &Bud3SymbolsResponse::Symbols(range_resp.clone()),
+            &BudSymbolsResponse::Symbols(range_resp.clone()),
             128,
-            &[root],
+            &root,
         )
         .unwrap_err();
         assert!(err.contains("Merkle"), "{err}");
 
         // Valid custody push codec + receipt verification.
-        let valid_resp = build_symbol_range_response(&req.range, &leaves, &syms).unwrap();
-        let push_req = Bud3CustodyRequest {
+        let valid_resp = respond(&req.range, &leaves, &syms);
+        let push_req = BudCustodyRequest {
             holder: [5; 32],
             object: [6; 32],
             segment: 0,
             items: valid_resp.items,
         };
-        let mut ccodec = Bud3CustodyCodec;
+        let mut ccodec = BudCustodyCodec;
         let cproto = StreamProtocol::new(CUSTODY_PROTOCOL_ID);
         let mut cwire = Vec::new();
         ccodec
@@ -551,17 +538,17 @@ mod tests {
         assert_eq!(back_req, push_req);
 
         let digest = custody_receipt_digest(&push_req.holder, &push_req.object, 0, 2);
-        let ok_ack = Bud3CustodyResponse::Accepted {
+        let ok_ack = BudCustodyResponse::Accepted {
             stored: 2,
             receipt_digest: digest,
         };
-        assert_eq!(verify_bud3_custody_response(&push_req, &ok_ack), Ok(2));
+        assert_eq!(verify_bud_custody_response(&push_req, &ok_ack), Ok(2));
 
-        let bad_ack = Bud3CustodyResponse::Accepted {
+        let bad_ack = BudCustodyResponse::Accepted {
             stored: 2,
             receipt_digest: [0x99; 32],
         };
-        assert!(verify_bud3_custody_response(&push_req, &bad_ack)
+        assert!(verify_bud_custody_response(&push_req, &bad_ack)
             .unwrap_err()
             .contains("digest mismatch"));
     }
@@ -594,14 +581,20 @@ mod tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let repaired_root = SymbolRoot {
-            segment: 0,
-            root: symbol_root(&leaves),
-            first_esi: 10,
-            count: 4,
-            settled: false,
+        // A space the chain opened after the committed one ran out: its root
+        // is on chain, so the proofs carry no segment path.
+        let repaired_root = ObjectRoots {
+            segments_root: [0xAB; 32],
+            segments: 1,
+            symbols_per_segment: 10,
+            spaces: vec![SegmentSpace {
+                segment: 0,
+                root: symbol_root(&leaves),
+                first_esi: 10,
+                count: 4,
+            }],
         };
-        let req = Bud3SymbolsRequest {
+        let req = BudSymbolsRequest {
             holder: [7; 32],
             range: SymbolRangeRequest {
                 object: [8; 32],
@@ -611,11 +604,11 @@ mod tests {
             },
         };
         let resp = build_symbol_range_response(&req.range, &leaves, &repaired_syms).unwrap();
-        let verified = verify_bud3_symbols_response(
+        let verified = verify_bud_symbols_response(
             &req,
-            &Bud3SymbolsResponse::Symbols(resp),
+            &BudSymbolsResponse::Symbols(resp),
             128,
-            &[repaired_root],
+            &repaired_root,
         )
         .unwrap();
         assert_eq!(verified.len(), 2);
@@ -623,9 +616,9 @@ mod tests {
         assert_eq!(verified[1].proof.position, 2);
 
         // Empty custody push batch must be rejected by the codec on read.
-        let mut ccodec = Bud3CustodyCodec;
+        let mut ccodec = BudCustodyCodec;
         let cproto = StreamProtocol::new(CUSTODY_PROTOCOL_ID);
-        let empty_req = Bud3CustodyRequest {
+        let empty_req = BudCustodyRequest {
             holder: [7; 32],
             object: [8; 32],
             segment: 0,
@@ -643,9 +636,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bud3_symbols_rejects_overflowing_esi_range() {
+    async fn bud_symbols_rejects_overflowing_esi_range() {
         let (_, _, root) = sample_symbols();
-        let req = Bud3SymbolsRequest {
+        let req = BudSymbolsRequest {
             holder: [7; 32],
             range: SymbolRangeRequest {
                 object: [8; 32],
@@ -654,7 +647,7 @@ mod tests {
                 count: 2,
             },
         };
-        let mut codec = Bud3SymbolsCodec;
+        let mut codec = BudSymbolsCodec;
         let proto = StreamProtocol::new(SYMBOLS_PROTOCOL_ID);
         let mut wire = Vec::new();
         codec
@@ -665,8 +658,8 @@ mod tests {
             .read_request(&proto, &mut Cursor::new(wire))
             .await
             .is_err());
-        let empty = Bud3SymbolsResponse::Symbols(SymbolRangeResponse { items: Vec::new() });
-        assert!(verify_bud3_symbols_response(&req, &empty, 128, &[root])
+        let empty = BudSymbolsResponse::Symbols(SymbolRangeResponse { items: Vec::new() });
+        assert!(verify_bud_symbols_response(&req, &empty, 128, &root)
             .unwrap_err()
             .contains("overflow"));
     }

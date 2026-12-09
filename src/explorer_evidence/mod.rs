@@ -25,8 +25,8 @@
 //! index when the index exists.
 
 use crate::core::address::Address;
+use crate::data_market::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::domain::{ConsensusKind, DomainId, Hash32};
-use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -669,8 +669,8 @@ impl AtlasQueryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pollen::{AccessGrant, DataAsset, Signature64};
-    use crate::storage::ContentId;
+    use crate::bud::ContentId;
+    use crate::data_market::{AccessGrant, DataAsset, Signature64};
 
     fn addr(byte: u8) -> Address {
         Address::from([byte; 32])
@@ -696,7 +696,7 @@ mod tests {
     fn wallet_context_counts_pollen_lineage_without_plaintext() {
         let owner = addr(1);
         let grantee = addr(2);
-        let asset = DataAsset::new(owner, ContentId::of(b"asset"), [3u8; 32], true);
+        let asset = DataAsset::new(owner, ContentId::public(b"asset"), [3u8; 32], true);
         let grant = grant(&asset, grantee);
         let ctx = build_wallet_context(owner, 10, 1, &[asset], &[grant], &[]);
         assert_eq!(ctx.pollen.assets_owned, 1);
