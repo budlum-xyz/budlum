@@ -106,6 +106,25 @@ pub enum BridgeTx {
         source_domain: DomainId,
         proof: MerkleProof,
     },
+    /// Pledge `atoms` of the sender's balance as the slashable bond behind
+    /// `domain_id`'s bridge ceiling. The ceiling itself is installed by a
+    /// governance vote (`ProposalType::SetBridgeCeiling`); a bond for a domain
+    /// with no installed ceiling is refused. A bond already held by someone
+    /// else is never displaced.
+    BondCeilingProver { domain_id: DomainId, atoms: u64 },
+    /// First step of the two-step unbond: from this block the bond raises no
+    /// ceiling, and it stays slashable until it is withdrawn.
+    RequestCeilingUnbond { domain_id: DomainId },
+    /// Second step: release the bond once the unbond wait has passed. Refused
+    /// while the domain is frozen by a contradiction.
+    WithdrawCeilingBond { domain_id: DomainId },
+    /// Permissionless contradiction evidence against the domain's bonded
+    /// prover: two signed state roots for one height freeze the domain's
+    /// bridge flows, slash the bond and pay the sender the finder's reward.
+    ReportCeilingContradiction {
+        domain_id: DomainId,
+        evidence: Box<crate::cross_domain::economic_guard::ContradictionEvidence>,
+    },
 }
 
 /// Equality by wire encoding: the payloads carry event and proof types that
@@ -1032,7 +1051,14 @@ fn ensure_domain_class_intake(
     domain_height: u64,
 ) -> Result<(), String> {
     use crate::crypto::facts::QuantumClass;
-    use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
+    use crate::security::alarm_effects::{
+        classical_intake, cross_domain_value_open, ClassicalIntake,
+    };
+    if !cross_domain_value_open(state.settlement.quantum.alarm()) {
+        return Err(format!(
+            "a hash break has stopped the intake of value from domain {domain_id}"
+        ));
+    }
     let domain = state
         .settlement
         .domains
@@ -1049,7 +1075,7 @@ fn ensure_domain_class_intake(
         .domains
         .observed(domain_id)
         .quantum_class()
-        .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind));
+        .unwrap_or_else(|| crate::settlement::domains::domain_quantum_class(&domain.kind));
     if class != QuantumClass::Classical {
         return Ok(());
     }
@@ -1166,31 +1192,6 @@ pub fn configure_domain_economic_guard(
     Ok(())
 }
 
-/// Refresh a guarded external domain's verified `SecurityBacking` from a
-/// cryptographic consensus proof (`restaking-avs-v1`, `auxpow-pop-v1`, or
-/// `simplex-bft-v1`).
-///
-/// WIRING: production bridge adapter-backing refresh entry point updating the
-/// consensus-committed [`crate::cross_domain::bridge::BridgeState::economic_guard`].
-///
-/// # Errors
-///
-/// Returns an error string when the domain is unknown, frozen, or the adapter
-/// rejects `evidence` under `verification_policy`.
-pub fn refresh_domain_economic_backing(
-    state: &mut AccountState,
-    domain_id: DomainId,
-    adapter_cfg: &crate::cross_domain::economic_guard::GuardedExternalAdapter,
-    evidence: &crate::cross_domain::external::spec::RawConsensusEvidence,
-    verification_policy: &crate::cross_domain::external::spec::VerificationPolicy,
-) -> Result<crate::cross_domain::external::spec::FinalityAttestation, String> {
-    state
-        .bridge_state
-        .economic_guard
-        .refresh_backing_from_adapter(domain_id, adapter_cfg, evidence, verification_policy)
-        .map_err(|e| e.to_string())
-}
-
 /// Verify permissionless contradiction or equivocation evidence against a
 /// guarded bridge domain, freeze its bridge flows without any admin key, slash
 /// its attached prover bond, and credit the challenger's bounded reward.
@@ -1239,6 +1240,58 @@ pub fn report_bridge_contradiction(
         }
     }
     Ok(outcome)
+}
+
+/// Install the bridge ceiling policy a governance vote decided for
+/// `domain_id`, keeping whatever bond is already held behind it.
+///
+/// WIRING: the executor's `GovernanceAction::SetBridgeCeiling` arm is the only
+/// production caller: the ceiling is a network decision, so no transaction
+/// sender can write it.
+///
+/// # Errors
+///
+/// The settlement registry does not know `domain_id`, or the policy is
+/// outside the guard's bounds.
+pub fn install_bridge_ceiling(
+    state: &mut AccountState,
+    domain_id: DomainId,
+    policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+) -> Result<(), String> {
+    if state.settlement.domains.get(domain_id).is_none() {
+        return Err(format!(
+            "domain {domain_id} is not registered; a ceiling needs a domain to guard"
+        ));
+    }
+    let bond = state
+        .bridge_state
+        .economic_guard
+        .record(domain_id)
+        .and_then(|r| r.prover_bond.clone());
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(domain_id, policy, bond)
+        .map_err(|e| e.to_string())
+}
+
+/// The installed ceiling policy of `domain_id`, or the refusal a bond or a
+/// withdrawal names when there is none.
+fn installed_ceiling_policy(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<crate::cross_domain::economic_guard::DomainCeilingPolicy, BridgeTxError> {
+    state
+        .bridge_state
+        .economic_guard
+        .record(domain_id)
+        .map(|r| r.policy.clone())
+        .ok_or_else(|| {
+            refused(format!(
+                "domain {domain_id} has no bridge ceiling; a governance vote \
+                 (SetBridgeCeiling) installs it first"
+            ))
+        })
 }
 
 /// Bind `state.bridge_state.economic_guard` to `chain_id`'s fail-closed policy
@@ -1343,6 +1396,51 @@ pub fn execute_bridge_tx(
             .map(|_| ())
             .map_err(refused)
         }
+        BridgeTx::BondCeilingProver { domain_id, atoms } => {
+            let policy = installed_ceiling_policy(state, *domain_id)?;
+            if *atoms == 0 {
+                return Err(refused("a ceiling bond must pledge at least one atom"));
+            }
+            let balance = state.spendable_balance(&ctx.sender);
+            let needed = atoms
+                .checked_add(ctx.fee)
+                .ok_or_else(|| refused("Ceiling bond + fee overflows u64"))?;
+            if balance < needed {
+                return Err(BridgeTxError::Unfunded { needed, balance });
+            }
+            let bond = crate::cross_domain::external::prover::ProverBond {
+                prover: ctx.sender,
+                bond_atoms: u128::from(*atoms),
+                ceiling_atoms: 0,
+                slashed_atoms: 0,
+                slashings: Vec::new(),
+                accepted: 0,
+                refused: 0,
+            };
+            configure_domain_economic_guard(state, &ctx.sender, *domain_id, policy, Some(bond))
+                .map_err(refused)
+        }
+        BridgeTx::RequestCeilingUnbond { domain_id } => state
+            .bridge_state
+            .economic_guard
+            .request_unbond(*domain_id, &ctx.sender, ctx.height)
+            .map_err(refused),
+        BridgeTx::WithdrawCeilingBond { domain_id } => {
+            state
+                .bridge_state
+                .economic_guard
+                .check_withdrawal(*domain_id, &ctx.sender, ctx.height)
+                .map_err(refused)?;
+            let policy = installed_ceiling_policy(state, *domain_id)?;
+            configure_domain_economic_guard(state, &ctx.sender, *domain_id, policy, None)
+                .map_err(refused)
+        }
+        BridgeTx::ReportCeilingContradiction {
+            domain_id,
+            evidence,
+        } => report_bridge_contradiction(state, *domain_id, evidence, ctx.sender, ctx.height)
+            .map(|_| ())
+            .map_err(refused),
     }
 }
 
@@ -2081,5 +2179,267 @@ mod tests {
             err.contains("conflicting") || err.contains("ambiguous"),
             "got: {err}"
         );
+    }
+
+    fn ceiling_policy() -> crate::cross_domain::economic_guard::DomainCeilingPolicy {
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+        crate::cross_domain::economic_guard::DomainCeilingPolicy {
+            backing: crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+                signers: 4,
+                required: 3,
+                total_weight: 3_000_000,
+                slashable: true,
+            },
+            window_blocks: 100,
+            ..Default::default()
+        }
+    }
+
+    fn ceiling_ctx(sender: Address, height: u64) -> BridgeTxContext {
+        BridgeTxContext {
+            sender,
+            fee: FEE,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_ceiling_bond_without_an_installed_ceiling_is_refused() {
+        let (mut state, _) = bridged();
+        let prover = Address::from([0x44; 32]);
+        state.add_balance(&prover, 10_000 + FEE);
+        let guard_before = state.bridge_state.economic_guard.root();
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 10_000
+            },
+        )
+        .is_err());
+        assert_eq!(state.get_balance(&prover), 10_000 + FEE);
+        assert_eq!(state.bridge_state.economic_guard.root(), guard_before);
+    }
+
+    #[test]
+    fn a_ceiling_is_installed_only_for_a_registered_domain_and_keeps_the_bond() {
+        let (mut state, _) = bridged();
+        assert!(install_bridge_ceiling(&mut state, 77, ceiling_policy()).is_err());
+        install_bridge_ceiling(&mut state, 1, ceiling_policy()).unwrap();
+
+        let prover = Address::from([0x44; 32]);
+        state.add_balance(&prover, 10_000 + FEE);
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 10_000,
+            },
+        )
+        .unwrap();
+        let wider = crate::cross_domain::economic_guard::DomainCeilingPolicy {
+            window_blocks: 200,
+            ..ceiling_policy()
+        };
+        install_bridge_ceiling(&mut state, 1, wider).unwrap();
+        let record = state.bridge_state.economic_guard.record(1).unwrap();
+        assert_eq!(record.policy.window_blocks, 200);
+        assert_eq!(
+            record.prover_bond.as_ref().map(|b| b.prover),
+            Some(prover),
+            "a vote moves the policy, never the bond"
+        );
+    }
+
+    #[test]
+    fn the_ceiling_bond_is_locked_unbonded_in_two_steps_and_returned() {
+        use crate::cross_domain::economic_guard::effective_ceiling_atoms;
+        let (mut state, _) = bridged();
+        install_bridge_ceiling(&mut state, 1, ceiling_policy()).unwrap();
+        assert_eq!(
+            effective_ceiling_atoms(state.bridge_state.economic_guard.record(1).unwrap()),
+            0,
+            "an installed ceiling with no bond is still closed"
+        );
+
+        let prover = Address::from([0x44; 32]);
+        state.add_balance(&prover, 10_000 + FEE);
+        let bond = BridgeTx::BondCeilingProver {
+            domain_id: 1,
+            atoms: 10_000,
+        };
+        execute_bridge_tx(&mut state, &ceiling_ctx(prover, 5), &bond).unwrap();
+        assert_eq!(state.get_balance(&prover), FEE, "the bond left the balance");
+        assert!(effective_ceiling_atoms(state.bridge_state.economic_guard.record(1).unwrap()) > 0);
+
+        let stranger = Address::from([0xEE; 32]);
+        state.add_balance(&stranger, 20_000 + FEE);
+        assert!(
+            execute_bridge_tx(
+                &mut state,
+                &ceiling_ctx(stranger, 6),
+                &BridgeTx::BondCeilingProver {
+                    domain_id: 1,
+                    atoms: 20_000
+                },
+            )
+            .is_err(),
+            "a live bond is never displaced by someone else"
+        );
+        assert!(
+            execute_bridge_tx(
+                &mut state,
+                &ceiling_ctx(stranger, 6),
+                &BridgeTx::RequestCeilingUnbond { domain_id: 1 },
+            )
+            .is_err(),
+            "only the owner unbonds"
+        );
+
+        let withdraw = BridgeTx::WithdrawCeilingBond { domain_id: 1 };
+        assert!(
+            execute_bridge_tx(&mut state, &ceiling_ctx(prover, 7), &withdraw).is_err(),
+            "no withdrawal without an unbond request"
+        );
+        execute_bridge_tx(
+            &mut state,
+            &ceiling_ctx(prover, 10),
+            &BridgeTx::RequestCeilingUnbond { domain_id: 1 },
+        )
+        .unwrap();
+        assert_eq!(
+            effective_ceiling_atoms(state.bridge_state.economic_guard.record(1).unwrap()),
+            0
+        );
+        // Two windows of 100 blocks from height 10.
+        assert!(execute_bridge_tx(&mut state, &ceiling_ctx(prover, 209), &withdraw).is_err());
+        assert_eq!(
+            state.get_balance(&prover),
+            FEE,
+            "an early withdrawal moved nothing"
+        );
+        execute_bridge_tx(&mut state, &ceiling_ctx(prover, 210), &withdraw).unwrap();
+        assert_eq!(state.get_balance(&prover), 10_000 + FEE);
+        assert!(state
+            .bridge_state
+            .economic_guard
+            .record(1)
+            .unwrap()
+            .prover_bond
+            .is_none());
+    }
+
+    #[test]
+    fn an_unfunded_or_empty_ceiling_bond_is_refused() {
+        let (mut state, _) = bridged();
+        install_bridge_ceiling(&mut state, 1, ceiling_policy()).unwrap();
+        let prover = Address::from([0x44; 32]);
+        state.add_balance(&prover, 10_000);
+        assert!(matches!(
+            execute_bridge_tx(
+                &mut state,
+                &ctx(prover),
+                &BridgeTx::BondCeilingProver {
+                    domain_id: 1,
+                    atoms: 10_000
+                },
+            ),
+            Err(BridgeTxError::Unfunded { .. })
+        ));
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 0
+            },
+        )
+        .is_err());
+        assert_eq!(state.get_balance(&prover), 10_000);
+    }
+
+    #[test]
+    fn a_reported_double_root_freezes_the_domain_slashes_the_bond_and_holds_it() {
+        use crate::cross_domain::economic_guard::{
+            contradiction_statement_bytes, ContradictionEvidence, DomainCeilingPolicy,
+        };
+        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        let prover_ed = KeyPair::from_seed(&[0x72; 32]).unwrap();
+        let prover_pq = PqKeyPair::generate();
+        let policy = DomainCeilingPolicy {
+            finder_reward_bps: 1_000,
+            prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
+            prover_pq_pubkey: prover_pq.public_key_bytes().to_vec(),
+            ..ceiling_policy()
+        };
+        let (mut state, _) = bridged();
+        install_bridge_ceiling(&mut state, 1, policy).unwrap();
+        let prover = Address::from([0x44; 32]);
+        state.add_balance(&prover, 10_000 + FEE);
+        execute_bridge_tx(
+            &mut state,
+            &ceiling_ctx(prover, 5),
+            &BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 10_000,
+            },
+        )
+        .unwrap();
+        execute_bridge_tx(
+            &mut state,
+            &ceiling_ctx(prover, 6),
+            &BridgeTx::RequestCeilingUnbond { domain_id: 1 },
+        )
+        .unwrap();
+
+        let (root_a, root_b) = ([0xAA; 32], [0xBB; 32]);
+        let sign = |root: &[u8; 32]| {
+            let stmt = contradiction_statement_bytes(1, 40, root);
+            (
+                prover_ed.sign(&stmt).to_vec(),
+                prover_pq
+                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt)
+                    .unwrap(),
+            )
+        };
+        let (ed_a, pq_a) = sign(&root_a);
+        let (ed_b, pq_b) = sign(&root_b);
+        let evidence = ContradictionEvidence::SignedProverDoubleRoot {
+            domain_height: 40,
+            state_root_a: root_a,
+            ed25519_sig_a: ed_a,
+            pq_sig_a: pq_a,
+            state_root_b: root_b,
+            ed25519_sig_b: ed_b,
+            pq_sig_b: pq_b,
+        };
+        let finder = Address::from([0xF1; 32]);
+        let report = BridgeTx::ReportCeilingContradiction {
+            domain_id: 1,
+            evidence: Box::new(evidence),
+        };
+        execute_bridge_tx(&mut state, &ceiling_ctx(finder, 7), &report).unwrap();
+        assert_eq!(
+            state.get_balance(&finder),
+            1_000,
+            "the finder is paid its share of the slashed bond"
+        );
+        assert!(
+            execute_bridge_tx(&mut state, &ceiling_ctx(finder, 8), &report).is_err(),
+            "the same evidence is not paid twice"
+        );
+        // The unbond was requested before the contradiction, the wait has
+        // passed, and still nothing leaves a frozen domain.
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ceiling_ctx(prover, 10_000),
+            &BridgeTx::WithdrawCeilingBond { domain_id: 1 },
+        )
+        .is_err());
+        assert_eq!(state.get_balance(&prover), FEE);
     }
 }

@@ -12,4 +12,5 @@ pub mod map_keys;
 pub mod metrics;
 pub mod money;
 pub mod transaction;
+pub mod transaction_kind;
 pub mod tx_bundle;

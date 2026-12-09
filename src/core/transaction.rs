@@ -60,7 +60,7 @@ pub const SIGNATURE_VERSION_V7: u32 = 7;
 /// First byte of a V7 recovery witness. A composite key blob starts with
 /// its encoding version (1); the recovery witness starts with 2, so the two
 /// forms are told apart by an explicit byte, never by a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const V7_WITNESS_RECOVERY: u8 = 2;
 /// The composite multi-signature form.
 ///
@@ -71,16 +71,16 @@ pub const V7_WITNESS_RECOVERY: u8 = 2;
 /// and each revealed key must hash to a leaf of the set. `from` commits to the
 /// suite, the threshold, the sorted leaves and the recovery key digest, which
 /// travels in `signer_public_key` (32 bytes).
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const SIGNATURE_VERSION_V8: u32 = 8;
 /// The explicit profile id of V8 authorizations. Missing or different ids are
 /// refused; the verifier never infers the profile from a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const COMPOSITE_MULTISIG_SCHEME_ID: &str = "composite-0001-multisig-v1";
 /// The most owner signatures one V8 transaction carries. Each entry is about
 /// 7.3 KB (composite key and signature), which keeps the transaction under
 /// `MAX_TX_SIZE`.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const MAX_V8_SIGNERS: usize = 16;
 /// Explicit wire/profile identifier for V6 authorizations. The feature gate
 /// selects whether this verifier exists; this identifier selects the exact
@@ -92,11 +92,9 @@ pub const MAX_V8_SIGNERS: usize = 16;
 /// door lands; until then the account-identity absorb in this file pins it.
 pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 
-/// Wire-level owner/signature cap for V6 threshold authorizations, kept
-/// available even when the `wallet-ml-dsa` verifier backend is disabled.
+/// Wire-level owner/signature cap for V6 threshold authorizations.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
 
-#[cfg(feature = "wallet-ml-dsa")]
 const _: [(); MAX_V6_THRESHOLD_OWNERS] =
     [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
 
@@ -492,7 +490,9 @@ impl RelayerExternalResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusKeyRegistration {
     pub scheme_id: String,
-    pub vrf_public_key: Vec<u8>,
+    /// The hash-chain leader election commitment: the chain head and its
+    /// length. Leader election has no other key.
+    pub leader_commitment: crate::validators::LeaderCommitment,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     pub pq_public_key: Vec<u8>,
@@ -507,11 +507,6 @@ impl ConsensusKeyRegistration {
                 self.scheme_id
             ));
         }
-        if self.vrf_public_key.iter().all(|&b| b == 0) {
-            return Err("VRF public key must not be the identity element".into());
-        }
-        schnorrkel::PublicKey::from_bytes(&self.vrf_public_key)
-            .map_err(|_| "VRF public key must be a valid 32-byte Ristretto key".to_string())?;
         let entry = crate::chain::finality::ValidatorEntry {
             address: validator,
             stake: 0,
@@ -586,7 +581,7 @@ pub enum TransactionType {
     AiPurchaseData {
         offer_id: u64,
     },
-    BudlumxyzRegisterApp {
+    AppRegistryRegisterApp {
         name: String,
         category: crate::budlumxyz::types::AppCategory,
         website_url: String,
@@ -602,7 +597,7 @@ pub enum TransactionType {
     /// the executor refuses unless that address is the app's registered
     /// developer. A developer field in the payload would let a caller name
     /// somebody else and depend on the check being present.
-    BudlumxyzAttestApp {
+    AppRegistryAttestApp {
         app_id: u64,
     },
     /// Register AI model specification (`AiVerifier` attestation target).
@@ -621,15 +616,15 @@ pub enum TransactionType {
     /// Returns escrowed `max_fee` for refund by the executor layer.
     AiRequestCancel(crate::ai::types::AiRequestId),
     /// Register a Pollen `DataAsset` (owner-submitted).
-    PollenRegisterDataAsset(crate::pollen::DataAsset),
+    DataMarketRegisterDataAsset(crate::pollen::DataAsset),
     /// Register a seller/owner sale authorization for `DataAsset` pollen.
-    PollenAuthorizeSale(crate::pollen::SaleAuthorization),
+    DataMarketAuthorizeSale(crate::pollen::SaleAuthorization),
     /// Register an owner-submitted `AccessGrant`.
-    PollenGrantAccess(crate::pollen::AccessGrant),
+    DataMarketGrantAccess(crate::pollen::AccessGrant),
     /// Revoke a Pollen `AccessGrant` by id (owner-only in executor).
-    PollenRevokeGrant(crate::pollen::GrantId),
+    DataMarketRevokeGrant(crate::pollen::GrantId),
     /// Revoke a Pollen `DataAsset` by id (owner-only in executor).
-    PollenRevokeDataAsset(crate::pollen::AssetId),
+    DataMarketRevokeDataAsset(crate::pollen::AssetId),
     /// Slash a verifier for equivocation.
     AiDisputeSlash {
         request_id: crate::ai::types::AiRequestId,
@@ -698,7 +693,7 @@ pub enum TransactionType {
     /// identifiers to resolve carried payload types, and a registry type
     /// named in a doc comment here was resolved as if a transaction
     /// carried the whole registry.)
-    Vault(crate::socialfi::VaultTx),
+    NftFolders(crate::socialfi::VaultTx),
     /// B.U.D. storage write, applied in block. The sender is `tx.from`; the
     /// payload carries no actor field. The signing preimage commits every
     /// field of the payload, a registered manifest included, so a relay
@@ -796,12 +791,12 @@ pub enum TransactionType {
         canary: u8,
         proof: Vec<u8>,
     },
-    /// Register a Filiz Chain: the top link `commitment` of a
+    /// Register a election chain: the top link `commitment` of a
     /// hash chain of `length` links bound to `tx.from`. It becomes the
     /// validator's leader-election commitment three epoch boundaries later
-    /// (`consensus::filiz::FilizRegistration`). The sender must be a
+    /// (`consensus::hash_chain_election::ElectionRegistration`). The sender must be a
     /// validator; the outer signature binds the commitment to it.
-    RegisterFiliz {
+    RegisterHashChainElection {
         commitment: [u8; 32],
         length: u64,
     },
@@ -1014,7 +1009,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 
 /// The domain tag of a witness hash.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
 
 impl TxWitness {
@@ -1306,7 +1301,7 @@ impl Transaction {
     /// The zero-recipient constructor remains the compatibility form for
     /// bytecode-only calls. A non-zero `to` is an explicit application identity
     /// and enables the testnet application revenue split at block settlement.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     #[must_use]
     pub fn new_contract_call_to(
         from: Address,
@@ -1513,7 +1508,6 @@ impl Transaction {
     /// post-quantum transaction. The 2592-byte public key is attached so the
     /// verifier can check both the ML-DSA-87 signature and that `from` is the
     /// V2 address derived from the key.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
         let pubkey = keypair.public_key_bytes();
         let expected_from = keypair.address();
@@ -1547,7 +1541,6 @@ impl Transaction {
     ///
     /// If the caller supplies fewer signatures than the threshold the transaction is produced but
     /// does not verify; silently filling the gap would make the threshold meaningless.
-    #[cfg(feature = "wallet-ml-dsa")]
     pub fn sign_v6(
         &mut self,
         owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
@@ -2267,25 +2260,6 @@ impl Transaction {
         }
     }
 
-    /// V6 verification: the owner set must hold the address and the threshold must be met.
-    ///
-    /// There are two separate gates and both are required. The first is **binding**:
-    /// `from` must be the address derived from the supplied set and threshold. Without it
-    /// an attacker who collects valid signatures could associate their own set
-    /// with somebody else's address. The second is **authority**:
-    /// the signatures are verified one by one through `MultisigPolicy`, a repeated owner
-    /// does not count twice, and a transaction below the threshold is refused.
-    /// Without `wallet-ml-dsa` the ML-DSA-87 verifier is not compiled.
-    ///
-    /// In that configuration V6 **fails closed**: a signature that cannot be verified cannot be
-    /// accepted. Letting a version pass silently would mean spending without a signature.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    fn verify_v6(&self, _registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        debug!("V6 requires the wallet-ml-dsa backend; refusing fail-closed");
-        false
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
     fn verify_v6(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
         use crate::account_abstraction::threshold_mldsa::{
             MultisigPolicy, OwnerSignature, MAX_THRESHOLD_OWNERS,
@@ -2426,7 +2400,7 @@ impl Transaction {
                     return false;
                 }
                 if registration.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1
-                    || registration.vrf_public_key.len() != 32
+                    || registration.leader_commitment.length == 0
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
                     || registration.pq_public_key.is_empty()
@@ -2545,15 +2519,17 @@ impl Transaction {
                     return false;
                 }
             }
-            TransactionType::RegisterFiliz { length, .. } => {
+            TransactionType::RegisterHashChainElection { length, .. } => {
                 if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
                     debug!(
-                        "Filiz registration requires zero amount, zero recipient, and empty data"
+                        "Election registration requires zero amount, zero recipient, and empty data"
                     );
                     return false;
                 }
-                if *length == 0 || *length > crate::consensus::filiz::FILIZ_CHAIN_LENGTH {
-                    debug!("Filiz registration length {length} is out of range");
+                if *length == 0
+                    || *length > crate::consensus::hash_chain_election::ELECTION_CHAIN_LENGTH
+                {
+                    debug!("Election registration length {length} is out of range");
                     return false;
                 }
             }
@@ -2577,18 +2553,6 @@ impl Transaction {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec())
     }
-    #[must_use]
-    pub const fn fee_bid(&self) -> crate::chain::fee_market::FeeBid {
-        crate::chain::fee_market::FeeBid {
-            max_fee: if self.max_fee == 0 {
-                self.fee
-            } else {
-                self.max_fee
-            },
-            priority_fee: self.priority_fee,
-        }
-    }
-
     /// Consensus-charged fee in the flat-fee protocol.
     ///
     /// `max_fee` and `priority_fee` remain signed wire-compatibility fields;
@@ -2663,7 +2627,7 @@ impl Transaction {
             | TransactionType::Redelegate { .. }
             | TransactionType::ClaimRewards { .. }
             | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterFiliz { .. } => schedule.stake_gas,
+            | TransactionType::RegisterHashChainElection { .. } => schedule.stake_gas,
             TransactionType::Vote => schedule.vote_gas,
             TransactionType::ContractCall => schedule.contract_call_gas,
             TransactionType::BnsCreateOffer
@@ -2697,10 +2661,10 @@ impl Transaction {
             TransactionType::AiOfferData { .. } | TransactionType::AiPurchaseData { .. } => {
                 schedule.transfer_gas * 5
             }
-            TransactionType::BudlumxyzRegisterApp { .. } => schedule.contract_call_gas * 2,
+            TransactionType::AppRegistryRegisterApp { .. } => schedule.contract_call_gas * 2,
             // A flag flip on a record the sender already owns: one lookup and
             // one boolean, nothing like the registration above.
-            TransactionType::BudlumxyzAttestApp { .. } => schedule.contract_call_gas,
+            TransactionType::AppRegistryAttestApp { .. } => schedule.contract_call_gas,
             TransactionType::AiModelRegister(_) => schedule.contract_call_gas * 3,
             TransactionType::AiInferenceRequest(_) => schedule.contract_call_gas * 2,
             TransactionType::AiInferenceResult(_) => schedule.contract_call_gas,
@@ -2708,11 +2672,11 @@ impl Transaction {
             TransactionType::AiModelDeactivate(_) => schedule.contract_call_gas,
             TransactionType::AiModelReactivate(_) => schedule.contract_call_gas,
             TransactionType::AiRequestCancel(_) => schedule.contract_call_gas,
-            TransactionType::PollenRegisterDataAsset(_)
-            | TransactionType::PollenAuthorizeSale(_)
-            | TransactionType::PollenGrantAccess(_)
-            | TransactionType::PollenRevokeGrant(_)
-            | TransactionType::PollenRevokeDataAsset(_) => schedule.contract_call_gas * 2,
+            TransactionType::DataMarketRegisterDataAsset(_)
+            | TransactionType::DataMarketAuthorizeSale(_)
+            | TransactionType::DataMarketGrantAccess(_)
+            | TransactionType::DataMarketRevokeGrant(_)
+            | TransactionType::DataMarketRevokeDataAsset(_) => schedule.contract_call_gas * 2,
             TransactionType::AiDisputeSlash { .. } => schedule.contract_call_gas,
             TransactionType::AiAgentPayment(_) => schedule.contract_call_gas * 2,
             TransactionType::AiAgentPaymentRelease(_) => schedule.contract_call_gas,
@@ -2734,7 +2698,7 @@ impl Transaction {
             // Same family of registry mutations: the vault ops read
             // `NftRegistry` beside their own map, which is exactly what the
             // registry arms already price.
-            TransactionType::Vault(_) => schedule.contract_call_gas * 2,
+            TransactionType::NftFolders(_) => schedule.contract_call_gas * 2,
             TransactionType::PoaOnboarding(_) => schedule.contract_call_gas * 2,
             // A registry write; registration and a quota update also verify a
             // BLS proof of possession or an ML-DSA-65 operator signature.
@@ -2845,6 +2809,11 @@ impl Transaction {
                 | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
                 | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
             ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
+            // A contradiction verifies two signed statements, and their
+            // post-quantum co-signatures when the prover key carries one.
+            TransactionType::Bridge(
+                crate::cross_domain::bridge_tx::BridgeTx::ReportCeilingContradiction { .. },
+            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 4,
             TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
         };
         let signature_gas = if self.signature.is_some() {
@@ -3070,9 +3039,6 @@ mod tests {
     /// A V4 (Ed25519) signature verifies only against `from` read as an
     /// Ed25519 public key; a V5 account's `from` is a key hash, so no V4
     /// signature spends it.
-    // `WalletKeyPair` only exists with the (default-on) `wallet-ml-dsa`
-    // feature; without it this test does not compile.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_v4_signature_cannot_spend_a_v5_account() {
         let wallet = crate::crypto::primitives::WalletKeyPair::generate();
@@ -3200,7 +3166,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::RelayerResult(_) => 16,
         TransactionType::AiOfferData { .. } => 17,
         TransactionType::AiPurchaseData { .. } => 18,
-        TransactionType::BudlumxyzRegisterApp { .. } => 19,
+        TransactionType::AppRegistryRegisterApp { .. } => 19,
         TransactionType::AiModelRegister(_) => 20,
         TransactionType::AiInferenceRequest(_) => 21,
         TransactionType::AiInferenceResult(_) => 22,
@@ -3212,11 +3178,11 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::AiAgentPayment(_) => 28,
         TransactionType::AiAgentPaymentRelease(_) => 29,
         TransactionType::AiAgentPaymentReclaim(_) => 30,
-        TransactionType::PollenRegisterDataAsset(_) => 31,
-        TransactionType::PollenAuthorizeSale(_) => 32,
-        TransactionType::PollenGrantAccess(_) => 33,
-        TransactionType::PollenRevokeGrant(_) => 34,
-        TransactionType::PollenRevokeDataAsset(_) => 35,
+        TransactionType::DataMarketRegisterDataAsset(_) => 31,
+        TransactionType::DataMarketAuthorizeSale(_) => 32,
+        TransactionType::DataMarketGrantAccess(_) => 33,
+        TransactionType::DataMarketRevokeGrant(_) => 34,
+        TransactionType::DataMarketRevokeDataAsset(_) => 35,
         TransactionType::PrivateTransferSubmit(_) => 36,
         TransactionType::PrivacyNoteInsert(_) => 37,
         TransactionType::AiAttachExecutionProof { .. } => 38,
@@ -3224,10 +3190,10 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::AiOperatorUnbond => 40,
         TransactionType::AiOperatorWithdraw => 41,
         TransactionType::RegisterConsensusKeys(_) => 42,
-        TransactionType::BudlumxyzAttestApp { .. } => 43,
+        TransactionType::AppRegistryAttestApp { .. } => 43,
         TransactionType::StateUpdate { .. } => 44,
         TransactionType::Identity(_) => 45,
-        TransactionType::Vault(_) => 46,
+        TransactionType::NftFolders(_) => 46,
         TransactionType::Storage(_) => 47,
         TransactionType::PoaOnboarding(_) => 48,
         TransactionType::RoleBond { .. } => 49,
@@ -3248,7 +3214,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::SetValidatorCommission { .. } => 61,
         TransactionType::CanaryCommit { .. } => 62,
         TransactionType::CanaryReveal { .. } => 63,
-        TransactionType::RegisterFiliz { .. } => 64,
+        TransactionType::RegisterHashChainElection { .. } => 64,
         TransactionType::Redelegate { .. } => 65,
         TransactionType::ClaimRewards { .. } => 66,
         TransactionType::RoleUnbond { .. } => 67,
@@ -3727,7 +3693,6 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
     match seat {
         Some(seat) => {
             put_u8(out, 1);
-            put_bytes(out, &seat.vrf_key);
             put_bytes(out, &seat.pq_vote_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
@@ -4011,7 +3976,8 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         }
         TransactionType::RegisterConsensusKeys(registration) => {
             put_string(out, &registration.scheme_id);
-            put_bytes(out, &registration.vrf_public_key);
+            put_fixed(out, &registration.leader_commitment.commitment);
+            put_u64(out, registration.leader_commitment.length);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
             put_bytes(out, &registration.pq_public_key);
@@ -4053,7 +4019,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u64(out, *price);
         }
         TransactionType::AiPurchaseData { offer_id } => put_u64(out, *offer_id),
-        TransactionType::BudlumxyzRegisterApp {
+        TransactionType::AppRegistryRegisterApp {
             name,
             category,
             website_url,
@@ -4070,7 +4036,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 None => put_u8(out, 0),
             }
         }
-        TransactionType::BudlumxyzAttestApp { app_id } => put_u64(out, *app_id),
+        TransactionType::AppRegistryAttestApp { app_id } => put_u64(out, *app_id),
         TransactionType::AiModelRegister(spec) => encode_model_spec(spec, out),
         TransactionType::AiInferenceRequest(req) => {
             put_fixed(out, &req.request_id.0);
@@ -4115,13 +4081,13 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         TransactionType::AiModelDeactivate(model_id) => put_fixed(out, &model_id.0),
         TransactionType::AiModelReactivate(model_id) => put_fixed(out, &model_id.0),
         TransactionType::AiRequestCancel(request_id) => put_fixed(out, &request_id.0),
-        TransactionType::PollenRegisterDataAsset(asset) => encode_pollen_asset(asset, out),
-        TransactionType::PollenAuthorizeSale(authorization) => {
+        TransactionType::DataMarketRegisterDataAsset(asset) => encode_pollen_asset(asset, out),
+        TransactionType::DataMarketAuthorizeSale(authorization) => {
             encode_pollen_sale_authorization(authorization, out);
         }
-        TransactionType::PollenGrantAccess(grant) => encode_pollen_grant(grant, out),
-        TransactionType::PollenRevokeGrant(grant_id) => put_fixed(out, &grant_id.0),
-        TransactionType::PollenRevokeDataAsset(asset_id) => put_fixed(out, &asset_id.0),
+        TransactionType::DataMarketGrantAccess(grant) => encode_pollen_grant(grant, out),
+        TransactionType::DataMarketRevokeGrant(grant_id) => put_fixed(out, &grant_id.0),
+        TransactionType::DataMarketRevokeDataAsset(asset_id) => put_fixed(out, &asset_id.0),
         TransactionType::AiDisputeSlash {
             request_id,
             verifier,
@@ -4227,7 +4193,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, 49);
             put_u32(out, *role);
         }
-        TransactionType::Vault(vault_tx) => encode_vault_tx(vault_tx, out),
+        TransactionType::NftFolders(vault_tx) => encode_vault_tx(vault_tx, out),
         TransactionType::Storage(storage_tx) => encode_storage_tx(storage_tx, out),
         TransactionType::RelayCrossDomainMessage(message) => encode_message(message, out),
         TransactionType::RoleUnbond { role } => {
@@ -4270,7 +4236,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, *canary);
             put_bytes(out, proof);
         }
-        TransactionType::RegisterFiliz { commitment, length } => {
+        TransactionType::RegisterHashChainElection { commitment, length } => {
             put_u8(out, 58);
             put_fixed(out, commitment);
             put_u64(out, *length);
@@ -4408,6 +4374,56 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, message_id);
             put_u32(out, *source_domain);
             encode_merkle_proof(proof, out);
+        }
+        BridgeTx::BondCeilingProver { domain_id, atoms } => {
+            put_u8(out, 6);
+            put_u32(out, *domain_id);
+            put_u64(out, *atoms);
+        }
+        BridgeTx::RequestCeilingUnbond { domain_id } => {
+            put_u8(out, 7);
+            put_u32(out, *domain_id);
+        }
+        BridgeTx::WithdrawCeilingBond { domain_id } => {
+            put_u8(out, 8);
+            put_u32(out, *domain_id);
+        }
+        BridgeTx::ReportCeilingContradiction {
+            domain_id,
+            evidence,
+        } => {
+            put_u8(out, 9);
+            put_u32(out, *domain_id);
+            encode_contradiction_evidence(evidence, out);
+        }
+    }
+}
+
+/// Canonical preimage of bridge-ceiling contradiction evidence: every field
+/// of every variant, written explicitly.
+fn encode_contradiction_evidence(
+    evidence: &crate::cross_domain::economic_guard::ContradictionEvidence,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::economic_guard::ContradictionEvidence;
+    match evidence {
+        ContradictionEvidence::SignedProverDoubleRoot {
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            pq_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+            pq_sig_b,
+        } => {
+            put_u8(out, 0);
+            put_u64(out, *domain_height);
+            put_fixed(out, state_root_a);
+            put_bytes(out, ed25519_sig_a);
+            put_bytes(out, pq_sig_a);
+            put_fixed(out, state_root_b);
+            put_bytes(out, ed25519_sig_b);
+            put_bytes(out, pq_sig_b);
         }
     }
 }
@@ -6025,6 +6041,36 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 None => put_u8(out, 0),
             }
         }
+        // Tag 21: the checkpoint of tag 2 and its pinned timestamps. Both
+        // reach the preimage whole: a relay that could change the epoch
+        // start would be choosing the retarget target of the evidence.
+        AdapterSpec::BitcoinSpvTimestamped {
+            network,
+            anchor,
+            timestamps,
+        } => {
+            put_u8(out, 21);
+            put_string(out, network);
+            match anchor {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    put_u64(out, pin.height);
+                    put_fixed(out, &pin.block_hash);
+                    put_u32(out, pin.bits);
+                }
+                None => put_u8(out, 0),
+            }
+            match timestamps {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    put_u32(out, pin.epoch_start_timestamp);
+                    for timestamp in pin.prior_timestamps {
+                        put_u32(out, timestamp);
+                    }
+                }
+                None => put_u8(out, 0),
+            }
+        }
     }
 }
 
@@ -7192,6 +7238,82 @@ mod v29_signing_tests {
                 },
             }),
         ]);
+
+        // The bridge-ceiling doors: every field, and the variant tag, moves
+        // the hash; the evidence is written field by field.
+        let evidence =
+            crate::cross_domain::economic_guard::ContradictionEvidence::SignedProverDoubleRoot {
+                domain_height: 7,
+                state_root_a: [1u8; 32],
+                ed25519_sig_a: vec![2u8; 64],
+                pq_sig_a: Vec::new(),
+                state_root_b: [3u8; 32],
+                ed25519_sig_b: vec![4u8; 64],
+                pq_sig_b: Vec::new(),
+            };
+        let report = |evidence: crate::cross_domain::economic_guard::ContradictionEvidence| {
+            BridgeTx::ReportCeilingContradiction {
+                domain_id: 1,
+                evidence: Box::new(evidence),
+            }
+        };
+        let with = |edit: fn(&mut crate::cross_domain::economic_guard::ContradictionEvidence)| {
+            let mut changed = evidence.clone();
+            edit(&mut changed);
+            changed
+        };
+        use crate::cross_domain::economic_guard::ContradictionEvidence as E;
+        distinct(vec![
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 10,
+            }),
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 2,
+                atoms: 10,
+            }),
+            hash_of(BridgeTx::BondCeilingProver {
+                domain_id: 1,
+                atoms: 11,
+            }),
+            hash_of(BridgeTx::RequestCeilingUnbond { domain_id: 1 }),
+            hash_of(BridgeTx::RequestCeilingUnbond { domain_id: 2 }),
+            hash_of(BridgeTx::WithdrawCeilingBond { domain_id: 1 }),
+            hash_of(BridgeTx::WithdrawCeilingBond { domain_id: 2 }),
+            hash_of(report(evidence.clone())),
+            hash_of(BridgeTx::ReportCeilingContradiction {
+                domain_id: 2,
+                evidence: Box::new(evidence.clone()),
+            }),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { domain_height, .. } = e;
+                *domain_height += 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { state_root_a, .. } = e;
+                state_root_a[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { ed25519_sig_a, .. } = e;
+                ed25519_sig_a[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { pq_sig_a, .. } = e;
+                pq_sig_a.push(1);
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { state_root_b, .. } = e;
+                state_root_b[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { ed25519_sig_b, .. } = e;
+                ed25519_sig_b[0] ^= 1;
+            }))),
+            hash_of(report(with(|e| {
+                let E::SignedProverDoubleRoot { pq_sig_b, .. } = e;
+                pq_sig_b.push(1);
+            }))),
+        ]);
     }
 
     /// Every field an identity transaction carries must reach the signing
@@ -7353,35 +7475,37 @@ mod v29_signing_tests {
         // tag here would let a signed "put it in" be replayed as a
         // "take it out".
         use crate::socialfi::VaultTx;
-        let add = hash_of(TransactionType::Vault(VaultTx::AddMember {
+        let add = hash_of(TransactionType::NftFolders(VaultTx::AddMember {
             folder: 1,
             member: 2,
         }));
-        let extract = hash_of(TransactionType::Vault(VaultTx::ExtractMember {
+        let extract = hash_of(TransactionType::NftFolders(VaultTx::ExtractMember {
             folder: 1,
             member: 2,
         }));
-        let close = hash_of(TransactionType::Vault(VaultTx::CloseFolder { folder: 1 }));
+        let close = hash_of(TransactionType::NftFolders(VaultTx::CloseFolder {
+            folder: 1,
+        }));
         assert_ne!(add, extract, "add vs extract is only the operation tag");
         assert_ne!(add, close, "folder-only ops must not alias membership ops");
         // Field coverage: every id, in every position.
-        let add_moved = hash_of(TransactionType::Vault(VaultTx::AddMember {
+        let add_moved = hash_of(TransactionType::NftFolders(VaultTx::AddMember {
             folder: 1,
             member: 3,
         }));
         assert_ne!(add, add_moved, "member must reach the preimage");
-        let move_ = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_ = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 1,
             to: 2,
             member: 3,
         }));
-        let move_other_target = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_other_target = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 1,
             to: 9,
             member: 3,
         }));
         assert_ne!(move_, move_other_target, "move destination must reach it");
-        let move_other_source = hash_of(TransactionType::Vault(VaultTx::MoveMember {
+        let move_other_source = hash_of(TransactionType::NftFolders(VaultTx::MoveMember {
             from: 8,
             to: 2,
             member: 3,
@@ -7517,7 +7641,10 @@ mod v29_signing_tests {
     fn consensus_key_payload_is_canonically_signed() {
         let registration = ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: vec![1; 32],
+            leader_commitment: crate::validators::LeaderCommitment {
+                commitment: [1; 32],
+                length: 64,
+            },
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
             pq_public_key: vec![4; 64],
@@ -7526,7 +7653,7 @@ mod v29_signing_tests {
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {
             unreachable!();
         };
-        keys.vrf_public_key[0] ^= 1;
+        keys.leader_commitment.commitment[0] ^= 1;
         assert!(!tx.verify());
     }
 
@@ -7774,7 +7901,6 @@ mod v29_signing_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     mod v6 {
         use super::*;
         use crate::crypto::primitives::{WalletKeyPair, ML_DSA_87_PUBLIC_KEY_LEN};
@@ -7795,7 +7921,7 @@ mod v29_signing_tests {
             let (keys, owners) = owner_set(3);
             let mut tx = tx_for(multisig_address(&owners, 2));
             tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify(), "2-of-3 esigi karsilanmali");
+            assert!(tx.verify(), "the 2-of-3 threshold must be met");
             assert_eq!(tx.signature_version, SIGNATURE_VERSION_V6);
         }
 
@@ -7928,7 +8054,7 @@ mod v29_signing_tests {
                 signatures: Vec::new(),
             });
             tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V5 yetkilendirme tasiyamaz");
+            assert!(!tx.verify(), "V5 cannot carry an authorization");
         }
 
         /// A V6 transaction cannot carry a single signature: there are no two authority sources.
@@ -8545,7 +8671,7 @@ mod recovery_tests {
     #[test]
     fn appended_adapter_specs_have_distinct_append_only_signing_bytes() {
         use crate::cross_domain::external::AdapterSpec;
-        let cases: [(u8, AdapterSpec); 11] = [
+        let cases: [(u8, AdapterSpec); 12] = [
             (
                 10,
                 AdapterSpec::SolanaTowerBft {
@@ -8623,6 +8749,14 @@ mod recovery_tests {
                     pinned: None,
                 },
             ),
+            (
+                21,
+                AdapterSpec::BitcoinSpvTimestamped {
+                    network: "bitcoin".into(),
+                    anchor: None,
+                    timestamps: None,
+                },
+            ),
         ];
         let mut encoded = Vec::with_capacity(cases.len());
         for (tag, spec) in cases {
@@ -8637,7 +8771,7 @@ mod recovery_tests {
         let unique: std::collections::BTreeSet<Vec<u8>> = encoded.into_iter().collect();
         assert_eq!(
             unique.len(),
-            11,
+            12,
             "every appended family must have distinct canonical signing bytes"
         );
     }
