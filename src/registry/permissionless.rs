@@ -589,7 +589,7 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2)
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
     ///
     /// # Errors
     ///
@@ -2968,6 +2968,23 @@ mod tests {
             }
         }
 
+        // The other copy: `kani/src/lib.rs::penalty_for`, the function the
+        // Kani proofs are about. It is read here through `include!` so the
+        // equality below compares production against the *actual* proof text,
+        // not a third hand-written copy of it. Before this include, the
+        // comparison pinned a literal copy and the proof file could drift
+        // from production without any test noticing; the kani package header
+        // said so in its own words ("a copy can rot, and this package has no
+        // link that stops it").
+        //
+        // The include pulls in the body only: `kani/src/lib.rs` is a
+        // standalone crate, so its prose header, imports and `#![...]`
+        // attributes stay out of this module. If the function under proof is
+        // renamed, this stops compiling - which is the point.
+        mod kani_source {
+            include!("../../kani/src/penalty_for.inc");
+        }
+
         assert_eq!(
             1_000_000u64, FIXED_POINT_SCALE,
             "the mirror hardcodes 1_000_000; FIXED_POINT_SCALE moved"
@@ -3006,7 +3023,12 @@ mod tests {
                 assert_eq!(
                     registry,
                     kani_mirror(stake, ratio),
-                    "registry and Kani mirror disagree at stake={stake}, ratio={ratio}"
+                    "registry and the local mirror disagree at stake={stake}, ratio={ratio}"
+                );
+                assert_eq!(
+                    registry,
+                    kani_source::penalty_for(stake, ratio),
+                    "registry and the Kani proof text disagree at stake={stake}, ratio={ratio}"
                 );
                 // The property the proofs establish, checked here at the
                 // boundaries so a divergence shows up as a failed invariant and

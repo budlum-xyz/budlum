@@ -188,10 +188,10 @@ enum Piece<'a> {
 ///
 /// The cursor moves by whole characters. A byte-wise walk parks the cursor
 /// inside a multi-byte character, `str::get` answers `None` there, and the
-/// refusal reads as "malformed template" - which is what this file did until
-/// it was rewritten, so every template containing a non-ASCII character was
-/// rejected. In a product whose users write Turkish, "İsim: {{ad}}" is not an
-/// edge case; it is the ordinary case.
+/// refusal reads as "malformed template", so every template containing a
+/// non-ASCII character would be rejected. For users who write in any
+/// language other than English, a template such as "Prénom: {{name}}" is
+/// not an edge case; it is the ordinary case.
 fn pieces(template: &str) -> Result<Vec<Piece<'_>>, FillError> {
     let mut out = Vec::new();
     let mut rest = template;

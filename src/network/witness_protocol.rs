@@ -31,10 +31,18 @@ pub const WITNESS_PROTOCOL: &str = "/budlum/witness/1.0.0";
 pub const MAX_WITNESS_REQUEST_IDS: usize = 1_024;
 /// Largest request frame: a height, a count and the ids.
 pub const MAX_WITNESS_REQUEST_BYTES: usize = 8 + 4 + MAX_WITNESS_REQUEST_IDS * 32;
-/// Largest response frame (the witness budget of a block is 2,000,000 bytes).
+/// Largest response frame: the whole witness budget of a block, with room for
+/// the per-witness framing.
 pub const MAX_WITNESS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// Largest single witness.
-pub const MAX_WITNESS_BYTES: usize = 160 * 1024;
+/// Largest single witness: a witness cannot be larger than the transaction it
+/// belongs to, so the bound is the consensus transaction ceiling itself, not a
+/// second number that could drift from it.
+pub const MAX_WITNESS_BYTES: usize = crate::consensus::budget::MAX_TX_BYTES;
+
+const _: () = assert!(
+    MAX_WITNESS_RESPONSE_BYTES >= crate::consensus::budget::WITNESS_BUDGET_BYTES,
+    "a response frame must hold a block's whole witness budget"
+);
 
 /// Ask for the witnesses of some transactions of one block.
 #[derive(Debug, Clone, PartialEq, Eq)]

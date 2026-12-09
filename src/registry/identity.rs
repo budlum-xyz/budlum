@@ -1215,7 +1215,7 @@ pub fn issue_consent_digest(credential: &CredentialCommitment, chain_id: u64) ->
 /// semantics: the approving address is DERIVED from the key (a guardian
 /// cannot sign its way into a different guardian's seat), and the signature
 /// speaks this exact digest - subject, new key, the epoch it takes effect
-/// at, this chain. A build without `wallet-ml-dsa` refuses every approval
+/// at, this chain. A key that is not an ML-DSA-87 public key is refused
 /// through the same door, which is the grant layer's behavior and stays
 /// the behavior here: recovery is unavailable, never guessable.
 ///
@@ -1287,7 +1287,7 @@ pub fn authorize_recovery_in(
 /// the same rules as [`authorize_recovery`]: the consenting key's wallet
 /// address must be a LIVE verification method of the subject, and the
 /// signature must speak the issue-consent digest of THIS credential on
-/// THIS chain. A build without `wallet-ml-dsa` refuses every consent
+/// THIS chain. A key that is not an ML-DSA-87 public key is refused
 /// through this door, which is the grant layer's behavior and stays.
 pub fn authorize_issue_consent(
     registry: &IdentityRegistry,
@@ -1360,7 +1360,7 @@ pub fn authorize_issue_consent_in(
 /// they are identity semantics, not plumbing: `from` must BE the subject
 /// being registered, the issuer revoking, or the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
-/// `BudlumxyzAttestApp` refused for the same reason, in this same tree.
+/// `AppRegistryAttestApp` refused for the same reason, in this same tree.
 ///
 /// The domain this runs on is passed in, not assumed: the registry's `PoA`
 /// gate still decides, so an executor wired to the wrong domain fails at
@@ -2814,10 +2814,9 @@ mod tests {
     }
 
     /// The happy paths that need a real wallet signature
-    ///   a consented third-party Issue and a guardian-quorum Recover. They
-    ///   live behind `wallet-ml-dsa`: the build that carries the wallet is the
-    ///   build that can sign. The refusal paths run unguarded everywhere.
-    #[cfg(feature = "wallet-ml-dsa")]
+    ///   a consented third-party Issue and a guardian-quorum Recover. Every
+    ///   build carries the wallet key, so both run everywhere, as do the
+    ///   refusal paths.
     #[test]
     fn a_real_consent_and_a_real_quorum_pass_the_door() {
         use crate::crypto::primitives::WalletKeyPair;
