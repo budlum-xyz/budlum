@@ -26,6 +26,32 @@ pub enum QuantumClass {
     Hash,
 }
 
+/// The quantum class of one domain by its consensus kind: the signed blocks
+/// of `PoS`, BFT and `PoA` domains are lattice based, proof of work and zk
+/// proofs are hash based, and a kind the node cannot assess counts as
+/// classical (the weakest reading, never the strongest).
+#[must_use]
+pub const fn domain_quantum_class(kind: &crate::domain::types::ConsensusKind) -> QuantumClass {
+    use crate::domain::types::ConsensusKind;
+    match kind {
+        ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::PoA => QuantumClass::Lattice,
+        ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
+        _ => QuantumClass::Classical,
+    }
+}
+
+/// The weakest class among the given consensus kinds. With no domain at all
+/// only the hub's own LDF finality stands behind the chain, and it signs with
+/// hash signatures: hash.
+pub fn weakest_domain_class<'a>(
+    kinds: impl Iterator<Item = &'a crate::domain::types::ConsensusKind>,
+) -> QuantumClass {
+    kinds
+        .map(domain_quantum_class)
+        .min()
+        .unwrap_or(QuantumClass::Hash)
+}
+
 impl QuantumClass {
     /// The lowercase name the profile prints.
     #[must_use]
@@ -278,7 +304,7 @@ mod tests {
             ),
             (ObservedScheme::Secp256k1, QuantumClass::Classical),
             (
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 QuantumClass::Lattice,
             ),
             (
@@ -310,7 +336,7 @@ mod tests {
     fn counts_accumulate_and_the_class_is_the_weakest() {
         let mut facts = CryptoFacts::new();
         assert_eq!(facts.quantum_class(), None);
-        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
@@ -342,7 +368,7 @@ mod tests {
     #[test]
     fn the_wire_form_round_trips_through_json_and_bincode() {
         let mut facts = CryptoFacts::new();
-        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         facts.record(ObservedScheme::Secp256k1);
         facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
         let json = serde_json::to_string(&facts).expect("json");

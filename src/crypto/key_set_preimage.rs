@@ -9,7 +9,7 @@
 //! hasher.update(&v.vrf_public_key);
 //! hasher.update(&v.bls_public_key);
 //! hasher.update(&v.pop_signature);
-//! hasher.update(&v.pq_public_key);
+//! hasher.update(&v.lane_key);
 //! ```
 //!
 //! Each field is a `Vec<u8>` whose length is not written down. Concatenation

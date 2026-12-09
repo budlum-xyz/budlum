@@ -123,6 +123,198 @@ pub fn require_owner_only(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// The first line of a sealed node key file.
+const SEALED_KEY_MAGIC: &str = "sealed=budlum-node-key-v1";
+
+/// The environment variable naming an owner-only file whose first line is
+/// the node key password.
+pub const KEY_PASSWORD_FILE_ENV: &str = "BUDLUM_KEY_PASSWORD_FILE";
+
+/// The environment variable holding the node key password itself, read when
+/// no password file is named.
+const KEY_PASSWORD_ENV: &str = "BUDLUM_KEY_PASSWORD";
+
+/// PBKDF2 iterations for a new sealed key file (OWASP 2023 figure for
+/// SHA-256, the same as the wallet's).
+pub const SEALED_KEY_ITERATIONS: u32 = 600_000;
+
+/// The most PBKDF2 iterations a sealed file may ask for; more is a way to
+/// stall a node at startup.
+const MAX_SEALED_KEY_ITERATIONS: u32 = 10_000_000;
+
+const SEALED_KDF: &str = "pbkdf2-hmac-sha256";
+const SEALED_CIPHER: &str = "xchacha20poly1305";
+const SEALED_SALT_LEN: usize = 16;
+const SEALED_NONCE_LEN: usize = 24;
+
+/// Whether `bytes` is a sealed node key file.
+#[must_use]
+pub fn is_sealed(bytes: &[u8]) -> bool {
+    bytes.starts_with(SEALED_KEY_MAGIC.as_bytes())
+        && bytes
+            .get(SEALED_KEY_MAGIC.len())
+            .is_some_and(|b| *b == b'\n')
+}
+
+/// Whether the file at `path` is a sealed node key file; `false` when it
+/// cannot be read.
+#[must_use]
+pub fn file_is_sealed(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| is_sealed(&bytes))
+}
+
+/// The associated data a sealed file binds: every envelope field but the
+/// ciphertext, so no field can be swapped without failing the tag.
+fn sealed_aad(iterations: u32, salt: &str, nonce: &str) -> String {
+    format!(
+        "{SEALED_KEY_MAGIC}\nkdf={SEALED_KDF}\ncipher={SEALED_CIPHER}\niterations={iterations}\nsalt={salt}\nnonce={nonce}\n"
+    )
+}
+
+/// Seal `secret` under `password`: PBKDF2-HMAC-SHA256 derives the key and
+/// XChaCha20-Poly1305 seals, the same construction as the wallet key file.
+/// The result is the text of a sealed node key file; a caller may append
+/// clear lines after it (the work-lane key keeps its leaf counter there).
+///
+/// # Errors
+///
+/// A password under eight characters, or a cipher failure.
+pub fn seal(secret: &[u8], password: &str, iterations: u32) -> Result<String, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    use rand::Rng;
+    if password.chars().count() < 8 {
+        return Err(String::from(
+            "the key password must have at least 8 characters",
+        ));
+    }
+    let iterations = iterations.clamp(1, MAX_SEALED_KEY_ITERATIONS);
+    let mut salt = [0u8; SEALED_SALT_LEN];
+    let mut nonce = [0u8; SEALED_NONCE_LEN];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut nonce);
+    let key = zeroize::Zeroizing::new(crate::crypto::hmac::pbkdf2_sha256(
+        password.as_bytes(),
+        &salt,
+        iterations,
+    ));
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
+        .map_err(|_| String::from("the sealing key was refused"))?;
+    let nonce_value = XNonce::try_from(nonce.as_slice())
+        .map_err(|_| String::from("the sealing nonce was refused"))?;
+    let (salt_hex, nonce_hex) = (hex::encode(salt), hex::encode(nonce));
+    let aad = sealed_aad(iterations, &salt_hex, &nonce_hex);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce_value,
+            Payload {
+                msg: secret,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| String::from("sealing failed"))?;
+    Ok(format!("{aad}ciphertext={}\n", hex::encode(ciphertext)))
+}
+
+/// Open a sealed node key file with `password`. Lines after the envelope
+/// that it does not know (the work-lane `next_leaf`) are left to the caller.
+///
+/// # Errors
+///
+/// A text that is not a sealed file, a malformed or out-of-range field, or a
+/// wrong password (the tag fails; nothing is returned).
+pub fn open(text: &str, password: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    if !is_sealed(text.as_bytes()) {
+        return Err(String::from("not a sealed node key file"));
+    }
+    let field = |name: &str| -> Result<&str, String> {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == name)
+            .map(|(_, v)| v.trim())
+            .ok_or_else(|| format!("the sealed key file has no {name}"))
+    };
+    if field("kdf")? != SEALED_KDF || field("cipher")? != SEALED_CIPHER {
+        return Err(String::from(
+            "the sealed key file names another kdf or cipher",
+        ));
+    }
+    let iterations: u32 = field("iterations")?
+        .parse()
+        .map_err(|_| String::from("the sealed key iterations are not a number"))?;
+    if iterations == 0 || iterations > MAX_SEALED_KEY_ITERATIONS {
+        return Err(format!(
+            "the sealed key iterations {iterations} are outside 1..={MAX_SEALED_KEY_ITERATIONS}"
+        ));
+    }
+    let (salt_hex, nonce_hex) = (field("salt")?, field("nonce")?);
+    let salt = hex::decode(salt_hex).map_err(|_| String::from("the sealed key salt is not hex"))?;
+    let nonce =
+        hex::decode(nonce_hex).map_err(|_| String::from("the sealed key nonce is not hex"))?;
+    let ciphertext = hex::decode(field("ciphertext")?)
+        .map_err(|_| String::from("the sealed key ciphertext is not hex"))?;
+    if salt.len() != SEALED_SALT_LEN || nonce.len() != SEALED_NONCE_LEN {
+        return Err(String::from(
+            "the sealed key salt or nonce has the wrong length",
+        ));
+    }
+    let key = zeroize::Zeroizing::new(crate::crypto::hmac::pbkdf2_sha256(
+        password.as_bytes(),
+        &salt,
+        iterations,
+    ));
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
+        .map_err(|_| String::from("the opening key was refused"))?;
+    let nonce_value = XNonce::try_from(nonce.as_slice())
+        .map_err(|_| String::from("the sealed key nonce was refused"))?;
+    let aad = sealed_aad(iterations, salt_hex, nonce_hex);
+    cipher
+        .decrypt(
+            &nonce_value,
+            Payload {
+                msg: &ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| String::from("the password does not open this key file"))
+}
+
+/// The node key password: the first line of the owner-only file
+/// [`KEY_PASSWORD_FILE_ENV`] names, or else [`KEY_PASSWORD_ENV`]. A password
+/// never travels on the command line.
+///
+/// # Errors
+///
+/// Neither variable set, an unreadable or group-readable password file, or a
+/// password under eight characters.
+pub fn node_key_password() -> Result<zeroize::Zeroizing<String>, String> {
+    let password = if let Ok(path) = std::env::var(KEY_PASSWORD_FILE_ENV) {
+        let path = Path::new(&path);
+        require_owner_only(path).map_err(|e| e.to_string())?;
+        let text = zeroize::Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+        );
+        zeroize::Zeroizing::new(text.lines().next().unwrap_or_default().to_string())
+    } else if let Ok(value) = std::env::var(KEY_PASSWORD_ENV) {
+        zeroize::Zeroizing::new(value)
+    } else {
+        return Err(format!(
+            "the key file is sealed and no password is given: set {KEY_PASSWORD_FILE_ENV} to an owner-only file or {KEY_PASSWORD_ENV}"
+        ));
+    };
+    if password.chars().count() < 8 {
+        return Err(String::from(
+            "the key password must have at least 8 characters",
+        ));
+    }
+    Ok(password)
+}
+
 /// The sibling temporary path a write of `path` goes through.
 ///
 /// # Errors
@@ -144,6 +336,26 @@ fn sibling_temp_path(path: &Path) -> Result<PathBuf, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sealed_key_opens_only_with_its_password() {
+        let text = seal(b"validator secret", "correct horse", 2).expect("seal");
+        assert!(is_sealed(text.as_bytes()));
+        assert!(!text.contains(&hex::encode(b"validator secret")));
+        assert_eq!(
+            open(&text, "correct horse").expect("open").as_slice(),
+            b"validator secret"
+        );
+        assert!(open(&text, "wrong horse").is_err());
+        // A swapped envelope field fails the tag, not just the parse.
+        let tampered = text.replace("iterations=2", "iterations=3");
+        assert!(open(&tampered, "correct horse").is_err());
+        // A clear line after the envelope is the caller's and does not break it.
+        let with_counter = format!("{text}next_leaf=9\n");
+        assert!(open(&with_counter, "correct horse").is_ok());
+        assert!(seal(b"x", "short", 2).is_err());
+        assert!(!is_sealed(b"member=00\n"));
+    }
 
     #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {

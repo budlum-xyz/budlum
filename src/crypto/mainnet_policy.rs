@@ -4,11 +4,6 @@
 //! Runtime CLI (`NodeConfig::validate_strict_rules`) and `main` map these
 //! violations to hard process termination.
 
-use std::collections::BTreeSet;
-
-use crate::crypto::{pq, scheme::SchemeId};
-use crate::settlement::anchor_ledger::{ANCHOR_KEY_COUNT, MIN_ANCHOR_VENDORS};
-
 /// Known software PKCS#11 tokens, including the PKCS#11 3.2 CI token.
 fn is_software_token(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
@@ -113,20 +108,6 @@ pub enum MainnetKeyPolicyViolation {
     MissingPkcs11PinEnv,
     /// Named PIN environment variable missing or empty.
     EmptyPkcs11Pin,
-    /// No validator ML-DSA-65 public key is announced by the HSM.
-    MissingValidatorPqKey,
-    /// The HSM's validator public key is not an ML-DSA-65 key.
-    InvalidValidatorPqKey,
-    /// The ML-DSA-65 key cannot sign inside the HSM without software fallback.
-    ValidatorPqNotInHsm,
-    /// The anchor must have exactly three HSM-backed keys.
-    AnchorKeyCount,
-    /// An anchor HSM has no vendor label.
-    AnchorVendorMissing,
-    /// A software token cannot hold an anchor key on mainnet.
-    AnchorSoftwareToken,
-    /// Three anchor HSM keys must span at least two vendors.
-    AnchorVendorDiversity,
 }
 
 impl std::fmt::Display for MainnetKeyPolicyViolation {
@@ -161,13 +142,6 @@ impl std::fmt::Display for MainnetKeyPolicyViolation {
             Self::EmptyPkcs11Pin => {
                 write!(f, "pkcs11 PIN environment variable is missing or empty")
             }
-            Self::MissingValidatorPqKey => write!(f, "mainnet validator HSM has no ML-DSA-65 public key"),
-            Self::InvalidValidatorPqKey => write!(f, "mainnet validator HSM public key is not ML-DSA-65"),
-            Self::ValidatorPqNotInHsm => write!(f, "mainnet validator ML-DSA-65 signing must be performed inside the HSM"),
-            Self::AnchorKeyCount => write!(f, "mainnet anchors require exactly three HSM keys"),
-            Self::AnchorVendorMissing => write!(f, "mainnet anchor HSM vendor labels must not be empty"),
-            Self::AnchorSoftwareToken => write!(f, "software tokens cannot hold mainnet anchor keys"),
-            Self::AnchorVendorDiversity => write!(f, "mainnet anchor keys require at least two HSM vendors"),
         }
     }
 }
@@ -254,61 +228,6 @@ pub fn check_mainnet_validator_key_policy(
     // only name the software tokens somebody thought of.
     if !is_sanctioned_module_path(module) {
         return Err(MainnetKeyPolicyViolation::UnsignedPkcs11Module);
-    }
-    Ok(())
-}
-
-/// Admit an HSM-backed validator PQ key after the signer has proven it can
-/// sign the startup binding challenge in strict (no-fallback) HSM mode.
-///
-/// A mechanism ID or an operator-supplied public key alone does not prove
-/// custody. The caller must set `hsm_binding_verified` only after a signature
-/// from the strict HSM path verifies against the announced key.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn check_mainnet_validator_pq_hsm_policy(
-    pq_public_key: Option<&[u8]>,
-    hsm_binding_verified: bool,
-) -> Result<(), MainnetKeyPolicyViolation> {
-    let key = pq_public_key.ok_or(MainnetKeyPolicyViolation::MissingValidatorPqKey)?;
-    pq::validate_public_key(SchemeId::ML_DSA_65, key)
-        .map_err(|_| MainnetKeyPolicyViolation::InvalidValidatorPqKey)?;
-    if !hsm_binding_verified {
-        return Err(MainnetKeyPolicyViolation::ValidatorPqNotInHsm);
-    }
-    Ok(())
-}
-
-/// Check the anchor ceremony's three HSM vendor declarations.
-/// Separate physical devices must also be attested by the ceremony; vendor
-/// labels alone cannot establish physical separation.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn check_mainnet_anchor_vendor_policy(
-    vendors: &[&str],
-) -> Result<(), MainnetKeyPolicyViolation> {
-    if vendors.len() != ANCHOR_KEY_COUNT {
-        return Err(MainnetKeyPolicyViolation::AnchorKeyCount);
-    }
-    if vendors.iter().any(|vendor| vendor.trim().is_empty()) {
-        return Err(MainnetKeyPolicyViolation::AnchorVendorMissing);
-    }
-    if vendors.iter().any(|vendor| is_software_token(vendor)) {
-        return Err(MainnetKeyPolicyViolation::AnchorSoftwareToken);
-    }
-    // A case or surrounding whitespace change does not create a new vendor.
-    if vendors
-        .iter()
-        .map(|vendor| vendor.trim().to_ascii_lowercase())
-        .collect::<BTreeSet<_>>()
-        .len()
-        < MIN_ANCHOR_VENDORS
-    {
-        return Err(MainnetKeyPolicyViolation::AnchorVendorDiversity);
     }
     Ok(())
 }
@@ -546,51 +465,6 @@ mod tests {
             check_mainnet_validator_key_policy(&c),
             Err(MainnetKeyPolicyViolation::SoftwareHsmBackend)
         );
-    }
-
-    #[test]
-    fn validator_requires_hsm_bound_ml_dsa_65() {
-        let key = vec![0u8; pq::public_key_len(SchemeId::ML_DSA_65).unwrap()];
-        assert_eq!(
-            check_mainnet_validator_pq_hsm_policy(None, true),
-            Err(MainnetKeyPolicyViolation::MissingValidatorPqKey)
-        );
-        assert_eq!(
-            check_mainnet_validator_pq_hsm_policy(Some(&key[..key.len() - 1]), true),
-            Err(MainnetKeyPolicyViolation::InvalidValidatorPqKey)
-        );
-        assert_eq!(
-            check_mainnet_validator_pq_hsm_policy(Some(&key), false),
-            Err(MainnetKeyPolicyViolation::ValidatorPqNotInHsm)
-        );
-        assert!(check_mainnet_validator_pq_hsm_policy(Some(&key), true).is_ok());
-    }
-
-    #[test]
-    fn anchor_requires_three_keys_across_two_hardware_vendors() {
-        assert!(check_mainnet_anchor_vendor_policy(&["nfast", "nfast", "utimaco"]).is_ok());
-        assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "utimaco"]),
-            Err(MainnetKeyPolicyViolation::AnchorKeyCount)
-        );
-        assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", " ", "utimaco"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorMissing)
-        );
-        assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "nfast", "nfast"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorDiversity)
-        );
-        assert_eq!(
-            check_mainnet_anchor_vendor_policy(&["nfast", "NFAST ", "nFast"]),
-            Err(MainnetKeyPolicyViolation::AnchorVendorDiversity)
-        );
-        for token in ["kryoptic", "SoftHSM"] {
-            assert_eq!(
-                check_mainnet_anchor_vendor_policy(&["nfast", "utimaco", token]),
-                Err(MainnetKeyPolicyViolation::AnchorSoftwareToken)
-            );
-        }
     }
 
     #[cfg(unix)]

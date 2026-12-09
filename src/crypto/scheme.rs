@@ -8,8 +8,9 @@
 //! The lifecycle of a scheme is a one-way ladder:
 //! `Reserved -> Active -> Deprecated -> Disabled`. A step is taken by exactly
 //! one of three sources ([`TransitionSource`]): the Frost Alarm (automatic),
-//! the cold committee emergency record, or ordinary governance, which may only
-//! move `Reserved -> Active`.
+//! a forward-dated protocol decision that retires a scheme at its cutoff
+//! height, or ordinary governance, which may only move `Reserved -> Active`.
+//! No key and no committee outside the two lanes can move a scheme.
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
 //! mounts the same source (see `docs/pq/README.md`).
@@ -19,6 +20,10 @@ use std::collections::BTreeMap;
 /// A signature, key-exchange or proof scheme identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemeId(pub u16);
+
+/// Wire numbers burned by protocol decision. A burned number has no `SchemeInfo`
+/// row, alias, parameters or implementation and can never be assigned again.
+pub const BURNED_SCHEME_IDS: &[u16] = &[0x0102];
 
 impl SchemeId {
     /// Ed25519, RFC 8032 (peer component only).
@@ -30,23 +35,46 @@ impl SchemeId {
     pub const SR25519_VRF: Self = Self(0x0003);
     /// ML-DSA-44, FIPS 204.
     pub const ML_DSA_44: Self = Self(0x0101);
-    /// ML-DSA-65, FIPS 204.
-    pub const ML_DSA_65: Self = Self(0x0102);
+    /// Burned wire identifier `0x0102`; it has no assigned scheme.
+    pub const BURNED_0102: Self = Self(0x0102);
     /// ML-DSA-87, FIPS 204.
     pub const ML_DSA_87: Self = Self(0x0103);
     /// SLH-DSA-SHAKE-128s, FIPS 205.
     pub const SLH_DSA_SHAKE_128S: Self = Self(0x0201);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
+    /// SLH-DSA-SHAKE-256f, FIPS 205. Held in reserve; no SHA-2 variant of
+    /// SLH-DSA is defined.
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    pub const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
+    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
+    /// signature of LDF, and the only SHA-2 family hash signature.
+    pub const LMS_SHA256: Self = Self(0x0210);
     /// FN-DSA-512.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const FN_DSA_512: Self = Self(0x0301);
     /// FN-DSA-1024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const FN_DSA_1024: Self = Self(0x0302);
-    /// Budlum BPQS level 5 (research; reserved).
+    /// The first BPQS lane signature (one root seed, no seed chain, no
+    /// eras). Burned: nothing verifies under it and the identifier is never
+    /// given to another scheme.
+    pub const BPQS1_BURNED: Self = Self(0x0401);
+    /// BPQS-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
+    /// signature of LDF. Leaf `i` signs chain epoch `era_start + i`, the
+    /// epoch seeds are links of a forward-secure chain, and a spent tree
+    /// hands over to the next era's key.
+    pub const BPQS2_L5: Self = Self(0x0411);
+    /// BPQS-2 level 5 on the 1024-leaf device tree: the per-device hash key
+    /// of the account policy.
+    pub const BPQS2_L5_DEVICE: Self = Self(0x0412);
+    /// BPQS-2 level 3 (`N = 24`) on the 2^16-leaf tree: the carried budget,
+    /// defined and not in use.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const BPQS_L5: Self = Self(0x0401);
+    pub const BPQS2_L3: Self = Self(0x0413);
+    /// BPQS-2 on the 16-leaf test tree. No network genesis carries a key of
+    /// it; devnet and the test battery do.
+    pub const BPQS2_TEST: Self = Self(0x0414);
     /// X25519MLKEM768, RFC 10024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const X25519_MLKEM768: Self = Self(0x1001);
@@ -94,7 +122,7 @@ impl SchemeId {
         None
     }
 
-    /// The short name used in genesis files (for example `ml-dsa-65`).
+    /// The short name used in genesis files (for example `ml-dsa-87`).
     #[must_use]
     pub const fn short_name(self) -> Option<&'static str> {
         match self.info() {
@@ -121,7 +149,7 @@ pub enum SchemeFamily {
     Stark,
 }
 
-/// The lifecycle state of a scheme or suite.
+/// The lifecycle state of a scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SchemeStatus {
     /// Defined, not usable.
@@ -132,6 +160,10 @@ pub enum SchemeStatus {
     Deprecated,
     /// Nothing is accepted.
     Disabled,
+    /// The identifier is spent: nothing is accepted, no transition leaves or
+    /// reaches this status, and the identifier is never given to another
+    /// scheme.
+    Burned,
 }
 
 impl SchemeStatus {
@@ -142,7 +174,7 @@ impl SchemeStatus {
             Self::Reserved => Some(Self::Active),
             Self::Active => Some(Self::Deprecated),
             Self::Deprecated => Some(Self::Disabled),
-            Self::Disabled => None,
+            Self::Disabled | Self::Burned => None,
         }
     }
 
@@ -155,6 +187,7 @@ impl SchemeStatus {
             Self::Active => 1,
             Self::Deprecated => 2,
             Self::Disabled => 3,
+            Self::Burned => 4,
         }
     }
 
@@ -167,6 +200,7 @@ impl SchemeStatus {
             1 => Some(Self::Active),
             2 => Some(Self::Deprecated),
             3 => Some(Self::Disabled),
+            4 => Some(Self::Burned),
             _ => None,
         }
     }
@@ -252,16 +286,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2420),
     },
     SchemeInfo {
-        id: SchemeId::ML_DSA_65,
-        canonical: "ml-dsa-65-fips204-v1",
-        short: "ml-dsa-65",
-        family: SchemeFamily::Lattice,
-        nist_category: Some(3),
-        genesis_status: SchemeStatus::Active,
-        public_key_len: Some(1952),
-        signature_len: Some(3309),
-    },
-    SchemeInfo {
         id: SchemeId::ML_DSA_87,
         canonical: "ml-dsa-87-fips204-v1",
         short: "ml-dsa-87",
@@ -292,6 +316,26 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(29792),
     },
     SchemeInfo {
+        id: SchemeId::SLH_DSA_SHAKE_256F,
+        canonical: "slh-dsa-shake-256f-fips205-v1",
+        short: "slh-dsa-shake-256f",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(64),
+        signature_len: Some(49856),
+    },
+    SchemeInfo {
+        id: SchemeId::LMS_SHA256,
+        canonical: "lms-sha256-n32-w4",
+        short: "lms-sha256",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(56),
+        signature_len: None,
+    },
+    SchemeInfo {
         id: SchemeId::FN_DSA_512,
         canonical: "fn-dsa-512-fips206-v1",
         short: "fn-dsa-512",
@@ -312,14 +356,54 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: None,
     },
     SchemeInfo {
-        id: SchemeId::BPQS_L5,
+        id: SchemeId::BPQS1_BURNED,
         canonical: "budlum-bpqs-l5-v1",
         short: "bpqs-l5",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
-        genesis_status: SchemeStatus::Reserved,
+        genesis_status: SchemeStatus::Burned,
         public_key_len: None,
         signature_len: None,
+    },
+    SchemeInfo {
+        id: SchemeId::BPQS2_L5,
+        canonical: "budlum-bpqs2-l5-shake256-v1",
+        short: "bpqs2-l5",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: Some(2676),
+    },
+    SchemeInfo {
+        id: SchemeId::BPQS2_L5_DEVICE,
+        canonical: "budlum-bpqs2-l5-device-shake256-v1",
+        short: "bpqs2-l5-device",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: Some(2484),
+    },
+    SchemeInfo {
+        id: SchemeId::BPQS2_L3,
+        canonical: "budlum-bpqs2-l3-shake256-v1",
+        short: "bpqs2-l3",
+        family: SchemeFamily::Hash,
+        nist_category: Some(3),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: None,
+        signature_len: Some(1628),
+    },
+    SchemeInfo {
+        id: SchemeId::BPQS2_TEST,
+        canonical: "budlum-bpqs2-test-shake256-v1",
+        short: "bpqs2-test",
+        family: SchemeFamily::Hash,
+        nist_category: None,
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: Some(2292),
     },
     SchemeInfo {
         id: SchemeId::X25519_MLKEM768,
@@ -363,106 +447,15 @@ pub const SCHEMES: &[SchemeInfo] = &[
     },
 ];
 
-/// A composite signature suite identifier (section 6.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SuiteId(pub u16);
-
-impl SuiteId {
-    /// ML-DSA-87 + Ed25519, recovery SLH-DSA-SHAKE-256s. The user default.
-    pub const USER: Self = Self(0x0001);
-    /// ML-DSA-65 + Ed25519. Validator block, evidence and `PoA`.
-    pub const VALIDATOR: Self = Self(0x0002);
-    /// FN-DSA-1024 + Ed25519. Second user suite, reserved.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const USER_FN_DSA: Self = Self(0x0003);
-    /// SLH-DSA-SHAKE-128s + Ed25519. Emergency validator suite.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const EMERGENCY_VALIDATOR: Self = Self(0x0004);
-
-    /// Big-endian wire form.
-    #[must_use]
-    pub const fn to_be_bytes(self) -> [u8; 2] {
-        self.0.to_be_bytes()
-    }
-
-    /// The row of [`SUITES`] for this identifier, `None` when unlisted.
-    #[must_use]
-    pub const fn info(self) -> Option<&'static SuiteInfo> {
-        let mut rest = SUITES;
-        while let [head, tail @ ..] = rest {
-            if head.id.0 == self.0 {
-                return Some(head);
-            }
-            rest = tail;
-        }
-        None
-    }
-}
-
-/// One row of the suite table.
-#[derive(Debug, Clone, Copy)]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub struct SuiteInfo {
-    /// Wire identifier.
-    pub id: SuiteId,
-    /// The post-quantum component.
-    pub pq: SchemeId,
-    /// The classical component. Always Ed25519 today.
-    pub classical: SchemeId,
-    /// The recovery scheme bound to the address, when the suite has one.
-    pub recovery: Option<SchemeId>,
-    /// Status in a fresh genesis.
-    pub genesis_status: SchemeStatus,
-}
-
-/// The suite table of section 6.5. Sorted by identifier.
-///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const SUITES: &[SuiteInfo] = &[
-    SuiteInfo {
-        id: SuiteId::USER,
-        pq: SchemeId::ML_DSA_87,
-        classical: SchemeId::ED25519,
-        recovery: Some(SchemeId::SLH_DSA_SHAKE_256S),
-        genesis_status: SchemeStatus::Active,
-    },
-    SuiteInfo {
-        id: SuiteId::VALIDATOR,
-        pq: SchemeId::ML_DSA_65,
-        classical: SchemeId::ED25519,
-        recovery: None,
-        genesis_status: SchemeStatus::Active,
-    },
-    SuiteInfo {
-        id: SuiteId::USER_FN_DSA,
-        pq: SchemeId::FN_DSA_1024,
-        classical: SchemeId::ED25519,
-        recovery: Some(SchemeId::SLH_DSA_SHAKE_256S),
-        genesis_status: SchemeStatus::Reserved,
-    },
-    SuiteInfo {
-        id: SuiteId::EMERGENCY_VALIDATOR,
-        pq: SchemeId::SLH_DSA_SHAKE_128S,
-        classical: SchemeId::ED25519,
-        recovery: None,
-        genesis_status: SchemeStatus::Reserved,
-    },
-];
-
-/// The wire name of the validator PQ scheme this build speaks, derived from
-/// the registry. It is the string genesis files carry in `pq_scheme`.
-pub const PQ_SCHEME_NAME: &str = match SchemeId::ML_DSA_65.short_name() {
-    Some(name) => name,
-    None => "none",
-};
-
-/// Who is moving a scheme or suite along the ladder.
+/// Who is moving a scheme along the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionSource {
     /// The Frost Alarm. Automatic, in the block that accepted the proof.
     CanaryAlarm,
-    /// The cold committee emergency record (3-of-6 SLH-DSA).
-    ColdCommittee,
+    /// A forward-dated protocol decision: a retirement adopted by both lanes
+    /// that takes effect at its cutoff height, never before. It retires
+    /// (`Active -> Deprecated -> Disabled`) and never activates.
+    ProtocolCutoff,
     /// Ordinary governance. Only `Reserved -> Active`.
     Governance,
 }
@@ -472,8 +465,6 @@ pub enum TransitionSource {
 pub enum SchemeError {
     /// The identifier is not in the table.
     UnknownScheme(SchemeId),
-    /// The suite identifier is not in the table.
-    UnknownSuite(SuiteId),
     /// The step is not one rung forward.
     IllegalTransition {
         /// The current status.
@@ -488,19 +479,32 @@ pub enum SchemeError {
         /// The requested status.
         to: SchemeStatus,
     },
+    /// A forward-dated retirement asked for before its cutoff height.
+    BeforeCutoff {
+        /// The height the decision takes effect at.
+        cutoff_height: u64,
+        /// The height of the request.
+        height: u64,
+    },
 }
 
 impl std::fmt::Display for SchemeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownScheme(id) => write!(f, "unknown scheme 0x{:04x}", id.0),
-            Self::UnknownSuite(id) => write!(f, "unknown suite 0x{:04x}", id.0),
             Self::IllegalTransition { from, to } => {
                 write!(f, "illegal scheme transition {from:?} -> {to:?}")
             }
             Self::SourceNotAllowed { source, to } => {
                 write!(f, "{source:?} may not move a scheme to {to:?}")
             }
+            Self::BeforeCutoff {
+                cutoff_height,
+                height,
+            } => write!(
+                f,
+                "the retirement takes effect at height {cutoff_height}, not at {height}"
+            ),
         }
     }
 }
@@ -511,23 +515,27 @@ impl std::error::Error for SchemeError {}
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const REGISTRY_COMMITMENT_TAG: &[u8] = b"BDLM_SCHEME_REGISTRY_V1";
 
-/// The scheme and suite statuses of a chain.
+/// The scheme statuses of a chain.
 ///
 /// Ordered maps keep iteration deterministic: the registry is consensus data,
 /// and every node must walk it in the same order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemeStatusRegistry {
     schemes: BTreeMap<u16, SchemeStatus>,
-    suites: BTreeMap<u16, SchemeStatus>,
 }
 
 impl SchemeStatusRegistry {
     /// The registry of a fresh genesis: every row at its genesis status.
     #[must_use]
     pub fn genesis() -> Self {
-        let schemes = SCHEMES.iter().map(|s| (s.id.0, s.genesis_status)).collect();
-        let suites = SUITES.iter().map(|s| (s.id.0, s.genesis_status)).collect();
-        Self { schemes, suites }
+        let mut schemes: BTreeMap<u16, SchemeStatus> =
+            SCHEMES.iter().map(|s| (s.id.0, s.genesis_status)).collect();
+        // This is a tombstone only: the burned wire number has no SchemeInfo,
+        // name, parameters or implementation and cannot be reactivated.
+        for id in BURNED_SCHEME_IDS {
+            schemes.insert(*id, SchemeStatus::Burned);
+        }
+        Self { schemes }
     }
 
     /// Whether every status is the one a fresh genesis gives it.
@@ -536,70 +544,64 @@ impl SchemeStatusRegistry {
         *self == Self::genesis()
     }
 
-    /// The statuses as `(identifier, status byte)` pairs, schemes then suites,
-    /// each in ascending identifier order. The snapshot stores this form.
+    /// The statuses as `(identifier, status byte)` pairs in ascending
+    /// identifier order. The snapshot stores this form.
     #[must_use]
-    #[allow(clippy::type_complexity)] // schemes then suites, the snapshot's shape
-    pub fn entries(&self) -> (Vec<(u16, u8)>, Vec<(u16, u8)>) {
-        let schemes = self
-            .schemes
+    pub fn entries(&self) -> Vec<(u16, u8)> {
+        self.schemes
             .iter()
             .map(|(id, s)| (*id, s.to_byte()))
-            .collect();
-        let suites = self
-            .suites
-            .iter()
-            .map(|(id, s)| (*id, s.to_byte()))
-            .collect();
-        (schemes, suites)
+            .collect()
     }
 
     /// Rebuild a registry from stored entries.
     ///
-    /// The result must have exactly the identifiers of the scheme and suite
-    /// tables: a snapshot that drops a row, adds one or carries a status byte
-    /// no status uses is refused, not repaired.
+    /// The result must have exactly the identifiers of the scheme table: a
+    /// snapshot that drops a row, adds one or carries a status byte no status
+    /// uses is refused, not repaired.
     ///
     /// # Errors
     ///
     /// A message naming the first thing wrong with the entries.
-    pub fn from_entries(schemes: &[(u16, u8)], suites: &[(u16, u8)]) -> Result<Self, String> {
+    pub fn from_entries(schemes: &[(u16, u8)]) -> Result<Self, String> {
         let mut registry = Self::genesis();
-        let (expected_schemes, expected_suites) = registry.entries();
+        let expected = registry.entries();
         let ids = |entries: &[(u16, u8)]| entries.iter().map(|(id, _)| *id).collect::<Vec<u16>>();
-        if ids(schemes) != ids(&expected_schemes) || ids(suites) != ids(&expected_suites) {
+        if ids(schemes) != ids(&expected) {
             return Err(String::from(
-                "scheme registry entries do not match the scheme and suite tables",
+                "scheme registry entries do not match the scheme table",
             ));
         }
         for (id, byte) in schemes {
             let status = SchemeStatus::from_byte(*byte)
                 .ok_or_else(|| format!("scheme 0x{id:04x} has unknown status byte {byte}"))?;
+            if BURNED_SCHEME_IDS.contains(id) && status != SchemeStatus::Burned {
+                return Err(format!(
+                    "burned scheme identifier 0x{id:04x} cannot be restored"
+                ));
+            }
             registry.schemes.insert(*id, status);
-        }
-        for (id, byte) in suites {
-            let status = SchemeStatus::from_byte(*byte)
-                .ok_or_else(|| format!("suite 0x{id:04x} has unknown status byte {byte}"))?;
-            registry.suites.insert(*id, status);
         }
         Ok(registry)
     }
 
     /// A 32-byte commitment to every status, folded into the state root when
     /// the registry differs from genesis. Every field is fixed width and the
-    /// two lists are counted, so the encoding is unambiguous.
+    /// list is counted, so the encoding is unambiguous.
     #[must_use]
     pub fn commitment(&self) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
-        let (schemes, suites) = self.entries();
+        let schemes = self.entries();
         let mut hasher = Sha3_256::new();
         hasher.update(REGISTRY_COMMITMENT_TAG);
-        for list in [&schemes, &suites] {
-            hasher.update(u32::try_from(list.len()).unwrap_or(u32::MAX).to_be_bytes());
-            for (id, byte) in list {
-                hasher.update(id.to_be_bytes());
-                hasher.update([*byte]);
-            }
+        hasher.update(
+            u32::try_from(schemes.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for (id, byte) in &schemes {
+            hasher.update(id.to_be_bytes());
+            hasher.update([*byte]);
         }
         hasher.finalize().into()
     }
@@ -614,13 +616,6 @@ impl SchemeStatusRegistry {
         id.is_nist_additional().then_some(SchemeStatus::Reserved)
     }
 
-    /// The status of a suite, `None` when unlisted.
-    #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub fn suite_status(&self, id: SuiteId) -> Option<SchemeStatus> {
-        self.suites.get(&id.0).copied()
-    }
-
     /// Whether objects of this scheme may be verified.
     #[must_use]
     pub fn scheme_verifies(&self, id: SchemeId) -> bool {
@@ -632,29 +627,6 @@ impl SchemeStatusRegistry {
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn scheme_signs(&self, id: SchemeId) -> bool {
         self.scheme_status(id).is_some_and(SchemeStatus::signs)
-    }
-
-    /// Whether a composite signature of this suite may be verified: the suite
-    /// and every component must be verifiable.
-    #[must_use]
-    pub fn suite_verifies(&self, id: SuiteId) -> bool {
-        let Some(info) = id.info() else {
-            return false;
-        };
-        self.suite_status(id).is_some_and(SchemeStatus::verifies)
-            && self.scheme_verifies(info.pq)
-            && self.scheme_verifies(info.classical)
-    }
-
-    /// Whether a new composite signature of this suite may be made.
-    #[must_use]
-    pub fn suite_signs(&self, id: SuiteId) -> bool {
-        let Some(info) = id.info() else {
-            return false;
-        };
-        self.suite_status(id).is_some_and(SchemeStatus::signs)
-            && self.scheme_signs(info.pq)
-            && self.scheme_signs(info.classical)
     }
 
     /// Move a scheme one rung forward.
@@ -676,25 +648,6 @@ impl SchemeStatusRegistry {
         self.schemes.insert(id.0, to);
         Ok(())
     }
-
-    /// Move a suite one rung forward.
-    ///
-    /// # Errors
-    ///
-    /// [`SchemeError`] when the suite is unknown, the step is not exactly one
-    /// rung forward, or the source may not take that step.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn transition_suite(
-        &mut self,
-        id: SuiteId,
-        to: SchemeStatus,
-        source: TransitionSource,
-    ) -> Result<(), SchemeError> {
-        let from = self.suite_status(id).ok_or(SchemeError::UnknownSuite(id))?;
-        check_step(from, to, source)?;
-        self.suites.insert(id.0, to);
-        Ok(())
-    }
 }
 
 fn check_step(
@@ -705,7 +658,12 @@ fn check_step(
     if from.next() != Some(to) {
         return Err(SchemeError::IllegalTransition { from, to });
     }
-    if source == TransitionSource::Governance && to != SchemeStatus::Active {
+    let allowed = match source {
+        TransitionSource::CanaryAlarm => true,
+        TransitionSource::ProtocolCutoff => to != SchemeStatus::Active,
+        TransitionSource::Governance => to == SchemeStatus::Active,
+    };
+    if !allowed {
         return Err(SchemeError::SourceNotAllowed { source, to });
     }
     Ok(())
@@ -722,11 +680,6 @@ mod tests {
                 assert!(a.id < b.id, "scheme table must be sorted by identifier");
             }
         }
-        for pair in SUITES.windows(2) {
-            if let [a, b] = pair {
-                assert!(a.id < b.id, "suite table must be sorted by identifier");
-            }
-        }
     }
 
     #[test]
@@ -735,10 +688,7 @@ mod tests {
             id.info()
                 .map(|i| (i.public_key_len, i.signature_len, i.nist_category))
         };
-        assert_eq!(
-            sizes(SchemeId::ML_DSA_65),
-            Some((Some(1952), Some(3309), Some(3)))
-        );
+        assert_eq!(sizes(SchemeId::BURNED_0102), None);
         assert_eq!(
             sizes(SchemeId::ML_DSA_87),
             Some((Some(2592), Some(4627), Some(5)))
@@ -752,11 +702,6 @@ mod tests {
             Some((Some(32), Some(7856), Some(1)))
         );
         assert_eq!(sizes(SchemeId::ED25519), Some((Some(32), Some(64), None)));
-    }
-
-    #[test]
-    fn pq_scheme_name_is_derived_from_the_registry() {
-        assert_eq!(PQ_SCHEME_NAME, "ml-dsa-65");
     }
 
     #[test]
@@ -779,11 +724,6 @@ mod tests {
             Some(SchemeStatus::Reserved)
         );
         assert_eq!(reg.scheme_status(SchemeId(0x7777)), None);
-        assert!(reg.suite_verifies(SuiteId::USER));
-        assert!(reg.suite_verifies(SuiteId::VALIDATOR));
-        assert!(!reg.suite_verifies(SuiteId::USER_FN_DSA));
-        assert!(!reg.suite_verifies(SuiteId::EMERGENCY_VALIDATOR));
-        assert!(!reg.suite_verifies(SuiteId(0x00FF)));
     }
 
     #[test]
@@ -798,7 +738,6 @@ mod tests {
                 .is_ok());
         }
         assert!(!reg.scheme_verifies(SchemeId::ML_DSA_87));
-        assert!(!reg.suite_verifies(SuiteId::USER));
     }
 
     #[test]
@@ -807,7 +746,7 @@ mod tests {
         let skip = reg.transition_scheme(
             SchemeId::ML_DSA_87,
             SchemeStatus::Disabled,
-            TransitionSource::ColdCommittee,
+            TransitionSource::ProtocolCutoff,
         );
         assert_eq!(
             skip,
@@ -819,9 +758,54 @@ mod tests {
         let back = reg.transition_scheme(
             SchemeId::ML_DSA_87,
             SchemeStatus::Reserved,
-            TransitionSource::ColdCommittee,
+            TransitionSource::ProtocolCutoff,
         );
         assert!(back.is_err());
+    }
+
+    #[test]
+    fn a_protocol_cutoff_retires_and_never_activates() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            reg.transition_scheme(
+                SchemeId::ML_DSA_44,
+                SchemeStatus::Active,
+                TransitionSource::ProtocolCutoff
+            ),
+            Err(SchemeError::SourceNotAllowed {
+                source: TransitionSource::ProtocolCutoff,
+                to: SchemeStatus::Active
+            })
+        );
+        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+            assert!(reg
+                .transition_scheme(SchemeId::ED25519, to, TransitionSource::ProtocolCutoff)
+                .is_ok());
+        }
+        assert!(!reg.scheme_verifies(SchemeId::ED25519));
+    }
+
+    #[test]
+    fn the_second_hash_family_is_lms_alone() {
+        let reg = SchemeStatusRegistry::genesis();
+        assert_eq!(SchemeId::LMS_SHA256.0, 0x0210);
+        assert_eq!(
+            reg.scheme_status(SchemeId::LMS_SHA256),
+            Some(SchemeStatus::Active)
+        );
+        assert_eq!(SchemeId::SLH_DSA_SHAKE_256F.0, 0x0204);
+        assert_eq!(
+            reg.scheme_status(SchemeId::SLH_DSA_SHAKE_256F),
+            Some(SchemeStatus::Reserved)
+        );
+        assert_eq!(
+            SchemeId::SLH_DSA_SHAKE_256F.short_name(),
+            Some("slh-dsa-shake-256f")
+        );
+        assert!(SCHEMES
+            .iter()
+            .all(|s| !s.canonical.starts_with("slh-dsa-sha2")));
+        assert_eq!(reg.scheme_status(SchemeId(0x0402)), None);
     }
 
     #[test]
@@ -857,55 +841,103 @@ mod tests {
     }
 
     #[test]
+    fn a_burned_identifier_never_comes_back() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        let burned = SchemeId::BPQS1_BURNED;
+        assert_eq!(reg.scheme_status(burned), Some(SchemeStatus::Burned));
+        assert!(!reg.scheme_verifies(burned));
+        assert!(!reg.scheme_signs(burned));
+        for to in [
+            SchemeStatus::Reserved,
+            SchemeStatus::Active,
+            SchemeStatus::Deprecated,
+            SchemeStatus::Disabled,
+        ] {
+            for source in [
+                TransitionSource::Governance,
+                TransitionSource::CanaryAlarm,
+                TransitionSource::ProtocolCutoff,
+            ] {
+                assert!(reg.transition_scheme(burned, to, source).is_err());
+            }
+        }
+        assert_eq!(
+            SchemeStatus::from_byte(SchemeStatus::Burned.to_byte()),
+            Some(SchemeStatus::Burned)
+        );
+        for id in [
+            SchemeId::BPQS2_L5,
+            SchemeId::BPQS2_L5_DEVICE,
+            SchemeId::BPQS2_TEST,
+        ] {
+            assert!(reg.scheme_signs(id), "{id:?} signs from genesis");
+        }
+        assert_eq!(
+            reg.scheme_status(SchemeId::BPQS2_L3),
+            Some(SchemeStatus::Reserved)
+        );
+    }
+
+    #[test]
+    fn burned_0102_is_a_tombstone_not_a_scheme() {
+        let registry = SchemeStatusRegistry::genesis();
+        let burned = SchemeId::BURNED_0102;
+        assert!(BURNED_SCHEME_IDS.contains(&burned.0));
+        assert!(burned.info().is_none());
+        assert_eq!(registry.scheme_status(burned), Some(SchemeStatus::Burned));
+        assert!(!registry.scheme_verifies(burned));
+        assert!(!registry.scheme_signs(burned));
+        for to in [
+            SchemeStatus::Reserved,
+            SchemeStatus::Active,
+            SchemeStatus::Deprecated,
+            SchemeStatus::Disabled,
+        ] {
+            assert!(registry
+                .clone()
+                .transition_scheme(burned, to, TransitionSource::CanaryAlarm,)
+                .is_err());
+        }
+        let mut altered = registry.entries();
+        if let Some(row) = altered.iter_mut().find(|(id, _)| *id == burned.0) {
+            row.1 = SchemeStatus::Active.to_byte();
+        }
+        assert!(SchemeStatusRegistry::from_entries(&altered).is_err());
+    }
+
+    #[test]
     fn registry_entries_round_trip_and_commit() {
         let genesis = SchemeStatusRegistry::genesis();
         assert!(genesis.is_genesis());
-        let (schemes, suites) = genesis.entries();
+        let schemes = genesis.entries();
         assert_eq!(
-            SchemeStatusRegistry::from_entries(&schemes, &suites),
+            SchemeStatusRegistry::from_entries(&schemes),
             Ok(genesis.clone())
         );
         let mut moved = genesis.clone();
         moved
             .transition_scheme(
-                SchemeId::ML_DSA_65,
+                SchemeId::ML_DSA_87,
                 SchemeStatus::Deprecated,
                 TransitionSource::CanaryAlarm,
             )
             .unwrap();
         assert!(!moved.is_genesis());
         assert_ne!(moved.commitment(), genesis.commitment());
-        let (s2, u2) = moved.entries();
-        assert_eq!(SchemeStatusRegistry::from_entries(&s2, &u2), Ok(moved));
+        let moved_entries = moved.entries();
+        assert_eq!(
+            SchemeStatusRegistry::from_entries(&moved_entries),
+            Ok(moved)
+        );
         // A dropped row, an extra row and an unknown status byte are refused.
-        assert!(SchemeStatusRegistry::from_entries(&schemes[1..], &suites).is_err());
+        assert!(SchemeStatusRegistry::from_entries(&schemes[1..]).is_err());
         let mut extra = schemes.clone();
         extra.push((0x7777, 1));
-        assert!(SchemeStatusRegistry::from_entries(&extra, &suites).is_err());
+        assert!(SchemeStatusRegistry::from_entries(&extra).is_err());
         let mut bad_byte = schemes.clone();
         if let Some(first) = bad_byte.first_mut() {
             first.1 = 9;
         }
-        assert!(SchemeStatusRegistry::from_entries(&bad_byte, &suites).is_err());
-    }
-
-    #[test]
-    fn an_emergency_suite_opens_in_two_steps_of_its_own() {
-        let mut reg = SchemeStatusRegistry::genesis();
-        assert!(!reg.suite_signs(SuiteId::EMERGENCY_VALIDATOR));
-        reg.transition_scheme(
-            SchemeId::SLH_DSA_SHAKE_128S,
-            SchemeStatus::Active,
-            TransitionSource::CanaryAlarm,
-        )
-        .unwrap();
-        assert!(!reg.suite_signs(SuiteId::EMERGENCY_VALIDATOR));
-        reg.transition_suite(
-            SuiteId::EMERGENCY_VALIDATOR,
-            SchemeStatus::Active,
-            TransitionSource::CanaryAlarm,
-        )
-        .unwrap();
-        assert!(reg.suite_signs(SuiteId::EMERGENCY_VALIDATOR));
+        assert!(SchemeStatusRegistry::from_entries(&bad_byte).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! Known-answer and differential tests for the post-quantum facade.
 //!
-//! Vector sources (see `tests/vectors/pq/README.md` for the extraction recipe):
+//! Vector sources (see `tests/vectors/pq/README.md` for the extraction steps):
 //!
 //! * NIST ACVP: ML-DSA keyGen, sigGen, sigVer and SLH-DSA keyGen, sigGen, sigVer.
 //! * Wycheproof ML-DSA verify (C2SP).
@@ -23,7 +23,6 @@ const ACVP_MLDSA_SIGVER: &str = include_str!("../../tests/vectors/pq/acvp-mldsa-
 const ACVP_SLHDSA_KEYGEN: &str = include_str!("../../tests/vectors/pq/acvp-slhdsa-keygen.json");
 const ACVP_SLHDSA_SIGGEN: &str = include_str!("../../tests/vectors/pq/acvp-slhdsa-siggen.json");
 const ACVP_SLHDSA_SIGVER: &str = include_str!("../../tests/vectors/pq/acvp-slhdsa-sigver.json");
-const WYCHEPROOF_MLDSA_65: &str = include_str!("../../tests/vectors/pq/wycheproof-mldsa-65.json");
 const WYCHEPROOF_MLDSA_87: &str = include_str!("../../tests/vectors/pq/wycheproof-mldsa-87.json");
 
 fn parse(text: &str) -> Value {
@@ -55,7 +54,6 @@ fn tests_of(group: &Value) -> &Vec<Value> {
 
 fn ml_dsa_scheme(name: &str) -> SchemeId {
     match name {
-        "ML-DSA-65" => SchemeId::ML_DSA_65,
         "ML-DSA-87" => SchemeId::ML_DSA_87,
         other => panic!("unexpected ML-DSA parameter set {other}"),
     }
@@ -88,25 +86,17 @@ fn pq_vectors_acvp_mldsa_keygen() {
             );
             // The second library derives the same public key and the same
             // expanded secret key from the seed.
-            let (lx_pk, lx_sk) = if scheme == SchemeId::ML_DSA_65 {
-                let pair = libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair(seed);
-                (
-                    pair.verification_key.as_slice().to_vec(),
-                    pair.signing_key.as_slice().to_vec(),
-                )
-            } else {
-                let pair = libcrux_ml_dsa::ml_dsa_87::portable::generate_key_pair(seed);
-                (
-                    pair.verification_key.as_slice().to_vec(),
-                    pair.signing_key.as_slice().to_vec(),
-                )
-            };
+            let pair = libcrux_ml_dsa::ml_dsa_87::portable::generate_key_pair(seed);
+            let (lx_pk, lx_sk) = (
+                pair.verification_key.as_slice().to_vec(),
+                pair.signing_key.as_slice().to_vec(),
+            );
             assert_eq!(lx_pk, pk, "libcrux public key");
             assert_eq!(lx_sk, sk, "libcrux expanded secret key");
             n += 1;
         }
     }
-    assert!(n >= 10, "keyGen vectors ran: {n}");
+    assert!(n == 5, "exactly five ML-DSA-87 keyGen vectors ran: {n}");
 }
 
 #[test]
@@ -121,27 +111,15 @@ fn pq_vectors_acvp_mldsa_siggen() {
             let ctx = bytes(t, "ctx");
             let expected = bytes(t, "sig");
             // The NIST signatures are deterministic: rnd is all zero.
-            let got = if scheme == SchemeId::ML_DSA_65 {
-                let key = libcrux_ml_dsa::ml_dsa_65::MLDSA65SigningKey::new(
-                    sk.as_slice()
-                        .try_into()
-                        .expect("ML-DSA-65 secret key length"),
-                );
-                libcrux_ml_dsa::ml_dsa_65::portable::sign(&key, &msg, &ctx, [0u8; 32])
-                    .expect("libcrux signs")
-                    .as_slice()
-                    .to_vec()
-            } else {
-                let key = libcrux_ml_dsa::ml_dsa_87::MLDSA87SigningKey::new(
-                    sk.as_slice()
-                        .try_into()
-                        .expect("ML-DSA-87 secret key length"),
-                );
-                libcrux_ml_dsa::ml_dsa_87::portable::sign(&key, &msg, &ctx, [0u8; 32])
-                    .expect("libcrux signs")
-                    .as_slice()
-                    .to_vec()
-            };
+            let key = libcrux_ml_dsa::ml_dsa_87::MLDSA87SigningKey::new(
+                sk.as_slice()
+                    .try_into()
+                    .expect("ML-DSA-87 secret key length"),
+            );
+            let got = libcrux_ml_dsa::ml_dsa_87::portable::sign(&key, &msg, &ctx, [0u8; 32])
+                .expect("libcrux signs")
+                .as_slice()
+                .to_vec();
             assert_eq!(got, expected, "libcrux deterministic signature");
             n += 1;
         }
@@ -188,15 +166,15 @@ fn pq_vectors_acvp_mldsa_sigver() {
         }
     }
     assert!(
-        valid >= 6 && invalid >= 20,
-        "sigVer mix: {valid} valid, {invalid} invalid"
+        valid == 3 && invalid == 12,
+        "ML-DSA-87 sigVer mix: {valid} valid, {invalid} invalid"
     );
 }
 
 #[test]
 fn pq_vectors_wycheproof_mldsa() {
     let mut total = 0;
-    for text in [WYCHEPROOF_MLDSA_65, WYCHEPROOF_MLDSA_87] {
+    for text in [WYCHEPROOF_MLDSA_87] {
         let file = parse(text);
         let scheme = ml_dsa_scheme(field(&file, "parameterSet"));
         for group in groups(&file) {
@@ -231,7 +209,10 @@ fn pq_vectors_wycheproof_mldsa() {
             }
         }
     }
-    assert!(total >= 90, "wycheproof vectors ran: {total}");
+    assert!(
+        total == 49,
+        "exactly 49 ML-DSA-87 Wycheproof vectors ran: {total}"
+    );
 }
 
 #[test]
@@ -358,21 +339,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn of(scheme: SchemeId) -> Self {
-        if scheme == SchemeId::ML_DSA_65 {
-            Self {
-                c_tilde: 48,
-                z: 3200,
-                omega: 55,
-                k: 6,
-            }
-        } else {
-            Self {
-                c_tilde: 64,
-                z: 4480,
-                omega: 75,
-                k: 8,
-            }
+    fn of() -> Self {
+        Self {
+            c_tilde: 64,
+            z: 4480,
+            omega: 75,
+            k: 8,
         }
     }
 
@@ -394,20 +366,20 @@ fn fixture(scheme: SchemeId) -> Fixture {
     Fixture {
         scheme,
         pk: ml_dsa_public_key(scheme, &seed).unwrap(),
-        sig: ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V7, &[0u8; 32]).unwrap(),
+        sig: ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
         msg,
     }
 }
 
-fn schemes() -> [SchemeId; 2] {
-    [SchemeId::ML_DSA_65, SchemeId::ML_DSA_87]
+fn schemes() -> [SchemeId; 1] {
+    [SchemeId::ML_DSA_87]
 }
 
 /// Both libraries and the facade must refuse `sig`, and must do so without
 /// disagreeing.
 fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
     for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
-        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V7, sig)
+        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig)
             .unwrap_or(false);
         assert!(
             !verdict,
@@ -415,14 +387,14 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
         );
     }
     assert_eq!(
-        verify(f.scheme, &f.pk, &f.msg, ctx::TX_V7, sig),
+        verify(f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig),
         Err(PqError::Rejected),
         "{what}: the facade must reject, not report a disagreement"
     );
 }
 
 fn with_hint(f: &Fixture, indices: &[u8], counts: &[u8]) -> Vec<u8> {
-    let layout = Layout::of(f.scheme);
+    let layout = Layout::of();
     let mut sig = f.sig.clone();
     let start = layout.hint_start();
     for b in sig.iter_mut().skip(start) {
@@ -442,7 +414,7 @@ fn pq_vectors_bug_control_signature_verifies() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(f.sig.len(), signature_len(scheme).unwrap());
-        assert_eq!(verify(scheme, &f.pk, &f.msg, ctx::TX_V7, &f.sig), Ok(()));
+        assert_eq!(verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &f.sig), Ok(()));
     }
 }
 
@@ -525,12 +497,12 @@ fn pq_vectors_bug_wrong_lengths() {
         let short = f.sig.get(..f.sig.len() - 1).unwrap().to_vec();
         for sig in [long, short, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &f.pk, &f.msg, ctx::TX_V7, &sig),
+                verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &sig),
                 Err(PqError::SignatureLength { .. })
             ));
             for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
                 assert!(
-                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V7, &sig).is_err()
+                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V9, &sig).is_err()
                 );
             }
         }
@@ -539,7 +511,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short_pk = f.pk.get(..f.pk.len() - 1).unwrap().to_vec();
         for pk in [long_pk, short_pk, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &pk, &f.msg, ctx::TX_V7, &f.sig),
+                verify(scheme, &pk, &f.msg, ctx::TX_V9, &f.sig),
                 Err(PqError::PublicKeyLength { .. })
             ));
         }
@@ -722,7 +694,7 @@ fn pq_vectors_verdict_digest() {
     use sha3::{Digest, Sha3_256};
 
     let mut verdicts: Vec<u8> = Vec::new();
-    for text in [ACVP_MLDSA_SIGVER, WYCHEPROOF_MLDSA_65, WYCHEPROOF_MLDSA_87] {
+    for text in [ACVP_MLDSA_SIGVER, WYCHEPROOF_MLDSA_87] {
         let file = parse(text);
         for group in groups(&file) {
             // Wycheproof carries the parameter set at file level, ACVP per group.
