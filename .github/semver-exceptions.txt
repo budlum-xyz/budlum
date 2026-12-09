@@ -1,7 +1,7 @@
 # SEMVER EXCEPTIONS - the budlum-core public API breakage exception list (step 1, 2026-07-21)
 #
 # This list must stay EMPTY; an empty list = the cargo-semver-checks gate runs
-# fully fail-closed (item 5: public API breakage detection -> FAIL).
+# fully fail-closed (public API breakage detection fails the build).
 #
 # Exception rules (the same discipline as deny.toml [advisories]):
 #   * Each line carries a single accepted breakage and MUST contain a justification.
@@ -16,11 +16,52 @@
 # Note: comment lines in this file DO NOT AFFECT the gate; only non-comment
 # lines count as exceptions (see scripts/check-semver.sh).
 #
-# EIP-1559 fee distribution (step G): a new public method.
-# AccountState::distribute_block_fees - fee distribution at block finalization.
-# cargo-semver-checks detects that a new method was added; on this 0.x version
-# line a minor addition is accepted. Approval: STATUS_ONLINE 2026-07-21.
-AccountState::distribute_block_fees | EIP-1559 fee distribution wiring (step G) - a new public method wired into block finalization | STATUS_ONLINE 2026-07-21 approval
+# The EIP-1559 fee preview is removed: the flat fee settled by
+# `Executor::apply_block_checked` is the only fee mechanism, and a second one
+# that nothing calls is not kept for compatibility on a network that has not
+# launched. cargo-semver-checks reports the removed items as missing.
+AccountState::distribute_block_fees | removed with the unused EIP-1559 fee preview; the flat fee is the only fee mechanism | pull request #247
+Transaction::fee_bid | removed with the unused EIP-1559 fee preview | pull request #247
+chain::fee_market | module removed; `PPM_DENOMINATOR` now lives in `registry::params` | pull request #247
+
+# The unification ledger is removed: it sat in the account state root and
+# carried merchant credits, solver bonds and spend reservations that no block
+# transaction ever wrote. Collateral and credit stay in the account state and
+# the settlement records; quote, route, composition and storage resolution
+# remain as read-only computation behind the RPC doors.
+AccountState::unification | field removed with the unification ledger; it never changed under any transaction | pull request #247
+unification::UnificationLedger | removed with its solver, reservation and storage-deal records (AnchoredDomainState, SolverBondRecord, BondedLiquidityQuote, SolverSlashReceipt, AtomicStorageDeal, CrossDomainWriteAuthority, SpendReservationRequest, CrossDomainSpendReservation, UnificationExecutionError) | pull request #247
+UnifiedStorageFabric::register_owned_object | owner-locked writer removed; its only caller was the removed ledger | pull request #247
+UnifiedStorageFabric::bind_owned_bns_name | owner-locked writer removed; its only caller was the removed ledger | pull request #247
+StorageFabricError::UnauthorizedOwner | variant removed with the owner locks | pull request #247
+
+# The sr25519 VRF leader path is removed: every validator is elected through
+# its hash chain, so the VRF key, its scheme id and the schnorrkel dependency
+# go. The election module takes its descriptive name; its types and constants
+# are renamed with it. Nothing has launched, so nothing is kept for
+# compatibility.
+ValidatorKeys::vrf_key | field removed: leader election has no key of its own; the hash chain is derived from the signing key | pull request #247
+ConsensusKeyRegistration::vrf_public_key | field replaced by `leader_commitment`, the hash-chain head and its length | pull request #247
+Validator::vrf_public_key | field removed with the VRF leader path | pull request #247
+Validator::filiz | field renamed to `leader_election` with the module rename | pull request #247
+SeatFields::vrf_key | field removed with the VRF leader path | pull request #247
+SchemeId::SR25519_VRF | registry entry removed; no scheme signs or proves with sr25519 | pull request #247
+consensus::filiz | module renamed to `consensus::hash_chain_election`; FilizChain, FilizCommitment, FilizRegistration, FilizError and the FILIZ_* constants become ElectionChain, ElectionCommitment, ElectionRegistration, ElectionError and ELECTION_* | pull request #247
+PoSEngine::with_filiz_chain | builder renamed to `with_election_chain` with the module rename | pull request #247
+ctx::FILIZ_V1 | context constant renamed to `HCLE_V1` with the module rename | pull request #247
+key_set_preimage::update_consensus_keys_sha3 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
+key_set_preimage::update_consensus_keys_sha2 | the optional VRF argument is removed; the key set preimage is BLS, PoP and PQ | pull request #247
+
+# The validator key binding rule has one definition. The block path, the
+# account state, the executor and genesis call
+# `consensus::registration::verify_consensus_keys`; the inline method on the
+# registration type is gone from the public API, and the Ed25519 and ML-DSA
+# dual-signature binding that only tests reached is removed with its types.
+ConsensusKeyRegistration::validate | method removed; `consensus::registration::verify_consensus_keys` is the single binding rule | pull request #247
+consensus::registration::verify_registration | removed with the dual-signature binding no transaction carried; the transaction signature binds the sender address | pull request #247
+consensus::registration::KeyRegistration | removed with the dual-signature binding | pull request #247
+consensus::registration::binding_payload | removed with the dual-signature binding | pull request #247
+consensus::registration::RegistrationError | variants now name the checks of the single binding rule (BLS suite, leader commitment, chain length, proof of possession, PQ key) | pull request #247
 
 # PR12 intentional breakages: every entry is a security hardening fix
 # that changes a public API before mainnet, approved by the corresponding
@@ -104,3 +145,33 @@ trait_missing | PR #126: legacy BlockchainStorage and superseded traits retired 
 # pre-mainnet 0.1.0 changes made inside this PR, not accidental drift.
 enum_changed_kind | PR #126: `network::peer_manager::SubnetKey` is now a struct with a private 16-byte bucket key instead of an enum, because the enum bucketed IPv4-mapped IPv6 peers as a bare IPv6 address and left IPv6 peers unbucketed, so the eclipse bound was enforced on one family and on neither mapped form (1 item) | Budlum core specification v1.0 approval (126)
 inherent_associated_pub_const_missing | PR #126: `BnsRegistry::MAX_NAMES` moved from an associated constant to a stored `max_names` field seeded from `registry::params::DEFAULT_MAX_NAMES`, so the capacity is genesis-configurable instead of compiled in (2 items) | Budlum core specification v1.0 approval (126)
+
+# The eleven external consensus families that no `AdapterSpec` variant names
+# leave the tree: their finality could be verified but never recorded, and the
+# economic guard's second path for them (`refresh_backing_from_adapter` and
+# the seven family fault variants of `ContradictionEvidence`) ran beside the
+# intake door instead of through it. A family returns through `AdapterSpec`.
+cross_domain/external/algorand_stateproof.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/arweave_spora.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/auxpow_pop.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/based_preconf.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/mina_recursive.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/ouroboros_mithril.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/restaking_avs.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/simplex_bft.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/stellar_fba.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/symbiotic_vault.rs | family with no AdapterSpec variant removed | pull request #247
+cross_domain/external/ton_catchain.rs | family with no AdapterSpec variant removed | pull request #247
+GuardedExternalAdapter | removed with the guard's second backing path; intake is the one producer | pull request #247
+refresh_backing_from_adapter | removed: a backing update that bypassed intake | pull request #247
+refresh_domain_economic_backing | removed with the guard path it wrapped; it had no caller | pull request #247
+pinned_adapter | DomainCeilingPolicy field removed with GuardedExternalAdapter | pull request #247
+external_slashed_weight | ContradictionOutcome field removed: the signed prover double root, the one remaining contradiction, never set it | pull request #247
+ContradictionEvidence::RestakingFault | removed with its family | pull request #247
+ContradictionEvidence::AuxPowPopFault | removed with its family | pull request #247
+ContradictionEvidence::SimplexFault | removed with its family | pull request #247
+ContradictionEvidence::AlgorandFault | removed with its family | pull request #247
+ContradictionEvidence::BasedPreconfFault | removed with its family | pull request #247
+ContradictionEvidence::TonCatchainFault | removed with its family | pull request #247
+ContradictionEvidence::StellarFbaFault | removed with its family | pull request #247
+EconomicGuardError::AdapterPinMismatch | removed with the pinned adapter it compared against | pull request #247

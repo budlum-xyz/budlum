@@ -133,7 +133,6 @@ crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RestRequest
 crates/ai-inference/crates/ai-integrations/src/rest.rs	struct	RetryPolicy
 crates/ai-inference/crates/ai-integrations/src/ws.rs	enum	ConnState
 crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	is_killed
-crates/ai-inference/crates/ai-integrations/src/ws.rs	fn	trigger
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	KillSignal
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	SessionTracker
 crates/ai-inference/crates/ai-integrations/src/ws.rs	struct	WsConfig
@@ -196,7 +195,6 @@ crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_hash_failure
 crates/ai-inference/crates/ai-serve/src/health.rs	fn	record_rejected_closed_loop
 crates/ai-inference/crates/ai-serve/src/health.rs	struct	HealthSnapshot
 crates/ai-inference/crates/ai-tune/src/lock.rs	fn	lock_output
-crates/ai-inference/crates/ai-tune/src/lock.rs	fn	verify_lock
 crates/ai-inference/crates/ai-tune/src/lock.rs	struct	OutputLock
 crates/ai-inference/crates/ai-tune/src/plan.rs	enum	TuneMethod
 crates/ai-inference/crates/ai-tune/src/plan.rs	fn	assert_example_range
@@ -396,14 +394,6 @@ src/chain/chain_actor.rs	fn	fund_development_account
 src/chain/chain_actor.rs	fn	get_ai_request
 src/chain/chain_actor.rs	fn	get_domain_height
 src/chain/chain_actor.rs	fn	get_storage_deals
-src/chain/fee_market.rs	const	DEFAULT_BASE_FEE_MAX_CHANGE_DENOMINATOR
-src/chain/fee_market.rs	const	DEFAULT_ELASTICITY_MULTIPLIER
-src/chain/fee_market.rs	const	DEFAULT_TARGET_GAS
-src/chain/fee_market.rs	enum	FeeError
-src/chain/fee_market.rs	fn	effective_fee
-src/chain/fee_market.rs	fn	next_base_fee
-src/chain/fee_market.rs	struct	EffectiveFee
-src/chain/fee_market.rs	struct	FeeMarketParams
 src/chain/finality.rs	const	BLS_RFC9380_ACTIVATION_EPOCH
 src/chain/finality.rs	fn	hash_pop_to_g1
 src/chain/finality.rs	fn	is_checkpoint_height
@@ -422,9 +412,7 @@ src/chain/genesis.rs	fn	with_bud_tokenomics_params
 src/chain/genesis.rs	fn	with_validator
 src/chain/genesis.rs	struct	BootstrapDomainConfig
 src/chain/snapshot.rs	enum	SnapshotAuthError
-src/chain/snapshot.rs	fn	calculate_digest
 src/chain/snapshot.rs	fn	migration_report
-src/chain/snapshot.rs	fn	reseal_after_manual_edit
 src/chain/snapshot.rs	fn	save_snapshot
 src/chain/snapshot.rs	fn	sign_manifest
 src/chain/snapshot.rs	struct	StateSnapshotV2MigrationReport
@@ -454,7 +442,6 @@ src/consensus/poa.rs	fn	with_authorities
 src/consensus/pos.rs	fn	add_checkpoint
 src/consensus/pos.rs	fn	calculate_seed_with_chain
 src/consensus/pos.rs	fn	chain_honours_checkpoint
-src/consensus/pos.rs	fn	check_vrf_threshold
 src/consensus/pos.rs	fn	epoch_randomness_from_chain
 src/consensus/pos.rs	fn	last_checkpoint
 src/consensus/pos.rs	fn	verify_evidence
@@ -476,7 +463,6 @@ src/core/account.rs	fn	bond_storage_operator
 src/core/account.rs	fn	circulating_supply
 src/core/account.rs	fn	clear_dirty
 src/core/account.rs	fn	dirty_account_count
-src/core/account.rs	fn	distribute_block_fees
 src/core/account.rs	fn	effective_stake
 src/core/account.rs	fn	has_consensus_keys
 src/core/account.rs	fn	has_role
@@ -582,7 +568,6 @@ src/crypto/pkcs11.rs	fn	validate_mechanism_id
 src/crypto/pkcs11.rs	fn	validate_vendor_mechanism
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapabilities
 src/crypto/pkcs11.rs	struct	Pkcs11VendorCapability
-src/crypto/primitives.rs	const	PQ_DILITHIUM5_SIGNATURE_LEN
 src/crypto/primitives.rs	const	PQ_ML_DSA_65_SIGNATURE_LEN
 src/crypto/primitives.rs	enum	KeyBackend
 src/crypto/primitives.rs	fn	devnet_default
@@ -590,7 +575,6 @@ src/crypto/primitives.rs	fn	generate_pop
 src/crypto/primitives.rs	struct	ValidatorKeyPolicy
 src/crypto/signer.rs	fn	with_pq
 src/crypto/signer.rs	struct	KeyPairSigner
-src/deed/mod.rs	enum	ArtifactKind
 src/project_manifest.rs	enum	ProjectManifestError
 src/project_manifest.rs	enum	DevnetTopology
 src/project_manifest.rs	enum	SdkFeature
@@ -927,7 +911,6 @@ src/storage/generated.rs	fn	generator_commitment_tag
 src/storage/lifecycle.rs	enum	StorageLifecycleError
 src/storage/lifecycle.rs	fn	can_transition_to
 src/storage/lifecycle.rs	fn	is_terminal
-src/storage/lifecycle.rs	fn	transition
 src/storage/living_threshold.rs	const	ACCESS_HALF_LIFE_EPOCHS
 src/storage/living_threshold.rs	const	HYSTERESIS_SIXTEENTHS
 src/storage/living_threshold.rs	const	MAX_CPU_NANOS_PER_BYTE
@@ -969,7 +952,6 @@ src/tokenomics/mod.rs	fn	calculate_epoch_reward
 src/tokenomics/mod.rs	fn	epoch_at_timestamp
 src/tokenomics/mod.rs	fn	seconds_per_epoch
 src/tokenomics/mod.rs	fn	unlocked_at
-src/tokenomics/reward_pool.rs	const	DEFAULT_TREASURY_POOL
 src/tokenomics/reward_pool.rs	const	DEFAULT_VALIDATION_POOL_EPOCHS
 src/tokenomics/reward_pool.rs	enum	RewardPoolError
 src/tokenomics/reward_pool.rs	fn	reward_for_epoch
@@ -991,8 +973,7 @@ src/tokenomics/reward_pool.rs	fn	total_epoch_payout
 # wiring, and they come out when the settlement layer starts calling them.
 
 #
-# 2026-08-31 (operator-approved hybrid schedule; remaining entries tracked
-# DENETIM-PLANI-3.0.md): the ai-serve economics modules (fee_scenario,
+# 2026-08-31 (operator-approved hybrid schedule): the ai-serve economics modules (fee_scenario,
 # cost_forecast, validator_cost, staging, metric) are the published fee
 # schedule and cost model as code, the single source every doc number
 # quotes. Their consumer (the settlement/serving runtime) does not exist
@@ -1000,8 +981,7 @@ src/tokenomics/reward_pool.rs	fn	total_epoch_payout
 # come out when the settlement layer starts calling them.
 
 #
-# 2026-08-31 (operator-approved hybrid schedule; remaining entries tracked
-# DENETIM-PLANI-3.0.md): the ai-serve economics modules (fee_scenario,
+# 2026-08-31 (operator-approved hybrid schedule): the ai-serve economics modules (fee_scenario,
 # cost_forecast, validator_cost, staging, metric, residency) are the
 # published fee schedule and cost model as code, the single source every
 # doc number quotes. Their consumer (the settlement/serving runtime) does
