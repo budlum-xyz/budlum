@@ -57,8 +57,9 @@ pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Watch
 }
 
-/// Whether finality still needs the BLS certificate next to the ML-DSA QC.
-/// At Isolate the BLS half drops out and the QC alone suffices.
+/// Whether finality still needs the BLS aggregate next to the two lanes'
+/// hash signatures. At Isolate the BLS half drops out and the hash
+/// signatures of both lanes alone carry the LDF certificate.
 #[must_use]
 pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Isolate
@@ -71,7 +72,7 @@ pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     if alarm.has(AlarmKind::LatticeBreak) {
         schemes.extend([
             SchemeId::ML_DSA_44,
-            SchemeId::ML_DSA_65,
+            SchemeId::BURNED_0102,
             SchemeId::ML_DSA_87,
         ]);
     }
@@ -188,7 +189,7 @@ mod tests {
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
             vec![
                 SchemeId::ML_DSA_44,
-                SchemeId::ML_DSA_65,
+                SchemeId::BURNED_0102,
                 SchemeId::ML_DSA_87
             ]
         );
@@ -232,7 +233,7 @@ mod tests {
         facts.record(ObservedScheme::Scheme(if bls {
             SchemeId::BLS12381_MINSIG
         } else {
-            SchemeId::ML_DSA_65
+            SchemeId::BURNED_0102
         }));
         state.settlement.domains.record_observed(id, &facts);
     }
@@ -275,13 +276,11 @@ mod tests {
 
     /// A lattice break takes the ML-DSA family to Disabled in the same pass.
     #[test]
-    fn a_lattice_break_disables_the_ml_dsa_family() {
-        let mut state = state_with_alarm(&[CanaryId::Lat65]);
-        assert!(state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_65));
+    fn lattice_canary_disables_the_account_policy_scheme() {
+        let mut state = state_with_alarm(&[CanaryId::Lat87]);
+        assert!(state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_87));
         let report = apply_to_state(&mut state);
-        assert!(report.schemes_disabled.contains(&SchemeId::ML_DSA_65));
         assert!(report.schemes_disabled.contains(&SchemeId::ML_DSA_87));
-        assert!(!state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_65));
         assert!(!state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_87));
         assert_eq!(
             state.scheme_registry.scheme_status(SchemeId::ML_DSA_87),

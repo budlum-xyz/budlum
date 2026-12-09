@@ -5,8 +5,8 @@ mod rpc_tests {
     use crate::consensus::pow::PoWEngine;
     use crate::core::address::Address;
     use crate::core::transaction::Transaction;
+    use crate::data_market::DataAsset;
     use crate::network::node::Node;
-    use crate::pollen::DataAsset;
     use crate::rpc::api::BudlumApiServer;
     use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
     use std::sync::Arc;
@@ -568,6 +568,18 @@ mod rpc_tests {
     }
 
     #[tokio::test]
+    async fn rpc_discover_answers_the_openrpc_document() {
+        let (server, _) = setup().await;
+        let doc = server.rpc_discover().await.unwrap();
+        assert_eq!(doc["openrpc"], crate::rpc::openrpc::OPENRPC_VERSION);
+        assert!(doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "rpc.discover"));
+    }
+
+    #[tokio::test]
     async fn test_rpc_chain_info() {
         let (server, _) = setup().await;
         let chain_id = server.chain_id().await.unwrap();
@@ -575,23 +587,6 @@ mod rpc_tests {
         assert_eq!(
             chain_id,
             format!("0x{:x}", crate::core::transaction::DEFAULT_CHAIN_ID)
-        );
-    }
-
-    #[tokio::test]
-    async fn social_delete_is_refused_outside_a_block() {
-        let (_server, bc) = setup().await;
-        let auth = crate::storage::GrantAuthorization {
-            owner_key: [0u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
-            signature: Vec::new(),
-        };
-        let err = bc
-            .social_delete(crate::storage::ContentId::of(b"x"), auth, 1)
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("state-root") && err.contains("bud_sendRawTransaction"),
-            "the refusal must name the diverging root and the door that does work, got: {err}"
         );
     }
 
@@ -1359,103 +1354,6 @@ mod rpc_tests {
         );
     }
 
-    ///  lock, grant rows. The three grant writes change state-root
-    /// bearing rows, so every call is refused and the refusal names the
-    /// transaction door. Nothing is written, and the read side still answers.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[tokio::test]
-    async fn view_grant_writes_refuse_and_name_their_transaction_door() {
-        let (server, _chain) = setup().await;
-        let key = crate::crypto::primitives::WalletKeyPair::generate().public_key_bytes();
-        let auth = serde_json::json!({
-            "ownerPublicKey": format!("0x{}", hex::encode(key)),
-            "signature": "0x",
-        });
-        let content_id = format!("0x{}", "11".repeat(32));
-        let key_id = format!("0x{}", "22".repeat(32));
-
-        let issued = server
-            .storage_issue_view_grant(
-                content_id.clone(),
-                Some(auth.clone()),
-                None,
-                key_id.clone(),
-                "public".to_string(),
-                1,
-            )
-            .await
-            .expect_err("issuing a grant is a block transaction");
-        assert_eq!(issued.code(), -32602);
-        let revoked = server
-            .storage_revoke_view_grant(0, Some(auth.clone()), 1)
-            .await
-            .expect_err("revoking a grant is a block transaction");
-        let deleted = server
-            .storage_social_delete(content_id.clone(), Some(auth), 1)
-            .await
-            .expect_err("a social delete is a block transaction");
-
-        for (err, door) in [
-            (issued, "StorageTx::IssueViewGrant"),
-            (revoked, "StorageTx::RevokeViewGrant"),
-            (deleted, "StorageTx::SocialDelete"),
-        ] {
-            assert!(
-                err.message().contains(door) && err.message().contains("bud_sendRawTransaction"),
-                "the refusal must name {door} and the door that carries it, got: {}",
-                err.message()
-            );
-        }
-
-        let listing = server
-            .storage_list_view_grants(content_id, true)
-            .await
-            .unwrap();
-        assert_eq!(
-            listing["count"],
-            serde_json::json!(0),
-            "a refused write registers nothing"
-        );
-        assert_eq!(
-            server
-                .storage_list_view_grants("0xshort".to_string(), true)
-                .await
-                .unwrap_err()
-                .code(),
-            -32602,
-            "a malformed content id is a client error"
-        );
-        let viewer = format!("0x{}", hex::encode([7u8; 32]));
-        let owner = format!("0x{}", hex::encode([8u8; 32]));
-        let answer = server
-            .storage_may_view(
-                format!("0x{}", "11".repeat(32)),
-                viewer,
-                key_id.clone(),
-                owner.clone(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            answer.get("allowed").is_some(),
-            "a read that cannot answer is an error, not a silent default: {answer}"
-        );
-        assert_eq!(
-            server
-                .storage_may_view(
-                    format!("0x{}", "11".repeat(32)),
-                    "not-an-address".to_string(),
-                    key_id,
-                    owner,
-                )
-                .await
-                .unwrap_err()
-                .code(),
-            -32602,
-            "a viewer that cannot be parsed is refused by name"
-        );
-    }
-
     /// . The bridge and relayer reads answer on an empty chain and
     /// refuse a malformed id instead of answering `null`: absence is a claim,
     /// and a caller cannot tell it from a typo it should fix.
@@ -2042,24 +1940,31 @@ mod rpc_tests {
         );
     }
 
-    /// Public B.U.D. 3.0 reads consult the actor's state-rooted registry;
+    /// Public B.U.D. reads consult the actor's state-rooted registry;
     /// an empty ledger is not an unavailable actor or fabricated custody.
     #[tokio::test]
-    async fn rpc_bud3_reads_consensus_state_and_validate_identifiers() {
+    async fn rpc_bud_reads_consensus_state_and_validate_identifiers() {
         let (server, _chain) = setup().await;
         let id = format!("0x{}", hex::encode([3u8; 32]));
-        let custody = server.storage_get_custody(id.clone()).await.unwrap();
+        let custody = server
+            .storage_get_custody(serde_json::json!({"validator": id.clone()}))
+            .await
+            .unwrap();
         assert_eq!(custody["validator"], hex::encode([3u8; 32]));
         assert_eq!(custody["count"], 0);
         assert!(custody["shares"].as_array().is_some_and(Vec::is_empty));
-        assert!(server.storage_get_object(id).await.unwrap().is_null());
+        assert!(server
+            .storage_get_object(serde_json::json!({"object": id}))
+            .await
+            .unwrap()
+            .is_null());
         for err in [
             server
-                .storage_get_custody("0x1234".to_string())
+                .storage_get_custody(serde_json::json!({"validator": "0x1234".to_string()}))
                 .await
                 .unwrap_err(),
             server
-                .storage_get_object("0x1234".to_string())
+                .storage_get_object(serde_json::json!({"object": "0x1234".to_string()}))
                 .await
                 .unwrap_err(),
         ] {
@@ -2069,22 +1974,20 @@ mod rpc_tests {
     }
 
     #[tokio::test]
-    async fn rpc_bud3_live_symbols_content_placement_nft_and_bns_end_to_end() {
-        use crate::consensus::pow::PoWEngine;
-        use crate::socialfi::nft_folders::derive_bud3_nft_id;
-        use crate::storage::bud3::content_id::ContentKey;
-        use crate::storage::bud3::content_ref::ContentRef;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_public_upload, prepare_sealed_upload};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::seal::SEAL_SALT_LEN;
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
-            VerifiedSymbolItem,
+    async fn rpc_bud_live_symbols_content_placement_nft_and_bns_end_to_end() {
+        use crate::bud::content_id::ContentKey;
+        use crate::bud::content_ref::ContentRef;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_public_upload, prepare_sealed_upload};
+        use crate::bud::seal::SEAL_SALT_LEN;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, verify_symbol_range_response,
+            SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
         };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::content_id::ContentId;
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
+        use crate::consensus::pow::PoWEngine;
+        use crate::socialfi::nft_folders::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -2093,9 +1996,14 @@ mod rpc_tests {
             fps: 10,
             k_max: 16,
         };
-        let payload =
-            b"B.U.D. 3.0 live node retrieval, NFT binding, and verifiable symbols".repeat(4);
-        let pub_up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let payload = b"B.U.D. live node retrieval, NFT binding, and verifiable symbols".repeat(4);
+        let pub_up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let pub_key = pub_up.record.commitment;
 
         let sealed_up = prepare_sealed_upload(
@@ -2103,81 +2011,85 @@ mod rpc_tests {
             &ContentKey([0x55u8; 32]),
             [0x66u8; SEAL_SALT_LEN],
             &profile,
-            &Bud3Limits::default(),
-            8,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
 
         let alice = Address::from([0xA1u8; 32]);
         let payer = Address::from([0xB2u8; 32]);
-        let holder_full = [0x10u8; 32];
-        let holder_mobile = [0x11u8; 32];
         let receipt_id = [0x77u8; 32];
 
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_full,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_mobile,
-                    class: Class::Mobile,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
         bc.state
-            .bud3_registry
-            .register_object(alice.0, pub_up.record.clone(), shares.clone(), 0, 50)
+            .bud
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        bc.state
+            .bud
+            .register_placed(alice.0, pub_up.record.clone(), 0, 50)
             .unwrap();
         bc.state
-            .bud3_registry
-            .register_object(alice.0, sealed_up.record.clone(), shares, 0, 50)
+            .bud
+            .register_placed(alice.0, sealed_up.record.clone(), 0, 50)
             .unwrap();
+        // Two holders of segment 0, as the rule drew them, and the ranges they keep.
+        let seg0: Vec<_> = bc
+            .state
+            .bud
+            .shares_of(&pub_key)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .collect();
+        let held = |i: usize| {
+            let share = seg0[i].share;
+            (
+                share.validator,
+                share.first_esi,
+                share.symbols.min(MAX_SYMBOLS_PER_REQUEST),
+            )
+        };
+        let (holder_first, first_esi_a, count_a) = held(0);
+        let (holder_second, first_esi_b, count_b) = held(1);
+        let n_holders = bc
+            .state
+            .bud
+            .shares_of(&pub_key)
+            .iter()
+            .map(|s| s.share.validator)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
 
         let social_id = bc
             .state
             .nft_registry
             .mint(
                 alice,
-                ContentId(pub_up.record.content_id.digest),
+                crate::socialfi::NftMint::public(
+                    pub_key,
+                    pub_up.record.content_id,
+                    Some("Alice".to_string()),
+                ),
                 0,
-                Some("Alice".to_string()),
             )
             .unwrap();
-        let bud3_nft = derive_bud3_nft_id(social_id);
+        let bud_nft = derive_bud_nft_id(social_id);
         bc.state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &pub_key)
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &pub_key)
             .unwrap();
 
         bc.state
             .bns_registry
-            .register("livebud3.bud".to_string(), alice, 0, 50)
+            .register("livebud.bud".to_string(), alice, 0, 50)
             .unwrap();
-        let cref = ContentRef::new(pub_up.record.content_id, pub_key, Some(bud3_nft)).unwrap();
+        let cref = ContentRef::new(pub_up.record.content_id, pub_key, Some(bud_nft)).unwrap();
         bc.state
             .bns_registry
-            .set_content(
-                "livebud3.bud",
-                &alice,
-                &bc.state.bud3_registry,
-                Some(cref),
-                0,
-            )
+            .set_content("livebud.bud", &alice, &bc.state.bud, Some(cref), 0)
             .unwrap();
         bc.state
-            .bud3_registry
+            .bud
             .record_paid_view(payer.0, pub_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 0)
             .unwrap();
 
@@ -2186,7 +2098,7 @@ mod rpc_tests {
         let listed_owner = alice;
         let listed_asset = DataAsset::new(
             listed_owner,
-            crate::storage::ContentId([0x77u8; 32]),
+            crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
             [0x66; 32],
             false,
         );
@@ -2199,7 +2111,7 @@ mod rpc_tests {
             .marketplace
             .protected_content
             .bind(
-                crate::storage::ContentId([0x77u8; 32]),
+                crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
                 listed_asset_id,
                 listed_owner,
                 listed_owner,
@@ -2215,8 +2127,8 @@ mod rpc_tests {
             RpcMode::Public,
         );
 
-        let full_hex = format!("0x{}", hex::encode(holder_full));
-        let mob_hex = format!("0x{}", hex::encode(holder_mobile));
+        let full_hex = format!("0x{}", hex::encode(holder_first));
+        let mob_hex = format!("0x{}", hex::encode(holder_second));
         let pub_hex = format!("0x{}", hex::encode(pub_key));
         let sealed_hex = format!("0x{}", hex::encode(sealed_key));
         let payer_hex = format!("0x{}", hex::encode(payer.0));
@@ -2226,27 +2138,32 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let full_items = build_symbol_range_response(
+        let path = pub_up.segment_path(0).unwrap();
+        let slice =
+            |first: u32, count: u32| &pub_up.segments[0][first as usize..(first + count) as usize];
+        let full_items = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: pub_key,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first_esi_a,
+                count: count_a,
             },
             &leaves,
-            &pub_up.segments[0][0..4],
+            &path,
+            slice(first_esi_a, count_a),
         )
         .unwrap()
         .items;
-        let mob_items = build_symbol_range_response(
+        let mob_items = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: pub_key,
                 segment: 0,
-                first_esi: 4,
-                count: 4,
+                first_esi: first_esi_b,
+                count: count_b,
             },
             &leaves,
-            &pub_up.segments[0][4..8],
+            &path,
+            slice(first_esi_b, count_b),
         )
         .unwrap()
         .items;
@@ -2259,20 +2176,22 @@ mod rpc_tests {
             .map(|item| serde_json::to_value(item).unwrap())
             .collect();
 
-        // Public listener refuses operator-only symbol admission (`require_operator` -> -32004).
-        let denied_pub = pub_server
-            .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, full_json.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(denied_pub.code(), -32004);
-
-        // Tampered symbol fails Merkle proof check on operator admission.
+        // A share is delivered on the public listener; a tampered symbol fails
+        // its Merkle proof and nothing is kept.
         let mut tampered = full_items.clone();
         tampered[0].symbol.data[70] ^= 0xFF;
         let tampered_json = vec![serde_json::to_value(&tampered[0]).unwrap()];
         assert_eq!(
-            op_server
-                .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, tampered_json)
+            pub_server
+                .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": tampered_json}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        assert_eq!(
+            pub_server
+                .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": []}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2282,35 +2201,32 @@ mod rpc_tests {
         // Before symbols are admitted, G8 paid decode fails without burning the receipt.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    pub_hex.clone(),
-                    receipt_hex.clone(),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
             -32000
         );
 
-        // Admit both verified shares via Operator listener.
-        let stored_full = op_server
-            .storage_store_verified_symbols(full_hex.clone(), pub_hex.clone(), 0, full_json)
+        // Deliver both verified shares on the public listener. Neither holder
+        // is this node, so the shares stay in the bounded cache, unpersisted.
+        let stored_full = pub_server
+            .storage_put_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "items": full_json}))
             .await
             .unwrap();
-        assert_eq!(stored_full["stored"], 4);
+        assert_eq!(stored_full["stored"], count_a);
+        assert_eq!(stored_full["persisted"], false);
         assert_eq!(
             op_server
-                .storage_store_verified_symbols(mob_hex, pub_hex.clone(), 0, mob_json)
+                .storage_put_symbols(serde_json::json!({"holder": mob_hex, "object": pub_hex.clone(), "segment": 0, "items": mob_json}))
                 .await
                 .unwrap()["stored"],
-            4
+            count_b
         );
 
         // Read verified symbols via Public RPC and authenticate Merkle paths client-side.
         let syms_page = pub_server
-            .storage_get_symbols(full_hex.clone(), pub_hex.clone(), 0, 0, 4)
+            .storage_get_symbols(serde_json::json!({"holder": full_hex.clone(), "object": pub_hex.clone(), "segment": 0, "first_esi": first_esi_a, "count": count_a}))
             .await
             .unwrap();
         let page_items: Vec<VerifiedSymbolItem> = syms_page["items"]
@@ -2325,21 +2241,31 @@ mod rpc_tests {
                 .unwrap()
             })
             .collect();
-        assert_eq!(page_items.len(), 4);
-        let root_hex = syms_page["symbol_roots"][0]["root"].as_str().unwrap();
-        let mut root_arr = [0u8; 32];
-        root_arr.copy_from_slice(&hex::decode(root_hex).unwrap());
+        assert_eq!(page_items.len(), count_a as usize);
+        // The page carries the record's segments root; the items carry their
+        // segment root and its path to it.
+        let roots = crate::bud::registry::roots_from_json(&syms_page["roots"]).unwrap();
+        assert_eq!(roots.segments_root, pub_up.record.segments_root);
+        let first = &page_items[0];
+        let sym_root = roots
+            .resolve(
+                0,
+                first.symbol.esi,
+                &first.proof.segment_root,
+                &first.proof.segment_path,
+            )
+            .unwrap();
         verify_symbol_range_response(
             0,
-            root_arr,
-            syms_page["symbol_roots"][0]["count"].as_u64().unwrap(),
+            sym_root.root,
+            u64::from(sym_root.count),
             profile.symbol_size,
-            &crate::storage::bud3::symbol_protocol::SymbolRangeResponse { items: page_items },
+            &crate::bud::symbol_protocol::SymbolRangeResponse { items: page_items },
         )
         .unwrap();
         assert_eq!(
             pub_server
-                .storage_get_symbols(full_hex, pub_hex.clone(), 0, 0, 65)
+                .storage_get_symbols(serde_json::json!({"holder": full_hex, "object": pub_hex.clone(), "segment": 0, "first_esi": 0, "count": 65}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2348,15 +2274,15 @@ mod rpc_tests {
 
         // Placement telemetry reflects live Full + Mobile split.
         let placement = pub_server
-            .storage_get_placement(pub_hex.clone())
+            .storage_get_placement(serde_json::json!({"object": pub_hex.clone()}))
             .await
             .unwrap();
         assert_eq!(placement["status"], "live");
-        assert_eq!(placement["n_full"], 1);
-        assert_eq!(placement["n_mobile"], 1);
+        assert_eq!(placement["n_full"], n_holders);
+        assert_eq!(placement["n_mobile"], 0);
         assert_eq!(
             pub_server
-                .storage_get_placement("0x1234".to_string())
+                .storage_get_placement(serde_json::json!({"object": "0x1234".to_string()}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2365,23 +2291,13 @@ mod rpc_tests {
 
         // Paid fallback decodes public payload once, refuses replay, and refuses sealed objects.
         let decoded = pub_server
-            .storage_get_content(
-                payer_hex.clone(),
-                pub_hex.clone(),
-                receipt_hex.clone(),
-                MIN_PAID_VIEW_FEE_ATOMS,
-            )
+            .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
             .await
             .unwrap();
         assert_eq!(decoded["content_hex"], hex::encode(&payload));
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    pub_hex.clone(),
-                    receipt_hex.clone(),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2389,12 +2305,7 @@ mod rpc_tests {
         );
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex.clone(),
-                    sealed_hex,
-                    format!("0x{}", hex::encode([0x88u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": sealed_hex, "receipt_id": format!("0x{}", hex::encode([0x88u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2405,12 +2316,7 @@ mod rpc_tests {
         // commitment-bound refusal fires before any decode or receipt burn.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    payer_hex,
-                    format!("0x{}", hex::encode([0x77u8; 32])),
-                    format!("0x{}", hex::encode([0x99u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": payer_hex, "object": format!("0x{}", hex::encode([0x77u8; 32])), "receipt_id": format!("0x{}", hex::encode([0x99u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2419,65 +2325,63 @@ mod rpc_tests {
 
         // Live BNS content resolves through BlockchainSymbolSource.
         let bns_res = pub_server
-            .bns_resolve_content("livebud3.bud".to_string())
+            .bns_resolve_content("livebud.bud".to_string())
             .await
             .unwrap();
         assert_eq!(bns_res["bytes"], format!("0x{}", hex::encode(&payload)));
 
         // NFT object query accepts both SocialFi u64 id and 32-byte hex NftId, refuses malformed.
         let by_id = pub_server
-            .storage_get_nft_object(social_id.to_string())
+            .storage_get_nft_object(serde_json::json!({"nft": social_id}))
             .await
             .unwrap();
         assert_eq!(by_id["commitment"], hex::encode(pub_key));
         assert_eq!(by_id["socialfi_id"], social_id);
         let by_hex = pub_server
-            .storage_get_nft_object(format!("0x{}", hex::encode(bud3_nft)))
+            .storage_get_nft_object(
+                serde_json::json!({"nft": format!("0x{}", hex::encode(bud_nft))}),
+            )
             .await
             .unwrap();
         assert_eq!(by_hex["commitment"], hex::encode(pub_key));
         assert_eq!(
             pub_server
-                .storage_get_nft_object("not-an-nft".to_string())
+                .storage_get_nft_object(serde_json::json!({"nft": "not-an-nft"}))
                 .await
                 .unwrap_err()
                 .code(),
             -32602
         );
 
-        // SocialFi endpoints include canonical `bud3_nft_id` and live `bud3` object binding.
+        // SocialFi endpoints include canonical `bud_nft_id` and live `bud` object binding.
         let post = pub_server.social_get_post(social_id).await.unwrap();
-        assert_eq!(post["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(post["bud"]["commitment"], hex::encode(pub_key));
         let profile_res = pub_server
             .social_get_profile(format!("0x{}", alice.to_hex()), None, None)
             .await
             .unwrap();
-        assert_eq!(profile_res[0]["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(profile_res[0]["bud"]["commitment"], hex::encode(pub_key));
         let feed_res = pub_server.social_get_feed(10).await.unwrap();
-        assert_eq!(feed_res[0]["bud3"]["commitment"], hex::encode(pub_key));
+        assert_eq!(feed_res[0]["bud"]["commitment"], hex::encode(pub_key));
     }
 
     #[tokio::test]
-    async fn rpc_bud3_sealed_nft_grant_unwrap_and_verifiable_decrypt_end_to_end() {
+    async fn rpc_bud_sealed_nft_grant_unwrap_and_verifiable_decrypt_end_to_end() {
+        use crate::bud::content_id::ContentKey;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::grants::{build_grant, check_capsule, Capsule, GrantPolicy, GrantTerms};
+        use crate::bud::keys::derive_grant_revoke_secret;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
+        use crate::bud::seal::SEAL_SALT_LEN;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, verify_symbol_range_response,
+            SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
+        };
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::consensus::pow::PoWEngine;
         use crate::crypto::hpke::HpkeKeyPair;
-        use crate::socialfi::nft_folders::derive_bud3_nft_id;
-        use crate::storage::bud3::content_id::ContentKey;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::grants::build_grant_row;
-        use crate::storage::bud3::keys::{
-            derive_grant_one_time_keypair, open_key_package, seal_key_package,
-        };
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_sealed_upload, view_sealed};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::seal::SEAL_SALT_LEN;
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, verify_symbol_range_response, SymbolRangeRequest,
-            VerifiedSymbolItem,
-        };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::storage::content_id::ContentId;
+        use crate::socialfi::nft_folders::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -2494,75 +2398,89 @@ mod rpc_tests {
             &owner_key,
             [0x42u8; SEAL_SALT_LEN],
             &profile,
-            &Bud3Limits::default(),
-            8,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
 
         let alice = Address::from([0xA3u8; 32]);
         let payer = Address::from([0xB4u8; 32]);
-        let holder_a = [0x21u8; 32];
-        let holder_b = [0x22u8; 32];
         let grant_nonce = [0x31u8; 32];
         let bob_kp = HpkeKeyPair::from_seed(&[0x51u8; 32]).unwrap();
         let charlie_kp = HpkeKeyPair::from_seed(&[0x52u8; 32]).unwrap();
 
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         bc.state.epoch_index = 10;
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 4,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Mobile,
-                    first_esi: 4,
-                    symbols: 4,
-                },
-            ),
-        ];
         bc.state
-            .bud3_registry
-            .register_object(alice.0, sealed_up.record.clone(), shares, 10, 50)
+            .bud
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        bc.state
+            .bud
+            .register_placed(alice.0, sealed_up.record.clone(), 10, 50)
             .unwrap();
+        // Two holders of segment 0, as the rule drew them, and the ranges they keep.
+        let seg0: Vec<_> = bc
+            .state
+            .bud
+            .shares_of(&sealed_key)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .collect();
+        let held = |i: usize| {
+            let share = seg0[i].share;
+            (
+                share.validator,
+                share.first_esi,
+                share.symbols.min(MAX_SYMBOLS_PER_REQUEST),
+            )
+        };
+        let (holder_a, first_a, count_a) = held(0);
+        let (holder_b, first_b, count_b) = held(1);
         let social_id = bc
             .state
             .nft_registry
             .mint(
                 alice,
-                ContentId(sealed_up.record.content_id.digest),
+                crate::socialfi::NftMint {
+                    object: sealed_key,
+                    content_id: sealed_up.record.content_id,
+                    meta: crate::socialfi::NftMeta::Sealed {
+                        meta_commitment: [0x4d; 32],
+                    },
+                },
                 10,
-                Some("AliceSealed".to_string()),
             )
             .unwrap();
-        let bud3_nft = derive_bud3_nft_id(social_id);
+        let bud_nft = derive_bud_nft_id(social_id);
         bc.state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &sealed_key)
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &sealed_key)
             .unwrap();
 
-        let (_otk_seed, otk_pk) =
-            derive_grant_one_time_keypair(&[0x71u8; 32], &bud3_nft, &grant_nonce).unwrap();
-        let grant_tag = crate::storage::bud3::grants::compute_grant_tag(&bud3_nft, &grant_nonce);
-        let sealed_pkg =
-            seal_key_package(bob_kp.public_key(), &grant_tag, &sealed_key, &owner_key).unwrap();
-        let grant_row =
-            build_grant_row(&bud3_nft, &grant_nonce, otk_pk, sealed_pkg, 25, 10).unwrap();
+        let revoke_secret = derive_grant_revoke_secret(&[0x71u8; 32], &bud_nft, &grant_nonce);
+        let grant_tag = crate::bud::grants::compute_grant_tag(&bud_nft, &grant_nonce);
+        let capsule =
+            Capsule::direct(bob_kp.public_key(), &grant_tag, &sealed_key, &owner_key).unwrap();
+        let terms = GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 25,
+        };
+        let (grant_row, capsule_bytes) = build_grant(&bud_nft, &grant_nonce, &terms, 10).unwrap();
         bc.state
-            .bud3_registry
-            .issue_view_grant(&bud3_nft, &grant_nonce, &alice.0, grant_row.clone(), 10)
+            .bud
+            .issue_view_grant(
+                &bud_nft,
+                &grant_nonce,
+                &alice.0,
+                (grant_row, &capsule_bytes),
+                10,
+            )
             .unwrap();
 
-        let (op_server, chain) = setup_with_blockchain(bc).await;
+        let (_op_server, chain) = setup_with_blockchain(bc).await;
         let pub_node = Node::new(chain.clone()).unwrap();
         let pub_server = RpcServer::with_security_and_mode(
             chain,
@@ -2575,27 +2493,33 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let items_a = build_symbol_range_response(
+        let path = sealed_up.segment_path(0).unwrap();
+        let slice = |first: u32, count: u32| {
+            &sealed_up.segments[0][first as usize..(first + count) as usize]
+        };
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: sealed_key,
                 segment: 0,
-                first_esi: 0,
-                count: 4,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves,
-            &sealed_up.segments[0][0..4],
+            &path,
+            slice(first_a, count_a),
         )
         .unwrap()
         .items;
-        let items_b = build_symbol_range_response(
+        let items_b = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: sealed_key,
                 segment: 0,
-                first_esi: 4,
-                count: 4,
+                first_esi: first_b,
+                count: count_b,
             },
             &leaves,
-            &sealed_up.segments[0][4..8],
+            &path,
+            slice(first_b, count_b),
         )
         .unwrap()
         .items;
@@ -2604,65 +2528,62 @@ mod rpc_tests {
         let obj_hex = format!("0x{}", hex::encode(sealed_key));
         let grant_hex = format!("0x{}", hex::encode(grant_tag));
 
-        op_server
-            .storage_store_verified_symbols(
-                holder_a_hex.clone(),
-                obj_hex.clone(),
-                0,
-                items_a
-                    .iter()
-                    .map(|i| serde_json::to_value(i).unwrap())
-                    .collect(),
-            )
-            .await
-            .unwrap();
-        op_server
-            .storage_store_verified_symbols(
-                holder_b_hex.clone(),
-                obj_hex.clone(),
-                0,
-                items_b
-                    .iter()
-                    .map(|i| serde_json::to_value(i).unwrap())
-                    .collect(),
-            )
-            .await
-            .unwrap();
+        for (holder_hex, items) in [(&holder_a_hex, &items_a), (&holder_b_hex, &items_b)] {
+            let items: Vec<serde_json::Value> = items
+                .iter()
+                .map(|i| serde_json::to_value(i).unwrap())
+                .collect();
+            pub_server
+                .storage_put_symbols(serde_json::json!({
+                    "holder": holder_hex,
+                    "object": obj_hex.clone(),
+                    "segment": 0,
+                    "items": items,
+                }))
+                .await
+                .unwrap();
+        }
 
-        // Bob resolves the NFT metadata and fetches his unlinkable HPKE grant capsule over RPC.
+        // Bob resolves the NFT metadata and reads his unlinkable grant row over RPC.
         let nft_obj = pub_server
-            .storage_get_nft_object(social_id.to_string())
+            .storage_get_nft_object(serde_json::json!({"nft": social_id}))
             .await
             .unwrap();
         assert_eq!(nft_obj["sealed"], true);
         assert_eq!(nft_obj["commitment"], hex::encode(sealed_key));
 
         let grant_res = pub_server
-            .storage_get_grant(grant_hex.clone())
+            .storage_get_grant(serde_json::json!({"grant_tag": grant_hex.clone()}))
             .await
             .unwrap();
         assert_eq!(grant_res["status"], "active");
         assert_eq!(grant_res["expires_at_epoch"], 25);
         assert_eq!(
             pub_server
-                .storage_get_grant("0x12".to_string())
+                .storage_get_grant(serde_json::json!({"grant_tag": "0x12".to_string()}))
                 .await
                 .unwrap_err()
                 .code(),
             -32602
         );
 
-        let pkg_bytes = hex::decode(grant_res["sealed_key_package"].as_str().unwrap()).unwrap();
-        assert!(open_key_package(&charlie_kp, &grant_tag, &pkg_bytes).is_err());
-        let (opened_obj, opened_key) = open_key_package(&bob_kp, &grant_tag, &pkg_bytes).unwrap();
+        // The row carries the capsule's commitment; Bob checks the capsule he
+        // was handed against it before opening it. Charlie cannot open it.
+        assert_eq!(grant_res["capsule"], hex::encode(grant_row.capsule));
+        let capsule = check_capsule(&grant_row, &capsule_bytes).unwrap();
+        assert!(capsule.open_direct(&charlie_kp, &grant_tag).is_err());
+        let (opened_obj, opened_key) = capsule.open_direct(&bob_kp, &grant_tag).unwrap();
         assert_eq!(opened_obj, sealed_key);
         assert_eq!(opened_key, owner_key);
 
         // Fetch Merkle-verified symbols from both holders, verify proofs client-side, and decrypt.
         let mut all_syms = Vec::new();
-        for holder_hex in [holder_a_hex, holder_b_hex] {
+        for (holder_hex, first, count) in [
+            (holder_a_hex, first_a, count_a),
+            (holder_b_hex, first_b, count_b),
+        ] {
             let page = pub_server
-                .storage_get_symbols(holder_hex, obj_hex.clone(), 0, 0, 8)
+                .storage_get_symbols(serde_json::json!({"holder": holder_hex, "object": obj_hex.clone(), "segment": 0, "first_esi": first, "count": count}))
                 .await
                 .unwrap();
             let page_items: Vec<VerifiedSymbolItem> = page["items"]
@@ -2677,20 +2598,37 @@ mod rpc_tests {
                     .unwrap()
                 })
                 .collect();
-            let root_hex = page["symbol_roots"][0]["root"].as_str().unwrap();
-            let mut root_arr = [0u8; 32];
-            root_arr.copy_from_slice(&hex::decode(root_hex).unwrap());
+            let roots = crate::bud::registry::roots_from_json(&page["roots"]).unwrap();
+            assert_eq!(roots.segments_root, sealed_up.record.segments_root);
+            let head = &page_items[0];
+            let sym_root = roots
+                .resolve(
+                    0,
+                    head.symbol.esi,
+                    &head.proof.segment_root,
+                    &head.proof.segment_path,
+                )
+                .unwrap();
             verify_symbol_range_response(
                 0,
-                root_arr,
-                page["symbol_roots"][0]["count"].as_u64().unwrap(),
+                sym_root.root,
+                u64::from(sym_root.count),
                 profile.symbol_size,
-                &crate::storage::bud3::symbol_protocol::SymbolRangeResponse {
+                &crate::bud::symbol_protocol::SymbolRangeResponse {
                     items: page_items.clone(),
                 },
             )
             .unwrap();
-            all_syms.extend(page_items.into_iter().map(|i| i.symbol));
+            // Each item's own path is what makes its symbol a decoder input.
+            all_syms.extend(page_items.iter().map(|item| {
+                crate::bud::symbol_protocol::verify_item_symbol(
+                    &roots,
+                    profile.symbol_size,
+                    0,
+                    item,
+                )
+                .unwrap()
+            }));
         }
         assert_eq!(
             view_sealed(&sealed_up.record, &opened_key, all_syms).unwrap(),
@@ -2700,12 +2638,7 @@ mod rpc_tests {
         // G8 paid fallback decode must refuse sealed objects unconditionally.
         assert_eq!(
             pub_server
-                .storage_get_content(
-                    format!("0x{}", hex::encode(payer.0)),
-                    obj_hex,
-                    format!("0x{}", hex::encode([0x99u8; 32])),
-                    MIN_PAID_VIEW_FEE_ATOMS
-                )
+                .storage_get_content(serde_json::json!({"payer": format!("0x{}", hex::encode(payer.0)), "object": obj_hex, "receipt_id": format!("0x{}", hex::encode([0x99u8; 32])), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
                 .await
                 .unwrap_err()
                 .code(),
@@ -2717,46 +2650,34 @@ mod rpc_tests {
         expired_bc.state.epoch_index = 25;
         expired_bc
             .state
-            .bud3_registry
-            .register_object(
-                alice.0,
-                sealed_up.record,
-                vec![
-                    (
-                        0,
-                        Share {
-                            validator: holder_a,
-                            class: Class::Full,
-                            first_esi: 0,
-                            symbols: 4,
-                        },
-                    ),
-                    (
-                        0,
-                        Share {
-                            validator: holder_b,
-                            class: Class::Mobile,
-                            first_esi: 4,
-                            symbols: 4,
-                        },
-                    ),
-                ],
+            .bud
+            .set_directory(crate::bud::registry::BudRegistry::full_directory(4));
+        expired_bc
+            .state
+            .bud
+            .register_placed(alice.0, sealed_up.record, 10, 50)
+            .unwrap();
+        expired_bc
+            .state
+            .bud
+            .bind_nft(bud_nft, alice.0, Some(alice.0), &sealed_key)
+            .unwrap();
+        expired_bc
+            .state
+            .bud
+            .issue_view_grant(
+                &bud_nft,
+                &grant_nonce,
+                &alice.0,
+                (grant_row, &capsule_bytes),
                 10,
-                50,
             )
             .unwrap();
-        expired_bc
-            .state
-            .bud3_registry
-            .bind_nft(bud3_nft, alice.0, Some(alice.0), &sealed_key)
-            .unwrap();
-        expired_bc
-            .state
-            .bud3_registry
-            .issue_view_grant(&bud3_nft, &grant_nonce, &alice.0, grant_row, 10)
-            .unwrap();
         let (exp_server, _) = setup_with_blockchain(expired_bc).await;
-        let expired_grant = exp_server.storage_get_grant(grant_hex).await.unwrap();
+        let expired_grant = exp_server
+            .storage_get_grant(serde_json::json!({"grant_tag": grant_hex}))
+            .await
+            .unwrap();
         assert_eq!(expired_grant["status"], "expired");
     }
 
@@ -3082,15 +3003,15 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn data_market_prepare_purchase_ok_and_refused() {
+        use crate::bud::ContentId;
         use crate::crypto::primitives::KeyPair;
-        use crate::pollen::{MarketplaceRegistry, SaleAuthorization, Signature64};
-        use crate::storage::ContentId;
+        use crate::data_market::{MarketplaceRegistry, SaleAuthorization, Signature64};
 
         let seller_keys = KeyPair::from_seed(&[0x41; 32]).unwrap();
         let seller = Address::from(seller_keys.public_key_bytes());
         let buyer_keys = KeyPair::from_seed(&[0x42; 32]).unwrap();
         let buyer = Address::from(buyer_keys.public_key_bytes());
-        let asset = DataAsset::new(seller, ContentId::of(b"rpc sale"), [0x51; 32], true);
+        let asset = DataAsset::new(seller, ContentId::public(b"rpc sale"), [0x51; 32], true);
         let mut authorization =
             SaleAuthorization::new_unsigned(asset.asset_id, seller, 7, 0, 1_000, 2, [0x52; 32]);
         authorization.seller_signature =
@@ -3271,6 +3192,48 @@ mod rpc_tests {
         let (server, _chain) = setup().await;
         let refused = server
             .get_nonce("0x1234".into())
+            .await
+            .expect_err("a short address must be refused");
+        assert_eq!(refused.code(), -32602);
+    }
+
+    #[tokio::test]
+    async fn get_auth_policy_ok_reports_the_devices_and_version() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+        let root =
+            crate::crypto::key_derivation::RootSecret::derive(&[0x71; 32], "").expect("root");
+        let device = root
+            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .expect("device");
+        let account = Address::from(device.address);
+        let keys = device.signer.keys();
+        blockchain
+            .state
+            .auth_policies
+            .authorize(&account, keys, 0, 45262)
+            .expect("open the policy");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let empty = server
+            .get_auth_policy(format!("0x{}", "09".repeat(32)))
+            .await
+            .expect("an account without a policy answers null");
+        assert!(empty.is_null());
+        let policy = server
+            .get_auth_policy(format!("0x{}", hex::encode(account.as_bytes())))
+            .await
+            .expect("policy read");
+        assert_eq!(policy["version"], 0);
+        assert_eq!(policy["devices"][0]["next_leaf"], 1);
+        assert_eq!(policy["ed25519"], hex::encode(keys.ed25519));
+    }
+
+    #[tokio::test]
+    async fn get_auth_policy_refused_for_a_short_address() {
+        let (server, _chain) = setup().await;
+        let refused = server
+            .get_auth_policy("0x1234".into())
             .await
             .expect_err("a short address must be refused");
         assert_eq!(refused.code(), -32602);
@@ -4190,20 +4153,19 @@ mod rpc_tests {
     #[tokio::test]
     async fn storage_get_content_hydrates_verified_symbols_from_remote_peer_and_survives_replacement(
     ) {
+        use crate::bud::bof1::Object;
+        use crate::bud::custody::{symbol_leaf, symbol_root};
+        use crate::bud::fountain::SegmentEncoder;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::{prepare_public_upload, ObjectRecord};
+        use crate::bud::replace::sign_replace_attestation;
+        use crate::bud::segment::commit_object;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
+        use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
-        use crate::storage::bud3::bof1::Object;
-        use crate::storage::bud3::custody::{symbol_leaf, symbol_root};
-        use crate::storage::bud3::fountain::SegmentEncoder;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::{prepare_public_upload, ObjectRecord};
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::replace::sign_replace_attestation;
-        use crate::storage::bud3::segment::commit_object;
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
-        use crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4218,12 +4180,19 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"p2p hydrated paid fallback content surviving replace ".repeat(4);
-        let old_up = prepare_public_upload(&payload, &profile, &Bud3Limits::default(), 12).unwrap();
+        let old_up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let old_key = old_up.record.commitment;
 
         let holder_a = [0x41u8; 32];
         let holder_b = [0x42u8; 32];
         let holder_c = [0x43u8; 32];
+        let holder_d = [0x44u8; 32];
         let owner = [0x15u8; 32];
         let payer = [0x16u8; 32];
         let receipt_id = [0x77u8; 32];
@@ -4237,11 +4206,14 @@ mod rpc_tests {
 
         let register_vals = |bc: &mut Blockchain| {
             bc.state.epoch_index = 10;
-            for (idx, v) in [holder_a, holder_b, holder_c].into_iter().enumerate() {
+            for (idx, v) in [holder_a, holder_b, holder_c, holder_d]
+                .into_iter()
+                .enumerate()
+            {
                 let v_addr = Address::from(v);
-                let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
+                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
-                bc.state.get_validator_mut(&v_addr).unwrap().pq_public_key = pk.clone();
+                bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
                     remote_peer_bytes
                 } else {
@@ -4250,12 +4222,12 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: pk.clone(),
+                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
                         vrf_key: v.to_vec(),
-                        pq_vote_key: pk,
+                        lane_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,
                             length: 16,
@@ -4271,45 +4243,20 @@ mod rpc_tests {
                     .register(&reg, 100_000, 1, 0)
                     .unwrap();
             }
+            bc.state.install_bud_directory();
         };
 
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 6,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Full,
-                    first_esi: 6,
-                    symbols: 3,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_c,
-                    class: Class::Full,
-                    first_esi: 9,
-                    symbols: 3,
-                },
-            ),
-        ];
-
         let raw_obj = Object::raw_public(&payload);
-        let raw_bytes = raw_obj.encode();
+        let raw_bytes = raw_obj.encode().unwrap();
         let new_commit = commit_object(&raw_bytes, &profile).unwrap();
         let enc_raw = SegmentEncoder::new(0, &raw_bytes, &profile).unwrap();
         let k_raw = enc_raw.k();
         let mut syms_new = enc_raw.source_symbols();
-        syms_new.extend(enc_raw.repair_symbols(0, 12 - k_raw).unwrap());
+        syms_new.extend(
+            enc_raw
+                .repair_symbols(0, crate::bud::pipeline::test_space(&profile) - k_raw)
+                .unwrap(),
+        );
         let leaves_new: Vec<(u32, [u8; 32])> = syms_new
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
@@ -4320,46 +4267,41 @@ mod rpc_tests {
             commitment: new_commit,
             profile,
             codec: 0,
-            symbols_per_segment: 12,
-            symbol_roots: vec![symbol_root(&leaves_new)],
+            symbols_per_segment: crate::bud::pipeline::test_space(&profile),
+            segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
+            reference: Default::default(),
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()
-            .map(|v| (v, ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap()))
+            .map(|v| (v, ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap()))
             .collect();
         let atts: Vec<_> = [holder_a, holder_b, holder_c]
             .into_iter()
-            .map(|v| sign_replace_attestation(v, &v, &old_key, &new_rec, &shares).unwrap())
+            .map(|v| sign_replace_attestation(v, &v, &old_key, &new_rec).unwrap())
             .collect();
 
         let setup_chain = |bc: &mut Blockchain| -> [u8; 32] {
             register_vals(bc);
             bc.state
-                .bud3_registry
-                .register_object(owner, old_up.record.clone(), shares.clone(), 1, 50)
+                .bud
+                .register_placed(owner, old_up.record.clone(), 1, 50)
                 .unwrap();
-            for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud3_registry.ack(&old_key, &v).unwrap();
-            }
             bc.state
-                .bud3_registry
+                .bud
                 .record_paid_view(payer, old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 10)
                 .unwrap();
             let new_key = bc
                 .state
-                .bud3_registry
+                .bud
                 .replace_object(
                     (holder_a, 100_000),
                     &old_key,
                     new_rec.clone(),
-                    shares.clone(),
                     &atts,
                     (crate::core::transaction::DEFAULT_CHAIN_ID, 10, &vkeys),
                 )
                 .unwrap();
-            for v in [holder_a, holder_b, holder_c] {
-                bc.state.bud3_registry.ack(&new_key, &v).unwrap();
-            }
+            bc.state.bud.ack_all(&new_key);
             new_key
         };
 
@@ -4368,20 +4310,33 @@ mod rpc_tests {
         let mut remote_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         assert_eq!(setup_chain(&mut remote_bc), new_key);
 
-        let items_a = build_symbol_range_response(
+        // Holder A keeps the share the rule drew for it in the new object.
+        let share_a = remote_bc
+            .state
+            .bud
+            .holder_shares(&new_key, &holder_a)
+            .into_iter()
+            .find(|s| s.segment == 0)
+            .unwrap()
+            .share;
+        let first_a = share_a.first_esi;
+        let count_a = share_a.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        let path = crate::bud::custody::prove_segment_root(&[symbol_root(&leaves_new)], 0).unwrap();
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: new_key,
                 segment: 0,
-                first_esi: 0,
-                count: 6,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves_new,
-            &syms_new[0..6],
+            &path,
+            &syms_new[first_a as usize..(first_a + count_a) as usize],
         )
         .unwrap()
         .items;
         remote_bc
-            .store_verified_bud3_symbols(&holder_a, &new_key, 0, &items_a)
+            .store_verified_bud_symbols(&holder_a, &new_key, 0, &items_a)
             .unwrap();
 
         let (local_actor, local_chain) = ChainActor::new(local_bc);
@@ -4390,7 +4345,7 @@ mod rpc_tests {
         tokio::spawn(async move { remote_actor.run().await });
 
         let port = free_loopback().await.port();
-        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, None, None).unwrap();
+        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, false).unwrap();
         let remote_pm = remote_node.peer_manager.clone();
         remote_node
             .listen_multiaddr(&format!("/ip4/127.0.0.1/tcp/{port}"))
@@ -4425,12 +4380,7 @@ mod rpc_tests {
             RpcMode::Operator,
         );
         let res = server
-            .storage_get_content(
-                format!("0x{}", hex::encode(payer)),
-                format!("0x{}", hex::encode(old_key)),
-                format!("0x{}", hex::encode(receipt_id)),
-                MIN_PAID_VIEW_FEE_ATOMS,
-            )
+            .storage_get_content(serde_json::json!({"payer": format!("0x{}", hex::encode(payer)), "object": format!("0x{}", hex::encode(old_key)), "receipt_id": format!("0x{}", hex::encode(receipt_id)), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
             .await
             .expect("storage_get_content must hydrate verified symbols from remote peer");
         assert_eq!(res["content_hex"], hex::encode(&payload));
@@ -4442,17 +4392,16 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn bns_resolve_content_hydrates_verified_symbols_from_remote_peer() {
-        use crate::bns::bud3::{checked_content_ref, Bud3BnsResolver};
+        use crate::bns::bud::{checked_content_ref, BudBnsResolver};
+        use crate::bud::content_ref::ContentRef;
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
         use crate::crypto::pq::ml_dsa_public_key;
         use crate::crypto::scheme::SchemeId;
-        use crate::storage::bud3::content_ref::ContentRef;
-        use crate::storage::bud3::custody::symbol_leaf;
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::symbol_protocol::{
-            build_symbol_range_response, SymbolRangeRequest,
-        };
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4466,11 +4415,19 @@ mod rpc_tests {
             k_max: 16,
         };
         let payload = b"bns peer hydrated public content payload";
-        let up = prepare_public_upload(payload, &profile, &Bud3Limits::default(), 8).unwrap();
+        let up = prepare_public_upload(
+            payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
         let obj_key = up.record.commitment;
         let owner = [0x17u8; 32];
         let holder_a = [0x44u8; 32];
         let holder_b = [0x45u8; 32];
+        let holder_c = [0x46u8; 32];
+        let holder_d = [0x47u8; 32];
 
         let remote_seed = [0x65u8; 32];
         let remote_peer_bytes = SigningKey::from_bytes(&remote_seed)
@@ -4479,34 +4436,16 @@ mod rpc_tests {
         let remote_kp = libp2p::identity::Keypair::ed25519_from_bytes(remote_seed).unwrap();
         let remote_peer_id = remote_kp.public().to_peer_id();
 
-        let shares = vec![
-            (
-                0,
-                Share {
-                    validator: holder_a,
-                    class: Class::Full,
-                    first_esi: 0,
-                    symbols: 5,
-                },
-            ),
-            (
-                0,
-                Share {
-                    validator: holder_b,
-                    class: Class::Mobile,
-                    first_esi: 5,
-                    symbols: 3,
-                },
-            ),
-        ];
-
         let init_bc = |bc: &mut Blockchain| {
             bc.state.epoch_index = 10;
-            for (idx, v) in [holder_a, holder_b].into_iter().enumerate() {
+            for (idx, v) in [holder_a, holder_b, holder_c, holder_d]
+                .into_iter()
+                .enumerate()
+            {
                 let v_addr = Address::from(v);
-                let pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &v).unwrap();
+                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
-                bc.state.get_validator_mut(&v_addr).unwrap().pq_public_key = pk.clone();
+                bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
                     remote_peer_bytes
                 } else {
@@ -4515,12 +4454,12 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: pk.clone(),
+                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
                         vrf_key: v.to_vec(),
-                        pq_vote_key: pk,
+                        lane_key: pk,
                         leader_commitment: LeaderCommitment {
                             commitment: v,
                             length: 16,
@@ -4536,22 +4475,23 @@ mod rpc_tests {
                     .register(&reg, 100_000, 1, 0)
                     .unwrap();
             }
+            bc.state.install_bud_directory();
             bc.state
-                .bud3_registry
-                .register_object(owner, up.record.clone(), shares.clone(), 1, 50)
+                .bud
+                .register_placed(owner, up.record.clone(), 1, 50)
                 .unwrap();
             bc.state
                 .bns_registry
                 .register("hydra.bud".to_string(), Address(owner), 1, 100)
                 .unwrap();
             let cref = checked_content_ref(
-                &bc.state.bud3_registry,
+                &bc.state.bud,
                 ContentRef::new(up.record.content_id, obj_key, None).unwrap(),
             )
             .unwrap();
-            Bud3BnsResolver::set_bud3_content(
+            BudBnsResolver::set_bud_content(
                 &mut bc.state.bns_registry,
-                &bc.state.bud3_registry,
+                &bc.state.bud,
                 ("hydra.bud", &Address(owner)),
                 Some(cref),
                 2,
@@ -4568,20 +4508,32 @@ mod rpc_tests {
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
-        let items_a = build_symbol_range_response(
+        // Holder A keeps the share the rule drew for it.
+        let share_a = remote_bc
+            .state
+            .bud
+            .holder_shares(&obj_key, &holder_a)
+            .into_iter()
+            .find(|s| s.segment == 0)
+            .unwrap()
+            .share;
+        let first_a = share_a.first_esi;
+        let count_a = share_a.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        let items_a = build_symbol_range_response_with_path(
             &SymbolRangeRequest {
                 object: obj_key,
                 segment: 0,
-                first_esi: 0,
-                count: 5,
+                first_esi: first_a,
+                count: count_a,
             },
             &leaves,
-            &up.segments[0][0..5],
+            &up.segment_path(0).unwrap(),
+            &up.segments[0][first_a as usize..(first_a + count_a) as usize],
         )
         .unwrap()
         .items;
         remote_bc
-            .store_verified_bud3_symbols(&holder_a, &obj_key, 0, &items_a)
+            .store_verified_bud_symbols(&holder_a, &obj_key, 0, &items_a)
             .unwrap();
 
         let (local_actor, local_chain) = ChainActor::new(local_bc);
@@ -4590,7 +4542,7 @@ mod rpc_tests {
         tokio::spawn(async move { remote_actor.run().await });
 
         let port = free_loopback().await.port();
-        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, None, None).unwrap();
+        let mut remote_node = Node::with_key(remote_chain, remote_kp, false, false).unwrap();
         let remote_pm = remote_node.peer_manager.clone();
         remote_node
             .listen_multiaddr(&format!("/ip4/127.0.0.1/tcp/{port}"))
@@ -4637,12 +4589,12 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn finality_certificate_domain_and_route_rpc_verify_and_refuse() {
+        use crate::consensus::universal_finality::{
+            DomainFinalityInclusionProof, FinalityBucket, GlobalFinalityCertificate,
+        };
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, PoWDomainParameters,
             RootScheme, POW_HEADER_CHAIN_ADAPTER,
-        };
-        use crate::settlement::{
-            DomainFinalityInclusionProof, FinalityBucket, GlobalFinalityCertificate,
         };
 
         // 1. Empty chain: every finality read endpoint refuses fail-closed.
@@ -4745,6 +4697,9 @@ mod rpc_tests {
                         sequence: 1,
                         producer: None,
                         state_updates: std::collections::BTreeMap::new(),
+                        hub_echo: None,
+                        echo_opening: None,
+                        delivered: Vec::new(),
                     })
                     .expect("insert domain commitment");
             }
@@ -4887,6 +4842,237 @@ mod rpc_tests {
                 .expect_err("bud_getDomainHealth must refuse unknown domain")
                 .code(),
             -32004
+        );
+    }
+
+    /// The doors a client without a node reads the LDF checkpoints through:
+    /// the trust it starts from, a checkpoint proof and an export proof for a
+    /// certified height, and the refusals of an uncertified height, an unknown
+    /// export profile, a malformed fact id and the reserved domain.
+    #[tokio::test]
+    async fn ldf_fact_and_delivery_doors_answer_and_refuse() {
+        use crate::chain::finality::FinalityCert;
+        use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("ldf-doors.db");
+        let storage = crate::persistence::db::Storage::new(path.to_str().expect("a utf-8 path"))
+            .expect("the store opens");
+        let mut blockchain =
+            Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), 45262, None);
+        let mut l = lanes(3);
+        blockchain
+            .state
+            .settlement
+            .ldf
+            .rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+        let s = subject(&l, 10, 0x5A);
+        let certificate = certify(&mut l, s, 3, 3);
+        blockchain.verified_ldf_certificates.insert(10, certificate);
+        let epoch = blockchain.state.epoch_index;
+        blockchain
+            .storage
+            .as_ref()
+            .expect("the chain holds its store")
+            .save_finality_cert(
+                10,
+                &FinalityCert {
+                    epoch,
+                    checkpoint_height: 10,
+                    checkpoint_hash: hex::encode([0x5A; 32]),
+                    chain_id: 45262,
+                    agg_sig_bls: Vec::new(),
+                    bitmap: Vec::new(),
+                    set_hash: String::new(),
+                    seat_table_version: 0,
+                },
+            )
+            .expect("the BLS certificate is stored");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let trust = server
+            .get_ldf_trust()
+            .await
+            .expect("bud_getLdfTrust answers");
+        assert_eq!(trust["chainId"], 45262);
+        assert_eq!(trust["height"], 0);
+
+        let proof = server
+            .get_ldf_checkpoint_proof(Some(10))
+            .await
+            .expect("bud_getLdfCheckpointProof answers for a certified height");
+        assert_eq!(proof["certificate"]["subject"]["height"], 10);
+        assert_eq!(proof["laneASet"].as_array().map(Vec::len), Some(3));
+        assert_eq!(proof["laneBSet"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            server
+                .get_ldf_checkpoint_proof(Some(11))
+                .await
+                .expect_err("bud_getLdfCheckpointProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        let export = server
+            .get_ldf_export_proof(10, "evm-ldf".to_string())
+            .await
+            .expect("bud_getLdfExportProof answers for a certified height");
+        assert_eq!(export["profile"], "evm-ldf");
+        assert_eq!(export["subject"]["height"], 10);
+        assert_eq!(export["laneA"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            server
+                .get_ldf_export_proof(10, "evm-hybrid".to_string())
+                .await
+                .expect_err("bud_getLdfExportProof refuses an unknown profile")
+                .code(),
+            -32602
+        );
+        assert_eq!(
+            server
+                .get_ldf_export_proof(11, "wasm-ldf".to_string())
+                .await
+                .expect_err("bud_getLdfExportProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        let fact = server
+            .get_fact(format!("0x{}", "00".repeat(32)))
+            .await
+            .expect("bud_getFact answers for a well-formed id");
+        assert!(record_answered(&fact));
+        assert_eq!(
+            server
+                .get_fact("0x1234".to_string())
+                .await
+                .expect_err("bud_getFact refuses an id that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
+        let mirrors = server
+            .get_content_mirrors(format!("0x{}", "11".repeat(32)))
+            .await
+            .expect("bud_getContentMirrors answers for a well-formed commitment");
+        assert_eq!(mirrors["mirrors"], serde_json::json!([]));
+        assert_eq!(
+            server
+                .get_content_mirrors("0x12".to_string())
+                .await
+                .expect_err("bud_getContentMirrors refuses a commitment that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
+        let bundle = server
+            .get_bundle(format!("0x{}", "22".repeat(32)))
+            .await
+            .expect("bud_getBundle answers for a well-formed id");
+        assert!(bundle["state"].is_null());
+        assert_eq!(
+            server
+                .get_bundle("0x22".to_string())
+                .await
+                .expect_err("bud_getBundle refuses an id that is not 32 bytes")
+                .code(),
+            -32602
+        );
+
+        let deliveries = server
+            .get_pending_deliveries(1)
+            .await
+            .expect("bud_getPendingDeliveries answers for a domain");
+        assert!(record_answered(&deliveries));
+        assert_eq!(
+            server
+                .get_pending_deliveries(0)
+                .await
+                .expect_err("bud_getPendingDeliveries refuses the reserved domain")
+                .code(),
+            -32602
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_outbox_and_interop_doors_answer_and_refuse() {
+        use crate::settlement::swap::{execute_swap_tx, swap_id, SwapTx};
+
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let opener = crate::core::address::Address::from([1u8; 32]);
+        let counterparty = crate::core::address::Address::from([2u8; 32]);
+        blockchain.state.try_add_balance(&opener, 100).unwrap();
+        let salt = [5u8; 32];
+        execute_swap_tx(
+            &mut blockchain.state,
+            &crate::settlement::domains::SettlementTxContext {
+                sender: opener,
+                chain_id: 45262,
+                fee: 0,
+                bls: crate::cross_domain::external::IntakeState::production_bls,
+            },
+            &SwapTx::Open {
+                salt,
+                counterparty,
+                amount: 40,
+                hash_lock: Some([7u8; 32]),
+                payment: None,
+                timeout_height: 50,
+            },
+        )
+        .unwrap();
+        let id = swap_id(&opener, &salt);
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let swap = server
+            .get_swap(format!("0x{}", hex::encode(id)))
+            .await
+            .expect("bud_getSwap answers for an open swap");
+        assert_eq!(swap["swap"]["amount"], 40);
+        assert_eq!(swap["swap"]["refundable"], false);
+        assert_eq!(
+            server
+                .get_swap("0x1234".to_string())
+                .await
+                .expect_err("bud_getSwap refuses a short id")
+                .code(),
+            -32602
+        );
+
+        let outbox = server
+            .get_outbound_messages(1)
+            .await
+            .expect("bud_getOutboundMessages answers for an external chain");
+        assert_eq!(outbox["messages"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            server
+                .get_outbound_messages(4242)
+                .await
+                .expect_err("bud_getOutboundMessages refuses an in-tree domain")
+                .code(),
+            -32602
+        );
+
+        let forms = server
+            .interop_address("eip155:1:0xd8da6bf26964af9d7eed9e03e53415d37aa96045".to_string())
+            .await
+            .expect("bud_interopAddress answers for a CAIP-10 account");
+        assert_eq!(
+            forms["erc7930"],
+            "0x00010000010114d8da6bf26964af9d7eed9e03e53415d37aa96045"
+        );
+        let back = server
+            .interop_address(forms["erc7828"].as_str().unwrap().to_string())
+            .await
+            .expect("bud_interopAddress reads its own readable form");
+        assert_eq!(back["caip10"], forms["caip10"]);
+        assert_eq!(
+            server
+                .interop_address("not an address".to_string())
+                .await
+                .expect_err("bud_interopAddress refuses what no standard reads")
+                .code(),
+            -32602
         );
     }
 }

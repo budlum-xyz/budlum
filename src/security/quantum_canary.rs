@@ -76,8 +76,6 @@ pub enum CanaryId {
     Ecc25519,
     /// Discrete logarithm on BLS12-381 G1.
     BlsG1,
-    /// A valid ML-DSA-65 signature under a key nobody holds.
-    Lat65,
     /// A valid ML-DSA-87 signature under a key nobody holds.
     Lat87,
     /// A valid SLH-DSA-SHAKE-256s signature under a key nobody holds.
@@ -111,8 +109,12 @@ pub enum AlarmKind {
     LatticeBreak,
     /// The SLH-DSA family is broken (Hash-Imza).
     HashSigBreak,
-    /// A hash function used by the chain collides (Hash).
-    HashBreak,
+    /// A SHAKE/Keccak family hash collides: SHA3-256 or Keccak-256 (Hash).
+    /// The lane A hash signature and SLH-DSA-SHAKE rest on this family.
+    HashBreakShake,
+    /// A SHA-2 family hash collides: SHA-256 (Hash). The lane B hash
+    /// signature, block headers and state roots rest on this family.
+    HashBreakSha2,
 }
 
 /// What a solved canary changes.
@@ -128,14 +130,13 @@ pub enum CanaryEffect {
 impl CanaryId {
     /// Every puzzle, in the order genesis lists them.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::Ecc192,
         Self::Ecc224,
         Self::EccK1,
         Self::EccR1,
         Self::Ecc25519,
         Self::BlsG1,
-        Self::Lat65,
         Self::Lat87,
         Self::Slh256s,
         Self::HashSha3,
@@ -154,7 +155,6 @@ impl CanaryId {
             Self::EccR1 => 3,
             Self::Ecc25519 => 4,
             Self::BlsG1 => 5,
-            Self::Lat65 => 6,
             Self::Lat87 => 7,
             Self::Slh256s => 8,
             Self::HashSha3 => 9,
@@ -166,7 +166,21 @@ impl CanaryId {
     /// The puzzle of a wire code, `None` for a code no puzzle has.
     #[must_use]
     pub fn from_code(code: u8) -> Option<Self> {
-        Self::ALL.get(usize::from(code)).copied()
+        match code {
+            0 => Some(Self::Ecc192),
+            1 => Some(Self::Ecc224),
+            2 => Some(Self::EccK1),
+            3 => Some(Self::EccR1),
+            4 => Some(Self::Ecc25519),
+            5 => Some(Self::BlsG1),
+            6 => None,
+            7 => Some(Self::Lat87),
+            8 => Some(Self::Slh256s),
+            9 => Some(Self::HashSha3),
+            10 => Some(Self::HashSha256),
+            11 => Some(Self::HashKeccak),
+            _ => None,
+        }
     }
 
     /// The canonical name used in hashes and in the genesis record.
@@ -179,7 +193,6 @@ impl CanaryId {
             Self::EccR1 => "C-ECC-R1",
             Self::Ecc25519 => "C-ECC-25519",
             Self::BlsG1 => "C-BLS-G1",
-            Self::Lat65 => "C-LAT-65",
             Self::Lat87 => "C-LAT-87",
             Self::Slh256s => "C-SLH-256S",
             Self::HashSha3 => "C-H-SHA3",
@@ -197,11 +210,10 @@ impl CanaryId {
             Self::EccK1 | Self::EccR1 | Self::Ecc25519 | Self::BlsG1 => {
                 CanaryEffect::Level(AlarmLevel::Isolate)
             }
-            Self::Lat65 | Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
+            Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
             Self::Slh256s => CanaryEffect::Kind(AlarmKind::HashSigBreak),
-            Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => {
-                CanaryEffect::Kind(AlarmKind::HashBreak)
-            }
+            Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::HashBreakShake),
+            Self::HashSha256 => CanaryEffect::Kind(AlarmKind::HashBreakSha2),
         }
     }
 
@@ -217,7 +229,6 @@ impl CanaryId {
             Self::EccR1 => weierstrass::hash_to_curve_r1(),
             Self::Ecc25519 => ristretto_puzzle(),
             Self::BlsG1 => bls_puzzle(),
-            Self::Lat65 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_65),
             Self::Lat87 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_87),
             Self::Slh256s => xof_key(self, crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S),
             Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => Vec::new(),
@@ -240,7 +251,6 @@ impl CanaryId {
             Self::EccR1 => weierstrass::check::<p256::NistP256>(&self.puzzle(), proof),
             Self::Ecc25519 => ristretto_check(&self.puzzle(), proof),
             Self::BlsG1 => bls_check(&self.puzzle(), proof),
-            Self::Lat65 => signature_check(self, crate::crypto::scheme::SchemeId::ML_DSA_65, proof),
             Self::Lat87 => signature_check(self, crate::crypto::scheme::SchemeId::ML_DSA_87, proof),
             Self::Slh256s => signature_check(
                 self,
@@ -558,7 +568,8 @@ impl AlarmKind {
         match self {
             Self::LatticeBreak => "lattice-break (kafes)",
             Self::HashSigBreak => "hash-signature-break (hash-imza)",
-            Self::HashBreak => "hash-break (hash)",
+            Self::HashBreakShake => "hash-break-shake (hash)",
+            Self::HashBreakSha2 => "hash-break-sha2 (hash)",
         }
     }
 }
@@ -1008,10 +1019,6 @@ mod tests {
             );
         }
         assert_eq!(
-            CanaryId::Lat65.effect(),
-            CanaryEffect::Kind(AlarmKind::LatticeBreak)
-        );
-        assert_eq!(
             CanaryId::Lat87.effect(),
             CanaryEffect::Kind(AlarmKind::LatticeBreak)
         );
@@ -1019,17 +1026,28 @@ mod tests {
             CanaryId::Slh256s.effect(),
             CanaryEffect::Kind(AlarmKind::HashSigBreak)
         );
-        for id in [
-            CanaryId::HashSha3,
-            CanaryId::HashSha256,
-            CanaryId::HashKeccak,
-        ] {
+        for id in [CanaryId::HashSha3, CanaryId::HashKeccak] {
             assert_eq!(
                 id.effect(),
-                CanaryEffect::Kind(AlarmKind::HashBreak),
+                CanaryEffect::Kind(AlarmKind::HashBreakShake),
                 "{id:?}"
             );
         }
+        assert_eq!(
+            CanaryId::HashSha256.effect(),
+            CanaryEffect::Kind(AlarmKind::HashBreakSha2),
+            "the SHA-2 family alarms on its own"
+        );
+    }
+
+    #[test]
+    fn retired_canary_code_is_unassigned() {
+        assert_eq!(CanaryId::from_code(6), None);
+        assert_eq!(CanaryId::Lat87.code(), 7);
+        assert_eq!(
+            CanaryId::from_code(CanaryId::Lat87.code()),
+            Some(CanaryId::Lat87)
+        );
     }
 
     #[test]
@@ -1054,7 +1072,6 @@ mod tests {
         assert_eq!(CanaryId::EccR1.puzzle().len(), 1 + 32);
         assert_eq!(CanaryId::Ecc25519.puzzle().len(), 32);
         assert_eq!(CanaryId::BlsG1.puzzle().len(), 48);
-        assert_eq!(CanaryId::Lat65.puzzle().len(), 1952);
         assert_eq!(CanaryId::Lat87.puzzle().len(), 2592);
         assert_eq!(CanaryId::Slh256s.puzzle().len(), 64);
     }
@@ -1082,7 +1099,7 @@ mod tests {
 
     #[test]
     fn signature_puzzles_reject_garbage() {
-        for id in [CanaryId::Lat65, CanaryId::Lat87, CanaryId::Slh256s] {
+        for id in [CanaryId::Lat87, CanaryId::Slh256s] {
             assert!(!id.verify(&[]));
             assert!(!id.verify(&[0u8; 64]));
             let mut proof = vec![0u8, 4];
@@ -1347,9 +1364,10 @@ mod tests {
         );
         state.apply(CanaryId::EccK1, claim(3));
         assert_eq!(state.level(), AlarmLevel::Isolate);
-        state.apply(CanaryId::Lat65, claim(4));
+        state.apply(CanaryId::Lat87, claim(4));
         assert!(state.has(AlarmKind::LatticeBreak));
-        assert!(!state.has(AlarmKind::HashBreak));
+        assert!(!state.has(AlarmKind::HashBreakShake));
+        assert!(!state.has(AlarmKind::HashBreakSha2));
         state.apply(CanaryId::Lat87, claim(5));
         assert_eq!(state.kinds().len(), 1);
         assert_eq!(state.claim(CanaryId::Ecc224).unwrap().commit_height, 1);
@@ -1389,10 +1407,6 @@ mod tests {
                 "221166f87336643846eea07440736aeed4b32c9ab0cfc66693773238a5a0aaf1",
             ),
             (
-                CanaryId::Lat65,
-                "e6a9ae854deffffaf073a4a27c85a19cab0d48a3a33836d111f48abdf6313123",
-            ),
-            (
                 CanaryId::Lat87,
                 "26cb55e104557e01c865b03bbb8858ec028821431eda3183c6075cf5c9faed10",
             ),
@@ -1409,8 +1423,8 @@ mod tests {
                 id.name()
             );
         }
-        // The label carries its length, so the three signature puzzles
-        // (`C-LAT-65`, `C-LAT-87`, `C-SLH-256S`) and the set digest were
+        // The label carries its length, so the signature puzzles
+        // (`C-LAT-87`, `C-SLH-256S`) and the set digest were
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
@@ -1485,7 +1499,8 @@ mod state_tests {
         let back: CanaryBook = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.state_root(), book.state_root());
         assert_eq!(back.alarm().level(), AlarmLevel::Restrict);
-        assert!(back.alarm().has(AlarmKind::HashBreak));
+        assert!(back.alarm().has(AlarmKind::HashBreakShake));
+        assert!(!back.alarm().has(AlarmKind::HashBreakSha2));
         assert_eq!(back.pending_len(), 2);
         // An unknown canary code is refused, not skipped.
         let bad = r#"{"pending":[],"solved":[[99,1,[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],2]]}"#;

@@ -21,9 +21,15 @@
 //!
 //! - registering a domain: the account the domain names as its operator,
 //!   whose balance escrows the operator bond;
-//! - a commitment: any account holding an active RELAYER bond. Finality is
-//!   decided by the proof, not by the carrier; the bond is what a carrier
-//!   risks for spamming the chain with refused work;
+//! - a commitment, and a message proven under one: any account, with no
+//!   bond. Finality is decided by the proof, not by the carrier: a carrier
+//!   brings a self-verifying proof and promises nothing, so it risks nothing
+//!   beyond its fee. A refused proof is never in a block, and a stale one
+//!   pays its whole fee; a commitment that advances its domain, or a
+//!   message it delivers, earns its carrier the inclusion share
+//!   ([`AccountState::note_useful_carriage`]). The block proposer carries
+//!   the commitments it gathered itself, the same way. Only a party that
+//!   promises something (a relayer bidding on an intent) holds a bond;
 //! - a sovereign template, and the domain's ZK program allowlist: the
 //!   domain's operator;
 //! - a ZK proof: the submitter the proof's message names;
@@ -95,7 +101,7 @@ pub enum SettlementTx {
     /// Register an `AppBinding` application, move value into its mirror, prove a
     /// claim, or use the `AppBinding` relayer-intent adapter.
     AppBinding(Box<crate::settlement::app_binding::AppBindingTx>),
-    /// Name a Mikoriza registrar or record a proven restaking allocation.
+    /// Name a shared security registrar or record a proven restaking allocation.
     SharedSecurity(Box<crate::settlement::shared_security::SharedSecurityTx>),
     /// Carry a cross-domain message one domain emitted into the settlement
     /// message registry, proven against the event root of an accepted
@@ -106,6 +112,29 @@ pub enum SettlementTx {
 
     /// Universal Object Layer state write (closed by `ACTIVATION` until M7).
     ObjectLayer(Box<crate::object_layer::ObjectLayerTx>),
+    /// Anchor a notary batch root (`crate::consensus::notary`). Anyone may
+    /// anchor; the fee pays for the registry row. The next deep lock
+    /// certifies a state that holds it.
+    NotaryAnchor {
+        /// The batch root.
+        root: [u8; 32],
+        /// How many entries the batch holds.
+        entry_count: u64,
+    },
+    /// Record a deep lock. Its checkpoint must already hold a recorded
+    /// certificate and the bridge rule must hold against the previous lock.
+    DeepLock(Box<crate::consensus::ldf::deep_lock::DeepLock>),
+    /// Open, claim or refund a swap with a chain that cannot verify the
+    /// hub: a hash lock or the other chain's payment fact closes it.
+    Swap(Box<crate::settlement::swap::SwapTx>),
+    /// Send a message to an external domain, or settle one by its delivery
+    /// fact or its absence proof.
+    Outbox(Box<crate::settlement::outbox::OutboxTx>),
+    /// Record a B.U.D. content fact, or name or drop a mirror of an object
+    /// on another chain.
+    ContentFacts(Box<crate::settlement::content_facts::ContentFactTx>),
+    /// Open, prepare or decide an atomic bundle across domains.
+    Bundle(Box<crate::settlement::bundle::BundleTx>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -153,22 +182,16 @@ pub struct DeliverMessage {
     pub proof: crate::cross_domain::event_tree::MerkleProof,
 }
 
-/// The `DeliverMessage` door. The carrier is an active RELAYER (the
-/// reporter role is bonded); the event must be included under the named
-/// commitment, carry a message, come from that domain, and the message's
-/// sender must be the event's emitter. The message's source class must be
-/// the class the chain derives for the domain.
+/// The `DeliverMessage` door. Any account may carry: the event must be
+/// included under the named commitment, carry a message, come from that
+/// domain, and the message's sender must be the event's emitter. The
+/// message's source class must be the class the chain derives for the
+/// domain.
 fn deliver_message(
     state: &mut AccountState,
-    ctx: &SettlementTxContext,
+    _ctx: &SettlementTxContext,
     delivery: &DeliverMessage,
 ) -> Result<(), SettlementTxError> {
-    if !state
-        .registry
-        .is_active(&ctx.sender, crate::registry::role::roles::RELAYER)
-    {
-        return Err(SettlementTxError::CarrierNotBonded);
-    }
     let message = delivery
         .event
         .message
@@ -195,7 +218,7 @@ fn deliver_message(
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind))
+                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
         });
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
@@ -262,8 +285,16 @@ fn deliver_message(
     )
     .map_err(|e| SettlementTxError::Refused(format!("event proof: {e:?}")))?;
     let height = state.current_block_height;
+    let target = message.target_domain;
+    let id = message.message_id;
     crate::cross_domain::bridge_tx::register_bridge_message(state, message, height)
-        .map_err(SettlementTxError::Refused)
+        .map_err(SettlementTxError::Refused)?;
+    // An in-tree target takes the message in by its own block rule.
+    if state.settlement.domains.get(target).is_some() {
+        state.settlement.delivery.enqueue(target, id, height);
+    }
+    state.note_useful_carriage();
+    Ok(())
 }
 
 /// What the executor hands the door.
@@ -285,8 +316,6 @@ pub enum SettlementTxError {
     OperatorIsNotSender,
     #[error("only the operator of domain {0} may change its template or allowlist")]
     NotTheOperator(DomainId),
-    #[error("the commitment carrier must hold an active RELAYER bond")]
-    CarrierNotBonded,
     #[error("the proof submitter must be the transaction sender")]
     SubmitterIsNotSender,
     #[error("the sender holds {balance}, and the bond plus the fee need {needed}")]
@@ -341,7 +370,6 @@ pub fn validate_domain_registration(domain: &ConsensusDomain) -> Result<(), Stri
         ConsensusKind::Dag => domain.finality_adapter == "dag-tip-vote-v1",
         ConsensusKind::Poh => domain.finality_adapter == "poh-hash-chain-v1",
         ConsensusKind::Pospace => domain.finality_adapter == "pospace-plot-v1",
-        ConsensusKind::StorageAttestation(_) => domain.finality_adapter == "storage-attestation-v1",
         ConsensusKind::AiInference => domain.finality_adapter == AI_INFERENCE_ADAPTER,
         ConsensusKind::Custom(name) => {
             if name.trim().is_empty() {
@@ -853,19 +881,6 @@ pub fn verify_commitment_finality_observed(
             ensure_adapter_name(domain, bridge.adapter_name())?;
             bridge.verify_finality_observed(domain, commitment, proof, observer)
         }
-        ConsensusKind::StorageAttestation(_) => {
-            let adapter = crate::domain::StorageAttestationFinalityAdapter;
-            ensure_adapter_name(domain, adapter.adapter_name())?;
-            let status = adapter.verify_finality_observed_in(
-                &state.scheme_registry,
-                domain,
-                commitment,
-                proof,
-                observer,
-            );
-            require_active_attester_authorities(state, proof, "Storage attestation")?;
-            status
-        }
         ConsensusKind::AiInference => {
             let adapter = crate::domain::AiInferenceFinalityAdapter;
             ensure_adapter_name(domain, adapter.adapter_name())?;
@@ -986,21 +1001,42 @@ pub struct CommitmentAttestation {
     pub event_root: bool,
     /// The proof binds `parent_domain_block_hash`.
     pub parent: bool,
+    /// The proof binds a hub echo: the block hash it certifies is the hash
+    /// of an in-tree header that carries the echo digest, so the hub opens
+    /// the echo by recomputing that hash ([`crate::domain::types::EchoOpening`]).
+    #[serde(default)]
+    pub hub_echo: bool,
 }
 
 impl CommitmentAttestation {
+    /// The proof binds every commitment a verdict needs before it may enter
+    /// a global certificate: the state, transaction and event roots and the
+    /// parent. A hub echo is an extra binding on top of these: it neither
+    /// stands in for one nor keeps a fully bound proof from counting.
+    #[must_use]
+    pub const fn binds_every_commitment(self) -> bool {
+        self.state_root && self.tx_root && self.event_root && self.parent
+    }
+
     /// What the proof family registered for `kind` binds.
     #[must_use]
     pub const fn for_kind(kind: &ConsensusKind) -> Self {
         match kind {
-            ConsensusKind::PoA
-            | ConsensusKind::PoW
-            | ConsensusKind::StorageAttestation(_)
-            | ConsensusKind::AiInference => Self {
+            // In-tree PoA and work domains certify the hash of a header that
+            // carries the hub echo digest, so the echo opens from it.
+            ConsensusKind::PoA | ConsensusKind::PoW => Self {
                 state_root: true,
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: true,
+            },
+            ConsensusKind::AiInference => Self {
+                state_root: true,
+                tx_root: true,
+                event_root: true,
+                parent: true,
+                hub_echo: false,
             },
             // A ZK claim binds the state root alone: the accepted claim's
             // `final_state_root`, which the circuit ties to the state writes.
@@ -1014,6 +1050,7 @@ impl CommitmentAttestation {
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
             // PoH and PoSpace finalize on the same certificate as `PoS` and BFT
             // - precommits over the checkpoint `(height, hash)` - so this table
@@ -1051,21 +1088,31 @@ impl CommitmentAttestation {
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
             ConsensusKind::Pospace => Self {
                 state_root: false,
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: false,
             },
-            ConsensusKind::PoS
-            | ConsensusKind::Bft
-            | ConsensusKind::Dag
-            | ConsensusKind::Custom(_) => Self {
+            // A stake certificate binds the block hash alone; for an
+            // in-tree domain that hash is its header's, so the echo opens
+            // from the header.
+            ConsensusKind::PoS | ConsensusKind::Bft => Self {
                 state_root: false,
                 tx_root: false,
                 event_root: false,
                 parent: false,
+                hub_echo: true,
+            },
+            ConsensusKind::Dag | ConsensusKind::Custom(_) => Self {
+                state_root: false,
+                tx_root: false,
+                event_root: false,
+                parent: false,
+                hub_echo: false,
             },
         }
     }
@@ -1086,6 +1133,7 @@ impl CommitmentAttestation {
                 tx_root: true,
                 event_root: false,
                 parent: true,
+                hub_echo: false,
             }
         } else {
             Self::for_kind(&domain.kind)
@@ -1116,6 +1164,7 @@ impl CommitmentAttestation {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             _ => Self::for_domain(domain),
         }
@@ -1125,7 +1174,7 @@ impl CommitmentAttestation {
 /// Freeze a domain for contradicting its committed history. A pending
 /// governance unfreeze of the same domain is withdrawn: the contradiction is
 /// newer than the vote.
-fn freeze_domain(
+pub(crate) fn freeze_domain(
     state: &mut AccountState,
     domain_id: DomainId,
     reason: String,
@@ -1133,6 +1182,9 @@ fn freeze_domain(
     if let Some(domain) = state.settlement.domains.get_mut(domain_id) {
         domain.status = DomainStatus::Frozen;
     }
+    // The freeze is immediate: the domain stops being an echo domain now,
+    // and its facts are quarantined by every read that names them.
+    state.settlement.ldf.drop_domain_echoes(domain_id);
     state
         .settlement
         .relayer_policy
@@ -2003,13 +2055,22 @@ pub fn execute_settlement_tx(
                 .map_err(SettlementTxError::Refused)
         }
         SettlementTx::SubmitCommitment(payload) => {
-            if !state
-                .registry
-                .is_active(&ctx.sender, crate::registry::role::roles::RELAYER)
-            {
-                return Err(SettlementTxError::CarrierNotBonded);
-            }
             refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
+            // Mandatory inclusion: a block of an in-tree domain that leaves
+            // out a due hub message is invalid.
+            crate::settlement::delivery::check_domain_block_delivery(
+                state,
+                ctx.chain_id,
+                payload.commitment.domain_id,
+                &payload.commitment.delivered,
+            )
+            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            crate::settlement::delivery::check_delivery_binding(
+                state,
+                &payload.commitment,
+                &payload.proof,
+            )
+            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
             let mut observed = crate::crypto::facts::CryptoFacts::new();
             verify_commitment_finality_observed(
                 state,
@@ -2025,10 +2086,38 @@ pub fn execute_settlement_tx(
             // domain: a frozen domain or an old resubmission verified nothing
             // new.
             if outcome == CommitmentOutcome::Advanced {
+                state.note_useful_carriage();
+                state
+                    .settlement
+                    .delivery
+                    .take(payload.commitment.domain_id, &payload.commitment.delivered);
                 state
                     .settlement
                     .domains
                     .record_observed(payload.commitment.domain_id, &observed);
+                // The echo the domain block carries raises the grade of the
+                // checkpoint it names; it never decides the commitment.
+                match crate::settlement::hub_echo::record_commitment_echo(
+                    state,
+                    ctx.chain_id,
+                    &payload.commitment,
+                    &payload.proof,
+                ) {
+                    crate::settlement::hub_echo::EchoOutcome::NotCounted(why) => {
+                        tracing::debug!(
+                            domain = payload.commitment.domain_id,
+                            "echo not counted: {why}"
+                        );
+                    }
+                    crate::settlement::hub_echo::EchoOutcome::Frozen => {
+                        tracing::warn!(
+                            domain = payload.commitment.domain_id,
+                            "contradicting echo: domain frozen"
+                        );
+                    }
+                    crate::settlement::hub_echo::EchoOutcome::NoEcho
+                    | crate::settlement::hub_echo::EchoOutcome::Recorded(_) => {}
+                }
                 if matches!(payload.proof, FinalityProof::AggregatedProg { .. }) {
                     if let Some(domain) = state
                         .settlement
@@ -2097,6 +2186,35 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::DeliverMessage(delivery) => deliver_message(state, ctx, delivery),
         SettlementTx::ObjectLayer(uol_tx) => execute_object_layer_tx(state, ctx, uol_tx),
+        SettlementTx::NotaryAnchor { root, entry_count } => {
+            let height = state.current_block_height;
+            state
+                .settlement
+                .notary
+                .anchor(*root, *entry_count, height)
+                .map_err(|e| SettlementTxError::Refused(e.to_string()))
+        }
+        SettlementTx::DeepLock(lock) => {
+            let params = crate::consensus::ldf::params::LdfParams::for_chain(ctx.chain_id);
+            state
+                .settlement
+                .ldf
+                .apply_deep_lock(lock, params.deep_lock_interval, params.finality_policy_id)
+                .map(|_| ())
+                .map_err(|e| SettlementTxError::Refused(format!("{e:?}")))
+        }
+        SettlementTx::Swap(swap_tx) => {
+            crate::settlement::swap::execute_swap_tx(state, ctx, swap_tx)
+        }
+        SettlementTx::Outbox(outbox_tx) => {
+            crate::settlement::outbox::execute_outbox_tx(state, ctx, outbox_tx)
+        }
+        SettlementTx::ContentFacts(content_tx) => {
+            crate::settlement::content_facts::execute_content_fact_tx(state, ctx, content_tx)
+        }
+        SettlementTx::Bundle(bundle_tx) => {
+            crate::settlement::bundle::execute_bundle_tx(state, ctx, bundle_tx)
+        }
     }
 }
 
@@ -2110,7 +2228,6 @@ fn domain_has_bound_authority(domain: &ConsensusDomain) -> bool {
         | ConsensusKind::Dag
         | ConsensusKind::Poh
         | ConsensusKind::Pospace
-        | ConsensusKind::StorageAttestation(_)
         | ConsensusKind::AiInference
         | ConsensusKind::Custom(_) => domain.validator_set_hash != [0u8; 32],
     }
@@ -2172,6 +2289,23 @@ fn execute_object_layer_tx(
             proof.domain,
         )
         .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+        // The hub checkpoint that recorded the home commitment must be
+        // LDF-final before the object arrives on it.
+        let recorded = state
+            .settlement
+            .commitments
+            .earliest_accepted_height(proof.domain, proof.home_height)
+            .unwrap_or(0);
+        crate::settlement::hub_gate::admit(
+            state,
+            crate::consensus::universal_finality::GatedAction::ObjectLayerTransit,
+            recorded,
+        )
+        .map_err(|e| {
+            SettlementTxError::Refused(format!(
+                "object arrival waits for hub finality of the commitment recorded at {recorded}: {e}"
+            ))
+        })?;
     }
     struct IntakeFinality<'a> {
         domains: &'a crate::domain::ConsensusDomainRegistry,
@@ -2447,7 +2581,7 @@ fn enforce_relayer_route_finality_and_ceiling(
     else {
         return Ok(());
     };
-    let hub = crate::settlement::universal_finality::FinalityGuarantee::settlement_hub();
+    let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
     let mut legs = [source_domain, target_domain];
     let leg_count = if source_domain == target_domain { 1 } else { 2 };
     for domain_id in legs.iter_mut().take(leg_count) {
@@ -2456,19 +2590,19 @@ fn enforce_relayer_route_finality_and_ceiling(
             continue;
         };
         match proof.entry.verdict {
-            crate::settlement::universal_finality::FinalityVerdict::Established => {}
-            crate::settlement::universal_finality::FinalityVerdict::Pending { reason } => {
+            crate::consensus::universal_finality::FinalityVerdict::Established => {}
+            crate::consensus::universal_finality::FinalityVerdict::Pending { reason } => {
                 return Err(SettlementTxError::Refused(format!(
                     "relayer intent cannot take leg on pending domain {dom} ({reason:?})"
                 )));
             }
-            crate::settlement::universal_finality::FinalityVerdict::Refuted { code } => {
+            crate::consensus::universal_finality::FinalityVerdict::Refuted { code } => {
                 return Err(SettlementTxError::Refused(format!(
                     "relayer intent cannot take leg on refuted domain {dom} (code {code})"
                 )));
             }
         }
-        let route = crate::settlement::universal_finality::compose_cross_domain_route(
+        let route = crate::consensus::universal_finality::compose_cross_domain_route(
             &proof.entry.guarantee,
             &hub,
             &hub,
@@ -2482,7 +2616,7 @@ fn enforce_relayer_route_finality_and_ceiling(
                 proof.entry.guarantee.label()
             )));
         }
-        let econ = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &proof.entry.guarantee,
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
@@ -3129,47 +3263,6 @@ fn execute_proof_market_tx(
                     {
                         return Err(SettlementTxError::Refused(
                             "proof-market sync-committee proof does not match the task".into(),
-                        ));
-                    }
-                }
-                ProofTaskKind::StorageAttestation {
-                    deal_id,
-                    challenge_epoch,
-                } => {
-                    // Bind the receipt's storage domain to either a protocol-owned
-                    // storage domain (`operator.is_none()`) or a storage domain
-                    // operated by the task creator itself. Allowing any third-party
-                    // or prover-registered storage domain lets a prover mint its own
-                    // attestation for any `deal_id` and claim the reward.
-                    let domain_authorized = state
-                        .settlement
-                        .domains
-                        .get(proof.commitment.domain_id)
-                        .is_some_and(|domain| {
-                            domain.is_active()
-                                && matches!(domain.kind, ConsensusKind::StorageAttestation(_))
-                                && (domain.operator.is_none()
-                                    || domain.operator == Some(task.creator))
-                        });
-                    let deal_domain_matches = state
-                        .storage_registry
-                        .all_deals()
-                        .iter()
-                        .find(|deal| deal.manifest_id.0 == *deal_id)
-                        .is_none_or(|deal| deal.domain_id == proof.commitment.domain_id);
-                    if !domain_authorized
-                        || !deal_domain_matches
-                        || proof.commitment.event_root != *deal_id
-                        || proof.commitment.domain_height != *challenge_epoch
-                        || !matches!(
-                            &proof.commitment.consensus_kind,
-                            ConsensusKind::StorageAttestation(_)
-                        )
-                    {
-                        return Err(SettlementTxError::Refused(
-                            "proof-market storage attestation does not match an authorized \
-                             storage domain for the task"
-                                .into(),
                         ));
                     }
                 }
@@ -3938,9 +4031,9 @@ mod tests {
         assert_eq!(state.proof_market.total_rewards_paid, 3_000);
 
         let second_create = SettlementTx::ProofMarket(Box::new(ProofMarketTx::CreateTask {
-            kind: crate::settlement::proof_market::ProofTaskKind::StorageAttestation {
-                deal_id: [0xD2; 32],
-                challenge_epoch: 1,
+            kind: crate::settlement::proof_market::ProofTaskKind::SyncCommitteeSig {
+                domain_id: 0xD2,
+                epoch: 1,
             },
             deadline_epoch: 20,
             reward: 1_000,
@@ -4601,7 +4694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commitment_carrier_must_hold_a_relayer_bond() {
+    fn a_commitment_carrier_needs_no_bond_and_the_proof_still_decides() {
         let mut state = AccountState::new();
         let domain = pow(1);
         register_domain(&mut state, domain.clone()).unwrap();
@@ -4618,7 +4711,8 @@ mod tests {
             &SettlementTx::SubmitCommitment(Box::new(payload)),
         )
         .unwrap_err();
-        assert_eq!(err, SettlementTxError::CarrierNotBonded);
+        // No bond is asked for: the empty header chain is what refuses it.
+        assert!(matches!(err, SettlementTxError::Refused(_)), "{err:?}");
         assert_eq!(
             state
                 .settlement
@@ -5485,6 +5579,9 @@ mod tests {
                 sequence: 0,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
             };
             state
                 .settlement
@@ -5884,99 +5981,6 @@ mod tests {
     }
 
     #[test]
-    fn storage_attestation_task_rejects_prover_operated_storage_domain() {
-        use crate::domain::storage_params::StorageDomainParams;
-        use crate::settlement::proof_market::{ProofMarketTx, ProofTaskKind};
-
-        let mut state = AccountState::new();
-        let creator = Address::from([0x91; 32]);
-        let prover = Address::from([0x92; 32]);
-        state.add_balance(&creator, 100_000);
-        state.add_balance(&prover, 100_000);
-        state.add_validator(prover, 50_000);
-
-        // Prover registers its own permissionless StorageAttestation domain.
-        let mut prover_domain = crate::domain::plugin::default_domain(
-            77,
-            ConsensusKind::StorageAttestation(StorageDomainParams::default()),
-            45262,
-            "storage-attestation-v1",
-            1,
-        );
-        prover_domain.operator = Some(prover);
-        prover_domain.operator_bond = 1_000_000;
-        state.add_balance(&prover, prover_domain.operator_bond + FEE * 10);
-        register_domain(&mut state, prover_domain).expect("register prover storage domain");
-
-        // Creator funds escrow and opens a StorageAttestation task.
-        let deal_id = [0xAB; 32];
-        execute_settlement_tx(
-            &mut state,
-            &ctx(creator),
-            &SettlementTx::ProofMarket(Box::new(ProofMarketTx::FundEscrow { amount: 1_000 })),
-        )
-        .unwrap();
-        execute_settlement_tx(
-            &mut state,
-            &ctx(creator),
-            &SettlementTx::ProofMarket(Box::new(ProofMarketTx::CreateTask {
-                kind: ProofTaskKind::StorageAttestation {
-                    deal_id,
-                    challenge_epoch: 5,
-                },
-                deadline_epoch: 20,
-                reward: 500,
-                slash_condition_hash: [0xC2; 32],
-                min_prover_stake: 0,
-            })),
-        )
-        .unwrap();
-        let task_id = state.proof_market.active_tasks.first().unwrap().task_id;
-        let prover_bond = state.registry.params().min_stake;
-        state.add_balance(&prover, prover_bond);
-        state.bond_prover(&prover, prover_bond).unwrap();
-        execute_settlement_tx(
-            &mut state,
-            &ctx(prover),
-            &SettlementTx::ProofMarket(Box::new(ProofMarketTx::AssignTask { task_id })),
-        )
-        .unwrap();
-
-        let forged_commitment = DomainCommitment {
-            domain_id: 77,
-            domain_height: 5,
-            domain_block_hash: [0x10; 32],
-            parent_domain_block_hash: [0u8; 32],
-            state_root: [0x11; 32],
-            tx_root: [0x12; 32],
-            event_root: deal_id,
-            finality_proof_hash: [0x13; 32],
-            consensus_kind: ConsensusKind::StorageAttestation(StorageDomainParams::default()),
-            validator_set_hash: [0x14; 32],
-            timestamp_ms: 100,
-            sequence: 1,
-            producer: Some(prover),
-            state_updates: std::collections::BTreeMap::new(),
-        };
-        let err = execute_settlement_tx(
-            &mut state,
-            &ctx(prover),
-            &SettlementTx::ProofMarket(Box::new(ProofMarketTx::SubmitReceipt {
-                task_id,
-                proof: Box::new(crate::domain::VerifiedDomainCommitment {
-                    commitment: forged_commitment,
-                    proof: FinalityProof::Raw(vec![0xAA]),
-                }),
-            })),
-        )
-        .expect_err("prover-operated storage domain must never satisfy creator's task");
-        assert!(
-            format!("{err:?}").contains("authorized storage domain"),
-            "got: {err:?}"
-        );
-    }
-
-    #[test]
     fn object_layer_register_class_requires_bound_domain_operator() {
         use crate::object_layer::registry::ClassRegistration;
         let mut state = AccountState::new();
@@ -6123,6 +6127,9 @@ mod tests {
             timestamp_ms: 1_000,
             sequence: 1,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let out = accept_commitment(&mut state, commitment).expect("accept bitcoin-spv commitment");
         assert!(matches!(out, CommitmentOutcome::Advanced));
@@ -6298,6 +6305,9 @@ mod tests {
             sequence: h,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
 
         state.current_block_height = 5;
