@@ -23,7 +23,6 @@
 //! | `audit-guard [--self-test]` | `.github/scripts/audit_guard.py` |
 //! | `step-reachability [--self-test] [--fail JOB:STEP] [file...]` | `ops/scripts/check-step-reachability.py` |
 //! | `clippy-extra-report <json> [n]` | `ops/scripts/clippy-extra-report.py` |
-//! | `fsf-project-fit [--write] [--check] [--self-test]` | `tools/fsf_project_fit.py` |
 //! | `stark-soundness [--write] [--check] [--search] [--self-test]` | |
 //! | `pq-measure [--write] [--check] [--timings] [--self-test]` | |
 //! | `testnet-rehearsal [--compose]` | local four-validator testnet preflight |
@@ -44,7 +43,7 @@ use budlum_tools::{
 };
 
 fn usage() -> String {
-    "budlum-tools <arac> [arg...]\n\
+    "budlum-tools <tool> [arg...]\n\
      \n\
      Tools:\n\
      \x20 pre-push              cargo fmt + clippy (both run)\n\
@@ -61,8 +60,8 @@ fn usage() -> String {
      \x20 merge-gate            the merge gate the protected branch requires\n\
      \x20 step-reachability     which workflow steps can run (guards that point nowhere)\n\
      \x20 clippy-extra-report   per-lint tally and addresses from clippy JSON\n\
-     \x20 fsf-project-fit       generate or check docs/FSF_PROJECT_FIT.md\n\
      \x20 stark-soundness       BudZero STARK security bits (assumed, provable, quantum)\n\
+     \x20 fsf-project-fit       generate or check docs/FSF_PROJECT_FIT.md\n\
      \x20 pq-measure           post-quantum sizes (checked) and timings (artifact)\n\
      \x20 testnet-genesis       assemble and check the testnet ceremony genesis\n\
      \x20 testnet-rehearsal     preflight or run the local four-validator testnet\n\
@@ -121,7 +120,6 @@ fn dispatch_ported(refs: &[&str], root: &std::path::Path) {
         "audit-guard" => Some(audit_guard::cli(rest, root)),
         "step-reachability" => Some(step_reachability::cli(rest, root)),
         "clippy-extra-report" => Some(clippy_extra_report::cli(rest, root)),
-        "fsf-project-fit" => Some(fsf_fit::cli(rest, root)),
         "stark-soundness" => Some(stark_soundness::cli(rest, root)),
         "pq-measure" => Some(pq_measure::cli(rest, root)),
         _ => None,
@@ -167,8 +165,8 @@ fn main() {
                 "merge-gate",
                 "step-reachability",
                 "clippy-extra-report",
-                "fsf-project-fit",
                 "stark-soundness",
+                "fsf-project-fit",
                 "pq-measure",
                 "testnet-genesis",
                 "testnet-rehearsal",
@@ -216,6 +214,11 @@ fn main() {
         }
         Some(&"resource-sample") => resource_sample::run(refs.get(1..).unwrap_or_default()),
         Some(&"propagation-sim") => propagation::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"fsf-project-fit") => {
+            let report = fsf_fit::cli(refs.get(1..).unwrap_or_default(), &root);
+            print!("{}", report.stdout);
+            if report.code == 0 { Ok(report.stdout) } else { Err(report.stderr) }
+        }
         Some(&"testnet-rehearsal") => {
             testnet_rehearsal::run(&root, refs.get(1..).unwrap_or_default())
         }

@@ -83,7 +83,7 @@ const PROJECTS: &[ProjectFit] = &[
         fsf_entry: "https://directory.fsf.org/wiki/Argos_Translate",
         license_summary: "Expat/MIT in the FSF Directory entry",
         boundary: "Permissive enough for optional tooling; keep model assets out of consensus/runtime commits.",
-        budlum_modules: &["docs", "wallet UX", "Lubot / assistant surface", "i18n pipeline"],
+        budlum_modules: &["docs", "wallet UX", "on-device assistant surface", "i18n pipeline"],
         adaptation: "Treat as an offline translation-provider shape for deterministic doc/UI localization. Budlum code should define a provider trait and golden translation fixtures, not call a hosted API.",
         next_step: "Create an i18n provider seam only if UI/doc localization enters scope.",
     },
@@ -147,7 +147,7 @@ const PROJECTS: &[ProjectFit] = &[
         license_summary: "BSD-3-Clause in the FSF Directory entry",
         boundary: "Permissive, but privacy-crypto code still needs independent cryptographic review before reuse.",
         budlum_modules: &["note-packing", "wallet privacy", "settlement privacy research"],
-        adaptation: "Use as research reference for decoy/amount privacy threat models. Do not introduce ring-signature code without a bar like BPQS.",
+        adaptation: "Use as research reference for decoy/amount privacy threat models. Do not introduce ring-signature code without a bar like BUDL.",
         next_step: "Add to privacy research backlog, not current PR code.",
     },
     ProjectFit {

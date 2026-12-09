@@ -44,6 +44,15 @@ const LOCAL_VAL_OP_BASE: u16 = 28820;
 const LOCAL_VAL_METRICS_BASE: u16 = 29100;
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
+
+/// The password the rehearsal seals its validator key files under. A testnet
+/// node refuses a plaintext finality key, so the ceremony seals each one and
+/// every validator is started with the file that holds this password.
+const VALIDATOR_KEY_PASSWORD: &str = "rehearsal-only-validator-password";
+
+/// The environment variable naming the owner-only file a validator key
+/// file's sealing password is read from.
+const VALIDATOR_KEY_PASSWORD_FILE_ENV: &str = "BUDLUM_VALIDATOR_KEY_PASSWORD_FILE";
 const PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +386,25 @@ impl Drop for LocalStack {
     }
 }
 
+/// Write `contents` to a new file only its owner can read: the node refuses a
+/// password file group or others can read.
+fn write_owner_only(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
 /// connects to at most 3 validator peers (`<= max_peers_per_subnet = 4`).
 #[must_use]
@@ -436,6 +464,10 @@ impl LocalStack {
             let _ = fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&ceremony_dir, fs::Permissions::from_mode(0o700));
         }
+        write_owner_only(
+            &ceremony_dir.join("validator-key.password"),
+            VALIDATOR_KEY_PASSWORD,
+        )?;
 
         let mut stack = Self {
             work_dir,
@@ -457,11 +489,17 @@ impl LocalStack {
         Ok(stack)
     }
 
+    /// The owner-only file holding the validator key files' sealing password.
+    fn key_password_file(&self) -> PathBuf {
+        self.ceremony_dir.join("validator-key.password")
+    }
+
     fn run_bin(&self, root: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
         let exe = self.bin_dir.join(bin);
         let out = Command::new(&exe)
             .args(args)
             .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            .env(VALIDATOR_KEY_PASSWORD_FILE_ENV, self.key_password_file())
             .current_dir(root)
             .output()
             .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
@@ -670,6 +708,7 @@ impl LocalStack {
             ))
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
+            .env(VALIDATOR_KEY_PASSWORD_FILE_ENV, self.key_password_file())
             .current_dir(root)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))

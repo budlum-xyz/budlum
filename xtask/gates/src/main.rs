@@ -126,6 +126,7 @@ mod gates {
     pub mod guards_reachable;
     pub mod handover_and_recovery;
     pub mod hash_inputs_are_length_prefixed;
+    pub mod history_comments_are_ratcheted;
     pub mod indexing_is_not_new;
     pub mod kani;
     pub mod launch_matrix_tests_exist;
@@ -173,6 +174,7 @@ mod gates {
     pub mod proof_hash_width;
     pub mod qr_is_derivative_only;
     pub mod quantum_account;
+    pub mod ratchet_counts;
     pub mod readme_claims_are_wired;
     pub mod readme_definition_block_is_verbatim;
     pub mod readme_has_no_placeholders;
@@ -188,8 +190,11 @@ mod gates {
     pub mod required_tests;
     pub mod rust_literals;
     pub mod rust_syntax_is_parseable;
+    pub mod scan_roots_exist;
     pub mod scheme_is_never_inferred;
+    pub mod scheme_state_is_live;
     pub mod seals_move_with_their_tree;
+    pub mod section_references_are_ratcheted;
     pub mod security_parameters;
     pub mod security_quality_wired;
     pub mod security_scans_can_fail;
@@ -228,6 +233,7 @@ mod gates {
     pub mod wallet_core_gate;
     pub mod wallet_node_address_agree;
     pub mod wire_fields_are_signed;
+    pub mod workflow_integrity;
     pub mod workflow_red_keeps_its_words;
     pub mod workflow_trigger_promises;
     pub mod workflows_cover_every_workspace;
@@ -544,6 +550,46 @@ const GATES: &[Gate] = &[
         run: gates::ci_fanout_budget::run,
         run_args: Some(gates::ci_fanout_budget::run_args),
         self_test: gates::ci_fanout_budget::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "workflow-integrity",
+        replaces: None,
+        run: gates::workflow_integrity::run,
+        run_args: None,
+        self_test: gates::workflow_integrity::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scan-roots-exist",
+        replaces: None,
+        run: gates::scan_roots_exist::run,
+        run_args: Some(gates::scan_roots_exist::run_args),
+        self_test: gates::scan_roots_exist::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "history-comments-are-ratcheted",
+        replaces: None,
+        run: gates::history_comments_are_ratcheted::run,
+        run_args: Some(gates::history_comments_are_ratcheted::run_args),
+        self_test: gates::history_comments_are_ratcheted::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scheme-state-is-live",
+        replaces: None,
+        run: gates::scheme_state_is_live::run,
+        run_args: Some(gates::scheme_state_is_live::run_args),
+        self_test: gates::scheme_state_is_live::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "section-references-are-ratcheted",
+        replaces: None,
+        run: gates::section_references_are_ratcheted::run,
+        run_args: Some(gates::section_references_are_ratcheted::run_args),
+        self_test: gates::section_references_are_ratcheted::self_test,
         run_log: None,
     },
     Gate {

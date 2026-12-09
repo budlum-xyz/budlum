@@ -311,7 +311,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).expect("directory");
         let p = tmp.join("budlum-2026 08 14 12:00.budbak");
         std::fs::write(&p, b"x").expect("file");
-        assert_eq!(newest_backup(&tmp).expect("bulunmali"), p);
+        assert_eq!(newest_backup(&tmp).expect("a backup must be found"), p);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

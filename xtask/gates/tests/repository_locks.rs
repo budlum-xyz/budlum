@@ -30,7 +30,7 @@ fn standalone_workspaces_pin_release_hardening() {
         "xtask/gates/Cargo.toml",
         "xtask/release/Cargo.toml",
         "xtask/tools/Cargo.toml",
-        "crates/bpqs/Cargo.toml",
+        "crates/budl/Cargo.toml",
         "crates/note-packing/Cargo.toml",
     ] {
         let text = read(manifest);
@@ -57,7 +57,12 @@ fn tool_sources_have_no_turkish_messages() {
         "xtask/tools/src/seed_corpus.rs",
     ] {
         let text = read(file);
-        for word in ["bulunamadi", "Varsayilan", "cikti dizini"] {
+        // Assembled at run time so this test is not itself a Turkish line.
+        for word in [
+            concat!("bulun", "amadi"),
+            concat!("Var", "sayilan"),
+            concat!("cikti ", "dizini"),
+        ] {
             if text.contains(word) {
                 hits.push(format!("{file}: {word}"));
             }
@@ -98,7 +103,7 @@ fn workflows_and_dependabot_are_current() {
         "/budzero",
         "/fuzz",
         "/crates/ai-inference",
-        "/crates/bpqs",
+        "/crates/budl",
         "/crates/budlum-explorer",
         "/crates/note-packing",
         "/crates/wallet-core",
