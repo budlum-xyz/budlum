@@ -10,9 +10,9 @@ import {BudlumSlasher} from "./BudlumSlasher.sol";
 import {IAllocationManager, OperatorSet, SlashingParams} from "./IAllocationManager.sol";
 
 /// @title BudlumRegistrar
-/// @notice The Mikoriza AVS on Ethereum (10.2).
+/// @notice The shared security AVS on Ethereum (10.2).
 contract BudlumRegistrar is BudlumOutboundEmitter {
-    bytes internal constant ALLOCATION_KIND = "budlum/mikoriza/allocation/v1";
+    bytes internal constant ALLOCATION_KIND = "budlum/shared_security/allocation/v1";
     uint8 internal constant SOURCE_EIGENLAYER = 1;
     uint256 internal constant UNIT = 1e9;
     uint256 internal constant MAX_WAD = 1e18;
@@ -114,7 +114,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
 
     function bindingMessage(address operator, bytes32 budlumValidator) public view returns (bytes memory) {
         return bytes.concat(
-            bytes("BDLM_MIKORIZA_BIND_V1"),
+            bytes("BDLM_SHARED_SECURITY_BIND_V1"),
             BudlumHash.le64(uint64(block.chainid)),
             bytes20(address(this)),
             bytes20(operator),
@@ -217,7 +217,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
 
     function operatorCorrelation(address operator) public pure returns (bytes32) {
         bytes[] memory fields = new bytes[](OPERATOR_CORR_FIELDS);
-        fields[0] = "BDLM_MIKORIZA_OPERATOR_V1";
+        fields[0] = "BDLM_SHARED_SECURITY_OPERATOR_V1";
         fields[1] = bytes.concat(bytes20(operator));
         return BudlumHash.hashFields(fields);
     }
@@ -230,7 +230,7 @@ contract BudlumRegistrar is BudlumOutboundEmitter {
         bytes memory compressedKey
     ) public pure returns (bytes32) {
         bytes[] memory fields = new bytes[](ALLOCATION_PAYLOAD_FIELDS);
-        fields[0] = "BDLM_MIKORIZA_ALLOCATION_V1";
+        fields[0] = "BDLM_SHARED_SECURITY_ALLOCATION_V1";
         fields[1] = bytes.concat(bytes1(SOURCE_EIGENLAYER));
         fields[2] = bytes.concat(validator);
         fields[3] = bytes.concat(bytes20(operator));
