@@ -800,82 +800,49 @@ fn payment_status_report_enforces_three_tier_monotonicity_and_merchant_threshold
 }
 
 #[test]
-fn preauthorized_spend_account_verifies_policy_signed_offline_vouchers_and_blocks_replay_or_overcap(
-) {
+fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
     use crate::crypto::auth_policy::DeviceRow;
     use crate::crypto::key_derivation::RootSecret;
-    use crate::unification::payment_router::{
-        PreauthorizedSpendAccount, SignedOfflineVoucher, OFFLINE_VOUCHER_CTX,
-    };
+    use crate::unification::payment_router::{PreauthorizedSpendAccount, SignedOfflineVoucher};
     use std::collections::BTreeSet;
 
     let payer = RootSecret::derive(&[0x31; 32], "")
         .expect("root")
         .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
         .expect("policy account");
-    let payer_keys = payer.signer.keys().encode();
-    let payer_signer = std::cell::RefCell::new(payer.signer);
-    let next_leaf = std::cell::Cell::new(0u32);
-
+    let mut payer_signer = payer.signer;
     let mut account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
-        payer_policy_keys: payer_keys,
+        payer_policy_keys: payer_signer.keys().encode(),
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
         spent_atoms: 0,
         valid_until_unix_secs: 2_000,
         used_nonces: BTreeSet::new(),
     };
-
-    let sign_voucher = |nonce: u64, amount: u128| -> SignedOfflineVoucher {
-        let mut v = SignedOfflineVoucher {
-            account_id: account.account_id,
-            voucher_nonce: nonce,
-            merchant_id: [0xcc; 32],
-            amount_atoms: amount,
-            valid_until_unix_secs: 1_900,
-            signature: Vec::new(),
-        };
-        let digest = v.signing_payload();
-        let leaf = next_leaf.get();
-        next_leaf.set(leaf + 1);
-        let sig = payer_signer
-            .borrow_mut()
-            .sign(OFFLINE_VOUCHER_CTX, &digest, leaf, &[0x55; 32])
-            .expect("sign voucher");
-        v.signature = sig.encode();
-        v
+    let mut voucher = SignedOfflineVoucher {
+        account_id: account.account_id,
+        voucher_nonce: 1,
+        merchant_id: [0xcc; 32],
+        amount_atoms: 400,
+        valid_until_unix_secs: 1_900,
+        signature: Vec::new(),
     };
+    let digest = voucher.signing_payload();
+    let policy_signature = payer_signer
+        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x55; 32])
+        .expect("a normal account-policy transaction signature is allowed");
+    voucher.signature = policy_signature.encode();
 
-    let v1 = sign_voucher(1, 400);
-    let v2 = sign_voucher(2, 500);
-    v1.verify_offline(&account, 1_500)
-        .expect("offline verification succeeds without network");
-    v2.verify_offline(&account, 1_500)
-        .expect("second offline voucher verifies");
-
-    // Tampered amount must invalidate the policy signature.
-    let mut forged = v1.clone();
-    forged.amount_atoms = 401;
-    assert!(forged.verify_offline(&account, 1_500).is_err());
-
-    // Batch exceeding spend_cap_atoms must fail atomically without mutating state.
-    let v3_overcap = sign_voucher(3, 200);
-    assert!(account
-        .settle_voucher_batch(&[v1.clone(), v2.clone(), v3_overcap], 1_500)
-        .is_err());
-    assert_eq!(account.spent_atoms, 0);
-    assert!(account.used_nonces.is_empty());
-
-    // Valid batch settles atomically.
-    let settled = account
-        .settle_voucher_batch(&[v1.clone(), v2], 1_500)
-        .expect("batch settles");
-    assert_eq!(settled, 900);
-    assert_eq!(account.spent_atoms, 900);
-
-    // Replaying an already-settled voucher nonce fails closed.
-    assert!(account.settle_voucher_batch(&[v1], 1_500).is_err());
+    // A valid account-policy signature cannot be replayed as an offline-voucher
+    // signature under a different application role/context.
+    assert!(voucher.verify_offline(&account, 1_500).is_err());
+    let before = account.clone();
+    assert!(account.settle_voucher_batch(&[voucher], 1_500).is_err());
+    assert_eq!(
+        account, before,
+        "a refused profile must not mutate escrow state"
+    );
 }
 
 #[test]
@@ -1276,7 +1243,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     use crate::wallet::identity_profile::{
         build_external_attestation_proof, build_external_attestation_root,
         evaluate_linked_account_evidence, external_attestation_leaf, AccountOwnershipProof,
-        EvidenceStatus, LinkedAccountClaim, IDENTITY_ADDR_LINK_CTX,
+        EvidenceStatus, LinkedAccountClaim,
     };
 
     let mut owner = RootSecret::derive(&[0x61; 32], "")
@@ -1299,21 +1266,24 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     assert_eq!(raw_card.status, EvidenceStatus::Unverified);
     raw_card.validate().expect("unverified card validates");
 
-    // 2. A valid policy signature from the address owner yields Verified.
+    // An account-policy transaction signature cannot authorize an identity
+    // link under a different ML-DSA-87 application role.
     let digest = claim.binding_digest();
     let sig = owner
         .signer
-        .sign(IDENTITY_ADDR_LINK_CTX, &digest, 0, &[0x88; 32])
-        .expect("sign");
-    let verified_card = evaluate_linked_account_evidence(
+        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x88; 32])
+        .expect("normal account-policy signing is allowed");
+    let refused_card = evaluate_linked_account_evidence(
         &claim,
         &AccountOwnershipProof::BudlumPolicySignature {
             policy_keys: keys.clone(),
             signature: sig.encode(),
         },
     );
-    assert_eq!(verified_card.status, EvidenceStatus::Verified);
-    verified_card.validate().expect("verified card validates");
+    assert_eq!(refused_card.status, EvidenceStatus::Unverified);
+    refused_card
+        .validate()
+        .expect("refused card remains unverified");
 
     // Wrong subject_name invalidates the ownership proof fail-closed.
     let mut stolen_claim = claim.clone();

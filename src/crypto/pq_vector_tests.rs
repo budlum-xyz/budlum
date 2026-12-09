@@ -74,12 +74,13 @@ fn pq_vectors_acvp_mldsa_keygen() {
     let mut n = 0;
     for group in groups(&file) {
         let scheme = ml_dsa_scheme(field(group, "parameterSet"));
+        assert_eq!(scheme, SchemeId::ML_DSA_87);
         for t in tests_of(group) {
             let seed: [u8; 32] = bytes(t, "seed").try_into().expect("32-byte seed");
             let pk = bytes(t, "pk");
             let sk = bytes(t, "sk");
             assert_eq!(
-                ml_dsa_public_key(scheme, &seed).unwrap(),
+                auth_policy_ml_dsa_public_key(&seed).unwrap(),
                 pk,
                 "ml-dsa public key, tcId {}",
                 t.get("id").map(ToString::to_string).unwrap_or_default()
@@ -105,6 +106,7 @@ fn pq_vectors_acvp_mldsa_siggen() {
     let mut n = 0;
     for group in groups(&file) {
         let scheme = ml_dsa_scheme(field(group, "parameterSet"));
+        assert_eq!(scheme, SchemeId::ML_DSA_87);
         for t in tests_of(group) {
             let sk = bytes(t, "sk");
             let msg = bytes(t, "msg");
@@ -146,18 +148,13 @@ fn pq_vectors_acvp_mldsa_sigver() {
                 t.get("id").map(ToString::to_string).unwrap_or_default(),
                 field(t, "reason")
             );
-            // The facade agrees whenever the context policy lets the call
-            // through; a vector context that is not a registered Budlum
-            // context is refused by the facade before any key is read,
-            // while the primitive above still checks the vector.
-            if crate::crypto::ctx::is_registered(&ctx) {
-                assert_eq!(verify(scheme, &pk, &msg, &ctx, &sig).is_ok(), expected);
-            } else if !ctx.is_empty() && ctx.len() <= 255 {
-                assert_eq!(
-                    verify(scheme, &pk, &msg, &ctx, &sig),
-                    Err(super::PqError::UnregisteredContext)
-                );
-            }
+            // The generic facade cannot use 87 outside the account-policy
+            // role, even for valid NIST vectors. Backend checks above retain
+            // the standard vector coverage.
+            assert_eq!(
+                verify(scheme, &pk, &msg, &ctx, &sig),
+                Err(super::PqError::RoleNotPermitted(scheme))
+            );
             if expected {
                 valid += 1;
             } else {
@@ -192,19 +189,11 @@ fn pq_vectors_wycheproof_mldsa() {
                 let (a, b) = (raw(MlDsaBackend::RustCrypto), raw(MlDsaBackend::Libcrux));
                 assert_eq!(a, b, "wycheproof {id}: the two libraries disagree");
                 assert_eq!(a, expected, "wycheproof {id}: {}", field(t, "comment"));
-                if crate::crypto::ctx::is_registered(&ctx) {
-                    assert_eq!(
-                        verify(scheme, &pk, &msg, &ctx, &sig).is_ok(),
-                        expected,
-                        "wycheproof {id} through the facade"
-                    );
-                } else if !ctx.is_empty() && ctx.len() <= 255 {
-                    assert_eq!(
-                        verify(scheme, &pk, &msg, &ctx, &sig),
-                        Err(super::PqError::UnregisteredContext),
-                        "wycheproof {id}: an unregistered context is refused"
-                    );
-                }
+                assert_eq!(
+                    verify(scheme, &pk, &msg, &ctx, &sig),
+                    Err(super::PqError::RoleNotPermitted(scheme)),
+                    "wycheproof {id}: the general facade refuses 87 outside account policy"
+                );
                 total += 1;
             }
         }
@@ -365,8 +354,8 @@ fn fixture(scheme: SchemeId) -> Fixture {
     let msg = b"explicit bug vector message".to_vec();
     Fixture {
         scheme,
-        pk: ml_dsa_public_key(scheme, &seed).unwrap(),
-        sig: ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
+        pk: auth_policy_ml_dsa_public_key(&seed).unwrap(),
+        sig: auth_policy_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
         msg,
     }
 }
@@ -387,9 +376,15 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
         );
     }
     assert_eq!(
-        verify(f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig),
+        verify_auth_policy_in(
+            &SchemeStatusRegistry::genesis(),
+            &f.pk,
+            &f.msg,
+            ctx::TX_V9,
+            sig
+        ),
         Err(PqError::Rejected),
-        "{what}: the facade must reject, not report a disagreement"
+        "{what}: the account-policy path must reject, not report a disagreement"
     );
 }
 
@@ -414,7 +409,16 @@ fn pq_vectors_bug_control_signature_verifies() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(f.sig.len(), signature_len(scheme).unwrap());
-        assert_eq!(verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &f.sig), Ok(()));
+        assert_eq!(
+            verify_auth_policy_in(
+                &SchemeStatusRegistry::genesis(),
+                &f.pk,
+                &f.msg,
+                ctx::TX_V9,
+                &f.sig
+            ),
+            Ok(())
+        );
     }
 }
 
@@ -424,7 +428,7 @@ fn pq_vectors_bug_duplicate_hint_index() {
     // Algorithm 21 needs strictly increasing indices, so this is malformed.
     for scheme in schemes() {
         let f = fixture(scheme);
-        let layout = Layout::of(scheme);
+        let layout = Layout::of();
         let counts = vec![2u8; layout.k];
         assert_refused(&f, &with_hint(&f, &[7, 7], &counts), "duplicate hint index");
     }
@@ -434,7 +438,7 @@ fn pq_vectors_bug_duplicate_hint_index() {
 fn pq_vectors_bug_decreasing_hint_indices() {
     for scheme in schemes() {
         let f = fixture(scheme);
-        let layout = Layout::of(scheme);
+        let layout = Layout::of();
         let counts = vec![2u8; layout.k];
         assert_refused(
             &f,
@@ -449,7 +453,7 @@ fn pq_vectors_bug_noncanonical_hint_padding() {
     // No hints are declared, yet an index byte is non-zero: non-canonical.
     for scheme in schemes() {
         let f = fixture(scheme);
-        let layout = Layout::of(scheme);
+        let layout = Layout::of();
         let counts = vec![0u8; layout.k];
         assert_refused(&f, &with_hint(&f, &[1], &counts), "non-zero hint padding");
     }
@@ -459,7 +463,7 @@ fn pq_vectors_bug_noncanonical_hint_padding() {
 fn pq_vectors_bug_hint_counts_not_monotonic_or_over_omega() {
     for scheme in schemes() {
         let f = fixture(scheme);
-        let layout = Layout::of(scheme);
+        let layout = Layout::of();
         let mut decreasing = vec![2u8; layout.k];
         decreasing[1] = 1;
         assert_refused(
@@ -479,7 +483,7 @@ fn pq_vectors_bug_infinity_norm_bound() {
     // refuses the signature before any hash is compared.
     for scheme in schemes() {
         let f = fixture(scheme);
-        let layout = Layout::of(scheme);
+        let layout = Layout::of();
         let mut sig = f.sig.clone();
         for b in sig.iter_mut().skip(layout.c_tilde).take(layout.z) {
             *b = 0xFF;
@@ -497,7 +501,13 @@ fn pq_vectors_bug_wrong_lengths() {
         let short = f.sig.get(..f.sig.len() - 1).unwrap().to_vec();
         for sig in [long, short, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &f.pk, &f.msg, ctx::TX_V9, &sig),
+                verify_auth_policy_in(
+                    &SchemeStatusRegistry::genesis(),
+                    &f.pk,
+                    &f.msg,
+                    ctx::TX_V9,
+                    &sig
+                ),
                 Err(PqError::SignatureLength { .. })
             ));
             for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
@@ -511,7 +521,13 @@ fn pq_vectors_bug_wrong_lengths() {
         let short_pk = f.pk.get(..f.pk.len() - 1).unwrap().to_vec();
         for pk in [long_pk, short_pk, Vec::new()] {
             assert!(matches!(
-                verify(scheme, &pk, &f.msg, ctx::TX_V9, &f.sig),
+                verify_auth_policy_in(
+                    &SchemeStatusRegistry::genesis(),
+                    &pk,
+                    &f.msg,
+                    ctx::TX_V9,
+                    &f.sig
+                ),
                 Err(PqError::PublicKeyLength { .. })
             ));
         }
@@ -524,7 +540,13 @@ fn pq_vectors_bug_context_longer_than_255_bytes() {
         let f = fixture(scheme);
         let long = [b'c'; 256];
         assert_eq!(
-            verify(scheme, &f.pk, &f.msg, &long, &f.sig),
+            verify_auth_policy_in(
+                &SchemeStatusRegistry::genesis(),
+                &f.pk,
+                &f.msg,
+                &long,
+                &f.sig
+            ),
             Err(PqError::ContextTooLong(256))
         );
         for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
@@ -537,7 +559,7 @@ fn pq_vectors_bug_context_longer_than_255_bytes() {
         let seed = [0x42u8; 32];
         assert_eq!(
             ml_dsa_sign(scheme, &seed, &f.msg, &long, &[0u8; 32]),
-            Err(PqError::ContextTooLong(256))
+            Err(PqError::RoleNotPermitted(scheme))
         );
     }
 }
@@ -547,7 +569,7 @@ fn pq_vectors_bug_an_empty_context_is_refused_by_the_facade() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(
-            verify(scheme, &f.pk, &f.msg, b"", &f.sig),
+            verify_auth_policy_in(&SchemeStatusRegistry::genesis(), &f.pk, &f.msg, b"", &f.sig),
             Err(PqError::EmptyContext)
         );
     }
@@ -596,12 +618,12 @@ fn pq_vectors_differential_random_inputs() {
             let msg: Vec<u8> = (0..(8 + usize::from(i) * 31))
                 .map(|j| u8::try_from(j & 0xff).unwrap() ^ i)
                 .collect();
-            let ctx = ctx::TABLE[usize::from(i)].to_vec();
+            let ctx = ctx::TX_V9.to_vec();
             let rnd = [i; 32];
-            let sig = ml_dsa_sign(scheme, &seed, &msg, &ctx, &rnd).unwrap();
+            let sig = auth_policy_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
             pool.push((
                 scheme,
-                ml_dsa_public_key(scheme, &seed).unwrap(),
+                auth_policy_ml_dsa_public_key(&seed).unwrap(),
                 msg,
                 ctx,
                 sig,
@@ -730,10 +752,10 @@ fn pq_vectors_verdict_digest() {
             verdicts.push(u8::from(v));
         }
     }
-    assert!(
-        verdicts.len() >= 150,
-        "too few verdicts: {}",
-        verdicts.len()
+    assert_eq!(
+        verdicts.len(),
+        142,
+        "the committed ML-DSA-87 and SLH-DSA vectors have a fixed verdict count"
     );
     let digest: [u8; 32] = Sha3_256::digest(&verdicts).into();
     println!("PQ_VECTOR_DIGEST={}", hex::encode(digest));

@@ -54,6 +54,8 @@ pub enum PqError {
     UnknownScheme(SchemeId),
     /// The scheme exists but its status does not allow verification.
     SchemeNotVerifiable(SchemeId),
+    /// The scheme is implemented but this call path is outside its approved role.
+    RoleNotPermitted(SchemeId),
     /// The scheme is in the table and this build has no implementation for it.
     Unsupported(SchemeId),
     /// The context string is empty.
@@ -108,6 +110,13 @@ impl std::fmt::Display for PqError {
                 write!(
                     f,
                     "scheme 0x{:04x} is not verifiable in its current status",
+                    id.0
+                )
+            }
+            Self::RoleNotPermitted(id) => {
+                write!(
+                    f,
+                    "scheme 0x{:04x} is refused outside its approved role",
                     id.0
                 )
             }
@@ -239,6 +248,43 @@ pub fn verify_in(
     ctx: &[u8],
     signature: &[u8],
 ) -> Result<(), PqError> {
+    if scheme == SchemeId::ML_DSA_87 {
+        return Err(PqError::RoleNotPermitted(scheme));
+    }
+    verify_in_role(registry, scheme, public_key, message, ctx, signature)
+}
+
+/// Verify ML-DSA-87 only for the in-tree AuthPolicy/account-policy role.
+/// This capability stays crate-private; every general PQ facade refuses 87.
+pub(super) fn verify_auth_policy_in(
+    registry: &SchemeStatusRegistry,
+    public_key: &[u8],
+    message: &[u8],
+    ctx: &[u8],
+    signature: &[u8],
+) -> Result<(), PqError> {
+    check_context(ctx)?;
+    if ctx != super::ctx::TX_V9 {
+        return Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87));
+    }
+    verify_in_role(
+        registry,
+        SchemeId::ML_DSA_87,
+        public_key,
+        message,
+        ctx,
+        signature,
+    )
+}
+
+fn verify_in_role(
+    registry: &SchemeStatusRegistry,
+    scheme: SchemeId,
+    public_key: &[u8],
+    message: &[u8],
+    ctx: &[u8],
+    signature: &[u8],
+) -> Result<(), PqError> {
     check_context(ctx)?;
     let (pk_len, sig_len) = lengths(scheme)?;
     if registry.scheme_status(scheme).is_none() {
@@ -309,7 +355,8 @@ pub fn combine_verdicts(primary: bool, secondary: bool) -> Result<(), PqError> {
 /// # Errors
 ///
 /// [`PqError`] for a wrong length or an unsupported scheme.
-pub fn verify_ml_dsa_single(
+#[cfg(test)]
+pub(super) fn verify_ml_dsa_single(
     backend: MlDsaBackend,
     scheme: SchemeId,
     public_key: &[u8],
@@ -390,12 +437,19 @@ pub const ML_DSA_SEED_LEN: usize = 32;
 /// [`PqError::Unsupported`] for a scheme other than the supported ML-DSA-87 profile.
 pub fn ml_dsa_public_key(
     scheme: SchemeId,
-    seed: &[u8; ML_DSA_SEED_LEN],
+    _seed: &[u8; ML_DSA_SEED_LEN],
 ) -> Result<Vec<u8>, PqError> {
     if scheme == SchemeId::ML_DSA_87 {
-        return Ok(ml_dsa_87::public_key(seed));
+        return Err(PqError::RoleNotPermitted(scheme));
     }
     Err(PqError::Unsupported(scheme))
+}
+
+/// Derive an ML-DSA-87 public key only for AuthPolicy/account-policy.
+pub(super) fn auth_policy_ml_dsa_public_key(
+    seed: &[u8; ML_DSA_SEED_LEN],
+) -> Result<Vec<u8>, PqError> {
+    Ok(ml_dsa_87::public_key(seed))
 }
 
 /// Sign with ML-DSA under a 32-byte seed, a context and 32 bytes of
@@ -410,16 +464,29 @@ pub fn ml_dsa_public_key(
 /// [`PqError`] for an empty or too long context, or an unsupported scheme.
 pub fn ml_dsa_sign(
     scheme: SchemeId,
+    _seed: &[u8; ML_DSA_SEED_LEN],
+    _message: &[u8],
+    _ctx: &[u8],
+    _rnd: &[u8; 32],
+) -> Result<Vec<u8>, PqError> {
+    if scheme == SchemeId::ML_DSA_87 {
+        return Err(PqError::RoleNotPermitted(scheme));
+    }
+    Err(PqError::Unsupported(scheme))
+}
+
+/// Sign with ML-DSA-87 only for AuthPolicy/account-policy.
+pub(super) fn auth_policy_ml_dsa_sign(
     seed: &[u8; ML_DSA_SEED_LEN],
     message: &[u8],
     ctx: &[u8],
     rnd: &[u8; 32],
 ) -> Result<Vec<u8>, PqError> {
     check_context(ctx)?;
-    if scheme == SchemeId::ML_DSA_87 {
-        return ml_dsa_87::sign(seed, message, ctx, rnd);
+    if ctx != super::ctx::TX_V9 {
+        return Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87));
     }
-    Err(PqError::Unsupported(scheme))
+    ml_dsa_87::sign(seed, message, ctx, rnd)
 }
 
 /// Sign with the `libcrux-ml-dsa` portable backend. Differential tests only.
@@ -428,7 +495,8 @@ pub fn ml_dsa_sign(
 ///
 /// [`PqError`] for an empty or too long context, or an unsupported scheme.
 /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-pub fn ml_dsa_sign_libcrux(
+#[cfg(test)]
+pub(super) fn ml_dsa_sign_libcrux(
     scheme: SchemeId,
     seed: &[u8; ML_DSA_SEED_LEN],
     message: &[u8],
@@ -687,13 +755,21 @@ mod tests {
     }
 
     #[test]
-    fn ml_dsa_87_round_trips_through_both_verifiers() {
+    fn ml_dsa_87_round_trips_only_through_account_policy_capability() {
         let scheme = SchemeId::ML_DSA_87;
-        let pk = ml_dsa_public_key(scheme, &seed(7)).unwrap();
-        let sig = ml_dsa_sign(scheme, &seed(7), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let registry = SchemeStatusRegistry::genesis();
+        let pk = auth_policy_ml_dsa_public_key(&seed(7)).unwrap();
+        let sig = auth_policy_ml_dsa_sign(&seed(7), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
         assert_eq!(pk.len(), public_key_len(scheme).unwrap());
         assert_eq!(sig.len(), signature_len(scheme).unwrap());
-        assert_eq!(verify(scheme, &pk, MSG, ctx::TX_V9, &sig), Ok(()));
+        assert_eq!(
+            verify_auth_policy_in(&registry, &pk, MSG, ctx::TX_V9, &sig),
+            Ok(())
+        );
+        assert_eq!(
+            verify(scheme, &pk, MSG, ctx::TX_V9, &sig),
+            Err(PqError::RoleNotPermitted(scheme))
+        );
         for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
             assert_eq!(
                 verify_ml_dsa_single(backend, scheme, &pk, MSG, ctx::TX_V9, &sig),
@@ -703,10 +779,10 @@ mod tests {
     }
 
     #[test]
-    fn the_two_ml_dsa_libraries_sign_identically_for_the_approved_profile() {
+    fn the_two_ml_dsa_libraries_sign_identically_for_the_account_policy_context() {
         let rnd = [0x5Au8; 32];
-        let a = ml_dsa_sign(SchemeId::ML_DSA_87, &seed(3), MSG, ctx::QC_V2, &rnd).unwrap();
-        let b = ml_dsa_sign_libcrux(SchemeId::ML_DSA_87, &seed(3), MSG, ctx::QC_V2, &rnd).unwrap();
+        let a = auth_policy_ml_dsa_sign(&seed(3), MSG, ctx::TX_V9, &rnd).unwrap();
+        let b = ml_dsa_sign_libcrux(SchemeId::ML_DSA_87, &seed(3), MSG, ctx::TX_V9, &rnd).unwrap();
         assert_eq!(
             a, b,
             "same seed, context and randomness give the same bytes"
@@ -715,45 +791,57 @@ mod tests {
 
     #[test]
     fn a_wrong_context_message_or_key_is_rejected() {
-        let scheme = SchemeId::ML_DSA_87;
-        let pk = ml_dsa_public_key(scheme, &seed(1)).unwrap();
-        let other = ml_dsa_public_key(scheme, &seed(2)).unwrap();
-        let sig = ml_dsa_sign(scheme, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let registry = SchemeStatusRegistry::genesis();
+        let pk = auth_policy_ml_dsa_public_key(&seed(1)).unwrap();
+        let other = auth_policy_ml_dsa_public_key(&seed(2)).unwrap();
+        let sig = auth_policy_ml_dsa_sign(&seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
         assert_eq!(
-            verify(scheme, &pk, MSG, ctx::BLOCK_V6, &sig),
+            verify_auth_policy_in(&registry, &pk, MSG, ctx::BLOCK_V6, &sig),
+            Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
+        );
+        assert_eq!(
+            verify_auth_policy_in(&registry, &pk, b"other", ctx::TX_V9, &sig),
             Err(PqError::Rejected)
         );
         assert_eq!(
-            verify(scheme, &pk, b"other", ctx::TX_V9, &sig),
-            Err(PqError::Rejected)
-        );
-        assert_eq!(
-            verify(scheme, &other, MSG, ctx::TX_V9, &sig),
+            verify_auth_policy_in(&registry, &other, MSG, ctx::TX_V9, &sig),
             Err(PqError::Rejected)
         );
     }
 
     #[test]
     fn empty_long_and_unregistered_contexts_are_refused() {
-        let scheme = SchemeId::ML_DSA_87;
-        let pk = ml_dsa_public_key(scheme, &seed(1)).unwrap();
-        let sig = ml_dsa_sign(scheme, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
+        let registry = SchemeStatusRegistry::genesis();
+        let pk = auth_policy_ml_dsa_public_key(&seed(1)).unwrap();
+        let sig = auth_policy_ml_dsa_sign(&seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
         assert_eq!(
-            verify(scheme, &pk, MSG, b"", &sig),
+            verify_auth_policy_in(&registry, &pk, MSG, b"", &sig),
             Err(PqError::EmptyContext)
         );
         let oversized = vec![b'X'; MAX_CONTEXT_LEN + 1];
         assert!(matches!(
-            verify(scheme, &pk, MSG, &oversized, &sig),
+            verify_auth_policy_in(&registry, &pk, MSG, &oversized, &sig),
             Err(PqError::ContextTooLong(n)) if n == oversized.len()
         ));
         assert_eq!(
-            verify(scheme, &pk, MSG, b"UNREGISTERED_TEST_CTX_V1", &sig),
+            verify_auth_policy_in(&registry, &pk, MSG, b"UNREGISTERED_TEST_CTX_V1", &sig),
             Err(PqError::UnregisteredContext)
         );
         assert_eq!(
-            ml_dsa_sign(scheme, &seed(1), MSG, b"", &[0u8; 32]),
+            auth_policy_ml_dsa_sign(&seed(1), MSG, b"", &[0u8; 32]),
             Err(PqError::EmptyContext)
+        );
+        assert_eq!(
+            ml_dsa_public_key(SchemeId::ML_DSA_87, &seed(1)),
+            Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
+        );
+        assert_eq!(
+            ml_dsa_sign(SchemeId::ML_DSA_87, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]),
+            Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
+        );
+        assert_eq!(
+            verify(SchemeId::ML_DSA_87, &pk, MSG, ctx::TX_V9, &sig),
+            Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
     }
 
@@ -786,10 +874,8 @@ mod tests {
 
     #[test]
     fn unknown_schemes_and_non_signature_families_are_refused() {
-        let pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &seed(1)).unwrap();
-        let sig = ml_dsa_sign(SchemeId::ML_DSA_87, &seed(1), MSG, ctx::TX_V9, &[0u8; 32]).unwrap();
         assert_eq!(
-            verify(SchemeId(0x7777), &pk, MSG, ctx::TX_V9, &sig),
+            verify(SchemeId(0x7777), &[], MSG, ctx::TX_V9, &[]),
             Err(PqError::UnknownScheme(SchemeId(0x7777)))
         );
         assert!(matches!(

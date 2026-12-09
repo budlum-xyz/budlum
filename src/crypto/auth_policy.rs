@@ -213,6 +213,8 @@ pub enum PolicyError {
     Malformed(&'static str),
     /// The context is empty or longer than FIPS 204 allows.
     BadContext,
+    /// ML-DSA-87 is used outside the account-policy transaction context.
+    RoleNotPermitted,
     /// The Ed25519 key is malformed or weak.
     BadEd25519Key,
     /// The Ed25519 signature did not verify.
@@ -236,6 +238,7 @@ impl core::fmt::Display for PolicyError {
         match self {
             Self::Malformed(what) => write!(f, "malformed {what}"),
             Self::BadContext => write!(f, "bad context"),
+            Self::RoleNotPermitted => write!(f, "signature context is outside account policy"),
             Self::BadEd25519Key => write!(f, "bad Ed25519 key"),
             Self::Ed25519Rejected => write!(f, "Ed25519 signature rejected"),
             Self::Ed25519NotVerifiable => write!(f, "Ed25519 is not verifiable"),
@@ -453,15 +456,17 @@ pub fn verify_in(
     if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
         return Err(PolicyError::BadContext);
     }
+    if ctx != super::ctx::TX_V9 {
+        return Err(PolicyError::RoleNotPermitted);
+    }
     let message = representative(ctx, payload);
     let ed = if registry.scheme_verifies(SchemeId::ED25519) {
         verify_ed25519(&keys.ed25519, &message, &signature.ed25519)
     } else {
         Err(PolicyError::Ed25519NotVerifiable)
     };
-    let ml = pq::verify_in(
+    let ml = pq::verify_auth_policy_in(
         registry,
-        SchemeId::ML_DSA_87,
         &keys.ml_dsa_87,
         &message,
         ctx,
@@ -615,7 +620,7 @@ impl PolicySigner {
                 (DeviceSigner::TestFast(Box::new(s)), root)
             }
         };
-        let ml_dsa_87 = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, ml_dsa_seed)
+        let ml_dsa_87 = pq::auth_policy_ml_dsa_public_key(ml_dsa_seed)
             .map_err(|e| PolicyError::Signing(e.to_string()))?;
         let ed25519 = SigningKey::from_bytes(ed_seed).verifying_key().to_bytes();
         Ok(Self {
@@ -656,6 +661,9 @@ impl PolicySigner {
         if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
             return Err(PolicyError::BadContext);
         }
+        if ctx != super::ctx::TX_V9 {
+            return Err(PolicyError::RoleNotPermitted);
+        }
         if leaf >= self.keys.device.row.leaves() {
             return Err(PolicyError::LeafOutOfRange);
         }
@@ -668,7 +676,7 @@ impl PolicySigner {
             }
         }
         .map_err(|e| PolicyError::Signing(format!("{e:?}")))?;
-        let ml_dsa_87 = pq::ml_dsa_sign(SchemeId::ML_DSA_87, &self.ml_dsa_seed, &message, ctx, rnd)
+        let ml_dsa_87 = pq::auth_policy_ml_dsa_sign(&self.ml_dsa_seed, &message, ctx, rnd)
             .map_err(PolicyError::MlDsa)?;
         let ed25519 = SigningKey::from_bytes(&self.ed_seed)
             .sign(&message)
@@ -838,6 +846,32 @@ mod tests {
         other.ed25519 = signer(8).keys().ed25519;
         assert_eq!(other.opening_address(), base);
         assert_ne!(address_v4(&[0; 32]), address_v4(&[1; 32]));
+    }
+
+    #[test]
+    fn mldsa87_policy_component_cannot_authorize_another_application_role() {
+        let mut signer = signer(9);
+        let keys = signer.keys().clone();
+        let tx_signature = signer.sign(CTX, b"tx", 0, &[0; 32]).unwrap();
+        assert_eq!(verify(&keys, CTX, b"tx", &tx_signature), Ok(()));
+        assert_eq!(
+            signer.sign(
+                super::super::ctx::OFFLINE_VOUCHER_V1,
+                b"voucher",
+                1,
+                &[0; 32]
+            ),
+            Err(PolicyError::RoleNotPermitted)
+        );
+        assert_eq!(
+            verify(
+                &keys,
+                super::super::ctx::IDENTITY_ADDR_LINK_V1,
+                b"link",
+                &tx_signature
+            ),
+            Err(PolicyError::RoleNotPermitted)
+        );
     }
 
     #[test]
