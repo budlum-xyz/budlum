@@ -44,12 +44,29 @@ reason = "Levels are named by their effect."
 [[concept]]
 old = ["Mikoriza", "Mycorrhiza"]
 patterns = ['(?i)mikoriza', '(?i)mycorrhiza']
+# Wire and filesystem identities keep the old spelling on purpose. The message
+# kind `budlum/mikoriza/allocation/v1` is a protocol constant on both ends of
+# the bridge, the `[mikoriza]` table in the testnet config is read by deployed
+# operators, and `contracts/mikoriza/` is a directory name that the Solidity
+# import paths and the deployment tool resolve against. Renaming any of them
+# is a protocol or deployment change with its own version bump, not a code
+# cleanup: a node that sent the new kind to an old peer would be silently
+# undecodable. Everywhere the name is prose, it is renamed.
+allow_paths = [
+  "src/settlement/shared_security.rs",
+  "src/cross_domain/evm/outbound.rs",
+  "src/core/transaction.rs",
+  "src/chain/finality.rs",
+  "config/",
+  "contracts/",
+  "xtask/tools/src/contracts.rs",
+]
 new_code = "shared_security"
 term_en = "shared security"
 term_tr = "Paylaşılan güvenlik"
 area = "settlement"
 owner = "settlement"
-reason = "Standard industry term."
+reason = "Standard industry term; wire and on-chain identities keep the old spelling until their own version bump."
 
 [[concept]]
 old = ["Graft", "Aşı"]
@@ -266,7 +283,7 @@ term_tr = "AI Doğrulama Katmanı, VL-0 ile VL-3, DIP, APB, cihaz içi asistan"
 area = "ai"
 owner = "ai-privacy"
 reason = "The names state the function."
-allow_paths = ["xtask/gates/src/gates/no_upstream_brands.rs", ".quality/typos.toml"]
+allow_paths = ["xtask/gates/src/gates/no_upstream_brands.rs", ".quality/typos.toml", "xtask/tools/src/fsf_fit.rs", "docs/CONTRIBUTING.md"]
 
 [[concept]]
 old = ["Gövde", "Gövde-RV32", "govde-konuk", "Cep kanıtçısı"]

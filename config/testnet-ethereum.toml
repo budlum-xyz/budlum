@@ -17,7 +17,7 @@ budlum_chain_id = 45261
 
 [verifier]
 # BudlumFinalityVerifier constructor commitments, published as the key-hash
-# manifest of the deployment ceremony. Empty until the ceremony (Ayaz).
+# manifest of the deployment ceremony. Empty until the ceremony.
 challenge_window_blocks = 7200
 fraud_proof_verifier = ""
 committee_pubkey_hash = ""
@@ -26,7 +26,7 @@ ml_dsa_pubkey_hash = ""
 
 [mikoriza]
 # EigenLayer Sepolia AllocationManager and the strategies the operator set
-# uses. Empty until an EigenLayer test operator exists (Ayaz).
+# uses. Empty until an EigenLayer test operator exists.
 allocation_manager = ""
 operator_set_id = 0
 strategies = ""

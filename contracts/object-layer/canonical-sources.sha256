@@ -1,0 +1,13 @@
+# SHA-256 of every object-layer endpoint and verifier source, the digests
+# `FamilyProfile::canonical_build` records. CI checks the tree against this
+# file (`sha256sum -c`) before it builds the deployable code, and a core test
+# checks `canonical_build` against it. A source change updates this file in
+# the same change.
+f9d438aed14eefa7ec7c5d8d79416b3f53761cf5f61dba75581a2ce1aa48db98  contracts/object-layer/BudlumSettlementEndpoint.sol
+aed4a18067bf462d7e8514d47b3f35460596502fc8dba715a4a39a2c32b5ebe6  contracts/object-layer/BudlumObjectLayerFinality.sol
+708c73d5593898639440d0b20ecb70644cb14643068d9380592a0fe4d9844c43  contracts/object-layer/cosmwasm/src/contract.rs
+a19e73c60a022714835cd14f79d3ba40f370f893de85071e2223bffce375270b  contracts/object-layer/cosmwasm/src/verifier.rs
+d650d2f492957b4f1e75a6150c8f286b1cd8673d647bca5edab0f3186742109c  contracts/object-layer/svm/src/lib.rs
+89be1172e781c9b4884241cd9a160956414fc57105cdf43baf8f67330e8dfbfd  contracts/object-layer/svm/src/verifier.rs
+cee878c01458f9e1340e454ca982e5e1733dec7d6fe570b4080921bd0b395c1d  contracts/object-layer/move/sources/settlement_endpoint.move
+276acb8d161a6d1211a4fa07f11f8a433687f14dd156aa3a3ebd06d66bb9b26c  contracts/object-layer/move/sources/budlum_verifier.move
