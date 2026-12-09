@@ -28,6 +28,7 @@
             protobuf
             cmake
             git
+            python3
           ];
 
           buildInputs = with pkgs; [

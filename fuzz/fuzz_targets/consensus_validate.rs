@@ -81,8 +81,8 @@ fuzz_target!(|data: &[u8]| {
         nonce: take_u64(data, 201),
         epoch: take_u64(data, 209),
         slot: take_u64(data, 217),
-        vrf_output: data.get(225..241).unwrap_or_default().to_vec(),
-        vrf_proof: data.get(241..273).unwrap_or_default().to_vec(),
+        eligibility_output: data.get(225..241).unwrap_or_default().to_vec(),
+        eligibility_proof: data.get(241..273).unwrap_or_default().to_vec(),
         validator_set_hash: hex32(take_32(data, 305)),
         slashing_evidence: None,
         slashing_reports: None,
@@ -92,6 +92,7 @@ fuzz_target!(|data: &[u8]| {
         witness_root,
         seat_participation: None,
         frame_hash: None,
+        ldf: None,
     };
 
     // Header encoding is deterministic and its hash survives a round trip.
@@ -128,8 +129,8 @@ fuzz_target!(|data: &[u8]| {
     block.nonce = header.nonce;
     block.epoch = header.epoch;
     block.slot = header.slot;
-    block.vrf_output = header.vrf_output.clone();
-    block.vrf_proof = header.vrf_proof.clone();
+    block.eligibility_output = header.eligibility_output.clone();
+    block.eligibility_proof = header.eligibility_proof.clone();
     block.validator_set_hash = header.validator_set_hash.clone();
     block.storage_root = header.storage_root;
     block.witness_root = header.witness_root;
