@@ -5,6 +5,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::privacy_transfers_enabled;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::core::transaction_kind::TransactionKind;
 use crate::error::{BudlumError, BudlumResult};
 use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
 use bincode::Options;
@@ -117,35 +118,56 @@ fn ai_layer_enabled(chain_id: u64) -> bool {
             .value()
 }
 
+/// Whether `role` is one of the AI inference layer's two roles.
+fn is_ai_role(role: u32) -> bool {
+    matches!(
+        crate::registry::role::RoleId(role),
+        crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
+    )
+}
+
+/// The role a role door carries, `None` for every other door.
+fn role_door_role(tx_type: &TransactionType) -> Option<u32> {
+    match tx_type {
+        TransactionType::RoleBond { role }
+        | TransactionType::RoleUnbond { role }
+        | TransactionType::RoleWithdraw { role } => Some(*role),
+        _ => None,
+    }
+}
+
 /// Every transaction door that belongs to the on-chain AI inference layer.
 ///
 /// The Data Market (`AiOfferData` and `AiPurchaseData`) is an open application
 /// surface with its own grant, replay and payment rules; it is not gated here.
-fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
-    match tx_type {
-        TransactionType::AiModelRegister(_)
-        | TransactionType::AiInferenceRequest(_)
-        | TransactionType::AiInferenceResult(_)
-        | TransactionType::AiFeeReclaim(_)
-        | TransactionType::AiModelDeactivate(_)
-        | TransactionType::AiModelReactivate(_)
-        | TransactionType::AiRequestCancel(_)
-        | TransactionType::AiDisputeSlash { .. }
-        | TransactionType::AiAgentPayment(_)
-        | TransactionType::AiAgentPaymentRelease(_)
-        | TransactionType::AiAgentPaymentReclaim(_)
-        | TransactionType::AiAttachExecutionProof { .. }
-        | TransactionType::AiOperatorBond
-        | TransactionType::AiOperatorUnbond
-        | TransactionType::AiOperatorWithdraw => true,
-        TransactionType::RoleBond { role }
-        | TransactionType::RoleUnbond { role }
-        | TransactionType::RoleWithdraw { role } => matches!(
-            crate::registry::role::RoleId(*role),
-            crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
-        ),
+/// A role door belongs to the layer when it carries one of the layer's roles.
+fn is_ai_layer_kind(kind: TransactionKind, role: Option<u32>) -> bool {
+    match kind {
+        TransactionKind::AiModelRegister
+        | TransactionKind::AiInferenceRequest
+        | TransactionKind::AiInferenceResult
+        | TransactionKind::AiFeeReclaim
+        | TransactionKind::AiModelDeactivate
+        | TransactionKind::AiModelReactivate
+        | TransactionKind::AiRequestCancel
+        | TransactionKind::AiDisputeSlash
+        | TransactionKind::AiAgentPayment
+        | TransactionKind::AiAgentPaymentRelease
+        | TransactionKind::AiAgentPaymentReclaim
+        | TransactionKind::AiAttachExecutionProof
+        | TransactionKind::AiOperatorBond
+        | TransactionKind::AiOperatorUnbond
+        | TransactionKind::AiOperatorWithdraw => true,
+        TransactionKind::RoleBond | TransactionKind::RoleUnbond | TransactionKind::RoleWithdraw => {
+            role.is_some_and(is_ai_role)
+        }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
+    is_ai_layer_kind(tx_type.kind(), role_door_role(tx_type))
 }
 
 /// The doors that only settle state the layer already holds.
@@ -166,21 +188,23 @@ fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
 /// exemption only removes the chain-id refusal. New value cannot enter,
 /// because `AiOperatorBond`, `AiInferenceRequest` and `AiAgentPayment` stay
 /// closed. `a_bond_taken_before_the_closure_can_still_leave_testnet` is proof.
-fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
-    match tx_type {
-        TransactionType::AiOperatorUnbond
-        | TransactionType::AiOperatorWithdraw
-        | TransactionType::AiFeeReclaim(_)
-        | TransactionType::AiRequestCancel(_)
-        | TransactionType::AiAgentPaymentReclaim(_)
-        | TransactionType::AiAgentPaymentRelease(_)
-        | TransactionType::AiDisputeSlash { .. } => true,
-        TransactionType::RoleUnbond { role } | TransactionType::RoleWithdraw { role } => matches!(
-            crate::registry::role::RoleId(*role),
-            crate::registry::role::roles::AI_VERIFIER | crate::registry::role::roles::AI_OPERATOR
-        ),
+fn is_ai_layer_exit_kind(kind: TransactionKind, role: Option<u32>) -> bool {
+    match kind {
+        TransactionKind::AiOperatorUnbond
+        | TransactionKind::AiOperatorWithdraw
+        | TransactionKind::AiFeeReclaim
+        | TransactionKind::AiRequestCancel
+        | TransactionKind::AiAgentPaymentReclaim
+        | TransactionKind::AiAgentPaymentRelease
+        | TransactionKind::AiDisputeSlash => true,
+        TransactionKind::RoleUnbond | TransactionKind::RoleWithdraw => role.is_some_and(is_ai_role),
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
+    is_ai_layer_exit_kind(tx_type.kind(), role_door_role(tx_type))
 }
 
 fn check_ai_layer(chain_id: u64) -> BudlumResult<()> {
@@ -194,16 +218,20 @@ fn check_ai_layer(chain_id: u64) -> BudlumResult<()> {
     }
 }
 
-/// One network boundary for execution, mempool admission and RPC precheck.
-/// Entry is closed before an account, fee, note, grant or escrow can change;
-/// settlement of pre-existing AI bonds and escrows remains available.
-pub(crate) fn check_transaction_features(
+/// The network boundary for one door: whether `chain_id` admits a transaction
+/// of `kind`, carrying `role` when it is a role door.
+///
+/// The verdict depends on the kind and the role alone, never on the rest of
+/// the payload, which is what lets the launch matrix carry one row per
+/// transaction type (`TransactionKind::launch_row`).
+pub(crate) fn check_kind_features(
     chain_id: u64,
-    tx_type: &TransactionType,
+    kind: TransactionKind,
+    role: Option<u32>,
 ) -> BudlumResult<()> {
     if matches!(
-        tx_type,
-        TransactionType::PrivateTransferSubmit(_) | TransactionType::PrivacyNoteInsert(_)
+        kind,
+        TransactionKind::PrivateTransferSubmit | TransactionKind::PrivacyNoteInsert
     ) && !privacy_transfers_enabled(chain_id)
     {
         return Err(privacy_closed_refusal(
@@ -211,10 +239,20 @@ pub(crate) fn check_transaction_features(
             "private transfers are disabled on mainnet until full proof verification is wired",
         ));
     }
-    if is_ai_layer_transaction(tx_type) && !is_ai_layer_exit(tx_type) {
+    if is_ai_layer_kind(kind, role) && !is_ai_layer_exit_kind(kind, role) {
         check_ai_layer(chain_id)?;
     }
     Ok(())
+}
+
+/// One network boundary for execution, mempool admission and RPC precheck.
+/// Entry is closed before an account, fee, note, grant or escrow can change;
+/// settlement of pre-existing AI bonds and escrows remains available.
+pub(crate) fn check_transaction_features(
+    chain_id: u64,
+    tx_type: &TransactionType,
+) -> BudlumResult<()> {
+    check_kind_features(chain_id, tx_type.kind(), role_door_role(tx_type))
 }
 
 impl Executor {
@@ -241,13 +279,13 @@ impl Executor {
         })
     }
 
-    /// Active bond floor for `validator` on `chain_id`, honoring both Filiz
+    /// Active bond floor for `validator` on `chain_id`, honoring both election
     /// seat registration and `ValidatorClass::Full` directory records alongside
     /// any governance-raised registry `min_stake`.
     fn validator_active_floor(state: &AccountState, validator: &Address, chain_id: u64) -> u64 {
         let is_full_seat = state
             .get_validator(validator)
-            .is_some_and(|v| v.filiz.is_some())
+            .is_some_and(|v| v.leader_election.is_some())
             || state
                 .validator_directory
                 .get(validator)
@@ -818,9 +856,14 @@ impl Executor {
                         "Consensus key registration requires zero amount/recipient and empty data",
                     ));
                 }
-                registration
-                    .validate(tx.from, tx.chain_id)
-                    .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                crate::consensus::registration::verify_consensus_keys(
+                    registration,
+                    tx.from,
+                    tx.chain_id,
+                )
+                .map_err(|error| {
+                    BudlumError::validation("invalid_consensus_keys", error.to_string())
+                })?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
                 let min_stake = if delegated_stake > 0 {
@@ -830,6 +873,7 @@ impl Executor {
                         .map_or(1, |network| network.min_stake())
                 };
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
+                let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
                         "validator_not_bonded",
@@ -842,7 +886,24 @@ impl Executor {
                         "Active validator keys cannot change mid-epoch; unbond before replacement",
                     ));
                 }
-                validator.vrf_public_key = registration.vrf_public_key.clone();
+                // The leader commitment is scheduled like any other hash-chain
+                // registration: usable after the activation delay, never at
+                // once, so a fresh key set cannot elect itself in its own epoch.
+                let mut leader = validator.leader_election.clone().unwrap_or_default();
+                leader
+                    .register(
+                        tx.from.0,
+                        registration.leader_commitment.commitment,
+                        registration.leader_commitment.length,
+                        epoch,
+                    )
+                    .map_err(|error| {
+                        BudlumError::validation(
+                            "invalid_leader_commitment",
+                            format!("leader commitment refused: {error:?}"),
+                        )
+                    })?;
+                validator.leader_election = Some(leader);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.pq_public_key = registration.pq_public_key.clone();
@@ -991,7 +1052,7 @@ impl Executor {
                     validator.stake = new_stake;
                 }
 
-                // Enforce both aggregate and self-bond floors across Filiz and
+                // Enforce both aggregate and self-bond floors across election and
                 // ValidatorClass::Full directory seats, clamp snapshotted vote
                 // weight on open proposals, and sync the reduced bond into the
                 // permissionless registry.
@@ -1139,12 +1200,16 @@ impl Executor {
                         // The full escalating proposal price checked above. Do
                         // Not levy a second hidden debit: the fee-only protocol
                         // Must route the charged amount through block settlement.
-                        state
+                        let id = state
                             .governance
                             .create_proposal(tx.from, p_type, state.epoch_index, duration)
                             .map_err(|e| {
                                 BudlumError::validation("governance_proposal_creation_failed", e)
                             })?;
+                        // Snapshot both lanes' whole eligible weight now:
+                        // moving stake later does not change the outcome.
+                        let signing_total = state.get_total_stake();
+                        state.governance.snapshot_lane_totals(id, signing_total, 0);
                     }
                 }
 
@@ -2177,40 +2242,15 @@ impl Executor {
                         )
                     })?;
 
-                // F4 treasury_pool (Q-X4 config_driven): 80% protocol share goes to burn_reserve (treasury) if set,
-                // Otherwise implicit burn (honest fallback). This makes Treasury/Burn explicit per Constitution
-                // Analysis: "Implicit burn" is CORRECT - the booster's
-                // Balance was already reduced by `amount`, and only `creator_share`
-                // + `bud_share` are credited elsewhere. The remaining `protocol_share`
-                // (80%) is effectively burned because it leaves no account balance.
-                // This is equivalent to deducting from booster and not crediting
-                // Anyone - circulating_supply strictly decreases. No fix needed.
+                // The protocol share is destroyed, never deposited. The booster
+                // already paid `amount`; only the creator and storage shares are
+                // credited, and the remainder is recorded as destroyed supply so
+                // the burn is accounted for, not just implied by a missing
+                // credit. No account, the burn reserve included, receives it:
+                // a protocol share that lands in an address accumulates in
+                // whatever key controls that address.
                 if protocol_share > 0 {
-                    if let Some(treasury_addr) = state.burn_reserve_address {
-                        let treasury = state.get_or_create(&treasury_addr);
-                        // Checked add for treasury credit
-                        treasury.balance = treasury
-                            .balance
-                            .checked_add(protocol_share)
-                            .ok_or_else(|| {
-                                BudlumError::validation(
-                                    "balance_overflow",
-                                    "Protocol treasury share overflow",
-                                )
-                            })?;
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_treasury = %treasury_addr,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol treasury credited (80%)"
-                        );
-                    } else {
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol fee burned (no treasury set, Constitution Treasury/Burn)"
-                        );
-                    }
+                    state.record_destroyed(u128::from(protocol_share));
                 }
 
                 tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, bud_share = %bud_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");
@@ -2694,7 +2734,7 @@ impl Executor {
                     BudlumError::validation("balance_overflow", "Marketplace sale credit overflow")
                 })?;
             }
-            TransactionType::BudlumxyzRegisterApp {
+            TransactionType::AppRegistryRegisterApp {
                 name,
                 category,
                 website_url,
@@ -2760,7 +2800,7 @@ impl Executor {
                     })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::BudlumxyzAttestApp { app_id } => {
+            TransactionType::AppRegistryAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`
                 // refuses unless `tx.from` is the app's registered developer,
                 // and that refusal is the whole point of the transaction:
@@ -3110,7 +3150,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRegisterDataAsset(asset) => {
+            TransactionType::DataMarketRegisterDataAsset(asset) => {
                 let mut asset = asset.clone();
                 if asset.owner != tx.from {
                     return Err(BudlumError::validation(
@@ -3178,7 +3218,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenAuthorizeSale(authorization) => {
+            TransactionType::DataMarketAuthorizeSale(authorization) => {
                 let authorization = authorization.clone();
                 if authorization.seller != tx.from {
                     return Err(BudlumError::validation(
@@ -3196,7 +3236,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenGrantAccess(grant) => {
+            TransactionType::DataMarketGrantAccess(grant) => {
                 let grant = grant.clone();
                 // Grants are owner-submitted: the transaction signature is the
                 // owner's word, so no embedded owner signature is
@@ -3227,7 +3267,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRevokeGrant(grant_id) => {
+            TransactionType::DataMarketRevokeGrant(grant_id) => {
                 state
                     .marketplace
                     .revoke_access_grant(grant_id, &tx.from)
@@ -3238,7 +3278,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::PollenRevokeDataAsset(asset_id) => {
+            TransactionType::DataMarketRevokeDataAsset(asset_id) => {
                 state
                     .marketplace
                     .revoke_data_asset(asset_id, &tx.from)
@@ -3688,7 +3728,7 @@ impl Executor {
                 // them cannot be verified, so a proof-required model still
                 // fails closed - but for a reason that names what is missing
                 // from the proof rather than what is missing from the node.
-                let mut stark_girisi: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
+                let mut stark_input: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
                 if model
                     .as_ref()
                     .is_some_and(|spec| spec.require_execution_proof)
@@ -3787,16 +3827,16 @@ impl Executor {
                     let expected_inputs = claimed_inputs.to_execution_inputs();
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
-                    stark_girisi = Some((program, expected_inputs));
+                    stark_input = Some((program, expected_inputs));
                 }
                 // One call for both halves. The bundle is the only shape this
                 // path can reach for, so a proof cannot clear the structural
                 // checks and skip the STARK, or clear the STARK while its
                 // commitments name a different request.
-                let giris = stark_girisi
+                let stark_bundle = stark_input
                     .as_ref()
                     .map(|(program, inputs)| (program.as_slice(), inputs));
-                let report = match giris {
+                let report = match stark_bundle {
                     Some((program, inputs)) => crate::ai::execution::verify_execution_proof_full(
                         proof,
                         &req,
@@ -3963,7 +4003,7 @@ impl Executor {
                 // finalization (`require_execution_proof`) and `require_proof`
                 // agent-payment escrow release; a structural-only attach stores
                 // evidence and nothing else.
-                let fully_verified = stark_girisi.is_some() && report.stark_ok == Some(true);
+                let fully_verified = stark_input.is_some() && report.stark_ok == Some(true);
                 state
                     .ai_registry
                     .attach_execution_proof(request_id, &tx.from, proof.clone(), fully_verified)
@@ -3994,7 +4034,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::StateUpdate { domain_id, .. } => {
-                // /: the nonce writes a domain commitment carries
+                // The nonce writes a domain commitment carries
                 // are applied by the settlement door
                 // (`SettlementTx::SubmitCommitment`), in the same transaction
                 // that verifies the commitment's finality. A separate nonce
@@ -4125,7 +4165,7 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::Vault(vault_tx) => {
+            TransactionType::NftFolders(vault_tx) => {
                 // One arm delegating to the tested body
                 // (`socialfi::execute_vault_tx`): every ownership reading
                 // and every structural refusal lives there. The frame owes
@@ -4998,7 +5038,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::ExternalDomain(external_tx) => {
-                // /: one arm delegating to the tested body
+                // One arm delegating to the tested body
                 // (`execute_external_domain_tx`), which decides every
                 // refusal before it writes. Bonds are named in the payload
                 // and escrowed by the body; the header carries no value.
@@ -5031,7 +5071,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::Settlement(settlement_tx) => {
-                // /: one arm delegating to the door
+                // One arm delegating to the door
                 // (`execute_settlement_tx`). The operator bond is named in
                 // the domain record and escrowed by the door; the header
                 // carries no value.
@@ -5062,7 +5102,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::Bridge(bridge_tx) => {
-                // /: one arm delegating to the door
+                // One arm delegating to the door
                 // (`execute_bridge_tx`). A lock names its amount in the
                 // payload and the door debits it; the header carries no
                 // value.
@@ -5092,7 +5132,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::CanaryCommit { commitment } => {
-                // /: step one of a quantum canary claim. The book
+                // Step one of a quantum canary claim. The book
                 // checks the duplicate and the per-claimer quota before it
                 // inserts, so a refusal leaves it as it was.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
@@ -5121,34 +5161,34 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
-                // /: schedule the chain; it activates three epoch
+            TransactionType::RegisterHashChainElection { commitment, length } => {
+                // Schedule the chain; it activates three epoch
                 // boundaries later and never replaces a pending rotation.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
-                        "filiz_registration_shape",
-                        "a Filiz registration requires zero amount, zero recipient and empty data",
+                        "leader_chain_registration_shape",
+                        "a election registration requires zero amount, zero recipient and empty data",
                     ));
                 }
                 if state.spendable_balance(&tx.from) < tx.fee {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the Filiz registration fee",
+                        "insufficient balance for the election registration fee",
                     ));
                 }
                 let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
-                        "filiz_not_validator",
-                        "only a validator can register a Filiz Chain",
+                        "leader_chain_not_validator",
+                        "only a validator can register a election chain",
                     )
                 })?;
                 validator
-                    .filiz
+                    .leader_election
                     .get_or_insert_with(Default::default)
                     .register(tx.from.0, *commitment, *length, epoch)
                     .map_err(|e| {
-                        BudlumError::validation("filiz_registration_refused", format!("{e:?}"))
+                        BudlumError::validation("leader_chain_registration_refused", format!("{e:?}"))
                     })?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -5157,7 +5197,7 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
             TransactionType::CanaryReveal { canary, proof } => {
-                // /: step two. A valid proof applies the alarm
+                // Step two. A valid proof applies the alarm
                 // effect to the book in this block (INV-09). The bounty is
                 // zero (`QUANTUM_CANARY_BOUNTY_ATOMS`); nothing is minted.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
@@ -5620,6 +5660,30 @@ impl Executor {
                         .bns_registry
                         .set_base_cost(base_cost)
                         .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
+                }
+                crate::core::governance::GovernanceAction::SetBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => {
+                    // The policy was bounded when the vote was taken; what
+                    // can still fail here is the domain, which may have left
+                    // the settlement registry since. A ceiling that is not
+                    // installed leaves the domain closed to value, which is
+                    // the fail-closed outcome, so the vote is dropped and
+                    // logged rather than stopping every later block.
+                    match crate::cross_domain::bridge_tx::install_bridge_ceiling(
+                        state, domain_id, policy,
+                    ) {
+                        Ok(()) => tracing::info!(
+                            "Installed bridge ceiling: domain={} justification={}",
+                            domain_id,
+                            hex::encode(justification_hash)
+                        ),
+                        Err(e) => tracing::warn!(
+                            "Bridge ceiling vote for domain {domain_id} not installed: {e}"
+                        ),
+                    }
                 }
                 crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
                 | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
@@ -7070,7 +7134,9 @@ mod tests {
         state.add_balance(&validator, min_stake.saturating_add(500_000));
         state.add_validator(validator, min_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
+            v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+                v.address.0,
+            ));
             v.bls_public_key = vec![0xBB; 48];
             v.pq_public_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7125,7 +7191,9 @@ mod tests {
         );
         state.add_validator(validator, base_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
+            v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+                v.address.0,
+            ));
             v.bls_public_key = vec![0xBB; 48];
             v.pq_public_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7381,7 +7449,8 @@ mod tests {
         state.add_balance(&val, 1_000);
         state.add_validator_with_floor(val, floor, floor);
         if let Some(entry) = state.get_validator_mut(&val) {
-            entry.filiz = Some(crate::consensus::filiz::FilizRegistration::default());
+            entry.leader_election =
+                Some(crate::consensus::hash_chain_election::ElectionRegistration::default());
             entry.active = true;
         }
         let unstake = Transaction::new_with_chain_id(
@@ -7674,7 +7743,6 @@ mod tests {
                     bls_key: vec![0x22; 96],
                     bls_pop: vec![0x33; 48],
                     seat: Some(SeatFields {
-                        vrf_key: vec![0x44; 32],
                         pq_vote_key: vec![0x55; 32],
                         leader_commitment: LeaderCommitment {
                             commitment: [0x66; 32],

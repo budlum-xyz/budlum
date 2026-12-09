@@ -1,31 +1,34 @@
-//! The post-quantum canonical source of state recovery.
+//! The post-quantum canonical source of state recovery, bound to the three
+//! levels of locked dual finality.
 //!
-//! WIRING: wired - `Blockchain` keeps one [`PqCanonicalSource`] and feeds it
-//! with the anchors and Root Seals its emission pipeline built and verified
-//! (`Blockchain::emit_anchor_for`) and with the finality checkpoints that
-//! carry a verified ML-DSA QC blob; the node runtime's health tick
-//! (`src/chain/state_recovery/tick.rs`) reads canonical commitments and seal
-//! ids only from it. Rules are pinned by this file's tests.
+//! WIRING: wired - `Blockchain` keeps one [`PqCanonicalSource`]; the node
+//! runtime's health tick (`src/chain/state_recovery/tick.rs`) reads canonical
+//! commitments and seal ids only from it. The chain does not produce LDF
+//! artefacts yet (the two lanes are not the live finality path), so no stage
+//! has an entry on a running node: `canonical` answers `None` and the tick
+//! alarms instead of reverting. That is the closed answer for a level that is
+//! not running. Each `accept_*` door verifies its input with the LDF library
+//! and is pinned by this file's tests.
 //!
 //! # What counts as canonical
 //!
 //! A recovery stage is trusted through a seal, and a seal is trusted only
-//! when a post-quantum signature family stands behind it:
+//! when a hash-based signature family stands behind it:
 //!
-//! - **Polyp**: the latest Root Seal (SLH-DSA-SHAKE-256s, hash based). The
-//!   commitment is the seal digest, which chains to every earlier seal. The
-//!   Handoff chain joins this stage with; until then Root Seals are the
-//!   only Polyp source.
-//! - **Ephyra**: a verified Anchor V2 (two of three ML-DSA-87 keys of the
-//!   ledger). The commitment is the aggregate root the anchor signs.
-//! - **Medusa**: the finality checkpoint with its ML-DSA-65 QC. The BLS
-//!   certificate may be part of the seal, but a seal whose scheme set holds no
-//!   post-quantum family is refused ([`SourceError::NotPostQuantum`]).
+//! - **Polyp**: the deep lock ([`crate::ldf::deep_lock`]). The first record
+//!   must start the chain of deep locks (a zero `previous`) and carry its own
+//!   quorum in both lanes; every later record is taken only through the
+//!   bridge rule. A record without a bridge is refused: the interval's
+//!   epoch-end blobs are needed, and the source does not guess. The
+//!   commitment is the record digest.
+//! - **Ephyra**: the LDF certificate of a checkpoint, verified against the
+//!   lane sets with every opening. The commitment is the checkpoint hash.
+//! - **Medusa**: the block lock, verified against its context (rank, sealed
+//!   digest, ladder, LMS signature). The commitment is the locked block hash.
 //!
-//! A source that is signed only classically, or not signed, is never counted:
-//! there is no entry, so `canonical` answers `None` and the health layer
-//! alarms instead of reverting to it. Every `accept_*` call verifies its input
-//! again; the source trusts no caller's word for a seal.
+//! A source that is signed only classically, or not signed, is never counted.
+//! Every `accept_*` call verifies its input again; the source trusts no
+//! caller's word for a seal.
 
 use std::collections::BTreeMap;
 
@@ -33,26 +36,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::state_recovery::stage::Stage;
 use crate::crypto::scheme::{SchemeFamily, SchemeId};
-use crate::settlement::anchor_ledger::AnchorKeyLedger;
-use crate::settlement::pq_anchor::{verify_anchor_full, PqAnchor};
-use crate::settlement::root_seal::{verify_root_seal, RootSeal};
+use crate::ldf::cert::{LdfCertificate, SampledOpening, SigningMember, WorkSeat};
+use crate::ldf::deep_lock::{DeepLockRecord, LightClient};
+use crate::ldf::lock::{
+    check_parent_lock_fields, verify_lock, BlockLock, LockContext, ParentLockFields,
+};
+use crate::ldf::vote::VoteOpening;
+use crate::ldf::LdfError;
 
-/// Anchors the source keeps: a few days of six minute anchors is more than a
-/// state recovery ever looks back, and the bound keeps memory fixed.
-pub const MAX_ANCHOR_ENTRIES: usize = 512;
+/// Checkpoint certificates the source keeps.
+pub const MAX_CERTIFICATE_ENTRIES: usize = 1_024;
 
-/// Finality checkpoints the source keeps.
-pub const MAX_FINALITY_ENTRIES: usize = 1_024;
+/// Block locks the source keeps: a recovery never looks further back than
+/// the latest certificate, and the bound keeps memory fixed.
+pub const MAX_LOCK_ENTRIES: usize = 4_096;
 
-/// Which kind of seal stands behind a stage commitment.
+/// Which LDF level stands behind a stage commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SealKind {
-    /// The hourly Root Seal (Polyp).
-    RootSeal,
-    /// A verified Anchor V2 (Ephyra).
-    Anchor,
-    /// The finality checkpoint with its post-quantum QC (Medusa).
-    FinalityQc,
+    /// The hourly deep lock (Polyp).
+    DeepLock,
+    /// The LDF certificate of a checkpoint (Ephyra).
+    LdfCertificate,
+    /// The block lock (Medusa).
+    BlockLock,
 }
 
 impl SealKind {
@@ -60,9 +67,21 @@ impl SealKind {
     #[must_use]
     pub const fn stage(self) -> Stage {
         match self {
-            Self::RootSeal => Stage::Polyp,
-            Self::Anchor => Stage::Ephyra,
-            Self::FinalityQc => Stage::Medusa,
+            Self::DeepLock => Stage::Polyp,
+            Self::LdfCertificate => Stage::Ephyra,
+            Self::BlockLock => Stage::Medusa,
+        }
+    }
+
+    /// The signature schemes that stand behind a seal of this kind: both lanes
+    /// for a certificate and a deep lock, the work lane's LMS for a lock.
+    #[must_use]
+    pub const fn schemes(self) -> &'static [SchemeId] {
+        match self {
+            Self::DeepLock | Self::LdfCertificate => {
+                &[SchemeId::BUDL_L5_H24, SchemeId::LMS_SHA256_M32_H20_W8]
+            }
+            Self::BlockLock => &[SchemeId::LMS_SHA256_M32_H20_W8],
         }
     }
 }
@@ -94,37 +113,37 @@ impl SealId {
         }
     }
 
-    /// Whether a post-quantum signature family (lattice or hash based) is part
-    /// of the seal. A classical component may sit next to it (the BLS half of
-    /// finality), never alone.
+    /// Whether a hash-based signature family is part of the seal. A classical
+    /// component may sit next to it (the BLS aggregate), never alone, and no
+    /// lattice signature is part of finality.
     #[must_use]
     pub fn is_post_quantum(&self) -> bool {
         self.schemes.iter().any(|code| {
             matches!(
                 SchemeId(*code).info().map(|info| info.family),
-                Some(SchemeFamily::Lattice | SchemeFamily::Hash)
+                Some(SchemeFamily::Hash)
             )
         })
     }
 
-    /// Whether a post-quantum family of the seal still verifies under the
-    /// scheme statuses of the chain. A quantum alarm that takes a
-    /// family to `Disabled` kills every seal that only that family stood
-    /// behind, and state recovery then descends to the next safe seal.
+    /// Whether a hash family of the seal still verifies under the scheme
+    /// statuses of the chain. A quantum alarm that takes a family to
+    /// `Disabled` kills every seal that only that family stood behind, and
+    /// state recovery then descends to the next safe seal.
     #[must_use]
     pub fn is_live(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
         self.schemes.iter().any(|code| {
             let scheme = SchemeId(*code);
             matches!(
                 scheme.info().map(|info| info.family),
-                Some(SchemeFamily::Lattice | SchemeFamily::Hash)
+                Some(SchemeFamily::Hash)
             ) && registry.scheme_verifies(scheme)
         })
     }
 
     /// Whether the seal is one a reversion or growth into `stage` at `height`
     /// may rest on: the kind belongs to the stage, the height is the stage
-    /// height and a post-quantum family stands behind it.
+    /// height and a hash family stands behind it.
     #[must_use]
     pub fn anchors(&self, stage: Stage, height: u64) -> bool {
         self.kind.stage() == stage && self.height == height && self.is_post_quantum()
@@ -134,40 +153,48 @@ impl SealId {
 /// Why the source refused a seal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// No post-quantum family stands behind the seal.
-    NotPostQuantum,
-    /// The Root Seal failed verification against the ledger.
-    RootSeal(&'static str),
-    /// The anchor failed verification against the ledger.
-    Anchor(&'static str),
+    /// The LDF library refused the artefact.
+    Ldf(LdfError),
+    /// The first deep lock the source sees must start the chain.
+    NotChained,
     /// The seal is not newer than the one held.
     NotNewer { height: u64, held: u64 },
     /// The seal belongs to another chain.
     WrongChain { expected: u64, got: u64 },
-    /// The reseal certificate was refused.
-    Reseal(crate::settlement::reseal::ResealError),
+    /// The lock a child header names is not the Medusa commitment held at
+    /// its height.
+    NotHeld { height: u64 },
 }
 
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotPostQuantum => {
-                write!(f, "no post-quantum signature family stands behind the seal")
-            }
-            Self::RootSeal(kind) => write!(f, "root seal refused: {kind}"),
-            Self::Anchor(kind) => write!(f, "anchor refused: {kind}"),
+            Self::Ldf(error) => write!(f, "refused by locked dual finality: {error}"),
+            Self::NotChained => write!(
+                f,
+                "the first deep lock must start the chain of deep locks; sync from the start"
+            ),
             Self::NotNewer { height, held } => {
                 write!(f, "seal at height {height} is not newer than {held}")
             }
             Self::WrongChain { expected, got } => {
                 write!(f, "seal is for chain {got}, this is chain {expected}")
             }
-            Self::Reseal(error) => write!(f, "reseal refused: {error:?}"),
+            Self::NotHeld { height } => write!(
+                f,
+                "the parent lock at height {height} is not the block lock this source holds"
+            ),
         }
     }
 }
 
 impl std::error::Error for SourceError {}
+
+impl From<LdfError> for SourceError {
+    fn from(error: LdfError) -> Self {
+        Self::Ldf(error)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -179,9 +206,9 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqCanonicalSource {
     chain_id: u64,
-    root_seal: Option<(u64, Entry)>,
-    anchors: BTreeMap<u64, Entry>,
-    finality: BTreeMap<u64, Entry>,
+    deep_lock: Option<(LightClient, Entry)>,
+    certificates: BTreeMap<u64, Entry>,
+    locks: BTreeMap<u64, Entry>,
 }
 
 impl PqCanonicalSource {
@@ -190,180 +217,240 @@ impl PqCanonicalSource {
     pub fn new(chain_id: u64) -> Self {
         Self {
             chain_id,
-            root_seal: None,
-            anchors: BTreeMap::new(),
-            finality: BTreeMap::new(),
+            deep_lock: None,
+            certificates: BTreeMap::new(),
+            locks: BTreeMap::new(),
         }
     }
 
-    /// Take a Root Seal after verifying it against the ledger's seal keys. The
-    /// seal must be newer than the one held; its digest becomes the Polyp
-    /// commitment.
+    /// Take a deep lock. The first one must start the chain (a zero
+    /// `previous`) and carry its own quorum in both lanes; a later one is
+    /// taken only when it bridges from the record held. Its digest becomes the
+    /// Polyp commitment.
     ///
     /// # Errors
     ///
-    /// [`SourceError::RootSeal`] with the refusal label, or
-    /// [`SourceError::NotNewer`].
-    pub fn accept_root_seal(
+    /// [`SourceError::NotChained`], [`SourceError::WrongChain`],
+    /// [`SourceError::NotNewer`] or the LDF refusal (no bridge included).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn accept_deep_lock(&mut self, record: DeepLockRecord) -> Result<(), SourceError> {
+        if record.certificate.chain_id != self.chain_id {
+            return Err(SourceError::WrongChain {
+                expected: self.chain_id,
+                got: record.certificate.chain_id,
+            });
+        }
+        let height = record.certificate.checkpoint_height;
+        let entry = Entry {
+            commitment: record.digest(),
+            seal: SealId::new(SealKind::DeepLock, height, SealKind::DeepLock.schemes()),
+        };
+        match self.deep_lock.as_mut() {
+            None => {
+                if record.previous != [0u8; 32] {
+                    return Err(SourceError::NotChained);
+                }
+                record.verify_self(self.chain_id)?;
+                self.deep_lock = Some((LightClient::new(record, self.chain_id), entry));
+            }
+            Some((client, held)) => {
+                if height <= held.seal.height {
+                    return Err(SourceError::NotNewer {
+                        height,
+                        held: held.seal.height,
+                    });
+                }
+                client.advance(record)?;
+                *held = entry;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the LDF certificate of a checkpoint after verifying it against the
+    /// lane sets and its openings. The checkpoint hash becomes the Ephyra
+    /// commitment of its height.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`] or the LDF refusal (a single-lane
+    /// certificate included).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn accept_ldf_certificate(
         &mut self,
-        seal: &RootSeal,
-        ledger: &AnchorKeyLedger,
+        certificate: &LdfCertificate,
+        signing: &[SigningMember],
+        committee: &[WorkSeat],
+        openings: &BTreeMap<u32, VoteOpening>,
+        bls_enabled: bool,
     ) -> Result<(), SourceError> {
-        verify_root_seal(seal, self.chain_id, ledger, ledger.key_epoch, None)
-            .map_err(|e| SourceError::RootSeal(e.kind()))?;
-        if let Some((held, _)) = &self.root_seal {
-            if seal.seal_height <= *held {
-                return Err(SourceError::NotNewer {
-                    height: seal.seal_height,
-                    held: *held,
+        if certificate.chain_id != self.chain_id {
+            return Err(SourceError::WrongChain {
+                expected: self.chain_id,
+                got: certificate.chain_id,
+            });
+        }
+        certificate.verify_structure(self.chain_id, signing, committee, bls_enabled)?;
+        certificate.verify_openings(signing, openings)?;
+        self.insert_certificate(certificate);
+        Ok(())
+    }
+
+    /// Take the LDF certificate of a checkpoint the way a D2 node does: the
+    /// structure against the lane sets, then a random sample of openings
+    /// with their commitment paths instead of every opening. The sample is
+    /// drawn by the caller from its own seed
+    /// ([`crate::ldf::cert::sample_indices`]), so the aggregator cannot know
+    /// which openings are checked.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`] or the LDF refusal (a single-lane
+    /// certificate, a sampled index outside the bitmap, an invalid opening or
+    /// a path that misses the root).
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn accept_sampled_ldf_certificate(
+        &mut self,
+        certificate: &LdfCertificate,
+        signing: &[SigningMember],
+        committee: &[WorkSeat],
+        sample: &[SampledOpening],
+        bls_enabled: bool,
+    ) -> Result<(), SourceError> {
+        if certificate.chain_id != self.chain_id {
+            return Err(SourceError::WrongChain {
+                expected: self.chain_id,
+                got: certificate.chain_id,
+            });
+        }
+        if sample.is_empty() {
+            return Err(SourceError::Ldf(LdfError::Cert(
+                "an empty sample checks nothing",
+            )));
+        }
+        certificate.verify_structure(self.chain_id, signing, committee, bls_enabled)?;
+        certificate.verify_sample(signing, sample)?;
+        self.insert_certificate(certificate);
+        Ok(())
+    }
+
+    fn insert_certificate(&mut self, certificate: &LdfCertificate) {
+        let mut schemes = SealKind::LdfCertificate.schemes().to_vec();
+        if certificate.bls_bitmap.is_some() {
+            schemes.push(SchemeId::BLS12381_MINSIG);
+        }
+        let height = certificate.checkpoint_height;
+        self.certificates.insert(
+            height,
+            Entry {
+                commitment: certificate.checkpoint_hash,
+                seal: SealId::new(SealKind::LdfCertificate, height, &schemes),
+            },
+        );
+        while self.certificates.len() > MAX_CERTIFICATE_ENTRIES {
+            self.certificates.pop_first();
+        }
+    }
+
+    /// Take a block lock after verifying it against its context. The locked
+    /// block hash becomes the Medusa commitment of its height.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`] or the LDF refusal.
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn accept_block_lock(
+        &mut self,
+        lock: &BlockLock,
+        context: &LockContext<'_>,
+    ) -> Result<(), SourceError> {
+        if lock.chain_id != self.chain_id {
+            return Err(SourceError::WrongChain {
+                expected: self.chain_id,
+                got: lock.chain_id,
+            });
+        }
+        verify_lock(lock, context)?;
+        self.locks.insert(
+            lock.height,
+            Entry {
+                commitment: lock.block_hash,
+                seal: SealId::new(
+                    SealKind::BlockLock,
+                    lock.height,
+                    SealKind::BlockLock.schemes(),
+                ),
+            },
+        );
+        while self.locks.len() > MAX_LOCK_ENTRIES {
+            self.locks.pop_first();
+        }
+        Ok(())
+    }
+
+    /// Whether a child header's parent-lock fields follow the lock this
+    /// source holds (R5 and R6). With `parent_lock`, the lock must be the
+    /// Medusa commitment held at its height and the header must bind it;
+    /// without one, the child is provisional and must say so.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::WrongChain`], [`SourceError::NotHeld`] or the LDF
+    /// refusal naming the broken rule.
+    ///
+    /// WIRING: the doors are fed once the chain produces LDF artefacts; see the module note.
+    pub fn child_header_follows(
+        &self,
+        fields: &ParentLockFields,
+        parent_lock: Option<&BlockLock>,
+        round: u32,
+        provisional_min_round: u32,
+    ) -> Result<(), SourceError> {
+        if let Some(lock) = parent_lock {
+            if lock.chain_id != self.chain_id {
+                return Err(SourceError::WrongChain {
+                    expected: self.chain_id,
+                    got: lock.chain_id,
+                });
+            }
+            if self.canonical(Stage::Medusa, lock.height) != Some(lock.block_hash) {
+                return Err(SourceError::NotHeld {
+                    height: lock.height,
                 });
             }
         }
-        self.root_seal = Some((
-            seal.seal_height,
-            Entry {
-                commitment: seal.digest(),
-                seal: SealId::new(
-                    SealKind::RootSeal,
-                    seal.seal_height,
-                    &[SchemeId::SLH_DSA_SHAKE_256S],
-                ),
-            },
-        ));
+        check_parent_lock_fields(fields, parent_lock, round, provisional_min_round)?;
         Ok(())
     }
 
-    /// Take an Anchor V2 after verifying it (two of three live ledger keys).
-    /// The aggregate root it signs becomes the Ephyra commitment of its
-    /// height.
+    /// Forget the certificates and locks above `height` (a reorg dropped
+    /// them). A deep lock is never forgotten: nothing reorganises below it.
     ///
-    /// # Errors
-    ///
-    /// [`SourceError::Anchor`] with the refusal label.
-    pub fn accept_anchor(
-        &mut self,
-        anchor: &PqAnchor,
-        ledger: &AnchorKeyLedger,
-    ) -> Result<(), SourceError> {
-        if anchor.chain_id != self.chain_id {
-            return Err(SourceError::WrongChain {
-                expected: self.chain_id,
-                got: anchor.chain_id,
-            });
-        }
-        verify_anchor_full(anchor, ledger).map_err(|e| SourceError::Anchor(e.kind()))?;
-        self.anchors.insert(
-            anchor.height,
-            Entry {
-                commitment: anchor.aggregate_root,
-                seal: SealId::new(SealKind::Anchor, anchor.height, &[SchemeId::ML_DSA_87]),
-            },
-        );
-        while self.anchors.len() > MAX_ANCHOR_ENTRIES {
-            self.anchors.pop_first();
-        }
-        Ok(())
-    }
-
-    /// Take a finality checkpoint. `schemes` are the signature schemes the
-    /// chain verified for it: the ML-DSA-65 QC and, when it was required, the
-    /// BLS certificate. A set with no post-quantum family (a BLS-only
-    /// certificate) is refused: the checkpoint is then not canonical for
-    /// state recovery.
-    ///
-    /// The caller passes a checkpoint whose QC blob went through
-    /// `Blockchain::import_qc_blob`; the source cannot re-verify a blob
-    /// without the validator snapshot.
-    ///
-    /// # Errors
-    ///
-    /// [`SourceError::NotPostQuantum`].
-    pub fn accept_finality(
-        &mut self,
-        height: u64,
-        checkpoint_hash: [u8; 32],
-        schemes: &[SchemeId],
-    ) -> Result<(), SourceError> {
-        let seal = SealId::new(SealKind::FinalityQc, height, schemes);
-        if !seal.is_post_quantum() {
-            return Err(SourceError::NotPostQuantum);
-        }
-        self.finality.insert(
-            height,
-            Entry {
-                commitment: checkpoint_hash,
-                seal,
-            },
-        );
-        while self.finality.len() > MAX_FINALITY_ENTRIES {
-            self.finality.pop_first();
-        }
-        Ok(())
-    }
-
-    /// The anchors that are Unsealed under `registry`: their seal has
-    /// no live post-quantum family any more. Height and aggregate root, in
-    /// height order.
-    #[must_use]
-    pub fn unsealed_anchors(
-        &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-    ) -> Vec<(u64, [u8; 32])> {
-        self.anchors
-            .iter()
-            .filter(|(_, entry)| !entry.seal.is_live(registry))
-            .map(|(height, entry)| (*height, entry.commitment))
-            .collect()
-    }
-
-    /// Take a reseal certificate: it must cover exactly the Unsealed anchors of
-    /// its height range and be signed by a family that is still live. The
-    /// covered anchors are then sealed by that family. Returns how many.
-    ///
-    /// # Errors
-    ///
-    /// [`SourceError::Reseal`] with the refusal.
-    pub fn accept_reseal(
-        &mut self,
-        cert: &crate::settlement::reseal::ResealCertificate,
-        ledger: &AnchorKeyLedger,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-    ) -> Result<usize, SourceError> {
-        let covered: Vec<(u64, [u8; 32])> = self
-            .unsealed_anchors(registry)
-            .into_iter()
-            .filter(|(height, _)| *height >= cert.from_height && *height <= cert.to_height)
-            .collect();
-        crate::settlement::reseal::verify_reseal(cert, self.chain_id, ledger, registry, &covered)
-            .map_err(SourceError::Reseal)?;
-        let scheme = cert.authority.scheme();
-        for (height, _) in &covered {
-            if let Some(entry) = self.anchors.get_mut(height) {
-                entry.seal = SealId::new(SealKind::Anchor, *height, &[scheme]);
-            }
-        }
-        Ok(covered.len())
-    }
-
-    /// Forget the finality checkpoints above `height` (a reorg dropped them).
-    pub fn forget_finality_above(&mut self, height: u64) {
-        self.finality.split_off(&height.saturating_add(1));
+    /// WIRING: the reorg path calls it once locks enter the source; see the module note.
+    pub fn forget_above(&mut self, height: u64) {
+        let above = height.saturating_add(1);
+        self.certificates.split_off(&above);
+        self.locks.split_off(&above);
     }
 
     fn entry(&self, stage: Stage, height: u64) -> Option<&Entry> {
         match stage {
             Stage::Polyp => self
-                .root_seal
+                .deep_lock
                 .as_ref()
-                .filter(|(held, _)| *held == height)
-                .map(|(_, entry)| entry),
-            Stage::Ephyra => self.anchors.get(&height),
-            Stage::Medusa => self.finality.get(&height),
+                .map(|(_, entry)| entry)
+                .filter(|entry| entry.seal.height == height),
+            Stage::Ephyra => self.certificates.get(&height),
+            Stage::Medusa => self.locks.get(&height),
         }
     }
 
     /// The canonical commitment of `stage` at `height`, `None` when no
-    /// post-quantum seal stands behind it.
+    /// hash-based seal stands behind it.
     #[must_use]
     pub fn canonical(&self, stage: Stage, height: u64) -> Option<[u8; 32]> {
         self.entry(stage, height).map(|entry| entry.commitment)
@@ -379,9 +466,9 @@ impl PqCanonicalSource {
     #[must_use]
     pub fn latest_height(&self, stage: Stage) -> Option<u64> {
         match stage {
-            Stage::Polyp => self.root_seal.as_ref().map(|(height, _)| *height),
-            Stage::Ephyra => self.anchors.keys().next_back().copied(),
-            Stage::Medusa => self.finality.keys().next_back().copied(),
+            Stage::Polyp => self.deep_lock.as_ref().map(|(_, entry)| entry.seal.height),
+            Stage::Ephyra => self.certificates.keys().next_back().copied(),
+            Stage::Medusa => self.locks.keys().next_back().copied(),
         }
     }
 
@@ -389,13 +476,13 @@ impl PqCanonicalSource {
     #[must_use]
     pub fn latest_at_or_below(&self, stage: Stage, limit: u64) -> Option<u64> {
         match stage {
-            Stage::Polyp => self
-                .root_seal
-                .as_ref()
-                .map(|(height, _)| *height)
-                .filter(|height| *height <= limit),
-            Stage::Ephyra => self.anchors.range(..=limit).next_back().map(|(h, _)| *h),
-            Stage::Medusa => self.finality.range(..=limit).next_back().map(|(h, _)| *h),
+            Stage::Polyp => self.latest_height(stage).filter(|height| *height <= limit),
+            Stage::Ephyra => self
+                .certificates
+                .range(..=limit)
+                .next_back()
+                .map(|(h, _)| *h),
+            Stage::Medusa => self.locks.range(..=limit).next_back().map(|(h, _)| *h),
         }
     }
 }
@@ -404,12 +491,12 @@ impl PqCanonicalSource {
 /// snapshot the ledger accepts.
 #[cfg(test)]
 pub(crate) fn test_seal(stage: Stage, height: u64) -> SealId {
-    let (kind, scheme) = match stage {
-        Stage::Polyp => (SealKind::RootSeal, SchemeId::SLH_DSA_SHAKE_256S),
-        Stage::Ephyra => (SealKind::Anchor, SchemeId::ML_DSA_87),
-        Stage::Medusa => (SealKind::FinalityQc, SchemeId::ML_DSA_65),
+    let kind = match stage {
+        Stage::Polyp => SealKind::DeepLock,
+        Stage::Ephyra => SealKind::LdfCertificate,
+        Stage::Medusa => SealKind::BlockLock,
     };
-    SealId::new(kind, height, &[scheme])
+    SealId::new(kind, height, kind.schemes())
 }
 
 /// `snapshot` with the post-quantum seal of its stage and height.
@@ -421,309 +508,260 @@ pub(crate) fn sealed(
     snapshot
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settlement::anchor_ledger::test_support::{seal_signer, signer, software_ledger};
-    use crate::settlement::pq_anchor::{assemble_anchor, AnchorSigner};
-    use crate::settlement::root_seal::build_root_seal;
-
-    const CHAIN: u64 = 45262;
-
-    #[allow(clippy::expect_used)] // a test fixture: a refused assembly is a broken test
-    fn anchor(height: u64, ledger: &AnchorKeyLedger, signers: &[u8]) -> PqAnchor {
-        let owned: Vec<_> = signers.iter().map(|i| signer(*i)).collect();
-        let mut refs: Vec<&dyn AnchorSigner> = Vec::new();
-        for s in &owned {
-            refs.push(s);
-        }
-        assemble_anchor(
-            CHAIN,
-            height,
-            &[[height as u8; 32]],
-            (None, None),
-            ledger.key_epoch,
-            &refs,
-        )
-        .expect("an anchor over one leaf")
-    }
-
-    #[allow(clippy::expect_used)] // a test fixture, as above
-    fn root_seal(ledger: &AnchorKeyLedger, anchors: &[PqAnchor], height: u64) -> RootSeal {
-        build_root_seal(
-            CHAIN,
-            height,
-            anchors,
-            None,
-            ledger.key_epoch,
-            0,
-            &seal_signer(),
-        )
-        .expect("a root seal over its period")
-    }
+    use crate::consensus::poh::ladder_seed;
+    use crate::ldf::lock::LaneFlags;
+    use crate::ldf::tests::{
+        certify, d2_sample, four_and_four, lock_for, members, record, seats, signing_validator,
+        small_ladder, work_member, SigningValidator, WorkMember, CHAIN,
+    };
 
     #[test]
-    fn the_seal_id_needs_a_post_quantum_family() {
-        let bls = SealId::new(SealKind::FinalityQc, 10, &[SchemeId::BLS12381_MINSIG]);
-        assert!(!bls.is_post_quantum());
-        assert!(!bls.anchors(Stage::Medusa, 10));
-        let ed = SealId::new(SealKind::FinalityQc, 10, &[SchemeId::ED25519]);
-        assert!(!ed.is_post_quantum());
-        let both = SealId::new(
-            SealKind::FinalityQc,
+    fn the_seal_id_needs_a_hash_family() {
+        let bls_only = SealId::new(SealKind::LdfCertificate, 10, &[SchemeId::BLS12381_MINSIG]);
+        assert!(!bls_only.is_post_quantum());
+        let lattice = SealId::new(SealKind::LdfCertificate, 10, &[SchemeId::ML_DSA_87]);
+        assert!(
+            !lattice.is_post_quantum(),
+            "no lattice signature is part of finality"
+        );
+        let lanes = SealId::new(
+            SealKind::LdfCertificate,
             10,
-            &[
-                SchemeId::BLS12381_MINSIG,
-                SchemeId::ML_DSA_65,
-                SchemeId::ML_DSA_65,
-            ],
+            SealKind::LdfCertificate.schemes(),
         );
-        assert!(both.is_post_quantum());
-        assert_eq!(both.schemes.len(), 2, "the set is sorted and distinct");
-        assert!(both.anchors(Stage::Medusa, 10));
-        // Wrong stage or wrong height never anchors.
-        assert!(!both.anchors(Stage::Ephyra, 10));
-        assert!(!both.anchors(Stage::Medusa, 11));
-        assert!(!SealId::new(SealKind::RootSeal, 3_600, &[]).is_post_quantum());
-    }
-
-    /// after a lattice break the anchors are Unsealed; a seal key
-    /// reseals them and they count again, now behind the hash-based family.
-    #[test]
-    fn a_reseal_turns_unsealed_anchors_back_into_a_source() {
-        use crate::crypto::scheme::{SchemeStatus, SchemeStatusRegistry, TransitionSource};
-        use crate::settlement::reseal::{sign_with_seal_key, unsigned_certificate};
-        let ledger = software_ledger(CHAIN, 1);
-        let mut source = PqCanonicalSource::new(CHAIN);
-        let a = anchor(360, &ledger, &[0, 1]);
-        let b = anchor(720, &ledger, &[1, 2]);
-        source.accept_anchor(&a, &ledger).expect("anchor");
-        source.accept_anchor(&b, &ledger).expect("anchor");
-        let mut registry = SchemeStatusRegistry::genesis();
-        assert!(source.unsealed_anchors(&registry).is_empty());
-        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
-            registry
-                .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
-                .expect("one rung forward");
-        }
-        let unsealed = source.unsealed_anchors(&registry);
-        assert_eq!(unsealed.len(), 2, "the lattice break unsealed both anchors");
-        // Reseal only the first: the certificate must cover exactly the
-        // unsealed anchors of its range.
-        let cert = unsigned_certificate(CHAIN, 1, &unsealed[..1]).expect("coverage");
-        let key = crate::crypto::pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, &[0x5E; 96])
-            .expect("public key");
-        struct SealKey(Vec<u8>);
-        impl crate::crypto::pkcs11::HsmPqKey for SealKey {
-            fn public_key(&self) -> Vec<u8> {
-                self.0.clone()
-            }
-            fn sign(
-                &self,
-                ctx: &[u8],
-                payload: &[u8],
-            ) -> Result<Vec<u8>, crate::crypto::primitives::CryptoError> {
-                crate::crypto::pq::slh_dsa_sign(
-                    SchemeId::SLH_DSA_SHAKE_256S,
-                    &[0x5E; 96],
-                    payload,
-                    ctx,
-                    Some(&[7u8; 32]),
-                )
-                .map_err(|_| crate::crypto::primitives::CryptoError::Signing("slh".into()))
-            }
-        }
-        // A certificate whose range reaches past the anchors it hashes is
-        // refused: the range must be fully covered, or the tail of the range
-        // would pass as resealed on one anchor's proof.
-        let lying = crate::settlement::reseal::ResealCertificate {
-            to_height: unsealed[1].0,
-            ..cert
-        };
-        let signed = sign_with_seal_key(lying, 0, &SealKey(key)).expect("signs");
-        assert_eq!(
-            source.accept_reseal(&signed, &ledger, &registry),
-            Err(SourceError::Reseal(
-                crate::settlement::reseal::ResealError::CoveredMismatch,
-            )),
-            "the range holds both anchors, the certificate covers one"
-        );
-        // Covering both works, and the anchors are a live source again.
-        let full = sign_with_seal_key(
-            unsigned_certificate(CHAIN, 1, &unsealed).expect("coverage"),
-            0,
-            &SealKey(
-                crate::crypto::pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, &[0x5E; 96])
-                    .expect("public key"),
-            ),
-        )
-        .expect("signs");
-        assert_eq!(source.accept_reseal(&full, &ledger, &registry), Ok(2));
-        assert!(source.unsealed_anchors(&registry).is_empty());
-        let seal = source.seal(Stage::Ephyra, 360).expect("a seal");
-        assert!(seal.is_live(&registry));
-        assert!(seal.anchors(Stage::Ephyra, 360));
+        assert!(lanes.is_post_quantum());
+        assert!(lanes.anchors(Stage::Ephyra, 10));
+        assert!(!lanes.anchors(Stage::Polyp, 10));
+        assert!(!lanes.anchors(Stage::Ephyra, 11));
     }
 
     #[test]
     fn a_seal_dies_with_its_only_family() {
         use crate::crypto::scheme::{SchemeStatus, SchemeStatusRegistry, TransitionSource};
         let mut registry = SchemeStatusRegistry::genesis();
-        let lattice = SealId::new(SealKind::Anchor, 360, &[SchemeId::ML_DSA_87]);
-        let hash = SealId::new(SealKind::RootSeal, 3_600, &[SchemeId::SLH_DSA_SHAKE_256S]);
-        let both = SealId::new(
-            SealKind::FinalityQc,
-            10,
-            &[SchemeId::BLS12381_MINSIG, SchemeId::ML_DSA_65],
+        let lock = SealId::new(SealKind::BlockLock, 5, SealKind::BlockLock.schemes());
+        let cert = SealId::new(
+            SealKind::LdfCertificate,
+            5,
+            SealKind::LdfCertificate.schemes(),
         );
-        assert!(lattice.is_live(&registry) && hash.is_live(&registry) && both.is_live(&registry));
+        assert!(lock.is_live(&registry) && cert.is_live(&registry));
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
             registry
-                .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
+                .transition_scheme(
+                    SchemeId::LMS_SHA256_M32_H20_W8,
+                    to,
+                    TransitionSource::CanaryAlarm,
+                )
                 .expect("one rung forward");
         }
+        assert!(!lock.is_live(&registry), "the lock rests on LMS alone");
         assert!(
-            !lattice.is_live(&registry),
-            "the anchor seal needs ML-DSA-87"
+            cert.is_live(&registry),
+            "the certificate keeps the signing lane's family"
         );
-        assert!(hash.is_live(&registry), "the root seal does not");
-        assert!(
-            both.is_live(&registry),
-            "ML-DSA-65 still stands behind the QC"
-        );
-        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
-            registry
-                .transition_scheme(SchemeId::ML_DSA_65, to, TransitionSource::CanaryAlarm)
-                .expect("one rung forward");
-        }
-        assert!(!both.is_live(&registry), "BLS alone is never a live seal");
     }
 
     #[test]
-    fn a_bls_only_checkpoint_is_not_canonical() {
-        let mut source = PqCanonicalSource::new(CHAIN);
-        assert_eq!(
-            source.accept_finality(10, [1; 32], &[SchemeId::BLS12381_MINSIG]),
-            Err(SourceError::NotPostQuantum)
-        );
-        assert_eq!(
-            source.accept_finality(10, [1; 32], &[]),
-            Err(SourceError::NotPostQuantum)
-        );
-        assert_eq!(source.canonical(Stage::Medusa, 10), None);
-        assert_eq!(source.seal(Stage::Medusa, 10), None);
-        // With the ML-DSA-65 QC it is.
-        source
-            .accept_finality(
-                10,
-                [1; 32],
-                &[SchemeId::BLS12381_MINSIG, SchemeId::ML_DSA_65],
-            )
-            .expect("a QC backed checkpoint");
-        assert_eq!(source.canonical(Stage::Medusa, 10), Some([1; 32]));
-        assert_eq!(
-            source.seal(Stage::Medusa, 10).map(|s| s.kind),
-            Some(SealKind::FinalityQc)
-        );
-        // An isolate alarm drops BLS: the QC alone suffices.
-        source
-            .accept_finality(20, [2; 32], &[SchemeId::ML_DSA_65])
-            .expect("the QC alone is canonical");
-        assert_eq!(source.latest_height(Stage::Medusa), Some(20));
-        assert_eq!(source.latest_at_or_below(Stage::Medusa, 19), Some(10));
-        source.forget_finality_above(10);
-        assert_eq!(source.latest_height(Stage::Medusa), Some(10));
+    fn an_empty_source_answers_closed_for_every_level() {
+        let source = PqCanonicalSource::new(CHAIN);
+        for stage in [Stage::Polyp, Stage::Ephyra, Stage::Medusa] {
+            assert_eq!(source.canonical(stage, 10), None);
+            assert_eq!(source.seal(stage, 10), None);
+            assert_eq!(source.latest_height(stage), None);
+        }
     }
 
     #[test]
-    fn a_verified_anchor_is_the_ephyra_source_and_a_forged_one_is_not() {
-        let ledger = software_ledger(CHAIN, 1);
-        let mut source = PqCanonicalSource::new(CHAIN);
-        let good = anchor(360, &ledger, &[0, 1]);
-        source
-            .accept_anchor(&good, &ledger)
-            .expect("two of three keys");
-        assert_eq!(
-            source.canonical(Stage::Ephyra, 360),
-            Some(good.aggregate_root)
-        );
-        assert_eq!(source.canonical(Stage::Ephyra, 720), None);
+    fn deep_locks_enter_only_from_the_start_and_through_the_bridge() {
+        let (mut set, mut committee) = four_and_four();
+        let first = record(&mut set, &mut committee, 10, [0; 32]);
+        let second = record(&mut set, &mut committee, 20, first.digest());
 
-        // One signature is no anchor.
-        let one = PqAnchor {
-            signatures: vec![good.signatures[0].clone()],
-            height: 720,
-            ..good.clone()
-        };
-        assert!(source.accept_anchor(&one, &ledger).is_err());
-        // A root edited after signing no longer verifies.
-        let forged = PqAnchor {
-            aggregate_root: [0xEE; 32],
-            height: 360,
-            ..good.clone()
-        };
+        let mut late = PqCanonicalSource::new(CHAIN);
+        assert_eq!(
+            late.accept_deep_lock(second.clone()),
+            Err(SourceError::NotChained),
+            "a record that does not start the chain needs the chain before it"
+        );
+
+        let mut source = PqCanonicalSource::new(CHAIN);
+        source
+            .accept_deep_lock(first.clone())
+            .expect("first deep lock");
+        assert_eq!(source.canonical(Stage::Polyp, 10), Some(first.digest()));
+        source.accept_deep_lock(second.clone()).expect("bridged");
+        assert_eq!(source.canonical(Stage::Polyp, 20), Some(second.digest()));
+        assert_eq!(source.canonical(Stage::Polyp, 10), None);
         assert!(matches!(
-            source.accept_anchor(&forged, &ledger),
-            Err(SourceError::Anchor("anchor-invalid-signature"))
+            source.accept_deep_lock(first),
+            Err(SourceError::NotNewer { .. })
         ));
-        assert_eq!(
-            source.canonical(Stage::Ephyra, 360),
-            Some(good.aggregate_root)
+
+        let mut new_set: Vec<SigningValidator> =
+            (20..24).map(|n| signing_validator(n, 0, 0)).collect();
+        let mut new_committee: Vec<WorkMember> = (20..24).map(work_member).collect();
+        let unbridged = record(&mut new_set, &mut new_committee, 30, second.digest());
+        assert!(
+            matches!(
+                source.accept_deep_lock(unbridged),
+                Err(SourceError::Ldf(LdfError::DeepLock(_)))
+            ),
+            "without a bridge the epoch-end blobs are needed"
         );
-        // Another chain's anchor.
-        let other_chain = PqAnchor {
-            chain_id: CHAIN + 1,
-            ..good.clone()
-        };
+        assert_eq!(source.latest_height(Stage::Polyp), Some(20));
+    }
+
+    #[test]
+    fn a_verified_certificate_is_the_ephyra_source_and_a_single_lane_one_is_not() {
+        let (mut set, mut committee) = four_and_four();
+        let signing = members(&set);
+        let seats = seats(&committee);
+        let (cert, openings) = certify(&mut set, &mut committee, &[0, 1, 2], &[0, 1, 2], 8, false);
+        let mut source = PqCanonicalSource::new(CHAIN);
+        source
+            .accept_ldf_certificate(&cert, &signing, &seats, &openings, false)
+            .expect("both lanes at quorum");
+        assert_eq!(
+            source.canonical(Stage::Ephyra, 8),
+            Some(cert.checkpoint_hash)
+        );
+
+        let mut single = cert.clone();
+        single.checkpoint_height = 9;
+        single.attestations.clear();
+        assert!(source
+            .accept_ldf_certificate(&single, &signing, &seats, &openings, false)
+            .is_err());
+        assert_eq!(source.canonical(Stage::Ephyra, 9), None);
+
+        let mut foreign = cert;
+        foreign.chain_id = CHAIN + 1;
         assert!(matches!(
-            source.accept_anchor(&other_chain, &ledger),
+            source.accept_ldf_certificate(&foreign, &signing, &seats, &openings, false),
             Err(SourceError::WrongChain { .. })
         ));
-        // An anchor of the wrong key epoch.
-        let stale = PqAnchor {
-            key_epoch: 9,
-            ..good
-        };
-        assert!(source.accept_anchor(&stale, &ledger).is_err());
+        source.forget_above(7);
+        assert_eq!(source.canonical(Stage::Ephyra, 8), None);
     }
 
     #[test]
-    fn a_verified_root_seal_is_the_polyp_source_and_only_the_newest() {
-        let ledger = software_ledger(CHAIN, 1);
+    fn a_verified_block_lock_is_the_medusa_source() {
+        let mut leader = work_member(2);
+        let parent = ladder_seed(CHAIN, &[0; 32]);
+        let header = b"header bytes of block 5".to_vec();
+        let lock = lock_for(&mut leader, 2, 0, &header, parent);
+        let ranked = [2u32, 0, 1];
+        let context = LockContext {
+            chain_id: CHAIN,
+            ladder: small_ladder(),
+            parent_tip: parent,
+            header_bytes: &header,
+            proposal_commit: [3; 32],
+            block_hash: [5; 32],
+            signer_key: &leader.pk,
+            ranked_candidates: &ranked,
+            max_ranks: 3,
+        };
         let mut source = PqCanonicalSource::new(CHAIN);
-        let anchors = [anchor(3_600, &ledger, &[0, 2])];
-        let seal = root_seal(&ledger, &anchors, 3_600);
+        let mut forged = lock.clone();
+        forged.rank = 1;
+        assert!(source.accept_block_lock(&forged, &context).is_err());
+        assert_eq!(source.canonical(Stage::Medusa, 5), None);
         source
-            .accept_root_seal(&seal, &ledger)
-            .expect("a signed seal");
-        assert_eq!(source.canonical(Stage::Polyp, 3_600), Some(seal.digest()));
+            .accept_block_lock(&lock, &context)
+            .expect("valid lock");
+        assert_eq!(source.canonical(Stage::Medusa, 5), Some([5; 32]));
+        assert_eq!(source.latest_at_or_below(Stage::Medusa, 4), None);
+        assert_eq!(source.latest_at_or_below(Stage::Medusa, 9), Some(5));
+    }
+
+    #[test]
+    fn a_sampled_certificate_is_the_ephyra_source_and_an_empty_sample_is_not() {
+        let (mut set, mut committee) = four_and_four();
+        let signing = members(&set);
+        let seats = seats(&committee);
+        let (cert, openings) = certify(&mut set, &mut committee, &[0, 1, 2], &[0, 1, 2], 8, false);
+        let sample = d2_sample(&set, &cert, &openings, &[9; 32], 2);
+        let mut source = PqCanonicalSource::new(CHAIN);
+        assert!(source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &[], false)
+            .is_err());
+        let mut broken = sample.clone();
+        if let Some(first) = broken.first_mut() {
+            first.commit[0] ^= 1;
+        }
+        assert!(source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &broken, false)
+            .is_err());
+        assert_eq!(source.canonical(Stage::Ephyra, 8), None);
+        source
+            .accept_sampled_ldf_certificate(&cert, &signing, &seats, &sample, false)
+            .expect("both lanes at quorum and a sound sample");
         assert_eq!(
-            source.canonical(Stage::Polyp, 0),
-            None,
-            "genesis is no longer an answer"
+            source.canonical(Stage::Ephyra, 8),
+            Some(cert.checkpoint_hash)
         );
+    }
+
+    #[test]
+    fn a_child_header_follows_only_the_held_lock() {
+        let mut leader = work_member(2);
+        let parent = ladder_seed(CHAIN, &[0; 32]);
+        let header = b"header bytes of block 5".to_vec();
+        let lock = lock_for(&mut leader, 2, 0, &header, parent);
+        let ranked = [2u32, 0, 1];
+        let context = LockContext {
+            chain_id: CHAIN,
+            ladder: small_ladder(),
+            parent_tip: parent,
+            header_bytes: &header,
+            proposal_commit: [3; 32],
+            block_hash: [5; 32],
+            signer_key: &leader.pk,
+            ranked_candidates: &ranked,
+            max_ranks: 3,
+        };
+        let child = ParentLockFields {
+            parent_lock_hash: lock.digest(),
+            ladder_index: lock.tip().index,
+            ladder_value: lock.tip().value,
+            lane_flags: LaneFlags(0),
+        };
+        let mut source = PqCanonicalSource::new(CHAIN);
         assert_eq!(
-            source.seal(Stage::Polyp, 3_600),
-            Some(SealId::new(
-                SealKind::RootSeal,
-                3_600,
-                &[SchemeId::SLH_DSA_SHAKE_256S]
-            ))
+            source.child_header_follows(&child, Some(&lock), 0, 2),
+            Err(SourceError::NotHeld { height: 5 })
         );
+        source
+            .accept_block_lock(&lock, &context)
+            .expect("valid lock");
         assert_eq!(
-            source.accept_root_seal(&seal, &ledger),
-            Err(SourceError::NotNewer {
-                height: 3_600,
-                held: 3_600
-            })
+            source.child_header_follows(&child, Some(&lock), 0, 2),
+            Ok(())
         );
-        // A seal with a flipped signature byte is refused and changes nothing.
-        let mut forged = seal;
-        forged.seal_height = 7_200;
-        assert!(matches!(
-            source.accept_root_seal(&forged, &ledger),
-            Err(SourceError::RootSeal(_))
-        ));
-        assert_eq!(source.latest_height(Stage::Polyp), Some(3_600));
+
+        let mut unbound = child;
+        unbound.parent_lock_hash = [0; 32];
+        assert!(source
+            .child_header_follows(&unbound, Some(&lock), 0, 2)
+            .is_err());
+
+        let provisional = ParentLockFields {
+            parent_lock_hash: [0; 32],
+            ladder_index: 0,
+            ladder_value: [0; 32],
+            lane_flags: LaneFlags(LaneFlags::PROVISIONAL),
+        };
+        assert!(source
+            .child_header_follows(&provisional, None, 1, 2)
+            .is_err());
+        assert_eq!(
+            source.child_header_follows(&provisional, None, 2, 2),
+            Ok(())
+        );
     }
 }

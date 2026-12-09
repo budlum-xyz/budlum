@@ -1,3 +1,4 @@
+pub mod capability;
 pub mod commitment_registry;
 pub mod deal_open;
 pub mod finality_adapter;
