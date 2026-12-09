@@ -1,27 +1,30 @@
-//! B.U.D. 3.0 A0: the codec registry.
+//! B.U.D. A0: the codec registry.
 //!
 //! A0 finds the shortest complete representation of the content: the
 //! payload of the object. Each codec is a registered, frozen representation.
 //! Only the decoder is frozen: compressor output may change between versions,
 //! but every payload a past encoder wrote decodes the same way forever.
 //!
-//! Open in this crate:
+//! A codec id's name describes its bit stream. An id whose algorithm is not
+//! implemented is reserved, never approximated: see [`registry`].
 //!
-//! All 26 non-reserved codecs (`0..=8` and `10..=26`) are open with deterministic
-//! pure-Rust decoders; id `9` remains [`registry::CodecState::Reserved`].
+//! Size: a codec stream decodes at most [`MAX_BLOCK_BYTES`] at a time. Raw
+//! content has no limit (the payload is the content, already in hand), and
+//! content above one block is carried in the block frame (id 27): independent
+//! blocks of at most 8 MiB, each with its own codec, decoded one by one. The
+//! sealed and the public path share this decoder.
+//!
+//! Selection: deterministic. The content's magic bytes route it to its
+//! candidates (JPEG to the JPEG codec, small text to the dictionary codec,
+//! JSON lines to the line-columnar codec, everything to zstd). Three 64 KiB
+//! samples (start, middle, end) are tried with fast zstd first: above a 0.97
+//! ratio, with no format-specific candidate, the content stays raw. Every
+//! candidate is decoded and compared with the content before it counts; the
+//! smallest verified candidate wins and a tie goes to the smaller id.
 //!
 //! The decoders are pure Rust because content is decoded on the viewer's
 //! device. A decoder never writes more than the declared content length and
 //! refuses a stream that would.
-//!
-//! Selection: every candidate is decoded and compared with the content before
-//! it counts; the smallest verified candidate wins and a tie goes to the
-//! smaller id. Content above 7.9 bits of entropy per byte skips the general
-//! compressor and stays raw. The quick probe: when zstd level 3 saves 5 % or
-//! less, the slow candidates are not run.
-//!
-//! Every codec id, its frozen meaning and its state live in [`registry`].
-//! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
 
 use std::io::Read;
 
@@ -29,32 +32,51 @@ use std::io::Read;
 pub type CodecId = u16;
 
 pub mod codecs;
+pub mod jpeg;
+mod rc;
 pub mod registry;
+
+pub use codecs::{decode_with_base, encode_with_base};
 
 /// Raw: the payload is the content.
 pub const RAW: CodecId = 0;
 /// zstd.
 pub const ZSTD: CodecId = 1;
+/// Lossless JPEG recompression.
+pub const JPEG: CodecId = 5;
+/// The block frame.
+pub const BLOCK_FRAME: CodecId = 27;
 
 /// The zstd window: 2^23 bytes, so a phone decodes with at most 8 MiB of
 /// history.
 pub const ZSTD_WINDOW_LOG: u32 = 23;
 
-/// Hard upper bound on a single decoded payload (64 MiB), preventing header
-/// length inflation from driving a decompression bomb (`CodecError::TooLong`).
-/// exposed for codec decompression bounds checks.
-pub const MAX_CODEC_DECODE_BYTES: u64 = 64 << 20;
+/// The most one codec stream decodes: 8 MiB, one block. Raw content is not
+/// bounded by it; larger content travels in the block frame.
+pub const MAX_BLOCK_BYTES: u64 = 8 << 20;
 
 /// The level of the probe.
 pub const PROBE_LEVEL: i32 = 3;
 /// The level of the stored candidate.
 pub const STORE_LEVEL: i32 = 19;
+/// The level of the sampled trial.
+pub const SAMPLE_LEVEL: i32 = 1;
+/// The size of one sample of the sampled trial.
+pub const SAMPLE_BYTES: usize = 64 << 10;
+/// The sampled trial keeps content raw above this ratio, in percent.
+pub const SAMPLE_RAW_PERCENT: u64 = 97;
+
+/// The version byte of the block frame.
+/// The block frame's format version.
+pub const FRAME_VERSION: u8 = 1;
 
 /// Why a payload did not decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecError {
     /// The codec is not open in this registry.
     Unknown(CodecId),
+    /// The codec decodes against a base: use [`decode_with_base`].
+    NeedsBase(CodecId),
     /// The stream is malformed.
     Malformed(String),
     /// The stream decodes to more than the declared length.
@@ -68,7 +90,7 @@ pub enum CodecError {
 /// Whether `id` decodes in this registry.
 #[must_use]
 pub const fn is_open(id: CodecId) -> bool {
-    registry::is_registered(id)
+    registry::is_open_row(id)
 }
 
 /// Whether new testnet objects may select `id` at launch.
@@ -78,46 +100,11 @@ pub const fn is_open(id: CodecId) -> bool {
 /// until their activation gate is set.
 #[must_use]
 pub const fn is_open_on_testnet(id: CodecId) -> bool {
-    is_open(id) && !matches!(id, 6 | 7 | 8 | 12 | 13 | 23 | 24 | 25 | 26)
+    is_open(id) && !matches!(id, 7 | 8)
 }
 
-/// Decode `payload` with `codec` to exactly `content_len` bytes.
-///
-/// # Errors
-///
-/// [`CodecError`] for an unknown codec, a malformed stream, or a stream
-/// whose length is not `content_len`. The output never grows past
-/// `content_len`, whatever the stream claims.
-pub fn decode(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
-    if content_len > MAX_CODEC_DECODE_BYTES {
-        return Err(CodecError::TooLong {
-            max: MAX_CODEC_DECODE_BYTES,
-        });
-    }
-    let cap = usize::try_from(content_len).map_err(|_| CodecError::TooLong { max: content_len })?;
-    let out = match codec {
-        RAW => {
-            if (payload.len() as u64) > content_len {
-                return Err(CodecError::TooLong { max: content_len });
-            }
-            payload.to_vec()
-        }
-        ZSTD => {
-            let mut dec = ruzstd::decoding::StreamingDecoder::new(payload)
-                .map_err(|e| CodecError::Malformed(e.to_string()))?;
-            let mut out = Vec::with_capacity(cap.min(1 << 20));
-            // Read one byte past the declared length (bounded by MAX_CODEC_DECODE_BYTES)
-            // to detect a longer stream without allowing unbounded allocations.
-            let limit = content_len.min(MAX_CODEC_DECODE_BYTES).saturating_add(1);
-            (&mut dec)
-                .take(limit)
-                .read_to_end(&mut out)
-                .map_err(|e| CodecError::Malformed(e.to_string()))?;
-            out
-        }
-        id if is_open(id) => codecs::decode_codec(id, payload, content_len)?,
-        other => return Err(CodecError::Unknown(other)),
-    };
+/// Check that `out` is exactly `content_len` bytes.
+pub(crate) fn exact_len(out: Vec<u8>, content_len: u64) -> Result<Vec<u8>, CodecError> {
     let got = out.len() as u64;
     if got > content_len {
         return Err(CodecError::TooLong { max: content_len });
@@ -131,9 +118,194 @@ pub fn decode(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Decode one stream that is not a frame.
+fn decode_stream(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
+    if codec == RAW {
+        // The payload is the content: nothing to inflate, nothing to bound.
+        return exact_len(payload.to_vec(), content_len);
+    }
+    if content_len > MAX_BLOCK_BYTES {
+        return Err(CodecError::TooLong {
+            max: MAX_BLOCK_BYTES,
+        });
+    }
+    let out = match codec {
+        ZSTD => {
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(payload)
+                .map_err(|e| CodecError::Malformed(e.to_string()))?;
+            let cap = usize::try_from(content_len)
+                .map_err(|_| CodecError::TooLong { max: content_len })?;
+            let mut out = Vec::with_capacity(cap.min(1 << 20));
+            // One byte past the declared length detects a longer stream.
+            (&mut dec)
+                .take(content_len.saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|e| CodecError::Malformed(e.to_string()))?;
+            out
+        }
+        BLOCK_FRAME => {
+            return Err(CodecError::Malformed(String::from(
+                "a frame inside a frame",
+            )))
+        }
+        id if is_open(id) => codecs::decode_codec(id, payload, content_len)?,
+        other => return Err(CodecError::Unknown(other)),
+    };
+    exact_len(out, content_len)
+}
+
+/// One block of a frame: its codec, its content length and its payload.
+pub struct FrameBlock<'a> {
+    /// The block's codec.
+    pub codec: CodecId,
+    /// The block's content length.
+    pub len: u64,
+    /// The block's payload.
+    pub payload: &'a [u8],
+}
+
+/// Read a block frame against a declared content length: every block, in
+/// order, with its declared length checked.
+///
+/// # Errors
+///
+/// [`CodecError::Malformed`] for a frame that does not cover exactly
+/// `content_len` bytes in blocks of its declared size.
+pub fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>, CodecError> {
+    let bad = |why: &str| CodecError::Malformed(format!("block frame: {why}"));
+    if payload.first().copied() != Some(BLOCK_FRAME as u8)
+        || payload.get(1).copied() != Some(FRAME_VERSION)
+    {
+        return Err(bad("tag"));
+    }
+    let size_bytes = payload.get(2..6).ok_or_else(|| bad("truncated"))?;
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(size_bytes);
+    let block = u64::from(u32::from_le_bytes(arr));
+    if block == 0 || block > MAX_BLOCK_BYTES {
+        return Err(bad("block size"));
+    }
+    if content_len == 0 {
+        return Err(bad("empty content is raw"));
+    }
+    let count = content_len.div_ceil(block);
+    let mut blocks = Vec::with_capacity(usize::try_from(count.min(1 << 16)).unwrap_or(0));
+    let mut pos = 6usize;
+    for i in 0..count {
+        let header = payload
+            .get(pos..pos + 6)
+            .ok_or_else(|| bad("truncated block"))?;
+        let codec = CodecId::from_le_bytes([header[0], header[1]]);
+        let len = usize::try_from(u32::from_le_bytes([
+            header[2], header[3], header[4], header[5],
+        ]))
+        .map_err(|_| bad("length"))?;
+        pos += 6;
+        let body = payload
+            .get(pos..pos + len)
+            .ok_or_else(|| bad("truncated block"))?;
+        pos += len;
+        if codec == BLOCK_FRAME
+            || !is_open(codec)
+            || matches!(
+                codec,
+                codecs::DERIVATION | codecs::VERSION_DELTA | codecs::SHARED_DICTIONARY
+            )
+        {
+            return Err(bad("block codec"));
+        }
+        let block_len = if i + 1 == count {
+            content_len - block * (count - 1)
+        } else {
+            block
+        };
+        blocks.push(FrameBlock {
+            codec,
+            len: block_len,
+            payload: body,
+        });
+    }
+    if pos != payload.len() {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(blocks)
+}
+
+/// Decode one block of a block frame, read on its own: the codecs a frame
+/// may carry, each to exactly `len` bytes. A streaming reader decodes a
+/// frame's blocks as they arrive with this.
+///
+/// # Errors
+///
+/// [`CodecError`] for a codec a frame does not carry, or a block that does
+/// not decode to `len` bytes.
+pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Vec<u8>, CodecError> {
+    if codec == BLOCK_FRAME
+        || !is_open(codec)
+        || matches!(
+            codec,
+            codecs::DERIVATION | codecs::VERSION_DELTA | codecs::SHARED_DICTIONARY
+        )
+        || len == 0
+        || len > MAX_BLOCK_BYTES
+    {
+        return Err(CodecError::Malformed(String::from(
+            "block frame: block codec",
+        )));
+    }
+    decode_stream(codec, payload, len)
+}
+
+/// Decode `payload` with `codec` block by block, handing each decoded block
+/// to `sink` in order: a viewer can write it out without holding the whole
+/// content. Each block is bounded by [`MAX_BLOCK_BYTES`].
+///
+/// # Errors
+///
+/// [`CodecError`] for an unknown codec, a malformed stream, a length that is
+/// not `content_len`, or an error from `sink`.
+pub fn decode_into(
+    codec: CodecId,
+    payload: &[u8],
+    content_len: u64,
+    mut sink: impl FnMut(&[u8]) -> Result<(), CodecError>,
+) -> Result<(), CodecError> {
+    if codec != BLOCK_FRAME {
+        return sink(&decode_stream(codec, payload, content_len)?);
+    }
+    for block in frame_blocks(payload, content_len)? {
+        sink(&decode_stream(block.codec, block.payload, block.len)?)?;
+    }
+    Ok(())
+}
+
+/// Decode `payload` with `codec` to exactly `content_len` bytes.
+///
+/// # Errors
+///
+/// [`CodecError`] for an unknown codec, a malformed stream, or a stream
+/// whose length is not `content_len`. The output never grows past
+/// `content_len`, whatever the stream claims.
+pub fn decode(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
+    if codec != BLOCK_FRAME {
+        return decode_stream(codec, payload, content_len);
+    }
+    let cap = usize::try_from(content_len).map_err(|_| CodecError::TooLong { max: content_len })?;
+    let mut out = Vec::with_capacity(cap.min(1 << 24));
+    decode_into(codec, payload, content_len, |block| {
+        out.extend_from_slice(block);
+        Ok(())
+    })?;
+    exact_len(out, content_len)
+}
+
 /// Encode with zstd. `long_range` turns on long distance matching and the
 /// fixed window: the stored candidate uses it, the quick probe does not.
-fn zstd_encode(content: &[u8], level: i32, long_range: bool) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn zstd_encode(
+    content: &[u8],
+    level: i32,
+    long_range: bool,
+) -> Result<Vec<u8>, CodecError> {
     let mut enc = zstd::stream::Encoder::new(Vec::new(), level)
         .map_err(|e| CodecError::Encode(e.to_string()))?;
     if long_range {
@@ -151,51 +323,65 @@ fn zstd_encode(content: &[u8], level: i32, long_range: bool) -> Result<Vec<u8>, 
     enc.finish().map_err(|e| CodecError::Encode(e.to_string()))
 }
 
-/// Pure-integer binary logarithm in Q32.32 fixed-point (`x >= 1`).
-fn log2_q32(x: u64) -> u64 {
-    if x <= 1 {
-        return 0;
+/// The sampled trial: three samples of [`SAMPLE_BYTES`] (start, middle,
+/// end; the whole content when it is smaller than three) under fast zstd.
+/// `true` when they compress to more than [`SAMPLE_RAW_PERCENT`] percent:
+/// the general compressors are not worth running.
+#[must_use]
+pub fn sampled_incompressible(content: &[u8]) -> bool {
+    if content.is_empty() {
+        return true;
     }
-    let int_part = u64::from(63u32.saturating_sub(x.leading_zeros()));
-    let mut mantissa: u128 = (u128::from(x) << 32) >> int_part;
-    let mut frac: u64 = 0;
-    for bit in (0..32u32).rev() {
-        mantissa = (mantissa * mantissa) >> 32;
-        if mantissa >= (2u128 << 32) {
-            frac |= 1u64 << bit;
-            mantissa >>= 1;
-        }
+    let samples: Vec<&[u8]> = if content.len() <= 3 * SAMPLE_BYTES {
+        vec![content]
+    } else {
+        let mid = content.len() / 2 - SAMPLE_BYTES / 2;
+        vec![
+            &content[..SAMPLE_BYTES],
+            &content[mid..mid + SAMPLE_BYTES],
+            &content[content.len() - SAMPLE_BYTES..],
+        ]
+    };
+    let mut total = 0u64;
+    let mut packed = 0u64;
+    for sample in samples {
+        total += sample.len() as u64;
+        packed += zstd_encode(sample, SAMPLE_LEVEL, false)
+            .map_or(sample.len() as u64, |p| p.len() as u64);
     }
-    (int_part << 32) | frac
+    packed * 100 > total * SAMPLE_RAW_PERCENT
 }
 
-/// Shannon entropy of `bytes` in millibits per byte, pure integer arithmetic only.
+/// Whether the start of `content` reads as text: no NUL, and at most one byte
+/// in twenty outside printable ASCII, whitespace and UTF-8 sequences.
+fn looks_like_text(content: &[u8]) -> bool {
+    let head = &content[..content.len().min(4096)];
+    if head.is_empty() || head.contains(&0) {
+        return false;
+    }
+    let odd = head
+        .iter()
+        .filter(|&&b| b < 0x09 || (0x0E..0x20).contains(&b) || b == 0x7F)
+        .count();
+    odd * 20 <= head.len()
+}
+
+/// The candidates of `content` by its magic bytes, format-specific first.
 #[must_use]
-pub fn entropy_millibits(bytes: &[u8]) -> u32 {
-    let Ok(n) = u64::try_from(bytes.len()) else {
-        return 8_000;
-    };
-    if n <= 1 {
-        return 0;
+pub fn route(content: &[u8]) -> &'static [CodecId] {
+    if jpeg::looks_like_jpeg(content) {
+        return &[JPEG, ZSTD];
     }
-    let mut counts = [0u64; 256];
-    for b in bytes {
-        if let Some(c) = counts.get_mut(usize::from(*b)) {
-            *c += 1;
+    if looks_like_text(content) {
+        if content.len() <= codecs::SMALL_OBJECT_MAX_BYTES {
+            return &[codecs::DICT_ZSTD, ZSTD];
+        }
+        let first = content.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if matches!(first, Some(b'{' | b'[')) && content.contains(&b'\n') {
+            return &[codecs::LINE_COLUMNAR, ZSTD];
         }
     }
-    let log2_n = u128::from(log2_q32(n));
-    let mut weighted_sum: u128 = 0;
-    for &c in &counts {
-        if c > 0 {
-            weighted_sum =
-                weighted_sum.saturating_add(u128::from(c).saturating_mul(u128::from(log2_q32(c))));
-        }
-    }
-    let avg_log2_c = weighted_sum / u128::from(n);
-    let h_q32 = log2_n.saturating_sub(avg_log2_c);
-    let millibits = (h_q32.saturating_mul(1_000)) >> 32;
-    u32::try_from(millibits.min(8_000)).unwrap_or(8_000)
+    &[ZSTD]
 }
 
 /// The selected codec and payload.
@@ -208,60 +394,92 @@ pub struct Selected {
 }
 
 /// Pick the shortest verified representation of `content`. An encoder
-/// failure only drops that candidate; raw always remains.
+/// failure only drops that candidate; raw always remains. Content above one
+/// block is framed, each block selected on its own.
 #[must_use]
 pub fn select(content: &[u8]) -> Selected {
+    if content.len() as u64 > MAX_BLOCK_BYTES {
+        return select_framed(content);
+    }
+    select_block(content)
+}
+
+fn select_framed(content: &[u8]) -> Selected {
+    let raw = || Selected {
+        codec: RAW,
+        payload: content.to_vec(),
+    };
+    let Ok(block) = usize::try_from(MAX_BLOCK_BYTES) else {
+        return raw();
+    };
+    let mut payload = vec![BLOCK_FRAME as u8, FRAME_VERSION];
+    payload.extend_from_slice(&(block as u32).to_le_bytes());
+    for chunk in content.chunks(block) {
+        let s = select_block(chunk);
+        let Ok(len) = u32::try_from(s.payload.len()) else {
+            return raw();
+        };
+        payload.extend_from_slice(&s.codec.to_le_bytes());
+        payload.extend_from_slice(&len.to_le_bytes());
+        payload.extend_from_slice(&s.payload);
+        if payload.len() >= content.len() {
+            return raw();
+        }
+    }
+    Selected {
+        codec: BLOCK_FRAME,
+        payload,
+    }
+}
+
+fn select_block(content: &[u8]) -> Selected {
     let raw = Selected {
         codec: RAW,
         payload: content.to_vec(),
     };
-    if content.is_empty() || entropy_millibits(content) > 7_900 {
+    if content.is_empty() {
+        return raw;
+    }
+    let candidates = route(content);
+    let format_specific = candidates.first() != Some(&ZSTD);
+    if !format_specific && sampled_incompressible(content) {
         return raw;
     }
     let len = content.len() as u64;
     let verified = |codec: CodecId, payload: Vec<u8>| -> Option<Selected> {
         (decode(codec, &payload, len).ok()? == content).then_some(Selected { codec, payload })
     };
-    let Some(probe) = zstd_encode(content, PROBE_LEVEL, false)
+    let mut best = raw.clone();
+    let consider = |c: Selected, best: &mut Selected| {
+        if c.payload.len() < best.payload.len()
+            || (c.payload.len() == best.payload.len() && c.codec < best.codec)
+        {
+            *best = c;
+        }
+    };
+    if let Some(probe) = zstd_encode(content, PROBE_LEVEL, false)
         .ok()
         .and_then(|p| verified(ZSTD, p))
-    else {
-        return raw;
-    };
-    let mut best = if probe.payload.len() < content.len() {
-        probe
-    } else {
-        raw.clone()
-    };
+    {
+        consider(probe, &mut best);
+    }
     // Quick probe: a gain of 5 % or less does not justify the slow levels.
     let gain_ok = u128::from(best.payload.len() as u64) * 100 < u128::from(len) * 95;
-    if gain_ok {
-        if let Some(c) = zstd_encode(content, STORE_LEVEL, true)
-            .ok()
-            .and_then(|p| verified(ZSTD, p))
-        {
-            if c.payload.len() < best.payload.len() {
-                best = c;
-            }
+    for &cid in candidates {
+        let specific = cid != ZSTD && cid == candidates[0] && format_specific;
+        if !gain_ok && !specific {
+            continue;
         }
-        for &cid in codecs::candidate_codecs_for(content) {
-            if registry::entry(cid).and_then(|e| e.speed) == Some(registry::Speed::Slow) {
-                continue;
-            }
-            if let Some(c) = codecs::encode_codec(cid, content)
-                .ok()
-                .and_then(|p| verified(cid, p))
-            {
-                if c.payload.len() < best.payload.len()
-                    || (c.payload.len() == best.payload.len() && c.codec < best.codec)
-                {
-                    best = c;
-                }
-            }
+        let encoded = if cid == ZSTD {
+            zstd_encode(content, STORE_LEVEL, true)
+        } else {
+            codecs::encode_codec(cid, content)
+        };
+        if let Some(c) = encoded.ok().and_then(|p| verified(cid, p)) {
+            consider(c, &mut best);
         }
     }
     if best.payload.len() >= raw.payload.len() {
-        // A tie goes to the smaller id.
         return raw;
     }
     best
@@ -382,9 +600,133 @@ mod tests {
     #[test]
     fn random_bytes_stay_raw() {
         let c = noise(50_000);
-        assert!(entropy_millibits(&c) > 7_900);
+        assert!(sampled_incompressible(&c));
         assert_eq!(select(&c).codec, RAW);
         assert_eq!(select(b"").codec, RAW);
+        let big = noise(400_000);
+        assert!(
+            sampled_incompressible(&big),
+            "three samples of noise stay raw"
+        );
+        assert_eq!(select(&big).codec, RAW);
+    }
+
+    /// A byte counter has the highest byte entropy there is and almost no
+    /// information: the old entropy gate kept it raw, the sampled trial does not.
+    #[test]
+    fn a_counter_is_compressed_though_its_byte_entropy_is_eight_bits() {
+        let counter: Vec<u8> = (0..=255u8).cycle().take(1 << 20).collect();
+        assert!(!sampled_incompressible(&counter));
+        let s = select(&counter);
+        assert_ne!(s.codec, RAW);
+        assert!(s.payload.len() * 100 < counter.len(), "{}", s.payload.len());
+        assert_eq!(
+            decode(s.codec, &s.payload, counter.len() as u64).unwrap(),
+            counter
+        );
+    }
+
+    /// Raw content is the payload: it has no size limit, sealed or public.
+    #[test]
+    fn raw_decodes_past_one_block_and_past_64_mib() {
+        let len = (64usize << 20) + 1;
+        let content = vec![7u8; len];
+        assert_eq!(decode(RAW, &content, len as u64).unwrap().len(), len);
+        assert!(matches!(
+            decode(RAW, &content, len as u64 + 1),
+            Err(CodecError::TooShort { .. })
+        ));
+    }
+
+    /// Content above one block is framed; each block is bounded, the content
+    /// is not. Zeros keep the same ratio at one block and at eight.
+    #[test]
+    fn content_above_one_block_round_trips_in_the_frame() {
+        let one = vec![0u8; MAX_BLOCK_BYTES as usize];
+        let one_sel = select(&one);
+        assert_eq!(one_sel.codec, ZSTD);
+        let big_len = (64usize << 20) + 1;
+        let big = vec![0u8; big_len];
+        let s = select(&big);
+        assert_eq!(s.codec, BLOCK_FRAME);
+        assert_eq!(decode(s.codec, &s.payload, big_len as u64).unwrap(), big);
+        let blocks = frame_blocks(&s.payload, big_len as u64).unwrap();
+        assert_eq!(blocks.len(), 9);
+        assert_eq!(blocks.last().unwrap().len, 1);
+        // Ratio per block: within a few bytes of framing of the single block.
+        let per_block = (s.payload.len() - 6) / 8;
+        assert!(
+            per_block <= one_sel.payload.len() + 16,
+            "{per_block} vs {}",
+            one_sel.payload.len()
+        );
+        // Streaming: blocks arrive in order, none above one block.
+        let mut seen = 0u64;
+        decode_into(s.codec, &s.payload, big_len as u64, |b| {
+            assert!(b.len() as u64 <= MAX_BLOCK_BYTES);
+            seen += b.len() as u64;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, big_len as u64);
+    }
+
+    #[test]
+    fn a_frame_that_does_not_cover_its_content_is_refused() {
+        let content = vec![1u8; 3 * 1024];
+        let block = |codec: CodecId, payload: &[u8]| {
+            let mut b = codec.to_le_bytes().to_vec();
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(payload);
+            b
+        };
+        let mut frame = vec![BLOCK_FRAME as u8, FRAME_VERSION];
+        frame.extend_from_slice(&1024u32.to_le_bytes());
+        for _ in 0..3 {
+            frame.extend(block(RAW, &content[..1024]));
+        }
+        assert_eq!(decode(BLOCK_FRAME, &frame, 3 * 1024).unwrap(), content);
+        assert!(
+            decode(BLOCK_FRAME, &frame, 3 * 1024 + 1).is_err(),
+            "a block is missing"
+        );
+        assert!(
+            decode(BLOCK_FRAME, &frame, 2 * 1024).is_err(),
+            "a block too many"
+        );
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        assert!(decode(BLOCK_FRAME, &trailing, 3 * 1024).is_err());
+        let mut nested = frame[..6].to_vec();
+        nested.extend(block(BLOCK_FRAME, &frame));
+        assert!(decode(BLOCK_FRAME, &nested, 1024).is_err());
+        let mut based = frame[..6].to_vec();
+        based.extend(block(
+            codecs::DERIVATION,
+            &codecs::derivation_payload(0, 1024),
+        ));
+        assert!(decode(BLOCK_FRAME, &based, 1024).is_err());
+        let mut oversized = vec![BLOCK_FRAME as u8, FRAME_VERSION];
+        oversized.extend_from_slice(&((MAX_BLOCK_BYTES as u32) + 1).to_le_bytes());
+        assert!(decode(BLOCK_FRAME, &oversized, 10).is_err());
+    }
+
+    #[test]
+    fn magic_bytes_route_the_candidates() {
+        let jpeg = jpeg::tests::synthetic_jpeg(64, 64, 0, 9);
+        assert_eq!(route(&jpeg), &[JPEG, ZSTD]);
+        let s = select(&jpeg);
+        assert_eq!(s.codec, JPEG, "the JPEG codec beats zstd on a JPEG");
+        assert_eq!(
+            decode(s.codec, &s.payload, jpeg.len() as u64).unwrap(),
+            jpeg
+        );
+        assert_eq!(route(b"a small note"), &[codecs::DICT_ZSTD, ZSTD]);
+        let lines: Vec<u8> = (0..2_000)
+            .flat_map(|i| format!("{{\"id\":{i},\"ok\":true}}\n").into_bytes())
+            .collect();
+        assert_eq!(route(&lines), &[codecs::LINE_COLUMNAR, ZSTD]);
+        assert_eq!(route(&noise(100)), &[ZSTD]);
     }
 
     #[test]
@@ -408,7 +750,10 @@ mod tests {
             Err(CodecError::Unknown(registry::RESERVED_ID))
         );
         assert!(!is_open(registry::RESERVED_ID));
-        assert!(is_open(2));
+        assert!(
+            !is_open(2),
+            "LZMA2 is reserved until a real xz stream exists"
+        );
     }
 
     #[test]
@@ -442,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn bud3_codec_vectors() {
+    fn bud_codec_vectors() {
         // Frozen decoder vectors: payloads that never change decode to the
         // content they carry. The raw codec is the content itself.
         assert_eq!(decode(RAW, b"hello", 5).unwrap(), b"hello".to_vec());
@@ -459,47 +804,27 @@ mod tests {
         ];
         assert_eq!(decode(ZSTD, &frame, 5).unwrap(), b"hello".to_vec());
 
-        // All 26 non-reserved codecs (0..=8 and 10..=26) are open and round-trip cleanly.
+        // The open set is exactly the codecs that implement their name.
         let open: Vec<CodecId> = registry::REGISTER
             .iter()
             .filter(|row| row.state == registry::CodecState::Open)
             .map(|row| row.id)
             .collect();
-        let expected_open: Vec<CodecId> = (0..=registry::MAX_ID)
-            .filter(|&id| id != registry::RESERVED_ID)
-            .collect();
-        assert_eq!(
-            open, expected_open,
-            "every non-reserved codec in 0..=26 must be open"
-        );
+        assert_eq!(open, vec![0, 1, 3, 4, 5, 7, 8, 10, 11, 12, 27]);
         let sample = text(1_024);
-        for &cid in &open {
+        for &cid in &[0, 1, 3, 4, 7, 8] {
             let encoded = codecs::encode_codec(cid, &sample).expect("encode open codec");
             let decoded = decode(cid, &encoded, sample.len() as u64).expect("decode open codec");
             assert_eq!(decoded, sample, "round-trip mismatch for codec {cid}");
         }
-
-        // Structured 16-byte timeseries (Codec 15) and FP32 (Codec 19) vectors.
-        let ts_raw: Vec<u8> = (0..32u64)
-            .flat_map(|i| {
-                let mut rec = Vec::with_capacity(16);
-                rec.extend_from_slice(&(1_700_000_000 + i * 1000).to_le_bytes());
-                rec.extend_from_slice(&(42_000 + i).to_le_bytes());
-                rec
-            })
-            .collect();
-        let ts_enc = codecs::encode_codec(15, &ts_raw).unwrap();
-        assert_eq!(decode(15, &ts_enc, ts_raw.len() as u64).unwrap(), ts_raw);
-        let fp_raw: Vec<u8> = (0..64u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        let fp_enc = codecs::encode_codec(19, &fp_raw).unwrap();
-        assert_eq!(decode(19, &fp_enc, fp_raw.len() as u64).unwrap(), fp_raw);
-        let dna = b">seq1\nACGTACGTACGTACGTNNACGTACGT\n";
-        let dna_enc = codecs::encode_codec(23, dna).unwrap();
-        assert_eq!(decode(23, &dna_enc, dna.len() as u64).unwrap(), dna);
+        assert!(
+            codecs::encode_codec(JPEG, &sample).is_err(),
+            "text is not a JPEG"
+        );
     }
 
     #[test]
-    fn bud3_fast_probe_skips_slow_candidates() {
+    fn bud_fast_probe_skips_slow_candidates() {
         // Two copies of the same low-entropy block, one megabyte apart. The
         // byte entropy is under the ceiling, so the general compressors run.
         // The quick probe is plain zstd and only sees its own window, so it
@@ -508,7 +833,6 @@ mod tests {
         let half = small_alphabet(1 << 20);
         let mut content = half.clone();
         content.extend_from_slice(&half);
-        assert!(entropy_millibits(&content) <= 7_900);
         let probe = zstd_encode(&content, PROBE_LEVEL, false).unwrap();
         let gain_over_five_percent = (probe.len() as u64) * 100 < (content.len() as u64) * 95;
         assert!(
@@ -531,31 +855,14 @@ mod tests {
     }
 
     #[test]
-    fn decode_refuses_header_above_max_codec_decode_bytes() {
+    fn a_codec_stream_is_bounded_by_one_block() {
         let tiny = zstd_encode(&vec![0u8; 4096], 3, false).unwrap();
         assert_eq!(
-            decode(ZSTD, &tiny, MAX_CODEC_DECODE_BYTES + 1),
+            decode(ZSTD, &tiny, MAX_BLOCK_BYTES + 1),
             Err(CodecError::TooLong {
-                max: MAX_CODEC_DECODE_BYTES
+                max: MAX_BLOCK_BYTES
             })
         );
-        assert_eq!(
-            decode(RAW, b"hello", MAX_CODEC_DECODE_BYTES + 1),
-            Err(CodecError::TooLong {
-                max: MAX_CODEC_DECODE_BYTES
-            })
-        );
-    }
-
-    #[test]
-    fn entropy_millibits_is_exact_integer_at_powers_of_two_and_uniform_alphabet() {
-        assert_eq!(entropy_millibits(&[]), 0);
-        assert_eq!(entropy_millibits(&[0xAA; 512]), 0);
-        let two_sym: Vec<u8> = (0..1024).map(|i| (i & 1) as u8).collect();
-        assert_eq!(entropy_millibits(&two_sym), 1_000);
-        let four_sym: Vec<u8> = (0..1024).map(|i| (i & 3) as u8).collect();
-        assert_eq!(entropy_millibits(&four_sym), 2_000);
-        let all_bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        assert_eq!(entropy_millibits(&all_bytes), 8_000);
+        assert_eq!(decode(RAW, b"hello", 5).unwrap(), b"hello");
     }
 }

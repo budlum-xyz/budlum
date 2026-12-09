@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(answer.content_id, Some(ContentId([2u8; 32])));
         assert_eq!(
             answer.content_binding.map(hex::encode).as_deref(),
-            Some("1f64b4ce979f1864d4ab5d6784d32094a6085e6adef0fcd5410fc0261516560c")
+            Some("1574ec76c212ba8746e519b14bcdf1e4e6c9e3d46162cbeb4f1688d9cd2be8bb")
         );
         assert!(!answer.is_expired);
         assert_eq!(proof, BnsInclusionProof::None);
