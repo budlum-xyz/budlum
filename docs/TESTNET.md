@@ -197,7 +197,7 @@ ceremony. See `contracts/README.md`.
 | `BudlumFinalityVerifier` | not deployed |
 | `AppBindingExecutor` | not deployed |
 | `BudlumRemoteAccountFactory` | not deployed |
-| `BudlumRegistrar` (Mikoriza AVS) | not deployed |
+| `BudlumRegistrar` (shared security AVS) | not deployed |
 | `BudlumSlasher` (deployed by the registrar) | not deployed |
 
 ## Validator resources
