@@ -35,7 +35,7 @@ unicode-normalization = { version = "=0.1.26", default-features = false }
 # it from one place rather than each carrying a copy.
 budlum-note-packing = { path = "../note-packing" }
 # The `bud_bnsProof` answer is JSON; `verify_bns_proof` reads it.
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 # BIP39 mnemonic generation (minimal in-tree impl - no external dep for entropy→mnemonic)
 # Key derivation is ML-DSA-87 seed-based (FIPS 204) hardened only.
