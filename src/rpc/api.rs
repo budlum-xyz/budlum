@@ -164,7 +164,7 @@ pub trait BudlumApi {
         app_binding_id_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The Mikoriza restaked validators: the bound Ethereum operator,
+    /// The shared security restaked validators: the bound Ethereum operator,
     /// the allocated units, the source, the observed epoch, the status and
     /// the capped weight in force this epoch. Facts only, no score.
     #[method(name = "bud_getRestakedValidators")]
