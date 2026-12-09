@@ -20,15 +20,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::bud::fountain::{verify, SegmentEncoder, Symbol};
+use crate::bud::limits::Profile;
+use crate::bud::meter::Meter;
+use crate::bud::placement::Share;
+use crate::bud::repair::{handover_expired_repair_duty, ScheduledRepairDuty};
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
-use crate::storage::bud3::custody::reassign_unacked_share;
-use crate::storage::bud3::fountain::{SegmentDecoder, SegmentEncoder, Symbol};
-use crate::storage::bud3::limits::Profile;
-use crate::storage::bud3::meter::Meter;
-use crate::storage::bud3::placement::Share;
-use crate::storage::bud3::repair::{handover_expired_repair_duty, ScheduledRepairDuty};
 
 /// Consecutive finalized `SeatParticipation` absences triggering seat handover (Section 7.6 row 2).
 pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
@@ -200,24 +199,26 @@ impl HandoverCoordinator {
             .collect()
     }
 
-    /// Row 5 (New custody share assignment): hand over an unacknowledged share
-    /// after `SHARE_ASSIGNMENT_ACK_DEADLINE_EPOCHS` (3 epochs).
+    /// Row 5 (New custody share assignment): hand an unacknowledged share to
+    /// the next candidate once `deadline_epochs` (the ack deadline in this
+    /// chain's epochs) have passed since it was assigned. The ESI range
+    /// stays.
     /// Convenience: exposed for epoch custody assignment audit.
     #[must_use]
     pub fn handover_unacked_share(
         share: &Share,
-        assigned_epoch: u64,
-        acked: bool,
-        current_epoch: u64,
+        (assigned_epoch, acked): (u64, bool),
+        (current_epoch, deadline_epochs): (u64, u64),
         ordered_candidates: &[[u8; 32]],
     ) -> Option<Share> {
-        reassign_unacked_share(
-            share,
-            assigned_epoch,
-            acked,
-            current_epoch,
-            ordered_candidates,
-        )
+        if acked || current_epoch.saturating_sub(assigned_epoch) < deadline_epochs {
+            return None;
+        }
+        let next = ordered_candidates.iter().find(|c| **c != share.validator)?;
+        Some(Share {
+            validator: *next,
+            ..*share
+        })
     }
 
     /// Row 6 (Repair task): hand over an unstarted repair duty after
@@ -383,7 +384,7 @@ struct SimulatedObject {
 }
 
 /// In-process N-Full + M-Mobile churn simulator with packet loss, latency,
-/// abrupt validator departures/returns, seat handover, and B.U.D. 3.0 object durability.
+/// abrupt validator departures/returns, seat handover, and B.U.D. object durability.
 #[derive(Debug, Clone)]
 pub struct ChurnSimulator {
     pub coordinator: HandoverCoordinator,
@@ -441,7 +442,7 @@ impl ChurnSimulator {
         }
     }
 
-    /// Store a RaptorQ-coded B.U.D. 3.0 object distributed across Full and Mobile holders
+    /// Store a RaptorQ-coded B.U.D. object distributed across Full and Mobile holders
     /// so churn runs verify zero object loss (`objects_intact == objects_total`).
     /// Convenience: exposed for churn durability scenarios.
     pub fn store_coded_object(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -588,23 +589,21 @@ impl ChurnSimulator {
     fn count_reconstructible_objects(&self) -> usize {
         let mut intact = 0usize;
         for obj in &self.objects {
-            let Ok(mut dec) = SegmentDecoder::new(0, obj.original.len() as u64, &obj.profile)
-            else {
-                continue;
-            };
             let mut meter = Meter::new(1 << 20, 1 << 20);
-            for (holder, syms) in &obj.holder_symbols {
-                if !self.online.contains(holder) {
-                    continue;
-                }
-                for sym in syms {
-                    if dec.is_done() {
-                        break;
-                    }
-                    let _ = dec.push(sym.clone(), &mut meter);
-                }
-            }
-            if dec.into_bytes().as_deref() == Some(obj.original.as_slice()) {
+            let online: Vec<&Symbol> = obj
+                .holder_symbols
+                .iter()
+                .filter(|(holder, _)| self.online.contains(*holder))
+                .flat_map(|(_, syms)| syms.iter())
+                .collect();
+            let recovered = verify::recover_candidate(
+                0,
+                obj.original.len() as u64,
+                &obj.profile,
+                online,
+                &mut meter,
+            );
+            if matches!(recovered, Ok(Some(ref c)) if c.is(&obj.original)) {
                 intact = intact.saturating_add(1);
             }
         }
@@ -636,7 +635,7 @@ fn dropped_packet(height: u64, idx: u64, drop_ppm: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::bud3::placement::Class;
+    use crate::bud::placement::Class;
 
     #[test]
     fn proposer_round_handover() {
@@ -672,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn custody_assignment_handover_after_3_epochs() {
+    fn custody_assignment_handover_after_the_ack_deadline() {
         let share = Share {
             validator: [10u8; 32],
             class: Class::Mobile,
@@ -680,11 +679,16 @@ mod tests {
             symbols: 2,
         };
         let candidates = [[10u8; 32], [11u8; 32]];
-        assert!(
-            HandoverCoordinator::handover_unacked_share(&share, 5, false, 7, &candidates).is_none()
-        );
+        assert!(HandoverCoordinator::handover_unacked_share(
+            &share,
+            (5, false),
+            (7, 3),
+            &candidates
+        )
+        .is_none());
         let next =
-            HandoverCoordinator::handover_unacked_share(&share, 5, false, 8, &candidates).unwrap();
+            HandoverCoordinator::handover_unacked_share(&share, (5, false), (8, 3), &candidates)
+                .unwrap();
         assert_eq!(next.validator, [11u8; 32]);
         assert_eq!(next.first_esi, 4);
     }

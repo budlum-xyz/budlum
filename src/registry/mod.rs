@@ -1,4 +1,4 @@
-//! Participation registries for Budlum's Universal Settlement Layer.
+//! Participation registries for Budlum, the consensus of consensuses.
 //!
 //! This module encodes the master-context split between two deliberately
 //! Separate membership models:
@@ -18,6 +18,7 @@
 //! Domains and vice-versa. The isolation is exercised by
 //! `tests::permissionless`.
 
+pub mod account_binding;
 pub mod d4_merge_tests;
 pub mod evidence;
 pub mod handover;

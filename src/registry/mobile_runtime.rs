@@ -6,10 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::bud::registry::ObjectKey;
+use crate::bud::tx::BudTx;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::storage::bud3::registry::ObjectKey;
-use crate::storage::bud3::tx::StorageTxV3;
 
 /// Minimum Android SDK level (`Android 10`, Section 7.9.2).
 pub const ANDROID_MIN_SDK: u32 = 29;
@@ -288,7 +288,7 @@ pub struct MobileKeystoreState {
     pub owner_address: Address,
     /// Owner ML-DSA-87 wallet requires biometric or PIN authentication to spend.
     pub owner_spend_requires_user_auth: bool,
-    /// Operator ML-DSA-65 key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
+    /// Operator disabled signature profile key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
     pub operator_key_keystore_wrapped: bool,
     /// BLS12-381 presence key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
     pub bls_presence_key_keystore_wrapped: bool,
@@ -324,7 +324,7 @@ impl MobileKeystoreState {
         }
         if !self.operator_key_keystore_wrapped || !self.bls_presence_key_keystore_wrapped {
             return Err(MobileRuntimeError::InsecureKeyWrapping(
-                "operator ML-DSA-65 and BLS presence keys must be Keystore AES-256-GCM wrapped",
+                "operator disabled signature profile and BLS presence keys must be Keystore AES-256-GCM wrapped",
             ));
         }
         if self.operator_requires_user_auth || self.operator_requires_unlocked_device {
@@ -381,11 +381,11 @@ pub enum MobileLifecyclePhase {
 /// Outcome of a graceful `leave` or low-disk-space protection sweep (`R-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareReleasePlan {
-    pub release_txs: Vec<StorageTxV3>,
+    pub release_txs: Vec<BudTx>,
     pub unbonding_started: bool,
 }
 
-/// Stateful Mobile validator controller modelling `noBackupFilesDir/bud3/` share storage,
+/// Stateful Mobile validator controller modelling `noBackupFilesDir/bud/` share storage,
 /// `WorkManager` / `BGProcessingTask` background audit execution, low-space `ReleaseShares`,
 /// and graceful `leave`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,7 +408,7 @@ impl MobileValidatorController {
     /// # Errors
     ///
     /// Returns [`MobileRuntimeError`] if policy, keystore, disclosure consent,
-    /// `noBackupFilesDir/bud3/` path, or minimum stake fails.
+    /// `noBackupFilesDir/bud/` path, or minimum stake fails.
     pub fn complete_onboarding_and_register(
         policy: MobileValidatorPolicy,
         keystore: MobileKeystoreState,
@@ -423,11 +423,11 @@ impl MobileValidatorController {
                 "user must accept storage share & encrypted sealed-content disclosure",
             ));
         }
-        if !storage_dir_no_backup.ends_with("noBackupFilesDir/bud3")
-            && !storage_dir_no_backup.ends_with("ApplicationSupport/bud3-nobackup")
+        if !storage_dir_no_backup.ends_with("noBackupFilesDir/bud")
+            && !storage_dir_no_backup.ends_with("ApplicationSupport/bud-nobackup")
         {
             return Err(MobileRuntimeError::IncompleteOnboarding(
-                "share directory must reside under cloud-excluded noBackupFilesDir/bud3",
+                "share directory must reside under cloud-excluded noBackupFilesDir/bud",
             ));
         }
         if staked_atoms < MOBILE_ONBOARDING_MIN_STAKE_ATOMS {
@@ -478,7 +478,7 @@ impl MobileValidatorController {
     }
 
     /// Enforce `R-34`: when device free storage drops below `2 GiB`, emit
-    /// `StorageTxV3::ReleaseShares` until free space recovers without any slash.
+    /// `BudTx::ReleaseShares` until free space recovers without any slash.
     /// exposed for Android/iOS storage watchdog.
     pub fn enforce_low_free_space(&mut self, mut free_disk_bytes: u64) -> ShareReleasePlan {
         let mut release_txs = Vec::new();
@@ -487,7 +487,7 @@ impl MobileValidatorController {
                 break;
             };
             free_disk_bytes = free_disk_bytes.saturating_add(bytes);
-            release_txs.push(StorageTxV3::ReleaseShares {
+            release_txs.push(BudTx::ReleaseShares {
                 object,
                 segment: None,
                 lower_quota_bytes: bytes,
@@ -500,12 +500,12 @@ impl MobileValidatorController {
     }
 
     /// Execute graceful `Leave` flow (Section 7.9.9 item 4): release all held
-    /// shares via `StorageTxV3::ReleaseShares` and transition to `LeavingUnbonding`.
+    /// shares via `BudTx::ReleaseShares` and transition to `LeavingUnbonding`.
     /// exposed for Mobile validator "Leave" button flow.
     pub fn leave_and_unbond(&mut self) -> ShareReleasePlan {
         let mut release_txs = Vec::with_capacity(self.held_objects.len());
         for (object, bytes) in self.held_objects.drain(..) {
-            release_txs.push(StorageTxV3::ReleaseShares {
+            release_txs.push(BudTx::ReleaseShares {
                 object,
                 segment: None,
                 lower_quota_bytes: bytes,
@@ -710,7 +710,7 @@ mod tests {
         let ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/no_backup/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/no_backup/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -723,7 +723,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -743,7 +743,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -763,7 +763,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -801,7 +801,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::ios_opportunistic_default(),
             valid_keystore(),
-            String::from("/var/mobile/Containers/Data/ApplicationSupport/bud3-nobackup"),
+            String::from("/var/mobile/Containers/Data/ApplicationSupport/bud-nobackup"),
             100_000_000,
             true,
         )
