@@ -53,23 +53,10 @@ const MOVE_FN: &str = "try_add_balance";
 const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     (
         "src/chain/blockchain.rs",
-        5,
-        "five calls, each one puts back or splits money this ledger already \
-         took from another place. \
-         One in `apply_bridge_sweep_to_state`: the refund of an expired lock \
-         to its owner, again the amount the lock debited. \
-         Two in `distribute_bud_boost_share_in_state`: the operator shares and \
-         the rounding dust of the 4 percent share that the NFT boost carved \
-         out of the booster's debit, and the shares plus dust equal exactly \
-         that pending amount. \
-         Two in the block-application storage prune (`prune_storage_content_in_state`): \
-         the operator bond that `open_deal` debited, returned when the owner \
-         burns the content and the prune ends the deal early, and the storage \
-         fee for the epochs the ended deal will no longer serve, which \
-         `open_deal` debited from the payer up front, returned to that payer; \
-         what the operator already earned for the served epochs came out of \
-         the same escrowed fee, so the refund cannot exceed what was taken. \
-         None of these create new supply. The bridge mint paths use \
+        1,
+        "one in `apply_bridge_sweep_to_state`: the refund of an expired lock \
+         to its owner, the amount the lock debited. It puts back money this \
+         ledger already took and creates no supply. The bridge mint paths use \
          `try_mint_balance` and are not on this list.",
     ),
     (
@@ -134,22 +121,6 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          supply.",
     ),
     (
-        "src/chain/storage_maintenance.rs",
-        4,
-        "the storage reward tick pays the operator out of the fee that \
-         `open_deal` debited from the payer, as the difference of two \
-         cumulative totals so the sum cannot pass the escrowed fee; the \
-         refund of a slashed deal returns the unserved part of that same \
-         prepaid fee to the payer the ledger took it from; the missed-challenge \
-         settlement returns the opener bond that `open_challenge` debited from \
-         the triggering challenger and also refunds the opener bond of every \
-         sibling open challenge resolved when the parent deal is slashed; and \
-         the storage deal expiry sweep returns the operator bond that \
-         `open_deal` debited when the deal's term ends unrenewed. Each line \
-         puts back money this ledger already took, so none of them creates \
-         supply.",
-    ),
-    (
         "src/cross_domain/bridge_tx.rs",
         2,
         "the verified-burn unlock returns the owner the burned amount the lock \
@@ -157,16 +128,6 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          arriving asset, and the relay unlock of a burned bridge transfer \
          returns the owner share recorded on burn (the relayer cut was \
          already paid at mint).",
-    ),
-    (
-        "src/domain/storage_tx.rs",
-        1,
-        "the challenge settlement returns the opener's bond to the opener: the \
-         amount `answer_challenge`'s debit side took out of the opener's \
-         escrow when the challenge was opened, so the refund cannot exceed \
-         what was taken; and `SlashDeal` refunds the opener bonds of any open \
-         challenges on the slashed deal that are resolved alongside the slash, \
-         returning only the exact escrowed bond each `open_challenge` debited.",
     ),
     (
         "src/tokenomics/reward_pool.rs",

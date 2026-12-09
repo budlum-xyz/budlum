@@ -10,6 +10,11 @@
 //! The gate collects every such name from the text of the tree and requires a
 //! `#[test]` function of exactly that name in a Rust source file. It also
 //! refuses a feature that carries both verdicts at once.
+//!
+//! An open row may name its launch gate: `gates`, the acceptance tests the
+//! feature had to pass before it opened. Every name listed there must be a
+//! `#[test]` function as well, so a row cannot point at a gate that was
+//! renamed or never written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -45,6 +50,7 @@ struct MatrixFeature {
     id: String,
     state: String,
     evidence: String,
+    gates: Vec<String>,
 }
 
 fn matrix_string<'a>(
@@ -116,10 +122,26 @@ fn load_matrix(root: &Path) -> Result<Vec<MatrixFeature>, String> {
                 "{MATRIX_PATH}: duplicate evidence test `{evidence}`"
             ));
         }
+        let gates = match row.get("gates") {
+            None => Vec::new(),
+            Some(value) => value
+                .as_array()
+                .and_then(|names| {
+                    names
+                        .iter()
+                        .map(|name| name.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|names| !names.is_empty())
+                .ok_or_else(|| {
+                    format!("{MATRIX_PATH}: feature `{id}` `gates` must be a non-empty list of test names")
+                })?,
+        };
         features.push(MatrixFeature {
             id: id.to_string(),
             state: state.to_string(),
             evidence: evidence.to_string(),
+            gates,
         });
     }
     Ok(features)
@@ -171,6 +193,14 @@ fn declared_fn(line: &str) -> Option<&str> {
 
 /// Every launch-matrix name a Rust file defines as a `#[test]` function.
 fn defined_tests(text: &str) -> BTreeSet<String> {
+    all_tests(text)
+        .into_iter()
+        .filter(|name| name.ends_with(OPEN_SUFFIX) || name.ends_with(CLOSED_SUFFIX))
+        .collect()
+}
+
+/// Every name a Rust file defines as a `#[test]` function.
+fn all_tests(text: &str) -> BTreeSet<String> {
     let mut tests = BTreeSet::new();
     let mut is_test = false;
     for line in text.lines() {
@@ -184,9 +214,7 @@ fn defined_tests(text: &str) -> BTreeSet<String> {
         }
         if is_test {
             if let Some(name) = declared_fn(trimmed) {
-                if name.ends_with(OPEN_SUFFIX) || name.ends_with(CLOSED_SUFFIX) {
-                    tests.insert(name.to_string());
-                }
+                tests.insert(name.to_string());
             }
         }
         is_test = false;
@@ -199,6 +227,8 @@ struct Survey {
     /// Cited name to the first file that cites it.
     cited: BTreeMap<String, String>,
     defined: BTreeSet<String>,
+    /// Every `#[test]` function, for the launch gates the rows name.
+    tests: BTreeSet<String>,
 }
 
 fn survey_file(root: &Path, path: &Path, survey: &mut Survey) {
@@ -221,6 +251,7 @@ fn survey_file(root: &Path, path: &Path, survey: &mut Survey) {
     }
     if path.extension().is_some_and(|ext| ext == "rs") {
         survey.defined.extend(defined_tests(&text));
+        survey.tests.extend(all_tests(&text));
     }
 }
 
@@ -284,6 +315,14 @@ pub fn run(root: &Path) -> Result<String, String> {
                 "{MATRIX_PATH}: feature `{}` names `{}` but no such launch-verdict test exists",
                 feature.id, feature.evidence
             ));
+        }
+        for gate in &feature.gates {
+            if !survey.tests.contains(gate) {
+                problems.push(format!(
+                    "{MATRIX_PATH}: feature `{}` names the launch gate `{gate}` but no such test exists",
+                    feature.id
+                ));
+            }
         }
     }
     for name in &survey.defined {
@@ -433,7 +472,25 @@ pub fn self_test() -> Result<String, String> {
             "pub const fn codec_is_open_on_testnet(id: u8) -> bool {\n    id != 9\n}\n",
         )?;
 
-        // Canary 6: a tree with no launch-matrix test checks nothing.
+        // Canary 6: a launch gate the tree does not hold.
+        let gated = |gate: &str| {
+            format!(
+                "version = 1\n\n[[feature]]\nid = \"widget\"\nstate = \"open\"\nevidence = \"widget_is_open_on_testnet\"\ngates = [\"{gate}\"]\n"
+            )
+        };
+        put("src/gate.rs", "#[test]\nfn the_widget_works() {}\n")?;
+        put(MATRIX_PATH, &gated("the_widget_works"))?;
+        run(&dir).map_err(|e| format!("canary: a held launch gate failed: {e}"))?;
+        put(MATRIX_PATH, &gated("the_widget_was_renamed"))?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: a missing launch gate passed"));
+        }
+        put(
+            MATRIX_PATH,
+            "version = 1\n\n[[feature]]\nid = \"widget\"\nstate = \"open\"\nevidence = \"widget_is_open_on_testnet\"\n",
+        )?;
+
+        // Canary 7: a tree with no launch-matrix test checks nothing.
         put("src/widget.rs", "fn unrelated() {}\n")?;
         put("docs/WIDGET.md", "No claim.\n")?;
         if run(&dir).is_ok() {
@@ -445,7 +502,8 @@ pub fn self_test() -> Result<String, String> {
     result?;
     Ok(String::from(
         "launch-matrix-tests-exist canary OK: a clean tree passed; a missing test, a plain \
-         function, a suffix match, a double verdict, a stale predicate and an empty survey failed.",
+         function, a suffix match, a double verdict, a stale predicate, a missing launch gate \
+         and an empty survey failed.",
     ))
 }
 

@@ -20,6 +20,7 @@ const REQUIRED_NIGHTLY: &[&str] = &[
     ".github/workflows/miri.yml",
     ".github/workflows/conformance-nightly.yml",
     ".github/workflows/churn-nightly.yml",
+    ".github/workflows/bud-nightly.yml",
 ];
 
 const VERIFICATION_VERBS: &[&str] = &[
