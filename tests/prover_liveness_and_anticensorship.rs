@@ -80,7 +80,7 @@ fn established_entry(domain_id: u32, height: u64) -> DomainFinalityEntry {
 }
 
 #[test]
-fn k2h_th1_chain_advances_20_blocks_without_prover_and_value_gate_distinguishes_voted_vs_proven() {
+fn chain_advances_20_blocks_without_prover_and_value_gate_distinguishes_voted_vs_proven() {
     let cert = must(
         compose(&[established_entry(1, 20), established_entry(2, 20)]),
         "compose finality certificate",
@@ -181,7 +181,7 @@ fn k2h_th1_chain_advances_20_blocks_without_prover_and_value_gate_distinguishes_
 }
 
 #[test]
-fn k2h_th5_aged_valid_object_wins_priority_after_ten_ticks_and_resists_fee_spam() {
+fn aged_valid_object_wins_priority_after_ten_ticks_and_resists_fee_spam() {
     let devnet_id = Network::Devnet.chain_id().value();
     let domain = some(claim_domain(devnet_id), "devnet claim domain");
     let registry = SchemeStatusRegistry::genesis();

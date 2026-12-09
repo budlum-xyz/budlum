@@ -2,7 +2,7 @@
 
 Real mainnet light-client data, encoded as the consensus specifications define
 them, for the evidence-format-v4 verifier tests in
-`src/tests/ethereum_real_finality.rs`.
+`src/tests/ethereum_real_finality.rs`. Three finality updates from three forks earn the sync-committee adapter its network wire-compatibility class (`src/cross_domain/external/wire_compatibility.rs`).
 
 | File | Bytes | What it is |
 |---|---|---|

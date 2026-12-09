@@ -24,7 +24,7 @@ fn addr(byte: u8) -> Address {
 }
 
 #[test]
-fn k4g_og2_proven_twap_reference_warns_only_when_solver_quote_deviates_above_threshold() {
+fn proven_twap_reference_warns_only_when_solver_quote_deviates_above_threshold() {
     // 3 epochs of proven AMM reserves at exact 2.000 price (reserve_y / reserve_x = 2.0 -> 2e18).
     let observations = vec![
         AmmReserveSnapshot {
@@ -88,7 +88,7 @@ fn k4g_og2_proven_twap_reference_warns_only_when_solver_quote_deviates_above_thr
 }
 
 #[test]
-fn k4g_og6_solver_concentration_report_alerts_when_single_solver_exceeds_share_threshold() {
+fn solver_concentration_report_alerts_when_single_solver_exceeds_share_threshold() {
     let mut reg = RelayerPolicyRegistry::default();
     let empty = reg.get_solver_concentration_report(DEFAULT_SOLVER_CONCENTRATION_WARN_BPS);
     assert_eq!(empty.total_executed_settlements, 0);
@@ -149,7 +149,7 @@ fn k4g_og6_solver_concentration_report_alerts_when_single_solver_exceeds_share_t
 }
 
 #[test]
-fn imbat58_59_checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
+fn checked_counters_refuse_overwrite_at_u64_max_and_grace_overflow() {
     // 1. SocialFi NftFolderRegistry refuses u64::MAX next_folder_id instead of saturating/overwriting.
     let saturated_json = serde_json::json!({
         "commitments": {},
@@ -166,14 +166,18 @@ fn imbat58_59_checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
         Err(SocialFiBud3Error::FolderLimitExceeded)
     );
 
-    // 2. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.
+    // 2. The data market issues the last offer id once and never mints over
+    // it: the counter saturates at u64::MAX, and the live-id guard refuses a
+    // second offer under that id instead of handing one seller's listing to
+    // another.
     let mut market = MarketplaceRegistry::new();
     market.next_offer_id = u64::MAX;
-    let cid = ContentId([0x44; 32]);
-    let offer_err = market.create_offer(addr(0x22), cid, 1_000, 10);
+    let first = market.create_offer(addr(0x22), ContentId([0x44; 32]), 1_000, 10);
+    assert_eq!(first, Ok(u64::MAX), "the last id is issued once");
+    let second = market.create_offer(addr(0x23), ContentId([0x45; 32]), 1_000, 10);
     assert!(
-        offer_err.is_err(),
-        "u64::MAX next_offer_id must fail closed"
+        second.is_err(),
+        "a second offer at u64::MAX must fail closed, not overwrite the first"
     );
 
     // 3. BNS renew refuses expires_at + GRACE_PERIOD overflow near u64::MAX.
