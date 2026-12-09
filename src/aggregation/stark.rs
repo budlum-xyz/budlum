@@ -31,9 +31,7 @@ use super::frame::{
 use super::hash::{h, TAG_AGG_MERGE, TAG_AGG_TICK};
 use super::object::derive_claim;
 use super::pool::PoolItem;
-use super::programs::agg_merge::{agg_merge, program_hash_of};
-use super::programs::agg_tick::agg_tick;
-use super::programs::chain_rules;
+use super::programs::agg_merge::agg_merge;
 use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
@@ -48,16 +46,12 @@ pub const STARK_PARAMETER_SET: u32 = 2;
 static TICK_PROGRAM_HASH: OnceLock<Hash32> = OnceLock::new();
 static MERGE_PROGRAM_HASH: OnceLock<Hash32> = OnceLock::new();
 
-/// Canonical `BudZKVM` program hash of `AggTick` under [`chain_rules`].
+/// The label of the tick step of the proof tree. The objects of a tick are
+/// verified natively; no machine program verifies them, so the step is named
+/// by this label and not by the hash of a program.
 #[must_use]
 pub fn agg_tick_program_hash() -> Hash32 {
-    *TICK_PROGRAM_HASH.get_or_init(|| {
-        let rules = chain_rules();
-        match agg_tick(&rules, 1) {
-            Ok(tick) => program_hash_of(&tick.program.code),
-            Err(_) => h(&[TAG_AGG_TICK, b"FALLBACK"]),
-        }
-    })
+    *TICK_PROGRAM_HASH.get_or_init(|| h(&[TAG_AGG_TICK, b"TICK_STEP_V2"]))
 }
 
 /// Canonical `BudZKVM` program hash of `AggMerge` bound to [`agg_tick_program_hash`].
