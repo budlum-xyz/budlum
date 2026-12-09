@@ -67,7 +67,7 @@ opened trace values and compare with the quotient opening. The child AIR is
 fixed per recursion level, so its constraint evaluator is compiled into the
 parent AIR (no interpreter in the circuit).
 
-Accept: for the PulAir child, the parent accepts a valid child proof and
+Accept: for the bound batch child, the parent accepts a valid child proof and
 rejects a child proof whose trace opening is changed by one field element.
 
 ### R-6 Single-child recursion
@@ -122,3 +122,12 @@ R-6 needs R-4 and R-5. R-7 needs R-6. R-8 and R-9 need R-7.
   aggregate by list, which is claimed nowhere.
 - An independent review of the recursion circuit is required before any claim
   rests on it (audit package A5).
+
+## Link to locked dual finality
+
+Under locked dual finality (`LDF_DESIGN.md`, section 9) epoch proofs gain
+authority only when every proof condition holds together. Two of them come
+from this plan: the proof must be smaller than half the openings it replaces
+(recursion is one of the three research paths to that), and the recursion
+criteria of this plan must be met. Until then epoch evidence stays in `Open`
+mode and no claim depends on recursion.
