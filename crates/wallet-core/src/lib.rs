@@ -1,20 +1,19 @@
 // Unsafe lock: this crate is at 0 unsafe today. The moment an `unsafe` block
 // enters, compilation FAILS (regression gate). Same policy as the main crate.
 #![forbid(unsafe_code)]
-//! Budlum Wallet Core - BIP39 mnemonic + FIPS 204 ML-DSA-87 post-quantum key derivation + signing.
+//! Budlum Wallet Core - BIP39 mnemonic handling and AuthPolicy account signing.
 //!
-//! The signing scheme is ML-DSA-87 (NIST FIPS 204, Category 5, formerly
-//! CRYSTALS-Dilithium5). The account policy (`wallet_v3`, mounted from the
-//! node's `crypto/auth_policy.rs`) carries the same parameter set beside an
-//! Ed25519 key and a per-device BPQS key, all three required. The 32-byte seed is hashed through a domain-separated
-//! SHA3-256 and then expanded by ML-DSA's `KeyGen_internal`; this is a
-//! hardened-only derivation (non-hardened public derivation is not defined for
-//! ML-DSA and is intentionally absent).
+//! The approved account-policy role uses ML-DSA-87 beside an Ed25519 key and a
+//! per-device BPQS key, all three required. It is implemented by `wallet_v3`,
+//! mounted from the node's `crypto/auth_policy.rs`. The older raw `Wallet`
+//! ML-DSA-87 V5/V6 signing API is outside that role and fails closed. Its key
+//! container remains for compatibility while product migration is reviewed;
+//! it is not an approved signing capability.
 //!
 //! **Permissionless relayer rule (see README):** this crate is a WALLET,
-//! not a RELAYER. The wallet produces signatures; the user sends the signed transaction to any
-//! permissionless relayer (secured by stake + slashing). wallet-core contains NO
-//! relayer registration/stake/whitelist code.
+//! not a RELAYER. Approved account-policy signatures are handed to any
+//! permissionless relayer (secured by stake + slashing). wallet-core contains
+//! no relayer registration/stake/whitelist code.
 //!
 //! ## Usage
 //!
@@ -32,10 +31,11 @@
 //! assert_eq!(wallet.mnemonic().split_whitespace().count(), 24);
 //! assert_eq!(wallet.address_hex().len(), 64);
 //!
-//! // Signing is what the wallet is for; the relayer it is handed to is not
-//! // trusted with anything but delivery.
-//! let sig = wallet.sign(b"message to sign");
-//! assert_eq!(sig.len(), ML_DSA_87_SIGNATURE_LEN);
+//! // The compatibility V5 signer fails closed; use the AuthPolicy account
+//! // signer for approved ML-DSA-87 signatures.
+//! let legacy_sig = wallet.sign(b"message to sign");
+//! assert_eq!(legacy_sig, [0u8; ML_DSA_87_SIGNATURE_LEN]);
+//! assert!(wallet.try_sign(b"message to sign").is_err());
 //!
 //! // Opt-in note privacy, TEE left off.
 //! wallet.set_privacy_config(WalletPrivacyConfig::note_privacy_only(true));
@@ -130,6 +130,8 @@ pub enum WalletError {
     InvalidPrivateTransfer(String),
     /// TEE opt-in is on but no runtime is available - fail-closed (no silent plaintext).
     TeeUnavailable(String),
+    /// ML-DSA signing was refused because this legacy wallet is outside its approved role.
+    SigningRefused(crypto::pq::PqError),
     /// A private transfer was requested while note privacy is off.
     NotePrivacyDisabled,
 }
@@ -157,6 +159,7 @@ impl std::fmt::Display for WalletError {
                 write!(f, "invalid private transfer: {m}")
             }
             WalletError::TeeUnavailable(m) => write!(f, "TEE unavailable: {m}"),
+            WalletError::SigningRefused(e) => write!(f, "wallet signing refused: {e}"),
             WalletError::NotePrivacyDisabled => write!(
                 f,
                 "note privacy disabled - enable WalletPrivacyConfig::note_privacy_enabled"
@@ -314,25 +317,14 @@ fn verifying_key_bytes(sk: &SigningKey<MlDsa87>) -> PublicKeyBytes {
 }
 
 /// Sign a message with an ML-DSA-87 signing key under the FIPS 204 context
-/// `ctx` and return the 4627-byte encoded signature.
-///
-/// Hedged per FIPS 204 3.6.1 when the `production` CSPRNG is available: a
-/// fresh `rnd` per signature keeps repeated signatures of one message from
-/// repeating intermediate values (fault-injection / side-channel defence).
-/// Verifiers accept hedged and deterministic signatures alike, so nothing
-/// on any read path changes. Without `production` (fixed-entropy builds and
-/// tests) the deterministic variant is kept, mirroring this crate's
-/// fail-closed entropy policy for key generation.
-///
-/// An unusable context (empty or over 255 bytes) is a programming error:
-/// the result is an all-zero array, which no verifier accepts, never a
-/// context-free signature.
-fn sign_message(sk: &SigningKey<MlDsa87>, ctx: &[u8], message: &[u8]) -> SignatureBytes {
-    // The deterministic variant is the FIPS 204 approved
-    // default; the hedge is defense-in-depth against side channels. A platform
-    // whose CSPRNG fails keeps producing VALID, FIPS-conformant signatures,
-    // just without the extra masking; non-production builds always take this
-    // route (`deterministic_fallback_signatures_verify_and_are_stable`).
+/// Sign with the legacy raw wallet key. The shared PQ facade refuses this
+/// ML-DSA-87 role; callers that need to handle that refusal use this fallible
+/// helper rather than treating an all-zero compatibility sentinel as a signature.
+fn try_sign_message(
+    sk: &SigningKey<MlDsa87>,
+    ctx: &[u8],
+    message: &[u8],
+) -> Result<SignatureBytes, WalletError> {
     #[cfg(feature = "production")]
     let rnd = {
         let mut block = zeroize::Zeroizing::new([0u8; 32]);
@@ -344,16 +336,23 @@ fn sign_message(sk: &SigningKey<MlDsa87>, ctx: &[u8], message: &[u8]) -> Signatu
     #[cfg(not(feature = "production"))]
     let rnd = zeroize::Zeroizing::new([0u8; 32]);
     let seed_slice: &[u8] = sk.as_seed().as_ref();
-    let mut out = [0u8; ML_DSA_87_SIGNATURE_LEN];
-    let signed = <&[u8; ML_DSA_87_SEED_LEN]>::try_from(seed_slice)
-        .map_err(|_| crypto::pq::PqError::Signing)
-        .and_then(|seed| crypto::pq::ml_dsa_sign(SchemeId::ML_DSA_87, seed, message, ctx, &rnd));
-    if let Ok(sig) = signed {
-        if sig.len() == out.len() {
-            out.copy_from_slice(&sig);
-        }
+    let seed = <&[u8; ML_DSA_87_SEED_LEN]>::try_from(seed_slice)
+        .map_err(|_| WalletError::SigningRefused(crypto::pq::PqError::Signing))?;
+    let sig = crypto::pq::ml_dsa_sign(SchemeId::ML_DSA_87, seed, message, ctx, &rnd)
+        .map_err(WalletError::SigningRefused)?;
+    if sig.len() != ML_DSA_87_SIGNATURE_LEN {
+        return Err(WalletError::SigningRefused(crypto::pq::PqError::Signing));
     }
-    out
+    let mut out = [0u8; ML_DSA_87_SIGNATURE_LEN];
+    out.copy_from_slice(&sig);
+    Ok(out)
+}
+
+/// Compatibility wrapper for the retired raw-wallet signing surface. It
+/// returns the all-zero sentinel on refusal; new callers should use
+/// [`Wallet::try_sign`] or [`Wallet::try_sign_for`] to receive the error.
+fn sign_message(sk: &SigningKey<MlDsa87>, ctx: &[u8], message: &[u8]) -> SignatureBytes {
+    try_sign_message(sk, ctx, message).unwrap_or([0u8; ML_DSA_87_SIGNATURE_LEN])
 }
 
 /// Verify an ML-DSA-87 signature against a 2592-byte public key under the
@@ -1423,27 +1422,52 @@ impl Wallet {
         }
     }
 
-    /// Sign a user transaction message (ML-DSA-87, 4627 byte FIPS 204 encoded
-    /// signature) under the V5 transaction context.
+    /// Legacy V5 signing wrapper. Direct ML-DSA-87 wallet signing is outside
+    /// the approved AuthPolicy role, so refusal is represented by an all-zero
+    /// sentinel. Prefer [`Self::try_sign`] when the refusal must be surfaced.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> SignatureBytes {
         sign_message(&self.signing_key, crypto::ctx::TX_V5, message)
     }
 
-    /// Sign under an explicit FIPS 204 context from [`crypto::ctx`].
+    /// Try to sign under the legacy V5 transaction context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::SigningRefused`] because this raw wallet key is
+    /// not an AuthPolicy/account-policy signer.
+    pub fn try_sign(&self, message: &[u8]) -> Result<SignatureBytes, WalletError> {
+        try_sign_message(&self.signing_key, crypto::ctx::TX_V5, message)
+    }
+
+    /// Legacy wrapper for an explicit context. A refused operation yields an
+    /// all-zero sentinel; prefer [`Self::try_sign_for`] to observe the error.
     #[must_use]
     /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn sign_for(&self, ctx: &[u8], message: &[u8]) -> SignatureBytes {
         sign_message(&self.signing_key, ctx, message)
     }
 
+    /// Try to sign under an explicit context from [`crypto::ctx`]. This raw
+    /// wallet key is not the AuthPolicy capability, so the generic ML-DSA-87
+    /// facade refuses the operation for every context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::SigningRefused`].
+    pub fn try_sign_for(&self, ctx: &[u8], message: &[u8]) -> Result<SignatureBytes, WalletError> {
+        try_sign_message(&self.signing_key, ctx, message)
+    }
+
     /// Verify a user transaction signature (static helper - without building
-    /// a wallet).
+    /// a wallet). The generic facade refuses ML-DSA-87 outside AuthPolicy.
     pub fn verify(public_key: &PublicKeyBytes, message: &[u8], signature: &SignatureBytes) -> bool {
         verify_signature(public_key, crypto::ctx::TX_V5, message, signature)
     }
 
-    /// Verify under an explicit FIPS 204 context from [`crypto::ctx`].
+    /// Verify under an explicit FIPS 204 context from [`crypto::ctx`]. The
+    /// generic facade refuses ML-DSA-87 here; account policy uses its dedicated
+    /// three-domain verifier instead.
     /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_for(
         public_key: &PublicKeyBytes,
@@ -1565,9 +1589,9 @@ impl Wallet {
         Ok(st)
     }
 
-    /// Sign a message. If TEE is enabled, requires a live runtime, seals the
-    /// message, and requires an **attestation** binding the seal digest to
-    /// the enclave measurement before signing (fail-closed otherwise). The
+    /// Attempt to sign a message. If TEE is enabled, requires a live runtime, seals
+    /// the message, and requires an **attestation** binding the seal digest to
+    /// the enclave measurement before attempting the signature (fail-closed otherwise). The
     /// attestation's `report_data` is the SHA3-256 of the sealed bytes, so a
     /// runtime that substitutes attacker-controlled sealed bytes cannot
     /// produce an attestation for the digest the wallet signs (HIGH,
@@ -1583,7 +1607,8 @@ impl Wallet {
     /// enrolled measurement to match and the backend to match its preference;
     /// signing fails closed while no measurement is enrolled.
     ///
-    /// Without TEE, identical to the plain ML-DSA-87 `sign`.
+    /// Even with a valid TEE attestation, this legacy raw-wallet signing role
+    /// is refused; the AuthPolicy signer is the only approved ML-DSA-87 path.
     pub fn sign_with_privacy(
         &self,
         message: &[u8],
@@ -1642,9 +1667,9 @@ impl Wallet {
             to_sign.extend_from_slice(&msg_digest);
             to_sign.extend_from_slice(&sealed);
             to_sign.extend_from_slice(&attestation.measurement);
-            Ok(self.sign(&to_sign))
+            self.try_sign(&to_sign)
         } else {
-            Ok(self.sign(message))
+            self.try_sign(message)
         }
     }
 
@@ -1774,7 +1799,7 @@ impl Wallet {
             authorization_sig: [0u8; ML_DSA_87_SIGNATURE_LEN],
         };
         let auth_msg = privacy_transfer::intent_authorization_message(&intent);
-        intent.authorization_sig = self.sign_for(PRIVATE_TRANSFER_CTX, &auth_msg);
+        intent.authorization_sig = self.try_sign_for(PRIVATE_TRANSFER_CTX, &auth_msg)?;
         if let Ok(mut notes) = self.received_note_commitments.lock() {
             notes.remove(&input_commitment);
             if change > 0 {
@@ -1935,25 +1960,24 @@ mod tests {
         let _ = &mut other_wallet;
     }
 
-    /// The deterministic fallback must be a working
-    /// signer, not a half-path. In non-production builds every signature
-    /// takes this exact route, so this test pins what the fallback produces:
-    /// verify-able under the wallet's key, and deterministic (same message,
-    /// same signature - the FIPS 204 default property that hedging removes).
-    /// The determinism half only holds on the fallback, so the test runs
-    /// exactly where the fallback is the whole story.
-    #[cfg(not(feature = "production"))]
     #[test]
-    fn deterministic_fallback_signatures_verify_and_are_stable() {
-        let w = Wallet::from_entropy(&[0x77u8; 32]).unwrap();
-        let msg = b"private transfer authorization";
-        let a = w.sign(msg);
-        let b = w.sign(msg);
-        assert!(
-            Wallet::verify(&w.public_key(), msg, &a),
-            "a fallback-mode signature must verify"
-        );
-        assert_eq!(a, b, "deterministic mode must be byte-stable");
+    fn legacy_wallet_signing_is_refused_for_every_context() {
+        let wallet = Wallet::from_entropy(&[0x77u8; 32]).unwrap();
+        let message = b"private transfer authorization";
+        for ctx in [
+            crypto::ctx::TX_V5,
+            crypto::ctx::TX_V6,
+            crypto::ctx::IDENTITY_V2,
+            crypto::ctx::PRIVATE_TRANSFER_V1,
+            crypto::ctx::TX_V9,
+        ] {
+            assert!(matches!(
+                wallet.try_sign_for(ctx, message),
+                Err(WalletError::SigningRefused(
+                    crypto::pq::PqError::RoleNotPermitted(SchemeId::ML_DSA_87)
+                ))
+            ));
+        }
     }
 
     #[test]
@@ -2010,12 +2034,18 @@ mod tests {
     }
 
     #[test]
-    fn sign_and_verify_roundtrip() {
+    fn legacy_sign_wrapper_returns_only_an_invalid_sentinel() {
         let wallet = Wallet::from_entropy(&[0x42u8; 32]).unwrap();
-        let msg = b"hello budlum";
-        let sig = wallet.sign(msg);
-        let pubkey = wallet.public_key();
-        assert!(Wallet::verify(&pubkey, msg, &sig), "signature must verify");
+        let message = b"hello budlum";
+        assert!(matches!(
+            wallet.try_sign(message),
+            Err(WalletError::SigningRefused(
+                crypto::pq::PqError::RoleNotPermitted(SchemeId::ML_DSA_87)
+            ))
+        ));
+        let sentinel = wallet.sign(message);
+        assert_eq!(sentinel, [0u8; ML_DSA_87_SIGNATURE_LEN]);
+        assert!(!Wallet::verify(&wallet.public_key(), message, &sentinel));
     }
 
     #[test]
@@ -2367,7 +2397,10 @@ mod tests {
                 signature: w2.sign_for(MULTISIG_CTX, msg),
             },
         ];
-        assert!(policy.verify_threshold(msg, &quorum));
+        assert!(
+            !policy.verify_threshold(msg, &quorum),
+            "TX_V6 ML-DSA-87 signatures are outside the approved AuthPolicy role"
+        );
     }
 
     #[test]
@@ -2407,7 +2440,7 @@ mod tests {
     }
 
     #[test]
-    fn multisig_accepts_all_two_of_three_combinations() {
+    fn multisig_rejects_legacy_tx_v6_signatures_for_all_two_of_three_subsets() {
         let wallets = (0u8..3)
             .map(|i| Wallet::from_entropy(&[10u8 + i; 32]).unwrap())
             .collect::<Vec<_>>();
@@ -2417,16 +2450,15 @@ mod tests {
 
         for mask in 0..(1usize << wallets.len()) {
             let approvals = multisig_approvals_for_mask(&wallets, msg, mask);
-            assert_eq!(
-                policy.verify_threshold(msg, &approvals),
-                mask.count_ones() as usize >= 2,
-                "2-of-3 mask {mask:03b}"
+            assert!(
+                !policy.verify_threshold(msg, &approvals),
+                "legacy TX_V6 signatures must fail for 2-of-3 mask {mask:03b}"
             );
         }
     }
 
     #[test]
-    fn multisig_enforces_three_of_five_combinations() {
+    fn multisig_rejects_legacy_tx_v6_signatures_for_all_three_of_five_subsets() {
         let wallets = (0u8..5)
             .map(|i| Wallet::from_entropy(&[20u8 + i; 32]).unwrap())
             .collect::<Vec<_>>();
@@ -2436,10 +2468,9 @@ mod tests {
 
         for mask in 0..(1usize << wallets.len()) {
             let approvals = multisig_approvals_for_mask(&wallets, msg, mask);
-            assert_eq!(
-                policy.verify_threshold(msg, &approvals),
-                mask.count_ones() as usize >= 3,
-                "3-of-5 mask {mask:05b}"
+            assert!(
+                !policy.verify_threshold(msg, &approvals),
+                "legacy TX_V6 signatures must fail for 3-of-5 mask {mask:05b}"
             );
         }
     }
@@ -2489,7 +2520,10 @@ mod tests {
                 signature: g2.sign_for(RECOVERY_CTX, digest),
             },
         ];
-        assert!(policy.verify_recovery_threshold(digest, &quorum));
+        assert!(
+            !policy.verify_recovery_threshold(digest, &quorum),
+            "IDENTITY_V2 ML-DSA-87 is outside the approved AuthPolicy role"
+        );
     }
 
     #[test]
@@ -2565,7 +2599,10 @@ mod tests {
             },
         ];
         assert!(!proposal.verify_guardian_approvals(&rotated, &compromised_quorum));
-        assert!(proposal.verify_guardian_approvals(&rotated, &rotated_quorum));
+        assert!(
+            !proposal.verify_guardian_approvals(&rotated, &rotated_quorum),
+            "recovery signing under IDENTITY_V2 is disabled outside AuthPolicy"
+        );
     }
 
     #[test]
@@ -2647,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_proposal_requires_quorum_and_timelock() {
+    fn recovery_proposal_refuses_legacy_identity_signatures() {
         let owner = Wallet::from_entropy(&[7u8; 32]).unwrap();
         let new_owner = Wallet::from_entropy(&[8u8; 32]).unwrap();
         let g1 = Wallet::from_entropy(&[1u8; 32]).unwrap();
@@ -2696,9 +2733,12 @@ mod tests {
 
         assert!(!proposal.verify_guardian_approvals(&policy, &one));
         assert!(!proposal.verify_guardian_approvals(&policy, &wrong_digest));
-        assert!(proposal.verify_guardian_approvals(&policy, &quorum));
+        assert!(
+            !proposal.verify_guardian_approvals(&policy, &quorum),
+            "IDENTITY_V2 signing is outside the approved AuthPolicy role"
+        );
         assert!(!proposal.is_executable(&policy, &quorum, 1_099, 45_262, 0));
-        assert!(proposal.is_executable(&policy, &quorum, 1_100, 45_262, 0));
+        assert!(!proposal.is_executable(&policy, &quorum, 1_100, 45_262, 0));
         assert!(!proposal.is_executable(&policy, &quorum, 1_100, 45_263, 0));
         assert!(!proposal.is_executable(&policy, &quorum, 1_100, 45_262, 1));
         let mut replay = proposal.clone();
@@ -2940,7 +2980,7 @@ mod tests {
     }
 
     #[test]
-    fn d2_wallet_private_transfer_1in_1out_signs() {
+    fn d2_wallet_private_transfer_fails_closed_for_legacy_auth() {
         let mut w = Wallet::from_entropy(&[0x33u8; 32]).unwrap();
         w.set_privacy_config(WalletPrivacyConfig::note_privacy_only(true));
         let (blinding, _c, _) = w.prepare_receive_note(100, 0).unwrap();
@@ -2954,45 +2994,18 @@ mod tests {
             change_blinding: None,
         };
         let rt = w.default_tee_runtime();
-        let intent = w.build_private_transfer(req, &rt, 45262, 3).unwrap();
-        assert_eq!(intent.sum_in, intent.sum_out);
-        assert_eq!(intent.sum_in, 100);
-        assert_eq!(intent.nullifiers.len(), 1);
-        assert_eq!(intent.output_commitments.len(), 1);
-        assert!(Wallet::verify_for(
-            &w.public_key(),
-            PRIVATE_TRANSFER_CTX,
-            &privacy_transfer::intent_authorization_message(&intent),
-            &intent.authorization_sig
+        assert!(matches!(
+            w.build_private_transfer(req, &rt, 45262, 3),
+            Err(WalletError::SigningRefused(
+                crypto::pq::PqError::RoleNotPermitted(SchemeId::ML_DSA_87)
+            ))
         ));
-        // The same signature on another chain (or another nonce)
-        // must not verify - the replay V1 allowed.
-        let mut foreign = intent.clone();
-        foreign.chain_id = 1;
-        assert!(
-            !Wallet::verify_for(
-                &w.public_key(),
-                PRIVATE_TRANSFER_CTX,
-                &privacy_transfer::intent_authorization_message(&foreign),
-                &foreign.authorization_sig
-            ),
-            "an authorization bound to chain 45262 must not verify on chain 1"
-        );
-        let mut reused = intent.clone();
-        reused.sender_nonce = 4;
-        assert!(
-            !Wallet::verify_for(
-                &w.public_key(),
-                PRIVATE_TRANSFER_CTX,
-                &privacy_transfer::intent_authorization_message(&reused),
-                &reused.authorization_sig
-            ),
-            "an authorization must not survive a nonce bump"
-        );
+        // The refusal happens before the one-time note tracker is changed.
+        assert!(w.note_input_from_receive(100, blinding).is_ok());
     }
 
     #[test]
-    fn d2_wallet_private_transfer_with_change() {
+    fn d2_wallet_private_transfer_with_change_is_refused_before_consuming_note() {
         let mut w = Wallet::from_entropy(&[0x44u8; 32]).unwrap();
         w.set_note_privacy_enabled(true);
         let (blinding, _, _) = w.prepare_receive_note(100, 0).unwrap();
@@ -3006,12 +3019,13 @@ mod tests {
             change_recipient_tag: Some(change_tag),
             change_blinding: Some(12),
         };
-        let intent = w
-            .build_private_transfer(req, &w.default_tee_runtime(), 45262, 0)
-            .unwrap();
-        assert_eq!(intent.output_commitments.len(), 2);
-        assert_eq!(intent.sum_out, 100);
-        assert_eq!(intent.outputs[1].recipient, w.address());
+        assert!(matches!(
+            w.build_private_transfer(req, &w.default_tee_runtime(), 45262, 0),
+            Err(WalletError::SigningRefused(
+                crypto::pq::PqError::RoleNotPermitted(SchemeId::ML_DSA_87)
+            ))
+        ));
+        assert!(w.note_input_from_receive(100, blinding).is_ok());
     }
 
     #[test]
@@ -3060,36 +3074,18 @@ mod tests {
     }
 
     #[test]
-    fn d2_wallet_tee_ready_mock_allows_sign() {
-        use sha3::{Digest, Sha3_256};
+    fn d2_wallet_tee_ready_mock_still_refuses_legacy_v5_signing() {
         let rt = crate::tee::mock::MockTeeRuntime::new(TeeBackendKind::ClientSgx);
         let verifier = crate::tee::mock::MockQuoteVerifier::default();
         let mut w = Wallet::from_entropy(&[0x66u8; 32]).unwrap();
         w.set_tee_enabled(true);
-        // Enrol the measurement the mock attests with; without this the
-        // wallet would refuse any attestation, self-attested or not.
         w.set_trusted_tee_measurement(crate::tee::mock::MOCK_MEASUREMENT);
-        let sig = w.sign_with_privacy(b"hello", &rt, &verifier).unwrap();
-        // Signature binds caller message digest + sealed bytes + measurement.
-        assert!(!Wallet::verify(&w.public_key(), b"hello", &sig));
-        let sealed = rt.seal_private_intent(b"hello").unwrap();
-        let msg_digest: [u8; 32] = Sha3_256::digest(b"hello").into();
-        let mut to_sign = Vec::new();
-        to_sign.extend_from_slice(b"BUDLUM_TEE_INTENT_BIND_V1");
-        to_sign.extend_from_slice(&msg_digest);
-        to_sign.extend_from_slice(&sealed);
-        to_sign.extend_from_slice(&crate::tee::mock::MOCK_MEASUREMENT);
-        assert!(Wallet::verify(&w.public_key(), &to_sign, &sig));
-
-        // A signature produced for `"hello"` never verifies under `"other"` even
-        // if an untrusted runtime replayed the same sealed ciphertext.
-        let mut substituted = Vec::new();
-        let other_digest: [u8; 32] = Sha3_256::digest(b"other").into();
-        substituted.extend_from_slice(b"BUDLUM_TEE_INTENT_BIND_V1");
-        substituted.extend_from_slice(&other_digest);
-        substituted.extend_from_slice(&sealed);
-        substituted.extend_from_slice(&crate::tee::mock::MOCK_MEASUREMENT);
-        assert!(!Wallet::verify(&w.public_key(), &substituted, &sig));
+        assert!(matches!(
+            w.sign_with_privacy(b"hello", &rt, &verifier),
+            Err(WalletError::SigningRefused(
+                crypto::pq::PqError::RoleNotPermitted(SchemeId::ML_DSA_87)
+            ))
+        ));
     }
 
     #[test]
@@ -3375,7 +3371,10 @@ mod tests {
                 signature: g2.sign_for(RECOVERY_CTX, &digest),
             },
         ];
-        assert!(prop.is_executable(&policy, &approvals, 110, 45261, 5));
+        assert!(
+            !prop.is_executable(&policy, &approvals, 110, 45261, 5),
+            "legacy IDENTITY_V2 ML-DSA approvals must fail closed"
+        );
         assert!(!prop.is_executable(&policy, &approvals, 110, 45260, 5));
         assert!(!prop.is_executable(&policy, &approvals, 110, 45261, 6));
     }
