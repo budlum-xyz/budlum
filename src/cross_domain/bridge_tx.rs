@@ -20,10 +20,11 @@
 //!
 //! - registering an asset: the operator of the asset's home domain;
 //! - a lock: the owner whose balance it debits;
-//! - a mint, an unlock and a relay proof: any account holding an active
-//!   RELAYER bond. The verdict comes from the proof against the committed
-//!   event root, not from the carrier; the bond is what a carrier risks,
-//!   and the mint's relayer fee is paid to it;
+//! - a mint, an unlock and a relay proof: any account, with no bond. The
+//!   verdict comes from the proof against the committed event root, not
+//!   from the carrier, who brings a self-verifying proof and promises
+//!   nothing; the mint's relayer fee is paid to it, and a carriage that
+//!   took effect earns it the inclusion share of its own fee;
 //! - a burn: the transfer's recipient, who holds the minted units.
 //!
 //! The door bodies are pub, exposed for the `Blockchain` test harness, which
@@ -129,6 +130,8 @@ pub struct BridgeTxContext {
     pub fee: u64,
     /// The height of the block being executed.
     pub height: u64,
+    /// The chain the block belongs to.
+    pub chain_id: u64,
 }
 
 /// Why a bridge transaction was refused. A refused transaction changes
@@ -138,8 +141,6 @@ pub struct BridgeTxContext {
 pub enum BridgeTxError {
     #[error("only the operator of domain {0} may register its bridge assets")]
     NotTheOperator(DomainId),
-    #[error("the carrier must hold an active RELAYER bond")]
-    CarrierNotBonded,
     #[error("only the transfer's recipient may burn it")]
     BurnerIsNotSender,
     #[error("the sender holds {balance}, and the transfer plus the fee need {needed}")]
@@ -371,6 +372,27 @@ pub fn lock(
 /// A closed or unsettled source domain, a proof the verifier refuses, an
 /// event that is not this transfer's lock, or the supply ceiling. Every
 /// check runs before the bridge state moves.
+/// The hub finality gate of a bridge value door: the hub checkpoint that
+/// recorded the source commitment must be LDF-final before value moves on
+/// it. A commitment the registry holds no acceptance height for was
+/// recorded at genesis.
+fn ensure_source_commitment_final(
+    state: &AccountState,
+    action: crate::consensus::universal_finality::GatedAction,
+    proven: &ProvenBridgeEvent,
+) -> Result<(), String> {
+    let recorded = state
+        .settlement
+        .commitments
+        .accepted_height(proven.domain, proven.height, proven.sequence)
+        .unwrap_or(0);
+    crate::settlement::hub_gate::admit(state, action, recorded).map_err(|e| {
+        format!(
+            "Bridge value door waits for hub finality of the commitment recorded at {recorded}: {e}"
+        )
+    })
+}
+
 pub fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
@@ -418,17 +440,27 @@ pub fn mint_from_verified_event(
             domain.last_committed_height
         ));
     }
-
-    let verified = verify_domain_event_proof(
+    ensure_source_commitment_final(
         state,
-        source_domain,
-        source_height,
-        proven.sequence,
-        proven.expected_block_hash,
-        proven.event.clone(),
-        &proven.proof,
-    )
-    .map_err(|e| e.to_string())?;
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
+
+    // A transaction that names the lock event's fact (verified once, by
+    // whoever proved it first) needs no Merkle path of its own.
+    let verified = match fact_backed_event(state, proven) {
+        Some(verified) => verified,
+        None => verify_domain_event_proof(
+            state,
+            source_domain,
+            source_height,
+            proven.sequence,
+            proven.expected_block_hash,
+            proven.event.clone(),
+            &proven.proof,
+        )
+        .map_err(|e| e.to_string())?,
+    };
 
     if verified.event.kind != DomainEventKind::BridgeLocked {
         return Err("Verified event is not a bridge lock event".into());
@@ -473,16 +505,17 @@ pub fn mint_from_verified_event(
     state
         .ensure_mint_headroom(minted)
         .map_err(|e| format!("Bridge mint: {e}"))?;
-    // Any transfer claiming origin on an anchored external consensus domain
-    // must pass an explicitly configured BridgeEconomicGuard policy rather than
-    // falling through the internal-domain bypass.
-    if state.external_roots.contains_key(&message.source_domain) {
-        state
-            .bridge_state
-            .economic_guard
-            .ensure_domain_configured(message.source_domain)
-            .map_err(|e| e.to_string())?;
-    }
+    // Lock-and-mint is not the primary value path: it opens for a source
+    // domain only once that domain's ceiling is installed (a two-lane
+    // governance decision, `InstallBridgeCeiling`), on every chain. Without
+    // it the mint is refused, internal and external domains alike.
+    state
+        .bridge_state
+        .economic_guard
+        .ensure_domain_configured(message.source_domain)
+        .map_err(|e| {
+            format!("Bridge mint closed until the source domain's ceiling is installed: {e}")
+        })?;
     ensure_relay_credits_fit(
         state,
         (transfer.recipient, final_amount.get()),
@@ -509,6 +542,91 @@ pub fn mint_from_verified_event(
     state
         .try_mint_balance(&relayer, fee.get())
         .map_err(|e| format!("Bridge mint fee (relayer): {e}"))
+}
+
+/// The lock event of `proven` as the Fact Ledger vouches for it: `Some`
+/// when the transaction carries the event's fact, the fact is live, and it
+/// names this event under the commitment `proven` points at.
+fn fact_backed_event(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+) -> Option<crate::settlement::proof_verifier::VerifiedDomainEvent> {
+    let id = crate::settlement::binding_proof::lock_event_fact_id(
+        proven.domain,
+        proven.height,
+        proven.event.event_index,
+    );
+    if !state.tx_facts.contains(&id) {
+        return None;
+    }
+    let record = state
+        .settlement
+        .usable_fact(&id, state.current_block_height)
+        .ok()?;
+    let commitment =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)?;
+    (commitment.domain_block_hash == proven.expected_block_hash
+        && proven.event.domain_id == proven.domain
+        && proven.event.domain_height == proven.height
+        && record.fact.value_hash == proven.event.leaf_hash()
+        && record.fact.finality_ref == commitment.leaf_hash())
+    .then(|| crate::settlement::proof_verifier::VerifiedDomainEvent {
+        commitment: commitment.clone(),
+        event: proven.event.clone(),
+    })
+}
+
+/// The fact a mint consumes: the lock event under its commitment. Checked
+/// before the mint, so a refusal changes nothing: a live record must name
+/// the same value and must not be consumed. `None` when the domain or the
+/// commitment is unknown: the mint itself refuses then, with its own reason.
+fn lock_fact(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+    ctx: &BridgeTxContext,
+) -> Result<Option<crate::settlement::registries::Fact>, String> {
+    let Some(domain) = state.settlement.domains.get(proven.domain) else {
+        return Ok(None);
+    };
+    let Some(commitment) =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)
+    else {
+        return Ok(None);
+    };
+    let pq = ctx.chain_id
+        == crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value();
+    let fact = crate::settlement::registries::Fact {
+        domain: proven.domain,
+        height: proven.height,
+        kind: crate::settlement::registries::FactKind::Event,
+        subject: crate::settlement::binding_proof::event_subject(proven.event.event_index),
+        value_hash: proven.event.leaf_hash(),
+        finality_ref: commitment.leaf_hash(),
+        guarantee: state.settlement.domain_guarantee(
+            proven.domain,
+            proven.height,
+            crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+        ),
+    };
+    if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
+        if record.consumed {
+            return Err("the lock event's fact was consumed already".into());
+        }
+        if record.fact.value_hash != fact.value_hash
+            || record.fact.finality_ref != fact.finality_ref
+        {
+            return Err("the lock event's fact is recorded with another value".into());
+        }
+    }
+    Ok(Some(fact))
 }
 
 /// Burn the units the transfer's recipient holds and emit the burn event.
@@ -657,6 +775,13 @@ pub fn unlock_from_verified_event(
             proven.height, domain.last_committed_height
         ));
     }
+    // Releasing value back to a holder on the hub creates spendable value
+    // from the other side's burn: the same gate as a mint.
+    ensure_source_commitment_final(
+        state,
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
 
     let verified = verify_domain_event_proof(
         state,
@@ -1009,17 +1134,6 @@ fn ensure_relay_credits_fit(
     Ok(())
 }
 
-fn ensure_carrier(state: &AccountState, sender: &Address) -> Result<(), BridgeTxError> {
-    if state
-        .registry
-        .is_active(sender, crate::registry::role::roles::RELAYER)
-    {
-        Ok(())
-    } else {
-        Err(BridgeTxError::CarrierNotBonded)
-    }
-}
-
 /// The quantum-alarm intake rule for a bridge door. The class of the source
 /// domain is the one its finality adapter observed, never one a proof claims;
 /// a domain nothing has been observed for falls back to the class its
@@ -1049,7 +1163,7 @@ fn ensure_domain_class_intake(
         .domains
         .observed(domain_id)
         .quantum_class()
-        .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind));
+        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
     if class != QuantumClass::Classical {
         return Ok(());
     }
@@ -1258,6 +1372,30 @@ pub fn enable_chain_economic_guard_mode(state: &mut AccountState, chain_id: u64)
     strict
 }
 
+/// Test support: install a work-backed bridge ceiling for `domain`, the
+/// state an `InstallBridgeCeiling` decision leaves, so a test that is about
+/// another part of the mint path can open lock-and-mint for its domain.
+#[cfg(test)]
+pub(crate) fn install_test_ceiling(state: &mut AccountState, domain: DomainId) {
+    use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+    use crate::cross_domain::external::spec::SecurityBacking;
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(
+            domain,
+            DomainCeilingPolicy {
+                backing: SecurityBacking::Work { difficulty_bits: 1 },
+                work_window_cap_atoms: u128::from(u64::MAX),
+                min_work_difficulty_bits: 0,
+                window_blocks: 100,
+                ..DomainCeilingPolicy::default()
+            },
+            None,
+        )
+        .expect("a test ceiling is within the bounds");
+}
+
 /// Apply one bridge write to `state`.
 ///
 /// # Errors
@@ -1306,8 +1444,20 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Mint(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)
+            let fact = lock_fact(state, proven, ctx).map_err(refused)?;
+            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
+            // The lock event is a value-creating fact: its mint uses it up.
+            if let Some(fact) = fact {
+                let id = fact.id();
+                state
+                    .settlement
+                    .facts
+                    .record(fact, ctx.sender, ctx.height, None)
+                    .and_then(|_| state.settlement.consume_fact(&id, ctx.height))
+                    .map_err(refused)?;
+            }
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::BurnWithEvent(request) => {
             let recipient = state
@@ -1323,15 +1473,15 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Unlock(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)
+            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::RelayProof {
             message_id,
             source_domain,
             proof,
         } => {
-            ensure_carrier(state, &ctx.sender)?;
             submit_relay_proof(
                 state,
                 *message_id,
@@ -1340,8 +1490,9 @@ pub fn execute_bridge_tx(
                 *source_domain,
                 ctx.height,
             )
-            .map(|_| ())
-            .map_err(refused)
+            .map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
     }
 }
@@ -1360,6 +1511,7 @@ mod tests {
             sender,
             fee: FEE,
             height: 5,
+            chain_id: 45_262,
         }
     }
 
@@ -1525,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_without_a_relayer_bond_is_refused_before_any_check() {
+    fn a_carrier_without_a_bond_is_judged_by_the_proof_alone() {
         let (mut state, _) = bridged();
         let carrier = Address::from([0xCA; 32]);
         state.add_balance(&carrier, 1_000_000);
@@ -1539,10 +1691,12 @@ mod tests {
                 proof: proven().proof,
             },
         ] {
-            assert_eq!(
+            // No bond is asked for; the proof names no accepted
+            // commitment, and that is what refuses it.
+            assert!(matches!(
                 execute_bridge_tx(&mut state, &ctx(carrier), &tx).unwrap_err(),
-                BridgeTxError::CarrierNotBonded
-            );
+                BridgeTxError::Refused(_)
+            ));
         }
         assert_eq!(state.settlement.root(), root_before);
     }
@@ -1593,8 +1747,10 @@ mod tests {
         use crate::settlement::domains::accept_verified_commitment;
 
         let mut state = AccountState::new();
-        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 1);
-        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 1);
+        // Six confirmations: below that a work domain's finality admits no
+        // cross-domain value and its installed ceiling reads zero.
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
         crate::settlement::domains::register_domain(&mut state, d10).unwrap();
         crate::settlement::domains::register_domain(&mut state, d11).unwrap();
         register_asset(&mut state, ASSET, 10).unwrap();
@@ -1647,10 +1803,14 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
-        // 2. Mint via execute_bridge_tx on target domain.
+        // 2. Mint via execute_bridge_tx on target domain. Lock-and-mint is
+        // closed for domain 10 until its ceiling is installed.
         let proven_lock = ProvenBridgeEvent {
             domain: 10,
             height: 1,
@@ -1659,6 +1819,18 @@ mod tests {
             event: lock_event,
             proof: d10_proof,
         };
+        let closed = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(proven_lock.clone())),
+        )
+        .unwrap_err();
+        assert!(
+            closed.to_string().contains("ceiling is installed"),
+            "{closed}"
+        );
+        assert_eq!(state.get_balance(&recipient), FEE);
+        install_test_ceiling(&mut state, 10);
         execute_bridge_tx(
             &mut state,
             &ctx(carrier),
@@ -1700,6 +1872,9 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d11_comm).unwrap();
 
@@ -1758,6 +1933,9 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -1870,6 +2048,9 @@ mod tests {
             timestamp_ms: 1,
             sequence: 1,
             state_updates: BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -2053,6 +2234,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let comm_b = DomainCommitment {
             domain_block_hash: [0xB2; 32],

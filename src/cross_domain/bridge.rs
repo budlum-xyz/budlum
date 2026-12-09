@@ -581,7 +581,7 @@ impl BridgeState {
     }
 
     /// Mint on the target domain while enforcing the source domain's ceiling
-    /// directly from the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+    /// directly from the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
     ///
     /// # Errors
     ///
@@ -591,7 +591,7 @@ impl BridgeState {
         &mut self,
         message: &CrossDomainMessage,
         current_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), BridgeError> {
         self.mint_inner(message, current_height, Some(certificate))
     }
@@ -600,7 +600,7 @@ impl BridgeState {
         &mut self,
         message: &CrossDomainMessage,
         current_height: u64,
-        certificate: Option<&crate::settlement::universal_finality::GlobalFinalityCertificate>,
+        certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
     ) -> Result<(), BridgeError> {
         if !message.verify_id() {
             return Err(BridgeError("Invalid cross-domain message id".into()));
@@ -872,7 +872,7 @@ impl BridgeState {
     }
 
     /// Unlock on the origin domain while enforcing the source domain's ceiling
-    /// directly from the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+    /// directly from the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
     ///
     /// # Errors
     ///
@@ -883,7 +883,7 @@ impl BridgeState {
         message_id: MessageId,
         source_domain: DomainId,
         settled_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), BridgeError> {
         self.unlock_inner(message_id, source_domain, settled_height, Some(certificate))
     }
@@ -893,7 +893,7 @@ impl BridgeState {
         message_id: MessageId,
         source_domain: DomainId,
         settled_height: u64,
-        certificate: Option<&crate::settlement::universal_finality::GlobalFinalityCertificate>,
+        certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
     ) -> Result<(), BridgeError> {
         let transfer = self
             .transfers

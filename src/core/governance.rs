@@ -75,6 +75,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
+        | ProposalType::InstallBridgeCeiling { .. }
         | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
@@ -83,6 +84,8 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::DewhitelistVerifier { .. }
         | ProposalType::PoaRemoveAdmin { .. }
         | ProposalType::FreezePoaAccount { .. }
+        | ProposalType::RecommitSegment { .. }
+        | ProposalType::TakedownContent { .. }
         | ProposalType::UnfreezePoaAccount { .. } => GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS,
     }
 }
@@ -108,6 +111,7 @@ pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
 #[must_use]
 pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
     GOVERNANCE_PARAMETER_WHITELIST.contains(&key)
+        || crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key)
 }
 
 /// Performs the requested operation.
@@ -118,6 +122,13 @@ pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
 pub fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
     if !is_governance_parameter_whitelisted(key) {
         return Err(format!("governance parameter is not whitelisted: {key}"));
+    }
+    if crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key) {
+        // Parsed and bounded against the testnet set here; the executing
+        // block checks it again against the chain's own set.
+        return crate::bud::params::BudParams::TESTNET
+            .with_update(key, value)
+            .map(|_| ());
     }
 
     let mut params = RegistryParams::default();
@@ -237,7 +248,7 @@ pub enum ProposalType {
     },
     /// DAO-managed encryption parameters for Pollen/B.U.D.
     /// This is parameter-only governance: no decrypt/key/read override exists.
-    SetEncryptionPolicy(crate::pollen::EncryptionPolicy),
+    SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     /// Constitution Engine parameter update. Hard guardrails are
     /// Validated fail-closed and cannot be weakened by governance.
     SetConstitutionParameter(ConstitutionParameter),
@@ -262,7 +273,7 @@ pub enum ProposalType {
     VerifyHubApp {
         app_id: u64,
         developer: crate::core::address::Address,
-        manifest_id: Option<crate::storage::content_id::ContentId>,
+        manifest_id: Option<crate::bud::ContentId>,
         website_url_hash: [u8; 32],
     },
     UnfreezeConsensusDomain {
@@ -351,6 +362,54 @@ pub enum ProposalType {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Install or replace the bridge ceiling of a source domain: the
+    /// per-window value a lock-and-mint from that domain may create, sized
+    /// from the domain's slashable backing. A mint from a domain without an
+    /// installed ceiling is refused on every chain, so this decision is the
+    /// only way lock-and-mint opens for a domain.
+    InstallBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
+    },
+    /// Open a new symbol space for one segment of a B.U.D. object whose
+    /// committed space ran out of fresh symbols. `space_root` is the root
+    /// over the space's symbols, computed off chain by a repairer that
+    /// rebuilt the segment; no symbol goes on chain. A passed vote (two
+    /// lanes and LDF, like any parameter change) appends the space after
+    /// every space the segment has.
+    RecommitSegment {
+        object: [u8; 32],
+        segment: u64,
+        space_root: [u8; 32],
+    },
+    /// Take public B.U.D. content down. A passed vote (two lanes and LDF)
+    /// refuses the content id at registration from then on, deletes every
+    /// object holding it, and keeps an object other objects stand on only
+    /// until its last dependent is gone. Sealed content cannot be named.
+    TakedownContent {
+        content: crate::bud::ContentId,
+        reason_hash: [u8; 32],
+    },
+}
+
+impl ProposalType {
+    /// The finality gate the proposal's execution passes: a domain record
+    /// change is a domain registry action, a content takedown a governance
+    /// takedown, everything else a governance parameter change. Each needs
+    /// the two-lane vote and LDF.
+    #[must_use]
+    pub const fn gated_action(&self) -> crate::consensus::universal_finality::GatedAction {
+        use crate::consensus::universal_finality::GatedAction;
+        match self {
+            Self::UnfreezeConsensusDomain { .. }
+            | Self::PoaAddAdmin { .. }
+            | Self::PoaRemoveAdmin { .. }
+            | Self::InstallBridgeCeiling { .. } => GatedAction::DomainRegistry,
+            Self::TakedownContent { .. } => GatedAction::GovernanceTakedown,
+            _ => GatedAction::GovernanceParam,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,6 +440,42 @@ pub struct Proposal {
     /// Optional delayed activation epoch after a proposal passes.
     #[serde(default)]
     pub activation_epoch: Option<u64>,
+    /// Lane B (work lane) weight voting for, in bonded units.
+    #[serde(default)]
+    pub lane_b_for: u128,
+    /// Lane B weight voting against.
+    #[serde(default)]
+    pub lane_b_against: u128,
+    /// Each lane B voter's bond at the time of its vote.
+    #[serde(default)]
+    pub lane_b_weights: BTreeMap<Address, u128>,
+    /// The hub height of the block that tallied the proposal: it executes
+    /// only once that height is LDF-final.
+    #[serde(default)]
+    pub tallied_height: Option<u64>,
+}
+
+/// The eligible weight of each lane when a proposal is tallied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaneTotals {
+    /// Lane A: eligible validator stake.
+    pub lane_a: u128,
+    /// Lane B: the bonds of the work-lane members.
+    pub lane_b: u128,
+}
+
+impl LaneTotals {
+    /// Whether `a_for` and `b_for` reach two thirds of each lane's whole
+    /// eligible weight, each lane on its own. A lane that holds no weight at
+    /// all (a chain still bringing its work lane up) cannot block; a chain
+    /// with no weight in either lane passes nothing.
+    #[must_use]
+    pub fn passes(&self, a_for: u128, b_for: u128) -> bool {
+        let lane = |votes: u128, total: u128| {
+            total == 0 || votes.saturating_mul(3) >= total.saturating_mul(2)
+        };
+        (self.lane_a > 0 || self.lane_b > 0) && lane(a_for, self.lane_a) && lane(b_for, self.lane_b)
+    }
 }
 
 /// Stand-in bytes hashed when a governance record cannot be serialized.
@@ -410,6 +505,10 @@ impl Proposal {
             voters: BTreeMap::new(),
             voter_weights: BTreeMap::new(),
             activation_epoch: None,
+            lane_b_for: 0,
+            lane_b_against: 0,
+            lane_b_weights: BTreeMap::new(),
+            tallied_height: None,
         }
     }
 
@@ -456,6 +555,39 @@ impl Proposal {
         Ok(())
     }
 
+    /// A lane B (work lane) member's vote, weighted by its bond. The voter
+    /// map is shared with lane A: the lanes are disjoint, and nobody votes
+    /// twice.
+    ///
+    /// # Errors
+    ///
+    /// The proposal is not active, its window closed, or the voter voted.
+    pub fn add_lane_b_vote(
+        &mut self,
+        voter: Address,
+        bond: u128,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        if self.status != ProposalStatus::Active {
+            return Err("Proposal is not active".into());
+        }
+        if current_epoch >= self.end_epoch {
+            return Err("Voting period has ended".into());
+        }
+        if self.voters.contains_key(&voter) {
+            return Err("Already voted".into());
+        }
+        if vote_for {
+            self.lane_b_for = self.lane_b_for.saturating_add(bond);
+        } else {
+            self.lane_b_against = self.lane_b_against.saturating_add(bond);
+        }
+        self.voters.insert(voter, vote_for);
+        self.lane_b_weights.insert(voter, bond);
+        Ok(())
+    }
+
     #[must_use]
     pub fn vote_weight_of(&self, voter: &Address) -> u64 {
         self.voter_weights.get(voter).copied().unwrap_or(0)
@@ -481,11 +613,11 @@ impl Proposal {
             .insert(*voter, current.saturating_sub(applied));
     }
 
-    /// Finalize proposal - now requires `current_epoch` >= `end_epoch`.
-    /// Previously, finalize could be called at any time, allowing early-finalize
-    /// Attacks where a proposal with sufficient votes could be forced through
-    /// Before the voting period ended.
-    pub fn finalize(&mut self, total_stake: u64, quorum_pct: u64, current_epoch: u64) {
+    /// Tally the proposal once its window has closed: it passes when the
+    /// weight voting for it reaches two thirds of the whole eligible weight
+    /// of each lane, lane A and lane B separately. There is no participation
+    /// floor beside that: abstaining weight counts against.
+    pub fn finalize(&mut self, totals: LaneTotals, current_epoch: u64) {
         if self.status != ProposalStatus::Active {
             return;
         }
@@ -493,11 +625,7 @@ impl Proposal {
         if current_epoch < self.end_epoch {
             return;
         }
-        // Use u128 to prevent overflow in the quorum calculation
-        let total_votes = u128::from(self.votes_for) + u128::from(self.votes_against);
-        let quorum_threshold = u128::from(total_stake) * u128::from(quorum_pct);
-        let reached_quorum = total_votes * 100 >= quorum_threshold;
-        if reached_quorum && self.votes_for > self.votes_against {
+        if totals.passes(u128::from(self.votes_for), self.lane_b_for) {
             self.status = ProposalStatus::Passed;
         } else {
             self.status = ProposalStatus::Failed;
@@ -748,6 +876,30 @@ impl GovernanceState {
                 // live price, which the proposal cannot know at submission.
                 crate::bns::BnsRegistry::check_base_cost_bounds(*base_cost)?;
             }
+            ProposalType::InstallBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if *domain_id == 0 {
+                    return Err("InstallBridgeCeiling: domain 0 is the hub".into());
+                }
+                if justification_hash == &[0u8; 32] {
+                    return Err("InstallBridgeCeiling justification_hash must be non-zero".into());
+                }
+                if matches!(
+                    policy.backing,
+                    crate::cross_domain::external::spec::SecurityBacking::None
+                ) {
+                    return Err(
+                        "InstallBridgeCeiling: a ceiling with no backing is zero; name the \
+                         domain's slashable backing"
+                            .into(),
+                    );
+                }
+                crate::cross_domain::economic_guard::validate_policy(policy)
+                    .map_err(|e| format!("InstallBridgeCeiling: {e}"))?;
+            }
             _ => {}
         }
 
@@ -970,6 +1122,15 @@ impl GovernanceState {
                         base_cost: *base_cost,
                     })
                 }
+                ProposalType::InstallBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => Some(GovernanceAction::InstallBridgeCeiling {
+                    domain_id: *domain_id,
+                    policy: policy.clone(),
+                    justification_hash: *justification_hash,
+                }),
                 // Applied (and marked Executed) by the account state at the
                 // epoch boundary, see the doc comment.
                 ProposalType::ChangeBaseFee(_)
@@ -980,6 +1141,8 @@ impl GovernanceState {
                 | ProposalType::PoaAddAdmin { .. }
                 | ProposalType::PoaRemoveAdmin { .. }
                 | ProposalType::FreezePoaAccount { .. }
+                | ProposalType::RecommitSegment { .. }
+                | ProposalType::TakedownContent { .. }
                 | ProposalType::UnfreezePoaAccount { .. } => None,
             };
             if let Some(a) = action {
@@ -997,7 +1160,7 @@ impl GovernanceState {
 pub enum GovernanceAction {
     WhitelistVerifier(Address),
     DewhitelistVerifier(Address),
-    SetEncryptionPolicy(crate::pollen::EncryptionPolicy),
+    SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     SetConstitutionParameter(ConstitutionParameter),
     VerifyHubApp {
         app_id: u64,
@@ -1061,10 +1224,99 @@ pub enum GovernanceAction {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Install a source domain's bridge ceiling (see
+    /// [`ProposalType::InstallBridgeCeiling`]). Applied in block execution.
+    InstallBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
+    },
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_bridge_ceiling_needs_a_backing_a_justification_and_a_domain() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([7u8; 32]);
+        let backed = DomainCeilingPolicy {
+            backing: SecurityBacking::Work {
+                difficulty_bits: 20,
+            },
+            work_window_cap_atoms: 1_000_000,
+            ..DomainCeilingPolicy::default()
+        };
+        let install = |domain_id, policy: &DomainCeilingPolicy, justification_hash| {
+            ProposalType::InstallBridgeCeiling {
+                domain_id,
+                policy: policy.clone(),
+                justification_hash,
+            }
+        };
+        assert!(gov
+            .create_proposal(proposer, install(0, &backed, [1; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, install(5, &backed, [0; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(
+                proposer,
+                install(5, &DomainCeilingPolicy::default(), [1; 32]),
+                0,
+                10
+            )
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, install(5, &backed, [1; 32]), 0, 10)
+            .is_ok());
+        assert_eq!(
+            activation_delay_epochs(&install(5, &backed, [1; 32])),
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        );
+        assert_eq!(
+            install(5, &backed, [1; 32]).gated_action(),
+            crate::consensus::universal_finality::GatedAction::DomainRegistry
+        );
+    }
+
+    #[test]
+    fn a_proposal_needs_two_thirds_of_each_lane_separately() {
+        let totals = LaneTotals {
+            lane_a: 900,
+            lane_b: 300,
+        };
+        assert!(totals.passes(600, 200));
+        // Lane A alone at full weight cannot carry lane B.
+        assert!(!totals.passes(900, 199));
+        assert!(!totals.passes(599, 300));
+        // A chain without a work lane tallies lane A alone; a chain with
+        // no weight passes nothing.
+        let bring_up = LaneTotals {
+            lane_a: 900,
+            lane_b: 0,
+        };
+        assert!(bring_up.passes(600, 0));
+        assert!(!LaneTotals::default().passes(0, 0));
+
+        let proposer = Address::from([1u8; 32]);
+        let worker = Address::from([2u8; 32]);
+        let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(2), 0, 10);
+        p.add_vote(proposer, 600, true, 0).unwrap();
+        p.add_lane_b_vote(worker, 150, true, 0).unwrap();
+        assert!(p.add_lane_b_vote(worker, 150, true, 0).is_err());
+        let mut short = p.clone();
+        short.finalize(totals, 10);
+        assert_eq!(short.status, ProposalStatus::Failed);
+        p.add_lane_b_vote(Address::from([3u8; 32]), 50, true, 0)
+            .unwrap();
+        p.finalize(totals, 10);
+        assert_eq!(p.status, ProposalStatus::Passed);
+    }
+
     use super::*;
     use crate::core::address::Address;
     use crate::core::constitution::{ConstitutionParameterKey, ConstitutionValue};
@@ -1294,7 +1546,7 @@ mod tests {
     fn governance_rejects_invalid_encryption_policy_proposal() {
         let mut gov = GovernanceState::default();
         let proposer = Address::from([0x01; 32]);
-        let invalid = crate::pollen::EncryptionPolicy {
+        let invalid = crate::data_market::EncryptionPolicy {
             version: 1,
             hpke_suite_id: 0x20,
             min_public_key_bytes: 32,
@@ -1312,7 +1564,7 @@ mod tests {
     fn governance_executes_encryption_policy_action() {
         let mut gov = GovernanceState::default();
         let proposer = Address::from([0x01; 32]);
-        let policy = crate::pollen::EncryptionPolicy {
+        let policy = crate::data_market::EncryptionPolicy {
             version: 1,
             hpke_suite_id: 0x20,
             min_public_key_bytes: 32,
