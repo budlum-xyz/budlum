@@ -94,6 +94,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_netPeerCount", Public, Read),
     row("bud_getSettlementInfo", Public, Read),
     row("bud_getGlobalHeader", Public, Read),
+    row("bud_getDeepLock", Public, Read),
     row("bud_getGlobalHeaderProof", Public, Read),
     row("bud_getFinalityCertificate", Public, Read),
     row("bud_getDomainFinality", Public, Read),
@@ -104,13 +105,14 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getAppBindingApplication", Public, Read),
     row("bud_getRestakedValidators", Public, Read),
     row("bud_appBindingPaymentProof", Public, Read),
-    // /: refused; the door is `ExternalDomainTx::Register`.
+    // Refused; the door is `ExternalDomainTx::Register`.
     row("bud_registerExternalDomain", Operator, Refused),
     // refused; the door is `ExternalDomainTx::SubmitEvidence`.
     row("bud_submitExternalEvidence", Operator, Refused),
     row("bud_getExternalDomainProfile", Public, Read),
     row("bud_getExternalDomains", Public, Read),
     row("bud_getExternalIntakeDigest", Public, Read),
+    row("bud_getExternalAcceptanceProof", Public, Read),
     // refused; the doors are `ExternalDomainTx::Readmit` and
     // `ExternalDomainTx::ScheduleFork`.
     row("bud_readmitExternalDomain", Operator, Refused),
@@ -128,23 +130,24 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_replayExternalProbes", Public, Read),
     row("bud_inspectEthereumUpdate", Public, Read),
     row("bud_planEvmVerification", Public, Read),
-    // /: refused; the doors are `SettlementTx::RegisterDomain` and
+    // Refused; the doors are `SettlementTx::RegisterDomain` and
     // `SettlementTx::RegisterSovereignTemplate`.
     row("bud_registerConsensusDomain", Operator, Refused),
     row("bud_registerSovereignTemplate", Operator, Refused),
     row("bud_getSovereignTemplate", Public, Read),
     row("bud_validateSovereignAuditExport", Public, Read),
     row("bud_submitDomainCommitment", Public, Refused),
-    // /: refused; the door is `SettlementTx::SubmitCommitment`.
+    // Refused; the door is `SettlementTx::SubmitCommitment`.
     row("bud_submitVerifiedDomainCommitment", Operator, Refused),
     // refused; a relayed message is a `RelayCrossDomainMessage`
     // transaction now.
     row("bud_submitCrossDomainMessage", Public, Refused),
     row("bud_getCrossDomainMessage", Public, Read),
     row("bud_getBridgeTransfer", Public, Read),
+    row("bud_getBridgeCeiling", Public, Read),
     row("bud_getRelayerStatus", Public, Read),
     row("bud_getRelayerIntent", Public, Read),
-    // /: refused; the doors are the `BridgeTx` variants
+    // Refused; the doors are the `BridgeTx` variants
     // (`RegisterAsset`, `Mint`, `BurnWithEvent`, `Unlock`, `RelayProof`).
     row("bud_registerBridgeAsset", Operator, Refused),
     row("bud_mintBridgeTransfer", Operator, Refused),
@@ -153,7 +156,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_unlockBridgeTransfer", Operator, Refused),
     row("bud_unlockBridgeTransferVerified", Operator, Refused),
     row("bud_submitRelayProof", Operator, Refused),
-    // /: refused; headers are built in block at every checkpoint.
+    // Refused; headers are built in block at every checkpoint.
     row("bud_sealGlobalHeader", Operator, Refused),
     row("bud_registryRegister", Public, TxSubmit),
     // refused; a role bond is a `RoleBond` transaction now.
@@ -162,7 +165,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     // refused; the exits are `RoleUnbond` and `RoleWithdraw`.
     row("bud_registryBeginRoleBondUnbonding", Operator, Refused),
     row("bud_registryWithdrawRoleBond", Operator, Refused),
-    // /: refused; the door is `SettlementTx::SubmitZkProof`.
+    // Refused; the door is `SettlementTx::SubmitZkProof`.
     row("bud_submitZkProof", Operator, Refused),
     row("bud_registryQuery", Public, Read),
     row("bud_registryActiveMembers", Public, Read),

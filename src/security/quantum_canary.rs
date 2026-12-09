@@ -88,6 +88,18 @@ pub enum CanaryId {
     HashSha256,
     /// A Keccak-256 collision.
     HashKeccak,
+    /// A valid BUDL signature under a key derived from a public seed, so
+    /// nobody holds its secret.
+    Budl,
+    /// A valid LMS signature under a key derived from a public seed.
+    Lms,
+    /// A proof the STARK verifier accepts for a statement known to be false.
+    ProofFalse,
+    /// A second valid BUDL signature under a leaf that signed exactly one
+    /// published message; the key's secret was discarded after that one
+    /// signature. Guards against framing an honest validator with a forged
+    /// second opening.
+    BudlUsedLeaf,
 }
 
 /// How far the chain reacts to a solved canary.
@@ -107,12 +119,38 @@ pub enum AlarmLevel {
 /// Breaks that are not a curve falling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmKind {
-    /// The ML-DSA family is broken (Kafes).
+    /// The ML-DSA family is broken (lattice).
     LatticeBreak,
-    /// The SLH-DSA family is broken (Hash-Imza).
-    HashSigBreak,
-    /// A hash function used by the chain collides (Hash).
-    HashBreak,
+    /// The SLH-DSA signature is broken (Hash-Imza, stateless).
+    SlhDsaBreak,
+    /// The BUDL signature is broken (Hash-Imza, synchronous).
+    BudlBreak,
+    /// The LMS signature is broken (Hash-Imza, stateful).
+    LmsBreak,
+    /// A SHAKE or Keccak function collides: the signing lane's family.
+    ShakeKeccakBreak,
+    /// A SHA-2 function collides: the work lane's family.
+    Sha2Break,
+    /// The proof system accepted a false statement.
+    ProofBreak,
+}
+
+impl AlarmKind {
+    /// Whether this is a break of a hash-based signature: double-signature
+    /// slashes are then suspended, because a forged second opening would
+    /// look exactly like one.
+    /// WIRING: the hash-family alarm path reads it once the canary drives the lanes.
+    #[must_use]
+    pub const fn is_hash_signature_break(self) -> bool {
+        matches!(self, Self::SlhDsaBreak | Self::BudlBreak | Self::LmsBreak)
+    }
+
+    /// Whether this is a hash-function break of either family.
+    /// WIRING: the hash-family alarm path reads it once the canary drives the lanes.
+    #[must_use]
+    pub const fn is_hash_break(self) -> bool {
+        matches!(self, Self::ShakeKeccakBreak | Self::Sha2Break)
+    }
 }
 
 /// What a solved canary changes.
@@ -128,7 +166,7 @@ pub enum CanaryEffect {
 impl CanaryId {
     /// Every puzzle, in the order genesis lists them.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Ecc192,
         Self::Ecc224,
         Self::EccK1,
@@ -141,6 +179,10 @@ impl CanaryId {
         Self::HashSha3,
         Self::HashSha256,
         Self::HashKeccak,
+        Self::Budl,
+        Self::Lms,
+        Self::ProofFalse,
+        Self::BudlUsedLeaf,
     ];
 
     /// The wire code of the puzzle: its position in [`Self::ALL`], used by the
@@ -160,6 +202,10 @@ impl CanaryId {
             Self::HashSha3 => 9,
             Self::HashSha256 => 10,
             Self::HashKeccak => 11,
+            Self::Budl => 12,
+            Self::Lms => 13,
+            Self::ProofFalse => 14,
+            Self::BudlUsedLeaf => 15,
         }
     }
 
@@ -185,6 +231,10 @@ impl CanaryId {
             Self::HashSha3 => "C-H-SHA3",
             Self::HashSha256 => "C-H-SHA256",
             Self::HashKeccak => "C-H-KECCAK",
+            Self::Budl => "C-BUDL",
+            Self::Lms => "C-LMS",
+            Self::ProofFalse => "C-PROOF",
+            Self::BudlUsedLeaf => "C-BUDL-LEAF",
         }
     }
 
@@ -198,10 +248,12 @@ impl CanaryId {
                 CanaryEffect::Level(AlarmLevel::Isolate)
             }
             Self::Lat65 | Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
-            Self::Slh256s => CanaryEffect::Kind(AlarmKind::HashSigBreak),
-            Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => {
-                CanaryEffect::Kind(AlarmKind::HashBreak)
-            }
+            Self::Slh256s => CanaryEffect::Kind(AlarmKind::SlhDsaBreak),
+            Self::Budl | Self::BudlUsedLeaf => CanaryEffect::Kind(AlarmKind::BudlBreak),
+            Self::Lms => CanaryEffect::Kind(AlarmKind::LmsBreak),
+            Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::ShakeKeccakBreak),
+            Self::HashSha256 => CanaryEffect::Kind(AlarmKind::Sha2Break),
+            Self::ProofFalse => CanaryEffect::Kind(AlarmKind::ProofBreak),
         }
     }
 
@@ -221,6 +273,10 @@ impl CanaryId {
             Self::Lat87 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_87),
             Self::Slh256s => xof_key(self, crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S),
             Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => Vec::new(),
+            Self::Budl => xof_bytes(self, BUDL_PUBLIC_KEY_LEN),
+            Self::Lms => lms_puzzle(),
+            Self::ProofFalse => proof_statement_bytes(),
+            Self::BudlUsedLeaf => USED_LEAF_RECORD.to_vec(),
         }
     }
 
@@ -250,8 +306,134 @@ impl CanaryId {
             Self::HashSha3 => collision_check(proof, |m| Sha3_256::digest(m).to_vec()),
             Self::HashSha256 => collision_check(proof, |m| sha2::Sha256::digest(m).to_vec()),
             Self::HashKeccak => collision_check(proof, |m| sha3::Keccak256::digest(m).to_vec()),
+            Self::Budl => budl_check(self, proof),
+            Self::Lms => lms_check(proof),
+            Self::ProofFalse => proof_check(proof),
+            Self::BudlUsedLeaf => used_leaf_check(proof),
         }
     }
+}
+
+/// The BUDL public key length: public seed and root.
+const BUDL_PUBLIC_KEY_LEN: usize = 64;
+
+/// The profile the BUDL puzzle is stated for: the validator profile.
+const BUDL_PUZZLE_PROFILE: budlum_budl::Profile = budlum_budl::Profile::H24;
+
+/// The used-leaf record: public key (64) || the one message (32) || its
+/// signature at leaf [`USED_LEAF_INDEX`], era 0, profile `H12`, context
+/// `BDLM/CANARY/V1`. The era master was drawn from the operating system's
+/// random source, used for this one signature and erased; nobody holds it.
+/// Minted again on 2026-12-06 for the rename to BUDL (new domain
+/// tags), the same way: a fresh random master and message, one signature.
+const USED_LEAF_RECORD: &[u8] = include_bytes!("canary_used_leaf.bin");
+
+/// The leaf the used-leaf record signed with.
+const USED_LEAF_INDEX: u32 = 4;
+
+fn budl_check(id: CanaryId, proof: &[u8]) -> bool {
+    // Proof: u32 era || u32 leaf || message (32) || signature.
+    let Some((era, rest)) = proof.split_first_chunk::<4>() else {
+        return false;
+    };
+    let Some((leaf, rest)) = rest.split_first_chunk::<4>() else {
+        return false;
+    };
+    let Some((message, signature)) = rest.split_first_chunk::<32>() else {
+        return false;
+    };
+    let Ok(pk) = budlum_budl::PublicKey::from_bytes(&id.puzzle()) else {
+        return false;
+    };
+    budlum_budl::verify_bytes(
+        BUDL_PUZZLE_PROFILE,
+        &pk,
+        u32::from_be_bytes(*era),
+        u32::from_be_bytes(*leaf),
+        crate::crypto::ctx::CANARY_V1,
+        message,
+        signature,
+    )
+    .is_ok()
+}
+
+fn lms_puzzle() -> Vec<u8> {
+    use crate::crypto::lms::params::{LmsType, OtsType};
+    use crate::crypto::lms::tree::PublicKey;
+    let bytes = xof_bytes(CanaryId::Lms, 16 + 32);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&bytes[..16]);
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&bytes[16..]);
+    PublicKey {
+        lms: LmsType::H20,
+        ots: OtsType::W8,
+        id,
+        root,
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+fn lms_check(proof: &[u8]) -> bool {
+    let Some((len_bytes, rest)) = proof.split_first_chunk::<2>() else {
+        return false;
+    };
+    let message_len = usize::from(u16::from_be_bytes(*len_bytes));
+    if rest.len() < message_len {
+        return false;
+    }
+    let (message, signature) = rest.split_at(message_len);
+    let Ok(pk) = crate::crypto::lms::tree::PublicKey::from_bytes(&lms_puzzle()) else {
+        return false;
+    };
+    crate::crypto::lms::tree::verify(&pk, message, signature).is_ok()
+}
+
+/// The false statement: the Fibonacci sequence over the Goldilocks field
+/// started at `(0, 1)` ends at `0` after a power-of-two number of rows. No
+/// trace length the verifier admits reaches zero (pinned by the tests), so
+/// an accepted proof can only come from a broken proof system.
+const PROOF_FALSE_PUBLIC_VALUES: [u64; 3] = [0, 1, 0];
+
+fn proof_statement_bytes() -> Vec<u8> {
+    PROOF_FALSE_PUBLIC_VALUES
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
+}
+
+fn proof_check(proof: &[u8]) -> bool {
+    let Ok(chip_proof) = postcard::from_bytes::<bud_proof::plonky3_prover::ChipProof>(proof) else {
+        return false;
+    };
+    bud_proof::chips::fib::verify_fibonacci(&chip_proof, &PROOF_FALSE_PUBLIC_VALUES).is_ok()
+}
+
+fn used_leaf_check(proof: &[u8]) -> bool {
+    // Proof: a message (32) other than the recorded one || its signature
+    // under the recorded key at the recorded leaf.
+    let (pk_bytes, rest) = USED_LEAF_RECORD.split_at(BUDL_PUBLIC_KEY_LEN);
+    let (recorded, _) = rest.split_at(32);
+    let Some((message, signature)) = proof.split_first_chunk::<32>() else {
+        return false;
+    };
+    if message.as_slice() == recorded {
+        return false;
+    }
+    let Ok(pk) = budlum_budl::PublicKey::from_bytes(pk_bytes) else {
+        return false;
+    };
+    budlum_budl::verify_bytes(
+        budlum_budl::Profile::H12,
+        &pk,
+        0,
+        USED_LEAF_INDEX,
+        crate::crypto::ctx::CANARY_V1,
+        message,
+        signature,
+    )
+    .is_ok()
 }
 
 /// The SHAKE256 label of a puzzle: `BDLM_QUANTUM_CANARY_V1 || id`.
@@ -265,8 +447,11 @@ fn label(id: CanaryId) -> Vec<u8> {
 }
 
 fn xof_key(id: CanaryId, scheme: crate::crypto::scheme::SchemeId) -> Vec<u8> {
+    xof_bytes(id, crate::crypto::pq::public_key_len(scheme).unwrap_or(0))
+}
+
+fn xof_bytes(id: CanaryId, len: usize) -> Vec<u8> {
     use shake::{ExtendableOutput, Update, XofReader};
-    let len = crate::crypto::pq::public_key_len(scheme).unwrap_or(0);
     let mut hasher = shake::Shake256::default();
     // The label is variable-length, so its length goes first: concatenation
     // without lengths is not injective across the fields that follow.
@@ -556,9 +741,13 @@ impl AlarmKind {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LatticeBreak => "lattice-break (kafes)",
-            Self::HashSigBreak => "hash-signature-break (hash-imza)",
-            Self::HashBreak => "hash-break (hash)",
+            Self::LatticeBreak => "lattice-break",
+            Self::SlhDsaBreak => "slh-dsa-break",
+            Self::BudlBreak => "budl-break",
+            Self::LmsBreak => "lms-break",
+            Self::ShakeKeccakBreak => "shake-keccak-break",
+            Self::Sha2Break => "sha2-break",
+            Self::ProofBreak => "proof-break",
         }
     }
 }
@@ -597,7 +786,7 @@ impl QuantumAlarmState {
 
     /// The breaks that are not a curve falling.
     #[must_use]
-    pub fn kinds(&self) -> &BTreeSet<AlarmKind> {
+    fn kinds(&self) -> &BTreeSet<AlarmKind> {
         &self.kinds
     }
 
@@ -607,6 +796,18 @@ impl QuantumAlarmState {
         self.kinds.contains(&kind)
     }
 
+    /// Whether any hash-based signature is broken.
+    #[must_use]
+    pub fn hash_signature_alarm(&self) -> bool {
+        self.kinds.iter().any(|k| k.is_hash_signature_break())
+    }
+
+    /// Whether any hash function of either family collides.
+    #[must_use]
+    pub fn hash_alarm(&self) -> bool {
+        self.kinds.iter().any(|k| k.is_hash_break())
+    }
+
     /// The credited claim for `id`, if any. A solved canary may have no
     /// credited claim when its alarm was raised by an uncommitted proof.
     #[must_use]
@@ -614,6 +815,12 @@ impl QuantumAlarmState {
         self.solved
             .get(&id)
             .filter(|claim| claim.claimer != Address::zero())
+    }
+
+    /// How many canaries are solved.
+    #[must_use]
+    pub fn solved_count(&self) -> usize {
+        self.solved.len()
     }
 
     /// Whether any canary is solved.
@@ -839,6 +1046,19 @@ pub struct QuantumAlarmView {
     pub classical_intake: &'static str,
     /// Whether finality still needs the BLS certificate.
     pub bls_required_for_finality: bool,
+    /// The `CoFinality` record of the hub at the current alarm: the grade
+    /// with no echo counted, and whether each lane is still trusted.
+    pub ldf_grade: &'static str,
+    /// Whether the signing lane (BLS and BUDL, SHAKE family) is trusted.
+    pub ldf_signing_lane_trusted: bool,
+    /// Whether the work lane (LMS and delay ladder, SHA-2 family) is trusted.
+    pub ldf_work_lane_trusted: bool,
+    /// Whether exits that need finality are halted.
+    pub finality_exits_halted: bool,
+    /// Whether double-signature slashes are recorded and not executed.
+    pub double_signature_slashing_suspended: bool,
+    /// Whether value and messages may still cross between domains (closed by a hash break).
+    pub cross_domain_value_open: bool,
 }
 
 impl CanaryBook {
@@ -846,8 +1066,17 @@ impl CanaryBook {
     #[must_use]
     pub fn view(&self) -> QuantumAlarmView {
         use super::alarm_effects::{
-            bls_required_for_finality, classical_intake, tee_shortcuts_open, ClassicalIntake,
+            bls_required_for_finality, classical_intake, cross_domain_value_open,
+            double_signature_slashing_suspended, finality_exits_halted, signing_lane_untrusted,
+            tee_shortcuts_open, work_lane_untrusted, ClassicalIntake,
         };
+        let co_finality = crate::ldf::grade::CoFinality::for_checkpoint(
+            &[],
+            &crate::ldf::grade::EchoRules::from_params(&crate::ldf::params::LaneParams::default()),
+            crate::ldf::grade::VerifierClass::D1,
+            signing_lane_untrusted(&self.alarm),
+            work_lane_untrusted(&self.alarm),
+        );
         QuantumAlarmView {
             level: self.alarm.level().name(),
             kinds: self.alarm.kinds().iter().map(|k| k.name()).collect(),
@@ -871,6 +1100,12 @@ impl CanaryBook {
                 ClassicalIntake::Stopped => "stopped",
             },
             bls_required_for_finality: bls_required_for_finality(&self.alarm),
+            ldf_grade: co_finality.grade.name(),
+            ldf_signing_lane_trusted: co_finality.signing_lane.trusted,
+            ldf_work_lane_trusted: co_finality.work_lane.trusted,
+            finality_exits_halted: finality_exits_halted(&self.alarm),
+            double_signature_slashing_suspended: double_signature_slashing_suspended(&self.alarm),
+            cross_domain_value_open: cross_domain_value_open(&self.alarm),
         }
     }
 
@@ -1017,19 +1252,35 @@ mod tests {
         );
         assert_eq!(
             CanaryId::Slh256s.effect(),
-            CanaryEffect::Kind(AlarmKind::HashSigBreak)
+            CanaryEffect::Kind(AlarmKind::SlhDsaBreak)
         );
-        for id in [
-            CanaryId::HashSha3,
-            CanaryId::HashSha256,
-            CanaryId::HashKeccak,
-        ] {
+        assert_eq!(
+            CanaryId::Budl.effect(),
+            CanaryEffect::Kind(AlarmKind::BudlBreak)
+        );
+        assert_eq!(
+            CanaryId::BudlUsedLeaf.effect(),
+            CanaryEffect::Kind(AlarmKind::BudlBreak)
+        );
+        assert_eq!(
+            CanaryId::Lms.effect(),
+            CanaryEffect::Kind(AlarmKind::LmsBreak)
+        );
+        assert_eq!(
+            CanaryId::ProofFalse.effect(),
+            CanaryEffect::Kind(AlarmKind::ProofBreak)
+        );
+        for id in [CanaryId::HashSha3, CanaryId::HashKeccak] {
             assert_eq!(
                 id.effect(),
-                CanaryEffect::Kind(AlarmKind::HashBreak),
+                CanaryEffect::Kind(AlarmKind::ShakeKeccakBreak),
                 "{id:?}"
             );
         }
+        assert_eq!(
+            CanaryId::HashSha256.effect(),
+            CanaryEffect::Kind(AlarmKind::Sha2Break)
+        );
     }
 
     #[test]
@@ -1040,8 +1291,8 @@ mod tests {
         let keyed: BTreeSet<&Vec<u8>> = first.iter().filter(|p| !p.is_empty()).collect();
         assert_eq!(
             keyed.len(),
-            9,
-            "the nine keyed puzzles are pairwise distinct"
+            13,
+            "the thirteen keyed puzzles are pairwise distinct"
         );
         assert_eq!(genesis_digest(), genesis_digest());
     }
@@ -1057,6 +1308,57 @@ mod tests {
         assert_eq!(CanaryId::Lat65.puzzle().len(), 1952);
         assert_eq!(CanaryId::Lat87.puzzle().len(), 2592);
         assert_eq!(CanaryId::Slh256s.puzzle().len(), 64);
+        assert_eq!(CanaryId::Budl.puzzle().len(), 64);
+        assert_eq!(CanaryId::Lms.puzzle().len(), 56);
+        assert_eq!(CanaryId::ProofFalse.puzzle().len(), 24);
+        assert_eq!(CanaryId::BudlUsedLeaf.puzzle().len(), 64 + 32 + 2568);
+    }
+
+    #[test]
+    fn the_used_leaf_record_verifies_and_its_own_message_is_no_solution() {
+        let (pk, rest) = USED_LEAF_RECORD.split_at(64);
+        let (message, signature) = rest.split_at(32);
+        let pk = budlum_budl::PublicKey::from_bytes(pk).unwrap();
+        let mut msg = [0u8; 32];
+        msg.copy_from_slice(message);
+        assert!(budlum_budl::verify_bytes(
+            budlum_budl::Profile::H12,
+            &pk,
+            0,
+            USED_LEAF_INDEX,
+            crate::crypto::ctx::CANARY_V1,
+            &msg,
+            signature,
+        )
+        .is_ok());
+        let mut replay = message.to_vec();
+        replay.extend_from_slice(signature);
+        assert!(!CanaryId::BudlUsedLeaf.verify(&replay));
+        let mut other = vec![0u8; 32];
+        other.extend_from_slice(signature);
+        assert!(!CanaryId::BudlUsedLeaf.verify(&other));
+    }
+
+    #[test]
+    fn the_false_proof_statement_is_false_and_a_true_proof_does_not_solve_it() {
+        // F(2^k) over Goldilocks never reaches zero for any trace length
+        // the prover admits.
+        let p: u128 = (1u128 << 64) - (1u128 << 32) + 1;
+        for k in 4..=20u32 {
+            let (mut a, mut b) = (0u128, 1u128);
+            for _ in 0..(1u64 << k) - 1 {
+                let next = (a + b) % p;
+                a = b;
+                b = next;
+            }
+            assert_ne!(b, 0, "row count 2^{k}");
+        }
+        let (proof, public_values, _) = bud_proof::chips::fib::prove_fibonacci(4, 0, 1).unwrap();
+        assert_ne!(public_values, PROOF_FALSE_PUBLIC_VALUES);
+        let bytes = postcard::to_allocvec(&proof).unwrap();
+        assert!(bytes.len() <= MAX_CANARY_PROOF_BYTES, "{}", bytes.len());
+        assert!(!CanaryId::ProofFalse.verify(&bytes));
+        assert!(!CanaryId::ProofFalse.verify(&[]));
     }
 
     #[test]
@@ -1082,7 +1384,13 @@ mod tests {
 
     #[test]
     fn signature_puzzles_reject_garbage() {
-        for id in [CanaryId::Lat65, CanaryId::Lat87, CanaryId::Slh256s] {
+        for id in [
+            CanaryId::Lat65,
+            CanaryId::Lat87,
+            CanaryId::Slh256s,
+            CanaryId::Budl,
+            CanaryId::Lms,
+        ] {
             assert!(!id.verify(&[]));
             assert!(!id.verify(&[0u8; 64]));
             let mut proof = vec![0u8, 4];
@@ -1349,7 +1657,7 @@ mod tests {
         assert_eq!(state.level(), AlarmLevel::Isolate);
         state.apply(CanaryId::Lat65, claim(4));
         assert!(state.has(AlarmKind::LatticeBreak));
-        assert!(!state.has(AlarmKind::HashBreak));
+        assert!(!state.hash_alarm());
         state.apply(CanaryId::Lat87, claim(5));
         assert_eq!(state.kinds().len(), 1);
         assert_eq!(state.claim(CanaryId::Ecc224).unwrap().commit_height, 1);
@@ -1363,7 +1671,7 @@ mod tests {
     /// and has to be a deliberate, reviewed change.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 9] = [
+        let pins: [(CanaryId, &str); 13] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",
@@ -1400,6 +1708,22 @@ mod tests {
                 CanaryId::Slh256s,
                 "b7deea0b5b5a771b92d515f688a2573fc3637332e9b53312be816b74fcbfbfc9",
             ),
+            (
+                CanaryId::Budl,
+                "8b6dba3c854e6fb8a9b452e5c3e7becdc03858b639fc3fd59d43c1c20db24d78",
+            ),
+            (
+                CanaryId::Lms,
+                "3909d44fccf764f63361cba5a2eda7c936e11db97e21172f80d86a1e5131a634",
+            ),
+            (
+                CanaryId::ProofFalse,
+                "3d9aacfba14cf59b8815dc9def7a849058efba6e8ad848685512654ed5117704",
+            ),
+            (
+                CanaryId::BudlUsedLeaf,
+                "f4427d5964105a2cef83c6bebd016b1f92af59973f427fcb09c0a464dde13aea",
+            ),
         ];
         for (id, expected) in pins {
             assert_eq!(
@@ -1414,9 +1738,14 @@ mod tests {
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
+        // The set digest moved again when the BUDL, LMS, proof and
+        // used-leaf canaries joined the genesis set, and once more with the
+        // rename to BUDL (2026-12-06): the labels became `C-BUDL` and
+        // `C-BUDL-LEAF`, and the used-leaf record was minted again under the
+        // new domain tags.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "5f5cfb7d09594a88a89b924dd9a25827f0cba015e8a73d6708e144e40facb54b"
+            "1cf4d1fca65b6cf31da555d4a9a44bbbbe5a5ab08dcea9634f8cf5d3571939a1"
         );
     }
 }
@@ -1435,7 +1764,7 @@ mod state_tests {
             assert_eq!(usize::from(id.code()), index);
             assert_eq!(CanaryId::from_code(id.code()), Some(*id));
         }
-        assert_eq!(CanaryId::from_code(12), None);
+        assert_eq!(CanaryId::from_code(16), None);
         assert_eq!(CanaryId::from_code(255), None);
     }
 
@@ -1485,7 +1814,7 @@ mod state_tests {
         let back: CanaryBook = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.state_root(), book.state_root());
         assert_eq!(back.alarm().level(), AlarmLevel::Restrict);
-        assert!(back.alarm().has(AlarmKind::HashBreak));
+        assert!(back.alarm().has(AlarmKind::ShakeKeccakBreak));
         assert_eq!(back.pending_len(), 2);
         // An unknown canary code is refused, not skipped.
         let bad = r#"{"pending":[],"solved":[[99,1,[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],2]]}"#;

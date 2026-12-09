@@ -1535,9 +1535,6 @@ impl RpcServer {
                    "replayNonceRoot": Self::bytes32_to_0x(h.replay_nonce_root),
                    "proposer": h.proposer.map(|p| p.to_string()),
                    "settlementFinalityRoot": Self::bytes32_to_0x(h.settlement_finality_root),
-        // B.U.D.: storage_root anchoring - null when no
-        // Storage proofs in this block, 0x-prefixed hex when present.
-                   "storageRoot": h.storage_root.map(Self::bytes32_to_0x),
         // The two roots the fold gained after this list was written.
         // A view that hides a field the consensus hash commits is a
         // view callers reason on with half the truth; the header is
@@ -1556,6 +1553,21 @@ impl RpcServer {
                    "provenHeight": Self::to_hex(h.proven_height),
                    "ulpDomainsRoot": h.ulp_domains_root.map(Self::bytes32_to_0x),
                    "finalityCertificateRoot": h.finality_certificate_root.map(Self::bytes32_to_0x),
+                   "budRoot": Self::bytes32_to_0x(h.bud_root),
+                   "moduleTreeRoot": Self::bytes32_to_0x(h.module_tree_root),
+                   "ldfRoot": h.ldf_root.map(Self::bytes32_to_0x),
+                   "prevLdfRoot": h.prev_ldf_root.map(Self::bytes32_to_0x),
+                   "finalHeight": Self::to_hex(h.final_height),
+                   "finalityPolicyId": Self::to_hex(u64::from(h.finality_policy_id)),
+                   "laneSetRoots": h.lane_set_roots.map(|(signing, work)| {
+                       serde_json::json!({
+                           "signing": Self::bytes32_to_0x(signing),
+                           "work": Self::bytes32_to_0x(work),
+                       })
+                   }),
+                   "deepLockDigest": h.deep_lock_digest.map(Self::bytes32_to_0x),
+                   "echoRoot": h.echo_root.map(Self::bytes32_to_0x),
+                   "sidecarHash": h.sidecar_hash.map(Self::bytes32_to_0x),
                })
     }
 
@@ -1571,7 +1583,6 @@ impl RpcServer {
             "bridgeStateRoot" => Some(h.bridge_state_root),
             "replayNonceRoot" => Some(h.replay_nonce_root),
             "settlementFinalityRoot" => Some(h.settlement_finality_root),
-            "storageRoot" => h.storage_root,
             "aiRoot" => h.ai_root,
             "identityRoot" => h.identity_root,
             "externalIntakeRoot" => h.external_intake_root,
@@ -1581,6 +1592,13 @@ impl RpcServer {
             "proofRoot" => h.proof_root,
             "ulpDomainsRoot" => h.ulp_domains_root,
             "finalityCertificateRoot" => h.finality_certificate_root,
+            "budRoot" => Some(h.bud_root),
+            "moduleTreeRoot" => Some(h.module_tree_root),
+            "ldfRoot" => h.ldf_root,
+            "prevLdfRoot" => h.prev_ldf_root,
+            "deepLockDigest" => h.deep_lock_digest,
+            "echoRoot" => h.echo_root,
+            "sidecarHash" => h.sidecar_hash,
             _ => return None,
         })
     }
@@ -3049,6 +3067,18 @@ impl BudlumApiServer for RpcServer {
         }
     }
 
+    async fn get_deep_lock(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let Some((id, object)) = self.chain.deep_lock_object(height).await else {
+            return Ok(serde_json::Value::Null);
+        };
+        Ok(serde_json::json!({
+            "height": height,
+            "contentDigest": format!("0x{}", hex::encode(id.digest)),
+            "contentLen": id.len,
+            "object": format!("0x{}", hex::encode(object)),
+        }))
+    }
+
     async fn get_global_header_proof(
         &self,
         root: String,
@@ -3458,7 +3488,7 @@ impl BudlumApiServer for RpcServer {
         &self,
         registration: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: registration is a signed `ExternalDomain` transaction
+        // Registration is a signed `ExternalDomain` transaction
         // (`ExternalDomainTx::Register`) from the poster, applied in block.
         self.require_operator("bud_registerExternalDomain")?;
         let _ = registration;
@@ -3548,6 +3578,9 @@ impl BudlumApiServer for RpcServer {
             "valueOutflowOpen": value_outflow_open,
             "settlementComposition": to_val("Settlement composition", serde_json::to_value(composed_with_hub))?,
             "bottleneckReversibilityKind": reversibility_kind,
+            "wireCompatibility":
+                crate::cross_domain::external::wire_compatibility::wire_compatibility(&entry.spec)
+                    .label(),
         }))
     }
 
@@ -3572,6 +3605,32 @@ impl BudlumApiServer for RpcServer {
         })?;
         Ok(serde_json::json!({
             "digest": format!("0x{}", hex::encode(digest)),
+        }))
+    }
+
+    async fn get_external_acceptance_proof(
+        &self,
+        domain_key_hex: String,
+        height: u64,
+        evidence_version: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let key = Self::parse_external_domain_key(&domain_key_hex)?;
+        let answer = self
+            .chain
+            .get_external_acceptance_proof(key, height, evidence_version)
+            .await
+            .map_err(|e| {
+                ErrorObjectOwned::owned(-32603, format!("Intake proof failed: {e}"), None::<()>)
+            })?;
+        let Some((root, proof)) = answer else {
+            return Ok(serde_json::Value::Null);
+        };
+        let proof = serde_json::to_value(&proof).map_err(|e| {
+            ErrorObjectOwned::owned(-32603, format!("Intake proof failed: {e}"), None::<()>)
+        })?;
+        Ok(serde_json::json!({
+            "root": Self::bytes32_to_0x(root),
+            "proof": proof,
         }))
     }
 
@@ -4412,6 +4471,59 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn get_bridge_ceiling(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::cross_domain::economic_guard::{
+            effective_ceiling_atoms, unbond_ready_at, DomainGuardStatus,
+        };
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain 0 is Budlum itself and has no bridge ceiling",
+                None::<()>,
+            ));
+        }
+        let Some((record, prover_reward)) = self.chain.get_bridge_ceiling(domain_id).await else {
+            return Ok(serde_json::Value::Null);
+        };
+        let bond = record.prover_bond.as_ref().map(|bond| {
+            serde_json::json!({
+                "prover": format!("0x{}", bond.prover.to_hex()),
+                "liveAtoms": bond.live_atoms().to_string(),
+                "slashedAtoms": bond.slashed_atoms.to_string(),
+                "unbondRequestedAt": record.unbond_requested_at,
+                "withdrawableFrom": unbond_ready_at(&record),
+            })
+        });
+        let frozen = match record.status {
+            DomainGuardStatus::Active => serde_json::Value::Null,
+            DomainGuardStatus::FrozenByContradiction {
+                frozen_at_height,
+                evidence_digest,
+            } => serde_json::json!({
+                "frozenAtHeight": frozen_at_height,
+                "evidenceDigest": format!("0x{}", hex::encode(evidence_digest)),
+            }),
+        };
+        Ok(serde_json::json!({
+            "domainId": domain_id,
+            "ceilingAtoms": effective_ceiling_atoms(&record).to_string(),
+            "windowBlocks": record.policy.window_blocks,
+            "activeWindow": record.active_window,
+            "windowUsedAtoms": record.window_used_atoms.to_string(),
+            "minRouteAtoms": record.policy.min_route_atoms.to_string(),
+            "frozen": frozen,
+            "bond": bond,
+            "proverFee": {
+                "modeledAtoms": prover_reward,
+                "paid": false,
+                "note": "the prover fee is modeled but not paid: no payment path is open yet",
+            },
+        }))
+    }
+
     async fn get_bridge_transfer(
         &self,
         message_id_hex: String,
@@ -4501,7 +4613,7 @@ impl BudlumApiServer for RpcServer {
         asset_id: crate::cross_domain::AssetId,
         domain: crate::domain::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: asset registration is a signed `Bridge` transaction
+        // Asset registration is a signed `Bridge` transaction
         // (`BridgeTx::RegisterAsset`) from the home domain's operator.
         self.require_operator("bud_registerBridgeAsset")?;
         let _ = (asset_id, domain);
@@ -4522,7 +4634,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::MerkleProof,
         relayer: crate::core::address::Address,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a mint is a signed `Bridge` transaction
+        // A mint is a signed `Bridge` transaction
         // (`BridgeTx::Mint`) from a bonded RELAYER, applied in block.
         self.require_operator("bud_mintBridgeTransfer")?;
         let _ = (
@@ -4564,7 +4676,7 @@ impl BudlumApiServer for RpcServer {
         expiry_height: u64,
         recipient_eth: [u8; 20],
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a burn is a signed `Bridge` transaction
+        // A burn is a signed `Bridge` transaction
         // (`BridgeTx::BurnWithEvent`) from the transfer's recipient.
         self.require_operator("bud_burnBridgeTransferWithEvent")?;
         let _ = (
@@ -4605,7 +4717,7 @@ impl BudlumApiServer for RpcServer {
         event: crate::cross_domain::DomainEvent,
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: an unlock is a signed `Bridge` transaction
+        // An unlock is a signed `Bridge` transaction
         // (`BridgeTx::Unlock`) from a bonded RELAYER, applied in block.
         self.require_operator("bud_unlockBridgeTransferVerified")?;
         let _ = (
@@ -4631,7 +4743,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::event_tree::MerkleProof,
         source_domain: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: a relay proof is a signed
+        // A relay proof is a signed
         // `Bridge` transaction (`BridgeTx::RelayProof`) from the bonded
         // RELAYER it pays, applied in block. It used to record the relay and
         // mint or unlock on this node alone.
@@ -4645,7 +4757,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn seal_global_header(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // /: the global header is a consensus object, built by the
+        // The global header is a consensus object, built by the
         // transition of every finality checkpoint block. Sealing one on this
         // node appended to a sequence no peer shared.
         self.require_operator("bud_sealGlobalHeader")?;
@@ -4932,7 +5044,7 @@ impl BudlumApiServer for RpcServer {
         // (security audit) permissionless entry-point.
         // The proof's correctness is enforced by
         // `handle_qc_fault_proof` (merkle inclusion +
-        // Cryptographic dilithium verification), which is the
+        // Cryptographic post-quantum signature verification), which is the
         // Only acceptable gate - it costs ~millions of dollars
         // Of compute to forge a valid proof, so a fee gate is
         // Not required. On a successful proof the underlying
@@ -7896,7 +8008,7 @@ impl BudlumApiServer for RpcServer {
             authorization: None,
             chain_id: self.chain.get_chain_id().await,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
-            tx_type: crate::core::transaction::TransactionType::BudlumxyzRegisterApp {
+            tx_type: crate::core::transaction::TransactionType::AppRegistryRegisterApp {
                 name,
                 category,
                 website_url,
@@ -8055,16 +8167,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -8127,16 +8229,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -11971,7 +12063,6 @@ mod view_claim_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
     fn signed_claim(
         kp: &crate::crypto::primitives::WalletKeyPair,
         content: &ContentId,
@@ -11996,7 +12087,6 @@ mod view_claim_tests {
     }
 
     /// The viewer is the address the signing key derives to, and nothing else.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn the_viewer_is_whoever_signed() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12009,7 +12099,6 @@ mod view_claim_tests {
     }
 
     /// A claim signed for one object, key, owner or payload opens no other.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_is_bound_to_the_request_it_was_signed_for() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12033,7 +12122,6 @@ mod view_claim_tests {
 
     /// A stranger's key cannot speak for a grantee: the address is derived,
     /// so the only way to be the grantee is to hold the grantee's key.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_stranger_cannot_name_the_grantee() {
         use crate::crypto::primitives::WalletKeyPair;
@@ -12061,7 +12149,6 @@ mod view_claim_tests {
     }
 
     /// A captured claim dies with the session window, and future claims are invalid.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn a_claim_outside_the_window_is_refused() {
         use crate::crypto::primitives::WalletKeyPair;

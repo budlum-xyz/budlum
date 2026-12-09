@@ -96,6 +96,12 @@ pub trait BudlumApi {
     #[method(name = "bud_getGlobalHeader")]
     async fn get_global_header(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The archived deep lock at `height`: the open B.U.D. object (BOF-1)
+    /// whose content is the deep lock's sidecar, with its content id, or
+    /// null when this node holds none.
+    #[method(name = "bud_getDeepLock")]
+    async fn get_deep_lock(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// One named root of the committed global header at global height `key`
     ///, with what ties it to a finalized block: the checkpoint block
     /// hash and state root, and the state root opening. A light client
@@ -158,7 +164,7 @@ pub trait BudlumApi {
         app_binding_id_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The Mikoriza restaked validators: the bound Ethereum operator,
+    /// The shared security restaked validators: the bound Ethereum operator,
     /// the allocated units, the source, the observed epoch, the status and
     /// the capped weight in force this epoch. Facts only, no score.
     #[method(name = "bud_getRestakedValidators")]
@@ -206,12 +212,26 @@ pub trait BudlumApi {
     #[method(name = "bud_getExternalDomains")]
     async fn get_external_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The deterministic digest of the external-intake state. Two nodes that
-    /// applied the same registrations and attestations return the same value;
-    /// this is the cross-node commitment until the header earns a root (see
-    /// `cross_domain::external::intake`).
+    /// The external intake root this node holds now: the sorted-key Merkle
+    /// root a global header carries as `externalIntakeRoot`. Two nodes that
+    /// applied the same registrations and attestations return the same value
+    /// (see `cross_domain::external::intake_root`).
     #[method(name = "bud_getExternalIntakeDigest")]
     async fn get_external_intake_digest(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The proof that the external intake accepted the attestation for
+    /// `domainKey` at external `height` under `evidenceVersion`, against the
+    /// intake root this node holds now: `{ root, proof }`. A light client
+    /// checks it with `LightClient::verify_external_acceptance` against a
+    /// verified global header whose `externalIntakeRoot` equals `root`. Null
+    /// when no such attestation was accepted.
+    #[method(name = "bud_getExternalAcceptanceProof")]
+    async fn get_external_acceptance_proof(
+        &self,
+        domain_key_hex: String,
+        height: u64,
+        evidence_version: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Refused: readmission is a signed `ExternalDomainTx::Readmit`
     /// transaction from the domain's registrant.
@@ -407,6 +427,16 @@ pub trait BudlumApi {
     async fn get_bridge_transfer(
         &self,
         message_id_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Read a settlement domain's bridge ceiling: the installed policy's
+    /// window ceiling and use, the bond behind it with its unbond state, and
+    /// the prover fee, which is modeled but not paid and says so. `null` for
+    /// a domain with no installed ceiling; domain `0` is refused.
+    #[method(name = "bud_getBridgeCeiling")]
+    async fn get_bridge_ceiling(
+        &self,
+        domain_id: u32,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Read the state-rooted relay queue and, when supplied, one relay record.
