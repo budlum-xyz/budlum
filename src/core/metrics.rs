@@ -116,7 +116,7 @@ pub struct Metrics {
     pub app_binding_transactions_total: IntCounter,
     /// `BudZKVM` contract calls in committed blocks.
     pub contract_calls_total: IntCounter,
-    /// Mikoriza restaked validator rows in account state.
+    /// shared security restaked validator rows in account state.
     pub restaked_validator_rows: IntGauge,
     /// Active proof-market tasks retained in account state.
     pub proof_market_active_tasks: IntGauge,
@@ -568,7 +568,7 @@ impl Metrics {
         )?;
         let restaked_validator_rows = IntGauge::new(
             "budlum_restaked_validator_rows",
-            "Mikoriza restaked validator rows retained in account state",
+            "shared security restaked validator rows retained in account state",
         )?;
         let proof_market_active_tasks = IntGauge::new(
             "budlum_proof_market_active_tasks",
@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(
             metrics
                 .quantum_alarm_kinds
-                .with_label_values(&["hash_break"])
+                .with_label_values(&["shake_keccak_break"])
                 .get(),
             1
         );
