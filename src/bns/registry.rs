@@ -3,13 +3,13 @@ use crate::bns::types::{
     BnsAbsenceProof, BnsError, BnsMerkleBranch, BnsOccupiedSlot, BnsResolved, BnsStateProof,
     NameRecord, NameStatus, SubdomainRecord,
 };
+use crate::bud::content_ref::ContentRef;
 use crate::core::address::Address;
 use crate::registry::params::{
     BNS_BASE_COST_MAX_STEP_FACTOR, GRACE_PERIOD, MAX_BNS_BASE_COST, MAX_DURATION,
     MAX_NAMES_PER_OWNER, MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES,
     MIN_BNS_BASE_COST, MIN_DURATION, RESERVED_LABELS,
 };
-use crate::storage::bud3::content_ref::ContentRef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -852,7 +852,7 @@ impl BnsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::bns::bud3::BnsBud3Error`] if `sub_label` or
+    /// Returns [`crate::bns::bud::BnsBudError`] if `sub_label` or
     /// `parent_name` is invalid or unknown, the parent is expired, `caller`
     /// does not own the subdomain, or `content` fails the object registry
     /// check.
@@ -861,30 +861,30 @@ impl BnsRegistry {
         parent_name: &str,
         sub_label: &str,
         caller: &Address,
-        bud3: &crate::storage::bud3::registry::Bud3Registry,
+        bud: &crate::bud::registry::BudRegistry,
         content: Option<ContentRef>,
         current_epoch: u64,
-    ) -> Result<(), crate::bns::bud3::BnsBud3Error> {
-        use crate::bns::bud3::BnsBud3Error;
+    ) -> Result<(), crate::bns::bud::BnsBudError> {
+        use crate::bns::bud::BnsBudError;
 
         if !Self::is_valid_sub_label(sub_label) {
-            return Err(BnsBud3Error::Bns(BnsError::InvalidName));
+            return Err(BnsBudError::Bns(BnsError::InvalidName));
         }
         let parent = Self::slot_mut(&mut self.names, &mut self.name_tree, parent_name)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
         if parent.expires_at <= current_epoch {
-            return Err(BnsBud3Error::Bns(BnsError::Expired));
+            return Err(BnsBudError::Bns(BnsError::Expired));
         }
         let record = parent
             .subdomains
             .get_mut(sub_label)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
         if &record.owner != caller {
-            return Err(BnsBud3Error::Bns(BnsError::NotOwner));
+            return Err(BnsBudError::Bns(BnsError::NotOwner));
         }
         record.content = match content {
             None => None,
-            Some(cref) => Some(crate::bns::bud3::checked_content_ref(bud3, cref)?),
+            Some(cref) => Some(crate::bns::bud::checked_content_ref(bud, cref)?),
         };
         Ok(())
     }
@@ -989,39 +989,39 @@ impl BnsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::bns::bud3::BnsBud3Error`] if `name` is invalid, expired,
+    /// Returns [`crate::bns::bud::BnsBudError`] if `name` is invalid, expired,
     /// not owned by `caller`, or `content` fails the object registry check.
     pub fn set_content(
         &mut self,
         name: &str,
         caller: &Address,
-        bud3: &crate::storage::bud3::registry::Bud3Registry,
+        bud: &crate::bud::registry::BudRegistry,
         content: Option<ContentRef>,
         current_epoch: u64,
-    ) -> Result<(), crate::bns::bud3::BnsBud3Error> {
-        use crate::bns::bud3::BnsBud3Error;
+    ) -> Result<(), crate::bns::bud::BnsBudError> {
+        use crate::bns::bud::BnsBudError;
 
         if !Self::is_valid_name(name) {
-            return Err(BnsBud3Error::Bns(BnsError::InvalidName));
+            return Err(BnsBudError::Bns(BnsError::InvalidName));
         }
         {
             let record = self
                 .names
                 .get(name)
-                .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+                .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
             if &record.owner != caller {
-                return Err(BnsBud3Error::Bns(BnsError::NotOwner));
+                return Err(BnsBudError::Bns(BnsError::NotOwner));
             }
             if record.expires_at <= current_epoch {
-                return Err(BnsBud3Error::Bns(BnsError::Expired));
+                return Err(BnsBudError::Bns(BnsError::Expired));
             }
         }
         let validated = match content {
             None => None,
-            Some(cref) => Some(crate::bns::bud3::checked_content_ref(bud3, cref)?),
+            Some(cref) => Some(crate::bns::bud::checked_content_ref(bud, cref)?),
         };
         let record = Self::slot_mut(&mut self.names, &mut self.name_tree, name)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
         record.content = validated;
         Ok(())
     }
@@ -1442,8 +1442,8 @@ impl BnsRegistry {
                 Some(cref) => {
                     hasher.update([1u8]);
                     let kind_byte = match cref.content_id.kind {
-                        crate::storage::bud3::content_id::ContentIdKind::Public => 0u8,
-                        crate::storage::bud3::content_id::ContentIdKind::Sealed => 1u8,
+                        crate::bud::content_id::ContentIdKind::Public => 0u8,
+                        crate::bud::content_id::ContentIdKind::Sealed => 1u8,
                     };
                     hasher.update([kind_byte]);
                     hasher.update(cref.content_id.digest);
@@ -1471,7 +1471,7 @@ impl BnsRegistry {
     }
 
     /// The commitment a leaf carries for the content of its name: the
-    /// [`Bud3NameBinding`](crate::bns::bud3::Bud3NameBinding) digest over
+    /// [`BudNameBinding`](crate::bns::bud::BudNameBinding) digest over
     /// the name, the owner and the reference.
     #[must_use]
     pub fn content_binding(
@@ -1480,7 +1480,7 @@ impl BnsRegistry {
         content: Option<ContentRef>,
     ) -> Option<[u8; 32]> {
         content.map(|content_ref| {
-            crate::bns::bud3::Bud3NameBinding {
+            crate::bns::bud::BudNameBinding {
                 name: name.to_string(),
                 owner: *owner,
                 content_ref,
@@ -1813,14 +1813,13 @@ mod tests {
         let owner = Address::from([1u8; 32]);
         reg.register("alice.bud".into(), owner, 1, 10).unwrap();
         let root_before = reg.root();
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let content = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"alice");
-        reg.set_content("alice.bud", &owner, &bud3, Some(content), 1)
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let content = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"alice");
+        reg.set_content("alice.bud", &owner, &bud, Some(content), 1)
             .unwrap();
         let root_bound = reg.root();
         assert_ne!(root_before, root_bound);
-        reg.set_content("alice.bud", &owner, &bud3, None, 1)
-            .unwrap();
+        reg.set_content("alice.bud", &owner, &bud, None, 1).unwrap();
         assert_eq!(root_before, reg.root());
     }
 
@@ -1867,20 +1866,20 @@ mod tests {
     }
 
     #[test]
-    fn bns_resolves_bud3_content() {
-        use crate::bns::bud3::BnsBud3Error;
+    fn bns_resolves_bud_content() {
+        use crate::bns::bud::BnsBudError;
 
         let owner = Address::from([0x31; 32]);
         let stranger = Address::from([0x32; 32]);
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
+        let mut bud = crate::bud::registry::BudRegistry::default();
         let content =
-            crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"site-index-html");
+            crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"site-index-html");
 
         let mut reg = BnsRegistry::new();
         reg.register("portal.bud".into(), owner, 1, 10).unwrap();
         assert_eq!(
-            reg.set_content("portal.bud", &stranger, &bud3, Some(content), 2),
-            Err(BnsBud3Error::Bns(BnsError::NotOwner))
+            reg.set_content("portal.bud", &stranger, &bud, Some(content), 2),
+            Err(BnsBudError::Bns(BnsError::NotOwner))
         );
         // A reference to an object the chain does not hold is refused.
         let unknown = ContentRef {
@@ -1888,21 +1887,21 @@ mod tests {
             ..content
         };
         assert_eq!(
-            reg.set_content("portal.bud", &owner, &bud3, Some(unknown), 2),
-            Err(BnsBud3Error::UnknownObject)
+            reg.set_content("portal.bud", &owner, &bud, Some(unknown), 2),
+            Err(BnsBudError::UnknownObject)
         );
         // So is a reference whose content id is not the one of the object.
         let wrong_id = ContentRef {
-            content_id: crate::storage::bud3::content_id::ContentId::public(b"other bytes"),
+            content_id: crate::bud::content_id::ContentId::public(b"other bytes"),
             ..content
         };
         assert_eq!(
-            reg.set_content("portal.bud", &owner, &bud3, Some(wrong_id), 2),
-            Err(BnsBud3Error::ContentIdMismatch)
+            reg.set_content("portal.bud", &owner, &bud, Some(wrong_id), 2),
+            Err(BnsBudError::ContentIdMismatch)
         );
         assert_eq!(reg.resolve_content("portal.bud", 5), None);
 
-        reg.set_content("portal.bud", &owner, &bud3, Some(content), 2)
+        reg.set_content("portal.bud", &owner, &bud, Some(content), 2)
             .unwrap();
         assert_eq!(reg.resolve_content("portal.bud", 5), Some(content));
         assert_eq!(reg.resolve_content("portal.bud", 11), None);
@@ -1913,13 +1912,13 @@ mod tests {
     #[test]
     fn bns_proof_binds_the_content_of_the_name() {
         let owner = Address::from([0x35; 32]);
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let content = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"first site");
-        let other = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"second site");
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let content = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"first site");
+        let other = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"second site");
 
         let mut reg = BnsRegistry::new();
         reg.register("portal.bud".into(), owner, 1, 10).unwrap();
-        reg.set_content("portal.bud", &owner, &bud3, Some(content), 2)
+        reg.set_content("portal.bud", &owner, &bud, Some(content), 2)
             .unwrap();
         let root = reg.root();
         let proof = reg.prove_name("portal.bud", 2);
@@ -1973,13 +1972,13 @@ mod tests {
         );
 
         // 3-character label pays 100x the standard (7+ char label) cost.
-        let three_char = reg.calculate_cost("abc.bud", 10);
+        let cost_three_char = reg.calculate_cost("abc.bud", 10);
         let four_char = reg.calculate_cost("bids.bud", 10);
         let long_char = reg.calculate_cost("abcdefgh.bud", 10);
-        assert_eq!(three_char, reg.base_cost * 100 * 10);
+        assert_eq!(cost_three_char, reg.base_cost * 100 * 10);
         assert_eq!(four_char, reg.base_cost * 10 * 10);
         assert_eq!(long_char, reg.base_cost * 10);
-        assert_eq!(three_char, long_char * 100);
+        assert_eq!(cost_three_char, long_char * 100);
     }
 
     #[test]

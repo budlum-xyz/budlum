@@ -41,6 +41,9 @@ impl Files {
                 sequence: 0,
                 producer: None,
                 state_updates: Default::default(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
             },
             proof,
         };
