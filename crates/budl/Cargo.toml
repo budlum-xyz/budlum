@@ -1,0 +1,32 @@
+[package]
+name = "budlum-budl"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "BUDL: one FIPS 205 XMSS-layer tree with chain-assigned leaves, management leaves and a forward-secure seed chain."
+
+# Deliberately minimal: an auditor reads the whole surface in one sitting.
+# keccak carries the Keccak-f[1600] permutation of the in-crate SHAKE-256
+# sponge; zeroize erases leaf seeds and era masters.
+[dependencies]
+keccak = { version = "0.2", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
+
+# The cross test: the BUDL tree builder against SLH-DSA-SHAKE-256s key
+# generation and signing (the same pinned version the root package links).
+[dev-dependencies]
+slh-dsa = "=0.2.0-rc.5"
+
+# The SLH-DSA cross test signs a full hypertree and builds two of its
+# trees. The test profile is optimised so the run stays in seconds;
+# debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
