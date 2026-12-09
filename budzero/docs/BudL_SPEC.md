@@ -342,8 +342,8 @@ to a pc that is not in the program.
 
 Locking tests: `bud-proof/tests/compiled_branching.rs` proves the compiler's
 `if` and `while` output end to end; the `PROVABLE_PROGRAMS` list in
-`bud-cli/tests/toolchain_end_to_end.rs` includes the `example_loop.bud` and
-`control_flow.bud` programs.
+`bud-cli/tests/toolchain_end_to_end.rs` includes the `examples/example_loop.bud` and
+`examples/control_flow.bud` programs.
 
 ---
 

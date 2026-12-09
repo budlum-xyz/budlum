@@ -235,7 +235,7 @@ This prefix cryptographically isolates BudZKVM state roots from other systems us
 
 ### Atomic CLI state writes and alignment checks
 
-* **Atomic rename:** the state file (`state.json`) is not overwritten in place. It is first written to a temporary file (`state.json.tmp`), synchronized to disk (`fsync`), then atomically moved over the real file at the operating-system level (`rename`). The state file is therefore never corrupted by a power cut or a sudden crash.
+* **Atomic rename:** the state file the CLI writes (`--state-out`) is not overwritten in place. It is first written to a temporary file beside it, with `.tmp` appended to its name, synchronized to disk (`fsync`), then atomically moved over the real file at the operating-system level (`rename`). The state file is therefore never corrupted by a power cut or a sudden crash.
 * **8-byte bytecode alignment:** when bytecode is read through the CLI, it is strictly checked whether the data is 8-byte aligned and whether any leftover bytes remain. Misaligned bytecode is refused outright rather than executed.
 
 ---

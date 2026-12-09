@@ -3,7 +3,7 @@
 //! It lives in a separate state area without touching the account model, and is
 //! not shared with NFT / B.U.D. / Pollen state.
 //!
-//! Commitment + nullifier primitifleri:
+//! Commitment and nullifier primitives:
 //! - commitment = Poseidon(amount || recipient || blinding); only this hash is
 //!   written to the chain; amount/recipient stay secret.
 //! - nullifier = Poseidon(secret) - a single use value marking the spent
