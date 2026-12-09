@@ -21,7 +21,6 @@
 
 # Supply-chain and policy manifests: a loosened deny or audit table is
 # invisible in a code diff.
-/budzero/deny.toml @lubosruler
 /.cargo/audit.toml @lubosruler
 /supply-chain/ @lubosruler
 /audits.toml @lubosruler

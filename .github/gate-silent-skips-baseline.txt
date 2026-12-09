@@ -1,0 +1,60 @@
+# Silent directory skips in gate code, per file.
+#
+# A `let Ok(..) = ..read_dir(..) else { return/continue }` or an
+# `if let Ok(..) = ..read_dir(..)` turns an unreadable directory into an empty
+# one, and an empty scan reports success. The numbers only go down: a new skip
+# fails, and a skip turned into an error lowers its number in the same change.
+#
+# Regenerate after a fix with:
+# cargo run --release --manifest-path xtask/gates/Cargo.toml -- \
+# scan-roots-exist --print-baseline > .github/gate-silent-skips-baseline.txt
+#
+# Format: <path>\t<skips>
+xtask/gates/src/gates/actionlint.rs	1
+xtask/gates/src/gates/agg_native_backend.rs	3
+xtask/gates/src/gates/binding_claims.rs	1
+xtask/gates/src/gates/bud3_forbidden_phrases.rs	1
+xtask/gates/src/gates/bud3_object_is_universal.rs	1
+xtask/gates/src/gates/canonical_programs_reproduce.rs	1
+xtask/gates/src/gates/capability_modules_are_wired.rs	1
+xtask/gates/src/gates/chain_id_is_not_hardcoded.rs	1
+xtask/gates/src/gates/ci_jobs_end_on_cancel.rs	1
+xtask/gates/src/gates/concept_names.rs	1
+xtask/gates/src/gates/dead_pub_api.rs	1
+xtask/gates/src/gates/every_fuzz_target_is_run.rs	1
+xtask/gates/src/gates/evidence_provenance.rs	1
+xtask/gates/src/gates/forgery_tests.rs	1
+xtask/gates/src/gates/fsf_import_boundaries.rs	1
+xtask/gates/src/gates/gates_are_wired.rs	2
+xtask/gates/src/gates/gates_do_not_panic.rs	1
+xtask/gates/src/gates/guards_reachable.rs	1
+xtask/gates/src/gates/hash_inputs_are_length_prefixed.rs	1
+xtask/gates/src/gates/indexing_is_not_new.rs	1
+xtask/gates/src/gates/license_consistency.rs	1
+xtask/gates/src/gates/lock_failures.rs	1
+xtask/gates/src/gates/no_conflict_markers.rs	1
+xtask/gates/src/gates/no_idle_code.rs	1
+xtask/gates/src/gates/no_internal_ids.rs	1
+xtask/gates/src/gates/no_legacy_storage.rs	1
+xtask/gates/src/gates/no_orphan_source_files.rs	1
+xtask/gates/src/gates/no_pairing_snark_in_verification_path.rs	1
+xtask/gates/src/gates/no_unicode_dashes.rs	1
+xtask/gates/src/gates/no_upstream_brands.rs	1
+xtask/gates/src/gates/paid_content.rs	1
+xtask/gates/src/gates/pq_claims_are_backed.rs	1
+xtask/gates/src/gates/rejection_tests.rs	1
+xtask/gates/src/gates/security_scans_can_fail.rs	1
+xtask/gates/src/gates/self_derived_ids_cover_every_field.rs	1
+xtask/gates/src/gates/serialize_map_keys_are_strings.rs	1
+xtask/gates/src/gates/slash_expression.rs	1
+xtask/gates/src/gates/slashable_is_not_quietly_a_scheme_claim.rs	1
+xtask/gates/src/gates/source_reading.rs	1
+xtask/gates/src/gates/sources_are_whole.rs	1
+xtask/gates/src/gates/suppressions_are_justified.rs	1
+xtask/gates/src/gates/test_modules_can_see_what_they_test.rs	1
+xtask/gates/src/gates/tree_is_english.rs	1
+xtask/gates/src/gates/unwired_code_is_ratcheted.rs	1
+xtask/gates/src/gates/wire_fields_are_signed.rs	1
+xtask/gates/src/gates/workflow_trigger_promises.rs	1
+xtask/gates/src/gates/workflows_produce_jobs.rs	3
+

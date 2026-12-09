@@ -1,0 +1,16 @@
+# Branches that are promised the FULL battery, not merely a trigger.
+# One name per line; `#` starts a comment.
+#
+# `ci-trigger-branches.txt` answers "does any workflow start for a pull
+# request into this branch". This file answers the harder question: "does
+# every job-level base-ref allowlist admit this branch". A skipped job is
+# reported as a passing check, so a branch that a job condition skips looks
+# gated and is not.
+#
+# The rule this file enforces (gate `ci-full-battery-parity`, tests in
+# `xtask/gates/tests/full_battery_parity.rs`): for every name below, every
+# job-level base-ref allowlist in `.github/workflows` must admit it, and every
+# workflow that carries such an allowlist must also name it in its
+# `pull_request:` trigger. Fail-closed: a name here that a job skips is a
+# failure, not a note.
+main

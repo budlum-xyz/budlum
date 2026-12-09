@@ -1,0 +1,38 @@
+# Production lines that build the genesis scheme registry, per file.
+#
+# A verification path must read the scheme state of the chain at that height;
+# the genesis table does not know a scheme the chain has disabled. The numbers
+# only go down: a file that gains such a line fails, a file not listed here
+# fails, and a number higher than what the file carries fails too, so a
+# conversion lowers its number in the same change.
+#
+# Regenerate after a conversion with:
+# cargo run --release --manifest-path xtask/gates/Cargo.toml -- \
+# scheme-state-is-live --print-baseline > .github/genesis-scheme-registry-baseline.txt
+#
+# Format: <path>\t<lines>
+mobile/core/src/light_client.rs	1
+src/account_abstraction/private_transfer_auth.rs	1
+src/account_abstraction/quantum_account.rs	1
+src/account_abstraction/tee_attestation.rs	1
+src/account_abstraction/threshold_mldsa.rs	1
+src/bin/bud.rs	2
+src/chain/blockchain.rs	2
+src/consensus/qc.rs	3
+src/core/account.rs	3
+src/core/block.rs	2
+src/core/transaction.rs	1
+src/crypto/composite.rs	2
+src/crypto/pq.rs	1
+src/crypto/primitives.rs	2
+src/domain/finality_adapter.rs	8
+src/light_client/mod.rs	1
+src/mempool/pool.rs	1
+src/privacy/data_layering.rs	1
+src/privacy/threshold_escrow.rs	1
+src/registry/identity.rs	3
+src/relayer/worker.rs	1
+src/rpc/server.rs	1
+src/storage/view_grant.rs	1
+src/wallet/mod.rs	1
+
