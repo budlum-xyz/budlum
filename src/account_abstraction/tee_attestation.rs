@@ -291,7 +291,7 @@ impl TeeGates {
     }
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::primitives::WalletKeyPair;
@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(att.verify_signed_by(&kp.public_key_bytes()), Ok(()));
     }
 
-    /// /: a valid attestation is accepted while the alarm is clear
+    /// A valid attestation is accepted while the alarm is clear
     /// and refused from Watch on.
     #[test]
     fn the_tee_shortcut_closes_at_watch() {

@@ -4,7 +4,7 @@
 //! `src/settlement/registries.rs` (checked during
 //! `SettlementRegistries::universal_finality_certificate` and folded into
 //! `SettlementRegistries::root` when non-empty) and verified by
-//! `tests/k2e_claimed_domain_finality_tests.rs`.
+//! `tests/claimed_domain_finality.rs`.
 //!
 //! Each domain's state-transition STARK proof enters the aggregation layer as
 //! an `ObjectKind::StarkProof` envelope and collapses into:

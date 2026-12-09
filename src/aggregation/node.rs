@@ -553,7 +553,6 @@ impl AggNode {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "wallet-ml-dsa")]
     mod pending_store {
         use super::super::*;
         use crate::aggregation::chain::claim_signature;
