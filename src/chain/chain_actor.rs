@@ -2026,7 +2026,7 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The Mikoriza rows and the capped restaked weight of each validator.
+    /// The shared security rows and the capped restaked weight of each validator.
     pub async fn get_restaked_validators(
         &self,
     ) -> (
