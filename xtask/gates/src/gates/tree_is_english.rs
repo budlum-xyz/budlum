@@ -114,6 +114,7 @@ const ALLOWED_FILES: &[&str] = &[
 /// and it is deliberately narrow - only the Turkish locale of the browser,
 /// never a source tree.
 const ALLOWED_DIRS: &[&str] = &[
+    "crates/ai-inference/crates/ai-knowledge/l10n/tr-TR/",
     "crates/budlum-explorer/browser/l10n/tr-TR/",
     "mobile/android/app/src/main/res/values-tr/",
 ];
@@ -164,17 +165,23 @@ const TURKISH_WORDS: &[&str] = &[
     "acikken",
     "acikla",
     "adresleme",
+    "adresleri",
     "agac",
+    "alanlarinin",
     "alinir",
     "altinda",
     "anahtar",
     "anlasma",
+    "aramali",
+    "aramaz",
     "arasinda",
     "artik",
     "asagidaki",
+    "asamaz",
     "ayirma",
     "ayrica",
     "ayrint",
+    "ayrisiyor",
     "bagimli",
     "bagimsiz",
     "baglamak",
@@ -183,10 +190,13 @@ const TURKISH_WORDS: &[&str] = &[
     "baska",
     "bayraga",
     "baytlik",
+    "bekleniyor",
     "belirtir",
     "betigin",
     "birakir",
     "birlikte",
+    "bulunamadi",
+    "bulunmali",
     "butun",
     "buyuk",
     "cagir",
@@ -209,11 +219,18 @@ const TURKISH_WORDS: &[&str] = &[
     "dugum",
     "durum",
     "dusuk",
+    "edemez",
     "edildi",
     "edilebilir",
+    "edilemeli",
+    "edilemez",
     "edilir",
+    "edilmeden",
     "edilmeli",
     "eklenir",
+    "eksik",
+    "emilim",
+    "esigi",
     "gecerken",
     "gecerli",
     "gecersiz",
@@ -224,8 +241,10 @@ const TURKISH_WORDS: &[&str] = &[
     "gerekir",
     "gerekli",
     "girdi",
+    "giris",
     "gizli",
     "gorunur",
+    "gozlemci",
     "guvenl",
     "hangi",
     "herhangi",
@@ -233,21 +252,28 @@ const TURKISH_WORDS: &[&str] = &[
     "hizli",
     "icerik",
     "icin",
+    "ilgisi",
     "iliski",
     "ilki",
     "imzalama",
+    "indeksleri",
     "isaretlemek",
+    "istenmeyen",
     "kademesi",
+    "kafes",
     "kanarya",
     "kanit",
     "kapali",
     "kapisi",
     "kapiyi",
     "kararsiz",
+    "karsilan",
+    "kasitli",
     "katman",
     "kaydi",
     "kayit",
     "kilidi",
+    "kimseyi",
     "kisit",
     "kopyalanmayan",
     "korumaz",
@@ -262,9 +288,11 @@ const TURKISH_WORDS: &[&str] = &[
     "noktasi",
     "okunamad",
     "okunamazsa",
+    "okunmali",
     "olarak",
     "olcul",
     "olcum",
+    "olmadan",
     "olmali",
     "olmasi",
     "olmayan",
@@ -277,10 +305,15 @@ const TURKISH_WORDS: &[&str] = &[
     "ozellik",
     "ozet",
     "parcasi",
+    "pinli",
+    "primitifleri",
     "reddedil",
     "sadece",
+    "saklanmamali",
+    "saniyeler",
     "satir",
     "sayfa",
+    "sekmesi",
     "sessizce",
     "silinen",
     "sinir",
@@ -289,13 +322,22 @@ const TURKISH_WORDS: &[&str] = &[
     "sisirilmis",
     "sonraki",
     "sonrasi",
+    "sonuc",
     "soylemeyen",
+    "stakesiz",
     "surum",
     "surumunde",
     "tamami",
     "tarafindan",
+    "taranmiyor",
+    "tarih",
     "tasima",
+    "tasindi",
+    "tasiyamaz",
+    "tavan",
+    "testleri",
     "tohumunu",
+    "turetilen",
     "turetir",
     "tutulan",
     "tutulur",
@@ -305,8 +347,12 @@ const TURKISH_WORDS: &[&str] = &[
     "uzerinden",
     "uzlasma",
     "uzunlugu",
+    "varsa",
+    "varsayilan",
     "verilir",
+    "yakalamaz",
     "yalniz",
+    "yanilgi",
     "yanlis",
     "yapild",
     "yardimcisi",
@@ -314,7 +360,9 @@ const TURKISH_WORDS: &[&str] = &[
     "yeniden",
     "yerine",
     "yerlesim",
+    "yetkisiz",
     "yukaridaki",
+    "yukle",
     "yurut",
     "zorunlu",
 ];
@@ -587,18 +635,98 @@ fn require_directive_absent(root: &Path) -> Result<(), String> {
     let directive = root.join("THE_BUDLUM_DIREKTIF.md");
     match fs::symlink_metadata(&directive) {
         Ok(_) => Err(String::from(
-            "THE_BUDLUM_DIREKTIF.md is a binding source, but section 0.1.5 requires it to stay outside the repository",
+            "THE_BUDLUM_DIREKTIF.md is a binding source and must stay outside the repository",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "cannot inspect {}: {error}",
-            directive.display()
-        )),
+        Err(error) => Err(format!("cannot inspect {}: {error}", directive.display())),
     }
+}
+
+/// Where workflow, job and step names live.
+const WORKFLOW_DIR: &str = ".github/workflows";
+
+/// Whether a name carries a plan item label such as `(item 7)` or `CI Item 9`.
+fn has_item_label(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.match_indices("item ").any(|(at, _)| {
+        lower
+            .get(at + 5..)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Findings against workflow, job and step names.
+///
+/// A name is what a contributor reads on every check run, so it is held to a
+/// stricter rule than prose: plain ASCII English, no Turkish word (the
+/// `Türkçe` link-label exemption does not apply), and no plan item label.
+///
+/// # Errors
+///
+/// A workflow directory that is missing, unreadable or empty: a name check
+/// over no workflow would report success over nothing.
+fn workflow_name_findings(root: &Path) -> Result<Vec<String>, String> {
+    let dir = root.join(WORKFLOW_DIR);
+    let rd = fs::read_dir(&dir).map_err(|e| format!("cannot read {WORKFLOW_DIR}: {e}"))?;
+    let mut files = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("cannot read an entry of {WORKFLOW_DIR}: {e}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "yml" || x == "yaml") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!(
+            "no workflow file under {WORKFLOW_DIR}; the workflow name check would be vacuous"
+        ));
+    }
+    let mut out = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (lineno, line) in text.lines().enumerate() {
+            let t = line.trim_start();
+            let t = t.strip_prefix("- ").unwrap_or(t);
+            let Some(value) = t.strip_prefix("name:") else {
+                continue;
+            };
+            let value = value.trim().trim_matches(['"', '\'']);
+            let at = lineno + 1;
+            if let Some(c) = value.chars().find(|c| !c.is_ascii()) {
+                out.push(format!(
+                    "{rel}:{at}: non-ASCII character '{c}' in the name `{value}`"
+                ));
+            } else if let Some(word) = turkish_word(&scrub(value)) {
+                out.push(format!(
+                    "{rel}:{at}: Turkish word \"{word}\" in the name `{value}`"
+                ));
+            } else if has_item_label(value) {
+                out.push(format!("{rel}:{at}: plan item label in the name `{value}`"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn run(root: &Path) -> Result<String, String> {
     require_directive_absent(root)?;
+
+    let names = workflow_name_findings(root)?;
+    if !names.is_empty() {
+        return Err(format!(
+            "{} workflow, job or step name(s) are not plain English:\n  {}\n\n  \
+             A name states what the step does, in ASCII English, without a plan item label.",
+            names.len(),
+            names.join("\n  ")
+        ));
+    }
 
     let result = scan(root);
 
@@ -713,6 +841,12 @@ fn build_clean_tree(root: &Path) -> std::io::Result<()> {
     fs::write(
         root.join("README.md"),
         "# Title\n\nPlain English prose, nothing to translate here.\n",
+    )?;
+    let workflows = root.join(WORKFLOW_DIR);
+    fs::create_dir_all(&workflows)?;
+    fs::write(
+        workflows.join("ci.yml"),
+        "name: CI\njobs:\n  build:\n    name: Build\n    steps:\n      - name: Check out\n",
     )?;
     Ok(())
 }
@@ -1304,6 +1438,39 @@ pub fn self_test() -> Result<String, String> {
 
     baseline_canaries(&clean, &tmp)?;
 
+    // Workflow names: a Turkish label, a Turkish word, a plan item label and a
+    // missing workflow directory are each refused.
+    for (tag, body) in [
+        (
+            "wf-label",
+            "name: CI\njobs:\n  a:\n    name: T\u{fc}rk\u{e7}e\n",
+        ),
+        (
+            "wf-word",
+            "name: CI\njobs:\n  a:\n    steps:\n      - name: derleme\n",
+        ),
+        (
+            "wf-item",
+            "name: CI\njobs:\n  a:\n    name: Isolation (CI Item 9)\n",
+        ),
+    ] {
+        if accepts_with(&clean, &tmp, tag, ".github/workflows/extra.yml", body)? {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "canary {tag}: a workflow name that is not plain English passed"
+            ));
+        }
+    }
+    let no_workflows = tmp.join("no-workflows");
+    copy_tree(&clean, &no_workflows).map_err(|e| format!("cannot stage no-workflows: {e}"))?;
+    let _ = fs::remove_dir_all(no_workflows.join(WORKFLOW_DIR));
+    if run(&no_workflows).is_ok() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(String::from(
+            "canary: a tree without a workflow directory passed the name check",
+        ));
+    }
+
     // The vacuity floor must fire, or an empty checkout would pass.
     let empty = tmp.join("empty");
     fs::create_dir_all(&empty).map_err(|e| format!("cannot create empty tree: {e}"))?;
@@ -1320,7 +1487,8 @@ pub fn self_test() -> Result<String, String> {
     Ok(format!(
         "tree-is-english canary OK, {ran} canaries in {} groups (English PASSes, every Turkish \
          character FAILs, diacritic-free Turkish FAILs, README.tr.md and \"Türkçe\" PASS, \
-         baseline exempts, going over the count FAILs, a stale count FAILs, empty tree FAILs).",
+         baseline exempts, going over the count FAILs, a stale count FAILs, a workflow name that \
+         is not plain English FAILs, empty tree FAILs).",
         CANARY_GROUPS.len()
     ))
 }

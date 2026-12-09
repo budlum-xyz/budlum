@@ -249,6 +249,18 @@ const BUDGETS: &[Budget] = &[
         reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
     },
     Budget {
+        file: "crates/budl/src/signer.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "the era handover verifier takes every field of the signed handover message; each argument is part of what is signed, and a struct would hide which one a caller left out",
+    },
+    Budget {
+        file: "src/ldf/keys.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "the ordinary key-era handover applies every field of the signed handover record, each checked against the registry; grouping them would hide which field a caller must supply",
+    },
+    Budget {
         file: "crates/wallet-core/src/transfer.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
@@ -349,6 +361,12 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::nursery",
         count: 1,
         reason: "prost-build output is machine-written; nursery lints on generated doc comments (doc_markdown) are not actionable in OUT_DIR code",
+    },
+    Budget {
+        file: "src/network/proto_conversions.rs",
+        lint: "deprecated",
+        count: 3,
+        reason: "the retired VRF key field stays in the wire schema so the schema stays compatible; the decoder reads it only to refuse a registration that still fills it, and the round-trip and tamper tests exercise the same field",
     },
     Budget {
         file: "src/pollen/data_rights.rs",
@@ -470,42 +488,6 @@ const BUDGETS: &[Budget] = &[
         lint: "clippy::type_complexity",
         count: 1,
         reason: "the scheme registry row (id, lengths, family) mirrors the table format; an alias would add a second name for the same wire shape",
-    },
-    Budget {
-        file: "src/domain/pq_canonical.rs",
-        lint: "clippy::expect_used",
-        count: 2,
-        reason: "canonical fixtures are fixed constants written at authoring time; every adversary-facing read in this module still returns Result, and a fixture that fails to parse is a repository bug the panic should name loudly",
-    },
-    Budget {
-        file: "src/settlement/anchor_ledger.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the embedded anchor ledger parses at construction where there is no Result channel yet; the runtime entries all arrive through the verified emission path that returns errors",
-    },
-    Budget {
-        file: "src/settlement/anchor_production.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the production envelope tuple is fixed by the ceremony format; an alias would name the same shape twice and drift from the format table",
-    },
-    Budget {
-        file: "src/settlement/cold_quorum.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the cold-quorum roster shape (signers, keys, threshold) is fixed by the protocol table; a local alias would be a second definition",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "the reseal fixture constants parse at authoring time; the adversarial path through this module returns Result",
-    },
-    Budget {
-        file: "src/settlement/reseal.rs",
-        lint: "clippy::type_complexity",
-        count: 1,
-        reason: "the reseal envelope tuple mirrors the wire format field for field",
     },
     Budget {
         file: "src/persistence/db.rs",
