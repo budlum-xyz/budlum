@@ -32,7 +32,7 @@
 //!    bind `(epoch, block.parent_view, block.view, block.parent_hash)`. Missing
 //!    skip or NEC proofs fail closed with [`AdapterError::ConsensusRule`].
 //! 4. **Hybrid post-quantum non-downgrade**: every validator carrying a
-//!    non-empty ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature
+//!    non-empty disabled signature profile public key MUST attach a valid disabled signature profile co-signature
 //!    under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! 5. **Dual safety-theorem slashing ([`verify_simplex_slashing`])**: verifies
 //!    either `DoubleNotarize` (two distinct blocks notarized in the same view)
@@ -80,7 +80,7 @@ pub struct SimplexValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable stake weight.
     pub stake_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, ML-DSA-65 co-signatures
+    /// Optional disabled signature profile public key; when non-empty, disabled signature profile co-signatures
     /// under `CROSS_DOMAIN_V1` are mandatory on every vote.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -121,7 +121,7 @@ impl PinnedSimplexCommittee {
         acc
     }
 
-    /// Return the slashable stake weight and whether an ML-DSA-65 key is bound
+    /// Return the slashable stake weight and whether an disabled signature profile key is bound
     /// for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -142,7 +142,7 @@ pub struct SimplexSignature {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is non-empty.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is non-empty.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -490,9 +490,9 @@ fn index_simplex_committee<'a>(
             });
         }
         if !v.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &v.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &v.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: format!("invalid ML-DSA-65 public key in {label}"),
+                    rule: format!("invalid disabled signature profile public key in {label}"),
                 }
             })?;
         }
@@ -526,25 +526,25 @@ fn verify_simplex_sig(
     if pq_pk.is_empty() {
         if !sig.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("{label} carries unexpected ML-DSA-65 signature"),
+                what: format!("{label} carries unexpected disabled signature profile signature"),
             });
         }
         return Ok(false);
     }
     if sig.pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: format!("{label} missing mandatory ML-DSA-65 co-signature"),
+            what: format!("{label} missing mandatory disabled signature profile co-signature"),
         });
     }
     pq::verify(
-        SchemeId::ML_DSA_65,
+        SchemeId::BURNED_0102,
         pq_pk,
         msg,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &sig.pq_sig,
     )
     .map_err(|e| AdapterError::Crypto {
-        what: format!("{label} ML-DSA-65 verification failed: {e}"),
+        what: format!("{label} disabled signature profile verification failed: {e}"),
     })?;
     Ok(true)
 }
@@ -1111,7 +1111,7 @@ impl SimplexBftAdapter {
         }
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1183,7 +1183,7 @@ impl ExternalFinalityAdapter for SimplexBftAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         } else {
             observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         }
@@ -1271,14 +1271,14 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "monad-simplex-1";
 
     struct ValSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         stake: u64,
     }
 
@@ -1286,7 +1286,7 @@ mod tests {
         fn new(seed: u8, stake: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
+                pq: DisabledSignatureProfile::generate(),
                 stake,
             }
         }
@@ -1441,7 +1441,7 @@ mod tests {
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 total_weight: 1_000,
                 slashable: false,
                 ..

@@ -32,7 +32,7 @@
 //!    sibling children) or merge (2 sibling children -> 1 parent) bit-exact
 //!    prefix algebra verification.
 //! 6. **Hybrid post-quantum non-downgrade**: any validator carrying an
-//!    ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature under
+//!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
@@ -82,7 +82,7 @@ pub struct TonValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero validator consensus weight.
     pub weight: u64,
-    /// Optional ML-DSA-65 post-quantum public key enforced on every Catchain
+    /// Optional disabled signature profile post-quantum public key enforced on every Catchain
     /// and key-block rotation vote.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -129,7 +129,7 @@ impl PinnedTonMasterchainAnchor {
         acc
     }
 
-    /// Return the consensus weight and whether an ML-DSA-65 co-signing key is
+    /// Return the consensus weight and whether an disabled signature profile co-signing key is
     /// registered for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -153,7 +153,7 @@ pub struct CatchainSig {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is configured.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -475,9 +475,10 @@ fn validate_validator_set(
             });
         }
         if !v.pq_pubkey.is_empty() {
-            crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &v.pq_pubkey).map_err(
+            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &v.pq_pubkey).map_err(
                 |_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in TON validator set".into(),
+                    rule: "invalid disabled signature profile public key in TON validator set"
+                        .into(),
                 },
             )?;
         }
@@ -532,17 +533,19 @@ fn verify_catchain_quorum(
         } else {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in {what}"),
+                    what: format!(
+                        "missing mandatory disabled signature profile co-signature in {what}"
+                    ),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &v.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 msg,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in {what}"),
+                what: format!("invalid disabled signature profile co-signature in {what}"),
             })?;
         }
         signed = signed.checked_add(u128::from(v.weight)).ok_or_else(|| {
@@ -728,17 +731,19 @@ fn verify_ton_slash_side(
         if !val.pq_pubkey.is_empty() {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in {what}"),
+                    what: format!(
+                        "missing mandatory disabled signature profile co-signature in {what}"
+                    ),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &val.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 msg,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in {what}"),
+                what: format!("invalid disabled signature profile co-signature in {what}"),
             })?;
         }
     }
@@ -756,7 +761,7 @@ fn verify_ton_slash_side(
 /// Returns [`AdapterError`] when the pinned validator set is malformed, the
 /// key-block sequence mismatches or `mc_seqno <= key_block_seqno`, the committed
 /// `(root_hash, file_hash)` pairs are zero or identical, any signature fails
-/// Ed25519 or mandatory ML-DSA-65 verification, or no validator signed both sides.
+/// Ed25519 or mandatory disabled signature profile verification, or no validator signed both sides.
 pub fn verify_ton_catchain_equivocation(
     network: &str,
     pinned: &PinnedTonMasterchainAnchor,
@@ -1116,7 +1121,7 @@ impl TonCatchainAdapter {
             .max(1);
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1173,7 +1178,7 @@ impl ExternalFinalityAdapter for TonCatchainAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1237,11 +1242,11 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     struct TonTestKey {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         weight: u64,
     }
 
@@ -1249,7 +1254,7 @@ mod tests {
         fn new(seed: u8, weight: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
+                pq: DisabledSignatureProfile::generate(),
                 weight,
             }
         }
@@ -1397,7 +1402,10 @@ mod tests {
         assert_eq!(att.attested_tx_root, Some([0x52; 32]));
         assert_eq!(att.attested_event_root, Some([0x53; 32]));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         let report = admit(&adapter, &policy);
         assert!(
@@ -1443,7 +1451,7 @@ mod tests {
         ));
         bundle.target_shard.as_mut().unwrap().topology_step = orig_tr;
 
-        // 3. Stripping ML-DSA-65 co-signature from key-block rotation vote fails closed.
+        // 3. Stripping disabled signature profile co-signature from key-block rotation vote fails closed.
         let saved_pq = std::mem::take(&mut bundle.rotations[0].prev_committee_sigs[0].pq_sig);
         ev.payload = encode_ton_evidence(&bundle).unwrap();
         assert!(matches!(
@@ -1538,7 +1546,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
             1
         );
 

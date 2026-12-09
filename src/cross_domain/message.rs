@@ -433,9 +433,7 @@ pub fn register_relayed_cross_domain_on_state(
             .domains
             .observed(message.source_domain)
             .quantum_class()
-            .unwrap_or_else(|| {
-                crate::settlement::pq_anchor::domain_quantum_class(&source_domain.kind)
-            }),
+            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
     );
     if message.source_quantum_class != derived {
         return Err(format!(
@@ -695,6 +693,9 @@ mod tests {
                     sequence: 0,
                     producer: None,
                     state_updates: std::collections::BTreeMap::new(),
+                    hub_echo: None,
+                    echo_opening: None,
+                    delivered: Vec::new(),
                 },
                 1,
             )
