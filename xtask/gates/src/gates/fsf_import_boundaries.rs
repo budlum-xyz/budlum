@@ -91,7 +91,7 @@ const CONTROLLED: &[ControlledProject] = &[
         name: "Monero Core",
         terms: &["monero"],
         boundary: Boundary::ReviewFirst,
-        reason: "privacy-crypto research needs a BPQS-like review bar before code exists here",
+        reason: "privacy-crypto research needs a BUDL-like review bar before code exists here",
     },
     ControlledProject {
         name: "Ricochet",

@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// Roots holding shipped code.
-const SCAN_ROOTS: &[&str] = &["src", "crates", "budzero", "bud/src"];
+const SCAN_ROOTS: &[&str] = &["src", "crates", "budzero"];
 
 /// The allow list.
 const ALLOWLIST: &str = "docs/pq/classical_allowlist.toml";
@@ -300,7 +300,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     let list = std::fs::read_to_string(root.join(ALLOWLIST))
         .map_err(|e| format!("cannot read {ALLOWLIST}: {e}"))?;
     let (baseline, entries) = parse_allowlist(&list)?;
-    let files = super::pq_scan::rust_files(root, SCAN_ROOTS);
+    let files = super::pq_scan::rust_files(root, SCAN_ROOTS)?;
     if files.len() < 100 {
         return Err(format!(
             "only {} source files found under the scan roots; the gate would be vacuous",

@@ -120,8 +120,8 @@ const BASELINE: &[&str] = &[
     // bound that makes its index unreachable at runtime, cited beside it.
     "src/bin/budlum-domain-producer.rs", // "one BLS seed per member is required" above the loop: index < members.len() <= bls_seeds.len()
     "src/bin/budlum-indexer.rs", // serde_json string-key indexing on Value never panics: objects insert, anything else reads null
-    "src/consensus/filiz.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
-    "src/consensus/handoff.rs", // binary_search Ok(at) is an index the Vec contains
+    "src/consensus/hash_chain_election.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
+    "src/consensus/handoff.rs",             // binary_search Ok(at) is an index the Vec contains
     "src/cross_domain/evm/outbound.rs", // w is [u8; 32] from word(); [..24] and [24..] split a fixed word
     "src/cross_domain/external/evm_hybrid.rs", // word is a local [u8; 32]; [24..] writes into that fixed word
     "src/crypto/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN
@@ -132,6 +132,14 @@ const BASELINE: &[&str] = &[
     "src/settlement/app_binding.rs",  // "origin.len() <= 32" guard in origin_emitter
     "src/persistence/db.rs",          // &[1u8][..] is a one-byte literal
     "src/storage/key_package.rs", // "bytes.len() < 64" guard above; [..32] and [32..64] split the first 64
+    // The RFC 8554 codec: every slice is bounded by a length check against
+    // the parameter set before it is cut.
+    "src/crypto/lms/ots.rs", // "sig.len() != expected.signature_len()" guard above every cut; coef reads i*w/8 < N+2 for i < (N+2)*8/w
+    "src/crypto/lms/tree.rs", // "bytes.len() != PUBLIC_KEY_LEN" and "sig.len() != expected_len" guards; nodes is vec![_; 2*leaves] and r < leaves
+    // Test modules declared `#[cfg(test)] mod tests;` in their parent: a
+    // panicking index there is a failing test, never a node.
+    "src/crypto/lms/tests.rs", // #[cfg(test)] mod tests; in src/crypto/lms/mod.rs
+    "src/ldf/tests.rs",        // #[cfg(test)] pub(crate) mod tests; in src/ldf/mod.rs
 ];
 
 /// Strip every `#[cfg(test)]` item. A body-less item (`use`, `mod tests;`)

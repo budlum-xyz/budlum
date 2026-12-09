@@ -66,10 +66,6 @@ fn tags_under(root: &Path, exclude: Option<&str>) -> Result<BTreeSet<String>, St
         }
         scan_dir(root, &base, exclude, &mut tags)?;
     }
-    let legacy_bud = root.join("bud");
-    if legacy_bud.is_dir() {
-        scan_dir(root, &legacy_bud, exclude, &mut tags)?;
-    }
     Ok(tags)
 }
 
@@ -111,11 +107,9 @@ fn scan_dir(
 /// `"BDLM_[A-Z0-9_]+"` and `"BUDLUM_[A-Z0-9_]+"` literals, de-quoted.
 ///
 /// The scanner used to pair every `"` with the next `"` and skip the span
-/// between them. A character literal `'"'` (a quote-tracking parser has one,
-/// `bud/src/bud_format_container.rs:71`) flipped that pairing for the rest
-/// of the file, so every tag after it sat inside a span the scanner treated
-/// as "between strings" and was never seen: two tags in that file, one of
-/// them `BDLM_CONTENT_V1`. The scanner now looks for the tag shape directly
+/// between them. A character literal `'"'` (a quote-tracking parser has one)
+/// flipped that pairing for the rest of the file, so every tag after it sat
+/// inside a span the scanner treated as "between strings" and was never seen. The scanner now looks for the tag shape directly
 /// at each `"` instead of trusting quote parity: a tag is a `"`, the prefix,
 /// the body characters, and a closing `"`. It cannot lose sync because it
 /// never skips ahead further than one literal it has fully recognised.
@@ -200,7 +194,6 @@ pub fn self_test() -> Result<String, String> {
         "src/crypto",
         "budzero",
         "crates/wallet-core/src",
-        "bud/src",
         "mobile/core/src",
     ] {
         fs::create_dir_all(tmp.join(d)).map_err(|e| format!("cannot create fixture dir: {e}"))?;
@@ -261,22 +254,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    // A tag under `bud/` must be seen too: the B.U.D. workspace was
-    // exempted as "having its own gates", and it has none for this.
     fs::remove_file(tmp.join("crates/wallet-core/src/lib.rs")).map_err(|e| e.to_string())?;
-    fs::write(
-        tmp.join("bud/src/lib.rs"),
-        "const D: &[u8] = b\"BDLM_BUD_UNLISTED_V1\";\n",
-    )
-    .map_err(|e| e.to_string())?;
-    if run(&tmp).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "self-test: tag under bud/ was not seen (workspace blind spot)",
-        ));
-    }
-
-    fs::remove_file(tmp.join("bud/src/lib.rs")).map_err(|e| e.to_string())?;
 
     // A tag under `mobile/` must be seen: the phone signs under it and the
     // node verifies it, so it is a node domain like any other.

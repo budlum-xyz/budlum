@@ -385,8 +385,7 @@ fn is_wired(run_content: &[String], name: &str) -> bool {
 
 /// # Errors
 ///
-/// Scripts that no workflow invokes, or a root that contains no gate scripts
-/// at all.
+/// Scripts that no workflow invokes, or a root with no workflow directory.
 pub fn run(root: &Path) -> Result<String, String> {
     let workflows = root.join(".github/workflows");
     if !workflows.is_dir() {
@@ -413,16 +412,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
-    // Guard against the gate silently passing on an empty or misnamed tree:
-    // a missing scripts directory means the wrong root, while a present but
-    // empty one is the correct end state of the Rust migration.
+    // The wrong-root guard is the workflow directory above. With no shell gate
+    // left, the scripts directory is empty or gone, and both are the end state
+    // of the Rust migration.
     if !found_any {
-        if !scripts_dir.is_dir() {
-            return Err(format!(
-                "no scripts directory at {} - wrong root?",
-                scripts_dir.display()
-            ));
-        }
         return Ok(String::from(
             "Gate wiring OK: no scripts/check-*.sh remain - every gate is a Rust \
              module in xtask/gates.",
@@ -538,7 +531,35 @@ pub fn self_test() -> Result<String, String> {
         "self-test: a tree with no shell gates was rejected",
     )?;
 
+    // A tree without the scripts directory is the same end state, and a root
+    // without workflows is the wrong root.
+    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-wired-absent")?;
+    let outcome = absent_directory_canaries(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome?;
+
     Ok(String::from(
-        "Gate wiring self-test OK (wired PASS, orphan FAIL, heredoc FAIL, empty tree PASS).",
+        "Gate wiring self-test OK (wired PASS, orphan FAIL, heredoc FAIL, empty tree PASS, \
+         no scripts directory PASS, no workflow directory FAIL).",
     ))
+}
+
+/// The two directory cases: no scripts directory passes, no workflow directory fails.
+fn absent_directory_canaries(dir: &Path) -> Result<(), String> {
+    if run(dir).is_ok() {
+        return Err(String::from(
+            "self-test: a root with no workflow directory passed",
+        ));
+    }
+    let workflows = dir.join(".github/workflows");
+    std::fs::create_dir_all(&workflows)
+        .map_err(|e| format!("cannot create {}: {e}", workflows.display()))?;
+    std::fs::write(
+        workflows.join("ci.yml"),
+        "jobs:\n  example:\n    steps:\n      - run: echo hi\n",
+    )
+    .map_err(|e| format!("cannot write the fixture workflow: {e}"))?;
+    run(dir)
+        .map(|_| ())
+        .map_err(|e| format!("self-test: a tree with no scripts directory was rejected: {e}"))
 }

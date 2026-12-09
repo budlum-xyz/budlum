@@ -7,17 +7,26 @@
 //!   3. every workflow `toolchain:` agrees with the pin;
 //!   4. the Dockerfile copies `rust-toolchain.toml` into the build context;
 //!   5. the builder stage runs `rustc --version` to prove the pin in-image;
-//!   6. the files exist at all (no vacuous pass).
+//!   6. the files exist at all (no vacuous pass);
+//!   7. a nested workspace's own `rust-toolchain.toml` (`budzero/`) pins the
+//!      same channel as the root file, so the root stays the single source.
 
 use std::path::Path;
 
+/// Nested workspaces that carry their own toolchain file for standalone builds.
+const NESTED_TOOLCHAIN_FILES: &[&str] = &["budzero/rust-toolchain.toml"];
+
 /// `channel = "1.97.1"` -> `1.97.1`.
 fn pinned_channel(root: &Path) -> Result<String, String> {
-    let f = root.join("rust-toolchain.toml");
+    channel_of(&root.join("rust-toolchain.toml"))
+}
+
+/// The `channel` of one toolchain file.
+fn channel_of(f: &Path) -> Result<String, String> {
     if !f.is_file() {
         return Err(format!("no rust-toolchain.toml at {}", f.display()));
     }
-    let text = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(f).map_err(|e| e.to_string())?;
     text.lines()
         .find_map(|l| {
             let t = l.trim_start();
@@ -143,6 +152,18 @@ fn workflow_versions(root: &Path) -> Result<Vec<String>, String> {
 /// Returns a finding when any of the six pin claims is violated.
 pub fn run(root: &Path) -> Result<String, String> {
     let pinned = pinned_channel(root)?;
+    for nested in NESTED_TOOLCHAIN_FILES {
+        let path = root.join(nested);
+        if path.exists() {
+            let channel = channel_of(&path)?;
+            if channel != pinned {
+                return Err(format!(
+                    "{nested} pins {channel} but rust-toolchain.toml pins {pinned}; \
+                     the root file is the single source and the nested copy must equal it"
+                ));
+            }
+        }
+    }
     let tag = dockerfile_tag_version(root)?;
     if tag != pinned {
         return Err(format!(
@@ -323,6 +344,21 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
+    let nested = tmp.join("nested");
+    build_fixture(&nested, good_from, good_copy, good_check, "1.97.1")?;
+    std::fs::create_dir_all(nested.join("budzero")).map_err(|e| e.to_string())?;
+    std::fs::write(
+        nested.join("budzero/rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.88.0\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    if run(&nested).is_ok() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(String::from(
+            "canary: a nested toolchain file that disagrees with the root was accepted",
+        ));
+    }
+
     let good = tmp.join("good");
     build_fixture(&good, good_from, good_copy, good_check, "1.97.1")?;
     if run(&good).is_err() {
@@ -332,7 +368,7 @@ pub fn self_test() -> Result<String, String> {
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(String::from(
-        "docker toolchain gate self-test OK: version drift, a missing digest, a divergent workflow, an uncopied pin, a missing in-image check and a missing Dockerfile are all rejected; a consistent tree passes.",
+        "docker toolchain gate self-test OK: version drift, a missing digest, a divergent workflow, an uncopied pin, a missing in-image check, a missing Dockerfile and a nested toolchain file that disagrees with the root are all rejected; a consistent tree passes.",
     ))
 }
 
