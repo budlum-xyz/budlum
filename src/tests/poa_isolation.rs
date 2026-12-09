@@ -543,7 +543,7 @@ mod poa_compliance_gate {
                 reason_hash: [9u8; 32],
             });
         }
-        let (block, _) = live
+        let block = live
             .produce_block(addr(0x90))
             .expect("block produced with queued PoA compliance freeze");
         follower

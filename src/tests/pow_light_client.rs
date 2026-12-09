@@ -95,6 +95,9 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
         sequence: 0,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
 
     let (first, first_hash) = mine_header(
@@ -108,6 +111,7 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
             timestamp_ms: 1_000,
             nonce: 0,
             difficulty_bits: 4,
+            hub_echo: None,
         },
     );
     commitment.domain_block_hash = first_hash;
@@ -122,6 +126,7 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
             timestamp_ms: 1_001,
             nonce: 0,
             difficulty_bits: 4,
+            hub_echo: None,
         },
     );
     let (third, _) = mine_header(
@@ -135,6 +140,7 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
             timestamp_ms: 1_002,
             nonce: 0,
             difficulty_bits: 4,
+            hub_echo: None,
         },
     );
     let proof = FinalityProof::PoWHeaderChain {
@@ -234,6 +240,7 @@ fn pow_fixture_for(
                 timestamp_ms: 1_000 + u128::from(height),
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         parent = hash;
@@ -285,6 +292,9 @@ fn commitment_for_window(
         sequence: target.height - 1,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
     (commitment, proof)
 }

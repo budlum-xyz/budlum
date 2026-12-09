@@ -423,29 +423,32 @@ fn key_save_narrows_existing_wide_permissions() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
-/// The PQ verification facade names the scheme explicitly and refuses
-/// an empty FIPS 204 context before looking at any key or signature.
+/// The PQ facade applies context policy first, then rejects the burned wire ID
+/// before interpreting any key or signature bytes.
 #[test]
-fn pq_verify_requires_context_and_explicit_scheme() {
+fn pq_verify_rejects_burned_profile_and_requires_context() {
     use crate::crypto::pq::{verify, PqError};
     use crate::crypto::scheme::SchemeId;
-    let err = verify(SchemeId::ML_DSA_65, &[0u8; 1952], b"m", b"", &[0u8; 3309]).unwrap_err();
-    assert_eq!(err, PqError::EmptyContext);
+
+    assert_eq!(
+        verify(SchemeId::BURNED_0102, &[], b"m", b"", &[]),
+        Err(PqError::EmptyContext)
+    );
     let long = vec![7u8; 256];
-    assert!(matches!(
-        verify(SchemeId::ML_DSA_65, &[0u8; 1952], b"m", &long, &[0u8; 3309]),
+    assert_eq!(
+        verify(SchemeId::BURNED_0102, &[], b"m", &long, &[]),
         Err(PqError::ContextTooLong(256))
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         verify(
-            SchemeId::ML_DSA_65,
-            &[0u8; 10],
+            SchemeId::BURNED_0102,
+            &[],
             b"m",
             crate::crypto::ctx::TX_V7,
-            &[0u8; 3309]
+            &[]
         ),
-        Err(PqError::PublicKeyLength { .. })
-    ));
+        Err(PqError::UnknownScheme(SchemeId::BURNED_0102))
+    );
 }
 
 /// The light client's next-checkpoint query is a closed form, so a
