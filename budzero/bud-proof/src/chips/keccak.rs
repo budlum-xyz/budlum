@@ -7,11 +7,18 @@
 //!
 //! The chip proves that the final-round row of each block equals Keccak-f applied to the
 //! preimage of its first row. Binding those two to the rest of a statement (the XOF of
-//! ExpandA, the message hash `mu`) is the job of the AIR that embeds the chip (
-//!); `input_state` and `output_state` read them back from a trace for that.
+//! ExpandA, the message hash `mu`) is the job of the AIR that embeds the chip;
+//! `input_state` and `output_state` read them back from a trace for that.
+//!
+//! The only proof this module hands out is the bound one ([`prove_bound_keccak_f`],
+//! [`verify_bound_keccak_f`]): every input and output state is committed in the proof
+//! and the verifier checks it against the exact pairs it was asked about. A chip proof
+//! without those commitments says only that some permutations were run, and a verifier
+//! that accepts it gives confidence nothing earned, so there is none. This is the single
+//! definition of the Keccak chip; no other crate keeps a copy.
 
 use crate::plonky3_prover::{
-    prove_chip, prove_chip_with_preprocessed, verify_chip, verify_chip_with_preprocessed, ChipProof,
+    prove_chip_with_preprocessed, verify_chip_with_preprocessed, ChipProof,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
@@ -44,11 +51,6 @@ pub enum KeccakChipError {
     ShapeMismatch,
     /// The proof did not verify.
     Rejected(String),
-    /// The proof verified, but it is not bound to what the caller asked it to
-    /// prove: the chip AIR exposes no public inputs, so a proof of any batch of
-    /// permutations stands beside any statement list. Refusing is the only
-    /// honest answer until the binding exists.
-    UnboundProof,
 }
 
 /// Builds the trace of the given permutation inputs (state words in the standard
@@ -142,17 +144,6 @@ mod cols {
             A_PRIME_PRIME + (y * 5 + x) * U64_LIMBS + limb
         }
     }
-}
-
-/// Proves the given permutations with the BudZero STARK parameters.
-pub fn prove_keccak_f(inputs: &[[u64; 25]]) -> Result<ChipProof, KeccakChipError> {
-    let trace = keccak_f_trace(inputs)?;
-    Ok(prove_chip(&KeccakAir {}, trace, &[]))
-}
-
-/// Verifies a Keccak-f chip proof.
-pub fn verify_keccak_f(proof: &ChipProof) -> Result<(), KeccakChipError> {
-    verify_chip(&KeccakAir {}, proof, &[]).map_err(KeccakChipError::Rejected)
 }
 
 /// Packed 32-bit state words per 1600-bit Keccak state (two per 64-bit lane).
@@ -389,12 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_verifies() {
-        let proof = prove_keccak_f(&[sample(1), sample(2)]).expect("prove");
-        verify_keccak_f(&proof).expect("verify");
-    }
-
-    #[test]
     fn a_tampered_output_is_refused() {
         let inputs = [sample(3)];
         let mut trace = keccak_f_trace(&inputs).expect("trace");
@@ -403,11 +388,13 @@ mod tests {
         let width = COLUMNS;
         let cell = &mut trace.values[row * width + column];
         *cell += Goldilocks::new(1);
-        let proof = std::panic::catch_unwind(|| prove_chip(&KeccakAir {}, trace, &[]));
+        let proof = std::panic::catch_unwind(|| {
+            crate::plonky3_prover::prove_chip(&KeccakAir {}, trace, &[])
+        });
         // A debug build refuses to prove an unsatisfied trace (panic); a release build
         // proves it and the verifier must refuse.
         if let Ok(proof) = proof {
-            assert!(verify_keccak_f(&proof).is_err());
+            assert!(crate::plonky3_prover::verify_chip(&KeccakAir {}, &proof, &[]).is_err());
         }
     }
 
