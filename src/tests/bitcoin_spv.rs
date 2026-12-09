@@ -1486,7 +1486,7 @@ fn unix_seconds_live_policy_clock_advances_from_accepted_attestation_timestamps(
 }
 
 // ---------------------------------------------------------------------------
-// B-10206: exact 256-bit chainwork must fail closed on overflow instead of
+// Exact 256-bit chainwork must fail closed on overflow instead of
 // saturating at `ChainWork256::MAX`. A saturated total makes every later
 // `cumulative_work` compare equal, so the "strictly more work than the pinned
 // anchor" invariant stops separating a real header batch from an empty one and

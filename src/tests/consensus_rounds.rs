@@ -28,7 +28,7 @@ mod consensus_round_tests {
     use crate::core::block::Block;
     use crate::crypto::primitives::ValidatorKeys;
 
-    /// A state holding exactly one fully consensus-ready validator (real VRF,
+    /// A state holding exactly one fully consensus-ready validator (real leader chain,
     /// BLS + `PoP` and PQ keys), so validation reaches the round logic instead of
     /// failing at the key checks.
     fn ready_validator_state(keys: &ValidatorKeys) -> (AccountState, Address) {
@@ -38,7 +38,8 @@ mod consensus_round_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+            validator.leader_election =
+                Some(keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID));
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys
@@ -381,7 +382,7 @@ mod consensus_round_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        // A real VRF so validation reaches the evidence checks behind it.
+        // A real election proof so validation reaches the evidence checks behind it.
         let seed = engine
             .calculate_seed_with_chain(
                 block.chain_id,
@@ -391,11 +392,26 @@ mod consensus_round_tests {
                 std::slice::from_ref(&parent),
             )
             .expect("seed derivation succeeds");
-        let (vrf_io, vrf_proof, _) = keys
-            .vrf_key
-            .vrf_sign(schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed));
-        block.vrf_output = vrf_io.to_preout().to_bytes().to_vec();
-        block.vrf_proof = vrf_proof.to_bytes().to_vec();
+        let remaining = state
+            .get_validator(&address)
+            .and_then(|v| v.leader_election.as_ref())
+            .and_then(|r| r.at_epoch(block.epoch))
+            .expect("fixture validator has an active leader chain")
+            .remaining();
+        let reveal = keys
+            .leader_chain(block.chain_id)
+            .expect("leader chain")
+            .reveal_for_remaining(remaining)
+            .expect("reveal");
+        block.eligibility_output = crate::consensus::hash_chain_election::eligibility_output(
+            &address.0,
+            &reveal,
+            &seed,
+            block.chain_id,
+            block.slot,
+        )
+        .to_vec();
+        block.eligibility_proof = reveal.to_vec();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -450,20 +466,22 @@ mod consensus_round_tests {
         }
     }
 
-    /// once a Filiz Chain is active, the block's election proof is
+    /// once a election chain is active, the block's election proof is
     /// the reveal opening it and the output is that reveal's eligibility
     /// value; a reveal that opens nothing is refused before the threshold.
     #[test]
-    fn pos_validate_reads_a_filiz_reveal_once_the_chain_is_active() {
-        use crate::consensus::filiz::{eligibility_output, FilizChain, FilizRegistration};
+    fn pos_validate_reads_a_election_reveal_once_the_chain_is_active() {
+        use crate::consensus::hash_chain_election::{
+            eligibility_output, ElectionChain, ElectionRegistration,
+        };
         let keys = ValidatorKeys::generate().unwrap();
         let (mut state, address) = ready_validator_state(&keys);
-        let chain = FilizChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();
-        let mut registration = FilizRegistration::default();
+        let chain = ElectionChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();
+        let mut registration = ElectionRegistration::default();
         registration
             .register(address.0, chain.commitment(), chain.length(), 0)
             .unwrap();
-        state.get_validator_mut(&address).unwrap().filiz = Some(registration);
+        state.get_validator_mut(&address).unwrap().leader_election = Some(registration);
         let engine = PoSEngine::new(
             PoSConfig {
                 min_stake: 1,
@@ -478,10 +496,10 @@ mod consensus_round_tests {
         genesis.hash = genesis.calculate_hash();
         let mut first = Block::new(1, genesis.hash.clone(), vec![]);
         // Epoch 1 is the randomness window epoch 3 reads, and a source block
-        // above genesis must carry the VRF transcript of its producer.
+        // above genesis must carry the eligibility transcript of its producer.
         first.producer = Some(address);
-        first.vrf_output = [0x11; 32].to_vec();
-        first.vrf_proof = vec![0x22];
+        first.eligibility_output = [0x11; 32].to_vec();
+        first.eligibility_proof = vec![0x22];
         first.hash = first.calculate_hash();
         let parents = vec![genesis, first];
         let parent = parents[1].clone();
@@ -496,9 +514,9 @@ mod consensus_round_tests {
             let seed = engine
                 .calculate_seed_with_chain(block.chain_id, 3, 3, 0, &parents)
                 .expect("seed derivation succeeds");
-            block.vrf_output =
+            block.eligibility_output =
                 eligibility_output(&address.0, &reveal, &seed, block.chain_id, 3).to_vec();
-            block.vrf_proof = reveal.to_vec();
+            block.eligibility_proof = reveal.to_vec();
             block.sign(&keys.sig_key);
             block
         };
@@ -506,7 +524,7 @@ mod consensus_round_tests {
         let honest = build(chain.next_reveal().unwrap());
         if let Err(error) = engine.validate_block(&honest, &parents, &state) {
             assert!(
-                !error.0.contains("Filiz") && !error.0.contains("VRF proof"),
+                !error.0.contains("Election") && !error.0.contains("VRF proof"),
                 "an honest reveal must pass the election check, got: {error:?}"
             );
         }
@@ -516,7 +534,7 @@ mod consensus_round_tests {
             .validate_block(&forged, &parents, &state)
             .expect_err("a reveal that opens nothing must be refused");
         assert!(
-            error.0.contains("Filiz reveal does not open"),
+            error.0.contains("Election reveal does not open"),
             "got: {error:?}"
         );
     }
@@ -791,7 +809,8 @@ mod round_determinism_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+            validator.leader_election =
+                Some(keys.genesis_leader_registration(crate::core::transaction::DEFAULT_CHAIN_ID));
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.pq_public_key = keys

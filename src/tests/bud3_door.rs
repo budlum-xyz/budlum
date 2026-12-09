@@ -1843,7 +1843,6 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         replay_nonce_root: [5u8; 32],
         proposer: None,
         settlement_finality_root: [6u8; 32],
-        storage_root: None,
         ai_root: None,
         identity_root: None,
         checkpoint_height: 10,
@@ -1855,6 +1854,16 @@ fn testnet_sealed_field_native_remote_view_and_blind_compute_stays_closed() {
         proven_height: 10,
         ulp_domains_root: None,
         finality_certificate_root: None,
+        bud_root: [0u8; 32],
+        module_tree_root: [0u8; 32],
+        ldf_root: None,
+        prev_ldf_root: None,
+        final_height: 0,
+        finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+        lane_set_roots: None,
+        deep_lock_digest: None,
+        echo_root: None,
+        sidecar_hash: None,
     };
     acct_state.global_header_summary = header.calculate_hash_bytes();
     let checkpoint = VerifiedCheckpoint {

@@ -491,12 +491,14 @@ fn bridge_e2e_lock_mint_burn_unlock() {
     let op1 = addr(0x41);
     let op2 = addr(0x42);
     for (id, op) in [(1u32, op1), (2u32, op2)] {
+        // Six confirmations: the depth at which a work-finalized row admits
+        // value under the strict testnet guard.
         let mut d = default_domain(
             id,
             ConsensusKind::PoW,
             TESTNET_CHAIN_ID,
             POW_HEADER_CHAIN_ADAPTER,
-            1,
+            6,
         );
         d.operator = Some(op);
         d.bridge_enabled = true;
@@ -524,6 +526,23 @@ fn bridge_e2e_lock_mint_burn_unlock() {
                 ConsensusKind::PoW,
             ))
             .expect("insert committed tip");
+    }
+    // The testnet guard is strict from genesis: a bridge flow needs the
+    // ceiling a governance vote installs for each domain it touches.
+    for id in [1u32, 2u32] {
+        crate::cross_domain::bridge_tx::install_bridge_ceiling(
+            &mut bc.state,
+            id,
+            crate::cross_domain::economic_guard::DomainCeilingPolicy {
+                backing: crate::cross_domain::external::spec::SecurityBacking::Work {
+                    difficulty_bits: 1,
+                },
+                work_window_cap_atoms: 1_000_000,
+                min_work_difficulty_bits: 1,
+                ..Default::default()
+            },
+        )
+        .expect("install the voted bridge ceiling");
     }
 
     let asset = AssetId::for_domain(1, &[0x77; 32]);
