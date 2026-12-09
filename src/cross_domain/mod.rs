@@ -17,7 +17,7 @@ pub use bridge_relayer::{BridgeRelayerPipeline, PipelineError};
 pub use chain_adapter::{AdapterError, AdapterRegistry, ChainAdapter};
 pub use economic_guard::{
     BridgeEconomicGuard, ContradictionEvidence, ContradictionOutcome, DomainCeilingPolicy,
-    DomainEconomicRecord, DomainGuardStatus, EconomicGuardError, GuardedExternalAdapter,
+    DomainEconomicRecord, DomainGuardStatus, EconomicGuardError,
 };
 pub use event_bus::{
     event_bus_payload_hash, evm_event_topic0, CallbackInvocation, EventBusError,
