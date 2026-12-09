@@ -1,11 +1,11 @@
-//! B.U.D. 3.0 storage fees are priced strictly from physical bytes.
+//! B.U.D. storage fees are priced strictly from physical bytes.
 //!
 //! Every stored object pays from `user_physical_bytes` (`object_bytes * redundancy`)
 //! via integer ceiling division (`div_ceil`) over `2^30 * 365`, subject to the
 //! `0.001 BUD` (`1_000` base units) minimum fee, with `95%` credited to the
 //! Custody Endowment and `5%` credited to the upload gateway. The legacy
 //! `held_bytes == 0` exemption file must remain deleted, and no
-//! B.U.D. 3.0 storage fee path may use floating-point arithmetic or return a
+//! B.U.D. storage fee path may use floating-point arithmetic or return a
 //! zero-fee exemption.
 
 use std::fmt::Write as _;
@@ -39,7 +39,7 @@ fn strip_line_comments(src: &str) -> String {
     out
 }
 
-/// Run the `bud3-fee-uses-physical-bytes` gate against `root`.
+/// Run the `bud-fee-uses-physical-bytes` gate against `root`.
 ///
 /// # Errors
 ///
@@ -55,8 +55,8 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    let fees_raw = read_rel(root, "src/storage/bud3/fees.rs")?;
-    let registry_raw = read_rel(root, "src/storage/bud3/registry.rs")?;
+    let fees_raw = read_rel(root, "src/bud/fees.rs")?;
+    let registry_raw = read_rel(root, "src/bud/registry.rs")?;
     let fees_prod = strip_line_comments(strip_cfg_test(&fees_raw));
     let registry_prod = strip_line_comments(strip_cfg_test(&registry_raw));
 
@@ -79,21 +79,21 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !fees_prod.contains(token) {
             problems.push(format!(
-                "`src/storage/bud3/fees.rs` is missing required pricing symbol `{token}`."
+                "`src/bud/fees.rs` is missing required pricing symbol `{token}`."
             ));
         }
     }
 
     if !fees_prod.contains("9_500") || !fees_prod.contains("500") {
         problems.push(String::from(
-            "`src/storage/bud3/fees.rs` must pin the 95% / 5% Custody Endowment / gateway split (`9_500` / `500` bps).",
+            "`src/bud/fees.rs` must pin the 95% / 5% Custody Endowment / gateway split (`9_500` / `500` bps).",
         ));
     }
 
     for float_tok in ["f32", "f64"] {
         if fees_prod.contains(float_tok) {
             problems.push(format!(
-                "`src/storage/bud3/fees.rs` contains floating-point type `{float_tok}` in consensus pricing code."
+                "`src/bud/fees.rs` contains floating-point type `{float_tok}` in consensus pricing code."
             ));
         }
     }
@@ -101,26 +101,26 @@ pub fn run(root: &Path) -> Result<String, String> {
     for banned in ["ContentRegime", "held_bytes_for", "RentBasis::None"] {
         if fees_prod.contains(banned) || registry_prod.contains(banned) {
             problems.push(format!(
-                "legacy zero-rent symbol `{banned}` reappeared in `src/storage/bud3/`."
+                "legacy zero-rent symbol `{banned}` reappeared in `src/bud/`."
             ));
         }
     }
 
     for wired in [
-        "FeeRecord::from_placed_shares",
+        "FeeRecord::from_rule",
         "storage_fee_for_epochs",
         "renewal_fee_epochs",
         "split_storage_fee",
     ] {
         if !registry_prod.contains(wired) {
             problems.push(format!(
-                "`src/storage/bud3/registry.rs` does not call `{wired}` on registration/renewal."
+                "`src/bud/registry.rs` does not call `{wired}` on registration/renewal."
             ));
         }
     }
 
     if !problems.is_empty() {
-        let mut msg = String::from("bud3-fee-uses-physical-bytes failed:\n");
+        let mut msg = String::from("bud-fee-uses-physical-bytes failed:\n");
         for p in &problems {
             let _ = writeln!(msg, "  - {p}");
         }
@@ -128,7 +128,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud3-fee-uses-physical-bytes OK: physical-byte ceiling formula, 0.001 BUD floor, 95/5 split, and registry wiring verified.",
+        "bud-fee-uses-physical-bytes OK: physical-byte ceiling formula, 0.001 BUD floor, 95/5 split, and registry wiring verified.",
     ))
 }
 
@@ -138,7 +138,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 ///
 /// Returns an error if any canary fails to trigger or clean tree fails.
 pub fn self_test() -> Result<String, String> {
-    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud3-fee-physical")?;
+    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud-fee-physical")?;
     let result = (|| {
         let put = |rel: &str, body: &str| -> Result<(), String> {
             let p = dir.join(rel);
@@ -165,14 +165,14 @@ pub fn replace_object_refund() {}
 ";
         let clean_reg = "\
 pub fn reg() {
-    let _ = FeeRecord::from_placed_shares();
+    let _ = FeeRecord::from_rule();
     let _ = storage_fee_for_epochs();
     let _ = renewal_fee_epochs();
     let _ = split_storage_fee();
 }
 ";
-        put("src/storage/bud3/fees.rs", clean_fees)?;
-        put("src/storage/bud3/registry.rs", clean_reg)?;
+        put("src/bud/fees.rs", clean_fees)?;
+        put("src/bud/registry.rs", clean_reg)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         // Canary 1: resurrecting the deleted zero-held-bytes file must fail.
@@ -187,7 +187,7 @@ pub fn reg() {
 
         // Canary 2: float in fees.rs must fail.
         put(
-            "src/storage/bud3/fees.rs",
+            "src/bud/fees.rs",
             &format!("{clean_fees}\npub fn bad() -> f64 {{ 0.0 }}\n"),
         )?;
         if run(&dir).is_ok() {
@@ -196,7 +196,7 @@ pub fn reg() {
 
         // Canary 3: dropping div_ceil must fail.
         put(
-            "src/storage/bud3/fees.rs",
+            "src/bud/fees.rs",
             &clean_fees.replace("div_ceil", "wrapping_div"),
         )?;
         if run(&dir).is_ok() {
@@ -208,14 +208,14 @@ pub fn reg() {
     let _ = std::fs::remove_dir_all(&dir);
     result?;
     Ok(String::from(
-        "bud3-fee-uses-physical-bytes canary OK: clean tree passed; zero-held-bytes, float, and non-ceiling division failed.",
+        "bud-fee-uses-physical-bytes canary OK: clean tree passed; zero-held-bytes, float, and non-ceiling division failed.",
     ))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bud3_fee_uses_physical_bytes_canary() {
+    fn bud_fee_uses_physical_bytes_canary() {
         assert!(super::self_test().is_ok());
     }
 }

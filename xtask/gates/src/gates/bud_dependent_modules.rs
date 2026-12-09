@@ -1,5 +1,5 @@
 //! Static gate: dependent application modules (BNS, `SocialFi`, Data Market, and
-//! Education Domain) bind B.U.D. 3.0 `ContentRef` / `ContentId` and never use
+//! Education Domain) bind B.U.D. `ContentRef` / `ContentId` and never use
 //! retired 2.0 `RegisterManifest` registration (Section 5.6).
 
 use std::path::Path;
@@ -17,7 +17,7 @@ fn strip_cfg_test(src: &str) -> &str {
 }
 
 fn check(root: &Path) -> Result<String, String> {
-    let bns_rel = "src/bns/bud3.rs";
+    let bns_rel = "src/bns/bud.rs";
     let socialfi_rel = "src/socialfi/nft_folders.rs";
     let market_rel = ["src/", "data", "_market/mod.rs"].concat();
     let edu_mod_rel = ["src/", "de", "ed/mod.rs"].concat();
@@ -25,9 +25,9 @@ fn check(root: &Path) -> Result<String, String> {
 
     let bns_prod = strip_cfg_test(&read_rel(root, bns_rel)?).to_string();
     for needle in [
-        "Bud3BnsResolver",
-        "set_bud3_content",
-        "resolve_via_bud3_view",
+        "BudBnsResolver",
+        "set_bud_content",
+        "resolve_via_bud_view",
         "ContentRef",
     ] {
         if !bns_prod.contains(needle) {
@@ -38,9 +38,11 @@ fn check(root: &Path) -> Result<String, String> {
     let socialfi_prod = strip_cfg_test(&read_rel(root, socialfi_rel)?).to_string();
     for needle in [
         "NftFolderRegistry",
-        "mint_bud3_nft",
-        "burn_bud3_nft",
+        "mint_bud_nft",
+        "burn_bud_nft",
         "UnauthorizedSealedObject",
+        "meta: NftMeta",
+        "content_id: cid",
     ] {
         if !socialfi_prod.contains(needle) {
             return Err(format!(
@@ -53,7 +55,8 @@ fn check(root: &Path) -> Result<String, String> {
     for needle in [
         "DataMarketRegistry",
         "settle_purchase_with_grant",
-        "build_grant_row",
+        "GrantPolicy::SALE",
+        "validate_view_grant",
         "bud_dataMarketGetListing",
         "bud_dataMarketPurchase",
     ] {
@@ -73,7 +76,7 @@ fn check(root: &Path) -> Result<String, String> {
     let edu_prod = strip_cfg_test(&read_rel(root, &edu_rel)?).to_string();
     for needle in [
         "EducationDomainRegistry",
-        "StorageTxV3::RegisterObject",
+        "BudTx::RegisterObject",
         "register_artifact",
     ] {
         if !edu_prod.contains(needle) {
@@ -82,7 +85,7 @@ fn check(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud3-dependent-modules OK: BNS, SocialFi nft_folders, Data Market grants, and Education Domain RegisterObject verified.",
+        "bud-dependent-modules OK: BNS, SocialFi nft_folders, Data Market grants, and Education Domain RegisterObject verified.",
     ))
 }
 
@@ -90,7 +93,7 @@ fn check(root: &Path) -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// Returns an error string when any dependent-module B.U.D. 3.0 invariant fails.
+/// Returns an error string when any dependent-module B.U.D. invariant fails.
 pub fn run(root: &Path) -> Result<String, String> {
     check(root)
 }
@@ -101,7 +104,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 ///
 /// Returns an error string if the positive fixture fails or any negative fixture passes.
 pub fn self_test() -> Result<String, String> {
-    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud3-deps")?;
+    let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud-deps")?;
     let res = (|| -> Result<String, String> {
         let put = |rel: &str, body: &str| -> Result<(), String> {
             let p = dir.join(rel);
@@ -116,16 +119,16 @@ pub fn self_test() -> Result<String, String> {
         let edu_rel = ["src/", "education", "_domain/mod.rs"].concat();
 
         let clean_bns =
-            "pub struct Bud3BnsResolver; pub fn set_bud3_content() {} pub fn resolve_via_bud3_view() {} // ContentRef\n";
+            "pub struct BudBnsResolver; pub fn set_bud_content() {} pub fn resolve_via_bud_view() {} // ContentRef\n";
         let clean_socialfi =
-            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud3_nft() {} pub fn burn_bud3_nft() {}\n";
+            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud_nft(meta: NftMeta) { let _ = NftMint { content_id: cid }; } pub fn burn_bud_nft() {}\n";
         let clean_market =
-            "pub struct DataMarketRegistry; pub fn settle_purchase_with_grant() { let _ = \"bud_dataMarketGetListing bud_dataMarketPurchase\"; build_grant_row(); }\n";
-        let clean_edu_mod = "// StorageTxV3::RegisterObject\n";
+            "pub struct DataMarketRegistry; pub fn settle_purchase_with_grant() { let _ = \"bud_dataMarketGetListing bud_dataMarketPurchase\"; let _ = GrantPolicy::SALE; validate_view_grant(); }\n";
+        let clean_edu_mod = "// BudTx::RegisterObject\n";
         let clean_edu =
-            "pub struct EducationDomainRegistry; pub fn register_artifact() { let _ = \"StorageTxV3::RegisterObject\"; }\n";
+            "pub struct EducationDomainRegistry; pub fn register_artifact() { let _ = \"BudTx::RegisterObject\"; }\n";
 
-        put("src/bns/bud3.rs", clean_bns)?;
+        put("src/bns/bud.rs", clean_bns)?;
         put("src/socialfi/nft_folders.rs", clean_socialfi)?;
         put(&market_rel, clean_market)?;
         put(&edu_mod_rel, clean_edu_mod)?;
@@ -147,12 +150,26 @@ pub fn self_test() -> Result<String, String> {
         put(&market_rel, "pub struct DataMarketRegistry;\n")?;
         if check(&dir).is_ok() {
             return Err(String::from(
-                "canary failed: DataMarketRegistry without build_grant_row passed",
+                "canary failed: DataMarketRegistry without the one grant row passed",
+            ));
+        }
+
+        put(&market_rel, clean_market)?;
+
+        // Negative canary 3: an NFT mint that supplies its own content id
+        // instead of the object record's must fail.
+        put(
+            "src/socialfi/nft_folders.rs",
+            "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud_nft(author_name: Option<String>) {} pub fn burn_bud_nft() {}\n",
+        )?;
+        if check(&dir).is_ok() {
+            return Err(String::from(
+                "canary failed: mint_bud_nft without metadata and the record's content id passed",
             ));
         }
 
         Ok(String::from(
-            "bud3-dependent-modules canary OK: positive tree passed; 2 negative fixtures rejected.",
+            "bud-dependent-modules canary OK: positive tree passed; 3 negative fixtures rejected.",
         ))
     })();
     let _ = std::fs::remove_dir_all(&dir);

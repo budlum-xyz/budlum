@@ -1,11 +1,11 @@
-//! B.U.D. 3.0 custody rewards: pro-rata Custody Endowment payouts, missed-audit
+//! B.U.D. custody rewards: pro-rata Custody Endowment payouts, missed-audit
 //! forfeiture to the Network Security Pool, zero minting, and zero stake slashing.
 //!
 //! Enforces that:
-//! 1. `src/storage/bud3/fees.rs` distributes Custody Endowment payouts per epoch
+//! 1. `src/bud/fees.rs` distributes Custody Endowment payouts per epoch
 //!    proportional to audited symbol bytes and validator presence (`presence_ppm`),
 //!    and routes missed-audit / declined-share forfeitures to `reward_pool_account()`.
-//! 2. `src/storage/bud3/` never calls `try_mint_balance` (G-3: fixed supply) and
+//! 2. `src/bud/` never calls `try_mint_balance` (G-3: fixed supply) and
 //!    never slashes validator stake on missed custody audits (V-4: missing an
 //!    audit withholds reward and eventually marks the share lost, never slashes).
 //! 3. `src/tokenomics/mod.rs` defines the 40% / 50% / 10% Network Security Pool
@@ -43,9 +43,9 @@ fn strip_line_comments(src: &str) -> String {
     out
 }
 
-fn scan_bud3_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
+fn scan_bud_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
     if !dir.is_dir() {
-        return Err(String::from("missing `src/storage/bud3` directory"));
+        return Err(String::from("missing `src/bud` directory"));
     }
     let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
@@ -60,7 +60,7 @@ fn scan_bud3_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), Stri
     Ok(())
 }
 
-/// Run the `bud3-custody-rewards` gate against `root`.
+/// Run the `bud-custody-rewards` gate against `root`.
 ///
 /// # Errors
 ///
@@ -69,8 +69,8 @@ fn scan_bud3_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), Stri
 pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
 
-    let fees_raw = read_rel(root, "src/storage/bud3/fees.rs")?;
-    let registry_raw = read_rel(root, "src/storage/bud3/registry.rs")?;
+    let fees_raw = read_rel(root, "src/bud/fees.rs")?;
+    let registry_raw = read_rel(root, "src/bud/registry.rs")?;
     let tok_raw = read_rel(root, "src/tokenomics/mod.rs")?;
 
     let fees_prod = strip_line_comments(strip_cfg_test(&fees_raw));
@@ -86,14 +86,14 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !fees_prod.contains(token) {
             problems.push(format!(
-                "`src/storage/bud3/fees.rs` is missing required custody settlement symbol `{token}`."
+                "`src/bud/fees.rs` is missing required custody settlement symbol `{token}`."
             ));
         }
     }
 
     if !registry_prod.contains("distribute_object_endowment_epoch") {
         problems.push(String::from(
-            "`src/storage/bud3/registry.rs` does not invoke `distribute_object_endowment_epoch` during epoch window close.",
+            "`src/bud/registry.rs` does not invoke `distribute_object_endowment_epoch` during epoch window close.",
         ));
     }
 
@@ -110,25 +110,25 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     let mut files = Vec::new();
-    scan_bud3_dir(&root.join("src/storage/bud3"), &mut files)?;
+    scan_bud_dir(&root.join("src/bud"), &mut files)?;
     for (name, raw) in &files {
         let prod = strip_line_comments(strip_cfg_test(raw));
         if prod.contains("try_mint_balance") {
             problems.push(format!(
-                "`src/storage/bud3/{name}` calls `try_mint_balance`; custody rewards must never mint supply (G-3)."
+                "`src/bud/{name}` calls `try_mint_balance`; custody rewards must never mint supply (G-3)."
             ));
         }
         for slash_tok in ["SlashingProof", "slash_validator", "slash_stake"] {
             if prod.contains(slash_tok) {
                 problems.push(format!(
-                    "`src/storage/bud3/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing (V-4)."
+                    "`src/bud/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing (V-4)."
                 ));
             }
         }
     }
 
     if !problems.is_empty() {
-        let mut msg = String::from("bud3-custody-rewards failed:\n");
+        let mut msg = String::from("bud-custody-rewards failed:\n");
         for p in &problems {
             let _ = writeln!(msg, "  - {p}");
         }
@@ -136,7 +136,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud3-custody-rewards OK: pro-rata endowment settlement, security-pool forfeiture, 40/50/10 pool shares, zero minting, and zero audit slashing verified.",
+        "bud-custody-rewards OK: pro-rata endowment settlement, security-pool forfeiture, 40/50/10 pool shares, zero minting, and zero audit slashing verified.",
     ))
 }
 
@@ -147,7 +147,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 /// Returns an error if any canary fails to trigger or a clean tree fails.
 pub fn self_test() -> Result<String, String> {
     let dir =
-        crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud3-custody-rewards")?;
+        crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud-custody-rewards")?;
     let result = (|| {
         let put = |rel: &str, body: &str| -> Result<(), String> {
             let p = dir.join(rel);
@@ -174,31 +174,31 @@ pub const CONSENSUS_REWARD_SHARE_BPS: u64 = 4_000;
 pub const STORAGE_REWARD_SHARE_BPS: u64 = 5_000;
 pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
 ";
-        put("src/storage/bud3/fees.rs", clean_fees)?;
-        put("src/storage/bud3/registry.rs", clean_reg)?;
+        put("src/bud/fees.rs", clean_fees)?;
+        put("src/bud/registry.rs", clean_reg)?;
         put("src/tokenomics/mod.rs", clean_tok)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
-        // Canary 1: minting in bud3 must fail.
+        // Canary 1: minting in bud must fail.
         put(
-            "src/storage/bud3/registry.rs",
+            "src/bud/registry.rs",
             &format!("{clean_reg}\npub fn bad() {{ try_mint_balance(); }}\n"),
         )?;
         if run(&dir).is_ok() {
-            return Err(String::from("canary: try_mint_balance in bud3 passed"));
+            return Err(String::from("canary: try_mint_balance in bud passed"));
         }
 
         // Canary 2: stake slashing on custody audit must fail.
         put(
-            "src/storage/bud3/registry.rs",
+            "src/bud/registry.rs",
             &format!("{clean_reg}\npub fn bad() {{ slash_stake(); }}\n"),
         )?;
         if run(&dir).is_ok() {
-            return Err(String::from("canary: slash_stake in bud3 passed"));
+            return Err(String::from("canary: slash_stake in bud passed"));
         }
 
         // Canary 3: wrong tokenomics storage share must fail.
-        put("src/storage/bud3/registry.rs", clean_reg)?;
+        put("src/bud/registry.rs", clean_reg)?;
         put(
             "src/tokenomics/mod.rs",
             &clean_tok.replace("5_000", "2_500"),
@@ -214,14 +214,14 @@ pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
     let _ = std::fs::remove_dir_all(&dir);
     result?;
     Ok(String::from(
-        "bud3-custody-rewards canary OK: clean tree passed; minting, audit slashing, and altered pool share failed.",
+        "bud-custody-rewards canary OK: clean tree passed; minting, audit slashing, and altered pool share failed.",
     ))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bud3_custody_rewards_canary() {
+    fn bud_custody_rewards_canary() {
         assert!(super::self_test().is_ok());
     }
 }
