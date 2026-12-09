@@ -211,7 +211,7 @@ fn signed_sale_authorization(asset: &DataAsset) -> crate::pollen::SaleAuthorizat
 
 /// Register a plaintext manifest owned by `owner` and return its content id.
 ///
-/// `PollenRegisterDataAsset` requires positive ownership: the content id must
+/// `DataMarketRegisterDataAsset` requires positive ownership: the content id must
 /// already be registered to the sender. Without that precondition any funded
 /// account could bind - and permanently paywall - an id it does not own, so
 /// every test that lists a paid asset registers its content first.
@@ -264,7 +264,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
         &mut state,
         &pollen_tx(
             owner,
-            TransactionType::PollenRegisterDataAsset(asset.clone()),
+            TransactionType::DataMarketRegisterDataAsset(asset.clone()),
             0,
         ),
     )
@@ -274,7 +274,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let grant_id = grant.grant_id;
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &pollen_tx(owner, TransactionType::DataMarketGrantAccess(grant), 1),
     )
     .unwrap();
 
@@ -309,7 +309,7 @@ fn tx_backed_pollen_rejects_non_owner_grant_submission() {
 
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(requester, TransactionType::PollenGrantAccess(grant), 0),
+        &pollen_tx(requester, TransactionType::DataMarketGrantAccess(grant), 0),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_owner_mismatch");
@@ -333,7 +333,11 @@ fn tx_backed_pollen_revoke_asset_blocks_ai_reads() {
 
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &pollen_tx(
+            owner,
+            TransactionType::DataMarketRevokeDataAsset(asset_id),
+            0,
+        ),
     )
     .unwrap();
     let reference = AiDataInputRef { asset_id, grant_id }.encode();
@@ -350,7 +354,7 @@ fn tx_backed_pollen_sale_authorization_registers_and_roundtrips_proto() {
     let authorization = signed_sale_authorization(&asset);
     let tx = pollen_tx(
         owner,
-        TransactionType::PollenAuthorizeSale(authorization.clone()),
+        TransactionType::DataMarketAuthorizeSale(authorization.clone()),
         0,
     );
 
@@ -428,7 +432,11 @@ fn ai_request_after_the_asset_is_revoked_is_refused_by_the_executor() {
         .unwrap();
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &pollen_tx(
+            owner,
+            TransactionType::DataMarketRevokeDataAsset(asset_id),
+            0,
+        ),
     )
     .unwrap();
 
@@ -451,7 +459,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
         &mut state,
         &pollen_tx(
             owner,
-            TransactionType::PollenRegisterDataAsset(asset.clone()),
+            TransactionType::DataMarketRegisterDataAsset(asset.clone()),
             0,
         ),
     )
@@ -461,7 +469,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     let grant = signed_grant(&asset, requester, 1);
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &pollen_tx(owner, TransactionType::DataMarketGrantAccess(grant), 1),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_window");

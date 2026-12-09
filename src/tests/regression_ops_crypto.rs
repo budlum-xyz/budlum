@@ -242,7 +242,7 @@ fn ci_runs_every_standalone_package_test_suite() {
     let ci = read_repo(".github/workflows/ci.yml");
     for pkg in [
         "crates/ai-inference",
-        "crates/bpqs",
+        "crates/budl",
         "crates/bud-codec",
         "crates/budlum-explorer",
         "crates/note-packing",
@@ -309,13 +309,13 @@ fn kani_covers_the_four_security_md_targets() {
     for harness in [
         "fn penalty_never_exceeds_stake",
         "fn merkle_sibling_index_is_in_bounds",
-        "fn classify_pq_signature_len",
+        "fn ldf_quorum_is_the_least_weight_above_two_thirds",
         "fn bitmap_cannot_vote_more_stake_than_the_set_holds",
     ] {
         assert!(kani.contains(harness), "missing {harness}");
     }
     assert!(read_repo("docs/SECURITY.md").contains(
-        "bond arithmetic, QC Merkle paths, PQ signature length classification, finality bitmap accounting"
+        "bond arithmetic, QC Merkle paths, LDF quorum threshold, finality bitmap accounting"
     ));
 }
 

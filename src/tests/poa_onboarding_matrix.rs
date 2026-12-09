@@ -226,14 +226,14 @@ mod tests {
 
         let baseline = poa.audit_log().len();
 
-        // Nobody approve edemez
+        // A non-member cannot approve or reject.
         assert!(poa.approve(DOMAIN, nobody, member, 0, 100).is_err());
         assert!(poa.reject(DOMAIN, nobody, member, 0, "x").is_err());
         assert!(poa.revoke(DOMAIN, nobody, member, 0, "y").is_err());
 
         // No audit event was added.
         assert_eq!(poa.audit_log().len(), baseline);
-        // Hâlâ yetkisiz
+        // Still not authorised.
         assert!(!poa.whitelist(DOMAIN, 0).contains(&member));
     }
 

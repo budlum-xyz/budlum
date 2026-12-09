@@ -832,7 +832,7 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         checkpoint_hash: "00".repeat(32),
         validator_index: 0,
         validator_address: Address::from([0x44; 32]).to_hex(),
-        kind: QcProofKind::InvalidDilithiumV1 {
+        kind: QcProofKind::InvalidPqSignatureV1 {
             pq_signature: vec![0u8; 8],
             merkle_proof: Vec::new(),
             leaf_index: 0,
@@ -882,6 +882,12 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .await
         .unwrap_err();
     assert!(is_invalid_params(&gh_err), "{gh_err}");
+
+    let deep_lock_err = module
+        .call::<_, Value>("bud_getDeepLock", ["not-a-height"])
+        .await
+        .unwrap_err();
+    assert!(is_invalid_params(&deep_lock_err), "{deep_lock_err}");
 
     let tx_hash_err = module
         .call::<_, Value>("bud_getTransactionByHash", [123u64])
