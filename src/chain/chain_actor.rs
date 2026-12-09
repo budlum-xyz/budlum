@@ -2,7 +2,8 @@
 
 use crate::chain::blockchain::Blockchain;
 use crate::chain::finality::{FinalityCert, Precommit, Prevote};
-use crate::consensus::qc::{QcBlob, QcFaultProof};
+use crate::consensus::ldf::aggregate::LdfAttestation;
+use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::transaction::Transaction;
@@ -15,37 +16,16 @@ pub enum AiPaymentDirection {
     To,
 }
 
-/// The storage repair picture at one caller-supplied margin.
-///
-/// Two lists, kept apart on purpose. An object in `repairable` still has at
-/// least `k` shards and can be rebuilt, so the response is to open a
-/// replacement deal. An object in `unrecoverable` has fewer than `k` and
-/// cannot be rebuilt from what survives; opening a deal for it restores
-/// nothing and burns an operator bond. Folding the two together would let the
-/// second hide inside the first and read as "a repair is coming".
-#[derive(Debug, Default, Clone)]
-pub struct StorageRepairBand {
-    /// The margin the caller asked about.
-    pub margin: u32,
-    /// `(manifest_id, live_shards, k)` where `k <= live < k + margin`.
-    pub repairable: Vec<(crate::storage::ContentId, u32, u32)>,
-    /// `(manifest_id, live_shards, k)` where `live < k`.
-    pub unrecoverable: Vec<(crate::storage::ContentId, u32, u32)>,
-}
-
 /// What a name serves: the reference its record holds, and the bytes the
-/// B.U.D. 3.0 view rebuilt from it, or the reason it could not.
-pub type BnsContentView = (
-    crate::storage::bud3::content_ref::ContentRef,
-    Result<Vec<u8>, String>,
-);
+/// B.U.D. view rebuilt from it, or the reason it could not.
+pub type BnsContentView = (crate::bud::content_ref::ContentRef, Result<Vec<u8>, String>);
 
-/// Verified B.U.D. 3.0 symbol range plus segment root metadata returned to RPC callers.
+/// Verified B.U.D. symbol range plus segment root metadata returned to RPC callers.
 #[derive(Debug, Clone)]
-pub struct Bud3SymbolPage {
+pub struct BudSymbolPage {
     pub symbol_size: u16,
-    pub roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    pub items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+    pub roots: crate::bud::registry::ObjectRoots,
+    pub items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
 }
 
 /// A name proof and the block it was read at.
@@ -106,10 +86,11 @@ pub enum ChainCommand {
         Vec<Transaction>,
         oneshot::Sender<Result<(), crate::mempool::pool::BundleRefusal>>,
     ),
-    ProduceBlock(Address, oneshot::Sender<Option<(Block, Vec<[u8; 32]>)>>),
-    ValidateAndAddBlock(Block, oneshot::Sender<Result<Vec<[u8; 32]>, String>>),
+    ProduceBlock(Address, oneshot::Sender<Option<Block>>),
+    ValidateAndAddBlock(Box<Block>, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
+    GetFinalityStatus(u64, oneshot::Sender<serde_json::Value>),
     TxPrecheck(Transaction, oneshot::Sender<serde_json::Value>),
     GetChainId(oneshot::Sender<u64>),
     GetBaseFee(oneshot::Sender<u64>),
@@ -121,11 +102,11 @@ pub enum ChainCommand {
     MempoolContains(String, oneshot::Sender<bool>),
     HandleFinalityCert(FinalityCert, oneshot::Sender<Result<(), String>>),
     /// Sync over a pruned window: blocks, the certificate that ends
-    /// them and its ML-DSA-65 QC.
+    /// them and its LDF certificate.
     ImportPrunedSegment(
         Vec<Block>,
         Box<FinalityCert>,
-        Box<crate::consensus::qc::QcBlob>,
+        Box<LdfCertificate>,
         oneshot::Sender<Result<usize, String>>,
     ),
     HandlePrevote(Prevote, oneshot::Sender<Result<(), String>>),
@@ -141,10 +122,30 @@ pub enum ChainCommand {
         sig_bls: Vec<u8>,
         response: oneshot::Sender<bool>,
     },
-    ImportQcBlob(QcBlob, oneshot::Sender<Result<(), String>>),
-    HandleQcFaultProof(QcFaultProof, oneshot::Sender<Result<(), String>>),
+    ImportLdfCertificate(Box<LdfCertificate>, oneshot::Sender<Result<(), String>>),
+    /// One lane attestation from the wire; answers the certificate it
+    /// completed, if any.
+    HandleLdfAttestation(
+        Box<LdfAttestation>,
+        oneshot::Sender<Result<Option<LdfCertificate>, String>>,
+    ),
+    /// This node's lane B attestation of the checkpoint at the height.
+    ProduceLaneBAttestation(u64, oneshot::Sender<Option<LdfAttestation>>),
+    ProduceDeepLockBridge(oneshot::Sender<Option<LdfAttestation>>),
+    /// Gather a domain commitment for built-in carriage; `true` when new.
+    GatherCarriage(
+        Box<crate::domain::VerifiedDomainCommitment>,
+        oneshot::Sender<Result<bool, String>>,
+    ),
+    /// Take a lane B lock from gossip; `true` when it is new.
+    HandleBlockLock(
+        Box<crate::consensus::ldf::lock::BlockLock>,
+        oneshot::Sender<Result<bool, String>>,
+    ),
+    /// This node's lane B lock over the tip, if it is a ranked leader.
+    ProduceBlockLock(oneshot::Sender<Option<crate::consensus::ldf::lock::BlockLock>>),
     SubmitSlashingEvidence(
-        crate::consensus::pos::SlashingEvidence,
+        Box<crate::consensus::pos::SlashingEvidence>,
         oneshot::Sender<Result<(), String>>,
     ),
     GetRegistryMember(
@@ -180,7 +181,7 @@ pub enum ChainCommand {
     GetChainInfo(oneshot::Sender<String>),
     GetLocator(oneshot::Sender<Vec<String>>),
     FindCommonHeight(Vec<String>, oneshot::Sender<Option<u64>>),
-    GetQcBlob(u64, oneshot::Sender<Option<crate::consensus::qc::QcBlob>>),
+    GetLdfCertificate(u64, oneshot::Sender<Option<LdfCertificate>>),
     GetFinalityCert(
         u64,
         oneshot::Sender<Option<crate::chain::finality::FinalityCert>>,
@@ -196,32 +197,45 @@ pub enum ChainCommand {
         crate::validators::DirectoryQuery,
         oneshot::Sender<Result<serde_json::Value, String>>,
     ),
-    GetBud3(
-        crate::storage::bud3::registry::Bud3Query,
+    GetBud(
+        crate::bud::registry::BudQuery,
         oneshot::Sender<serde_json::Value>,
     ),
-    GetBud3Nfts(
-        Vec<crate::storage::bud3::registry::NftId>,
+    /// The registered record of one B.U.D. object, by commitment.
+    GetBudObjectRecord(
+        crate::bud::registry::ObjectKey,
+        oneshot::Sender<Option<crate::bud::pipeline::ObjectRecord>>,
+    ),
+    GetBudNfts(
+        Vec<crate::bud::registry::NftId>,
         oneshot::Sender<Vec<serde_json::Value>>,
     ),
-    Bud3StoreVerifiedSymbols {
+    /// One `bud_storage*` request, answered by the actor's
+    /// [`crate::bud::rpc::BudRpcService`].
+    BudRpc {
+        method: String,
+        params: serde_json::Value,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    BudStoreVerifiedSymbols {
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
-        items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+        items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        persist: bool,
         reply: oneshot::Sender<Result<usize, String>>,
     },
-    Bud3GetSymbols {
+    BudGetSymbols {
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-        reply: oneshot::Sender<Result<Bud3SymbolPage, String>>,
+        reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
-    Bud3GetContent {
-        receipt: crate::storage::bud3::view::PaidViewReceipt,
-        reply: oneshot::Sender<Result<Vec<u8>, crate::storage::bud3::view::ViewBud3Error>>,
+    BudGetContent {
+        receipt: crate::bud::view::PaidViewReceipt,
+        reply: oneshot::Sender<Result<Vec<u8>, crate::bud::view::ViewBudError>>,
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
@@ -238,15 +252,62 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), String>>,
     ),
     GetSettlementInfo(oneshot::Sender<serde_json::Value>),
+    /// One fact of the Fact Ledger.
+    GetFact(
+        crate::settlement::registries::FactId,
+        oneshot::Sender<serde_json::Value>,
+    ),
+    /// The mirrors of one B.U.D. object and its deletion notices.
+    GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
+    /// One atomic bundle.
+    GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
+    /// The accounts a hub address answers for: itself and every bound one.
+    GetBoundAccounts(
+        crate::core::address::Address,
+        oneshot::Sender<serde_json::Value>,
+    ),
+    /// One open swap.
+    GetSwap(
+        crate::settlement::swap::SwapId,
+        oneshot::Sender<serde_json::Value>,
+    ),
+    /// The messages in flight to an external domain.
+    GetOutboundMessages(
+        crate::domain::types::DomainId,
+        oneshot::Sender<serde_json::Value>,
+    ),
+    /// The LDF checkpoint proof for a client without a node.
+    GetLdfCheckpointProof(
+        Option<u64>,
+        oneshot::Sender<Result<budlum_types::ldf::LdfCheckpointProof, String>>,
+    ),
+    /// The LDF trust a client without a node starts from.
+    GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
+    /// The account policy of one address, if it has opened one.
+    GetAuthPolicy(
+        Address,
+        oneshot::Sender<Option<crate::account_abstraction::auth_policy::AccountPolicy>>,
+    ),
+    /// The export proof of one checkpoint for a target chain profile.
+    GetLdfExportProof(
+        u64,
+        crate::light_client::export_profile::ExportProfile,
+        oneshot::Sender<Result<crate::light_client::export_profile::LdfExportProof, String>>,
+    ),
+    /// The hub messages waiting for an in-tree domain.
+    GetPendingDeliveries(
+        crate::domain::types::DomainId,
+        oneshot::Sender<serde_json::Value>,
+    ),
     GetGlobalHeader(
         u64,
-        oneshot::Sender<Option<crate::settlement::GlobalBlockHeader>>,
+        oneshot::Sender<Option<crate::consensus::global_block::GlobalBlockHeader>>,
     ),
     /// Derive the three-bucket Universal Finality Certificate at `checkpoint_height`
     /// (`None` selects the current chain tip; future heights return `None`).
     GetFinalityCertificate(
         Option<u64>,
-        oneshot::Sender<Option<crate::settlement::GlobalFinalityCertificate>>,
+        oneshot::Sender<Option<crate::consensus::universal_finality::GlobalFinalityCertificate>>,
     ),
     /// Snapshot the state-rooted `ConsensusSentry` health and circuit breaker state.
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
@@ -410,13 +471,17 @@ pub enum ChainCommand {
     GetAiAgentRanking(oneshot::Sender<Vec<(crate::core::address::Address, u64)>>),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
-    BuildGlobalHeader(oneshot::Sender<Result<crate::settlement::GlobalBlockHeader, String>>),
+    BuildGlobalHeader(
+        oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
+    ),
     GetDomainHeight(
         crate::domain::DomainId,
         oneshot::Sender<Result<u64, String>>,
     ),
     #[cfg(test)]
-    SealGlobalHeader(oneshot::Sender<Result<crate::settlement::GlobalBlockHeader, String>>),
+    SealGlobalHeader(
+        oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
+    ),
     /// a committed checkpoint header with the material a light client
     /// checks it against: the checkpoint block and the state root opening.
     GetGlobalHeaderProof(
@@ -424,126 +489,6 @@ pub enum ChainCommand {
         oneshot::Sender<Option<crate::chain::blockchain::GlobalHeaderProof>>,
     ),
     FlushStorage(oneshot::Sender<Result<usize, String>>),
-    /// View-key permission book (Classic private body or Three encrypted recipe).
-    IssueViewGrant {
-        content_id: crate::storage::ContentId,
-        auth: crate::storage::GrantAuthorization,
-        grantee: Option<crate::core::address::Address>,
-        key_id: [u8; 32],
-        policy: crate::storage::ViewPolicy,
-        opened_epoch: u64,
-        response: oneshot::Sender<Result<u64, String>>,
-    },
-    RevokeViewGrant {
-        grant_id: u64,
-        auth: crate::storage::GrantAuthorization,
-        at_epoch: u64,
-        response: oneshot::Sender<Result<crate::storage::ViewGrant, String>>,
-    },
-    SocialDelete {
-        content_id: crate::storage::ContentId,
-        auth: crate::storage::GrantAuthorization,
-        at_epoch: u64,
-        response: oneshot::Sender<Result<crate::storage::DeleteOutcome, String>>,
-    },
-    /// Every grant row of one content, with how many of them are live. A read
-    /// command: it moves nothing and cannot be refused by the mainnet guard.
-    GetViewGrants {
-        content_id: crate::storage::ContentId,
-        response: oneshot::Sender<(Vec<crate::storage::ViewGrant>, usize)>,
-    },
-    MayViewContent {
-        content_id: crate::storage::ContentId,
-        viewer: crate::core::address::Address,
-        key_id: [u8; 32],
-        owner: crate::core::address::Address,
-        response: oneshot::Sender<bool>,
-    },
-    /// Classic/2.0 confidential body commit (not Three).
-    RegisterConfidentialCommit {
-        commit: crate::storage::ConfidentialBodyCommit,
-        auth: crate::storage::GrantAuthorization,
-        response: oneshot::Sender<Result<[u8; 32], String>>,
-    },
-    GetConfidentialCommit {
-        content_id: crate::storage::ContentId,
-        response: oneshot::Sender<Option<crate::storage::ConfidentialBodyCommit>>,
-    },
-    /// Who the chain believes speaks for a confidential object.
-    GetConfidentialOwner {
-        content_id: crate::storage::ContentId,
-        response: oneshot::Sender<Option<crate::core::address::Address>>,
-    },
-    /// Derive a coding audit for a manifest against chain entropy.
-    ///
-    /// A retrieval challenge asks whether the operator still holds the bytes.
-    /// It cannot ask whether those bytes are valid parity, because the chain
-    /// never sees shard contents, so an operator can pass every retrieval
-    /// challenge while storing garbage under a parity shard's `ContentId` and
-    /// nobody finds out until the repair that needs it.
-    ///
-    /// `derive_coding_audit` and `verify_coding_audit` were written for that
-    /// and no chain path reached either.
-    DeriveCodingAudit {
-        manifest_id: crate::storage::ContentId,
-        challenge_id: u64,
-        response: oneshot::Sender<Result<crate::domain::storage_deal::CodingAudit, String>>,
-    },
-    /// Check an answered coding audit against the generator.
-    AnswerCodingAudit {
-        audit: crate::domain::storage_deal::CodingAudit,
-        data_column: Vec<u8>,
-        parity_byte: u8,
-        /// The Merkle opening of the answered column. The registry checks the
-        /// column against the manifest's commitment before the Reed-Solomon
-        /// relationship, so a memorised column cannot pass as an answer.
-        column_proof: Vec<[u8; 32]>,
-        response: oneshot::Sender<Result<(), String>>,
-    },
-    GetStorageManifest {
-        manifest_id: crate::storage::ContentId,
-        response: oneshot::Sender<Option<crate::storage::ContentManifest>>,
-    },
-    GetStorageDealsByManifest {
-        manifest_id: crate::storage::ContentId,
-        response: oneshot::Sender<Vec<crate::domain::storage_deal::StorageDeal>>,
-    },
-    GetStorageDealsByShard {
-        manifest_id: crate::storage::ContentId,
-        shard_id: crate::storage::ContentId,
-        response: oneshot::Sender<Vec<crate::domain::storage_deal::StorageDeal>>,
-    },
-    GetStorageOutcome {
-        challenge_id: u64,
-        response: oneshot::Sender<Option<crate::domain::storage_deal::ChallengeResult>>,
-    },
-    /// B.U.D.: Objects in the repair band at a caller-supplied margin, plus
-    /// the objects already past saving.
-    ///
-    /// The margin is the caller's, not the sweep's. The maintenance pass judges
-    /// every object by its own scheme's margin, which is the right rule for a
-    /// sweep and the wrong one for an operator asking "what is within two
-    /// shards of trouble for me?". That question needs one margin applied
-    /// uniformly, which is what `objects_needing_repair` answers.
-    GetStorageRepairBand {
-        margin: u32,
-        response: oneshot::Sender<StorageRepairBand>,
-    },
-    /// B.U.D.: Query all active storage deals.
-    GetStorageDeals(oneshot::Sender<Vec<crate::domain::storage_deal::StorageDeal>>),
-    /// B.U.D.: Query storage economics event log.
-    GetStorageEconomicsEvents(
-        oneshot::Sender<Vec<crate::chain::blockchain::StorageEconomicsEvent>>,
-    ),
-    /// B.U.D.: Query storage economics accounting summary.
-    GetStorageEconomicsSummary(oneshot::Sender<serde_json::Value>),
-    /// Permissionless per-operator accounting view for storage clients.
-    GetStorageOperatorEconomics {
-        operator: Address,
-        response: oneshot::Sender<serde_json::Value>,
-    },
-    /// B.U.D.: Query all storage challenges.
-    GetStorageChallenges(oneshot::Sender<Vec<crate::domain::storage_deal::RetrievalChallenge>>),
     SignPrevote {
         epoch: u64,
         checkpoint_height: u64,
@@ -578,7 +523,7 @@ pub enum ChainCommand {
     BnsResolveSubdomainContent {
         parent: String,
         label: String,
-        response: oneshot::Sender<Option<crate::storage::bud3::content_ref::ContentRef>>,
+        response: oneshot::Sender<Option<crate::bud::content_ref::ContentRef>>,
     },
     BnsReverseResolve {
         address: Address,
@@ -659,10 +604,10 @@ pub enum ChainCommand {
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
     MarketGetOffers {
-        response: oneshot::Sender<Vec<crate::pollen::DataOffer>>,
+        response: oneshot::Sender<Vec<crate::data_market::DataOffer>>,
     },
     PollenGetDataAssets {
-        response: oneshot::Sender<Vec<crate::pollen::DataAsset>>,
+        response: oneshot::Sender<Vec<crate::data_market::DataAsset>>,
     },
     /// Which Pollen asset sells the bytes behind a manifest, if any.
     ///
@@ -671,20 +616,20 @@ pub enum ChainCommand {
     /// someone is selling is publishing the content itself to anyone who
     /// skips the payment path.
     PollenAssetForContent {
-        manifest_id: crate::storage::ContentId,
-        response: oneshot::Sender<Option<crate::pollen::AssetId>>,
+        manifest_id: crate::bud::ContentId,
+        response: oneshot::Sender<Option<crate::data_market::AssetId>>,
     },
     PollenGetAccessGrants {
-        response: oneshot::Sender<Vec<crate::pollen::AccessGrant>>,
+        response: oneshot::Sender<Vec<crate::data_market::AccessGrant>>,
     },
     PollenGetSaleAuthorizations {
-        response: oneshot::Sender<Vec<crate::pollen::SaleAuthorization>>,
+        response: oneshot::Sender<Vec<crate::data_market::SaleAuthorization>>,
     },
     PollenGetPurchaseReceipts {
-        response: oneshot::Sender<Vec<crate::pollen::PollenPurchaseReceipt>>,
+        response: oneshot::Sender<Vec<crate::data_market::PollenPurchaseReceipt>>,
     },
     PollenGetEncryptionPolicies {
-        response: oneshot::Sender<Vec<crate::pollen::EncryptionPolicy>>,
+        response: oneshot::Sender<Vec<crate::data_market::EncryptionPolicy>>,
     },
     HubGetApps {
         response: oneshot::Sender<Vec<crate::budlumxyz::types::AppRecord>>,
@@ -867,7 +812,7 @@ impl ChainHandle {
         })
     }
 
-    pub async fn produce_block(&self, producer: Address) -> Option<(Block, Vec<[u8; 32]>)> {
+    pub async fn produce_block(&self, producer: Address) -> Option<Block> {
         let (tx, rx) = oneshot::channel();
         if let Err(e) = self.tx.send(ChainCommand::ProduceBlock(producer, tx)).await {
             tracing::error!(error = %e, "Failed to send ProduceBlock command to chain actor");
@@ -876,11 +821,11 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub async fn validate_and_add_block(&self, block: Block) -> Result<Vec<[u8; 32]>, String> {
+    pub async fn validate_and_add_block(&self, block: Block) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
         if let Err(e) = self
             .tx
-            .send(ChainCommand::ValidateAndAddBlock(block, res_tx))
+            .send(ChainCommand::ValidateAndAddBlock(Box::new(block), res_tx))
             .await
         {
             return Err(format!("Actor dropped: {e}"));
@@ -903,6 +848,17 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetTxReceipt(hash, tx)).await;
         rx.await.unwrap_or(None)
+    }
+
+    /// Where block `height` stands: `finality`, `provisional`, `grade`,
+    /// and the covering checkpoint's `certificateDigest` once final.
+    pub async fn get_finality_status(&self, height: u64) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetFinalityStatus(height, tx))
+            .await;
+        rx.await.unwrap_or(serde_json::Value::Null)
     }
 
     pub async fn tx_precheck(&self, tx_obj: Transaction) -> serde_json::Value {
@@ -993,7 +949,7 @@ impl ChainHandle {
         &self,
         blocks: Vec<Block>,
         cert: FinalityCert,
-        qc: crate::consensus::qc::QcBlob,
+        ldf: LdfCertificate,
     ) -> Result<usize, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -1001,7 +957,7 @@ impl ChainHandle {
             .send(ChainCommand::ImportPrunedSegment(
                 blocks,
                 Box::new(cert),
-                Box::new(qc),
+                Box::new(ldf),
                 res_tx,
             ))
             .await;
@@ -1107,23 +1063,90 @@ impl ChainHandle {
         rx.await.unwrap_or(0)
     }
 
-    pub async fn import_qc_blob(&self, blob: QcBlob) -> Result<(), String> {
+    pub async fn import_ldf_certificate(&self, cert: LdfCertificate) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::ImportQcBlob(blob, res_tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::ImportLdfCertificate(Box::new(cert), res_tx))
+            .await;
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
-    pub async fn handle_qc_fault_proof(&self, proof: QcFaultProof) -> Result<(), String> {
+    /// Feed one lane attestation from the wire; the certificate it completed,
+    /// if any.
+    pub async fn handle_ldf_attestation(
+        &self,
+        att: LdfAttestation,
+    ) -> Result<Option<LdfCertificate>, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::HandleQcFaultProof(proof, res_tx))
+            .send(ChainCommand::HandleLdfAttestation(Box::new(att), res_tx))
             .await;
         res_rx
             .await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// This node's lane B attestation of the checkpoint at `height`, when it
+    /// sits on the work-lane committee.
+    pub async fn produce_lane_b_attestation(&self, height: u64) -> Option<LdfAttestation> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::ProduceLaneBAttestation(height, res_tx))
+            .await;
+        res_rx.await.unwrap_or(None)
+    }
+
+    /// This node's bridge signature for the pending deep lock, when its work
+    /// lane key sat on the previous deep lock's committee.
+    pub async fn produce_deep_lock_bridge(&self) -> Option<LdfAttestation> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::ProduceDeepLockBridge(res_tx))
+            .await;
+        res_rx.await.unwrap_or(None)
+    }
+
+    /// Gather a domain commitment from the wire for this node's next block.
+    pub async fn gather_carriage(
+        &self,
+        payload: crate::domain::VerifiedDomainCommitment,
+    ) -> Result<bool, String> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GatherCarriage(Box::new(payload), res_tx))
+            .await;
+        res_rx
+            .await
+            .unwrap_or_else(|_| Err("the chain actor stopped".into()))
+    }
+
+    /// Take a lane B lock from gossip into the pool.
+    pub async fn handle_block_lock(
+        &self,
+        lock: crate::consensus::ldf::lock::BlockLock,
+    ) -> Result<bool, String> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::HandleBlockLock(Box::new(lock), res_tx))
+            .await;
+        res_rx
+            .await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// This node's lane B lock over the tip, when it is a ranked leader.
+    pub async fn produce_block_lock(&self) -> Option<crate::consensus::ldf::lock::BlockLock> {
+        let (res_tx, res_rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::ProduceBlockLock(res_tx)).await;
+        res_rx.await.unwrap_or(None)
     }
 
     pub async fn submit_slashing_evidence(
@@ -1133,7 +1156,10 @@ impl ChainHandle {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::SubmitSlashingEvidence(evidence, res_tx))
+            .send(ChainCommand::SubmitSlashingEvidence(
+                Box::new(evidence),
+                res_tx,
+            ))
             .await;
         res_rx
             .await
@@ -1247,291 +1273,6 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn issue_view_grant(
-        &self,
-        content_id: crate::storage::ContentId,
-        auth: crate::storage::GrantAuthorization,
-        grantee: Option<crate::core::address::Address>,
-        key_id: [u8; 32],
-        policy: crate::storage::ViewPolicy,
-        opened_epoch: u64,
-    ) -> Result<u64, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::IssueViewGrant {
-                content_id,
-                auth,
-                grantee,
-                key_id,
-                policy,
-                opened_epoch,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    pub async fn revoke_view_grant(
-        &self,
-        grant_id: u64,
-        auth: crate::storage::GrantAuthorization,
-        at_epoch: u64,
-    ) -> Result<crate::storage::ViewGrant, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::RevokeViewGrant {
-                grant_id,
-                auth,
-                at_epoch,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    pub async fn social_delete(
-        &self,
-        content_id: crate::storage::ContentId,
-        auth: crate::storage::GrantAuthorization,
-        at_epoch: u64,
-    ) -> Result<crate::storage::DeleteOutcome, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::SocialDelete {
-                content_id,
-                auth,
-                at_epoch,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    /// Grant rows of one content and how many of them are live.
-    pub async fn view_grants(
-        &self,
-        content_id: crate::storage::ContentId,
-    ) -> Result<(Vec<crate::storage::ViewGrant>, usize), String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetViewGrants {
-                content_id,
-                response: tx,
-            })
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    pub async fn may_view_content(
-        &self,
-        content_id: crate::storage::ContentId,
-        viewer: crate::core::address::Address,
-        key_id: [u8; 32],
-        owner: crate::core::address::Address,
-    ) -> Result<bool, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::MayViewContent {
-                content_id,
-                viewer,
-                key_id,
-                owner,
-                response: tx,
-            })
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    pub async fn register_confidential_commit(
-        &self,
-        commit: crate::storage::ConfidentialBodyCommit,
-        auth: crate::storage::GrantAuthorization,
-    ) -> Result<[u8; 32], String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::RegisterConfidentialCommit {
-                commit,
-                auth,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    /// Who speaks for `content_id`: the manifest owner or the address that
-    /// registered the confidential commit. Read-only, and the reason it exists is
-    /// that a grant signature is checked against this address; a wallet has to be
-    /// able to see what the chain will compare before it spends a key on signing.
-    pub async fn confidential_owner(
-        &self,
-        content_id: crate::storage::ContentId,
-    ) -> Result<Option<crate::core::address::Address>, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetConfidentialOwner {
-                content_id,
-                response: tx,
-            })
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    pub async fn get_confidential_commit(
-        &self,
-        content_id: crate::storage::ContentId,
-    ) -> Result<Option<crate::storage::ConfidentialBodyCommit>, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetConfidentialCommit {
-                content_id,
-                response: tx,
-            })
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    /// Derive the coding audit for `manifest_id` at `challenge_id`.
-    ///
-    /// The column and parity index come from chain entropy, never from the
-    /// caller: an opener who picks the column picks one the operator has, and
-    /// an operator who knows the column in advance stores only that column.
-    pub async fn derive_coding_audit(
-        &self,
-        manifest_id: crate::storage::ContentId,
-        challenge_id: u64,
-    ) -> Result<crate::domain::storage_deal::CodingAudit, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::DeriveCodingAudit {
-                manifest_id,
-                challenge_id,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    /// Check an answered coding audit.
-    ///
-    /// A pass means the Reed-Solomon relationship holds at that one column
-    /// and nothing wider. An operator who miscomputed a fraction `f` of
-    /// columns fails a uniformly random one with probability `f`.
-    pub async fn answer_coding_audit(
-        &self,
-        audit: crate::domain::storage_deal::CodingAudit,
-        data_column: Vec<u8>,
-        parity_byte: u8,
-        column_proof: Vec<[u8; 32]>,
-    ) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::AnswerCodingAudit {
-                audit,
-                data_column,
-                parity_byte,
-                column_proof,
-                response: tx,
-            })
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    pub async fn get_storage_manifest(
-        &self,
-        manifest_id: crate::storage::ContentId,
-    ) -> Option<crate::storage::ContentManifest> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageManifest {
-                manifest_id,
-                response: tx,
-            })
-            .await;
-        rx.await.unwrap_or(None)
-    }
-
-    /// Convenience: exposed for RPC manifest deal query surface.
-    pub async fn get_storage_deals_by_manifest(
-        &self,
-        manifest_id: crate::storage::ContentId,
-    ) -> Vec<crate::domain::storage_deal::StorageDeal> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageDealsByManifest {
-                manifest_id,
-                response: tx,
-            })
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
-    /// Convenience: exposed for RPC shard deal query surface.
-    pub async fn get_storage_deals_by_shard(
-        &self,
-        manifest_id: crate::storage::ContentId,
-        shard_id: crate::storage::ContentId,
-    ) -> Vec<crate::domain::storage_deal::StorageDeal> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageDealsByShard {
-                manifest_id,
-                shard_id,
-                response: tx,
-            })
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
-    /// Objects within `margin` shards of unrecoverable, and those already past
-    /// it, measured at the caller's margin.
-    /// Convenience: exposed for RPC storage repair band query.
-    pub async fn get_storage_repair_band(&self, margin: u32) -> StorageRepairBand {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageRepairBand {
-                margin,
-                response: tx,
-            })
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
-    /// Convenience: exposed for RPC storage challenge outcome query.
-    pub async fn get_storage_outcome(
-        &self,
-        challenge_id: u64,
-    ) -> Option<crate::domain::storage_deal::ChallengeResult> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageOutcome {
-                challenge_id,
-                response: tx,
-            })
-            .await;
-        rx.await.unwrap_or(None)
-    }
-
     pub async fn get_locator(&self) -> Vec<String> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetLocator(tx)).await;
@@ -1547,9 +1288,12 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub async fn get_qc_blob(&self, height: u64) -> Option<crate::consensus::qc::QcBlob> {
+    pub async fn get_ldf_certificate(&self, height: u64) -> Option<LdfCertificate> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetQcBlob(height, tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfCertificate(height, tx))
+            .await;
         rx.await.unwrap_or(None)
     }
 
@@ -1600,69 +1344,104 @@ impl ChainHandle {
             .map_err(|_| "validator directory reply was lost".to_string())?
     }
 
-    /// A read of the B.U.D. 3.0 registry: one object or one validator's shares.
-    pub async fn bud3(
+    /// A read of the B.U.D. registry: one object or one validator's shares.
+    pub async fn bud(
         &self,
-        query: crate::storage::bud3::registry::Bud3Query,
+        query: crate::bud::registry::BudQuery,
     ) -> Result<serde_json::Value, &'static str> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::GetBud3(query, tx))
+            .send(ChainCommand::GetBud(query, tx))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Resolve a batch of B.U.D. 3.0 NFT bindings (`NftId`) in a single actor turn.
-    pub async fn bud3_nfts(
+    /// The registered record of one B.U.D. object, by commitment. `None`
+    /// when no object is registered under the key.
+    pub async fn bud_object_record(
         &self,
-        nfts: Vec<crate::storage::bud3::registry::NftId>,
+        key: crate::bud::registry::ObjectKey,
+    ) -> Option<crate::bud::pipeline::ObjectRecord> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::GetBudObjectRecord(key, tx))
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Answer one `bud_storage*` request through the node's B.U.D. RPC
+    /// service. The outer error means the actor is gone; the inner one is
+    /// the service's refusal.
+    pub async fn bud_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Result<serde_json::Value, String>, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudRpc {
+                method: method.to_string(),
+                params,
+                reply,
+            })
+            .await
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
+    }
+
+    /// Resolve a batch of B.U.D. NFT bindings (`NftId`) in a single actor turn.
+    pub async fn bud_nfts(
+        &self,
+        nfts: Vec<crate::bud::registry::NftId>,
     ) -> Result<Vec<serde_json::Value>, &'static str> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::GetBud3Nfts(nfts, tx))
+            .send(ChainCommand::GetBudNfts(nfts, tx))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Verify and store node-local B.U.D. 3.0 custody symbols against live consensus roots.
-    pub async fn bud3_store_verified_symbols(
+    /// Verify node-local B.U.D. custody symbols against live consensus roots
+    /// and keep them in the bounded cache; `persist` also writes them to
+    /// disk, for the shares this node holds itself.
+    pub async fn bud_store_verified_symbols(
         &self,
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
-        items: Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>,
+        items: Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        persist: bool,
     ) -> Result<Result<usize, String>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3StoreVerifiedSymbols {
+            .send(ChainCommand::BudStoreVerifiedSymbols {
                 holder,
                 object,
                 segment,
                 items,
+                persist,
                 reply,
             })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// Read verified B.U.D. 3.0 symbol items and segment roots for `(holder, object, segment)`.
-    pub async fn bud3_get_symbols(
+    /// Read verified B.U.D. symbol items and segment roots for `(holder, object, segment)`.
+    pub async fn bud_get_symbols(
         &self,
         holder: [u8; 32],
         object: [u8; 32],
         segment: u64,
         first_esi: u32,
         count: u32,
-    ) -> Result<Result<Bud3SymbolPage, String>, &'static str> {
+    ) -> Result<Result<BudSymbolPage, String>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3GetSymbols {
+            .send(ChainCommand::BudGetSymbols {
                 holder,
                 object,
                 segment,
@@ -1671,23 +1450,21 @@ impl ChainHandle {
                 reply,
             })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// G8 paid public fallback decode via the chain actor's verified symbol store.
-    pub async fn bud3_get_content(
+    pub async fn bud_get_content(
         &self,
-        receipt: crate::storage::bud3::view::PaidViewReceipt,
-    ) -> Result<Result<Vec<u8>, crate::storage::bud3::view::ViewBud3Error>, &'static str> {
+        receipt: crate::bud::view::PaidViewReceipt,
+    ) -> Result<Result<Vec<u8>, crate::bud::view::ViewBudError>, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ChainCommand::Bud3GetContent { receipt, reply })
+            .send(ChainCommand::BudGetContent { receipt, reply })
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// Resolve a registered validator's 32-byte Ed25519 transport peer key.
@@ -1703,9 +1480,8 @@ impl ChainHandle {
         self.tx
             .send(ChainCommand::ValidatorPeerId(owner, reply))
             .await
-            .map_err(|_| "B.U.D. 3.0 chain actor is unavailable")?;
-        rx.await
-            .map_err(|_| "B.U.D. 3.0 chain actor reply was lost")
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
     /// The quantum alarm and the observed crypto facts of the native domains.
@@ -1715,7 +1491,7 @@ impl ChainHandle {
         rx.await.unwrap_or(serde_json::Value::Null)
     }
 
-    /// The latest Root Seal height and the latest verified anchor at or below
+    /// The latest deep lock height and the latest LDF certificate at or below
     /// `live`.
     pub async fn pq_sealed_heights(&self, live: u64) -> (Option<u64>, Option<u64>) {
         let (tx, rx) = oneshot::channel();
@@ -1811,6 +1587,136 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
+    /// One fact of the Fact Ledger, as JSON (`null` fact when unknown).
+    pub async fn get_fact(&self, id: crate::settlement::registries::FactId) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetFact(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The mirrors of one B.U.D. object and its deletion notices
+    /// (`bud_getContentMirrors`).
+    pub async fn get_content_mirrors(&self, object: [u8; 32]) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetContentMirrors(object, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The accounts a hub address answers for: itself and every account
+    /// bound to it, in CAIP-10 and ERC-7930 forms.
+    pub async fn bound_accounts(&self, hub: crate::core::address::Address) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetBoundAccounts(hub, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// One atomic bundle (`bud_getBundle`).
+    pub async fn get_bundle(&self, id: [u8; 32]) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetBundle(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// One open swap (`bud_getSwap`).
+    pub async fn get_swap(&self, id: crate::settlement::swap::SwapId) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetSwap(id, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The messages in flight to `target` (`bud_getOutboundMessages`).
+    pub async fn get_outbound_messages(
+        &self,
+        target: crate::domain::types::DomainId,
+    ) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetOutboundMessages(target, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The proof of the LDF checkpoint at `height` (the last certified one
+    /// when `None`) for a client without a node.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_checkpoint_proof`.
+    pub async fn get_ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<budlum_types::ldf::LdfCheckpointProof, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfCheckpointProof(height, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The export proof of the checkpoint at `height` for `profile`.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_export_proof`.
+    pub async fn get_ldf_export_proof(
+        &self,
+        height: u64,
+        profile: crate::light_client::export_profile::ExportProfile,
+    ) -> Result<crate::light_client::export_profile::LdfExportProof, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfExportProof(height, profile, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The LDF trust a client without a node starts from.
+    pub async fn get_ldf_trust(&self) -> Option<budlum_types::ldf::LdfTrust> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLdfTrust(tx)).await;
+        rx.await.ok()
+    }
+
+    /// The account policy of `address`. The outer `None` means the actor did
+    /// not answer; the inner one that the account has no policy yet.
+    pub async fn get_auth_policy(
+        &self,
+        address: Address,
+    ) -> Option<Option<crate::account_abstraction::auth_policy::AccountPolicy>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetAuthPolicy(address, tx)).await;
+        rx.await.ok()
+    }
+
+    /// The hub messages waiting for `domain`, with their due heights, and
+    /// the delivery list its next block takes in.
+    pub async fn get_pending_deliveries(
+        &self,
+        domain: crate::domain::types::DomainId,
+    ) -> serde_json::Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetPendingDeliveries(domain, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
     pub async fn get_settlement_info(&self) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetSettlementInfo(tx)).await;
@@ -1824,7 +1730,7 @@ impl ChainHandle {
     pub async fn get_global_header(
         &self,
         height: u64,
-    ) -> Option<crate::settlement::GlobalBlockHeader> {
+    ) -> Option<crate::consensus::global_block::GlobalBlockHeader> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1846,14 +1752,14 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Derive the canonical three-bucket [`crate::settlement::GlobalFinalityCertificate`]
+    /// Derive the canonical three-bucket [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// for `checkpoint_height` (`None` uses the current chain tip height).
     /// Returns `None` when no consensus domain is registered or when `checkpoint_height`
     /// exceeds the node's current tip.
     pub async fn get_finality_certificate(
         &self,
         checkpoint_height: Option<u64>,
-    ) -> Option<crate::settlement::GlobalFinalityCertificate> {
+    ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1921,7 +1827,7 @@ impl ChainHandle {
     pub async fn build_global_header(
         &self,
         _dummy: Option<()>,
-    ) -> Result<crate::settlement::GlobalBlockHeader, String> {
+    ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::BuildGlobalHeader(tx)).await;
         rx.await
@@ -1970,7 +1876,7 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The Mikoriza rows and the capped restaked weight of each validator.
+    /// The shared security rows and the capped restaked weight of each validator.
     pub async fn get_restaked_validators(
         &self,
     ) -> (
@@ -2537,7 +2443,9 @@ impl ChainHandle {
     }
 
     #[cfg(test)]
-    pub async fn seal_global_header(&self) -> Result<crate::settlement::GlobalBlockHeader, String> {
+    pub async fn seal_global_header(
+        &self,
+    ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::SealGlobalHeader(tx)).await;
         rx.await
@@ -2549,67 +2457,6 @@ impl ChainHandle {
         let _ = self.tx.send(ChainCommand::FlushStorage(tx)).await;
         rx.await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
-    // ─── B.U.D.: Storage operations public API ─────
-
-    /// Query all storage deals.
-    pub async fn get_storage_deals(
-        &self,
-    ) -> Result<Vec<crate::domain::storage_deal::StorageDeal>, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetStorageDeals(tx)).await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    /// Query all storage challenges.
-    /// Convenience: exposed for RPC storage challenge query surface.
-    pub async fn get_storage_challenges(
-        &self,
-    ) -> Result<Vec<crate::domain::storage_deal::RetrievalChallenge>, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetStorageChallenges(tx)).await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    /// Query storage economics events for reporting/gossip adapters.
-    pub async fn get_storage_economics_events(
-        &self,
-    ) -> Result<Vec<crate::chain::blockchain::StorageEconomicsEvent>, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageEconomicsEvents(tx))
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    /// Query aggregate storage economics accounting.
-    /// Convenience: exposed for RPC storage economics summary.
-    pub async fn get_storage_economics_summary(&self) -> Result<serde_json::Value, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageEconomicsSummary(tx))
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
-    }
-
-    /// Query a single operator's accrued rewards, slash events, and active
-    /// Deal count without relying on an off-chain indexer.
-    pub async fn get_storage_operator_economics(
-        &self,
-        operator: Address,
-    ) -> Result<serde_json::Value, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetStorageOperatorEconomics {
-                operator,
-                response: tx,
-            })
-            .await;
-        rx.await.map_err(|_| "Actor dropped".to_string())
     }
 
     pub async fn bns_resolve(&self, name: String) -> Option<Address> {
@@ -2630,7 +2477,7 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The content of a live `.bud` name, read through the B.U.D. 3.0 view.
+    /// The content of a live `.bud` name, read through the B.U.D. view.
     pub async fn bns_resolve_content(&self, name: String) -> Option<BnsContentView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -2658,7 +2505,7 @@ impl ChainHandle {
         &self,
         parent: String,
         label: String,
-    ) -> Option<crate::storage::bud3::content_ref::ContentRef> {
+    ) -> Option<crate::bud::content_ref::ContentRef> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2914,7 +2761,7 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn market_get_offers(&self) -> Vec<crate::pollen::DataOffer> {
+    pub async fn market_get_offers(&self) -> Vec<crate::data_market::DataOffer> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2927,8 +2774,8 @@ impl ChainHandle {
     /// content is not listed and reading it needs no grant.
     pub async fn pollen_asset_for_content(
         &self,
-        manifest_id: crate::storage::ContentId,
-    ) -> Option<crate::pollen::AssetId> {
+        manifest_id: crate::bud::ContentId,
+    ) -> Option<crate::data_market::AssetId> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2942,10 +2789,10 @@ impl ChainHandle {
         // and defaulting the other way would open the paywall whenever the
         // chain task is busy.
         rx.await
-            .unwrap_or_else(|_| Some(crate::pollen::AssetId::zero()))
+            .unwrap_or_else(|_| Some(crate::data_market::AssetId::zero()))
     }
 
-    pub async fn pollen_get_data_assets(&self) -> Vec<crate::pollen::DataAsset> {
+    pub async fn pollen_get_data_assets(&self) -> Vec<crate::data_market::DataAsset> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2954,7 +2801,7 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_access_grants(&self) -> Vec<crate::pollen::AccessGrant> {
+    pub async fn pollen_get_access_grants(&self) -> Vec<crate::data_market::AccessGrant> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2963,7 +2810,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_sale_authorizations(&self) -> Vec<crate::pollen::SaleAuthorization> {
+    pub async fn pollen_get_sale_authorizations(
+        &self,
+    ) -> Vec<crate::data_market::SaleAuthorization> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2972,7 +2821,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_encryption_policies(&self) -> Vec<crate::pollen::EncryptionPolicy> {
+    pub async fn pollen_get_encryption_policies(
+        &self,
+    ) -> Vec<crate::data_market::EncryptionPolicy> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -2981,7 +2832,9 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_purchase_receipts(&self) -> Vec<crate::pollen::PollenPurchaseReceipt> {
+    pub async fn pollen_get_purchase_receipts(
+        &self,
+    ) -> Vec<crate::data_market::PollenPurchaseReceipt> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -3026,6 +2879,9 @@ impl ChainHandle {
 pub struct ChainActor {
     blockchain: Blockchain,
     rx: mpsc::Receiver<ChainCommand>,
+    /// The node's B.U.D. RPC service: the one answer to every
+    /// `bud_storage*` method the server declares.
+    bud_rpc: crate::bud::rpc::BudRpcService,
 }
 
 impl ChainActor {
@@ -3047,7 +2903,14 @@ impl ChainActor {
 
     pub fn new(blockchain: Blockchain) -> (Self, ChainHandle) {
         let (tx, rx) = mpsc::channel(1000);
-        (Self { blockchain, rx }, ChainHandle { tx })
+        (
+            Self {
+                blockchain,
+                rx,
+                bud_rpc: crate::bud::rpc::BudRpcService::default(),
+            },
+            ChainHandle { tx },
+        )
     }
 
     /// Proof for one account, drawn from the consensus accounts tree the
@@ -3069,29 +2932,6 @@ impl ChainActor {
     /// right on a chain with 100 blocks per epoch.
     fn ai_query_height(&self) -> u64 {
         self.blockchain.state.current_block_height
-    }
-
-    fn storage_economics_disabled_on_mainnet(&self) -> bool {
-        self.blockchain.chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
-    }
-
-    fn mainnet_storage_disabled_error() -> String {
-        "B.U.D. storage economics are disabled on mainnet until transaction-only accounting is wired".into()
-    }
-
-    /// View grants are state-root bearing (`view_grants.root()` folds into
-    /// the storage registry root): mutating them between blocks diverges the
-    /// local root from every peer that did not see the RPC call. The refusal
-    /// is chain-independent until grant changes ride a block transaction.
-    fn view_grant_rpc_mutation_error() -> String {
-        "view grants are state-root bearing and cannot be mutated over RPC; submit StorageTx::IssueViewGrant or StorageTx::RevokeViewGrant through bud_sendRawTransaction".into()
-    }
-
-    fn social_delete_rpc_mutation_error() -> String {
-        "social delete changes state-root bearing rows and cannot be applied over RPC; submit StorageTx::SocialDelete through bud_sendRawTransaction".into()
     }
 
     pub async fn run(mut self) {
@@ -3165,24 +3005,15 @@ impl ChainActor {
                 }
                 ChainCommand::ProduceBlock(producer, tx) => {
                     let result = self.blockchain.produce_block(producer);
-                    if let Some((_, ref cids)) = result {
+                    if result.is_some() {
                         self.blockchain.start_pending_finality_round();
-                        if !cids.is_empty() {
-                            tracing::info!(count = cids.len(), "NftBurn detected during production - notifying node for physical pruning");
-                        }
                     }
                     let _ = tx.send(result);
                 }
                 ChainCommand::ValidateAndAddBlock(block, res_tx) => {
-                    let res = self.blockchain.validate_and_add_block(block);
-                    if let Ok(ref cids) = res {
+                    let res = self.blockchain.validate_and_add_block(*block);
+                    if res.is_ok() {
                         self.blockchain.start_pending_finality_round();
-                        if !cids.is_empty() {
-                            tracing::info!(
-                                count = cids.len(),
-                                "NftBurn detected - notifying node for physical pruning"
-                            );
-                        }
                     }
                     let _ = res_tx.send(res);
                 }
@@ -3193,6 +3024,9 @@ impl ChainActor {
                 ChainCommand::GetTxReceipt(hash, tx) => {
                     let receipt = self.blockchain.get_transaction_receipt(&hash);
                     let _ = tx.send(receipt);
+                }
+                ChainCommand::GetFinalityStatus(height, tx) => {
+                    let _ = tx.send(self.blockchain.finality_status(height));
                 }
                 ChainCommand::TxPrecheck(tx_obj, tx) => {
                     let _ = tx.send(self.blockchain.tx_precheck(&tx_obj));
@@ -3242,8 +3076,8 @@ impl ChainActor {
                     let state = self.blockchain.get_aggregator_state();
                     let _ = tx.send(state);
                 }
-                ChainCommand::ImportPrunedSegment(blocks, cert, qc, res_tx) => {
-                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &qc);
+                ChainCommand::ImportPrunedSegment(blocks, cert, ldf, res_tx) => {
+                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &ldf);
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::HandleFinalityCert(cert, res_tx) => {
@@ -3311,22 +3145,37 @@ impl ChainActor {
                     );
                     let _ = response.send(result);
                 }
-                ChainCommand::ImportQcBlob(blob, res_tx) => {
-                    let res = self.blockchain.import_qc_blob(blob).map_err(|e| e.clone());
+                ChainCommand::ImportLdfCertificate(cert, res_tx) => {
+                    let res = self.blockchain.import_ldf_certificate(*cert);
                     if res.is_ok() {
                         self.blockchain.start_pending_finality_round();
                     }
                     let _ = res_tx.send(res);
                 }
-                ChainCommand::HandleQcFaultProof(proof, res_tx) => {
-                    let _ = res_tx.send(
-                        self.blockchain
-                            .handle_qc_fault_proof(proof)
-                            .map_err(|e| e.clone()),
-                    );
+                ChainCommand::HandleLdfAttestation(att, res_tx) => {
+                    let res = self.blockchain.handle_ldf_attestation(*att);
+                    if matches!(res, Ok(Some(_))) {
+                        self.blockchain.start_pending_finality_round();
+                    }
+                    let _ = res_tx.send(res);
+                }
+                ChainCommand::ProduceLaneBAttestation(height, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_lane_b_attestation(height));
+                }
+                ChainCommand::ProduceDeepLockBridge(res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_deep_lock_bridge());
+                }
+                ChainCommand::GatherCarriage(payload, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.gather_carriage(*payload));
+                }
+                ChainCommand::HandleBlockLock(lock, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.handle_block_lock(*lock));
+                }
+                ChainCommand::ProduceBlockLock(res_tx) => {
+                    let _ = res_tx.send(self.blockchain.produce_block_lock());
                 }
                 ChainCommand::SubmitSlashingEvidence(evidence, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.submit_slashing_evidence(evidence));
+                    let _ = res_tx.send(self.blockchain.submit_slashing_evidence(*evidence));
                 }
                 ChainCommand::GetRegistryMember(account, role, res_tx) => {
                     let _ =
@@ -3413,9 +3262,8 @@ impl ChainActor {
                 ChainCommand::FindCommonHeight(locator, tx) => {
                     let _ = tx.send(self.blockchain.find_common_height(&locator));
                 }
-                ChainCommand::GetQcBlob(height, tx) => {
-                    let res = self.blockchain.get_qc_blob(height);
-                    let _ = tx.send(res);
+                ChainCommand::GetLdfCertificate(height, tx) => {
+                    let _ = tx.send(self.blockchain.get_ldf_certificate(height));
                 }
                 ChainCommand::GetFinalityCert(height, tx) => {
                     let res = self
@@ -3432,42 +3280,80 @@ impl ChainActor {
                 ChainCommand::GetQuantumView(tx) => {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
-                ChainCommand::GetBud3(query, tx) => {
+                ChainCommand::GetBudObjectRecord(key, tx) => {
+                    let record = self
+                        .blockchain
+                        .state
+                        .bud
+                        .object(&key)
+                        .map(|entry| entry.record.clone());
+                    let _ = tx.send(record);
+                }
+                ChainCommand::GetBud(query, tx) => {
                     let query = match query {
-                        crate::storage::bud3::registry::Bud3Query::Grant(tag) => {
-                            crate::storage::bud3::registry::Bud3Query::GrantAt(
+                        crate::bud::registry::BudQuery::Grant(tag) => {
+                            crate::bud::registry::BudQuery::GrantAt(
                                 tag,
                                 self.blockchain.state.epoch_index,
                             )
                         }
                         other => other,
                     };
-                    let _ = tx.send(self.blockchain.state.bud3_registry.query_json(&query));
+                    let _ = tx.send(self.blockchain.state.bud.query_json(&query));
                 }
-                ChainCommand::GetBud3Nfts(nfts, tx) => {
-                    let values =
-                        nfts.into_iter()
-                            .map(|nft| {
-                                self.blockchain.state.bud3_registry.query_json(
-                                    &crate::storage::bud3::registry::Bud3Query::Nft(nft),
-                                )
-                            })
-                            .collect();
+                ChainCommand::BudRpc {
+                    method,
+                    params,
+                    reply,
+                } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let view = crate::bud::rpc::BudRpcView {
+                        registry: &self.blockchain.state.bud,
+                        nfts: Some(&self.blockchain.state.nft_registry),
+                        epoch: self.blockchain.state.epoch_index,
+                    };
+                    // The handle is the RPC server's door: only the methods
+                    // the public RPC serves pass. The upload sessions and the
+                    // custody streams stay with the node-local gateway.
+                    let res = if crate::bud::BUD_RPC_METHODS.contains(&method.as_str()) {
+                        let source = self.blockchain.bud_symbol_source();
+                        self.bud_rpc
+                            .handle_in(&method, &params, view, &source, now_sec)
+                    } else if crate::bud::BUD_LOCAL_METHODS.contains(&method.as_str()) {
+                        Err(format!("`{method}` is node-local and not served here"))
+                    } else {
+                        Err(format!("unknown B.U.D. RPC method `{method}`"))
+                    };
+                    let _ = reply.send(res);
+                }
+                ChainCommand::GetBudNfts(nfts, tx) => {
+                    let values = nfts
+                        .into_iter()
+                        .map(|nft| {
+                            self.blockchain
+                                .state
+                                .bud
+                                .query_json(&crate::bud::registry::BudQuery::Nft(nft))
+                        })
+                        .collect();
                     let _ = tx.send(values);
                 }
-                ChainCommand::Bud3StoreVerifiedSymbols {
+                ChainCommand::BudStoreVerifiedSymbols {
                     holder,
                     object,
                     segment,
                     items,
+                    persist,
                     reply,
                 } => {
                     let res = self
                         .blockchain
-                        .store_verified_bud3_symbols(&holder, &object, segment, &items);
+                        .admit_bud_symbols(&holder, &object, segment, &items, persist);
                     let _ = reply.send(res);
                 }
-                ChainCommand::Bud3GetSymbols {
+                ChainCommand::BudGetSymbols {
                     holder,
                     object,
                     segment,
@@ -3477,18 +3363,16 @@ impl ChainActor {
                 } => {
                     let res = self
                         .blockchain
-                        .fetch_verified_bud3_symbol_page(
-                            &holder, &object, segment, first_esi, count,
-                        )
-                        .map(|(symbol_size, roots, items)| Bud3SymbolPage {
+                        .fetch_verified_bud_symbol_page(&holder, &object, segment, first_esi, count)
+                        .map(|(symbol_size, roots, items)| BudSymbolPage {
                             symbol_size,
                             roots,
                             items,
                         });
                     let _ = reply.send(res);
                 }
-                ChainCommand::Bud3GetContent { receipt, reply } => {
-                    let res = self.blockchain.decode_bud3_paid_content(&receipt);
+                ChainCommand::BudGetContent { receipt, reply } => {
+                    let res = self.blockchain.decode_bud_paid_content(&receipt);
                     let _ = reply.send(res);
                 }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
@@ -3540,6 +3424,68 @@ impl ChainActor {
                     let res = self.blockchain.apply_state_snapshot(snapshot);
                     let _ = res_tx.send(res.map_err(|e: String| e.clone()));
                 }
+                ChainCommand::GetFact(id, tx) => {
+                    let _ = tx.send(crate::settlement::binding_proof::fact_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
+                }
+                ChainCommand::GetBoundAccounts(hub, tx) => {
+                    let _ = tx.send(crate::registry::account_binding::accounts_json(
+                        self.blockchain.state.identity.account_bindings(),
+                        self.blockchain.chain_id,
+                        &hub,
+                    ));
+                }
+                ChainCommand::GetBundle(id, tx) => {
+                    let _ = tx.send(crate::settlement::bundle::bundle_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
+                }
+                ChainCommand::GetContentMirrors(object, tx) => {
+                    let _ = tx.send(crate::settlement::content_facts::mirrors_json(
+                        &self.blockchain.state,
+                        &object,
+                    ));
+                }
+                ChainCommand::GetSwap(id, tx) => {
+                    let _ = tx.send(crate::settlement::swap::swap_json(
+                        &self.blockchain.state,
+                        &id,
+                    ));
+                }
+                ChainCommand::GetOutboundMessages(target, tx) => {
+                    let _ = tx.send(crate::settlement::outbox::outbound_json(
+                        &self.blockchain.state,
+                        target,
+                    ));
+                }
+                ChainCommand::GetLdfCheckpointProof(height, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_checkpoint_proof(height));
+                }
+                ChainCommand::GetLdfTrust(tx) => {
+                    let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetAuthPolicy(address, tx) => {
+                    let _ = tx.send(
+                        self.blockchain
+                            .state
+                            .auth_policies
+                            .policy(&address)
+                            .cloned(),
+                    );
+                }
+                ChainCommand::GetLdfExportProof(height, profile, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_export_proof(height, profile));
+                }
+                ChainCommand::GetPendingDeliveries(domain, tx) => {
+                    let _ = tx.send(crate::settlement::delivery::pending_deliveries_json(
+                        &self.blockchain.state,
+                        self.blockchain.chain_id,
+                        domain,
+                    ));
+                }
                 ChainCommand::GetSettlementInfo(tx) => {
                     let header = self.blockchain.build_global_header(None);
                     let latest = self
@@ -3557,7 +3503,7 @@ impl ChainActor {
                         "globalHeight": global_height,
                         "latestGlobalHash": latest
                             .as_ref()
-                            .map(super::super::settlement::global_block::GlobalBlockHeader::calculate_hash)
+                            .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
                             .map(|hash| format!("0x{hash}")),
                         "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
                         "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),
@@ -4003,372 +3949,6 @@ impl ChainActor {
                     });
                     let _ = res_tx.send(res);
                 }
-                // ─── B.U.D.: Storage operations ─────
-                // Manifest registration, deal opening, repair acceptance and
-                // retrieval challenges are `StorageTx` transactions applied in
-                // block; no command here writes the storage registry.
-                ChainCommand::IssueViewGrant { response, .. } => {
-                    // View grants are folded into the storage state root, so
-                    // issuing one between blocks rewrites the local node's
-                    // root alone: a peer that never saw this RPC call computes
-                    // a different root and rejects honest blocks.
-                    // Until grants ride a block transaction, the RPC mutation
-                    // path is refused on every chain, not only on mainnet.
-                    let _ = response.send(Err(Self::view_grant_rpc_mutation_error()));
-                    continue;
-                }
-                ChainCommand::RevokeViewGrant { response, .. } => {
-                    // Same invariant as IssueViewGrant: the grant book is
-                    // state-root bearing and may only change inside a block.
-                    let _ = response.send(Err(Self::view_grant_rpc_mutation_error()));
-                    continue;
-                }
-                ChainCommand::SocialDelete { response, .. } => {
-                    // A delete rewrites the grant book and the rows keyed by the
-                    // content, all state-root bearing. Applied between blocks it
-                    // changes this node's root alone, so it is refused on every
-                    // chain until it rides a block transaction.
-                    let _ = response.send(Err(Self::social_delete_rpc_mutation_error()));
-                    continue;
-                }
-                ChainCommand::GetViewGrants {
-                    content_id,
-                    response,
-                } => {
-                    let registry = &self.blockchain.state.storage_registry;
-                    let rows = registry.view_grants_for(&content_id);
-                    let live = registry.live_view_grant_count(&content_id);
-                    let _ = response.send((rows, live));
-                }
-                ChainCommand::MayViewContent {
-                    content_id,
-                    viewer,
-                    key_id,
-                    owner,
-                    response,
-                } => {
-                    let ok = self.blockchain.state.storage_registry.may_view(
-                        &content_id,
-                        &viewer,
-                        &key_id,
-                        &owner,
-                    );
-                    let _ = response.send(ok);
-                }
-                ChainCommand::RegisterConfidentialCommit {
-                    commit,
-                    auth,
-                    response,
-                } => {
-                    if self.storage_economics_disabled_on_mainnet() {
-                        let _ = response.send(Err(Self::mainnet_storage_disabled_error()));
-                        continue;
-                    }
-                    let _ = (commit, auth);
-                    let _ = response.send(Err(
-                        "Out-of-block confidential commit registration is disabled to preserve state-root consensus; submit StorageTx::CommitConfidentialBody through bud_sendRawTransaction"
-                            .to_string(),
-                    ));
-                }
-                ChainCommand::GetConfidentialOwner {
-                    content_id,
-                    response,
-                } => {
-                    let _ =
-                        response.send(self.blockchain.state.storage_registry.owner_of(&content_id));
-                }
-                ChainCommand::GetConfidentialCommit {
-                    content_id,
-                    response,
-                } => {
-                    let c = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .get_confidential_commit(&content_id)
-                        .cloned();
-                    let _ = response.send(c);
-                }
-                ChainCommand::DeriveCodingAudit {
-                    manifest_id,
-                    challenge_id,
-                    response,
-                } => {
-                    if self.storage_economics_disabled_on_mainnet() {
-                        let _ = response.send(Err(Self::mainnet_storage_disabled_error()));
-                        continue;
-                    }
-                    // Same entropy shape as the retrieval challenge above, and
-                    // for the same reason: the column has to be unpredictable
-                    // to both sides. An opener who picks it picks one the
-                    // operator has; an operator who learns it in advance
-                    // stores that column and discards the rest.
-                    //
-                    // The last block hash is the chain's own contribution, so
-                    // neither party fixes it alone.
-                    let entropy = crate::core::hash::hash_fields_bytes(&[
-                        b"BDLM_RPC_CODING_AUDIT_ENTROPY_V1",
-                        &self.blockchain.chain_id.to_le_bytes(),
-                        self.blockchain.last_block().hash.as_bytes(),
-                        manifest_id.as_bytes(),
-                        &challenge_id.to_le_bytes(),
-                    ]);
-                    let res = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .get_manifest(&manifest_id)
-                        .ok_or_else(|| {
-                            format!(
-                                "no manifest {} in this registry, so there is no code word to \
-                                 audit",
-                                hex::encode(manifest_id.as_bytes())
-                            )
-                        })
-                        .and_then(|manifest| {
-                            crate::domain::storage_deal::StorageRegistry::derive_coding_audit(
-                                &entropy,
-                                manifest,
-                                challenge_id,
-                            )
-                            .map_err(|e| e.to_string())
-                        });
-                    let _ = response.send(res);
-                }
-                ChainCommand::AnswerCodingAudit {
-                    audit,
-                    data_column,
-                    parity_byte,
-                    column_proof,
-                    response,
-                } => {
-                    if self.storage_economics_disabled_on_mainnet() {
-                        let _ = response.send(Err(Self::mainnet_storage_disabled_error()));
-                        continue;
-                    }
-                    let res = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .verify_coding_audit(&audit, &data_column, parity_byte, &column_proof)
-                        .map_err(|e| e.to_string());
-                    let _ = response.send(res);
-                }
-                ChainCommand::GetStorageManifest {
-                    manifest_id,
-                    response,
-                } => {
-                    let manifest = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .get_manifest(&manifest_id)
-                        .cloned();
-                    let _ = response.send(manifest);
-                }
-                ChainCommand::GetStorageDealsByManifest {
-                    manifest_id,
-                    response,
-                } => {
-                    let deals = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .deals_for_manifest(&manifest_id)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(deals);
-                }
-                ChainCommand::GetStorageDealsByShard {
-                    manifest_id,
-                    shard_id,
-                    response,
-                } => {
-                    let deals = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .deals_for_shard(&manifest_id, &shard_id)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(deals);
-                }
-                ChainCommand::GetStorageOutcome {
-                    challenge_id,
-                    response,
-                } => {
-                    let outcome = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .get_result(challenge_id)
-                        .cloned();
-                    let _ = response.send(outcome);
-                }
-                ChainCommand::GetStorageRepairBand { margin, response } => {
-                    let registry = &self.blockchain.state.storage_registry;
-                    let band = StorageRepairBand {
-                        margin,
-                        // `k <= live < k + margin`: still reconstructible, but
-                        // the headroom is gone.
-                        repairable: registry.objects_needing_repair(margin),
-                        // Below `k`. A repair deal opened here rebuilds nothing
-                        // and only burns an operator bond, so it is reported
-                        // apart rather than folded into the band above.
-                        unrecoverable: registry.unrecoverable_objects(),
-                    };
-                    let _ = response.send(band);
-                }
-                ChainCommand::GetStorageDeals(res_tx) => {
-                    let deals = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .all_deals()
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let _ = res_tx.send(deals);
-                }
-                ChainCommand::GetStorageEconomicsEvents(res_tx) => {
-                    let events = self.blockchain.storage_economics_events().to_vec();
-                    let _ = res_tx.send(events);
-                }
-                ChainCommand::GetStorageEconomicsSummary(res_tx) => {
-                    let operator_rewards: Vec<_> = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .economics
-                        .operator_rewards
-                        .iter()
-                        .map(|(operator, amount)| {
-                            serde_json::json!({
-                                "operator": operator.to_string(),
-                                "amount": amount,
-                            })
-                        })
-                        .collect();
-                    let reallocation_tickets = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .all_reallocation_tickets();
-                    let pending_reallocations = reallocation_tickets
-                        .iter()
-                        .filter(|ticket| {
-                            ticket.status
-                                == crate::domain::storage_deal::ReallocationStatus::Pending
-                        })
-                        .count();
-                    let under_replicated_tickets = reallocation_tickets
-                        .iter()
-                        .filter(|ticket| {
-                            ticket.status
-                                == crate::domain::storage_deal::ReallocationStatus::UnderReplicated
-                        })
-                        .count();
-                    let active_replacements = reallocation_tickets
-                        .iter()
-                        .filter(|ticket| {
-                            ticket.status
-                                == crate::domain::storage_deal::ReallocationStatus::ActiveReplacement
-                        })
-                        .count();
-                    // A ticket's cause is the part of the incident an operator acts
-                    // on, and status alone cannot show it: a never-placed shard needs
-                    // a first deal opened, a failed one needs a holder replaced.
-                    let never_placed_tickets = reallocation_tickets
-                        .iter()
-                        .filter(|ticket| {
-                            ticket.cause
-                                == crate::domain::storage_deal::ReallocationCause::NeverPlaced
-                        })
-                        .count();
-                    let stats_epoch = self.blockchain.last_block().index
-                        / crate::core::chain_config::epoch_len_for_chain_id(
-                            self.blockchain.chain_id,
-                        );
-                    let under_replicated_shards = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .under_replicated_shards(stats_epoch)
-                        .len();
-                    let _ = res_tx.send(serde_json::json!({
-                        "slashedBondTotal": self.blockchain.state.storage_registry.economics.slashed_bond_total,
-                        "burnedBondTotal": self.blockchain.state.storage_registry.economics.burned_bond_total,
-                        "operatorRewards": operator_rewards,
-                        "eventCount": self.blockchain.storage_economics_events().len(),
-                        "replicationTarget": crate::domain::storage_deal::STORAGE_REPLICATION_TARGET,
-                        "pendingReallocations": pending_reallocations,
-                        "underReplicatedTickets": under_replicated_tickets,
-                        "activeReplacements": active_replacements,
-                        "underReplicatedShards": under_replicated_shards,
-                        "neverPlacedTickets": never_placed_tickets,
-                    }));
-                }
-                ChainCommand::GetStorageOperatorEconomics { operator, response } => {
-                    let slash_events: Vec<_> = self
-                        .blockchain
-                        .storage_economics_events()
-                        .iter()
-                        .filter(|event| {
-                            event.operator == operator
-                                && event.kind
-                                    == crate::chain::blockchain::StorageEconomicsEventKind::OperatorBondSlashed
-                        })
-                        .map(|event| {
-                            serde_json::json!({
-                                "epoch": event.epoch,
-                                "dealId": event.deal_id,
-                                "amount": event.amount,
-                                "balanceEffect": event.balance_effect,
-                            })
-                        })
-                        .collect();
-                    let active_deal_count = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .all_deals()
-                        .iter()
-                        .filter(|deal| deal.operator == operator && deal.is_active())
-                        .count();
-                    let accrued_rewards = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .economics
-                        .operator_rewards
-                        .get(&operator)
-                        .copied()
-                        .unwrap_or(0);
-                    let slash_total = slash_events.iter().fold(0u64, |total, event| {
-                        total.saturating_add(event["amount"].as_u64().unwrap_or(0))
-                    });
-                    let _ = response.send(serde_json::json!({
-                        "operator": format!("0x{}", operator.to_hex()),
-                        "accruedRewards": accrued_rewards,
-                        "activeDealCount": active_deal_count,
-                        "slashedBondTotal": slash_total,
-                        "slashHistory": slash_events,
-                        "slashedBondDisposition": "burn_from_operator_liquid_balance_best_effort",
-                    }));
-                }
-                ChainCommand::GetStorageChallenges(res_tx) => {
-                    let challenges = self
-                        .blockchain
-                        .state
-                        .storage_registry
-                        .all_challenges()
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let _ = res_tx.send(challenges);
-                }
                 ChainCommand::BnsResolve { name, response } => {
                     let _ = response.send(
                         self.blockchain
@@ -4388,22 +3968,23 @@ impl ChainActor {
                 ChainCommand::BnsResolveContent { name, response } => {
                     let state = &self.blockchain.state;
                     let epoch = state.epoch_index;
-                    let source = self.blockchain.bud3_symbol_source();
+                    let source = self.blockchain.bud_symbol_source();
                     let view =
-                        crate::bns::Bud3BnsResolver::binding(&state.bns_registry, &name, epoch)
-                            .map(|binding| {
+                        crate::bns::BudBnsResolver::binding(&state.bns_registry, &name, epoch).map(
+                            |binding| {
                                 let content = binding.content_ref;
-                                let bytes = crate::bns::Bud3BnsResolver::resolve_via_bud3_view(
+                                let bytes = crate::bns::BudBnsResolver::resolve_via_bud_view(
                                     &state.bns_registry,
-                                    &state.bud3_registry,
+                                    &state.bud,
                                     &source,
                                     &name,
                                     epoch,
-                                    &crate::bns::bud3::BnsViewAccess::default(),
+                                    &crate::bns::bud::BnsViewAccess::default(),
                                 )
                                 .map_err(|e| e.to_string());
                                 (content, bytes)
-                            });
+                            },
+                        );
                     let _ = response.send(view);
                 }
                 ChainCommand::BnsResolveSubdomain {

@@ -154,7 +154,7 @@ impl BudlumxyzRegistry {
         developer: Address,
         category: AppCategory,
         website_url: String,
-        manifest_id: Option<crate::storage::content_id::ContentId>,
+        manifest_id: Option<crate::bud::ContentId>,
         epoch: u64,
     ) -> Result<u64, BudlumxyzError> {
         if name.trim().is_empty()
@@ -218,7 +218,7 @@ impl BudlumxyzRegistry {
         id: u64,
         caller: &Address,
         new_url: Option<String>,
-        new_manifest: Option<crate::storage::content_id::ContentId>,
+        new_manifest: Option<crate::bud::ContentId>,
     ) -> Result<(), BudlumxyzError> {
         if let Some(ref url) = new_url {
             if !is_valid_app_url(url) {
@@ -319,7 +319,7 @@ impl BudlumxyzRegistry {
         &mut self,
         id: u64,
         expected_developer: &crate::core::address::Address,
-        expected_manifest_id: Option<crate::storage::content_id::ContentId>,
+        expected_manifest_id: Option<crate::bud::ContentId>,
         expected_website_url_hash: &[u8; 32],
     ) -> Result<(), BudlumxyzError> {
         use sha2::{Digest, Sha256};
@@ -389,7 +389,7 @@ impl BudlumxyzRegistry {
             match app.manifest_id {
                 Some(manifest_id) => {
                     hasher.update([1u8]);
-                    hasher.update(manifest_id.0);
+                    hasher.update(manifest_id.digest);
                 }
                 None => hasher.update([0u8]),
             }
@@ -409,8 +409,8 @@ impl BudlumxyzRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bud::ContentId;
     use crate::core::address::Address;
-    use crate::storage::content_id::ContentId;
 
     #[test]
     fn register_and_attest_flow() {
@@ -422,7 +422,7 @@ mod tests {
                 dev,
                 AppCategory::SocialFi,
                 "https://example.bud".into(),
-                Some(ContentId([2u8; 32])),
+                Some(ContentId::from_public_digest([2u8; 32], 0)),
                 1,
             )
             .expect("a fresh registry has no id to collide with");
@@ -565,11 +565,14 @@ mod tests {
                 id,
                 &dev,
                 Some("https://new.bud".into()),
-                Some(ContentId([3u8; 32]))
+                Some(ContentId::from_public_digest([3u8; 32], 0))
             )
             .is_ok());
         assert_eq!(reg.apps[&id].website_url, "https://new.bud");
-        assert_eq!(reg.apps[&id].manifest_id, Some(ContentId([3u8; 32])));
+        assert_eq!(
+            reg.apps[&id].manifest_id,
+            Some(ContentId::from_public_digest([3u8; 32], 0))
+        );
     }
 
     #[test]
@@ -631,7 +634,7 @@ mod tests {
             id,
             &dev,
             Some("https://new.example".into()),
-            Some(ContentId([4u8; 32])),
+            Some(ContentId::from_public_digest([4u8; 32], 0)),
         )
         .unwrap();
         assert_ne!(root_before, reg.root());
