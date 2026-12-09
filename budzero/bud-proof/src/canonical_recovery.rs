@@ -140,7 +140,7 @@ mod tests {
     /// is the fourth-derivation check running in code: any drift among the
     /// three is caught here, before genesis re-derivation exists.
     #[test]
-    fn three_live_sources_reconcile_unanimously() {
+    fn all_live_sources_reconcile_unanimously() {
         let from_builder =
             program_hash_of(&build_private_transfer_check_program().expect("builder must emit"));
         let from_hash_table = parse_hex32(CANONICAL_PROGRAM_HASHES[2]);

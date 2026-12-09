@@ -79,9 +79,9 @@ backend = "pkcs11"
 backend = "pkcs11"
 
 # Add a deployment-specific PKCS#11 section outside source control.
-# Mainnet validators must expose Ed25519 plus BLS (`BUD_BLS_KEY`) and
-# Dilithium/PQ (`BUD_PQ_KEY`) material through the token; Ed25519-only HSM
-# backends fail closed at startup.
+# Mainnet validators must expose Ed25519 plus BLS (`BUD_BLS_KEY`) material
+# through the token; Ed25519-only HSM backends fail closed at startup. The
+# finality lane key is a hash-based key held beside the node, not in the token.
 # [validator.signer.pkcs11]
 # module_path = "/path/to/vendor-pkcs11.so"
 # slot_id = 0
