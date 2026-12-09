@@ -23,6 +23,7 @@ use crate::object_layer::ObjectLayerRegistry;
 use crate::prover::ProofClaimRegistry;
 use crate::security::quantum_canary::CanaryBook;
 use crate::settlement::global_block::GlobalHeaderWindow;
+use crate::settlement::ldf_ledger::LdfLedger;
 use serde::{Deserialize, Serialize};
 
 /// The digest folded in place of a registry that cannot be encoded.
@@ -67,7 +68,7 @@ pub struct SettlementRegistries {
     /// The finality checkpoint headers: built by the transition of
     /// every checkpoint block from the state at its end.
     pub global_headers: GlobalHeaderWindow,
-    /// Mikoriza: registrar contracts, restaked validators and the
+    /// shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
     /// anything.
@@ -96,6 +97,10 @@ pub struct SettlementRegistries {
         skip_serializing_if = "ClaimedDomainFinalityAdapter::is_empty"
     )]
     pub claimed_domain_finality: ClaimedDomainFinalityAdapter,
+    /// The LDF ledger: certificate digests, the final height, the lane set
+    /// roots and the latest deep lock, read by the global header V12.
+    #[serde(default, skip_serializing_if = "LdfLedger::is_empty")]
+    pub ldf: LdfLedger,
 }
 
 impl SettlementRegistries {
@@ -125,6 +130,7 @@ impl SettlementRegistries {
             && self.object_layer.is_empty()
             && self.event_bus.is_empty()
             && self.claimed_domain_finality.is_empty()
+            && self.ldf.is_empty()
     }
 
     /// True when the external intake holds any record - including governance-
@@ -140,6 +146,7 @@ impl SettlementRegistries {
             && intake.quorum.rounds.is_empty()
             && intake.pinned_ethereum_committees.is_empty()
             && intake.pinned_bitcoin_anchors.is_empty()
+            && intake.pinned_bitcoin_timestamps.is_empty()
             && intake.pinned_tendermint_anchors.is_empty()
             && intake.pinned_da_committees.is_empty()
             && intake.pinned_hotstuff_committees.is_empty()
@@ -164,6 +171,21 @@ impl SettlementRegistries {
     /// The serializer's message when the intake cannot be encoded.
     pub fn external_intake_digest(&self) -> Result<[u8; 32], String> {
         self.external_intake.state_digest()
+    }
+
+    /// The sorted-key Merkle root of the external intake the global header
+    /// carries: one leaf per registered domain entry, quorum record and pin,
+    /// so a light client opens one registration with a short path instead of
+    /// the whole encoded intake.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's message when the intake cannot be encoded.
+    pub fn external_intake_keyed_root(&self) -> Result<[u8; 32], String> {
+        crate::settlement::commitment_tree::sorted_key_root(
+            b"BDLM_EXTERNAL_INTAKE_LEAF_V1",
+            &self.external_intake,
+        )
     }
 
     /// The root a header carries for the external intake.
@@ -215,7 +237,7 @@ impl SettlementRegistries {
             &app_binding,
             &headers,
         ];
-        // Mikoriza joins only once it holds something, like the canary book.
+        // shared security joins only once it holds something, like the canary book.
         let shared_security = self.shared_security.root();
         if !self.shared_security.is_empty() {
             fields.push(b"BDLM_SHARED_SECURITY_V1");
@@ -245,6 +267,12 @@ impl SettlementRegistries {
         if !self.claimed_domain_finality.is_empty() {
             fields.push(b"BDLM_CLAIMED_DOMAIN_FINALITY_V1");
             fields.push(&claimed_domain_finality);
+        }
+        // The LDF ledger joins only once a certificate was recorded.
+        let ldf = self.ldf.commitment();
+        if !self.ldf.is_empty() {
+            fields.push(b"BDLM_LDF_LEDGER_V1");
+            fields.push(&ldf);
         }
         hash_fields_bytes(&fields)
     }

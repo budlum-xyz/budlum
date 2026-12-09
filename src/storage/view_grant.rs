@@ -141,7 +141,7 @@ impl std::fmt::Display for GrantAuthError {
             Self::BadSignature => write!(f, "grant authorization signature does not verify"),
             Self::WrongOwner => write!(f, "grant authorization key is not the content owner"),
             Self::VerifierUnavailable => {
-                write!(f, "grant signatures need the wallet-ml-dsa verifier")
+                write!(f, "grant signatures need an ML-DSA-87 owner key")
             }
         }
     }
@@ -201,13 +201,13 @@ impl GrantAuthorization {
     /// spend authority that produced it. Choosing it is what makes a grant mean
     /// "the wallet holding this key allowed this": a key cannot sign its way to
     /// an address the wallet itself does not own, and a grant could not be issued
-    /// under one derivation and spent under another. A binary without the
-    /// `wallet-ml-dsa` feature derives nothing and refuses everything.
+    /// under one derivation and spent under another. A key that is not an
+    /// ML-DSA-87 public key derives nothing and is refused.
     ///
     /// # Errors
     ///
-    /// Returns [`GrantAuthError::VerifierUnavailable`] when this build cannot
-    /// check ML-DSA-87 keys.
+    /// Returns [`GrantAuthError::VerifierUnavailable`] when the owner key is
+    /// not an ML-DSA-87 public key.
     pub fn derived_owner(&self) -> Result<Address, GrantAuthError> {
         crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&self.owner_key)
             .map_err(|_| GrantAuthError::VerifierUnavailable)
@@ -224,8 +224,7 @@ impl GrantAuthorization {
     /// # Errors
     ///
     /// [`GrantAuthError::WrongOwner`] when the key derives to another address,
-    /// [`GrantAuthError::BadSignature`] when the signature does not verify, which
-    /// includes a binary built without the `wallet-ml-dsa` feature.
+    /// [`GrantAuthError::BadSignature`] when the signature does not verify.
     pub fn verify(&self, digest: &[u8; 32], owner: &Address) -> Result<(), GrantAuthError> {
         self.verify_in(
             &crate::crypto::scheme::SchemeStatusRegistry::genesis(),

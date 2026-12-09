@@ -117,6 +117,57 @@ fn quantum_meet(a: QuantumClass, b: QuantumClass) -> QuantumClass {
     }
 }
 
+/// The hub's per-checkpoint record under locked dual finality: both lanes
+/// kept apart, the derived grade and the absolute break condition.
+pub use crate::ldf::grade::{CoFinality, FinalityGrade};
+
+/// Length of the canonical assurance-bundle encoding.
+///
+/// This is exposed for implementations of the published assurance-bundle
+/// standard.
+pub const GUARANTEE_WIRE_LEN: usize = 17;
+
+/// Why a byte string is not a canonical assurance-bundle encoding.
+///
+/// This is exposed for consumers that receive the bundle as bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuaranteeWireError {
+    /// The encoding is exactly [`GUARANTEE_WIRE_LEN`] bytes.
+    Length(usize),
+    /// Reversibility tags are 0 to 3.
+    ReversibilityTag(u8),
+    /// Tags 2 and 3 carry a zero parameter.
+    StrayParameter(u8),
+    /// A sample count is a `u16`.
+    SampleCountTooWide(u64),
+    /// Quantum tags are 0 to 2.
+    QuantumTag(u8),
+    /// A flag byte is 0 or 1.
+    Flag { at: usize, value: u8 },
+    /// Fault tolerance is at most the basis-point scale.
+    FaultTolerance(u16),
+}
+
+impl fmt::Display for GuaranteeWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length(n) => write!(f, "assurance bundle is {n} bytes, not {GUARANTEE_WIRE_LEN}"),
+            Self::ReversibilityTag(t) => write!(f, "unknown reversibility tag {t}"),
+            Self::StrayParameter(t) => {
+                write!(f, "reversibility tag {t} carries a non-zero parameter")
+            }
+            Self::SampleCountTooWide(n) => write!(f, "sample count {n} does not fit in u16"),
+            Self::QuantumTag(t) => write!(f, "unknown quantum tag {t}"),
+            Self::Flag { at, value } => write!(f, "flag byte {at} is {value}, not 0 or 1"),
+            Self::FaultTolerance(bps) => {
+                write!(f, "fault tolerance {bps} bps exceeds {BPS_SCALE}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GuaranteeWireError {}
+
 /// Exact finality guarantee of a single registered consensus domain or external adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityGuarantee {
@@ -126,6 +177,39 @@ pub struct FinalityGuarantee {
     pub slashable_backing: bool,
     /// Maximum tolerated adversarial fraction in basis points (`0..=10_000`).
     pub fault_tolerance_bps: u16,
+}
+
+/// Whether the adapter `spec` builds derives the parent block digest from the
+/// evidence it verified (`ExternalFinalityAdapter::attested_parent`).
+///
+/// A guarantee may declare parent binding only for these families: a parent
+/// claim the adapter does not check is a claim no ancestry challenge can
+/// refute, so it is not made. No wildcard arm: a new family states its answer.
+const fn external_adapter_binds_parent(spec: &AdapterSpec) -> bool {
+    match spec {
+        AdapterSpec::BitcoinSpv { .. }
+        | AdapterSpec::BitcoinSpvTimestamped { .. }
+        | AdapterSpec::BitVmCovenant { .. }
+        | AdapterSpec::CasperFfg { .. }
+        | AdapterSpec::MysticetiDag { .. } => true,
+        AdapterSpec::EthereumSync { .. }
+        | AdapterSpec::ZkVm { .. }
+        | AdapterSpec::TendermintCommit { .. }
+        | AdapterSpec::DataAvailability { .. }
+        | AdapterSpec::HotStuffQc { .. }
+        | AdapterSpec::DagCertificate { .. }
+        | AdapterSpec::BabylonEots { .. }
+        | AdapterSpec::NipopowSuperblock { .. }
+        | AdapterSpec::Ghostdag { .. }
+        | AdapterSpec::HoneyBadgerBft { .. }
+        | AdapterSpec::SolanaTowerBft { .. }
+        | AdapterSpec::PoSpaceVdf { .. }
+        | AdapterSpec::AptosJolteonBft { .. }
+        | AdapterSpec::NearDoomslugBft { .. }
+        | AdapterSpec::ChainKeyNiDkg { .. }
+        | AdapterSpec::HeterogeneousMultiProver { .. }
+        | AdapterSpec::StarkValidityRollup { .. } => false,
+    }
 }
 
 impl FinalityGuarantee {
@@ -303,6 +387,14 @@ impl FinalityGuarantee {
     /// the ceiling that the observed backing may only ever lower.
     #[must_use]
     fn for_external_spec_declared(spec: &AdapterSpec) -> Self {
+        let mut declared = Self::for_external_spec_family(spec);
+        declared.attestation.parent &= external_adapter_binds_parent(spec);
+        declared
+    }
+
+    /// The bundle each family's rules would give, before the parent claim is
+    /// held to what the family's adapter implements.
+    fn for_external_spec_family(spec: &AdapterSpec) -> Self {
         match spec {
             AdapterSpec::EthereumSync { committee, .. } => Self {
                 reversibility: FinalityReversibility::DeterministicQuorum,
@@ -341,7 +433,8 @@ impl FinalityGuarantee {
                     0
                 },
             },
-            AdapterSpec::BitcoinSpv { anchor, .. } => Self {
+            AdapterSpec::BitcoinSpv { anchor, .. }
+            | AdapterSpec::BitcoinSpvTimestamped { anchor, .. } => Self {
                 reversibility: FinalityReversibility::ProbabilisticWork {
                     confirmations: if anchor.is_some() {
                         crate::cross_domain::external::bitcoin_spv::REQUIRED_DEPTH
@@ -993,6 +1086,114 @@ impl FinalityGuarantee {
         }
     }
 
+    /// The 17-byte canonical encoding of this guarantee: reversibility tag
+    /// (u8), reversibility parameter (u64 BE, zero for the unparameterised
+    /// variants), quantum tag (u8), the four attestation flags (one byte
+    /// each, in the order state root, tx root, event root, parent), slashable
+    /// backing (u8) and fault tolerance (u16 BE).
+    ///
+    /// The same bytes are absorbed into every certificate row digest, so this
+    /// encoding is the one published assurance-bundle vectors pin. Exposed for
+    /// consumers that carry the bundle as bytes.
+    #[must_use]
+    pub fn wire_bytes(&self) -> [u8; GUARANTEE_WIRE_LEN] {
+        let (rev_tag, rev_param): (u8, u64) = match self.reversibility {
+            FinalityReversibility::ProbabilisticWork { confirmations } => (0, confirmations),
+            FinalityReversibility::DataAvailabilitySampled { min_samples } => {
+                (1, u64::from(min_samples))
+            }
+            FinalityReversibility::DeterministicQuorum => (2, 0),
+            FinalityReversibility::CryptographicValidity => (3, 0),
+        };
+        let quantum_tag: u8 = match self.quantum_posture {
+            QuantumClass::Classical => 0,
+            QuantumClass::Lattice => 1,
+            QuantumClass::Hash => 2,
+        };
+        let [p0, p1, p2, p3, p4, p5, p6, p7] = rev_param.to_be_bytes();
+        let [f0, f1] = self.fault_tolerance_bps.to_be_bytes();
+        [
+            rev_tag,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            quantum_tag,
+            u8::from(self.attestation.state_root),
+            u8::from(self.attestation.tx_root),
+            u8::from(self.attestation.event_root),
+            u8::from(self.attestation.parent),
+            u8::from(self.slashable_backing),
+            f0,
+            f1,
+        ]
+    }
+
+    /// Decode the 17-byte canonical encoding, refusing every byte string
+    /// [`Self::wire_bytes`] cannot produce. This is exposed for consumers that
+    /// receive the bundle as bytes.
+    ///
+    /// # Errors
+    ///
+    /// A wrong length, an unknown tag, a non-zero parameter on an
+    /// unparameterised variant, a sample count wider than `u16`, a flag byte
+    /// other than 0 or 1, or a fault tolerance above the basis-point scale.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, GuaranteeWireError> {
+        let bytes: &[u8; GUARANTEE_WIRE_LEN] = bytes
+            .try_into()
+            .map_err(|_| GuaranteeWireError::Length(bytes.len()))?;
+        let [rev_tag, p0, p1, p2, p3, p4, p5, p6, p7, quantum_tag, state_root, tx_root, event_root, parent, slashable, f0, f1] =
+            *bytes;
+        let param = u64::from_be_bytes([p0, p1, p2, p3, p4, p5, p6, p7]);
+        let reversibility = match rev_tag {
+            0 => FinalityReversibility::ProbabilisticWork {
+                confirmations: param,
+            },
+            1 => FinalityReversibility::DataAvailabilitySampled {
+                min_samples: u16::try_from(param)
+                    .map_err(|_| GuaranteeWireError::SampleCountTooWide(param))?,
+            },
+            2 | 3 if param != 0 => return Err(GuaranteeWireError::StrayParameter(rev_tag)),
+            2 => FinalityReversibility::DeterministicQuorum,
+            3 => FinalityReversibility::CryptographicValidity,
+            tag => return Err(GuaranteeWireError::ReversibilityTag(tag)),
+        };
+        let quantum_posture = match quantum_tag {
+            0 => QuantumClass::Classical,
+            1 => QuantumClass::Lattice,
+            2 => QuantumClass::Hash,
+            tag => return Err(GuaranteeWireError::QuantumTag(tag)),
+        };
+        // The flag bytes sit at offsets 10 to 14 of the encoding.
+        let flag = |at: usize, value: u8| -> Result<bool, GuaranteeWireError> {
+            match value {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(GuaranteeWireError::Flag { at, value: other }),
+            }
+        };
+        let fault_tolerance_bps = u16::from_be_bytes([f0, f1]);
+        if fault_tolerance_bps > BPS_SCALE {
+            return Err(GuaranteeWireError::FaultTolerance(fault_tolerance_bps));
+        }
+        Ok(Self {
+            reversibility,
+            quantum_posture,
+            attestation: CommitmentAttestation {
+                state_root: flag(10, state_root)?,
+                tx_root: flag(11, tx_root)?,
+                event_root: flag(12, event_root)?,
+                parent: flag(13, parent)?,
+            },
+            slashable_backing: flag(14, slashable)?,
+            fault_tolerance_bps,
+        })
+    }
+
     /// Whether this source guarantee alone satisfies the protocol bar for
     /// cross-domain value transfer: authenticated events plus either slashable
     /// economic security, STARK validity, or deep cumulative `PoW` (`>= 6` blocks).
@@ -1415,30 +1616,7 @@ impl DomainFinalityEntry {
 fn absorb_guarantee_keccak(hasher: &mut sha3::Keccak256, guarantee: &FinalityGuarantee) {
     use sha3::Digest as _;
 
-    let (rev_tag, rev_param): (u8, u64) = match guarantee.reversibility {
-        FinalityReversibility::ProbabilisticWork { confirmations } => (0, confirmations),
-        FinalityReversibility::DataAvailabilitySampled { min_samples } => {
-            (1, u64::from(min_samples))
-        }
-        FinalityReversibility::DeterministicQuorum => (2, 0),
-        FinalityReversibility::CryptographicValidity => (3, 0),
-    };
-    let quantum_tag: u8 = match guarantee.quantum_posture {
-        QuantumClass::Classical => 0,
-        QuantumClass::Lattice => 1,
-        QuantumClass::Hash => 2,
-    };
-    hasher.update([rev_tag]);
-    hasher.update(rev_param.to_be_bytes());
-    hasher.update([quantum_tag]);
-    hasher.update([
-        u8::from(guarantee.attestation.state_root),
-        u8::from(guarantee.attestation.tx_root),
-        u8::from(guarantee.attestation.event_root),
-        u8::from(guarantee.attestation.parent),
-    ]);
-    hasher.update([u8::from(guarantee.slashable_backing)]);
-    hasher.update(guarantee.fault_tolerance_bps.to_be_bytes());
+    hasher.update(guarantee.wire_bytes());
 }
 
 fn absorb_verdict_keccak(hasher: &mut sha3::Keccak256, verdict: FinalityVerdict) {
@@ -1743,6 +1921,31 @@ impl GlobalFinalityCertificate {
     }
 }
 
+/// The certificate digest of standard 3: the version 1 preimage.
+fn certificate_digest(cert: &GlobalFinalityCertificate) -> [u8; 32] {
+    use sha3::{Digest as _, Keccak256};
+
+    let mut header = Keccak256::new();
+    header.update(b"BDLM_FINALITY_CERT_V1");
+    header.update(cert.checkpoint_height.to_be_bytes());
+    header.update(cert.established_count.to_be_bytes());
+    header.update(cert.pending_count.to_be_bytes());
+    header.update(cert.refuted_count.to_be_bytes());
+    header.update(cert.established_root);
+    header.update(cert.pending_root);
+    header.update(cert.refuted_root);
+    match &cert.guarantee {
+        Some(g) => {
+            header.update([1u8]);
+            absorb_guarantee_keccak(&mut header, g);
+        }
+        None => {
+            header.update([0u8]);
+        }
+    }
+    header.finalize().into()
+}
+
 /// Compose a canonical three-bucket [`GlobalFinalityCertificate`] from
 /// state-derived per-domain verdicts.
 ///
@@ -1759,8 +1962,6 @@ impl GlobalFinalityCertificate {
 pub fn compose(
     entries: &[DomainFinalityEntry],
 ) -> Result<GlobalFinalityCertificate, FinalityComposeError> {
-    use sha3::{Digest as _, Keccak256};
-
     let Some(first) = entries.first() else {
         return Err(FinalityComposeError::EmptyDomainSet);
     };
@@ -1826,27 +2027,7 @@ pub fn compose(
             .fold(head.guarantee, |acc, row| acc.meet(&row.guarantee))
     });
 
-    let mut header = Keccak256::new();
-    header.update(b"BDLM_FINALITY_CERT_V1");
-    header.update(checkpoint_height.to_be_bytes());
-    header.update(established_count.to_be_bytes());
-    header.update(pending_count.to_be_bytes());
-    header.update(refuted_count.to_be_bytes());
-    header.update(established_root);
-    header.update(pending_root);
-    header.update(refuted_root);
-    match &guarantee {
-        Some(g) => {
-            header.update([1u8]);
-            absorb_guarantee_keccak(&mut header, g);
-        }
-        None => {
-            header.update([0u8]);
-        }
-    }
-    let certificate_digest: [u8; 32] = header.finalize().into();
-
-    Ok(GlobalFinalityCertificate {
+    let mut certificate = GlobalFinalityCertificate {
         checkpoint_height,
         established,
         pending,
@@ -1858,8 +2039,10 @@ pub fn compose(
         pending_root,
         refuted_root,
         guarantee,
-        certificate_digest,
-    })
+        certificate_digest: [0u8; 32],
+    };
+    certificate.certificate_digest = certificate_digest(&certificate);
+    Ok(certificate)
 }
 
 /// Overflow-free `floor(amount * bps / 10_000)` on `u128`.
@@ -1999,6 +2182,72 @@ mod tests {
         }
     }
 
+    /// A family declares parent binding only if its adapter source carries
+    /// an `attested_parent` implementation, and every such family is the one
+    /// the declaration names.
+    #[test]
+    fn a_parent_claim_is_made_only_by_an_adapter_that_checks_one() {
+        let implementing = [
+            include_str!("../cross_domain/external/bitcoin_spv.rs"),
+            include_str!("../cross_domain/external/bitvm_covenant.rs"),
+            include_str!("../cross_domain/external/casper_ffg.rs"),
+            include_str!("../cross_domain/external/mysticeti_dag.rs"),
+        ];
+        for source in implementing {
+            assert!(source.contains("fn attested_parent(&self, evidence: &RawConsensusEvidence)"));
+        }
+        let silent = [
+            include_str!("../cross_domain/external/hotstuff.rs"),
+            include_str!("../cross_domain/external/dag_bft.rs"),
+            include_str!("../cross_domain/external/ghostdag.rs"),
+            include_str!("../cross_domain/external/nipopow.rs"),
+            include_str!("../cross_domain/external/honeybadger_bft.rs"),
+            include_str!("../cross_domain/external/solana_tower_bft.rs"),
+            include_str!("../cross_domain/external/pospace_vdf.rs"),
+            include_str!("../cross_domain/external/aptos_jolteon_bft.rs"),
+            include_str!("../cross_domain/external/near_doomslug.rs"),
+            include_str!("../cross_domain/external/chain_key_ni_dkg.rs"),
+            include_str!("../cross_domain/external/heterogeneous_multiprover.rs"),
+            include_str!("../cross_domain/external/stark_validity_rollup.rs"),
+            include_str!("../cross_domain/external/tendermint.rs"),
+            include_str!("../cross_domain/external/da_sampling.rs"),
+            include_str!("../cross_domain/external/babylon_eots.rs"),
+        ];
+        for source in silent {
+            assert!(!source.contains("fn attested_parent("));
+        }
+        let hotstuff = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::HotStuffQc {
+            network: "hotstuff".into(),
+            committee: Some(crate::cross_domain::external::PinnedHotStuffCommittee {
+                epoch: 1,
+                members: vec![crate::cross_domain::external::HotStuffValidator {
+                    ed25519_pubkey: [0x31; 32],
+                    voting_weight: 100,
+                    pq_pubkey: vec![0x32; 1_952],
+                }],
+            }),
+        });
+        assert!(
+            hotstuff.attestation.state_root,
+            "the family still attests its roots"
+        );
+        assert!(
+            !hotstuff.attestation.parent,
+            "but not a parent it never checks"
+        );
+        let bitcoin = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::BitcoinSpv {
+            network: "bitcoin".into(),
+            anchor: Some(
+                crate::cross_domain::external::bitcoin_spv::PinnedBitcoinAnchor {
+                    height: 870_000,
+                    block_hash: [0x42; 32],
+                    bits: 0x1703_1abe,
+                },
+            ),
+        });
+        assert!(bitcoin.attestation.parent);
+    }
+
     #[test]
     fn universal_finality_classifies_all_consensus_families_and_enforces_weakest_link() {
         let hub = hub_guarantee();
@@ -2077,8 +2326,9 @@ mod tests {
         assert!(FinalityGuarantee::for_proof(&poh, &pos_proof, true).slashable_backing);
 
         // 3. Bonded stake-weighted PQ Bullshark DAG-BFT (`AdapterSpec::DagCertificate`)
-        //    and HotStuff 3-chain (`AdapterSpec::HotStuffQc`) genuinely attest all 4 roots
-        //    under slashable quorum -> admit value transfer and enforce economic ceiling.
+        //    and HotStuff 3-chain (`AdapterSpec::HotStuffQc`) attest the state, transaction
+        //    and event roots under slashable quorum -> admit value transfer and enforce the
+        //    economic ceiling. Neither adapter derives a parent, so neither declares one.
         let g_dag = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::DagCertificate {
             network: "sui-mysticeti".into(),
             committee: Some(crate::cross_domain::external::PinnedDagCommittee {
@@ -3228,7 +3478,7 @@ mod external_backing_tests {
     #[test]
     fn an_unpinned_appended_spec_declares_no_finality() {
         use crate::cross_domain::external::AdapterSpec;
-        let cases: [(&str, AdapterSpec); 7] = [
+        let cases: [(&str, AdapterSpec); 8] = [
             (
                 "solana",
                 AdapterSpec::SolanaTowerBft {
@@ -3278,6 +3528,14 @@ mod external_backing_tests {
                     pinned: None,
                 },
             ),
+            (
+                "bitcoin-timestamped",
+                AdapterSpec::BitcoinSpvTimestamped {
+                    network: "bitcoin".into(),
+                    anchor: None,
+                    timestamps: None,
+                },
+            ),
         ];
         for (name, spec) in cases {
             let guarantee = FinalityGuarantee::for_external_spec_declared(&spec);
@@ -3302,5 +3560,156 @@ mod external_backing_tests {
                 "{name}: an unpinned declaration must not claim a strong class"
             );
         }
+    }
+}
+
+/// The production encoder, decoder, `meet` and value gate reproduce every
+/// number in the published assurance-bundle vectors, and refuse every negative
+/// case. The vectors are the contract an outside implementation is written
+/// against, so a change here that moves a byte must move the standard too.
+#[cfg(test)]
+mod published_assurance_bundle_vectors {
+    use super::*;
+    use serde_json::Value;
+
+    const VECTORS: &str = include_str!("../../docs/standards/vectors/assurance-bundle-v1.json");
+
+    fn guarantee(v: &Value) -> FinalityGuarantee {
+        let rev = &v["reversibility"];
+        let param = rev["param"].as_u64().expect("param is a u64");
+        let reversibility = match rev["kind"].as_str().expect("kind is a string") {
+            "ProbabilisticWork" => FinalityReversibility::ProbabilisticWork {
+                confirmations: param,
+            },
+            "DataAvailabilitySampled" => FinalityReversibility::DataAvailabilitySampled {
+                min_samples: u16::try_from(param).expect("min_samples fits u16"),
+            },
+            "DeterministicQuorum" => FinalityReversibility::DeterministicQuorum,
+            "CryptographicValidity" => FinalityReversibility::CryptographicValidity,
+            other => panic!("unknown reversibility kind {other}"),
+        };
+        let quantum_posture = match v["quantum_posture"].as_str().expect("posture") {
+            "Classical" => QuantumClass::Classical,
+            "Lattice" => QuantumClass::Lattice,
+            "Hash" => QuantumClass::Hash,
+            other => panic!("unknown quantum posture {other}"),
+        };
+        let flag = |k: &str| v["attestation"][k].as_bool().expect("flag is a bool");
+        FinalityGuarantee {
+            reversibility,
+            quantum_posture,
+            attestation: CommitmentAttestation {
+                state_root: flag("state_root"),
+                tx_root: flag("tx_root"),
+                event_root: flag("event_root"),
+                parent: flag("parent"),
+            },
+            slashable_backing: v["slashable_backing"].as_bool().expect("bool"),
+            fault_tolerance_bps: u16::try_from(v["fault_tolerance_bps"].as_u64().expect("u64"))
+                .expect("bps fits u16"),
+        }
+    }
+
+    fn permutations(items: &[FinalityGuarantee]) -> Vec<Vec<FinalityGuarantee>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head);
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_positive_vector_is_reproduced_by_the_production_code() {
+        let doc: Value = serde_json::from_str(VECTORS).expect("the vector file parses");
+        assert_eq!(
+            doc["encoding"]["length"].as_u64(),
+            Some(GUARANTEE_WIRE_LEN as u64)
+        );
+        let positives = doc["positive"].as_array().expect("positive cases");
+        assert!(!positives.is_empty());
+        for case in positives {
+            let id = case["id"].as_str().expect("id");
+            let input = &case["input"];
+            let result = match case["kind"].as_str().expect("kind") {
+                "encode" => guarantee(input),
+                "meet" => {
+                    let (a, b) = (guarantee(&input["a"]), guarantee(&input["b"]));
+                    assert_eq!(a.meet(&b), b.meet(&a), "{id}: meet is not commutative");
+                    a.meet(&b)
+                }
+                "fold" => {
+                    let gs: Vec<FinalityGuarantee> = input["guarantees"]
+                        .as_array()
+                        .expect("guarantees")
+                        .iter()
+                        .map(guarantee)
+                        .collect();
+                    let perms = permutations(&gs);
+                    assert_eq!(
+                        Some(perms.len() as u64),
+                        case["expected"]["permutations"].as_u64(),
+                        "{id}"
+                    );
+                    let folds: Vec<FinalityGuarantee> = perms
+                        .iter()
+                        .map(|p| p[1..].iter().fold(p[0], |acc, g| acc.meet(g)))
+                        .collect();
+                    assert!(
+                        folds.windows(2).all(|w| w[0] == w[1]),
+                        "{id}: order-dependent"
+                    );
+                    folds[0]
+                }
+                other => panic!("{id}: unknown kind {other}"),
+            };
+            let wire = case["expected"]["wire"].as_str().expect("wire");
+            assert_eq!(hex::encode(result.wire_bytes()), wire, "{id}: encoding");
+            let decoded = FinalityGuarantee::from_wire_bytes(&hex::decode(wire).expect("hex"))
+                .unwrap_or_else(|e| panic!("{id}: published wire does not decode: {e}"));
+            assert_eq!(decoded, result, "{id}: round trip");
+            assert_eq!(
+                Some(result.admits_cross_domain_value()),
+                case["expected"]["admits_cross_domain_value"].as_bool(),
+                "{id}: value gate"
+            );
+        }
+    }
+
+    #[test]
+    fn every_negative_vector_is_refused_by_the_production_decoder() {
+        let doc: Value = serde_json::from_str(VECTORS).expect("the vector file parses");
+        let negatives = doc["negative"].as_array().expect("negative cases");
+        assert!(!negatives.is_empty());
+        for case in negatives {
+            let id = case["id"].as_str().expect("id");
+            assert!(
+                case["why_rejected"].as_str().is_some_and(|r| !r.is_empty()),
+                "{id}: a negative case states why it is rejected"
+            );
+            let bytes = hex::decode(case["wire"].as_str().expect("wire")).expect("hex");
+            assert!(
+                FinalityGuarantee::from_wire_bytes(&bytes).is_err(),
+                "{id}: a negative case decoded"
+            );
+        }
+    }
+
+    #[test]
+    fn the_row_digest_absorbs_exactly_the_published_encoding() {
+        use sha3::{Digest as _, Keccak256};
+        let g = FinalityGuarantee::settlement_hub();
+        let mut via_absorb = Keccak256::new();
+        absorb_guarantee_keccak(&mut via_absorb, &g);
+        let mut via_wire = Keccak256::new();
+        via_wire.update(g.wire_bytes());
+        assert_eq!(via_absorb.finalize(), via_wire.finalize());
     }
 }
