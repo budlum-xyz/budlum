@@ -549,7 +549,7 @@ pub struct Validator {
     pub pop_signature: Vec<u8>,
     #[serde(default)]
     pub pq_public_key: Vec<u8>,
-    /// Mikoriza restaked weight: written only by
+    /// shared security restaked weight: written only by
     /// `settlement::shared_security::apply_restaked_weights` at the epoch
     /// boundary, already capped. Zero for a validator with no allocation.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
@@ -727,7 +727,7 @@ impl Validator {
     }
 
     /// Leader-election and finality weight: the bonded BUD stake plus the
-    /// Mikoriza restaked weight, capped and recomputed at every epoch
+    /// shared security restaked weight, capped and recomputed at every epoch
     /// boundary.
     #[must_use]
     pub fn voting_weight(&self) -> u64 {
@@ -2343,7 +2343,7 @@ impl AccountState {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
     /// The total leader-election and finality weight of the eligible
-    /// validators: stake plus Mikoriza restaked weight.
+    /// validators: stake plus shared security restaked weight.
     #[must_use]
     pub fn get_total_voting_weight(&self) -> u64 {
         let total = self
@@ -4180,7 +4180,7 @@ impl AccountState {
             }
         }
 
-        // Mikoriza weights move only here, at the boundary.
+        // shared security weights move only here, at the boundary.
         let shared_security = crate::core::chain_config::shared_security_for_chain_id(chain_id);
         crate::settlement::shared_security::apply_restaked_weights(self, &shared_security);
 
@@ -6278,7 +6278,7 @@ impl AccountState {
                 &val.pop_signature,
                 &val.pq_public_key,
             );
-            // Only once it is non-zero, so a chain without Mikoriza keeps its
+            // Only once it is non-zero, so a chain without shared security keeps its
             // pinned roots.
             if val.restaked_weight != 0 {
                 h.update(b"restaked_weight_v1");
