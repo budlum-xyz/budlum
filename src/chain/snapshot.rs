@@ -24,16 +24,6 @@ pub struct StateSnapshot {
 /// Digest version that prefixes every variable-length run with its entry count.
 const COUNTED_DIGEST_VERSION: u8 = 1;
 
-/// Stand-in bytes used when a snapshot value cannot be serialized.
-///
-/// The previous `expect`s argued, correctly, that folding a failure into empty
-/// bytes would let two different states hash alike - a fork with no error
-/// anywhere. A distinct non-empty marker keeps that collision from happening
-/// without the panic: these are plain data types whose serialization cannot
-/// fail, and a state root is computed by every node, so aborting on it would
-/// stop the whole set rather than one node.
-const SNAPSHOT_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/snapshot";
-
 impl StateSnapshot {
     pub fn from_state(
         height: u64,
@@ -108,7 +98,6 @@ impl StateSnapshot {
             // re-splitting collision the raw concatenation allowed.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.pq_public_key,
@@ -122,12 +111,25 @@ impl StateSnapshot {
     pub fn verify(&self) -> bool {
         self.snapshot_hash == self.calculate_hash()
     }
+    /// The snapshot's wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer's error. There is no stand-in encoding: two
+    /// different failures must never produce the same bytes.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("Failed to serialize snapshot: {e}"))
+    }
+
+    /// Test convenience over [`Self::try_to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the test snapshot does not serialize.
+    #[cfg(test)]
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        // Fail-fast instead of silently serializing to empty bytes (a
-        // Corrupt persistence blob is worse than a panic). StateSnapshot is a
-        // Plain data type; a failure here is a deterministic bug.
-        serde_json::to_vec(self).unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec())
+        self.try_to_bytes().expect("a test snapshot serializes")
     }
     /// Performs the requested operation.
     ///
@@ -825,8 +827,8 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub pool_deposit_rows: Option<BTreeMap<String, (Address, u64)>>,
 
-    // --- C4 (P2): manifest signature (schema-4 wire). ---
-    // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
+    // --- Manifest signature (schema-4 wire): one Ed25519 signature, a trust
+    // list, and an AllowUnsigned transition policy. ---
     // `#[serde(default)]` -> legacy schema-3 snapshots (no field) load as None.
     /// Ed25519 public key of the party signing the snapshot (from the trust list). None =
     /// `AllowUnsigned` (devnet / legacy-import transition window).
@@ -843,7 +845,7 @@ pub struct StateSnapshotV2 {
     pub snapshot_hash: String,
 }
 
-/// C4 trust policy (`RFC_GAP1` section 7.1: C-hybrid Task-1 trust model).
+/// Snapshot trust policy: whether a manifest signature is required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SnapshotTrustPolicy {
     /// Signature optional: OK if the digest matches (devnet / legacy-import window).
@@ -882,7 +884,7 @@ impl SchemeRegistrySnapshot {
     }
 }
 
-/// C4 manifest authenticity error (loader quarantine class).
+/// Manifest authenticity error (the loader quarantines the snapshot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotAuthError {
     DigestMismatch,
@@ -948,31 +950,65 @@ pub struct StateSnapshotV2Params {
     pub finality_certificates: Vec<FinalityCert>,
 }
 
-/// C3 helper: bincode any `Serialize` type into the hasher.
+/// Bincode any `Serialize` type into the hasher, length-prefixed.
 /// Deterministic - the struct field order is fixed and bincode is canonical.
-fn hash_serializable<H: sha3::Digest, T: serde::Serialize>(hasher: &mut H, val: &T) {
-    // A serialize failure used to fold into empty bytes, which makes two
-    // different states hash the same - the state root is what nodes compare,
-    // so a silent collision here is a fork with no error anywhere.
-    let bytes = bincode::serialize(val).unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec());
+///
+/// # Errors
+///
+/// Returns the serializer's error. A failure is never folded into stand-in
+/// bytes: two different states would then hash the same, and the state root
+/// is what nodes compare, so the collision would be a fork with no error
+/// anywhere.
+fn hash_serializable<H: sha3::Digest, T: serde::Serialize>(
+    hasher: &mut H,
+    val: &T,
+) -> Result<(), String> {
+    let bytes = bincode::serialize(val)
+        .map_err(|e| format!("snapshot digest: a field does not serialize: {e}"))?;
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(&bytes);
+    Ok(())
 }
 
-/// C3 helper: `Option<T>` → tag (0=None / 1=Some) + serialize.
+/// `Option<T>` -> tag (0=None / 1=Some) + serialize.
 /// None and Some(default) hash differently (the forgery surface is closed).
-fn hash_opt_serializable<H: sha3::Digest, T: serde::Serialize>(hasher: &mut H, opt: &Option<T>) {
+fn hash_opt_serializable<H: sha3::Digest, T: serde::Serialize>(
+    hasher: &mut H,
+    opt: &Option<T>,
+) -> Result<(), String> {
     match opt {
-        None => hasher.update([0u8]),
+        None => {
+            hasher.update([0u8]);
+            Ok(())
+        }
         Some(val) => {
             hasher.update([1u8]);
-            hash_serializable(hasher, val);
+            hash_serializable(hasher, val)
         }
     }
 }
 
 impl StateSnapshotV2 {
+    /// Test convenience over [`Self::try_from_state`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the test snapshot's fields do not serialize.
+    #[cfg(test)]
+    #[must_use]
     pub fn from_state(account_state: &AccountState, params: StateSnapshotV2Params) -> Self {
+        Self::try_from_state(account_state, params).expect("a test snapshot's fields serialize")
+    }
+
+    /// Capture `account_state` as a sealed snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a hashed field does not serialize.
+    pub fn try_from_state(
+        account_state: &AccountState,
+        params: StateSnapshotV2Params,
+    ) -> Result<Self, String> {
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1055,27 +1091,31 @@ impl StateSnapshotV2 {
             registry: Some(account_state.registry.clone()),
             liveness: Some(account_state.liveness.clone()),
             invalid_votes: Some(account_state.invalid_votes.clone()),
-            // C4: default AllowUnsigned (devnet). Production loader signer
+            // Default AllowUnsigned (devnet). The production loader signer
             // injects it and sets trust_policy=RequireSigned.
             manifest_signer: None,
             manifest_signature: None,
             trust_policy: SnapshotTrustPolicy::AllowUnsigned,
             snapshot_hash: String::new(),
         };
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        snapshot
+        snapshot.snapshot_hash = snapshot.calculate_hash()?;
+        Ok(snapshot)
     }
 
     /// (P2 schema-4) raw digest. Branches on `schema_version`:
     /// - `< 4`: legacy digest (backward compatible - verifies old on-disk snapshots).
     /// - `>= 4`: extended digest (`budlum.snapshot.v4` prefix + 15
-    ///   previously unhashed fields). Closes the forgery surface (`RFC_GAP1`, "remaining gaps").
-    pub fn calculate_digest(&self) -> [u8; 32] {
+    ///   previously unhashed fields), which closes the forgery surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a hashed field does not serialize. There is no
+    /// stand-in digest.
+    fn try_calculate_digest(&self) -> Result<[u8; 32], String> {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
-        // Schema-4 domain-separation prefix (RFC_ACCESSGRANT_V2; the
-        // lesson of f40f5f6: a one-sided root change is FORBIDDEN - bump it
-        // together with the prefix).
+        // Schema-4 domain-separation prefix. A root change is never made on
+        // one side only: the prefix moves with it.
         if self.schema_version >= 4 {
             hasher.update(b"budlum.snapshot.v4");
         }
@@ -1136,7 +1176,6 @@ impl StateSnapshotV2 {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.pq_public_key,
@@ -1164,21 +1203,21 @@ impl StateSnapshotV2 {
         hasher.update(self.settlement_root);
         hasher.update(self.global_header_summary);
 
-        // --- C3: the 15 previously unhashed fields in schema-4 (closing the
+        // --- The 15 fields schema 4 added to the digest (closing the
         //     forgery surface). Legacy (schema<4) skips this block -> backward compatible. ---
         if self.schema_version >= 4 {
-            hash_serializable(&mut hasher, &self.tokenomics);
-            hash_opt_serializable(&mut hasher, &self.tokenomics_burn);
-            hash_opt_serializable(&mut hasher, &self.registry);
-            hash_opt_serializable(&mut hasher, &self.liveness);
-            hash_opt_serializable(&mut hasher, &self.invalid_votes);
-            hash_opt_serializable(&mut hasher, &self.bns_registry);
-            hash_opt_serializable(&mut hasher, &self.nft_registry);
-            hash_opt_serializable(&mut hasher, &self.marketplace);
-            hash_opt_serializable(&mut hasher, &self.budlumxyz);
-            hash_opt_serializable(&mut hasher, &self.governance);
-            hash_opt_serializable(&mut hasher, &self.storage_registry);
-            hash_opt_serializable(&mut hasher, &self.ai_registry);
+            hash_serializable(&mut hasher, &self.tokenomics)?;
+            hash_opt_serializable(&mut hasher, &self.tokenomics_burn)?;
+            hash_opt_serializable(&mut hasher, &self.registry)?;
+            hash_opt_serializable(&mut hasher, &self.liveness)?;
+            hash_opt_serializable(&mut hasher, &self.invalid_votes)?;
+            hash_opt_serializable(&mut hasher, &self.bns_registry)?;
+            hash_opt_serializable(&mut hasher, &self.nft_registry)?;
+            hash_opt_serializable(&mut hasher, &self.marketplace)?;
+            hash_opt_serializable(&mut hasher, &self.budlumxyz)?;
+            hash_opt_serializable(&mut hasher, &self.governance)?;
+            hash_opt_serializable(&mut hasher, &self.storage_registry)?;
+            hash_opt_serializable(&mut hasher, &self.ai_registry)?;
             // The private-note registry, which holds `spent_nullifiers`.
             //
             // Every other registry on this struct was already hashed here and
@@ -1195,7 +1234,7 @@ impl StateSnapshotV2 {
             // permanently. That makes this a fail-loud bug rather than a
             // silent one; it does not make it acceptable, because the node
             // has already served requests against the restored state by then.
-            hash_opt_serializable(&mut hasher, &self.note_registry);
+            hash_opt_serializable(&mut hasher, &self.note_registry)?;
             // The policy that decides whether a signature is required at all.
             //
             // `verify_authentic` reads this field to choose between accepting
@@ -1212,19 +1251,20 @@ impl StateSnapshotV2 {
             // stay out, and must: the first two are the signature over this
             // digest and the third is the digest, so including any of them
             // is a definition that cannot be satisfied.
-            hash_serializable(&mut hasher, &self.trust_policy);
-            hash_opt_serializable(&mut hasher, &self.bridge_state);
-            hash_opt_serializable(&mut hasher, &self.message_registry);
-            hash_opt_serializable(&mut hasher, &self.external_roots);
+            hash_serializable(&mut hasher, &self.trust_policy)?;
+            hash_opt_serializable(&mut hasher, &self.bridge_state)?;
+            hash_opt_serializable(&mut hasher, &self.message_registry)?;
+            hash_opt_serializable(&mut hasher, &self.external_roots)?;
             // The proof market carries assigned tasks, each naming a prover
             // and an epoch, and unpaid receipts, each naming an amount. A
             // field that crosses the wire outside the digest is a field a
             // peer can edit without invalidating the snapshot, which for this
             // one means reassigning work or rewriting what is owed.
-            hash_opt_serializable(&mut hasher, &self.proof_market);
+            hash_opt_serializable(&mut hasher, &self.proof_market)?;
             // finality_certificates: Vec - length prefix + serialize each element.
-            let fc_bytes = bincode::serialize(&self.finality_certificates)
-                .unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec());
+            let fc_bytes = bincode::serialize(&self.finality_certificates).map_err(|e| {
+                format!("snapshot digest: finality certificates do not serialize: {e}")
+            })?;
             hasher.update((fc_bytes.len() as u64).to_le_bytes());
             hasher.update(&fc_bytes);
             hasher.update(self.created_at.to_le_bytes());
@@ -1235,7 +1275,7 @@ impl StateSnapshotV2 {
         //     at 5 and above a node that dropped the revocation set produces
         //     a different hash, not a quietly-valid snapshot. ---
         if self.schema_version >= 5 {
-            hash_opt_serializable(&mut hasher, &self.identity);
+            hash_opt_serializable(&mut hasher, &self.identity)?;
         }
         // --- The vault folder registry (schema-6 bump). The bump is again
         //     the whole mechanism: at 5 the field cannot affect the digest
@@ -1243,7 +1283,7 @@ impl StateSnapshotV2 {
         //     6 and above a node that dropped folder memberships produces a
         //     different hash rather than a quietly-valid snapshot. ---
         if self.schema_version >= 6 {
-            hash_opt_serializable(&mut hasher, &self.vault);
+            hash_opt_serializable(&mut hasher, &self.vault)?;
         }
         // --- The quantum-account registry (schema-16 bump). At 15 and below
         //     the field cannot affect the digest, so every pre-registry pinned
@@ -1251,7 +1291,7 @@ impl StateSnapshotV2 {
         //     that dropped a registered account produces a different hash
         //     rather than a quietly-valid snapshot. ---
         if self.schema_version >= 16 {
-            hash_opt_serializable(&mut hasher, &self.quantum_accounts);
+            hash_opt_serializable(&mut hasher, &self.quantum_accounts)?;
         }
         // --- The shared-pool deposit escrow (schema-17 bump). Same gate
         //     logic: at 16 and below the field cannot affect the digest, so
@@ -1259,8 +1299,8 @@ impl StateSnapshotV2 {
         //     above a node that dropped a locked deposit produces a
         //     different hash rather than a quietly-valid snapshot. ---
         if self.schema_version >= 17 {
-            hash_opt_serializable(&mut hasher, &self.pool_deposit_escrow);
-            hash_opt_serializable(&mut hasher, &self.pool_deposit_rows);
+            hash_opt_serializable(&mut hasher, &self.pool_deposit_escrow)?;
+            hash_opt_serializable(&mut hasher, &self.pool_deposit_rows)?;
         }
         // --- The PoA admission + compliance pair (schema-7 bump, /.
         // Same gate logic as identity and vault: at 6 and
@@ -1268,42 +1308,54 @@ impl StateSnapshotV2 {
         //     node that dropped an admission set or a freeze produces a
         //     different hash instead of a quietly-valid snapshot. ---
         if self.schema_version >= 7 {
-            hash_opt_serializable(&mut hasher, &self.poa_onboarding);
-            hash_opt_serializable(&mut hasher, &self.poa_compliance);
+            hash_opt_serializable(&mut hasher, &self.poa_onboarding)?;
+            hash_opt_serializable(&mut hasher, &self.poa_compliance)?;
         }
         // Schema 9: the lifetime burned total bounds mint headroom, so a node
         // that dropped it would mint into room that burns had closed; the
         // external bond escrow is gated identically so pre-schema-9 snapshots
         // preserve their stored digest.
         if self.schema_version >= 9 {
-            hash_opt_serializable(&mut hasher, &self.external_bond_escrow);
+            hash_opt_serializable(&mut hasher, &self.external_bond_escrow)?;
             hasher.update(self.burned_total.to_le_bytes());
         }
         // Schema 10: the settlement registries, gated the same way so a
         // pre-schema-10 digest stays byte-exact.
         if self.schema_version >= 10 {
-            hash_opt_serializable(&mut hasher, &self.settlement);
+            hash_opt_serializable(&mut hasher, &self.settlement)?;
         }
         // Schema 11: the scheme and suite statuses, gated the same way.
         if self.schema_version >= 11 {
-            hash_opt_serializable(&mut hasher, &self.scheme_registry);
+            hash_opt_serializable(&mut hasher, &self.scheme_registry)?;
         }
         // Schema 12: the reward-pool flag, gated the same way.
         if self.schema_version >= 12 {
-            hash_opt_serializable(&mut hasher, &self.reward_pool_enabled);
+            hash_opt_serializable(&mut hasher, &self.reward_pool_enabled)?;
         }
         // Schema 13: the validator directory, gated the same way.
         if self.schema_version >= 13 {
-            hash_opt_serializable(&mut hasher, &self.validator_directory);
+            hash_opt_serializable(&mut hasher, &self.validator_directory)?;
         }
         // Schema 14: bind all B.U.D. 3.0 custody, grant, quota and object state.
         // Schema 13 carried this field but did not hash it; its nonempty copies
         // are rejected by `verify` rather than silently resealed on migration.
         if self.schema_version >= 14 {
-            hash_opt_serializable(&mut hasher, &self.bud3_registry);
+            hash_opt_serializable(&mut hasher, &self.bud3_registry)?;
         }
 
-        hasher.finalize().into()
+        Ok(hasher.finalize().into())
+    }
+
+    /// Test convenience over [`Self::try_calculate_digest`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the test snapshot's fields do not serialize.
+    #[cfg(test)]
+    #[must_use]
+    pub fn calculate_digest(&self) -> [u8; 32] {
+        self.try_calculate_digest()
+            .expect("a test snapshot's fields serialize")
     }
 
     /// Recompute `snapshot_hash` over the current field set.
@@ -1314,12 +1366,19 @@ impl StateSnapshotV2 {
     /// it meant to exercise. Production code has no reason to call this: the
     /// hash is written once at construction and again by `sign_manifest`,
     /// which is the only writer that moves a hashed field.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the recomputed test hash does not serialize.
+    #[cfg(test)]
     pub fn reseal_after_manual_edit(&mut self) {
-        self.snapshot_hash = self.calculate_hash();
+        self.snapshot_hash = self
+            .calculate_hash()
+            .expect("a test snapshot's fields serialize");
     }
 
-    fn calculate_hash(&self) -> String {
-        hex::encode(self.calculate_digest())
+    fn calculate_hash(&self) -> Result<String, String> {
+        self.try_calculate_digest().map(hex::encode)
     }
 
     fn bud3_payload_is_bound(&self) -> bool {
@@ -1362,10 +1421,12 @@ impl StateSnapshotV2 {
     pub fn verify(&self) -> bool {
         self.bud3_payload_is_bound()
             && self.fields_match_schema()
-            && self.snapshot_hash == self.calculate_hash()
+            && self
+                .calculate_hash()
+                .is_ok_and(|hash| hash == self.snapshot_hash)
     }
 
-    /// C4: manifest authenticity verification (`RFC_GAP1` section 7.1, Task-1).
+    /// Manifest authenticity verification.
     ///
     /// - `AllowUnsigned` -> OK if `verify` (digest) passes (missing signer/sig accepted).
     /// - `RequireSigned` -> `manifest_signer` set + a valid `manifest_signature`
@@ -1425,7 +1486,9 @@ impl StateSnapshotV2 {
                     .try_into()
                     .map_err(|_| SnapshotAuthError::InvalidSignatureLength)?;
                 let signature = Signature::from_bytes(&sig_arr);
-                let digest = self.calculate_digest();
+                let digest = self
+                    .try_calculate_digest()
+                    .map_err(|_| SnapshotAuthError::DigestMismatch)?;
                 vk.verify_strict(&digest, &signature)
                     .map_err(|_| SnapshotAuthError::SignatureInvalid)
             }
@@ -1447,11 +1510,15 @@ impl StateSnapshotV2 {
         serde_json::to_vec(self).map_err(|e| format!("Failed to serialize snapshot V2: {e}"))
     }
 
+    /// Test convenience over [`Self::try_to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the test snapshot does not serialize.
+    #[cfg(test)]
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        // Fail-fast rather than silently produce empty bytes. StateSnapshotV2
-        // Is a plain data type post- (no tuple-key maps), so failure is a bug.
-        self.try_to_bytes()
-            .unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec())
+        self.try_to_bytes().expect("a test snapshot serializes")
     }
 
     /// Produce the staged migration report used by the offline
@@ -1486,7 +1553,7 @@ impl StateSnapshotV2 {
         if self.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             notes.push(
                 format!(
-                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with GAP-2/identity digest + AllowUnsigned (C6 legacy-import)"
+                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with the current digest + AllowUnsigned (legacy import)"
                 ),
             );
         } else {
@@ -1528,7 +1595,7 @@ impl StateSnapshotV2 {
                 snapshot.schema_version
             ));
         }
-        // C6 legacy import (RFC_GAP1 section 7.3, AllowUnsigned transition window):
+        // Legacy import (AllowUnsigned transition window):
         // Schema<4 snapshots arrived with the old digest; the new code recomputes
         // the schema-4 snapshot_hash + AllowUnsigned (devnet transition).
         // A RequireSigned production loader expects a signature (sign_manifest).
@@ -1538,12 +1605,12 @@ impl StateSnapshotV2 {
             // registry may be materialized into the required schema-14 field.
             snapshot.bud3_registry.get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
-            snapshot.snapshot_hash = snapshot.calculate_hash();
+            snapshot.snapshot_hash = snapshot.calculate_hash()?;
         }
         Ok(snapshot)
     }
 
-    /// C4: sign the snapshot (production loader / HSM signer).
+    /// Sign the snapshot (production loader / HSM signer).
     ///
     /// Order matters here, and it is the reason this function is not three
     /// lines. `trust_policy` is inside the digest, so setting it after
@@ -1554,14 +1621,26 @@ impl StateSnapshotV2 {
     /// final field set, and `snapshot_hash` refreshed to match, so that the
     /// bytes that were signed and the bytes that will be verified are the
     /// same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a hashed field does not serialize; the snapshot
+    /// is then left unsigned and its policy unchanged.
     pub fn sign_manifest(
         &mut self,
         secret_key: &ed25519_dalek::SigningKey,
         signer_pubkey: [u8; 32],
-    ) {
+    ) -> Result<(), String> {
         use ed25519_dalek::Signer;
+        let previous_policy = self.trust_policy;
         self.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        let digest = self.calculate_digest();
+        let digest = match self.try_calculate_digest() {
+            Ok(digest) => digest,
+            Err(e) => {
+                self.trust_policy = previous_policy;
+                return Err(e);
+            }
+        };
         let signature = secret_key.sign(&digest).to_bytes();
         self.manifest_signer = Some(signer_pubkey);
         self.manifest_signature = Some(signature.to_vec());
@@ -1570,6 +1649,7 @@ impl StateSnapshotV2 {
         // just signed. `trust_policy` is inside it, which is why the stored
         // hash has to be recomputed after the policy moved.
         self.snapshot_hash = hex::encode(digest);
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -1817,7 +1897,7 @@ mod tests {
         assert_eq!(get_snapshot_height(path2).unwrap(), 9);
     }
 
-    /// The C3 digest hashes optional sub-states with `hash_serializable`, which
+    /// The digest hashes optional sub-states with `hash_serializable`, which
     /// is `bincode::serialize` under the hood. A `skip_serializing_if` on a
     /// field of one of those types would drop the field from the preimage, and
     /// two states that differ only in that field would then digest equal. This
@@ -2203,7 +2283,7 @@ mod tests {
         assert!(rebuilt.team_vesting.is_some());
     }
 
-    // --- C3/C4 tests (P2 schema-4) ---
+    // --- Schema-4 digest and manifest signature tests ---
 
     #[test]
     fn test_gap2_schema4_digest_includes_bns_field() {
@@ -2415,7 +2495,7 @@ mod tests {
             .as_mut()
             .expect("schema-14 snapshots carry B.U.D. registry")
             .set_validator_quota([7; 32], 1_024);
-        assert_ne!(old_hash, snapshot.calculate_hash());
+        assert_ne!(old_hash, snapshot.calculate_hash().unwrap());
         assert!(!snapshot.verify(), "undigested quota edits must not verify");
         assert!(StateSnapshotV2::from_bytes(&snapshot.to_bytes()).is_err());
 
@@ -2477,13 +2557,15 @@ mod tests {
             },
         );
         snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot.snapshot_hash = snapshot.calculate_hash().unwrap();
 
         let signing_key = SigningKey::from_bytes(&[2u8; 32]);
         let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
         let mut pk = [0u8; 32];
         pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
+        snapshot
+            .sign_manifest(&signing_key, pk)
+            .expect("the fixture snapshot signs");
 
         // The same signature still clears a list that names the key.
         assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
@@ -2515,7 +2597,7 @@ mod tests {
         // the fixture was built with. Refresh it, or `verify_authentic`
         // returns DigestMismatch and never reaches the signer check this test
         // is about.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot.snapshot_hash = snapshot.calculate_hash().unwrap();
         assert_eq!(
             snapshot.verify_authentic(None).unwrap_err(),
             SnapshotAuthError::MissingSigner
@@ -2524,7 +2606,9 @@ mod tests {
         let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
         let mut pk = [0u8; 32];
         pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
+        snapshot
+            .sign_manifest(&signing_key, pk)
+            .expect("the fixture snapshot signs");
         assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
         assert_eq!(
             snapshot.verify_authentic(Some(&[[99u8; 32]])).unwrap_err(),
@@ -2559,7 +2643,7 @@ mod tests {
         // Same reason as above: the digest covers the policy, so the fixture
         // has to be self-consistent before a signature can be the thing that
         // fails.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot.snapshot_hash = snapshot.calculate_hash().unwrap();
         assert_eq!(
             snapshot.verify_authentic(Some(&[wrong_pk])).unwrap_err(),
             SnapshotAuthError::SignatureInvalid
@@ -2599,7 +2683,9 @@ mod tests {
         );
         let signing_key = SigningKey::from_bytes(&[3u8; 32]);
         let pk = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, pk);
+        snapshot
+            .sign_manifest(&signing_key, pk)
+            .expect("the fixture snapshot signs");
 
         assert!(
             snapshot.verify(),
@@ -2652,7 +2738,7 @@ mod tests {
             },
         );
         snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot.snapshot_hash = snapshot.calculate_hash().unwrap();
         assert!(
             snapshot.verify(),
             "the fixture must be self-consistent, or the negative proves nothing"
@@ -3302,7 +3388,7 @@ mod tests {
             restored.settlement.is_none(),
             "the schema-10 settlement registries were fabricated from a blob that never carried them"
         );
-        // v2 + v3 alanlarinin tumu verisiyle tasindi.
+        // Every v2 and v3 field is carried with its data.
         let mut preserved = SCHEMA2_FIELDS.to_vec();
         preserved.extend([
             "tokenomics",
@@ -3542,5 +3628,47 @@ mod tests {
             s9_b.calculate_digest(),
             "pre-schema-10 snapshots must ignore the settlement registries so stored digests remain valid"
         );
+    }
+
+    /// A hashed field that does not serialize is an error. It used to be
+    /// folded into fixed stand-in bytes, so two different failures produced
+    /// the same digest and a broken state looked sealed.
+    #[test]
+    fn a_field_that_does_not_serialize_is_an_error_not_stand_in_bytes() {
+        use sha3::Digest;
+        struct Refuses;
+        impl serde::Serialize for Refuses {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refused"))
+            }
+        }
+        let mut hasher = sha3::Sha3_256::new();
+        assert!(hash_serializable(&mut hasher, &Refuses).is_err());
+        let mut hasher = sha3::Sha3_256::new();
+        assert!(hash_opt_serializable(&mut hasher, &Some(Refuses)).is_err());
+        let mut hasher = sha3::Sha3_256::new();
+        assert!(hash_opt_serializable::<_, Refuses>(&mut hasher, &None).is_ok());
+    }
+
+    #[test]
+    fn a_sealed_snapshot_round_trips_through_the_fallible_encoders() {
+        let state = AccountState::new();
+        let snapshot = StateSnapshotV2::try_from_state(
+            &state,
+            StateSnapshotV2Params {
+                height: 1,
+                block_hash: "aa".repeat(32),
+                genesis_hash: "bb".repeat(32),
+                chain_id: 45262,
+                finalized_height: 0,
+                finalized_hash: "cc".repeat(32),
+                finality_certificates: Vec::new(),
+            },
+        )
+        .expect("an empty state seals");
+        assert!(snapshot.verify());
+        let bytes = snapshot.try_to_bytes().expect("an empty state encodes");
+        let restored = StateSnapshotV2::from_bytes(&bytes).expect("decodes");
+        assert_eq!(restored.snapshot_hash, snapshot.snapshot_hash);
     }
 }

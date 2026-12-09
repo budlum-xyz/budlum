@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn test_storage_maintenance_fail_closed_regression() {
-        // B.U.D. epoch regression & fail-closed E2E testleri
+        // B.U.D. epoch regression and fail-closed end-to-end tests.
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
 

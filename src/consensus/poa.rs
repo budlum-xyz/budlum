@@ -228,7 +228,7 @@ impl PoAEngine {
     /// Replaces pure round-robin (`block_index % n`) with a hash mix over
     /// `block_index` and the active validator set fingerprint so the next
     /// Leader is not a trivial sequential prediction. Still fully
-    /// Deterministic (all nodes agree); full VRF can replace this later.
+    /// Deterministic (all nodes agree).
     /// Test-only convenience wrapper (production routes through
     /// `expected_proposer_with_entropy`).
     #[cfg(test)]
@@ -257,7 +257,7 @@ impl PoAEngine {
         active_validators.get(slot).copied()
     }
 
-    /// VRF-like leader slot selection in `[0, n)`.
+    /// Hash-based leader slot selection in `[0, n)`.
     /// Added `previous_block_hash` as an
     /// Entropy source. Previously the leader was fully deterministic from
     /// Public inputs (`block_index` + validator set), allowing DoS/bribery
@@ -582,12 +582,12 @@ impl ConsensusEngine for PoAEngine {
             // The round is capped, and claiming a later one is time-priced,
             // so the nonce is a bounded retry term and not a free grinding
             // field for steering the next slot's leader.
-            // PoA has no VRF to verify, so these bytes are unvalidated input
+            // PoA has no eligibility output to verify, so these bytes are unvalidated input
             // to the block hash preimage: a producer could vary them until
             // its own hash named the next leader it wanted.
-            if !block.vrf_output.is_empty() || !block.vrf_proof.is_empty() {
+            if !block.eligibility_output.is_empty() || !block.eligibility_proof.is_empty() {
                 return Err(ConsensusError(
-                    "PoA blocks must not carry unverified VRF fields".into(),
+                    "PoA blocks must not carry unverified eligibility fields".into(),
                 ));
             }
             let round = block.nonce;
