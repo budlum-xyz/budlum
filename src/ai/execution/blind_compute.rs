@@ -2,8 +2,8 @@
 //!
 //! Confidential Data Market computation (`ComputeWithoutSeeing`).
 //!
-//! Combines a sealed B.U.D. 3.0 object manifest (`CipherProfile::Aead` or
-//! `CipherProfile::FieldNative`), a zero-knowledge [`ConsentProof`] bound to a
+//! Combines a sealed B.U.D. object manifest (a field-native proof witness or
+//! an AEAD object), an owner-signed [`ConsentProof`] bound to a
 //! `DeletionSet` tombstone check, and full Plonky3 STARK verification of the
 //! AI execution proof without ever exposing the sealed dataset plaintext.
 //!
@@ -15,10 +15,10 @@ use crate::ai::execution::verify::{verify_execution_proof_full, ExecutionVerifyR
 use crate::ai::types::{
     AiExecutionProof, AiInferenceRequest, AiInferenceResult, AiModelId, AiModelSpec,
 };
+use crate::bud::delete::DeletionSet;
+use crate::bud::registry::ObjectKey;
+use crate::bud::seal::{ConsentProof, SealedObjectManifest};
 use crate::core::hash::hash_fields_bytes;
-use crate::storage::bud3::delete::DeletionSet;
-use crate::storage::bud3::registry::ObjectKey;
-use crate::storage::bud3::seal::{ConsentProof, SealedObjectManifest};
 use bud_proof::ExecutionPublicInputs;
 
 /// Domain tag binding blind-compute permits to `(model_id, request.input_commitment)`.
@@ -39,7 +39,7 @@ pub fn blind_compute_scope_tag(
 }
 
 /// Verifiable authorization granting one-time or epoch-bounded blind inference
-/// rights over a sealed B.U.D. 3.0 dataset (`ComputeWithoutSeeing`).
+/// rights over a sealed B.U.D. dataset (`ComputeWithoutSeeing`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ComputeWithoutSeeingPermit {
     /// Commitment of the sealed object holding the dataset (`object_commitment`).
@@ -50,7 +50,7 @@ pub struct ComputeWithoutSeeingPermit {
     pub key_commitment: [u8; 32],
     /// Registered AI model authorized by the dataset owner.
     pub model_id: AiModelId,
-    /// STARK-backed consent proof over `blind_compute_scope_tag(model_id, input_commitment)`.
+    /// Owner-signed consent over `blind_compute_scope_tag(model_id, input_commitment)`.
     pub consent_proof: ConsentProof,
 }
 
@@ -60,7 +60,7 @@ pub struct ComputeWithoutSeeingPermit {
 pub struct ComputeWithoutSeeingBundle {
     /// Sealed object manifest committing to ciphertext, plaintext, and key.
     pub manifest: SealedObjectManifest,
-    /// Authorization permit and STARK consent proof from the data owner.
+    /// Authorization permit and signed consent from the data owner.
     pub permit: ComputeWithoutSeeingPermit,
     /// Inference request bound to the approved `model_id` and `input_commitment`.
     pub request: AiInferenceRequest,
@@ -120,12 +120,7 @@ pub fn verify_compute_without_seeing(
     bundle
         .permit
         .consent_proof
-        .verify(
-            deletion_set,
-            &bundle.manifest.object_commitment,
-            &bundle.manifest.plaintext_root,
-            current_epoch,
-        )
+        .verify(deletion_set, &bundle.manifest, current_epoch)
         .map_err(|err| format!("ComputeWithoutSeeing consent denied: {err:?}"))?;
 
     let report = verify_execution_proof_full(
@@ -155,16 +150,13 @@ mod tests {
     use crate::ai::types::{
         canonical_output_commitment, AiModelId, AiModelSpec, AiRequestId, BoundedBytes,
     };
+    use crate::bud::content_id::ContentKey;
+    use crate::bud::seal::{seal_proof_witness, ObjectVisibility, SealBudError, SEAL_SALT_LEN};
     use crate::core::address::Address;
     use crate::core::hash::hash_fields_bytes;
-    use crate::storage::bud3::content_id::ContentKey;
-    use crate::storage::bud3::seal::{
-        seal_object_with_profile, CipherProfile, ObjectVisibility, SealBud3Error, SEAL_SALT_LEN,
-    };
-    use bud_proof::predicates::{prove_predicate, PredicateKind, PredicateStatement};
 
     #[test]
-    fn compute_without_seeing_refuses_unbound_consent_even_with_valid_unrelated_stark() {
+    fn compute_without_seeing_refuses_consent_its_owner_did_not_sign() {
         let mlp = FixedPointMlpSpec {
             dims: vec![2, 2, 1],
             weights: vec![1, -1, -1, 1, 1, 1],
@@ -175,12 +167,11 @@ mod tests {
         let owner_key = ContentKey([0x24u8; 32]);
         let owner_secret = [0x91u8; 32];
 
-        let (_sealed_obj, manifest) = seal_object_with_profile(
+        let (_sealed_obj, manifest) = seal_proof_witness(
             raw_dataset,
             &owner_key,
             &owner_secret,
             ObjectVisibility::Consented,
-            CipherProfile::FieldNative,
             [0x55u8; SEAL_SALT_LEN],
         )
         .expect("sealing succeeds");
@@ -235,13 +226,14 @@ mod tests {
         };
 
         let scope = blind_compute_scope_tag(&model_id, &req.input_commitment);
-        let grant_tag = hash_fields_bytes(&[b"BDLM_BUD3_GRANT_V1", &manifest.object_commitment]);
+        let grant_tag = hash_fields_bytes(&[b"BDLM_BUD_GRANT_V1", &manifest.object_commitment]);
         let testnet_chain = crate::core::chain_config::Network::Testnet
             .chain_id()
             .value();
         assert_eq!(
             ConsentProof::issue(
                 &manifest,
+                &[0x92u8; 32],
                 grant_tag,
                 *requester.as_bytes(),
                 scope,
@@ -249,28 +241,22 @@ mod tests {
                 2_000,
             )
             .unwrap_err(),
-            SealBud3Error::ConsentDenied,
-            "an unsigned owner claim must not mint blind-compute consent"
+            SealBudError::ConsentDenied,
+            "a key that is not the owner's must not mint blind-compute consent"
         );
-        let unrelated = prove_predicate(&PredicateStatement {
-            kind: PredicateKind::Yk6ThresholdQuorum,
-            lhs: 4,
-            rhs: 4,
-            aux: 1,
-            chain_id: testnet_chain,
-        })
-        .expect("independent quorum STARK");
-        let consent = ConsentProof {
+        // The owner signs for another scope; the binding does not move to
+        // this request.
+        let mut consent = ConsentProof::issue(
+            &manifest,
+            &owner_secret,
             grant_tag,
-            object_commitment: manifest.object_commitment,
-            plaintext_root: manifest.plaintext_root,
-            key_commitment: manifest.key_commitment,
-            grantee_commitment: *requester.as_bytes(),
-            scope_tag: scope,
-            chain_id: testnet_chain,
-            expires_at_epoch: 2_000,
-            predicate_proof: unrelated,
-        };
+            *requester.as_bytes(),
+            [0x13u8; 32],
+            testnet_chain,
+            2_000,
+        )
+        .expect("the owner signs its own consent");
+        consent.scope_tag = scope;
 
         let bundle = ComputeWithoutSeeingBundle {
             manifest: manifest.clone(),
@@ -303,15 +289,14 @@ mod tests {
         );
         assert!(structural.is_structurally_valid());
         // Structural consistency does not prove the sealed input or owner
-        // authorization. An unrelated *valid* STARK cannot open this door.
+        // authorization. A real owner signature over another scope cannot
+        // open this door.
         assert_eq!(
-            bundle.permit.consent_proof.verify(
-                &deletions,
-                &manifest.object_commitment,
-                &manifest.plaintext_root,
-                1_000,
-            ),
-            Err(SealBud3Error::ConsentDenied)
+            bundle
+                .permit
+                .consent_proof
+                .verify(&deletions, &manifest, 1_000),
+            Err(SealBudError::ConsentDenied)
         );
         for inputs in [Some((program.as_slice(), &pi)), None] {
             let err = verify_compute_without_seeing(&bundle, &deletions, &model, inputs, 1_000)

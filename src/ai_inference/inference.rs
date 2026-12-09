@@ -12,7 +12,7 @@ use crate::ai::types::{
 };
 use crate::ai::AiRegistry;
 use crate::core::address::Address;
-use crate::pollen::data_rights::{AccessGrant, AiDataInputRef};
+use crate::data_market::data_rights::{AccessGrant, AiDataInputRef};
 
 /// Register an AI inference layer model on chain (`AiModelSpec` + `register_model`).
 ///
@@ -148,7 +148,7 @@ pub fn build_ai_result(
 mod tests {
     use super::super::{operator_bond, operator_eligible, register_operator, MIN_OPERATOR_BOND};
     use super::*;
-    use crate::pollen::AssetId;
+    use crate::data_market::AssetId;
 
     fn addr(b: u8) -> Address {
         Address([b; 32])
@@ -183,7 +183,7 @@ mod tests {
             &grant,
             Some(crate::ai_inference::perception::PerceptionRequest {
                 asset_id: AssetId([9; 32]),
-                content_id: crate::storage::content_id::ContentId([7; 32]),
+                content_id: crate::bud::ContentId::from_public_digest([7; 32], 0),
                 kind: crate::ai_inference::perception::PerceptionKind::Text,
                 declared_units: 18,
             }),
@@ -296,7 +296,7 @@ mod tests {
         // build a request whose perception declaration or input_ref reads asset [0xEE; 32].
         let mismatched_decl = crate::ai_inference::perception::PerceptionRequest {
             asset_id: AssetId([0xEE; 32]),
-            content_id: crate::storage::content_id::ContentId([7; 32]),
+            content_id: crate::bud::ContentId::from_public_digest([7; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 18,
         };

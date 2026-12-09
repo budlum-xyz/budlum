@@ -10,8 +10,8 @@
 //! build the payload itself: `--pow-spec` takes the domain, the parent and
 //! the block contents, mines the header chain and binds the commitment to it
 //! (`domain::producer`). For a BFT domain `--bft-spec` signs the checkpoint
-//! with the validators' BLS keys (and their ML-DSA-65 keys for the QC half),
-//! and for a `PoA` domain `--poa-spec` signs with the authorities' composite
+//! with the validators' BLS keys (and their disabled signature profile keys for the QC half),
+//! and for a `PoA` domain `--poa-spec` signs with the authorities'
 //! keys; the keys come from a separate mode-0600 file (`--quorum-keys`).
 //! `--write-payload` stores the result without submitting it. The signer is a V5 wallet key
 //! file sealed with a password (`bud wallet create`); neither the key nor the
@@ -87,17 +87,17 @@ struct Cli {
         conflicts_with_all = ["dag_spec", "poh_spec", "pospace_spec"]
     )]
     poa_spec: Option<PathBuf>,
-    /// JSON `DagJob`: derive the causal anchor and sign with DAG authorities' composite keys.
+    /// JSON `DagJob`: derive the causal anchor and sign with DAG authorities' keys.
     #[arg(
         long,
         requires = "quorum_keys",
         conflicts_with_all = ["poh_spec", "pospace_spec"]
     )]
     dag_spec: Option<PathBuf>,
-    /// JSON `PohJob`: compute the sequential PoH hash ladder and sign with authorities' composite keys.
+    /// JSON `PohJob`: compute the sequential PoH hash ladder and sign with authorities' keys.
     #[arg(long, requires = "quorum_keys", conflicts_with = "pospace_spec")]
     poh_spec: Option<PathBuf>,
-    /// JSON `PospaceJob`: prove plot quality and sign with prover and authorities' composite keys.
+    /// JSON `PospaceJob`: prove plot quality and sign with prover and authorities' keys.
     #[arg(long, requires = "quorum_keys")]
     pospace_spec: Option<PathBuf>,
     /// A mode-0600 JSON file with the signing seeds (`QuorumKeys`).
@@ -208,7 +208,7 @@ struct PoaJob {
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
 }
 
-/// A DAG commitment job: causal round plus the composite authority set.
+/// A DAG commitment job: causal round plus the authority set.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct DagJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
@@ -217,7 +217,7 @@ struct DagJob {
 }
 
 /// A `PoH` commitment job: seed tick (used for heights 0/1), ladder tick count,
-/// and the composite authority set.
+/// and the authority set.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PohJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
@@ -227,9 +227,9 @@ struct PohJob {
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
 }
 
-/// A `PoSpace` commitment job: index into `QuorumKeys::composite` identifying
-/// the plot prover, optional deterministic challenge mining, and the composite
-/// authority set.
+/// A `PoSpace` commitment job: index into `QuorumKeys::authorities` identifying
+/// the plot prover, optional deterministic challenge mining, and the authority
+/// set.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PospaceJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
@@ -241,17 +241,17 @@ struct PospaceJob {
 }
 
 /// The signing seeds, hex. For BFT, `bls_seeds` (64 bytes) and optional
-/// `pq_seeds` (32 bytes) align with the job's members. For `PoA`, `composite`
-/// holds one `[ml_dsa_65_seed, ed25519_seed]` pair (32 bytes each) per
-/// signing authority.
+/// `lane_seeds` (32 bytes, the BPQS lane key seed) align with the job's
+/// members. For `PoA`, `authorities` holds one `[ml_dsa_87_seed,
+/// ed25519_seed]` pair (32 bytes each) per signing authority.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct QuorumKeys {
     #[serde(default)]
     bls_seeds: Vec<String>,
     #[serde(default)]
-    pq_seeds: Vec<String>,
+    lane_seeds: Vec<String>,
     #[serde(default)]
-    composite: Vec<[String; 2]>,
+    authorities: Vec<[String; 2]>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf, what: &str) -> Result<T, String> {
@@ -321,22 +321,28 @@ fn bft_members(
             "a BLS seed",
         )?)
         .map_err(|e| format!("a BLS seed: {e}"))?;
-        let pq = match keys.pq_seeds.get(index) {
+        let lane = match keys.lane_seeds.get(index) {
             Some(text) => {
-                let pq_seed = seed::<32>(text, "an ML-DSA-65 seed")?;
-                let public = budlum_core::crypto::pq::ml_dsa_public_key(
-                    budlum_core::crypto::scheme::SchemeId::ML_DSA_65,
-                    &pq_seed,
-                )
-                .map_err(|e| e.to_string())?;
-                Some(
-                    budlum_core::crypto::primitives::PqKeyPair::from_bytes(&public, &pq_seed)
-                        .map_err(|e| e.to_string())?,
-                )
+                // The row and window come from the lane key the member
+                // registers; the seed must re-derive exactly that key.
+                use budlum_core::consensus::ldf::sig::{LaneKey, LaneSigner};
+                let lane_seed = seed::<32>(text, "a lane key seed")?;
+                let LaneKey::Bpqs { row, window, .. } = LaneKey::from_bytes(&entry.lane_key)
+                    .map_err(|e| format!("member {index} lane key: {e:?}"))?
+                else {
+                    return Err(format!("member {index} registers no lane A key"));
+                };
+                let signer = LaneSigner::lane_a(row, lane_seed, window)?;
+                if signer.key().to_bytes() != entry.lane_key {
+                    return Err(format!(
+                        "lane seed {index} does not derive the member's lane key"
+                    ));
+                }
+                Some(signer)
             }
             None => None,
         };
-        members.push(budlum_core::domain::producer::BftMember { entry, bls, pq });
+        members.push(budlum_core::domain::producer::BftMember { entry, bls, lane });
     }
     Ok(members)
 }
@@ -346,27 +352,26 @@ fn build_bft(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: BftJob = read_json(path, "BftJob")?;
-    let members = bft_members(cli, job.members)?;
+    let mut members = bft_members(cli, job.members)?;
     budlum_core::domain::producer::build_bft_commitment(
         &job.block,
         job.chain_id,
         job.epoch,
         job.round,
-        &members,
+        &mut members,
         &job.signers,
     )
 }
 
-fn load_composite_signers(
+fn load_authority_signers(
     cli: &Cli,
-) -> Result<Vec<budlum_core::crypto::composite::CompositeKeypair>, String> {
+) -> Result<Vec<budlum_core::crypto::authority::AuthorityKeypair>, String> {
     let keys = read_keys(cli)?;
-    let mut signers = Vec::with_capacity(keys.composite.len());
-    for [pq_seed, ed_seed] in &keys.composite {
+    let mut signers = Vec::with_capacity(keys.authorities.len());
+    for [pq_seed, ed_seed] in &keys.authorities {
         signers.push(
-            budlum_core::crypto::composite::CompositeKeypair::from_seeds(
-                budlum_core::crypto::scheme::SuiteId::VALIDATOR,
-                &seed::<32>(pq_seed, "an ML-DSA-65 seed")?,
+            budlum_core::crypto::authority::AuthorityKeypair::from_seeds(
+                &seed::<32>(pq_seed, "an ML-DSA-87 seed")?,
                 &seed::<32>(ed_seed, "an Ed25519 seed")?,
             )
             .map_err(|e| e.to_string())?,
@@ -380,7 +385,7 @@ fn build_poa(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: PoaJob = read_json(path, "PoaJob")?;
-    let signers = load_composite_signers(cli)?;
+    let signers = load_authority_signers(cli)?;
     budlum_core::domain::producer::build_poa_commitment(&job.block, &job.authorities, &signers)
 }
 
@@ -389,7 +394,7 @@ fn build_dag(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: DagJob = read_json(path, "DagJob")?;
-    let signers = load_composite_signers(cli)?;
+    let signers = load_authority_signers(cli)?;
     budlum_core::domain::producer::build_dag_commitment(
         &job.block,
         job.round,
@@ -403,7 +408,7 @@ fn build_poh(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: PohJob = read_json(path, "PohJob")?;
-    let signers = load_composite_signers(cli)?;
+    let signers = load_authority_signers(cli)?;
     budlum_core::domain::producer::build_poh_commitment(
         &job.block,
         job.seed_tick,
@@ -418,7 +423,7 @@ fn build_pospace(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let mut job: PospaceJob = read_json(path, "PospaceJob")?;
-    let signers = load_composite_signers(cli)?;
+    let signers = load_authority_signers(cli)?;
     if job.mine_block_hash {
         let prover_kp = signers.get(job.prover_index).ok_or_else(|| {
             format!(
@@ -427,7 +432,7 @@ fn build_pospace(
                 signers.len()
             )
         })?;
-        let prover_pub = prover_kp.public_key().map_err(|e| e.to_string())?;
+        let prover_pub = prover_kp.public_key();
         let prover_addr = Address::from(prover_pub.ed);
         budlum_core::domain::producer::mine_pospace_block_hash(&mut job.block, &prover_addr)?;
     }
@@ -805,29 +810,26 @@ mod tests {
         let keys_path = dir.path().join("quorum_keys.json");
 
         let mut authorities = Vec::new();
-        let mut composite_seeds = Vec::new();
+        let mut authority_seeds = Vec::new();
         for idx in 0..3u8 {
             let pq_seed = [idx + 0x21; 32];
             let ed_seed = [idx + 0x61; 32];
-            let kp = budlum_core::crypto::composite::CompositeKeypair::from_seeds(
-                budlum_core::crypto::scheme::SuiteId::VALIDATOR,
-                &pq_seed,
-                &ed_seed,
-            )
-            .unwrap();
-            let pubkey = kp.public_key().unwrap();
+            let kp =
+                budlum_core::crypto::authority::AuthorityKeypair::from_seeds(&pq_seed, &ed_seed)
+                    .unwrap();
+            let pubkey = kp.public_key();
             authorities.push(PoAAuthorityKey {
                 authority: Address::from(pubkey.ed),
                 public_key: pubkey.encode(),
             });
             if idx < 2 {
-                composite_seeds.push([hex::encode(pq_seed), hex::encode(ed_seed)]);
+                authority_seeds.push([hex::encode(pq_seed), hex::encode(ed_seed)]);
             }
         }
         let keys = QuorumKeys {
             bls_seeds: Vec::new(),
-            pq_seeds: Vec::new(),
-            composite: composite_seeds,
+            lane_seeds: Vec::new(),
+            authorities: authority_seeds,
         };
         std::fs::write(&keys_path, serde_json::to_vec(&keys).unwrap()).unwrap();
         std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -848,6 +850,9 @@ mod tests {
                 state_root: [0x33; 32],
                 tx_root: [0x44; 32],
                 event_root: [0x55; 32],
+                hub_echo: None,
+                echo_header: None,
+                delivered: Vec::new(),
             }
         };
 
