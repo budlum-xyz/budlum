@@ -1,5 +1,6 @@
-//! Phase 4 benchmark: hidden m-of-n multisig `Claim::Prog`, domain
-//! state-transition `Claim::Prog`, and heterogeneous `MasterProof` finality.
+//! Phase 4 benchmark: domain state-transition `Claim::Prog` and a
+//! heterogeneous `MasterProof` (one program claim, one signature claim)
+//! carried to domain finality.
 //!
 //! Run with:
 //! `cargo bench --bench agg_phase4_prog`
@@ -9,7 +10,7 @@ use zeroize::Zeroizing;
 
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
 use budlum_core::aggregation::chain::{
-    check_block_with_backend, claim_program_auth, claim_signature, settlement_of_with_accounts,
+    check_block_with_backend, claim_signature, settlement_of_with_accounts,
 };
 use budlum_core::aggregation::domain_finality::{
     compile_domain_transition, prove_domain_transition, ClaimedDomainFinalityAdapter,
@@ -18,12 +19,9 @@ use budlum_core::aggregation::frame::{ClaimFrame, FrameLimits};
 use budlum_core::aggregation::object::derive_claim;
 use budlum_core::aggregation::params::{AggMode, AggParams};
 use budlum_core::aggregation::pool::PoolItem;
-use budlum_core::aggregation::programs::hidden_multisig::{
-    prove_hidden_multisig_auth, HiddenMultisigPolicy,
-};
 use budlum_core::aggregation::programs::prog_claim::verify_vm_proof;
 use budlum_core::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
-use budlum_core::core::account::{Account, AccountState};
+use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::core::block::Block;
 use budlum_core::core::transaction::Transaction;
@@ -125,72 +123,32 @@ fn main() -> Result<(), String> {
         dom_verify_ms
     );
 
-    // 2. Hidden 2-of-3 multisig BudVM + BudAir STARK proof (authorizing a tx
-    //    that also references the domain transition claim in claim_refs).
-    let policy = HiddenMultisigPolicy::new(2, vec![101_001, 202_002, 303_003], 777_777)
-        .map_err(|e| format!("policy: {e}"))?;
-    let prog_addr = Address::from([0x77; 32]);
+    // 2. A signed transaction that references the domain transition claim in
+    //    its claim_refs, so both claims settle in one block.
     let recipient = Address::from([0x88; 32]);
-    let mut raw_tx = Transaction::new(prog_addr, recipient, 5_000, Vec::new());
-    raw_tx.fee = 100_000;
-    raw_tx.nonce = 0;
-    raw_tx.chain_id = CHAIN_ID;
-    raw_tx.claim_refs.push(dom_claim_digest);
-    let msg_hash = raw_tx.signing_hash();
-
-    let t0 = Instant::now();
-    let (msig_prog, msig_obj) = prove_hidden_multisig_auth(&policy, &[0, 2], msg_hash, DOMAIN)
-        .map_err(|e| format!("msig prove: {e}"))?;
-    let msig_prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let msig_encoded = msig_obj.encode().map_err(|e| format!("msig encode: {e}"))?;
-    let t1 = Instant::now();
-    let msig_claim = verify_vm_proof(DOMAIN, &msig_obj).map_err(|e| format!("msig verify: {e}"))?;
-    let msig_verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    println!(
-        "Hidden 2-of-3 Multisig (BudAir): steps={} raw_proof={} B compressed_obj={} B claim={} B prove={:.1} ms verify={:.1} ms",
-        msig_obj.public_inputs.trace_len,
-        msig_obj.proof_envelope.proof_bytes.len(),
-        msig_encoded.len(),
-        msig_claim.encode().len(),
-        msig_prove_ms,
-        msig_verify_ms
-    );
-
-    // 3. Combined heterogeneous MasterProof: Hidden Multisig Prog + Domain Transition Prog + ML-DSA-87 Sig
-    let (claimed_msig_tx, msig_env) =
-        claim_program_auth(&raw_tx, msig_prog.program_hash, &msig_obj)
-            .ok_or_else(|| "claim_program_auth returned None".to_string())?;
-    let dom_env = dom_obj
-        .to_envelope(DOMAIN, claimed_msig_tx.signing_hash())
-        .map_err(|e| format!("dom env: {e}"))?;
-
     let kp = WalletKeyPair::generate();
     let mut sig_tx = Transaction::new(kp.address(), recipient, 1_000, Vec::new());
     sig_tx.fee = 100_000;
     sig_tx.nonce = 0;
     sig_tx.chain_id = CHAIN_ID;
+    sig_tx.claim_refs.push(dom_claim_digest);
     sig_tx.sign_v5(&kp);
     let (claimed_sig_tx, sig_env) =
         claim_signature(&sig_tx).ok_or_else(|| "claim_signature returned None".to_string())?;
     let sig_claim = derive_claim(&registry, &sig_env).map_err(|e| format!("sig claim: {e}"))?;
+    let dom_env = dom_obj
+        .to_envelope(DOMAIN, claimed_sig_tx.signing_hash())
+        .map_err(|e| format!("dom env: {e}"))?;
 
     let t4 = Instant::now();
     let tick_prog = backend
         .prove_tick(
             &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA1; 32]))
                 .map_err(|e| format!("ctx1: {e}"))?,
-            &[
-                PoolItem {
-                    envelope: msig_env,
-                    claim: msig_claim,
-                },
-                PoolItem {
-                    envelope: dom_env,
-                    claim: dom_claim,
-                },
-            ],
+            &[PoolItem {
+                envelope: dom_env,
+                claim: dom_claim,
+            }],
         )
         .map_err(|e| format!("tick_prog: {e}"))?;
     let tick_sig = backend
@@ -211,10 +169,6 @@ fn main() -> Result<(), String> {
     let master_prove_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     let mut state = AccountState::new();
-    state.accounts.insert(
-        prog_addr,
-        Account::with_auth_program(prog_addr, 10_000_000, msig_prog.program_hash),
-    );
     let agg_floor = budlum_core::core::chain_config::Network::Devnet
         .min_stake()
         .max(state.registry.params().min_stake)
@@ -222,12 +176,7 @@ fn main() -> Result<(), String> {
     for seg in &master.segments {
         state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
     }
-    let mut block = Block::new_with_chain_id(
-        1,
-        "0".repeat(64),
-        vec![claimed_msig_tx, claimed_sig_tx],
-        CHAIN_ID,
-    );
+    let mut block = Block::new_with_chain_id(1, "0".repeat(64), vec![claimed_sig_tx], CHAIN_ID);
     block.frame_hash = Some(master.hash(DOMAIN).map_err(|e| format!("hash: {e}"))?);
     block.claim_frame = Some(master.clone());
 
@@ -260,7 +209,7 @@ fn main() -> Result<(), String> {
     }
 
     println!(
-        "Heterogeneous MasterProof (2 Prog + 1 Sig): proof={} B (budget={} B) agg_prove={:.1} ms block_verify={:.1} ms adapter_finality={:.1} us",
+        "Heterogeneous MasterProof (1 Prog + 1 Sig): proof={} B (budget={} B) agg_prove={:.1} ms block_verify={:.1} ms adapter_finality={:.1} us",
         master.proof.len(),
         params.max_proof_bytes,
         master_prove_ms,

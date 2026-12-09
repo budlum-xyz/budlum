@@ -977,8 +977,8 @@ mod tests {
         .expect("lowering failed");
         assert_eq!(prog.functions.len(), 1);
         let f = &prog.functions[0];
-        // entry block'ta Const 10, WriteLocal, Const 20, WriteLocal, ReadLocal, ReadLocal, Add,
-        // ReadLocal (ret), Return gibi instruction'lar bekleniyor.
+        // The entry block is expected to hold Const 10, WriteLocal, Const 20, WriteLocal,
+        // ReadLocal, ReadLocal, Add, ReadLocal (ret) and Return.
         let bb0 = &f.blocks[0];
         let has_add = bb0
             .instrs

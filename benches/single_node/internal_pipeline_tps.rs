@@ -52,7 +52,7 @@ async fn main() {
     // PoS fails closed with an empty validator set: keys living only inside
     // the engine produce nothing. Register the benchmark validator the way
     // the passing produce tests do - genesis-seeded entries cleared, then
-    // one funded, staked, fully keyed (VRF + BLS + PoP + PQ) and active
+    // one funded, staked, fully keyed (leader chain + BLS + PoP + PQ) and active
     // validator - or `produce_block` returns `None` for the whole run and
     // the harness measures an empty chain.
     let producer_addr = Address::from(validator_keys.sig_key.public_key_bytes());
@@ -66,7 +66,17 @@ async fn main() {
             .as_ref()
             .expect("validator keys carry BLS");
         let mut validator = budlum_core::core::account::Validator::new(producer_addr, 2_000);
-        validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
+        let leader = validator_keys
+            .leader_chain(chain_id)
+            .expect("validator keys build a leader chain");
+        validator.leader_election = Some(
+            budlum_core::consensus::hash_chain_election::ElectionRegistration::active_from_genesis(
+                producer_addr.0,
+                leader.commitment(),
+                leader.length(),
+            )
+            .expect("leader registration"),
+        );
         validator.bls_public_key = bls.public_key.clone();
         validator.pop_signature = bls.generate_pop(chain_id, &producer_addr);
         validator.pq_public_key = validator_keys

@@ -12,8 +12,8 @@ finality proofs and records cross-domain value transfer as a cryptographic fact 
 the layer asks which finality proof holds for a fact, never which consensus produced it, so
 value moves between domains without trusting an intermediary.
 
-[![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6803%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6830%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -25,8 +25,8 @@ value moves between domains without trusting an intermediary.
 > **Budlum has not launched a mainnet and has not been audited.** No public testnet
 > launch or mainnet launch is evidenced here. No external audit has been performed.
 > This is development software. Do not use it for real-value traffic. The
-> The testnet launch-gate ledger (kept in the operator workspace repository, outside this tree) distinguishes in-tree code
-> and synthetic fixtures from verified deployments.
+> testnet launch-gate ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md))
+> distinguishes in-tree code and synthetic fixtures from verified deployments.
 
 ---
 
@@ -53,8 +53,8 @@ value moves between domains without trusting an intermediary.
 | Problem | Budlum's answer |
 | --- | --- |
 | **Fragmentation.** Thousands of isolated chains, each with its own finality, none of which the others can verify. | A settlement layer that verifies *any* domain's finality proof and records the result in one global header. |
-| **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | A `lock → mint → burn → unlock` lifecycle where every mint recomputes a bounded proof and re-derives the payload hash from `(asset_id, amount)` before crediting anything. |
-| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Hybrid finality: BLS12-381 aggregate signatures alongside a post-quantum scheme (ML-DSA-65 by default - FIPS 204 NIST final; legacy Dilithium5 available only for migration). <!-- claim:L-FINALITY-01 --> |
+| **Bridge risk.** Custodial and multisig bridges have lost billions; the failures are almost always missing verification, not broken cryptography. | Value does not travel as an opaque payload that a relayer vouches for. An object stays under the rule of the chain it was born on and moves with the evidence of that chain's finality; the receiving side verifies the evidence, holds the route to its domain's value ceiling, and refuses all cross-domain value while a hash break is proven. |
+| **The quantum horizon.** Ed25519 and ECDSA are expected to be breakable within the lifetime of a chain launched today. | Locked dual finality (LDF), in the tree as a library: a checkpoint is final only with two thirds plus one of the weight of each of two validator lanes, a classical BLS12-381 aggregate together with hash-based signatures (BUDL on the signing lane, LMS on the work lane). No lattice signature sits in finality and proof compression is off. It is not yet the finality path of a running network. <!-- claim:L-LDF-01 --> |
 | **Operator custody of user data.** "Decentralized" networks whose storage, RPC and inference all terminate at one company. | No admin key, no pause hook, no whitelist. Storage, RPC and AI endpoints run on any node; participation is stake-gated, not permission-gated. |
 | **Unverifiable off-chain compute.** AI output presented as fact with nothing behind it. | An in-tree zkVM (BudZero) that produces and verifies Plonky3 STARK proofs for registered proof-required models bound to chain, model architecture, weights digest, and sender context ([status details](docs/AI_VERIFICATION_STATUS.md)). |
 
@@ -100,8 +100,8 @@ flowchart TB
   EXEC --> REG
 
   FIN --> GBH["GlobalBlockHeader<br/>single settlement record"]
-  GBH --> BR["Cross-domain bridge<br/>lock · mint · burn · unlock"]
-  GBH --> ST["B.U.D. storage<br/>content addressing · deals · challenges"]
+  GBH --> BR["Evidence-carrying objects<br/>finality evidence · per-domain ceiling"]
+  GBH --> ST["B.U.D. storage<br/>content-addressed objects · custody proofs · repair"]
   GBH --> ZK["BudZero zkVM<br/>STARK execution proofs"]
   GBH --> AI["AI inference layer<br/>model registry · compute bond"]
 ```
@@ -110,8 +110,26 @@ A domain submits a finality proof. The matching adapter verifies it against that
 rules, a PoA domain's proof is structurally prevented from being valid in the permissionless
 set, which is the boundary that makes a KYC'd domain safe to host next to an open one. Once
 verified, the commitment enters the `GlobalBlockHeader`, and every downstream subsystem
-(bridge, storage, zkVM, AI) reads settlement from that one record rather than trusting a
-domain directly.
+(cross-domain objects, storage, zkVM, AI) reads settlement from that one record rather than
+trusting a domain directly.
+
+### What finality is today
+
+Budlum is built to settle many consensus families. Its own finality today is narrower, and this
+page says how. A checkpoint is final when one validator set signs it twice: a BLS12-381
+aggregate signature and an ML-DSA-65 signature from the same validators. These are two
+signature families, not two independent confirmations: whoever takes over that validator set
+signs both.
+
+Locked dual finality asks for more: a second lane with its own validators and its own
+mechanism, each lane locked to the other, and a header that is final only when both agree. Its
+decision rules are in the tree as checked functions
+([`src/ldf/`](src/ldf)) and the
+certificate that carries its record is specified in
+[`docs/standards/03-finality-certificate-and-inclusion-proof.md`](docs/standards/03-finality-certificate-and-inclusion-proof.md).
+No block carries a second lane yet, so no header is final under those rules. Until launch gate
+28 in [`docs/audit/LAUNCH_GATES.md`](docs/audit/LAUNCH_GATES.md) has evidence, this paragraph
+stays as it is.
 
 ### Where the diagrams live
 
@@ -130,7 +148,7 @@ the code is the fact and the diagram is the bug.
 
 The following describe in-tree paths, not a public-network rehearsal. The
 storage benchmark below cites a historical CI job; its result is not a current
-B.U.D. 3.0 or launch-gate measurement. The other examples contain no new
+B.U.D. or launch-gate measurement. The other examples contain no new
 performance measurements.
 
 1. **Canonical proof relay.** `bud-cli relay` first re-derives both canonical
@@ -178,7 +196,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | [`src/core/`](src/core) | Accounts, blocks, transactions, chain config, genesis |
 | [`src/mempool/`](src/mempool) | Admission control and cheap pre-signature rejection |
 | [`src/network/`](src/network) | libp2p stack, wire protocol, peer scoring and bans |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, Dilithium / ML-DSA, PKCS#11 |
+| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, ML-DSA-87 (account component only), SLH-DSA (root key), BUDL ([`crates/budl`](crates/budl)), LMS, PKCS#11 |
 | [`src/rpc/`](src/rpc) | JSON-RPC: split public/operator listeners, auth, per-IP quota, CORS |
 | [`src/tokenomics/`](src/tokenomics) | `$BUD` supply, burn schedule, vesting, validator rewards |
 
@@ -187,7 +205,7 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | Layer | In this repo | What it is |
 | --- | --- | --- |
 | **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK-native VM: deterministic ISA, gas-metered VM, compiler, and a Plonky3 STARK prover/verifier |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
+| **B.U.D.** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database: self-verifying BOF-1 object store, RaptorQ fountain shards, deterministic compression, Merkle custody proofs, and access-tiered encryption |
 | **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Closed-circuit AI layer: model registry, operator compute-bond, effort tiers, Pollen-gated data access, perception declarations (V3), SocialFi output bridge. Off-chain workspace: [`crates/ai-inference/`](crates/ai-inference) |
 | **Pollen** | [`src/pollen/`](src/pollen) | Consent-gated data marketplace, grants, encryption, and the gate the AI layer must pass |
 | **BNS** | [`src/bns/`](src/bns) | `.bud` naming: registration, renewal, transfer, subdomains, content and storage records |
@@ -218,6 +236,15 @@ dependencies, so the entire system builds, tests and ships as one tree.
 | `README.md` | GitHub renders the repo homepage from the root README |
 | `LICENSE.md` | GitHub license detection, `cargo-deny` and the `license-consistency` gate read it from the root |
 | `.gitignore` · `.gitleaks.toml` | Git and gitleaks resolve configs from the root |
+
+BudZero is a Cargo workspace of its own. It uses the root Nix shell and the root `cargo-deny` policy, and keeps only the files a separate workspace cannot share, each held to the root by a check:
+
+| BudZero file | Why it exists | What holds it to the root |
+| --- | --- | --- |
+| `budzero/Cargo.lock` | The workspace's own resolution, built with `--locked` | `tree-pin`, and the per-lockfile `cargo-deny` and OSV scans under the root policy |
+| `budzero/rust-toolchain.toml` | rustup reads the nearest file when BudZero is built on its own | `docker-toolchain-matches-pin` requires the root channel |
+| `budzero/osv-scanner.toml` | osv-scanner reads the config beside the lockfile it scans | A test requires every entry to be a root entry, word for word |
+| `budzero/LICENSE` | Licence text shipped with the workspace | `license-consistency` requires the root text |
 
 Container and licence-notice files moved in-tree: `ops/Dockerfile`, `ops/docker-compose*.yml` (build context stays at the root), `docs/NOTICE`.
 
@@ -261,13 +288,13 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push   # fmt + clippy, p
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `pq-ml-dsa` | OK | FIPS 204 ML-DSA (NIST final) - ML-DSA-65 validator signatures (`ml-dsa`). Scheme is written into genesis; a node whose build disagrees with the chain refuses to start |
 | `p2p-mdns` | - | Devnet-only local peer discovery. Deliberately excluded from release builds so mDNS advisories stay unreachable |
 
-`cargo build --all-features` is **expected to build**: pq-dilithium took the mutually
-exclusive pair with it (304cfe8), so the remaining backends coexist. CI's feature canary
-(`cargo check --all-features`) fails the build when a feature combination breaks, so the
-guard cannot silently rot.
+No feature selects a signature backend. Every scheme the chain reads is always compiled,
+and the scheme table written into genesis decides which of them are live, so two builds
+of one chain cannot disagree about a signature. `cargo build --all-features` is
+**expected to build**; CI's feature canary (`cargo check --all-features`) fails the build
+when a feature combination breaks, so the guard cannot silently rot.
 
 ---
 
@@ -303,11 +330,16 @@ ceremony file.
 
 The testnet profile uses chain id `45261` and network magic `BDLT`; this is
 configuration, **not** proof that a public network has launched. The operator
-must first complete the launch gate (its evidence ledger is kept in the operator workspace repository, outside this tree): a genesis
+must first complete the launch gate (its evidence ledger is [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)): a genesis
 ceremony and public endpoint deployment. For a local rehearsal:
 
 - **Create a wallet:** `bud wallet create --key-file ./secrets/wallet.json`
-  (ML-DSA-87, 24 words; choose a password).
+  (24 words; choose a password). The command line wallet holds an ML-DSA-87 key under
+  that seed. The account policy ([`src/crypto/auth_policy.rs`](src/crypto/auth_policy.rs))
+  defines the default profile, a classical key, a hash-based device key and an
+  ML-DSA-87 component, with an SLH-DSA root key that can be kept apart from the daily
+  seed; the command line wallet does not write a policy account yet. **One seed does
+  not protect against theft:** whoever holds the words holds every key derived from them.
 - **Request BUD only after the faucet challenge client is built and
   tested against a running node:** the configured grant is 100 BUD. The source
   implements `budlum-faucet request --url http://127.0.0.1:28600 --address
@@ -342,9 +374,11 @@ in-node cross-chain relay worker (validators run it too), keeps full storage and
 public listener.
 
 > [!IMPORTANT]
-> **Mainnet validators must sign through PKCS#11.** Disk-backed `ValidatorKeys`, BLS and
-> ML-DSA key material sitting in a file, are rejected on the mainnet profile. This is not
-> advisory; the node refuses to start.
+> **Validator keys under locked dual finality:** a signing-lane validator registers a BLS
+> key and a BUDL key; a work-lane validator registers an LMS key. Whether mainnet
+> requires hardware for them is decided at the external audit, and nothing here claims
+> it does. The mainnet profile refuses disk-backed `ValidatorKeys` today; the node
+> refuses to start.
 
 ### Operating
 
@@ -409,7 +443,7 @@ BudZero, determinism, security audit, supply chain, fuzzing, Miri, semver and mo
 - **Definition and placeholders.** Gates in `xtask/gates/` check the definition
   block's pinned digest and reject new unrecorded placeholder slots and to-do
   markers. These syntax checks do not establish that a testnet claim is wired
-  into production; the launch ledger (kept in the operator workspace repository, outside this tree) records that
+  into production; the launch ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) records that
   missing evidence separately.
 - **Badge checking.** In CI, the badge gate compares the test count to that
   run's measured count, the Rust version to `rust-toolchain.toml`, the license
@@ -479,16 +513,19 @@ claim is made anywhere in this repository.
 ## Project status
 
 **Quantum security, current rung (I-0):** Budlum approaches the quantum threat with a complete plan. Every layer has a defined solution, a metric and a completion gate. The Budlum wallet core signs today with NIST FIPS 204 ML-DSA-87. <!-- claim:S-I0 -->
+Budlum finality is designed to rest on the hash-based signatures of two separate validator lanes. Their security is designed to reduce to the second-preimage resistance of two different hash families. The reduction has not been written or audited. <!-- claim:L-LDF-02 -->
+Budlum does not claim to be secure against quantum computers. It states which part rests on which assumption and which part is still unproven. <!-- claim:L-CLAIMS-01 -->
+Locked dual finality has no public testnet or mainnet evidence and no external audit; its design record is [`docs/pq/LDF_DESIGN.md`](docs/pq/LDF_DESIGN.md). <!-- claim:L-LDF-01 -->
 The register of claims, the evidence behind each and the rung each one needs is [`docs/pq/CLAIMS.md`](docs/pq/CLAIMS.md); only the sentence of the rung that has been reached is used.
 
 **In-tree implementation and tests, not public-testnet certification:** Consensus
-engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, domain adapters,
+engines (PoW/PoS/PoA/BFT), hybrid finality <!-- claim:L-FINALITY-01 -->, the locked dual finality library <!-- claim:L-LDF-01 -->, domain adapters,
 bridge code, stake registry, BudZero prover, B.U.D. storage modules, BNS names,
 marketplace and SocialFi modules, EVM chain adapter, tokenomics, snapshots and
 relayer intents exist in the repository. Their presence is **not** proof that
-the bridge, a unified B.U.D. 3.0 production path, cross-environment execution
+the bridge, a unified B.U.D. production path, cross-environment execution
 or a physical-device testnet rehearsal has passed. See the
-launch-gate evidence ledger (kept in the operator workspace repository, outside this tree) for required evidence.
+launch-gate evidence ledger ([docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md)) for required evidence.
 
 **Deliberately not enabled, and pinned by tests that break if that changes:** on-chain AI
 inference proof *verification* ([status](docs/AI_VERIFICATION_STATUS.md)) · BudZKVM
@@ -501,6 +538,27 @@ an external security audit · a launched mainnet.
 The distinction matters: the second group is code that exists and is intentionally gated off,
 with a failing test standing guard over the gate. The third group is work that has not been
 done, and this page will not imply otherwise.
+
+**Execution environments: engine or model.** Four environments share one gas and state
+interface, but they are not equally real. An *engine* executes the code a user deploys; a
+*model* accepts and stores it and runs only built-in handlers.
+
+| Environment | Engine or model | What runs today |
+| --- | --- | --- |
+| EVM (`0x01`) | Engine | An in-tree interpreter of a subset of the Prague opcode set executes deployed bytecode |
+| WASM (`0x02`) | Model | Modules are validated and stored; built-in CosmWasm-style handlers (CW20, CW721, universal calls) run, deployed contract code does not |
+| SVM (`0x03`) | Model | ELF programs are validated and stored; built-in programs (System, SPL Token, Token-2022, Memo, universal calls) run, there is no SBPF interpreter for deployed programs |
+| Move (`0x04`) | Model | A subset of the framework (`aptos_account`, `coin`, `fungible_asset`, `randomness`) runs natively; deployed module bytecode is not executed |
+
+The limits each environment enforces are in [`docs/EXECUTION_LIMITS.md`](docs/EXECUTION_LIMITS.md).
+
+**External finality adapters: network or family model.** Two adapters, the Ethereum sync
+committee and the Tendermint commit, are *network* class: each is checked against three real
+vectors of that network with their provenance. Every other adapter is a *family model*: it
+verifies the rules of its consensus family on constructed data and makes no claim that it
+accepts a live network's wire format. The class of every adapter is decided in
+[`src/cross_domain/external/wire_compatibility.rs`](src/cross_domain/external/wire_compatibility.rs),
+with no default for a new family.
 
 ---
 
@@ -515,8 +573,13 @@ done, and this page will not imply otherwise.
 | [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Community expectations |
 | [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Node roles and their operational requirements |
 | [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Exactly what the AI layer does and does not verify |
-| [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D. 3.0), in construction |
+| [docs/STORAGE.md](docs/STORAGE.md) | The single storage system (B.U.D.), in construction |
 | [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, prover and verifier design |
+| [docs/standards/README.md](docs/standards/README.md) | Open standards: the assurance bundle, the finality certificate and inclusion proof, the finality read surface, with test vectors |
+| [docs/audit/LAUNCH_GATES.md](docs/audit/LAUNCH_GATES.md) | The testnet launch gates and the evidence each one has |
+| [docs/audit/FINDINGS.md](docs/audit/FINDINGS.md) | Every finding the tree has acted on, its state and its test |
+| [docs/audit/THREAT_MATRIX.md](docs/audit/THREAT_MATRIX.md) | Failure modes, the control against each and how an operator sees it |
+| [docs/pq/THREAT_MODEL.md](docs/pq/THREAT_MODEL.md) | The attacker model behind the signature and hash choices, and which accounts are bound to a recovery key |
 
 ---
 

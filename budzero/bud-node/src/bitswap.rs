@@ -562,7 +562,7 @@ mod tests {
 
         let result = bitswap.handle_response(wanted, resp);
         assert!(matches!(result, Err(StoreError::UnexpectedCid { .. })));
-        assert!(!store.has(&got), "istenmeyen blok saklanmamali");
+        assert!(!store.has(&got), "an unrequested block must not be stored");
     }
 
     #[test]

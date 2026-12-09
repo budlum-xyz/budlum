@@ -8,21 +8,11 @@ rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
-# NIST FIPS 204 FINAL: the PQ backend is ML-DSA-65 (validator) + ML-DSA-87 (wallet).
-# The round-3 Dilithium5 path (PQClean) was removed by: only the NIST final
-# schemes exist. The ML-DSA crates themselves are unconditional dependencies (the
-# verification facade in `src/crypto/pq.rs` always links them); these two features
-# only choose which key-pair types are compiled.
-default = ["pq-ml-dsa", "wallet-ml-dsa"]
-pq-ml-dsa = []
-# User/wallet ML-DSA-87 signatures are always required (FIPS 204 Category 5).
-wallet-ml-dsa = []
+# There is no signature-backend feature: BUDL, LMS, SLH-DSA, ML-DSA-87 and
+# the retiring ML-DSA-65 validator key are all part of the default path, so a
+# node can never be built with a scheme set that disagrees with the chain.
+default = []
 p2p-mdns = ["libp2p/mdns"]
-# F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
-# Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
-# production `BudlumBpqsReserved` slot stays fail-closed until the four
-# promotion-bar items land; nothing in the default build links this crate.
-bpqs-research = ["dep:budlum-bpqs"]
 # Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
 # plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
 # and it only builds when somebody turns this on by hand. Cargo warns about a
@@ -45,7 +35,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # G1 payload AEAD (T11): content bytes encrypted before A1 pack.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 # HPKE RFC 9180 with KEM 0x647a (X-Wing), HKDF-SHA256, ChaCha20-Poly1305.
-hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
 # ISO QR encode for Three optical frames (EC=L, mask pin). MIT/Apache.
 qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
@@ -119,7 +109,6 @@ prost = "0.14.3"
 # coordinated activation height, not a dependency bump; Dependabot is told to
 # skip the major so the decision cannot be made by merging a PR.
 bincode = "1.3"
-schnorrkel = "0.11.5"
 bls12_381 = { version = "0.9.0", features = ["experimental"] }
 # bls12_381 0.9's RFC 9380 API uses digest 0.10. Keep this explicit alias
 # separate from the application's sha2 0.11 dependency.
@@ -134,7 +123,7 @@ sha2_010 = { package = "sha2", version = "0.10" }
 # RUSTSEC-2026-0125 and RUSTSEC-2026-0126 have no code path here).
 ml-dsa = { version = "=0.1.2", features = ["alloc", "rand_core", "zeroize"] }
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
-# SLH-DSA (FIPS 205): recovery key, Root Seal, cold committee. One library, so
+# SLH-DSA (FIPS 205): the account root and recovery key. One library, so
 # the ACVP vectors in `tests/vectors/pq` are mandatory.
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # Secret seeds are wiped on drop. 1.9 is the floor libcrux-ml-dsa asks for
@@ -196,8 +185,9 @@ bud-codec = { path = "crates/bud-codec" }
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
-# In-tree, feature-gated (2026-09-19 user decision: no separate repository).
-budlum-bpqs = { path = "crates/bpqs", optional = true }
+# BUDL: the hash-based signature of the signing lane (proposals, votes,
+# ownership proofs, era handovers) and of account device keys.
+budlum-budl = { path = "crates/budl" }
 
 [build-dependencies]
 prost-build = "0.14.3"
@@ -220,26 +210,22 @@ loom = "0.7"
 [[bin]]
 name = "bud"
 path = "src/bin/bud.rs"
-required-features = ["wallet-ml-dsa"]
 
 # The faucet signs V5 (ML-DSA-87) transfers; without the wallet backend it
 # has nothing to sign with, so a `--no-default-features` build leaves it out.
 [[bin]]
 name = "budlum-faucet"
 path = "src/bin/budlum-faucet.rs"
-required-features = ["wallet-ml-dsa"]
 
 # Domain adapters produce verified commitment payloads; these two small
 # transaction clients sign and submit them through the block-only doors.
 [[bin]]
 name = "budlum-domain-producer"
 path = "src/bin/budlum-domain-producer.rs"
-required-features = ["wallet-ml-dsa"]
 
 [[bin]]
 name = "budlum-domain-reporter"
 path = "src/bin/budlum-domain-reporter.rs"
-required-features = ["wallet-ml-dsa"]
 
 # The public-service indexer reads the node over JSON-RPC and signs nothing, so it
 # needs no feature. It is registered by name so a build or a package listing
@@ -279,7 +265,7 @@ path = "benches/single_node/internal_pipeline_tps.rs"
 [[test]]
 name = "agg_devnet"
 path = "tests/aggregation/agg_devnet.rs"
-required-features = ["agg-native-backend", "wallet-ml-dsa"]
+required-features = ["agg-native-backend"]
 
 # A dudect style timing-safe regression test. With harness=false,
 # `cargo bench --bench timing_safe` runs on the stable toolchain; it is a CI gate.
@@ -312,16 +298,6 @@ harness = false
 name = "agg_baseline"
 path = "benches/agg_baseline.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
-
-# Aggregation Phase 2 measurement: the steps the reference programs of the
-# aggregation layer take on the virtual machine, per stage and per tick size.
-# A plain `main` like `agg_baseline`; it proves nothing, it counts.
-[[bench]]
-name = "agg_tick_steps"
-path = "benches/agg_tick_steps.rs"
-harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Aggregation Phase 3 measurement: AggMerge BudAir + BoundKeccakAir proof,
 # StarkBackend recursive MasterProofs (16 / 64 / 256 / 1024 claims), and
@@ -330,21 +306,18 @@ required-features = ["wallet-ml-dsa"]
 name = "agg_phase3_stark"
 path = "benches/agg_phase3_stark.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
-# Phase 4 benchmark: hidden m-of-n multisig Claim::Prog, domain state-transition
-# Claim::Prog, and ClaimedDomainFinalityAdapter MasterProof finality.
+# Phase 4 benchmark: domain state-transition Claim::Prog and
+# ClaimedDomainFinalityAdapter MasterProof finality.
 [[bench]]
 name = "agg_phase4_prog"
 path = "benches/agg_phase4_prog.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 [[bench]]
 name = "agg_phase5_pcs"
 path = "benches/agg_phase5_pcs.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Domain throughput/latency benchmarks (criterion.rs)
 [[bench]]
@@ -430,6 +403,15 @@ expect_used = "deny"
 [profile.test]
 opt-level = 1
 debug = false
+# The library test binary links ~340 crates; debuginfo for all of them pushed
+# the link step past 2 GB RSS on a small CI runner and the kernel OOM-killed
+# rustc. The tests never read debuginfo (backtraces are symbolised from the
+# release build), so the test profile drops it.
+strip = "debuginfo"
+# 16 codegen units instead of the dev default of 256 keeps the rustc peak
+# memory of the one 46k-line lib crate bounded (256 CGUs hold 256 copies of
+# the monomorphisation state at peak).
+codegen-units = 16
 
 # `test` inherits `dev`'s `debug-assertions = true`. raptorq 2.0.0's hot paths
 # (GF(256) table setup, RNG) carry debug assertions that turn the k=4096

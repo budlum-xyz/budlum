@@ -37,6 +37,27 @@ fn workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// The example programs.
+fn examples_dir() -> std::path::PathBuf {
+    workspace_root().join("examples")
+}
+
+/// Writes a state file holding one funded account, id 1, at `path`. A state
+/// file is an output of `bud-cli`, so the tests write the one they start from.
+fn write_state_file(path: &std::path::Path) {
+    let accounts = std::collections::BTreeMap::from([(
+        "1".to_string(),
+        bud_state::Account {
+            nonce: 0,
+            balance: 1000,
+            code_hash: [0; 32],
+            storage_root: [0; 32],
+        },
+    )]);
+    let json = serde_json::to_string_pretty(&accounts).expect("serialise the state");
+    std::fs::write(path, json).expect("write state file");
+}
+
 fn keccak256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Keccak::v256();
     hasher.update(bytes);
@@ -95,7 +116,7 @@ fn public_inputs_with_writes(
 
 #[test]
 fn every_straight_line_program_compiles_executes_proves_and_verifies() {
-    let root = workspace_root();
+    let root = examples_dir();
     for name in PROVABLE_PROGRAMS {
         let path = root.join(name);
         let source = std::fs::read_to_string(&path)
@@ -125,8 +146,8 @@ fn every_straight_line_program_compiles_executes_proves_and_verifies() {
 /// actually emits events must fail verification.
 #[test]
 fn hashing_the_event_list_breaks_verification_of_an_emitting_program() {
-    let root = workspace_root();
-    let source = std::fs::read_to_string(root.join("example.bud")).expect("read example.bud");
+    let source =
+        std::fs::read_to_string(examples_dir().join("example.bud")).expect("read example.bud");
     let bytecode = bud_compiler::compile(&source, IsaProfile::Production).expect("compile");
 
     let mut vm = Vm::new(1024);
@@ -157,20 +178,19 @@ fn hashing_the_event_list_breaks_verification_of_an_emitting_program() {
     );
 }
 
-/// The checked-in `state.json` is the default state file for `bud-cli`, so it
-/// must deserialise into the current `bud_state::Account` shape. It carried
-/// only `nonce`/`balance` and made every default-path invocation fail with
-/// "missing field `code_hash`".
+/// A state file written in the account schema loads back as the same
+/// accounts, so the file the tests start from is one `bud-cli` can read.
 #[test]
-fn checked_in_state_file_matches_the_account_schema() {
-    let path = workspace_root().join("state.json");
-    let raw = std::fs::read_to_string(&path).expect("read state.json");
-    let parsed: std::collections::HashMap<String, bud_state::Account> =
-        serde_json::from_str(&raw).expect("state.json must match bud_state::Account");
-    assert!(
-        !parsed.is_empty(),
-        "state.json should carry at least one account"
-    );
+fn a_state_file_loads_back_in_the_account_schema() {
+    use bud_state::StateBackend;
+    let dir = std::env::temp_dir().join(format!("bud_cli_state_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("state.json");
+    write_state_file(&path);
+    let state = bud_state::State::load(path.to_str().expect("utf-8 path")).expect("load state");
+    let account = state.get_account(1).expect("account 1");
+    assert_eq!((account.nonce, account.balance), (0, 1000));
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
 /// A struct-using contract must survive the whole pipeline.
@@ -355,11 +375,11 @@ fn a_storage_field_with_an_unknown_type_is_refused() {
 /// its events as JSON, a program that does not compile must exit non-zero.
 #[test]
 fn the_cli_binary_runs_a_program_and_refuses_a_broken_one() {
-    let root = workspace_root();
+    let root = examples_dir();
     let dir = std::env::temp_dir().join(format!("bud_cli_e2e_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let state = dir.join("state.json");
-    std::fs::copy(root.join("state.json"), &state).expect("copy state file");
+    write_state_file(&state);
     let bin = env!("CARGO_BIN_EXE_bud-cli");
 
     let good = std::process::Command::new(bin)
