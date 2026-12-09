@@ -5,7 +5,7 @@ Budlum unifies their finality into a single proof.
 
 This file describes local testnet tooling, not a live public network. No public
 DNS name, genesis ceremony or launch-gate approval is recorded here. Check
-[the launch-gate evidence ledger](audit/TLG_REPORT.md) before claiming a
+[the launch-gate evidence ledger](audit/LAUNCH_GATES.md) before claiming a
 public testnet or relying on a service. Values marked TESTNET-DEFAULT are
 configuration targets, not measured results.
 
@@ -51,7 +51,7 @@ submission (`bud_sendRawTransaction` / `eth_sendRawTransaction`) at 600 requests
 per minute per client IP, while all operator and administrative methods are
 refused on the public listener and require `BUDLUM_RPC_API_KEY` on the loopback
 operator listener (`operator_auth_required = true`). See
-[the launch-gate ledger](audit/TLG_REPORT.md).
+[the launch-gate ledger](audit/LAUNCH_GATES.md).
 
 ## Use the testnet
 
@@ -131,7 +131,9 @@ operator listener (`operator_auth_required = true`). See
 budlum-core --config config/testnet.toml
 ```
 
-Add `--validator-key-file` for a validator (see the validator guide). The
+Add `--validator-key-file` for a validator, with
+`BUDLUM_VALIDATOR_KEY_PASSWORD_FILE` naming the owner-only file that holds the
+key file's sealing password (see the validator guide). The
 operations runbook is `docs/OPERATIONS.md`.
 
 The public Caddy host runs the services in **proxy mode**, not direct mode:
@@ -195,7 +197,7 @@ ceremony. See `contracts/README.md`.
 | `BudlumFinalityVerifier` | not deployed |
 | `AppBindingExecutor` | not deployed |
 | `BudlumRemoteAccountFactory` | not deployed |
-| `BudlumRegistrar` (Mikoriza AVS) | not deployed |
+| `BudlumRegistrar` (shared security AVS) | not deployed |
 | `BudlumSlasher` (deployed by the registrar) | not deployed |
 
 ## Validator resources
