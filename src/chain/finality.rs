@@ -65,7 +65,6 @@ impl ValidatorSetSnapshot {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.pq_public_key,
@@ -1364,7 +1363,7 @@ impl FinalityCert {
 mod tests {
     use crate::core::block::DEFAULT_CHAIN_ID;
 
-    /// The bytes the Mikoriza slasher (`contracts/mikoriza/BudlumSlasher.sol`)
+    /// The bytes the shared security slasher (`contracts/mikoriza/BudlumSlasher.sol`)
     /// verifies must be the bytes this node signs. The Solidity test
     /// `test_the_slasher_signs_the_rust_checkpoint_message` asserts the same
     /// literal, so a change to the domain, the scheme name or the field order

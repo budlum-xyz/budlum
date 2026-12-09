@@ -14,16 +14,6 @@ pub const GENESIS_ALLOCATION: u64 = 1_000_000_000;
 
 pub const GENESIS_TIMESTAMP: u128 = 0;
 
-/// Post-quantum signature scheme the shipped networks launched with.
-///
-/// Fixed here rather than read from `crate::crypto::primitives::PQ_SCHEME_ID`:
-/// that constant names whatever backend this binary was compiled with, so a
-/// genesis built from it follows the build instead of the chain, and the
-/// startup comparison in `GenesisConfig::validate_pq_scheme` passes for every
-/// build. The shipped `config/*-genesis.json` files declare this same word,
-/// and `Blockchain::new_with_genesis` refuses to start a binary built for any
-/// other scheme. Custom chains (`GenesisConfig::new`) still record the scheme
-/// of the build that created them.
 /// Minimum per-header difficulty (leading zero bits) of a mainnet
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
 /// for a self-mined forgery; the cumulative minimum scales with the
@@ -33,7 +23,39 @@ pub const GENESIS_TIMESTAMP: u128 = 0;
 /// mainnet floor the genesis parameters in this file are built with.
 pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
 
-const LAUNCHED_PQ_SCHEME: &str = "ml-dsa-65";
+/// Post-quantum signature scheme the shipped networks launched with.
+///
+/// Read from the scheme registry, not typed here: it is the post-quantum half
+/// of the validator suite, the suite a fresh genesis activates. A string kept
+/// beside the registry could drift from it while both still compiled.
+///
+/// It is not read from `crate::crypto::primitives::PQ_SCHEME_ID`: that constant
+/// names whatever backend this binary was compiled with, so a genesis built
+/// from it would follow the build instead of the chain, and the startup
+/// comparison in `GenesisConfig::validate_pq_scheme` would pass for every
+/// build. The shipped `config/*-genesis.json` files declare this same word,
+/// and `Blockchain::new_with_genesis` refuses to start a binary built for any
+/// other scheme. Custom chains (`GenesisConfig::new`) still record the scheme
+/// of the build that created them.
+const LAUNCHED_PQ_SCHEME: &str = launched_pq_scheme();
+
+/// The registry's answer for [`LAUNCHED_PQ_SCHEME`]. Evaluated at compile time:
+/// a registry without an active validator suite, or whose suite names an
+/// unlisted scheme, does not build.
+const fn launched_pq_scheme() -> &'static str {
+    use crate::crypto::scheme::{SchemeStatus, SuiteId};
+    let Some(suite) = SuiteId::VALIDATOR.info() else {
+        panic!("the suite table has no validator suite");
+    };
+    assert!(
+        matches!(suite.genesis_status, SchemeStatus::Active),
+        "the validator suite is not active at genesis"
+    );
+    let Some(name) = suite.pq.short_name() else {
+        panic!("the validator suite names a scheme the registry does not list");
+    };
+    name
+}
 
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
@@ -97,9 +119,8 @@ impl BootstrapDomainConfig {
                 min_confirmations: 1,
                 poa_authorities: vec![],
             },
-            // PoA domain: placeholder authority adresleri (politika:
-            // Start with a placeholder; the launch ceremony turns these into
-            // real addresses.
+            // PoA domain: placeholder authority addresses. The launch ceremony
+            // turns these into real addresses.
             Self {
                 id: 4,
                 kind: "poa".to_string(),
@@ -123,6 +144,10 @@ impl BootstrapDomainConfig {
 pub struct GenesisConsensusKeys {
     pub validator: Address,
     pub registration: crate::core::transaction::ConsensusKeyRegistration,
+    /// The head of the validator's leader chain (HCLE), active from the first block.
+    /// A validator without one is bonded but never elected.
+    #[serde(default)]
+    pub leader_commitment: Option<crate::validators::LeaderCommitment>,
 }
 
 /// The validation reward pool as a genesis parameter, written
@@ -197,7 +222,7 @@ pub struct GenesisConfig {
 
     /// Address-only `PoA` authorities.
     ///
-    /// A `PoA` authority signs with an ordinary Ed25519 key and has no VRF, BLS
+    /// A `PoA` authority signs with an ordinary Ed25519 key and has no leader chain, BLS
     /// or PQ registration, so a plain entry in `validators` lands inactive and
     /// `validate_candidate_chain` replays against an empty authority set and
     /// fails with "No active `PoA` authorities". Listing the addresses here
@@ -212,7 +237,7 @@ pub struct GenesisConfig {
     ///
     /// The PQ backend is a compile-time feature, but the public key it emits is
     /// consensus data - its length is enforced on the validation path, and
-    /// Dilithium5 (2592 bytes) and ML-DSA-65 (1952) disagree. Two nodes built
+    /// two backends with different key lengths disagree. Two nodes built
     /// with different features would reject each other's validator
     /// registrations as malformed keys and split the network with no error
     /// naming the cause.
@@ -230,15 +255,6 @@ pub struct GenesisConfig {
     /// empty, for devnet and testnet backward compatibility.
     #[serde(default)]
     pub bootstrap_domains: Vec<BootstrapDomainConfig>,
-
-    /// The PQ anchor key ledger of the ceremony: three
-    /// ML-DSA-87 anchor keys across at least two HSM vendors and the Root Seal
-    /// keys. A signature names a key by its slot here and carries no public
-    /// key. Absent until the anchor key ceremony; a mainnet or testnet node
-    /// cannot enter anchor production mode without it, and devnet derives its
-    /// own public development ledger (`AnchorEmission::devnet`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor_ledger: Option<crate::settlement::AnchorKeyLedger>,
 
     /// The validation reward pool flag of this chain (testnet item 8).
     ///
@@ -300,7 +316,6 @@ impl Default for GenesisConfig {
             pq_scheme: Some(crate::crypto::primitives::PQ_SCHEME_ID.to_string()),
             bootstrap_domains: vec![],
             poa_authorities: Vec::new(),
-            anchor_ledger: None,
             reward_pool: None,
             aggregation: None,
             bns_primary_sellers: default_bns_primary_sellers(),
@@ -619,9 +634,10 @@ impl GenesisConfig {
     /// The reward pool flag is consistent with the chain it is written into.
     ///
     /// A mainnet genesis may not turn the pool on: there is no mainnet
-    /// schedule yet ( is Ayaz's), and a flag with no schedule would fund
-    /// nothing while telling operators the pool is live. Refusing names the
-    /// owner instead of failing later as an empty epoch payout.
+    /// schedule yet (it is set after the testnet measurement), and a flag
+    /// with no schedule would fund nothing while telling operators the pool
+    /// is live. Refusing says so now instead of failing later as an empty
+    /// epoch payout.
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     /// # Errors
     ///
@@ -644,30 +660,6 @@ impl GenesisConfig {
             ));
         }
         Ok(())
-    }
-
-    /// The anchor key ledger, when genesis carries one, is well formed and is
-    /// the ledger of this chain. Absence is allowed here: the ledger
-    /// arrives with the anchor key ceremony, and production anchoring refuses
-    /// to start without it.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// # Errors
-    ///
-    /// Returns an error when the anchor-key ledger is present but malformed, or names a
-    /// chain other than this genesis.
-    pub fn validate_anchor_ledger(&self) -> Result<(), String> {
-        let Some(ledger) = &self.anchor_ledger else {
-            return Ok(());
-        };
-        if ledger.chain_id != self.chain_id {
-            return Err(format!(
-                "Genesis anchor ledger is for chain {}, this genesis is chain {}",
-                ledger.chain_id, self.chain_id
-            ));
-        }
-        ledger
-            .validate()
-            .map_err(|e| format!("Genesis anchor ledger refused: {e}"))
     }
 
     /// The aggregation parameters of the chain: the default set, with the
@@ -695,7 +687,6 @@ impl GenesisConfig {
     pub fn validate_consensus_ceremony(&self, network: Network) -> Result<(), String> {
         self.validate_aggregation()?;
         self.validate_pq_scheme()?;
-        self.validate_anchor_ledger()?;
         self.validate_reward_pool_flag()?;
         if self.chain_id != network.chain_id().value() {
             return Err(format!(
@@ -743,14 +734,17 @@ impl GenesisConfig {
                     keys.validator
                 ));
             }
-            keys.registration
-                .validate(keys.validator, self.chain_id)
-                .map_err(|error| {
-                    format!(
-                        "Invalid genesis consensus keys for {}: {error}",
-                        keys.validator
-                    )
-                })?;
+            crate::consensus::registration::verify_consensus_keys(
+                &keys.registration,
+                keys.validator,
+                self.chain_id,
+            )
+            .map_err(|error: crate::consensus::registration::RegistrationError| {
+                format!(
+                    "Invalid genesis consensus keys for {}: {error}",
+                    keys.validator
+                )
+            })?;
         }
 
         if network == Network::Mainnet {
@@ -897,8 +891,8 @@ impl GenesisConfig {
             tx_root: "0".repeat(64),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            eligibility_output: Vec::new(),
+            eligibility_proof: Vec::new(),
             validator_set_hash,
             storage_root: None,
             shards_root: None,
@@ -909,6 +903,8 @@ impl GenesisConfig {
                 self.chain_id,
             ),
             claim_frame: None,
+            ldf: None,
+            parent_lock: None,
         };
 
         block.tx_root = block.calculate_tx_root();
@@ -929,6 +925,11 @@ impl GenesisConfig {
                 .set_params(crate::registry::RegistryParams::testnet_defaults());
         }
         state.base_fee = self.base_fee;
+        // The bridge economic guard refuses a domain with no installed
+        // ceiling on mainnet and the public testnet from the first block; a
+        // default-constructed guard admits every domain, so the mode is part
+        // of genesis, not of a later call nobody makes.
+        crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode(&mut state, self.chain_id);
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
         state.tokenomics.block_reward = self.block_reward;
@@ -955,12 +956,21 @@ impl GenesisConfig {
                     .iter()
                     .find(|keys| keys.validator == *validator)
                 {
-                    if keys
-                        .registration
-                        .validate(*validator, self.chain_id)
-                        .is_ok()
+                    if crate::consensus::registration::verify_consensus_keys(
+                        &keys.registration,
+                        *validator,
+                        self.chain_id,
+                    )
+                    .is_ok()
                     {
-                        entry.vrf_public_key = keys.registration.vrf_public_key.clone();
+                        // A genesis seat elects from the first block: there
+                        // is no earlier epoch to wait out the activation delay.
+                        entry.leader_election = crate::consensus::hash_chain_election::ElectionRegistration::active_from_genesis(
+                            validator.0,
+                            keys.registration.leader_commitment.commitment,
+                            keys.registration.leader_commitment.length,
+                        )
+                        .ok();
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
                         entry.pq_public_key = keys.registration.pq_public_key.clone();
@@ -1288,8 +1298,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: BootstrapDomainConfig::mainnet_defaults(),
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
-        // mainnet: no pool until Ayaz fixes the schedule. The flag is
+        // mainnet: no pool until the testnet measurement sets the schedule. The flag is
         // written rather than left to default so the ceremony file states the
         // decision, and a mainnet genesis asking for the pool is refused by
         // `validate_reward_pool_flag` instead of quietly minting nothing.
@@ -1327,7 +1336,6 @@ pub fn testnet_genesis() -> GenesisConfig {
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: vec![],
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
         // testnet: the reward pool is on, and genesis says so.
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
@@ -1373,7 +1381,6 @@ pub fn devnet_genesis() -> GenesisConfig {
         pq_scheme: Some(LAUNCHED_PQ_SCHEME.to_string()),
         bootstrap_domains: vec![],
         poa_authorities: Vec::new(),
-        anchor_ledger: None,
         // devnet: no distribution to fund a pool from.
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
@@ -1779,7 +1786,7 @@ mod tests {
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "ba194aa08eb23a094c04cc1f005266e43f961aa2d8fd127f91cfec1c9f262484",
+            block.hash, "70e65d889812e4c5b9b301986084bd8437e71c8732cb7ba22b2b2f8d7151db46",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }
@@ -1840,6 +1847,22 @@ mod tests {
             devnet.registry.params(),
             &crate::registry::RegistryParams::default()
         );
+    }
+
+    /// The public testnet refuses a bridge flow for a domain no vote has
+    /// installed a ceiling for from its first block; a local devnet admits
+    /// its internal domains.
+    #[test]
+    fn the_public_testnet_guard_is_strict_from_genesis_and_the_devnet_is_not() {
+        let testnet = GenesisConfig::for_network(Network::Testnet).build_state();
+        let mut guard = testnet.bridge_state.economic_guard.clone();
+        assert!(guard.requires_configured_domains());
+        assert!(guard.check_and_record_flow(9, 1, 1).is_err());
+
+        let devnet = GenesisConfig::for_network(Network::Devnet).build_state();
+        let mut guard = devnet.bridge_state.economic_guard.clone();
+        assert!(!guard.requires_configured_domains());
+        assert!(guard.check_and_record_flow(9, 1, 1).is_ok());
     }
 
     #[test]
@@ -2068,6 +2091,17 @@ mod tests {
                 other => panic!("{kind} placeholder must refuse, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_launched_scheme_is_the_pq_half_of_the_validator_suite() {
+        use crate::crypto::scheme::SuiteId;
+        let from_registry = SuiteId::VALIDATOR
+            .info()
+            .and_then(|suite| suite.pq.short_name());
+        assert_eq!(from_registry, Some(LAUNCHED_PQ_SCHEME));
+        // The word the shipped genesis files carry.
+        assert_eq!(LAUNCHED_PQ_SCHEME, "ml-dsa-65");
     }
 
     #[test]

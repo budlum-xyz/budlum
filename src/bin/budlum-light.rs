@@ -21,9 +21,20 @@
 //!   "finality_reads": [                      // optional, needs the opening
 //!     { "certificate": <GlobalFinalityCertificate>,
 //!       "proofs": [<DomainFinalityInclusionProof>, ...] }, ...
+//!   ],
+//!   "acceptance_reads": [                    // optional, needs the opening
+//!     { "checkpoint_height": <u64>,
+//!       "proofs": [<ExternalAcceptanceProof>, ...] }, ...
 //!   ]
 //! }
 //! ```
+//!
+//! An acceptance read proves that the external intake accepted one external
+//! attestation, from the checkpoint's global header alone: each proof opens
+//! one leaf of the header's `external_intake_root`, and each prints one
+//! `EXTERNAL ACCEPTANCE VERIFIED` line. A header with no intake root refuses
+//! every proof. The proof is what `bud_getExternalAcceptanceProof` returns as
+//! `proof`, for the checkpoint whose header carries the returned `root`.
 //!
 //! A finality read is a domain row read through a Budlum checkpoint: the
 //! certificate must be the one the checkpoint's global header commits to
@@ -55,6 +66,7 @@ use std::process::ExitCode;
 use budlum_core::chain::finality::{FinalityCert, ValidatorSetSnapshot};
 use budlum_core::consensus::qc::QcBlob;
 use budlum_core::core::block::BlockHeader;
+use budlum_core::cross_domain::external::ExternalAcceptanceProof;
 use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::light_client::{
     LightClient, LightClientError, TrustedCheckpoint, VerifiedCheckpoint,
@@ -167,6 +179,93 @@ struct ChainExport {
     global_headers: Vec<GlobalHeaderOpening>,
     #[serde(default)]
     finality_reads: Vec<FinalityRead>,
+    #[serde(default)]
+    acceptance_reads: Vec<AcceptanceRead>,
+}
+
+/// External attestations read through one Budlum checkpoint: each proof
+/// opens one acceptance leaf of the checkpoint's `external_intake_root`.
+#[derive(Debug, serde::Deserialize)]
+struct AcceptanceRead {
+    checkpoint_height: u64,
+    proofs: Vec<ExternalAcceptanceProof>,
+}
+
+/// Verify the acceptance reads bound to `verified` against its verified
+/// global header opening, and return the lines to print. Nothing is returned
+/// unless every proof of every read verified.
+fn verify_acceptance_reads(
+    client: &LightClient,
+    verified: &VerifiedCheckpoint,
+    opening: Option<(&GlobalHeaderOpening, [u8; 32])>,
+    reads: &[AcceptanceRead],
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for read in reads
+        .iter()
+        .filter(|r| r.checkpoint_height == verified.height)
+    {
+        let Some((opening, body)) = opening else {
+            return Err(format!(
+                "acceptance read for checkpoint {} has no verified global header opening",
+                verified.height
+            ));
+        };
+        if read.proofs.is_empty() {
+            return Err(format!(
+                "acceptance read for checkpoint {} proves no attestation",
+                verified.height
+            ));
+        }
+        for proof in &read.proofs {
+            let accepted = client
+                .verify_external_acceptance(verified, &body, &opening.header, proof)
+                .map_err(|e| {
+                    format!(
+                        "acceptance read for domain 0x{} at checkpoint {} rejected: {e}",
+                        hex::encode(proof.attestation.domain.0),
+                        verified.height
+                    )
+                })?;
+            lines.push(format!(
+                "EXTERNAL ACCEPTANCE VERIFIED checkpoint={} domain=0x{} height={} \
+                 evidence_version={} state_root=0x{} evidence=0x{}",
+                accepted.checkpoint_height,
+                hex::encode(accepted.domain),
+                accepted.height,
+                accepted.evidence_version,
+                hex::encode(accepted.state_root),
+                hex::encode(accepted.evidence_digest)
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+/// Refuse two acceptance reads for one checkpoint, and a read whose
+/// checkpoint this run never verified.
+fn check_acceptance_reads(
+    reads: &[AcceptanceRead],
+    verified_heights: Option<&std::collections::BTreeSet<u64>>,
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for read in reads {
+        if !seen.insert(read.checkpoint_height) {
+            return Err(format!(
+                "duplicate acceptance read for checkpoint height {}",
+                read.checkpoint_height
+            ));
+        }
+        if let Some(verified) = verified_heights {
+            if !verified.contains(&read.checkpoint_height) {
+                return Err(format!(
+                    "acceptance read for checkpoint height {} names a checkpoint this run never verified",
+                    read.checkpoint_height
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One Universal Finality Certificate and the domain rows read out of it.
@@ -588,6 +687,10 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    if let Err(e) = check_acceptance_reads(&export.acceptance_reads, None) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let mut next = client.next_checkpoint_height(cli.checkpoint_interval, target);
     while let Some(checkpoint_height) = next {
         let Some(header) = export.headers.iter().find(|h| h.index == checkpoint_height) else {
@@ -669,6 +772,18 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+                match verify_acceptance_reads(&client, &verified, opening, &export.acceptance_reads)
+                {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 verified_heights.insert(verified.height);
                 if let Err(e) = client.advance(&verified) {
                     eprintln!("cannot advance trust anchor: {e}");
@@ -690,6 +805,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(e) = ensure_finality_reads_consumed(&export.finality_reads, &verified_heights) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = check_acceptance_reads(&export.acceptance_reads, Some(&verified_heights)) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -802,14 +921,43 @@ mod tests {
             epoch: 1,
             state_root: "33".repeat(32),
         };
-        let z = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
-        let json = format!(
-            "{{\"version\":7,\"global_height\":1,\"previous_global_hash\":{z},\
-             \"chain_id\":45261,\"timestamp_ms\":1000,\"domain_registry_root\":{z},\
-             \"domain_commitment_root\":{z},\"message_root\":{z},\"bridge_state_root\":{z},\
-             \"replay_nonce_root\":{z},\"proposer\":null,\"settlement_finality_root\":{z},\
-             \"checkpoint_height\":10}}"
-        );
+        let mut header = GlobalBlockHeader {
+            version: 7,
+            global_height: 1,
+            previous_global_hash: [0u8; 32],
+            chain_id: 45261,
+            timestamp_ms: 1000,
+            domain_registry_root: [0u8; 32],
+            domain_commitment_root: [0u8; 32],
+            message_root: [0u8; 32],
+            bridge_state_root: [0u8; 32],
+            replay_nonce_root: [0u8; 32],
+            proposer: None,
+            settlement_finality_root: [0u8; 32],
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: 10,
+            external_intake_root: None,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: budlum_core::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
+        };
+        header.module_tree_root = header.module_tree_root_of();
+        let json = serde_json::to_string(&header).expect("encode header");
         let header: GlobalBlockHeader =
             serde_json::from_str(&json).expect("valid GlobalBlockHeader JSON");
         let o1 = GlobalHeaderOpening {
@@ -832,8 +980,9 @@ mod tests {
 #[cfg(test)]
 mod finality_read_tests {
     use super::{
-        check_finality_reads_unique, ensure_finality_reads_consumed, verify_finality_reads,
-        FinalityRead, GlobalHeaderOpening, LightClient, TrustedCheckpoint, VerifiedCheckpoint,
+        check_acceptance_reads, check_finality_reads_unique, ensure_finality_reads_consumed,
+        verify_acceptance_reads, verify_finality_reads, AcceptanceRead, FinalityRead,
+        GlobalHeaderOpening, LightClient, TrustedCheckpoint, VerifiedCheckpoint,
     };
     use budlum_core::core::account::AccountState;
     use budlum_core::crypto::facts::QuantumClass;
@@ -889,7 +1038,6 @@ mod finality_read_tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: HEIGHT,
@@ -901,6 +1049,16 @@ mod finality_read_tests {
             proven_height: 0,
             ulp_domains_root: None,
             finality_certificate_root: Some(committed.certificate_digest),
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: budlum_core::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         }
     }
 
@@ -1204,6 +1362,65 @@ mod finality_read_tests {
             .expect_err("an unread finality read must not end the run as trusted");
         assert!(err.contains("never verified"), "unexpected error: {err}");
         assert!(ensure_finality_reads_consumed(&reads, &BTreeSet::from([HEIGHT])).is_ok());
+    }
+
+    fn acceptance_read(checkpoint_height: u64) -> AcceptanceRead {
+        AcceptanceRead {
+            checkpoint_height,
+            proofs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_acceptance_read_without_a_verified_global_header_opening_is_refused() {
+        let honest = certificate(0x01);
+        let (client, checkpoint, _opening, _body) = anchored(&honest);
+        let err = verify_acceptance_reads(&client, &checkpoint, None, &[acceptance_read(HEIGHT)])
+            .expect_err("no opening, no intake root to open");
+        assert!(
+            err.contains("no verified global header opening"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn an_acceptance_read_that_proves_nothing_is_refused() {
+        let honest = certificate(0x01);
+        let (client, checkpoint, opening, body) = anchored(&honest);
+        let err = verify_acceptance_reads(
+            &client,
+            &checkpoint,
+            Some((&opening, body)),
+            &[acceptance_read(HEIGHT)],
+        )
+        .expect_err("a read that opens no leaf proves nothing");
+        assert!(
+            err.contains("proves no attestation"),
+            "unexpected error: {err}"
+        );
+        let lines = verify_acceptance_reads(
+            &client,
+            &checkpoint,
+            Some((&opening, body)),
+            &[acceptance_read(HEIGHT + 10)],
+        )
+        .expect("a read for another checkpoint is not judged here");
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn acceptance_reads_are_one_per_checkpoint_and_all_consumed() {
+        let err = check_acceptance_reads(&[acceptance_read(HEIGHT), acceptance_read(HEIGHT)], None)
+            .expect_err("two reads for one checkpoint");
+        assert!(
+            err.contains("duplicate acceptance read"),
+            "unexpected error: {err}"
+        );
+        let reads = [acceptance_read(HEIGHT)];
+        let err = check_acceptance_reads(&reads, Some(&BTreeSet::from([HEIGHT + 10])))
+            .expect_err("an unread acceptance read must not end the run as trusted");
+        assert!(err.contains("never verified"), "unexpected error: {err}");
+        assert!(check_acceptance_reads(&reads, Some(&BTreeSet::from([HEIGHT]))).is_ok());
     }
 
     #[test]

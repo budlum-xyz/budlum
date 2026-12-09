@@ -65,6 +65,23 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// A domain's bridge guard record and the modeled prover reward, or `None`
+/// for a domain with no installed ceiling.
+pub type BridgeCeilingAnswer = Option<(
+    crate::cross_domain::economic_guard::DomainEconomicRecord,
+    u64,
+)>;
+
+/// The intake root a node holds and the proof that it accepted one
+/// attestation; `Ok(None)` when it accepted no such attestation.
+pub type ExternalAcceptanceAnswer = Result<
+    Option<(
+        [u8; 32],
+        crate::cross_domain::external::ExternalAcceptanceProof,
+    )>,
+    String,
+>;
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -100,6 +117,14 @@ pub enum ChainCommand {
     ),
     /// A frame from `agg/frame`.
     AggFrame(Vec<u8>, oneshot::Sender<Result<bool, String>>),
+    /// A sidecar from the witness channel (`ldf/witness`).
+    LdfSidecar(Vec<u8>, oneshot::Sender<Result<bool, String>>),
+    /// The archived deep lock at a height: the content id and the bytes of
+    /// its open B.U.D. object.
+    DeepLockObject(
+        u64,
+        oneshot::Sender<Option<(crate::storage::bud3::content_id::ContentId, Vec<u8>)>>,
+    ),
     /// One tick of the aggregator; the answer is the frames to publish.
     AggTick(oneshot::Sender<Vec<Vec<u8>>>),
     AddTransactionBundle(
@@ -277,6 +302,7 @@ pub enum ChainCommand {
         [u8; 32],
         oneshot::Sender<Option<crate::cross_domain::BridgeTransfer>>,
     ),
+    GetBridgeCeiling(u32, oneshot::Sender<BridgeCeilingAnswer>),
     GetRelayerStatus(Option<[u8; 32]>, oneshot::Sender<serde_json::Value>),
     GetRelayerIntent([u8; 32], oneshot::Sender<serde_json::Value>),
     GetSovereignTemplate(
@@ -312,6 +338,12 @@ pub enum ChainCommand {
         oneshot::Sender<Vec<(crate::cross_domain::external::DomainProfile, String)>>,
     ),
     GetExternalIntakeDigest(oneshot::Sender<Result<[u8; 32], String>>),
+    GetExternalAcceptanceProof(
+        crate::cross_domain::external::DomainKey,
+        u64,
+        u32,
+        oneshot::Sender<ExternalAcceptanceAnswer>,
+    ),
     GetExternalQuorumRound(
         crate::cross_domain::external::DomainKey,
         u64,
@@ -815,6 +847,30 @@ impl ChainHandle {
         let _ = self.tx.send(ChainCommand::AggFrame(frame, tx)).await;
         rx.await
             .unwrap_or_else(|_| Err("chain actor is not running".into()))
+    }
+
+    /// Hand a sidecar from the witness channel to the chain. Returns
+    /// whether it was kept.
+    ///
+    /// # Errors
+    ///
+    /// Why the sidecar was never valid.
+    pub async fn submit_ldf_sidecar(&self, sidecar: Vec<u8>) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::LdfSidecar(sidecar, tx)).await;
+        rx.await
+            .unwrap_or_else(|_| Err("chain actor is not running".into()))
+    }
+
+    /// The archived deep lock at `height`: the content id and the bytes of
+    /// its open B.U.D. object.
+    pub async fn deep_lock_object(
+        &self,
+        height: u64,
+    ) -> Option<(crate::storage::bud3::content_id::ContentId, Vec<u8>)> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::DeepLockObject(height, tx)).await;
+        rx.await.ok().flatten()
     }
 
     /// One tick of the aggregator: the encoded frames to publish on
@@ -1715,8 +1771,8 @@ impl ChainHandle {
         rx.await.unwrap_or(serde_json::Value::Null)
     }
 
-    /// The latest Root Seal height and the latest verified anchor at or below
-    /// `live`.
+    /// The latest deep lock height and the latest verified LDF certificate at
+    /// or below `live`.
     pub async fn pq_sealed_heights(&self, live: u64) -> (Option<u64>, Option<u64>) {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -1970,7 +2026,7 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The Mikoriza rows and the capped restaked weight of each validator.
+    /// The shared security rows and the capped restaked weight of each validator.
     pub async fn get_restaked_validators(
         &self,
     ) -> (
@@ -2002,6 +2058,17 @@ impl ChainHandle {
         let _ = self
             .tx
             .send(ChainCommand::GetBridgeTransfer(message_id, tx))
+            .await;
+        rx.await.unwrap_or(None)
+    }
+
+    /// The guard record of `domain_id` and the modeled prover reward, read in
+    /// one actor turn.
+    pub async fn get_bridge_ceiling(&self, domain_id: u32) -> BridgeCeilingAnswer {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetBridgeCeiling(domain_id, tx))
             .await;
         rx.await.unwrap_or(None)
     }
@@ -2106,6 +2173,28 @@ impl ChainHandle {
         let _ = self
             .tx
             .send(ChainCommand::GetExternalIntakeDigest(tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The proof that the intake accepted one attestation, with the intake
+    /// root it opens; `Ok(None)` when no such attestation was accepted.
+    pub async fn get_external_acceptance_proof(
+        &self,
+        domain: crate::cross_domain::external::DomainKey,
+        height: u64,
+        evidence_version: u32,
+    ) -> ExternalAcceptanceAnswer {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetExternalAcceptanceProof(
+                domain,
+                height,
+                evidence_version,
+                tx,
+            ))
             .await;
         rx.await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
@@ -3157,6 +3246,12 @@ impl ChainActor {
                 ChainCommand::AggFrame(frame, res_tx) => {
                     let _ = res_tx.send(self.blockchain.receive_frame(&frame));
                 }
+                ChainCommand::LdfSidecar(sidecar, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.receive_ldf_sidecar(&sidecar));
+                }
+                ChainCommand::DeepLockObject(height, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.deep_lock_object(height));
+                }
                 ChainCommand::AggTick(res_tx) => {
                     let _ = res_tx.send(self.blockchain.aggregation_tick());
                 }
@@ -3685,6 +3780,17 @@ impl ChainActor {
                             .cloned(),
                     );
                 }
+                ChainCommand::GetBridgeCeiling(domain_id, tx) => {
+                    let state = &self.blockchain.state;
+                    let _ = tx.send(
+                        state
+                            .bridge_state
+                            .economic_guard
+                            .record(domain_id)
+                            .cloned()
+                            .map(|record| (record, state.registry.params().prover_reward)),
+                    );
+                }
                 ChainCommand::GetRelayerStatus(message_id, tx) => {
                     let relayer = &self.blockchain.state.settlement.relayer;
                     let concentration = self
@@ -3753,6 +3859,19 @@ impl ChainActor {
                 }
                 ChainCommand::GetExternalIntakeDigest(res_tx) => {
                     let _ = res_tx.send(self.blockchain.state.settlement.external_intake_digest());
+                }
+                ChainCommand::GetExternalAcceptanceProof(key, height, version, res_tx) => {
+                    let intake = &self.blockchain.state.settlement.external_intake;
+                    // The root comes from the same state the proof was cut
+                    // from, inside one actor turn, so the pair never straddles
+                    // a block.
+                    let answer = intake
+                        .prove_acceptance(&key, height, version)
+                        .and_then(|proof| match proof {
+                            None => Ok(None),
+                            Some(proof) => intake.state_digest().map(|root| Some((root, proof))),
+                        });
+                    let _ = res_tx.send(answer);
                 }
                 ChainCommand::GetExternalQuorumRound(key, height, res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_quorum_round(&key, height));

@@ -2,7 +2,7 @@
 //!
 //! Each operator generates its validator keys on its own machine
 //! (`bud validator init`) and publishes an [`OperatorRecord`]: the validator
-//! address and the public consensus-key registration (VRF key, BLS key with
+//! address and the public consensus-key registration (leader chain head, BLS key with
 //! its proof of possession bound to the chain and the address, PQ key). The
 //! coordinator assembles the genesis from the network template, the records
 //! and the destination accounts, checks it with
@@ -24,6 +24,9 @@ pub struct OperatorRecord {
     pub validator: Address,
     /// The public consensus keys and the proof of possession.
     pub registration: ConsensusKeyRegistration,
+    /// The head of the validator's leader chain (HCLE).
+    #[serde(default)]
+    pub leader_commitment: Option<crate::validators::LeaderCommitment>,
     /// A display name. Not part of the genesis.
     #[serde(default)]
     pub moniker: String,
@@ -166,6 +169,7 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
         .map(|record| crate::chain::genesis::GenesisConsensusKeys {
             validator: record.validator,
             registration: record.registration,
+            leader_commitment: record.leader_commitment,
         })
         .collect();
     genesis.tokenomics_addresses = Some(inputs.tokenomics_addresses);
@@ -201,6 +205,7 @@ mod tests {
             registration: keys
                 .consensus_key_registration(TESTNET)
                 .expect("a full key set registers"),
+            leader_commitment: None,
             moniker: String::new(),
         }
     }
@@ -291,6 +296,7 @@ mod tests {
             validator: keys.address(),
             // The proof of possession is bound to the devnet chain id.
             registration: keys.consensus_key_registration(45262).expect("registers"),
+            leader_commitment: None,
             moniker: String::new(),
         });
         assert!(assemble(Network::Testnet, inputs(records)).is_err());

@@ -297,11 +297,6 @@ enum Command {
         #[arg(long)]
         epoch: u64,
     },
-    /// Quantum-safe hash-only notary timestamps chained to SLH-DSA Root Seals.
-    Notary {
-        #[command(subcommand)]
-        action: NotaryAction,
-    },
     /// Universal cross-domain event bus helper commands.
     EventBus {
         #[command(subcommand)]
@@ -351,63 +346,13 @@ enum EventBusAction {
 }
 
 #[derive(Subcommand)]
-enum NotaryAction {
-    /// Anchor a 32-byte digest into an offline-verifiable SLH-DSA-SHAKE-256s Root Seal proof
-    /// (devnet/testnet software seal key mode).
-    Anchor {
-        /// 32-byte digest to notarize (hex, optional `0x` prefix).
-        digest: String,
-        /// Optional human-readable label (<= 256 bytes, no control bytes).
-        #[arg(long, default_value = "")]
-        label: String,
-        /// Chain identifier committed into the anchor and Root Seal.
-        #[arg(long, default_value_t = 45261)]
-        chain_id: u64,
-        /// Block height of the notarized entry (must be positive).
-        #[arg(long, default_value_t = 360)]
-        height: u64,
-        /// Key epoch stamped on the Root Seal.
-        #[arg(long, default_value_t = 1)]
-        key_epoch: u32,
-        /// Key slot index stamped on the Root Seal.
-        #[arg(long, default_value_t = 0)]
-        key_index: u8,
-        /// Optional 96-byte SLH-DSA-SHAKE-256s seed hex for deterministic devnet/test sealing;
-        /// omits to generate a fresh OS-RNG key.
-        #[arg(long)]
-        seed_hex: Option<String>,
-        /// Output JSON file path for the self-contained proof bundle (prints to stdout if omitted).
-        #[arg(long)]
-        out: Option<std::path::PathBuf>,
-    },
-    /// Verify a notary timestamp proof completely offline using only SHA3-256 and SLH-DSA-SHAKE-256s.
-    Verify {
-        /// Path to the JSON `NotaryTimestampProof` bundle.
-        proof: std::path::PathBuf,
-        /// Pinned 64-byte SLH-DSA-SHAKE-256s public key hex (optional `0x` prefix).
-        #[arg(long, required = true)]
-        seal_pubkey: String,
-        /// Optional expected 32-byte document digest hex (optional `0x` prefix).
-        #[arg(long)]
-        digest: Option<String>,
-        /// Expected chain identifier.
-        #[arg(long, default_value_t = 45261)]
-        chain_id: u64,
-        /// Expected seal key epoch.
-        #[arg(long, default_value_t = 1)]
-        key_epoch: u32,
-        /// Expected seal key slot index.
-        #[arg(long, default_value_t = 0)]
-        key_index: u8,
-    },
-}
-
-#[derive(Subcommand)]
 enum ValidatorAction {
     /// Generate a validator key set and write the public ceremony record.
     ///
-    /// The key file holds plaintext key material (mode 0600); mainnet
-    /// refuses it. The record holds only public keys and the proof of
+    /// The key file (mode 0600) is sealed under the password in the
+    /// owner-only file `BUDLUM_VALIDATOR_KEY_PASSWORD_FILE` names; testnet
+    /// requires it, a devnet file may stay plaintext, and mainnet refuses any
+    /// key file. The record holds only public keys and the proof of
     /// possession bound to `--chain-id` and the validator address.
     Init {
         /// Where to write the new key set. An existing file is never overwritten.
@@ -436,14 +381,14 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
-    /// Register this validator's Filiz Chain (`RegisterFiliz`). The node
-    /// must run with the same seed file in `BUDLUM_FILIZ_SEED_FILE`; the
+    /// Register this validator's election chain (`RegisterHashChainElection`). The node
+    /// must run with the same seed file in `BUDLUM_ELECTION_SEED_FILE`; the
     /// chain becomes its leader-election proof three epochs later.
-    Filiz {
+    LeaderChain {
         /// The key set `bud validator init` wrote.
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
-        /// The Filiz seed: 64 hex characters, mode 0600.
+        /// The election seed: 64 hex characters, mode 0600.
         #[arg(long, required = true)]
         seed_file: std::path::PathBuf,
         /// Fee (base units; defaults to the network base fee).
@@ -1865,11 +1810,22 @@ fn run_validator_init(
     moniker: &str,
 ) -> Result<(), String> {
     use budlum_core::core::chain_config::Network;
-    if Network::from_chain_id(chain_id) == Some(Network::Mainnet) {
+    use budlum_core::crypto::primitives::{
+        validator_key_password_from_env, VALIDATOR_KEY_PASSWORD_FILE_ENV,
+    };
+    let network = Network::from_chain_id(chain_id);
+    if network == Some(Network::Mainnet) {
         return Err(
-            "mainnet validator keys live in an HSM; this command writes a plaintext key file"
-                .into(),
+            "mainnet validator keys live in an HSM; this command writes a key file to disk".into(),
         );
+    }
+    // A testnet key file is sealed under the operator's password: the node
+    // refuses a plaintext one. A devnet file may stay plaintext.
+    let password = validator_key_password_from_env()?;
+    if password.is_none() && network == Some(Network::Testnet) {
+        return Err(format!(
+            "a testnet key file is sealed: set {VALIDATOR_KEY_PASSWORD_FILE_ENV} to an owner-only file holding its password"
+        ));
     }
     if key_file.exists() {
         return Err(format!(
@@ -1884,15 +1840,26 @@ fn run_validator_init(
         registration: keys
             .consensus_key_registration(chain_id)
             .map_err(|e| format!("consensus keys: {e}"))?,
+        leader_commitment: Some(
+            keys.leader_commitment(chain_id)
+                .map_err(|e| format!("leader chain: {e}"))?,
+        ),
         moniker: moniker.to_string(),
     };
-    keys.save(key_file)
-        .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
+    let sealed = match password.as_deref() {
+        Some(password) => keys.save_sealed(key_file, password).map(|()| true),
+        None => keys.save(key_file).map(|()| false),
+    }
+    .map_err(|e| format!("cannot write {}: {e}", key_file.display()))?;
     let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(record_out, json + "\n")
         .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
     println!("validator address: {}", record.validator.to_hex());
-    println!("key file (secret, mode 0600): {}", key_file.display());
+    let form = if sealed { "sealed" } else { "plaintext" };
+    println!(
+        "key file ({form} secret, mode 0600): {}",
+        key_file.display()
+    );
     println!("ceremony record (public): {}", record_out.display());
     println!("An Ethereum validator key is never reused here: these are new, Budlum-only keys.");
     Ok(())
@@ -1963,7 +1930,8 @@ fn send_signed(
     Ok(r.as_str().map_or_else(|| r.to_string(), str::to_string))
 }
 
-/// `bud validator join`: `Stake`, then `RegisterConsensusKeys`.
+/// `bud validator join`: `Stake`, then `RegisterConsensusKeys`, whose
+/// registration carries the key set's own leader chain.
 fn run_validator_join(
     rpc_url: &str,
     key_file: &std::path::Path,
@@ -2005,6 +1973,10 @@ fn run_validator_join(
     // RbfFeeTooLow. The stake is awaited here, so what follows is built on the
     // state it leaves.
     wait_for_inclusion(rpc_url, &from, &staked, staking_nonce)?;
+    let keys_nonce = parse_rpc_u64(
+        &rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.clone()]))?,
+        "bud_getNonce",
+    )?;
     let registered = send_signed(
         rpc_url,
         &keys,
@@ -2014,8 +1986,22 @@ fn run_validator_join(
         ValidatorSigning::Enrol,
     )?;
     println!("consensus keys sent: {registered}");
+    // Leader election is the leader chain alone: a validator with no registered
+    // chain is never elected. The chain registered here is the one the node
+    // builds from this same key file when it is started without a seed file,
+    // so the reveal it opens matches the commitment on chain. It is sent once
+    // the keys are in a block: it is a validator transaction from a sender
+    // whose keys the binding gate must already know.
+    wait_for_inclusion(rpc_url, &from, &registered, keys_nonce)?;
+    // The leader chain travels inside `RegisterConsensusKeys`: the executor
+    // schedules `registration.leader_commitment` as the validator's election
+    // chain in the same transaction. A separate `RegisterHashChainElection`
+    // here would be refused with `PendingRegistration` against the chain that
+    // registration just scheduled, and a re-sent registration is refused once
+    // the validator is active.
     println!(
-        "validator {} is active from the next epoch once both are in a block",
+        "validator {} is active from the next epoch once the registration is in a block, and is \
+         elected three epochs after its leader chain lands",
         keys.address().to_hex()
     );
     Ok(())
@@ -2055,9 +2041,9 @@ fn wait_for_inclusion(
     ))
 }
 
-/// `bud validator filiz`: build the chain the node will open and register
+/// `bud validator leader-chain`: build the chain the node will open and register
 /// its top link.
-fn run_validator_filiz(
+fn run_validator_leader_chain(
     rpc_url: &str,
     key_file: &std::path::Path,
     seed_file: &std::path::Path,
@@ -2067,22 +2053,26 @@ fn run_validator_filiz(
     check_key_file_mode(seed_file)?;
     let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
-    let seed = budlum_core::consensus::filiz::read_seed_file(seed_file)?;
+    let seed = budlum_core::consensus::hash_chain_election::read_seed_file(seed_file)?;
     let chain_id = node_chain_id(rpc_url)?;
-    let chain = budlum_core::consensus::filiz::chain_for_network(keys.address().0, seed, chain_id)
-        .map_err(|e| format!("Filiz chain: {e:?}"))?;
+    let chain = budlum_core::consensus::hash_chain_election::chain_for_network(
+        keys.address().0,
+        seed,
+        chain_id,
+    )
+    .map_err(|e| format!("election chain: {e:?}"))?;
     let sent = send_signed(
         rpc_url,
         &keys,
         0,
         fee,
-        TransactionType::RegisterFiliz {
+        TransactionType::RegisterHashChainElection {
             commitment: chain.commitment(),
             length: chain.length(),
         },
         ValidatorSigning::Auto,
     )?;
-    println!("Filiz registration sent: {sent}");
+    println!("Election registration sent: {sent}");
     println!(
         "the chain ({} links) is the leader-election proof three epochs after it lands",
         chain.length()
@@ -4560,11 +4550,11 @@ fn main() {
                 rate_ppm,
                 fee,
             }) => run_validator_commission(&cli.rpc_url, key_file, *rate_ppm, *fee),
-            Some(ValidatorAction::Filiz {
+            Some(ValidatorAction::LeaderChain {
                 key_file,
                 seed_file,
                 fee,
-            }) => run_validator_filiz(&cli.rpc_url, key_file, seed_file, *fee),
+            }) => run_validator_leader_chain(&cli.rpc_url, key_file, seed_file, *fee),
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {
@@ -4853,7 +4843,6 @@ fn main() {
             shard,
         } => run_deal_consent_digest(*chain_id, payer, *nonce, deal, manifest, shard),
         Command::RewardPool { epoch } => run_reward_pool(*epoch),
-        Command::Notary { action } => run_notary(action),
         Command::EventBus { action } => run_event_bus(action),
         Command::QuoteCheck {
             observations,
@@ -4931,136 +4920,6 @@ fn run_event_bus(action: &EventBusAction) -> Result<(), String> {
                 target_domain,
                 active,
                 delivered
-            );
-            Ok(())
-        }
-    }
-}
-
-fn run_notary(action: &NotaryAction) -> Result<(), String> {
-    use budlum_core::settlement::notary::{
-        anchor_notary_entries, verify_notary_proof_offline, NotaryAnchorRequest, NotaryEntry,
-        NotaryError, NotaryInclusionProof, NotaryTimestampProof, SealAnchorInclusionProof,
-        StaticSealKeySet, VerifiedNotaryTimestamp,
-    };
-    use budlum_core::settlement::pq_anchor::AnchorMode;
-    use budlum_core::settlement::root_seal::{SealSigner, SoftwareSealSigner, ROOT_SEAL_INTERVAL};
-
-    let format_notary_err = |err: NotaryError| format!("notary error: {err}");
-
-    match action {
-        NotaryAction::Anchor {
-            digest,
-            label,
-            chain_id,
-            height,
-            key_epoch,
-            key_index,
-            seed_hex,
-            out,
-        } => {
-            let document_digest = parse_hex32_str(digest, "digest")?;
-            if *height == 0 {
-                return Err("height must be positive".to_string());
-            }
-            let seal_height = height
-                .div_ceil(ROOT_SEAL_INTERVAL)
-                .saturating_mul(ROOT_SEAL_INTERVAL);
-            let signer = match seed_hex {
-                Some(raw) => {
-                    let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
-                    let seed =
-                        hex::decode(trimmed).map_err(|e| format!("invalid --seed-hex: {e}"))?;
-                    SoftwareSealSigner::from_seed(&seed)
-                        .map_err(|e| format!("invalid SLH-DSA seed: {e}"))?
-                }
-                None => SoftwareSealSigner::generate()
-                    .map_err(|e| format!("failed to generate SLH-DSA key: {e}"))?,
-            };
-            let entry = NotaryEntry {
-                document_digest,
-                height: *height,
-                label: label.clone(),
-            };
-            let req = NotaryAnchorRequest {
-                mode: AnchorMode::Devnet,
-                chain_id: *chain_id,
-                anchor_height: *height,
-                seal_height,
-                key_epoch: *key_epoch,
-                key_index: *key_index,
-                previous_seal: None,
-                extra_anchor_leaves: &[],
-                extra_period_anchors: &[],
-            };
-            let proof =
-                anchor_notary_entries(&req, &[entry], 0, &signer).map_err(format_notary_err)?;
-            let notary_part: &NotaryInclusionProof = &proof.notary_proof;
-            let seal_part: &SealAnchorInclusionProof = &proof.seal_proof;
-            let _ = (notary_part.leaf_count, seal_part.anchor_count);
-            let json = serde_json::to_string_pretty(&proof)
-                .map_err(|e| format!("serialize notary proof: {e}"))?;
-            let pubkey_hex = hex::encode(signer.public_key());
-            let seal_digest_hex = hex::encode(proof.seal.digest());
-            if let Some(path) = out {
-                std::fs::write(path, &json)
-                    .map_err(|e| format!("write {}: {e}", path.display()))?;
-                println!(
-                    "{{\"status\":\"anchored\",\"mode\":\"devnet\",\"digest\":\"0x{}\",\"height\":{},\"seal_height\":{},\"seal_digest\":\"0x{}\",\"seal_pubkey\":\"0x{}\",\"proof_path\":\"{}\"}}",
-                    hex::encode(document_digest),
-                    height,
-                    seal_height,
-                    seal_digest_hex,
-                    pubkey_hex,
-                    path.display()
-                );
-            } else {
-                eprintln!(
-                    "anchored digest=0x{} seal_height={} seal_digest=0x{} seal_pubkey=0x{}",
-                    hex::encode(document_digest),
-                    seal_height,
-                    seal_digest_hex,
-                    pubkey_hex
-                );
-                println!("{json}");
-            }
-            Ok(())
-        }
-        NotaryAction::Verify {
-            proof: proof_path,
-            seal_pubkey,
-            digest,
-            chain_id,
-            key_epoch,
-            key_index,
-        } => {
-            let raw = std::fs::read_to_string(proof_path)
-                .map_err(|e| format!("read {}: {e}", proof_path.display()))?;
-            let proof: NotaryTimestampProof =
-                serde_json::from_str(&raw).map_err(|e| format!("parse notary proof: {e}"))?;
-            let pk_trimmed = seal_pubkey
-                .trim()
-                .strip_prefix("0x")
-                .unwrap_or(seal_pubkey.trim());
-            let pk_bytes =
-                hex::decode(pk_trimmed).map_err(|e| format!("invalid --seal-pubkey hex: {e}"))?;
-            let keys = StaticSealKeySet::new(*key_index, pk_bytes).map_err(format_notary_err)?;
-            let expected_digest = match digest {
-                Some(raw_digest) => Some(parse_hex32_str(raw_digest, "digest")?),
-                None => None,
-            };
-            let verified: VerifiedNotaryTimestamp =
-                verify_notary_proof_offline(&proof, expected_digest, *chain_id, &keys, *key_epoch)
-                    .map_err(format_notary_err)?;
-            println!(
-                "{{\"status\":\"valid\",\"assumption\":\"hash-only-slh-dsa-shake256s\",\"digest\":\"0x{}\",\"entry_height\":{},\"anchor_height\":{},\"seal_height\":{},\"latest_seal_height\":{},\"latest_seal_digest\":\"0x{}\",\"label\":{}}}",
-                hex::encode(verified.document_digest),
-                verified.entry_height,
-                verified.anchor_height,
-                verified.seal_height,
-                verified.latest_seal_height,
-                hex::encode(verified.latest_seal_digest),
-                serde_json::to_string(&verified.label).unwrap_or_else(|_| "\"\"".to_string())
             );
             Ok(())
         }
