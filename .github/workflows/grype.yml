@@ -25,7 +25,7 @@ name: Grype
 
 on:
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
+    branches: [main]
   push:
     branches: [main]
   schedule:
@@ -38,7 +38,7 @@ permissions:
 
 concurrency:
   group: grype-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   grype:
@@ -107,7 +107,7 @@ jobs:
 
       - name: Upload SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: grype.sarif
           category: grype

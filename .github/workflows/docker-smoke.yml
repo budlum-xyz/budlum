@@ -4,28 +4,25 @@ on:
   pull_request:
     # `main` is the delivery branch: a pull request into it pays the full
     # battery, same as the other promised branches in
-    # `.github/workflows/ci-full-battery-branches.txt`.
-    branches: [main, consensus-of-consensuses]
+    # `.github/ci-full-battery-branches.txt`.
+    branches: [main]
   push:
-    branches: [ main ]
-  # Heavy battery. It runs on pull requests into a promised branch, on demand
-  # (the evidence-window owner dispatches it on the wave head), and on pushes
-  # to `main`. The fan-out budget gate `ci-pull-request-fanout-is-budgeted`
+    branches: [main]
+  # Heavy battery. It runs on pull requests into a promised branch, on demand,
+  # and on pushes to `main`. The fan-out budget gate `ci-pull-request-fanout-is-budgeted`
   # still pins the shared runner pool's total size.
   workflow_dispatch:
 
 # Minimal permissions - this workflow only reads (build+scan+smoke).
 concurrency:
   group: docker-smoke-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   docker-smoke:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # security-events: write is required for Trivy IMAGE findings to be uploaded
@@ -77,9 +74,9 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy IMAGE SARIF yukle (Security sekmesi)
+      - name: Upload Trivy IMAGE SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-image.sarif
           category: trivy-image
@@ -111,8 +108,6 @@ jobs:
           cargo run --release --manifest-path xtask/tools/Cargo.toml -- docker-smoke-mainnet
 
   devnet-multinode-smoke:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     name: Devnet Multi-Node Smoke (4x PoS mesh + metrics + operator-RPC izolasyon)
     runs-on: ubuntu-latest
     timeout-minutes: 45

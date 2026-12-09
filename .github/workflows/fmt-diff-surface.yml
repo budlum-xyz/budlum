@@ -20,7 +20,7 @@ on:
 # commits nobody reads any more, and five of them held a quarter of the runner pool.
 concurrency:
   group: diff-surface-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -85,7 +85,7 @@ jobs:
           set +e
           cargo test --lib > /tmp/tests-raw.txt 2>&1
           status=$?
-          cargo test --manifest-path crates/bpqs/Cargo.toml >> /tmp/tests-raw.txt 2>&1
+          cargo test --manifest-path crates/budl/Cargo.toml >> /tmp/tests-raw.txt 2>&1
           status=$((status | $?))
           sed -e 's/\x1b\[[0-9;]*m//g' /tmp/tests-raw.txt > /tmp/tests.txt
           if [ "$status" -eq 0 ]; then

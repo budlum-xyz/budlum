@@ -23,26 +23,10 @@ name: Extra Tooling (security + quality)
 on:
   push:
     branches: [main]
-  # Heavy battery. It runs on pull requests into a DELIVERY base, on the
-  # schedule and on demand. A stacked pull request into some other waypoint
-  # (base `testnet-quantum` or `testnet`) runs the PR gates in ci.yml,
-  # security-audit.yml, semgrep.yml and the other light workflows, and skips the
-  # jobs of this file through the job-level condition: GitHub evaluates the
-  # `branches` filter of a stacked pull request against the root of the stack,
-  # so the filter alone does not keep it out. This keeps one push from queueing
-  # more work than the shared runner pool can finish before the next push cancels it.
-  #
-  # 2026-11-27: `testnet-50` was added to both lists. It was a delivery base
-  # with an open pull request into it, and the job-level condition below named
-  # only `main` and `consensus-of-consensuses` - so all five jobs of this file
-  # reported `skipped` on that pull request. GitHub counts a skipped job as a
-  # passing check and the branch carried no required check, so the delivery
-  # branch looked gated and was not. The branches that must get everything are
-  # listed in `.github/workflows/ci-full-battery-branches.txt`, and the gate
-  # `ci-full-battery-parity` fails when this trigger or the conditions below
-  # leave one of them out.
+  # Heavy battery. It runs on pull requests into a branch listed in
+  # `.github/ci-full-battery-branches.txt`, on demand and on pushes to `main`.
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-50]
+    branches: [main]
   schedule:
     - cron: "0 6 * * 5" # weekly, Friday 06:00 UTC
   workflow_dispatch:
@@ -52,7 +36,7 @@ permissions:
 
 concurrency:
   group: extra-tooling-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # ── 1. cargo-auditable + cargo-audit ────────────────────────────────────────
@@ -62,11 +46,10 @@ jobs:
   # (`cargo audit bin`). For a chain, being able to prove which crate versions
   # the operator's binary was built from is a real need.
   auditable-audit:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: Auditable + Audit (binary SBOM + CVE)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -157,11 +140,10 @@ jobs:
   # The canary is below: if an unused `libc` in a synthetic crate is not caught,
   # the job declares itself untrustworthy and fails, so "0 findings" cannot pass empty.
   dead-deps:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: Dead Deps (machete + shear)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -354,11 +336,10 @@ jobs:
   # Formatting drift in files such as Cargo.toml/deny.toml/config produces diff
   # noise in hand-edited supply-chain policies and hides the real change.
   config-lint:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: Config Lint (taplo)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -417,11 +398,10 @@ jobs:
   # Lowering the MSRV for a verification tool would weaken the promise made to
   # operators; the package stays separate.
   kani-proofs:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: Kani Proofs (bond arithmetic)
     runs-on: ubuntu-latest
     # 9 of the 12 harnesses finish in seconds, 3 do not. That is not a guess, it was
