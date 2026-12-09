@@ -1,7 +1,7 @@
 //! Node-local persistence: the key-value store, its storage traits, the
 //! proof-bearing state trie, pruning policy and block witness retention.
 //!
-//! This is not content storage. Content lives in `crate::storage::bud3`;
+//! This is not content storage. Content lives in `crate::bud`;
 //! this tree holds the node's own chain state on its own disk: accounts,
 //! blocks, headers and the indexes a restart needs. The separation is the
 //! point: a content identifier never names a row here, and a row here is
