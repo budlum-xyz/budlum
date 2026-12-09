@@ -8,33 +8,15 @@
 //! that decision as a `skipped` check - which a required-status-check rule
 //! treats as satisfied and a reviewer reads as green.
 //!
-//! Measured 2026-11-27 on the live repository. Two pull requests, stacked:
-//! `slice -> testnet-50` and `testnet-50 -> consensus-of-consensuses`. The
-//! upper one produced 112 check runs; the lower one produced 106, and eight
-//! of the jobs it did show were `skipped`:
-//!
-//! | job | workflow |
-//! |---|---|
-//! | `Auditable + Audit (binary SBOM + CVE)` | `extra-tooling.yml` |
-//! | `Dead Deps (machete + shear)` | `extra-tooling.yml` |
-//! | `Binary Size (rapor)` | `extra-tooling.yml` |
-//! | `Config Lint (taplo)` | `extra-tooling.yml` |
-//! | `Kani Proofs (bond arithmetic)` | `extra-tooling.yml` |
-//! | `Udeps: the unused dependency gate` | `supply-chain-extra.yml` |
-//! | `Geiger: unsafe visibility` | `supply-chain-extra.yml` |
-//! | `Semver Check (public API breakage gate)` | `semver.yml` |
-//!
-//! Every one of them carried the same job-level condition:
-//! `contains(fromJSON('["main","consensus-of-consensuses"]'),
-//! github.event.pull_request.base.ref)`. In a stacked pull request the
-//! `branches:` filter is evaluated against the root of the stack, so the
-//! workflow starts for the lower pull request too; the job-level condition
-//! then sees the *immediate* base and skips. `testnet-50` carried no required
-//! status check at all, so nothing downstream noticed.
+//! The shape that causes it is a job-level condition such as
+//! `contains(fromJSON('["main"]'), github.event.pull_request.base.ref)`. In a
+//! stacked pull request the `branches:` filter is evaluated against the root
+//! of the stack, so the workflow starts; the job-level condition then sees the
+//! *immediate* base and skips.
 //!
 //! # What this gate decides
 //!
-//! `.github/workflows/ci-full-battery-branches.txt` is the repository's
+//! `.github/ci-full-battery-branches.txt` is the repository's
 //! promise about which bases get everything. For each name in it:
 //!
 //! 1. every job-level base-ref allowlist in `.github/workflows` admits it, and
@@ -55,10 +37,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// The file that names the branches promised the full battery.
-pub const PROMISE_PATH: &str = ".github/workflows/ci-full-battery-branches.txt";
+pub const PROMISE_PATH: &str = ".github/ci-full-battery-branches.txt";
 
 /// The file that names the branches the repository claims to gate at all.
-pub const CLAIM_PATH: &str = ".github/workflows/ci-trigger-branches.txt";
+pub const CLAIM_PATH: &str = ".github/ci-trigger-branches.txt";
 
 /// The expression fragments that mean "the base branch of this pull request".
 const BASE_REF_MARKERS: &[&str] = &[

@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The file that lists the branches this repository claims to gate.
-pub const CLAIM_PATH: &str = ".github/workflows/ci-trigger-branches.txt";
+pub const CLAIM_PATH: &str = ".github/ci-trigger-branches.txt";
 
 /// Prefixes whose branches are working branches, not PR targets.
 const WORKING_PREFIXES: &[&str] = &[

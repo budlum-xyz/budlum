@@ -20,7 +20,6 @@ fn check(root: &Path) -> Result<String, String> {
     let bns_rel = "src/bns/bud3.rs";
     let socialfi_rel = "src/socialfi/nft_folders.rs";
     let market_rel = ["src/", "data", "_market/mod.rs"].concat();
-    let edu_mod_rel = ["src/", "de", "ed/mod.rs"].concat();
     let edu_rel = ["src/", "education", "_domain/mod.rs"].concat();
 
     let bns_prod = strip_cfg_test(&read_rel(root, bns_rel)?).to_string();
@@ -62,15 +61,13 @@ fn check(root: &Path) -> Result<String, String> {
         }
     }
 
-    let edu_mod = read_rel(root, &edu_mod_rel)?;
+    let edu_prod = strip_cfg_test(&read_rel(root, &edu_rel)?).to_string();
     let retired_manifest_tx = ["Register", "Manifest"].concat();
-    if edu_mod.contains(&retired_manifest_tx) {
+    if edu_prod.contains(&retired_manifest_tx) {
         return Err(format!(
-            "`{edu_mod_rel}` still references retired 2.0 `{retired_manifest_tx}` ()"
+            "`{edu_rel}` still references retired 2.0 `{retired_manifest_tx}`"
         ));
     }
-
-    let edu_prod = strip_cfg_test(&read_rel(root, &edu_rel)?).to_string();
     for needle in [
         "EducationDomainRegistry",
         "StorageTxV3::RegisterObject",
@@ -112,7 +109,6 @@ pub fn self_test() -> Result<String, String> {
         };
 
         let market_rel = ["src/", "data", "_market/mod.rs"].concat();
-        let edu_mod_rel = ["src/", "de", "ed/mod.rs"].concat();
         let edu_rel = ["src/", "education", "_domain/mod.rs"].concat();
 
         let clean_bns =
@@ -121,27 +117,25 @@ pub fn self_test() -> Result<String, String> {
             "pub struct NftFolderRegistry; pub enum E { UnauthorizedSealedObject } pub fn mint_bud3_nft() {} pub fn burn_bud3_nft() {}\n";
         let clean_market =
             "pub struct DataMarketRegistry; pub fn settle_purchase_with_grant() { let _ = \"bud_dataMarketGetListing bud_dataMarketPurchase\"; build_grant_row(); }\n";
-        let clean_edu_mod = "// StorageTxV3::RegisterObject\n";
         let clean_edu =
             "pub struct EducationDomainRegistry; pub fn register_artifact() { let _ = \"StorageTxV3::RegisterObject\"; }\n";
 
         put("src/bns/bud3.rs", clean_bns)?;
         put("src/socialfi/nft_folders.rs", clean_socialfi)?;
         put(&market_rel, clean_market)?;
-        put(&edu_mod_rel, clean_edu_mod)?;
         put(&edu_rel, clean_edu)?;
 
         check(&dir).map_err(|e| format!("clean canary failed: {e}"))?;
 
-        // Negative canary 1: retired 2.0 manifest registration in education mod.rs must fail.
+        // Negative canary 1: retired 2.0 manifest registration in the education domain must fail.
         let retired = ["StorageTx::Register", "Manifest"].concat();
-        put(&edu_mod_rel, &retired)?;
+        put(&edu_rel, &format!("{clean_edu}// {retired}\n"))?;
         if check(&dir).is_ok() {
             return Err(String::from(
-                "canary failed: retired manifest tx in education mod.rs passed",
+                "canary failed: retired manifest tx in the education domain passed",
             ));
         }
-        put(&edu_mod_rel, clean_edu_mod)?;
+        put(&edu_rel, clean_edu)?;
 
         // Negative canary 2: missing grant wiring in Data Market must fail.
         put(&market_rel, "pub struct DataMarketRegistry;\n")?;
